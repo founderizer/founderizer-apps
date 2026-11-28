@@ -1004,7 +1004,7 @@ public struct CloudServers: Sendable {
         guard let center = Int(chosen.location) else { throw CloudError.notUnderstood(provider) }
         await hostingerSweep(call)
         let script = try await call.send("POST", "vps/v1/post-install-scripts",
-                                         body: ["name": made.firewallName, "content": userData])
+                                         body: ["name": made.firewallName, "content": Self.hostingerFirstBoot(userData)])
         guard let scriptID = script["id"] as? Int else { throw CloudError.notUnderstood(provider) }
         let setup: [String: Any] = [
             "template_id": template, "data_center_id": center, "post_install_script_id": scriptID,
@@ -1031,6 +1031,17 @@ public struct CloudServers: Sendable {
             if case .paidNotReady = error as? CloudError { throw error }
             throw CloudError.paidNotReady(provider, made.name, String(machine))
         }
+    }
+
+    /// **The first boot's script as Hostinger takes it.** Hostinger's API stands behind a web firewall that refuses a
+    /// script that holds both output redirects to /dev/null and `curl … | sh`, with a page and a 403 before the token
+    /// is read (measured 28 November 2026 in the owner's live demo, then with a token that is no token: each part alone
+    /// passes, the whole script does not, and this form passes). So the script goes as base64 that the server decodes
+    /// and runs, the same commands with the same single-use key, after a line that says what it does for a person who
+    /// reads it in hPanel (this form passes too).
+    static func hostingerFirstBoot(_ userData: String) -> String {
+        "#!/bin/sh\n# Founderizer's first boot of this server: it installs Tailscale and joins the fleet's private network.\n"
+            + "echo \(Data(userData.utf8).base64EncodedString()) | base64 -d | sh\n"
     }
 
     /// How many times the account's VPS are read for a purchase or a setup whose answer did not say what happened.

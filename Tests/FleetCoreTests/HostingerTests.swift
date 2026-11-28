@@ -139,7 +139,14 @@ struct HostingerTests {
         #expect(setup["post_install_script_id"] as? Int == 44 && setup["hostname"] as? String == "worker-2")
         #expect(setup["ssh_keys"] as? [String] == [Self.publicKey])
         let script = try #require(stand.call("POST", "\(Self.api)/post-install-scripts")?.object)
-        #expect((script["content"] as? String)?.contains("--auth-key=\(Self.authKey) --hostname=worker-2") == true)
+        // As base64 that the server runs: Hostinger's web firewall answers the plain script with a 403 page.
+        let content = try #require(script["content"] as? String)
+        let head = "#!/bin/sh\n# Founderizer's first boot of this server: it installs Tailscale and joins the fleet's "
+            + "private network.\necho ", tail = " | base64 -d | sh\n"
+        #expect(content.hasPrefix(head) && content.hasSuffix(tail))
+        let encoded = String(content.dropFirst(head.count).dropLast(tail.count))
+        #expect(String(decoding: Data(base64Encoded: encoded) ?? Data(), as: UTF8.self)
+                == CloudServers.userData(authKey: Self.authKey, hostname: "worker-2"))
         // Nothing is bought.
         #expect(stand.calls("POST", "\(Self.api)/virtual-machines").isEmpty)
         #expect(stand.calls("GET", "/api/billing/v1/payment-methods").isEmpty)
