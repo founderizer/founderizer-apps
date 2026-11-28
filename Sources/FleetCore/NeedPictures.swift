@@ -13,8 +13,11 @@ public enum AppDraws {
     /// Pictures as the options of a Needs-you item (the owner's "Yes, as drawn" of 21 November 2026 to the drawings of
     /// Needs you and of a chat's card): `OwnerNeed.optionPictures(features:)`.
     public static let needPictures = "need_pictures"
-    /// Exactly the names that this build draws.
-    public static let names = [needPictures]
+    /// The owner key's signature of the grant at the press of a card's Give of a key (`GrantSigning.cardGive`): the
+    /// hub raises such a card only while the Mac app says it, because its press gives nothing without the signature.
+    public static let keyGive = "key_give"
+    /// Exactly the names that this build draws, or does.
+    public static let names = [needPictures, keyGive]
     /// The header's value: the names with commas between them.
     public static var value: String { names.joined(separator: ",") }
 }

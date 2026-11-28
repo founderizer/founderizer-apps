@@ -16050,6 +16050,16 @@
         }
       }
     },
+    "Press Give in Founderizer on your Mac." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pulsa «Give» en Founderizer en tu Mac."
+          }
+        }
+      }
+    },
     "Press Open Discord" : {
       "localizations" : {
         "es" : {

@@ -131,6 +131,32 @@ enum GrantSigning {
                                           signature: made.signature)
     }
 
+    /// **The key that the first option of a card gives** (card-give-owner-key-design.md): the card's `give` names one
+    /// `secret:<reference>`, at use or read, for one agent. Nil for another option, a card that gives another thing,
+    /// or a level that this app does not know.
+    nonisolated static func cardKey(_ need: OwnerNeed, choice: Int) -> (login: String, level: SecretGrant, agent: String)? {
+        guard choice == 0, let give = need.give, let level = SecretGrant(rawValue: give.level),
+              let thing = give.resources?.first, thing.hasPrefix("secret:") else { return nil }
+        return (String(thing.dropFirst("secret:".count)), level, give.agent)
+    }
+
+    /// **The owner's press of Give on a card for a key that stays theirs** (a key that moves money, or their "Only
+    /// you"): the grant is signed for the central vault before the press goes, as the Secrets page signs before its hub
+    /// step (`grant`: the owner key under the hood, and the clock check), and the hub gives the key only while the vault
+    /// holds that grant for the agent's server. Nil when the press goes: it gives no key, or the grant is signed. Else
+    /// the line that the card shows where a press that the hub refused stands, in the Secrets page's words, and no
+    /// press is sent.
+    static func cardGive(_ need: OwnerNeed, choice: Int, store: FleetStore, hub: URL, database: String) async -> String? {
+        guard let key = cardKey(need, choice: choice) else { return nil }
+        do {
+            try await grant(key.level, login: key.login, agent: key.agent, store: store, hub: hub, database: database)
+            return nil
+        } catch {
+            let said = (error as? LocalizedError)?.errorDescription ?? String(l10n: "The hub did not answer.")
+            return String(l10n: "Founderizer could not change this for \(key.agent.agentLabel). \(said)")
+        }
+    }
+
     /// The signed statement of one secret's place in the grantable pool: `pool` while the fleet manager may give it,
     /// `unpool` when only the owner gives it. A `pool` waits for the clock; an `unpool` does not, as a take-back.
     static func pool(_ inPool: Bool, login: String, store: FleetStore, hub: URL, database: String) async throws {

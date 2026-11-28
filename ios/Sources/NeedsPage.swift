@@ -2370,11 +2370,13 @@ struct NeedComputerNote: View {
 
     /// The first word of the hub's own answers that it stands for (`OwnerNeed.onlyOnAComputer`): a team card's yes
     /// options start with "Yes:", and Give's one with "Give". The door card's Full access is signed only by the owner
-    /// key on the Mac (the owner's "Yes, add it" of 19 November 2026), so no PC is named there.
+    /// key on the Mac (the owner's "Yes, add it" of 19 November 2026), and so is the grant of a key's Give, so no PC is
+    /// named there.
     private var words: String {
         switch need.onlyOnAComputer {
         case .teamYes: return String(l10n: "Press Yes in Founderizer on your Mac or PC.")
         case .fullAccess: return String(l10n: "Press Full access in Founderizer on your Mac.")
+        case .giveKey: return String(l10n: "Press Give in Founderizer on your Mac.")
         case .give, nil: return String(l10n: "Press Give in Founderizer on your Mac or PC.")
         }
     }

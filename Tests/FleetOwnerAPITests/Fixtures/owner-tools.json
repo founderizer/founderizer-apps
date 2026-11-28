@@ -5590,7 +5590,7 @@
    "annotations": {
     "readOnlyHint": false
    },
-   "description": "People: A one-time code that links the owner's own chat account on Discord, WhatsApp or Telegram (purpose owner), or a person's Telegram invite (purpose invite, app telegram, with person and agent): a link to that agent's bot for 7 days and one use, which binds the Telegram account that presses Start to that person. A new invite of a person replaces their open one. The hub keeps no code: a repeat gives code null.",
+   "description": "People: A person's Telegram invite (purpose invite, app telegram, with person and agent): a link to that agent's bot for 7 days and one use, which binds the Telegram account that presses Start to that person. A new invite of a person replaces their open one. The code that links the owner's own chat account (purpose owner) comes only from the Founderizer app on the owner's computer: this tool gets 409 owner_code_from_tool for it. The hub keeps no code: a repeat gives code null.",
    "feature": "people",
    "fields": [
     "app",
@@ -6175,7 +6175,7 @@
    "annotations": {
     "readOnlyHint": false
    },
-   "description": "Setup: One of the owner's own phones: its name, its label and its address on the private network, or delete true to take it out. Its key is taken by the phone itself with a code from device_code.",
+   "description": "Setup: One of the owner's own phones: delete true takes it out. A new phone, or a change of one, is the owner's own step: the hub refuses it from an AI session, so ask the owner to use Add device in Founderizer on their computer.",
    "feature": "mobile",
    "fields": [
     "device",
@@ -6225,7 +6225,7 @@
    "annotations": {
     "readOnlyHint": false
    },
-   "description": "Setup: One enrollment code for one of the owner's phones. The hub keeps no code: a repeat gives code null.",
+   "description": "Setup: The hub always refuses this tool: a phone's enrollment code goes only to the owner's own Founderizer. Ask the owner to use Add device in Founderizer on their computer.",
    "feature": "mobile",
    "fields": [],
    "inputSchema": {
@@ -6254,5 +6254,5 @@
    "whole": []
   }
  ],
- "version": "629e2790d32e393438eb3258dc3daa2d48259d1c05cb526502a56737e20ac858"
+ "version": "6c64fbd9c2011abe433955ec7cb25c8dda3b691c54ac318f89ae57e7bbc9be84"
 }

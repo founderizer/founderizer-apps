@@ -308,15 +308,66 @@ public final class HubClient: Sendable {
     /// `older_rows` (`olderRows`, `olderRowsBlock`); a hub from before that gives every row, with no `older_rows`.
     /// **Each read says what this build draws** (`AppDraws`), which a hub before owner API 1.285 ignores.
     public func stateReading(at hub: URL, present: Bool = false) async throws -> (state: HubState, data: Data) {
+        let data = try await perform(Self.stateRequest(hub, present: present, asking: nil))
+        return (try HubState.decode(data), data)
+    }
+
+    /// One read of the state as `stateRequest` asks it, with the headers of every read: presence and what this build
+    /// draws.
+    static func stateRequest(_ hub: URL, present: Bool, asking ask: StateChanges.Ask?) -> URLRequest {
         var parts = URLComponents(url: hub.appendingPathComponent("ui/state"), resolvingAgainstBaseURL: false)!
         parts.queryItems = [.init(name: "tasks", value: "window"), .init(name: "rest", value: "window")]
+        // owner API 1.370: the changes from the window that this Mac holds, or the whole window with an id
+        if ask != nil { parts.queryItems! += [.init(name: "changes", value: "1")] }
+        if let base = ask?.base { parts.queryItems! += [.init(name: "base", value: base.id)] }
         var request = URLRequest(url: parts.url!)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if present { request.setValue(OwnerPresence.value, forHTTPHeaderField: OwnerPresence.header) }
         // owner API 1.285: what this build draws, on each read, so the hub's word repairs itself at the next one
         request.setValue(AppDraws.value, forHTTPHeaderField: AppDraws.header)
-        let data = try await perform(request)
-        return (try HubState.decode(data), data)
+        return request
+    }
+
+    /// A read of the state, its JSON (always a whole window's), the window to keep for the next read, whether the hub
+    /// sent the window whole, and whether that whole window came after a changes answer that did not apply or decode
+    /// (`StateChanges.paused`).
+    public struct StateRead: Sendable {
+        public let state: HubState
+        public let data: Data
+        public let window: StateChanges.Window?
+        public let whole: Bool
+        public let fellBack: Bool
+    }
+
+    /// **A read of the state that may take only the changes** (owner API 1.370, `StateChanges`): as `stateReading(at:
+    /// present:)` when `ask` is nil (a hub without the feature), else with `changes=1`, from the window of `ask`. A
+    /// changes answer that does not apply, or whose window does not decode, is read once more with no base: the whole
+    /// window. A failed request is no such answer, and fails the read as before.
+    public func stateReading(at hub: URL, present: Bool, asking ask: StateChanges.Ask?) async throws -> StateRead {
+        guard let ask else {
+            let (state, data) = try await stateReading(at: hub, present: present)
+            return StateRead(state: state, data: data, window: nil, whole: true, fellBack: false)
+        }
+        return try await Self.changesReading(hub: hub, base: ask.base) { base in
+            try await self.perform(Self.stateRequest(hub, present: present, asking: base.map(StateChanges.Ask.from) ?? .whole))
+        }
+    }
+
+    /// The read of `stateReading(at:present:asking:)`, with its requests given (`fetch`, from a base or from none).
+    static func changesReading(hub: URL, base: StateChanges.Window?,
+                               fetch: (StateChanges.Window?) async throws -> Data) async throws -> StateRead {
+        if let base {
+            let data = try await fetch(base)
+            if let made = try? stateRead(data, base: base, hub: hub, fellBack: false) { return made }
+            return try stateRead(try await fetch(nil), base: nil, hub: hub, fellBack: true)
+        }
+        return try stateRead(try await fetch(nil), base: nil, hub: hub, fellBack: false)
+    }
+
+    private static func stateRead(_ data: Data, base: StateChanges.Window?, hub: URL, fellBack: Bool) throws -> StateRead {
+        let applied = try StateChanges.apply(data, base: base, hub: hub)
+        return StateRead(state: try HubState.decode(applied.data), data: applied.data, window: applied.window,
+                         whole: applied.whole, fellBack: fellBack)
     }
 
     /// `GET /ui/tasks/older` (owner API 1.254): the blocks of the ended tasks that a window read of the state

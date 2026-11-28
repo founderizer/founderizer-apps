@@ -1837,6 +1837,12 @@ final class FleetStore {
     @ObservationIgnored private var older = OlderTasks()
     /// The newest window read as the hub gave it, which a block that comes later is joined to.
     @ObservationIgnored private var lastWindow: HubState?
+    /// The window from which the next read asks only the changes (owner API 1.370, `StateChanges.ask`), or nil.
+    @ObservationIgnored private var stateWindow: StateChanges.Window?
+    /// The Mac's uptime at the last whole window (`StateChanges.wholeDue`), and at the last changes answer that did not
+    /// apply or decode (`StateChanges.paused`). Not private: a test moves them back in time.
+    @ObservationIgnored var lastWholeRead: TimeInterval?
+    @ObservationIgnored var changesFailedAt: TimeInterval?
     /// The one read of the blocks that runs now, with its number: a read that `forgetOlder` ended takes no block
     /// and clears no handle of a later read. And when a block that a read took last came to the pages.
     @ObservationIgnored private var olderRead: Task<Void, Never>?
@@ -2496,7 +2502,7 @@ final class FleetStore {
         do {
             let next = try HubClient.address(addressText)
             guard !sending else { return }
-            if next != hub { childThreadRequest = nil; cancelEdit(); endProviderSetups(); state = nil; chatTimeline = ChatTimeline(); lastSuccess = nil; answeredUptime = nil; lastAnswer = nil; lastReceipt = nil; stopWatching(); stateToken = nil; forgetOlder() }
+            if next != hub { childThreadRequest = nil; cancelEdit(); endProviderSetups(); state = nil; changesFailedAt = nil; chatTimeline = ChatTimeline(); lastSuccess = nil; answeredUptime = nil; lastAnswer = nil; lastReceipt = nil; stopWatching(); stateToken = nil; forgetOlder() }
             // Another hub is not the fleet that this start of the app opened on (`welcomeCovers`), and its error
             // reports go on no answer of the hub before it (W17).
             if next != hub { welcomePassed = true; ErrorReportsDay.forget() }
@@ -2625,8 +2631,20 @@ final class FleetStore {
             if !firstReadEnded { firstReadEnded = true }
         }
         do {
-            let (window, data) = try await client.stateReading(at: requestedHub, present: OwnerPresenceProbe.now())
+            // Owner API 1.370: only the changes from the window that this Mac holds; the whole window when it holds none
+            // of this hub and generation, and once a minute, the resync that bounds a silent error of an apply or of the
+            // hub's changes to that minute; nothing of it for ten minutes after changes that did not apply. `data` is
+            // always the whole window, applied or not, which keepReading writes as before.
+            let uptime = ProcessInfo.processInfo.systemUptime
+            let ask = StateChanges.ask(features: state?.ui_features, held: stateWindow, hub: requestedHub, db: state?.db,
+                                       wholeDue: StateChanges.wholeDue(lastWhole: lastWholeRead, now: uptime),
+                                       paused: StateChanges.paused(failedAt: changesFailedAt, now: uptime))
+            let read = try await client.stateReading(at: requestedHub, present: OwnerPresenceProbe.now(), asking: ask)
+            let window = read.state, data = read.data
             guard requestedHub == hub else { return }
+            stateWindow = read.window
+            if read.whole { lastWholeRead = ProcessInfo.processInfo.systemUptime }
+            if read.fellBack { changesFailedAt = ProcessInfo.processInfo.systemUptime }
             // The hub answered, so this read is not slow, whatever waits now (`readPatience`), and the reading's age
             // counts from this answer (`lastSuccess`, `sinceAnswer`). A read that is slow already comes in at once.
             let answered = ContinuousClock.now, answeredAt = Date(), answeredUp = ProcessInfo.processInfo.systemUptime
@@ -2876,12 +2894,22 @@ final class FleetStore {
         let options = need.choices
         guard options.indices.contains(choice) else { return }
         var approval: (statement: String, signature: String)?
+        var refusal: String?
         switch await DoorCallSigning.approval(for: need, choice: choice, store: self, hub: hub, database: state.db) {
         case .none: break
         case .signed(let statement, let signature): approval = (statement, signature)
-        case .refused(let line):
-            // Review point 5.6: this Mac signs Run it once only for the script that its card shows. Nothing was
-            // signed and nothing is sent: the line stands where a write that the hub refused stands, with Discard.
+        case .refused(let line): refusal = line
+        }
+        // The key that a card's Give gives: the owner key signs its grant first, as the Secrets page signs, and a
+        // signature that fails sends no press (`GrantSigning.cardGive`). Only a press of a key's Give calls it: the
+        // call leaves the main actor, and every other press goes on as before with no hop.
+        if refusal == nil, GrantSigning.cardKey(need, choice: choice) != nil {
+            refusal = await GrantSigning.cardGive(need, choice: choice, store: self, hub: hub, database: state.db)
+        }
+        if let line = refusal {
+            // Review point 5.6: this Mac signs Run it once only for the script that its card shows; and a key's Give
+            // goes only with its signed grant. Nothing is sent: the line stands where a write that the hub refused
+            // stands, with Discard.
             var refused = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
                                          choice: choice, approval: nil, text: options[choice])
             refused.refusal = line

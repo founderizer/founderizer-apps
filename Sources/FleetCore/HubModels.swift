@@ -631,11 +631,14 @@ public struct NeedMessage: Decodable, Equatable, Sendable {
 }
 
 /// What the first option of an item for access gives at his press (API 1.235): the agent, the level, and each
-/// repository as owner/name.
+/// repository as owner/name; or, in `resources`, the one other thing that it gives, as its resource id (`gmail:`,
+/// `drive:`, `tool:`, and `secret:<reference>`, a key whose grant this Mac signs before the press:
+/// `GrantSigning.cardGive`). Nil from a hub that sends none.
 public struct NeedGive: Decodable, Equatable, Sendable {
     public let agent: String
     public let level: String
     public let repos: [String]
+    public let resources: [String]?
 }
 
 public struct OwnerNeed: Decodable, Identifiable, Sendable {
@@ -761,7 +764,7 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// <server>", "No"), because only the owner key on the Mac signs a server's mode. Empty on every other item.
     public var optionsOnlyOnAComputer: [Int] {
         switch onlyOnAComputer {
-        case .give: return [0]
+        case .give, .giveKey: return [0]
         case .teamYes: return Array(0..<(choices.count - 1))
         case .fullAccess: return [1]
         case nil: return []
@@ -773,6 +776,9 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     public enum OnlyOnAComputer: Sendable, Equatable {
         /// Give, which a Mac or a PC presses.
         case give
+        /// Give of a key that stays the owner's, whose grant only the owner key on the Mac signs at the press
+        /// (`GrantSigning.cardGive`): the hub takes no other press of it.
+        case giveKey
         /// The yes options of a team card, each starting with "Yes:", which a Mac or a PC presses.
         case teamYes
         /// Full access on the door card's server, which only the owner key on the Mac signs.
@@ -784,7 +790,8 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
         guard choices.count >= 2 else { return nil }
         if team == true { return .teamYes }
         if let host = door_host, !host.isEmpty { return .fullAccess }
-        return give != nil ? .give : nil
+        guard let give else { return nil }
+        return give.resources?.first?.hasPrefix("secret:") == true ? .giveKey : .give
     }
 
     /// **The first option starts a step that only the Mac starts** (rows 19 and 21 of the owner's list of 22 November

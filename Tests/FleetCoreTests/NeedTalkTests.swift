@@ -91,6 +91,15 @@ struct NeedTalkTests {
         #expect(giveCard.phoneRows == [.onTheComputer(0), .option(1)] && giveCard.onlyOnAComputer == .give)
         #expect(try need(["give": give, "options": ["Give Dev write", "Not now", "No"]]).phoneRows
                 == [.onTheComputer(0), .option(1), .option(2)])
+        // a key's Give: only the Mac signs its grant, so the line names no PC (`NeedComputerNote`)
+        let key: [String: Any] = ["agent": "dev", "level": "use", "repos": [String](),
+                                  "resources": ["secret:bws://21111111-2222-4333-8444-55555555555b"]]
+        let keyCard = try need(["give": key, "options": ["Give Dev use of the key DEPLOY_KEY", "No"]])
+        #expect(keyCard.phoneRows == [.onTheComputer(0), .option(1)] && keyCard.onlyOnAComputer == .giveKey)
+        let mailCard = try need(["give": ["agent": "dev", "level": "read", "repos": [String](),
+                                          "resources": ["gmail:support@shop.test"]] as [String: Any],
+                                 "options": ["Give Dev read access to the Gmail mailbox support@shop.test", "No"]])
+        #expect(mailCard.onlyOnAComputer == .give)
         let teamCard = try need(["team": true, "options": ["Yes: add nova", "Yes: add lia", "No"]])
         #expect(teamCard.phoneRows == [.onTheComputer(0), .option(2)] && teamCard.onlyOnAComputer == .teamYes)
         let doorCard = try need(["door_call": hash, "door_host": "web-1",

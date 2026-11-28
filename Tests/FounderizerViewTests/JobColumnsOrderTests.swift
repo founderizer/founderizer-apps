@@ -8,7 +8,7 @@ import Testing
 /// together give the times that the two notes in their order give. A second note made from the times before the first
 /// would set a card's time in its new column back to the hub's guess; the first note drawn last would keep the job in
 /// its old column.
-@Suite(.serialized, .timeLimit(.minutes(1))) struct JobColumnsOrderTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct JobColumnsOrderTests {      // ViewHost.onMainLoop: 10 minutes
     static let now = Double(Int(Date().timeIntervalSince1970))
 
     /// Task 1 of the reading at `time`: in work, or parked since `since` (the hub's guess of its column's start).
@@ -46,13 +46,16 @@ import Testing
             var inOrder = ColumnTimes()
             inOrder.note(first)
             inOrder.note(next)
-            JobColumns.shared.note(first)
-            JobColumns.shared.note(next)
-            ViewHost.turn(10, until: { !JobColumns.shared.notesOnTheirWay })
+            // a JobColumns of its own: the shared one keeps only the newest reading's jobs, and a test that sets a
+            // store's state outside onMainLoop (which notes that reading there) can run while this body turns the loop
+            let columns = JobColumns()
+            columns.note(first)
+            columns.note(next)
+            ViewHost.turn(10, until: { !columns.notesOnTheirWay })
             let job = next.jobs(of: nil).first { $0.column == .waiting }
             guard let job else { return nil }
-            return Seen(drawn: JobColumns.shared.since(job, hub: db), inOrder: inOrder.since(job, hub: db),
-                        guess: job.columnSince, sameAsInOrder: JobColumns.shared.times.sameTimes(as: inOrder))
+            return Seen(drawn: columns.since(job, hub: db), inOrder: inOrder.since(job, hub: db),
+                        guess: job.columnSince, sameAsInOrder: columns.times.sameTimes(as: inOrder))
         }
         let drawn = try #require(seen)
         #expect(drawn.drawn == Self.now)                    // kept from the first reading

@@ -7,7 +7,8 @@ import Foundation
 ///
 /// **Each route has one way to get its answer** (the supervisor's note of 23 November 2026, when F14 met F21's table):
 /// - `GET /ui/state` gets the reading that it holds (`give(_:)`, `give(last:)`), and nothing else: the table refuses
-///   that route. A read can wait (`slowState`), and the reads right after a restore's answer can get a 503
+///   that route. A read that names a base (`base=`, owner API 1.370) gets the answer of `give(fromBase:)` when there is
+///   one. A read can wait (`slowState`), and the reads right after a restore's answer can get a 503
 ///   (`give(restore:body:thenState:failing:)`).
 /// - Every other route gets its answer from one table, by "<method> <path>" (`answer(_:_:with:)`): the answer of each
 ///   later request of that route, made from the request when it arrives. Every other way to give an answer writes into
@@ -36,6 +37,8 @@ final class LoopbackHub: @unchecked Sendable {
     private let lock = NSLock()
     private var kept: [Request] = []
     private var reading: Data
+    /// What a read of the state with `base=` gets (`give(fromBase:)`), or nil: the reading.
+    private var fromBase: Data?
     /// The answers that a test gave, by "<method> <path>".
     private var answers: [String: @Sendable (Request) -> (status: Int, body: Data)] = [:]
     /// The answers of the next `POST /ui/restore`s, one for each, with the reading that each gives from its moment on
@@ -94,6 +97,10 @@ final class LoopbackHub: @unchecked Sendable {
 
     /// The reading that the next `GET /ui/state` gives.
     func give(_ state: Data) { lock.withLock { reading = state } }
+
+    /// The answer of each later read of the state that names a base (`base=`): a changes answer, while every other read
+    /// gets the reading (owner API 1.370).
+    func give(fromBase answer: Data) { lock.withLock { fromBase = answer } }
 
     /// The reading that the next `GET /ui/state` gives, in one step with this: it is the last one that this hub
     /// answers. Each later read is held, so a look that comes after that read never gets its reading.
@@ -211,7 +218,8 @@ final class LoopbackHub: @unchecked Sendable {
                 if let left = answering[route] {
                     if left == 0 { held = true } else { answering[route] = left - 1 }
                 }
-                return (read ? reading : nil, read ? nil : answers[route], held, inParts[route])
+                let shown = query.contains("base=") ? fromBase ?? reading : reading
+                return (read ? shown : nil, read ? nil : answers[route], held, inParts[route])
             }
         let given = make?(request)          // made when it arrives, also for a request that is held
         if held {

@@ -103,6 +103,7 @@
     "link_key": "The hub cannot read the key of the Founderizer app's links now. Try again in a minute.",
     "link_most": "This fleet has {most} Founderizer rows with an invite or a device, the most that it can have. Remove one first.",
     "link_from_tool": "An invite is made in Founderizer on the Mac, never by an AI session or a program.",
+    "owner_code_from_tool": "The code that links the owner's own chat account is made in Founderizer on the owner's computer, never by an AI session or a program.",
     "copy_no_room": "The hub's server has {free} free. A copy needs {need} there while the hub makes it.",
     "copy_over_format": "This fleet's records are larger than 2 GB. Founderizer cannot put them into one copy yet.",
     "restore_no_room": "The hub's server has {free} free. This copy needs at least {need} there.",
