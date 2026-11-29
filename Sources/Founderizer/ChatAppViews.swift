@@ -62,9 +62,9 @@ struct ChatAppMark: View {
     var size: CGFloat = 18
     var help: String?
 
-    /// **Where the mark stands on a bubble**: 18 points, its centre 7 points left of the bubble's lower left corner's
-    /// edge and 5 under it, over the bubble's corner (`OwnerBubble`, `NeedTalkLines`). An AI session's mark stands there
-    /// too (`AISessionMark`).
+    /// **Where the mark stands on a bubble**: 18 points, its lower left corner 7 points left of the bubble's and 5 under
+    /// it, so the mark sits over the bubble's lower left corner (`OwnerBubble`, `NeedTalkLines`). An AI session's mark
+    /// stands there too (`AISessionMark`).
     static let onBubble: CGFloat = 18
     static let corner = CGSize(width: -7, height: 5)
 
@@ -100,6 +100,25 @@ struct AISessionMark: View {
                 glyph.renderingMode(.template).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
                     .frame(width: size * 0.58, height: size * 0.58).accessibilityHidden(true)
             }
+        }
+    }
+}
+
+/// **Words of a card that another hand wrote for him, in the bubble's outline, with the AI's mark at its corner** (owner
+/// feature `message_hands`, `OwnerHand`): as his chat draws the same message. His own words stay as they are.
+struct HandOutline: ViewModifier {
+    let look: OwnerHand.Look
+
+    func body(content: Content) -> some View {
+        if look.outlined {
+            content.padding(.horizontal, 12).padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: ChatStyle.bubbleRadius)
+                    .strokeBorder(FleetStyle.hairline(0.16), lineWidth: 1))
+                .overlay(alignment: .bottomLeading) {
+                    if let mark = look.mark { AISessionMark(runtime: mark).offset(ChatAppMark.corner) }
+                }
+        } else {
+            content
         }
     }
 }

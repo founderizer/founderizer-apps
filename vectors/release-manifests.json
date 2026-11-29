@@ -325,7 +325,189 @@
           "signature": "OdzRk4GSjU8o/vsz4g5w1pMm1WUGSJnFmG+Ar1EoRTbpCRfLiIVhRJmQcOu2CLFM0l5bREvkaurFG3FM+pYQCA=="
         }
       }
-    ]
+    ],
+    "changes": {
+      "about": "A build whose signed notes name its list of changes: the body is the file's bytes (UTF-8), whose SHA-256 the notes carry, and lines and count are what the app reads from it. Each of taken_lines is one line of a list, and none of refused_lines is.",
+      "manifest": {
+        "version": "0.1.200",
+        "build": 201,
+        "url": "https://releases.example.com/app/Founderizer-0.1.200.zip",
+        "sha256": "274dab015b71009d71bf99c47220499526a3974988b74cdbaad56f110ed5b00a",
+        "size": 12345678,
+        "minimum": "15.0",
+        "notes": "https://releases.example.com/downloads/Founderizer-0.1.200.changes.json?sha256=b1f24a5392e8755ffa87fb628ae6c85a0d9c566e6e0a5526dfa124cfd4ccdcfa",
+        "hold": false,
+        "signature": "ynzw/GHcztIYB9N2YNDE2kGxiTrhz72DXdYBxOzGZboxsRdbYNUPwa+ebZ+ven2IDI2GmXFv2Ym5KmPTz9iWDw=="
+      },
+      "signed_text": "founderizer-app-1\n0.1.200\n201\nhttps://releases.example.com/app/Founderizer-0.1.200.zip\n274dab015b71009d71bf99c47220499526a3974988b74cdbaad56f110ed5b00a\n12345678\n15.0\nhttps://releases.example.com/downloads/Founderizer-0.1.200.changes.json?sha256=b1f24a5392e8755ffa87fb628ae6c85a0d9c566e6e0a5526dfa124cfd4ccdcfa\nfalse\n",
+      "body": "{\"version\": \"0.1.200\", \"build\": 201, \"count\": 4, \"lines\": [\"The newest change, in plain words\", \"The change before it\", \"The oldest change that the list keeps\"]}",
+      "lines": [
+        "The newest change, in plain words",
+        "The change before it",
+        "The oldest change that the list keeps"
+      ],
+      "count": 4,
+      "taken_lines": [
+        {
+          "name": "140 characters",
+          "line": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "name": "140 characters in 150 UTF-16 units and 300 UTF-8 bytes",
+          "line": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+        },
+        {
+          "name": "140 characters in 70 letters",
+          "line": "e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301"
+        },
+        {
+          "name": "plain words with marks",
+          "line": "Invoices with a PDF reach the inbox again (the \"Update\" row, 100%)."
+        },
+        {
+          "name": "U+00A0, beside a refused range",
+          "line": "one\u00a0two"
+        },
+        {
+          "name": "U+200A, beside a refused range",
+          "line": "one\u200atwo"
+        },
+        {
+          "name": "U+2010, beside a refused range",
+          "line": "one\u2010two"
+        },
+        {
+          "name": "U+2027, beside a refused range",
+          "line": "one\u2027two"
+        },
+        {
+          "name": "U+202F, beside a refused range",
+          "line": "one\u202ftwo"
+        },
+        {
+          "name": "U+205F, beside a refused range",
+          "line": "one\u205ftwo"
+        },
+        {
+          "name": "U+2061, beside a refused range",
+          "line": "one\u2061two"
+        },
+        {
+          "name": "U+2065, beside a refused range",
+          "line": "one\u2065two"
+        },
+        {
+          "name": "U+206A, beside a refused range",
+          "line": "one\u206atwo"
+        },
+        {
+          "name": "U+FEFE, beside a refused range",
+          "line": "one\ufefetwo"
+        }
+      ],
+      "refused_lines": [
+        {
+          "name": "no character",
+          "line": ""
+        },
+        {
+          "name": "141 characters",
+          "line": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        {
+          "name": "141 characters in 151 UTF-16 units",
+          "line": "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+        },
+        {
+          "name": "142 characters in 71 letters",
+          "line": "e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301"
+        },
+        {
+          "name": "NUL",
+          "line": "one\u0000two"
+        },
+        {
+          "name": "a tab",
+          "line": "one\ttwo"
+        },
+        {
+          "name": "a line feed",
+          "line": "one\ntwo"
+        },
+        {
+          "name": "a carriage return",
+          "line": "one\rtwo"
+        },
+        {
+          "name": "an escape",
+          "line": "one\u001btwo"
+        },
+        {
+          "name": "U+001F, the top of C0",
+          "line": "one\u001ftwo"
+        },
+        {
+          "name": "DEL",
+          "line": "one\u007ftwo"
+        },
+        {
+          "name": "U+0080",
+          "line": "one\u0080two"
+        },
+        {
+          "name": "NEL",
+          "line": "one\u0085two"
+        },
+        {
+          "name": "U+009F",
+          "line": "one\u009ftwo"
+        },
+        {
+          "name": "a zero-width space",
+          "line": "one\u200btwo"
+        },
+        {
+          "name": "a zero-width joiner",
+          "line": "one\u200dtwo"
+        },
+        {
+          "name": "a right-to-left mark",
+          "line": "one\u200ftwo"
+        },
+        {
+          "name": "a line separator",
+          "line": "one\u2028two"
+        },
+        {
+          "name": "a paragraph separator",
+          "line": "one\u2029two"
+        },
+        {
+          "name": "a left-to-right embedding",
+          "line": "one\u202atwo"
+        },
+        {
+          "name": "a right-to-left override",
+          "line": "one\u202etwo"
+        },
+        {
+          "name": "a left-to-right isolate",
+          "line": "one\u2066two"
+        },
+        {
+          "name": "a pop of an isolate",
+          "line": "one\u2069two"
+        },
+        {
+          "name": "a word joiner",
+          "line": "one\u2060two"
+        },
+        {
+          "name": "a byte order mark",
+          "line": "one\ufefftwo"
+        }
+      ]
+    }
   },
   "windows": {
     "channel": "https://releases.example.com",

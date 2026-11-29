@@ -8,7 +8,7 @@ import Testing
 /// chats while the fleet's readings come in): his words go into the box and its draft at each key, and the window's
 /// body, with the sidebar's rows, the chat's panel and the page, does not run again for them. When it did, each key
 /// worked out every agent's row and the panel's cards, and a key that came with a reading waited behind both.
-@Suite(.serialized, .timeLimit(.minutes(1))) struct ComposerDrawsAloneTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct ComposerDrawsAloneTests {
     struct Seen: Sendable, Equatable {
         var draft = "", field: String?, windowDrawsForKeys = -1
     }

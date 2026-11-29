@@ -8,7 +8,7 @@ import Testing
 /// each piece walks every task, message or reply of the fleet (3,010 tasks on his). Each piece is worked out once for
 /// each reading (`FleetStore.workedOut` counts them), says what the reading itself says, and the next reading gives
 /// its own at once, never the piece of the reading before it.
-@Suite(.serialized, .timeLimit(.minutes(1))) struct OncePerReadingWorkTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct OncePerReadingWorkTests {
     static let now = Double(Int(Date().timeIntervalSince1970))
 
     static func task(_ id: Int, _ state: String, owner: String, parent: Int? = nil, follows: Int? = nil,

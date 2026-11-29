@@ -28,6 +28,8 @@ public partial class App : Application
     private Window? window;
     private Updater? updater;
     private readonly ExitSafeContext context;
+    /// <summary>The line of a throw out of the store's dispose at the window's close.</summary>
+    private readonly Action<Exception> disposeFailed;
 
     public App()
     {
@@ -43,6 +45,7 @@ public partial class App : Application
         };
         // A throw after the exit began is dropped, and is no crash; its line of update.log is its record.
         Action<Exception> dropped = e => CrashReports.Dropped("app", "a continuation", e, (who, line) => InstallFolder.ForUser().Log(who, line));
+        disposeFailed = e => CrashReports.Dropped("app", "the store's dispose", e, (who, line) => InstallFolder.ForUser().Log(who, line));
         QueueGuard.Fault = end;
         QueueGuard.Note = Note;
         QueueGuard.Dropped = e => CrashReports.Dropped("app", "a callback of the queue", e, (who, line) => InstallFolder.ForUser().Log(who, line));
@@ -99,15 +102,13 @@ public partial class App : Application
         var afterUpdate = arguments.FirstOrDefault(a => a.StartsWith("--after-update", StringComparison.Ordinal));
         try
         {
-            window = new MainWindow(source, History.Asked(arguments));
+            window = new MainWindow(source, History.Asked(arguments), () => { context.BeginExit(); QueueGuard.BeginExit(); }, disposeFailed);
         }
         catch (Exception e)
         {
             Note(e.ToString());
             throw;
         }
-        // The window's close is the app's exit: WinUI ends the UI thread's queue after it.
-        window.Closed += (_, _) => { context.BeginExit(); QueueGuard.BeginExit(); };
 #if PROOFS
         Fault(Proofs.Variable("FOUNDERIZER_FAULT"), window);
 #endif

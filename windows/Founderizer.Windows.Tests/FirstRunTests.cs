@@ -259,6 +259,19 @@ public sealed class FirstRunTests
         Assert.AreEqual(library, OwnerKeyLine.Of(device, library));
     }
 
+    /// <summary>**A token page's guide is the site's page of its provider** (the Mac's <c>CloudProvider.guide</c>,
+    /// which the link under the field opens): founderizer.com's step-by-step guide of that provider, and the Spanish
+    /// one under <c>/es</c>. The bug: a link to a page that the site does not have, from a provider's name that is not
+    /// the site's.</summary>
+    [TestMethod]
+    public void ATokenPagesGuideIsTheSitesPageOfItsProvider()
+    {
+        Assert.AreEqual("https://founderizer.com/guides/hetzner https://founderizer.com/guides/digitalocean " +
+                        "https://founderizer.com/guides/vultr https://founderizer.com/guides/akamai",
+                        string.Join(" ", Founderizer.Setup.Cloud.CloudProviders.All.Select(p => Founderizer.Setup.Cloud.CloudProviders.Guide(p).AbsoluteUri)));
+        Assert.AreEqual("https://founderizer.com/es/guides/digitalocean", Founderizer.Setup.Cloud.CloudProviders.Guide(Founderizer.Setup.Cloud.CloudProvider.DigitalOcean, spanish: true).AbsoluteUri);
+    }
+
     // ------------------------------------------------------------------ the window's own words
 
     /// <summary>**Each sentence of the window's own is the Mac's, with "PC"** (rule 14): the words of Tailscale's install,
@@ -277,7 +290,7 @@ public sealed class FirstRunTests
             SetupViewWords.Progress(0, 6, "%@").Replace("1 of 6", "%lld of %lld"), SetupViewWords.Progress(6, 6, "").Replace("6", "%lld"),
             // Piece U2: the build page, the lists under a server, the policy's lines, the key's picker, a stopped install.
             SetupViewWords.Minutes(7).Replace("7", "%lld"), SetupViewWords.AnotherProvider, SetupViewWords.AsksForToken,
-            SetupViewWords.NewServer, SetupViewWords.Copy, SetupViewWords.Copied, SetupViewWords.ChooseKeyTitle,
+            SetupViewWords.NewServer, SetupViewWords.Copy, SetupViewWords.Copied, SetupViewWords.Guide, SetupViewWords.ChooseKeyTitle,
             SetupViewWords.Done, SetupViewWords.Failed, SetupViewWords.Waiting, SetupViewWords.InstallStopped,
             SetupViewWords.Checks, SetupViewWords.Ready, SetupViewWords.NotReady, SetupViewWords.NotChecked, SetupViewWords.Warning,
             SetupViewWords.ChecksFooter,

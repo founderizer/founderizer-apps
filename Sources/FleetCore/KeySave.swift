@@ -135,7 +135,8 @@ extension ChatList {
         guard case .message(let message)? = last, message.kind == "answer", let id = message.need_id,
               needs.first(where: { $0.id == id })?.answeredWithKey == true else { return false }
         // a task of the agent that moved after his answer is the line instead, and says what it does now (`preview`)
-        return preview(agent, last: last, tasks: tasks) == preview(agent, last: last, tasks: [])
+        // the same words on both sides, so only whether a task moved decides
+        return preview(agent, last: last, tasks: tasks, features: nil) == preview(agent, last: last, tasks: [], features: nil)
     }
 }
 
@@ -165,7 +166,7 @@ extension ChatList {
     /// whole chat. Nil before the first message, and the row then shows the name alone.
     /// `features`: the hub's, for the words of his last message (`preview`).
     public static func line(_ agent: String, entries: [ChatEntry], whole: Bool, needs: [OwnerNeed], tasks: [FleetTask],
-                            features: [String]? = nil) -> Line? {
+                            features: [String]?) -> Line? {
         if let request = waitingRequest(agent, entries: entries, whole: whole, needs: needs) { return .waiting(request) }
         if savedKey(agent, last: entries.last, tasks: tasks, needs: needs) { return .savedKey }
         return preview(agent, last: entries.last, tasks: tasks, features: features).map(Line.words)

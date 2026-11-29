@@ -68,9 +68,33 @@ public sealed partial class MainWindow : Window
     private FirstRunHost? firstRun;
     private TailscaleSetup? tailscaleSetup;
 
-    public MainWindow(IFleetSource source, Page? asked)
+    /// <param name="beginExit">The app's exit begins (the UI thread's context and the queue's wrapper): the window's first
+    /// Closed handler calls it.</param>
+    /// <param name="disposeFailed">The line of a throw out of the store's dispose at the close (CrashReports.Dropped).</param>
+    public MainWindow(IFleetSource source, Page? asked, Action beginExit, Action<Exception> disposeFailed)
     {
         this.source = source;
+        // **The window's first Closed handler starts the app's exit** (PC piece E1b), before any other handler of the close
+        // runs and before one of them can pump the queue (notices' Unregister is a COM call): from here, a continuation or
+        // a callback that throws is dropped with its line, and is no crash. The handler is synchronous: the store's dispose
+        // gives its throw as a task that is faulted at once (DisposeEnd.Ended writes its line before the close goes on),
+        // and a throw of the call itself (another source's) is its line here.
+        Closed += (_, _) =>
+        {
+            closed = true;
+            beginExit();
+            System.Threading.Tasks.ValueTask ending;
+            try
+            {
+                ending = source.DisposeAsync();
+            }
+            catch (Exception e)
+            {
+                disposeFailed(e);
+                return;
+            }
+            _ = DisposeEnd.Ended(ending, disposeFailed);
+        };
         services = new PageServices(source, Go, OpenNeed, () => WinRT.Interop.WindowNative.GetWindowHandle(this));
         InitializeComponent();
         NeedsIcon.Content = Icons.Of(Icons.NeedsYou);
@@ -91,6 +115,7 @@ public sealed partial class MainWindow : Window
         bar.ButtonHoverForegroundColor = Color.FromArgb(255, 0xE6, 0xE6, 0xE6);
         bar.ButtonPressedBackgroundColor = Color.FromArgb(0x0A, 255, 255, 255);
         bar.ButtonPressedForegroundColor = Color.FromArgb(255, 0xE6, 0xE6, 0xE6);
+        ShowIcon();
         if (AppWindow.Presenter is OverlappedPresenter presenter) presenter.Maximize();
         // The least window (picture 11, the Mac's 960 by 560), in the screen's own pixels at the window's scale; the
         // pane and the panel give up width before the chat below 1440.
@@ -133,7 +158,6 @@ public sealed partial class MainWindow : Window
 
         // The store reads only while the window is in front (StoreSettings): shown and not minimized. A window that
         // closed is asked nothing more: its Visible throws (0x800710DD), and the app would end with a crash report.
-        Closed += (_, _) => closed = true;
         VisibilityChanged += (_, _) => Front();
         AppWindow.OnChanged(e =>
         {
@@ -141,7 +165,6 @@ public sealed partial class MainWindow : Window
             if (e.DidPresenterChange) Front();
             if (e.DidSizeChange || e.DidPresenterChange) LeastSize();
         });
-        Closed += async (_, _) => await source.DisposeAsync();
         Front();
 
         // Back and Forward from the keyboard and the mouse's side buttons, as Windows' apps take them. WinUI would show
@@ -216,6 +239,23 @@ public sealed partial class MainWindow : Window
         var accelerator = new KeyboardAccelerator { Key = key, Modifiers = VirtualKeyModifiers.Menu };
         accelerator.Invoked += invoked;
         return accelerator;
+    }
+
+    /// <summary>**The window's icon**, which the taskbar and Alt+Tab show: the program's own
+    /// (Founderizer.Windows/Brand.props), from its file beside Founderizer.App.exe, where Windows picks each size that
+    /// it draws. With no such file, or one that Windows cannot read, the window keeps the icon that Windows takes from
+    /// the program, and nothing stops.</summary>
+    private void ShowIcon()
+    {
+        var icon = System.IO.Path.Combine(AppContext.BaseDirectory, "Founderizer.ico");
+        if (!System.IO.File.Exists(icon)) return;
+        try
+        {
+            AppWindow.SetIcon(icon);
+        }
+        catch (Exception e) when (e is System.Runtime.InteropServices.COMException or ArgumentException or System.IO.IOException)
+        {
+        }
     }
 
     /// <summary>Windows keeps the window's outer frame at its least size, and the frame is a little larger than the

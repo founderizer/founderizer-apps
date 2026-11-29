@@ -62,6 +62,8 @@ internal sealed class SearchCard : Grid
         }
         field.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
         field.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+        // The placeholder muted in each state (Field: the property, not the resource alone).
+        field.PlaceholderForeground = Look.Muted;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(field, model.Placeholder);
         field.TextChanged += (_, _) =>
         {

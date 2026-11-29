@@ -25,6 +25,9 @@
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
 
+  <!-- The icon and the names of each program of the app (Brand.props). -->
+  <Import Project="Brand.props" />
+
   <!-- The one switch of the proofs in the build VM (Proofs.cs): only a build with -p:FounderizerProofs=true reads their
        variables and has their stand-ins; a release build has no such switch. MSBuild also fills a property that the
        project does not set from an environment variable of that name: a build with a variable FounderizerProofs has no
@@ -75,5 +78,11 @@
     <!-- The providers' logos of the panel beside a chat, the Mac's own bytes (Assets/make_provider_logos.py). -->
     <EmbeddedResource Include="Assets/*.png" LogicalName="Founderizer.Windows.Assets.%(Filename)%(Extension)" />
     <None Remove="Assets/make_provider_logos.py" />
+    <!-- The window's icon (MainWindow: AppWindow.SetIcon), beside Founderizer.App.exe; the program's own icon is the same
+         file, in the program (ApplicationIcon). -->
+    <Content Remove="Assets/Founderizer.ico" />
+    <None Remove="Assets/Founderizer.ico" />
+    <Content Include="Assets/Founderizer.ico" Link="Founderizer.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Remove="Assets/make_app_icon.py" />
   </ItemGroup>
 </Project>

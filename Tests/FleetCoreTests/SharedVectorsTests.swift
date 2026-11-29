@@ -99,6 +99,37 @@ struct SharedVectorsTests {
             }
         }
     }
+
+    /// **A build's list of changes is read by its signed notes** (app-train-2026-11-28/DESIGN.md, (c)): the vector's
+    /// manifest checks, its notes give the address and the hash of the body, and the body gives the lines and the count
+    /// that release-host.py took (make_vectors.py checks it with the host's read_changes); and each of the vectors'
+    /// `taken_lines` is a line here and none of `refused_lines` is, as on the host. Bug: the Mac's read of the list
+    /// drifts from the file that the host takes, so no Mac shows a list; or a line counts letters or UTF-16 units, takes
+    /// a character that the host refuses (DEL, C1, a mark of the text's order, a character with no width), or refuses
+    /// the character just beside one of those ranges, which the host takes.
+    @Test func theAppsListOfChangesIsReadByItsSignedNotes() throws {
+        let v = try vector("release-manifests.json")
+        let app = try #require(v["app"] as? [String: Any])
+        let changes = try #require(app["changes"] as? [String: Any])
+        let channel = try #require(app["channel"] as? String)
+        let data = try JSONSerialization.data(withJSONObject: try #require(changes["manifest"]))
+        let manifest = try AppUpdate.check(data, keys: AppUpdate.keys(v["keys_text"] as? String), channel: channel)
+        #expect(String(decoding: AppUpdate.signedText(manifest), as: UTF8.self) == changes["signed_text"] as? String)
+        let address = try #require(AppUpdate.changesAddress(manifest, channel: channel))
+        let body = Data(try #require(changes["body"] as? String).utf8)
+        let list = try #require(AppUpdate.readChanges(body, sha256: address.sha256, manifest: manifest))
+        #expect(list.lines == changes["lines"] as? [String])
+        #expect(list.count == changes["count"] as? Int)
+        for (key, taken) in [("taken_lines", true), ("refused_lines", false)] {
+            let cases = try #require(changes[key] as? [[String: String]])
+            #expect(cases.count > 3, "\(key)")
+            for item in cases {
+                let line = try #require(item["line"])
+                let one = AppUpdateChanges(version: manifest.version, build: manifest.build, lines: [line], count: 1)
+                #expect((one != nil) == taken, "\(item["name"] ?? "")")
+            }
+        }
+    }
 }
 
 private extension Data {

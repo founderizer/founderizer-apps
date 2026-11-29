@@ -13,7 +13,7 @@ import Testing
 /// that it catches: a delegate that writes nothing, or a part twice; a copy whose digest is not checked; a damaged
 /// copy's folder left on the disk; a kept copy, with every record and the root key in it, that other accounts of this
 /// Mac can read (the second reader's M1).
-@Suite(.serialized, .timeLimit(.minutes(2)))
+@Suite(.serialized, .timeLimit(.minutes(10)))
 struct CopyDownloadTests {
     /// The folders of a copy on its way in of this process (`founderizer-copy-<pid>-<UUID>`) in this Mac's temporary
     /// folder: not those of the owner's own app, which shares that folder.

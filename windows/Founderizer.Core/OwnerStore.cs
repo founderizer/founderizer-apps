@@ -1235,6 +1235,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
                                f => f with
                                {
                                    File = sent ?? f.File, Name = sent?.Name ?? f.Name, Mime = sent?.Mime ?? f.Mime,
+                                   Place = sent is null ? f.Place : StoreState.FilePlace(hub, database),
                                    Failure = sent is null ? failure ?? f.Failure : null,
                                }));
             KeepStaged();
@@ -1319,7 +1320,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var s = State;
         Keep("staged.json", JsonSerializer.SerializeToUtf8Bytes(
-            new KeptStaged(s.Staged.ToDictionary(p => p.Key, p => p.Value.Select(f => new KeptFile(f.RequestId, f.Name, f.Mime, f.Size, f.File, f.Failure, f.AppZip)).ToList())),
+            new KeptStaged(s.Staged.ToDictionary(p => p.Key, p => p.Value.Select(f => new KeptFile(f.RequestId, f.Name, f.Mime, f.Size, f.File, f.Failure, f.AppZip, f.Place)).ToList())),
             CoreJson.Default.KeptStaged));
     }
 
@@ -1332,12 +1333,16 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// <summary>Sends the agent's draft (or <paramref name="text"/>) and the files of its composer. **Words that look
     /// like a key wait for his choice** (<see cref="KeyHold"/>): the hold is decided here, at his press, and the write
     /// carries that decision through each turn that it waits behind another write. A later state cannot decide it again:
-    /// the field empties as his Send goes, and that ends his "Keep it".</summary>
-    public Task<string?> SendMessageAsync(string agent, string? text = null)
+    /// the field empties as his Send goes, and that ends his "Keep it". A file of the composer that went up to another
+    /// hub or database goes up again to the hub of now first (<see cref="FreshFilesAsync"/>).</summary>
+    public async Task<string?> SendMessageAsync(string agent, string? text = null)
     {
         var words = text ?? State.Drafts.GetValueOrDefault(agent, "");
-        return State.HoldsKey(KeyHold.Chat(agent), words) ? NoWrite
-            : WriteAsync(words, recipient: agent, files: State.ReadyFiles("agent:" + agent));
+        if (State.HoldsKey(KeyHold.Chat(agent), words)) return null;
+        var composer = "agent:" + agent;
+        if (await FreshFilesAsync(composer) is { } waits) return waits;
+        var (files, places) = FilesWithPlaces(State, composer);
+        return await WriteAsync(words, recipient: agent, files: files, places: places);
     }
 
     /// <summary>Sends the typed answer of an open request (its draft, or <paramref name="text"/>) with its files.</summary>
@@ -1348,12 +1353,54 @@ public sealed partial class OwnerStore : IAsyncDisposable
         return State.HoldsKey(KeyHold.Answer(need), words) ? NoWrite : Answer(need, words, still: null);
     }
 
-    private Task<string?> Answer(long need, string? text, Func<StoreState, bool>? still)
+    private async Task<string?> Answer(long need, string? text, Func<StoreState, bool>? still)
     {
         var item = State.Fleet?.Needs.FirstOrDefault(n => n.Id == need);
-        if (item is null) return NoWrite;
-        return WriteAsync(text ?? State.AnswerDrafts.GetValueOrDefault(need, ""), needId: need, recipient: item.By,
-                          files: State.ReadyFiles("need:" + need), still: still);
+        if (item is null) return null;
+        var composer = "need:" + need;
+        if (await FreshFilesAsync(composer) is { } waits) return waits;
+        var (files, places) = FilesWithPlaces(State, composer);
+        return await WriteAsync(text ?? State.AnswerDrafts.GetValueOrDefault(need, ""), needId: need, recipient: item.By,
+                                files: files, places: places, still: still);
+    }
+
+    /// <summary>**A file whose number may name another file goes up again before its message** (the Mac's freshFiles
+    /// and forgetFilesOfAnotherFleet). A file's number names that file on the hub and database that gave it only
+    /// (<see cref="StagedFile.Place"/>), and a staged file stays across Use, Start again, a new database and a start of
+    /// the app; on its own hub, an upload that no message carries is deleted after an hour, and a later upload can get
+    /// its number. So each staged file of the composer that is on a hub of another place, of a place that this PC did not
+    /// keep, or that went up more than <see cref="StoreState.UploadStaysFor"/> before by the hub's clock (the reading's
+    /// time less the file's created), goes up again first to the hub of now, under its own request number (the same hub
+    /// gives its own row back while it has it), and the message names only numbers of the hub of now. The place of now
+    /// is read again before each file: a Use or a sign-out while the file before it went up ends the send there with
+    /// "Not sent. The hub connection changed.", and the files after it stay as they were, on their hub with their
+    /// numbers, so the next Send takes them up again. Null when each file is fresh on the hub of now, or when there is no
+    /// reading (the write's own rules wait for one, and its files' places hold it there: WriteAsync); else the words of
+    /// why the message does not go, and nothing goes.</summary>
+    private async Task<string?> FreshFilesAsync(string composer)
+    {
+        var s = State;
+        if (s.FilesPlace is not { } here || s.Fleet is not { } fleet) return null;
+        foreach (var file in s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty)
+        {
+            if (file.File is not { } on || s.Uploading.Contains(file.RequestId)) continue;
+            if (file.Place == here && fleet.Time - on.Created <= StoreState.UploadStaysFor) continue;
+            if (State.FilesPlace != here) return StoreState.ConnectionChanged;
+            Update(x => Change(x, composer, file.RequestId, f => f with { File = null, Place = null }));
+            KeepStaged();
+            if (await UploadAsync(composer, file.RequestId) is { } failed) return failed;
+        }
+        var now = State;
+        if (now.FilesWait(composer)) return now.FileWaitWords(composer)?.Words;
+        return now.Staged.GetValueOrDefault(composer)?.Any(f => f.Place != now.FilesPlace) == true ? StoreState.ConnectionChanged : null;
+    }
+
+    /// <summary>The numbers of a composer's files that are on a hub, in the order he picked them, and the place of each
+    /// (<see cref="StagedFile.Place"/>), which the write holds against the place that it goes to.</summary>
+    private static (IReadOnlyList<long> Files, IReadOnlyList<string?> Places) FilesWithPlaces(StoreState s, string composer)
+    {
+        var on = (s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty).Where(f => f.IsOnHub).ToList();
+        return (on.Select(f => f.Id!.Value).ToList(), on.Select(f => f.Place).ToList());
     }
 
     /// <summary>A press on one of a request's options. It is never refused: while the store cannot write, the newest
@@ -1594,7 +1641,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private async Task<string?> WriteAsync(string value, long? needId = null, string? recipient = null, int? choice = null,
                                            IReadOnlyList<long>? choices = null, IReadOnlyList<long>? files = null,
                                            OwnerCommand? command = null, string? feature = null,
-                                           Func<StoreState, bool>? still = null)
+                                           Func<StoreState, bool>? still = null, IReadOnlyList<string?>? places = null)
     {
         var ticket = Interlocked.Increment(ref writeTickets);
         lock (waitingWrites) waitingWrites.Add(ticket);
@@ -1610,6 +1657,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 {
                     first ??= (h, f.Db);
                     if (first != (h, f.Db)) return StoreState.ConnectionChanged;
+                    // A file's number names its file on the hub and database that gave it only: a write whose files went
+                    // up to another place (it waited for a reading, and the reading came from another hub) goes nowhere.
+                    if (places is not null && places.Any(p => p != StoreState.FilePlace(h, f.Db))) return StoreState.ConnectionChanged;
                 }
                 // A write whose reason to go ended while it waited for its turn goes nowhere (a quick reply: Reply).
                 if (still is not null && !still(s)) return null;
@@ -1826,14 +1876,14 @@ public sealed partial class OwnerStore : IAsyncDisposable
                     y = y with { AnswerDrafts = y.AnswerDrafts.Remove(need) };
                 y = y with
                 {
-                    Staged = Unstage(y.Staged, "need:" + need, request.Attachments),
+                    Staged = Unstage(y.Staged, "need:" + need, request),
                     AnswersTaken = y.AnswersTaken.SetItem(need, request),
                 };
             }
             else if (request.Command is null)
             {
                 if (y.Drafts.GetValueOrDefault(name, "").Trim() == request.Text) y = y with { Drafts = y.Drafts.Remove(name) };
-                y = y with { Staged = Unstage(y.Staged, "agent:" + name, request.Attachments) };
+                y = y with { Staged = Unstage(y.Staged, "agent:" + name, request) };
                 if (editedInPlace is not null && y.Chats.TryGetValue(name, out var chat))
                     y = y with { Chats = y.Chats.SetItem(name, chat with { Items = ValueList.Of(Edit(chat.Items, editedInPlace, request.Text)) }) };
                 else if (!Holds(request, y.Items(name)))
@@ -1849,10 +1899,17 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// <summary>The files that the hub took with a message leave their composer; one that he picked while the message
     /// was on its way stays for the next message.</summary>
     private static ImmutableDictionary<string, ValueList<StagedFile>> Unstage(
-        ImmutableDictionary<string, ValueList<StagedFile>> staged, string composer, IReadOnlyList<long> sent) =>
-        staged.TryGetValue(composer, out var files)
-            ? Without(staged, composer, files.Where(f => f.Id is not { } id || !sent.Contains(id)))
+        ImmutableDictionary<string, ValueList<StagedFile>> staged, string composer, PendingRequest request)
+    {
+        // A number names a file on the hub and database that gave it only: a file of another place with the same
+        // number is not the request's. A file with no kept place (kept before the field, with a request that waited
+        // in the outbox across the update) is taken by its number, as before.
+        var place = StoreState.FilePlace(request.Hub, request.Database);
+        return staged.TryGetValue(composer, out var files)
+            ? Without(staged, composer, files.Where(f => f.Id is not { } id || !request.Attachments.Contains(id)
+                                                         || f.Place is { } kept && kept != place))
             : staged;
+    }
 
     /// <summary>The bytes of the picked files that no composer holds any more.</summary>
     private void DropUnstaged(StoreState before)
@@ -2355,7 +2412,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             initial = initial with
             {
                 Staged = staged.Composers.Where(p => p.Value.Count > 0).ToImmutableDictionary(p => p.Key, p => ValueList.Of(p.Value.Select(f =>
-                    new StagedFile { RequestId = f.RequestId, Name = f.Name, Mime = f.Mime, Size = f.Size, File = f.File, Failure = f.Failure, AppZip = f.AppZip }))),
+                    new StagedFile { RequestId = f.RequestId, Name = f.Name, Mime = f.Mime, Size = f.Size, File = f.File, Failure = f.Failure, AppZip = f.AppZip, Place = f.Place }))),
             };
         if (Read("notifications.json", CoreJson.Default.KeptLedger) is { } notified)
             ledger = new NotificationLedger { Seen = new Dictionary<string, long>(notified.Seen), Warnings = notified.Warnings is null ? null : new Dictionary<string, string>(notified.Warnings) };
@@ -2514,10 +2571,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
     }
 
     /// <summary>**The store's end.** His answers that wait on their cards go first (ReleaseHeld), then each other step;
-    /// each step runs also when one before it throws. The throws come out at the end of this synchronous part, in the
-    /// caller's own step (the window's Closed, while WinUI's queue still runs, so that the throw's line is written): a
-    /// throw that waited for the chats' read came after the queue ended, and its line was lost. The wait for the chats'
-    /// read and the client's end run on the thread pool, and the returned task is theirs.</summary>
+    /// each step runs also when one before it throws. The throws come at the end of this synchronous part as a task that
+    /// is faulted at once, never as a throw of the call, so the caller (the window's first Closed handler) writes their
+    /// line before the close goes on. By our reading of the code, not measured, a throw that waited for the chats' read
+    /// could come after the process ended, and its line would then be lost. The wait for the chats' read and the client's
+    /// end run on the thread pool, detached; with no throw, the returned task is theirs.</summary>
     public ValueTask DisposeAsync()
     {
         var faults = new List<Exception>();
@@ -2550,12 +2608,20 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 try { await reading.ConfigureAwait(false); }
                 catch (Exception) { }
             }
+            // Best effort at the exit: the process can end first. A send that it cuts is not lost (the outbox saved it
+            // before it went), and loads as a request that waits, with Try again.
             client.Dispose();
         }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).Unwrap();
-        if (faults.Count == 1) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(faults[0]).Throw();
-        if (faults.Count > 1) throw new AggregateException(faults);
+        Ending = rest;
+        // The throws come as a task that is faulted at once, never from the call itself: a caller that does not wait for
+        // it (a discard) lets nothing out of its own step; the rest runs on, detached.
+        if (faults.Count == 1) return ValueTask.FromException(faults[0]);
+        if (faults.Count > 1) return ValueTask.FromException(new AggregateException(faults));
         return new ValueTask(rest);
     }
+
+    /// <summary>The dispose's own rest (the wait for the chats' read, the client's end), for a test.</summary>
+    internal Task? Ending { get; private set; }
 }
 
 /// <summary>A read that is asked for while it runs runs once more, and is never dropped (FleetCore's RunAgain): the calls
@@ -2644,6 +2710,8 @@ internal sealed record KeptStaged(Dictionary<string, List<KeptFile>> Composers);
 
 /// <summary>One staged file in staged.json. AppZip: the app made this ZIP itself (<see cref="StagedFile.AppZip"/>). A kept
 /// file with no such field reads as no ZIP of the app's own: no app made one before this field came (the PC's first ZIP
-/// of its own came with it, owner API 1.399), so no older kept file can be one.</summary>
+/// of its own came with it, owner API 1.399), so no older kept file can be one. Place: the hub and the database that gave
+/// File its number (<see cref="StagedFile.Place"/>); a kept file with no such field has no place, and goes up again
+/// before its message.</summary>
 internal sealed record KeptFile(Guid RequestId, string Name, string Mime, long Size, MessageAttachment? File, string? Failure,
-                                bool AppZip = false);
+                                bool AppZip = false, string? Place = null);

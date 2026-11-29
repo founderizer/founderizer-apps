@@ -27,6 +27,9 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
     private readonly TextBlock agentWords = Look.Words("", wrap: false);
     private readonly Button periodBox;
     private readonly Button agentBox;
+    /// <summary>The filters' row and the lanes: not drawn while the board waits for its first reading.</summary>
+    private readonly FrameworkElement filtersRow;
+    private readonly FrameworkElement lanesRow;
     private StoreState state = new();
     private ActivityPeriod chosenPeriod = ActivityPeriod.Week;
     private string? chosenAgent;
@@ -60,6 +63,7 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
         };
         SetRow(filters, 1);
         Children.Add(filters);
+        filtersRow = filters;
 
         var board = new Grid { ColumnSpacing = 24 };
         for (int i = 0; i < 3; i++)
@@ -72,6 +76,7 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
         lanes[2].Footer(ended);
         SetRow(board, 2);
         Children.Add(board);
+        lanesRow = board;
         empty.HorizontalAlignment = HorizontalAlignment.Center;
         empty.VerticalAlignment = VerticalAlignment.Top;
         empty.Margin = new Thickness(0, 66, 0, 0);
@@ -91,6 +96,11 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
         ToolTipService.SetToolTip(agentBox, board.AgentHover);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(periodBox, board.PeriodLabel);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(agentBox, board.AgentLabel);
+        // **No reading yet (a PC that no hub has added): the title alone**, as the Mac's waitingPage draws Tasks. The
+        // filters and the lanes wait for the board; drawn before it, the lanes had no titles and Ended's footer stood
+        // alone as one chevron (the owner's test PC, 28 November 2026).
+        filtersRow.Visibility = board.Waiting ? Visibility.Collapsed : Visibility.Visible;
+        lanesRow.Visibility = board.Waiting ? Visibility.Collapsed : Visibility.Visible;
         empty.Text = board.EmptyWords ?? "";
         empty.Visibility = board.EmptyWords is null ? Visibility.Collapsed : Visibility.Visible;
         for (int i = 0; i < lanes.Length && i < board.Lanes.Count; i++)

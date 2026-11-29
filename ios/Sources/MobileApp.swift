@@ -9,13 +9,25 @@ struct FleetMobileApp: App {
     /// Pings and the answer buttons on them (`PushNotifications.swift`). iOS needs the delegate before any window, so
     /// that a press on a button also works when it starts the app in the background.
     @UIApplicationDelegateAdaptor(PushDelegate.self) private var push
-    @State private var store = MobileStore()
+    @State private var store: MobileStore
+    /// The talk that "Talk to Founderizer" opened (`SiriApp.openTalk`).
+    @State private var siri = SiriTalk.shared
     @Environment(\.scenePhase) private var phase
+
+    /// **Siri's phrases run in this app** (`SiriIntents.swift`), also when iOS starts it for one with no window: the store
+    /// is theirs from the start, so that the sample answers from it and "Talk to Founderizer" opens its talk.
+    init() {
+        let store = MobileStore()
+        _store = State(initialValue: store)
+        SiriApp.keep(store)
+    }
 
     var body: some Scene {
         WindowGroup {
             // No colour scheme of its own: the phone decides, as it does for the system's own apps.
             MobileRoot(store: store)
+                // (`shown`: a talk that Siri set and that never showed is dropped at the next phrase, `SiriApp.openTalk`)
+                .fullScreenCover(item: $siri.session) { TalkPage(session: $0).onAppear { siri.shown = true } }
                 // `.inactive` is not leaving the app: the Face ID sheet, Control Centre and the app switcher
                 // all raise it. Only `.background` drops this phone's key and stops the reads.
                 .task { push.store = store; store.setForeground(phase != .background) }

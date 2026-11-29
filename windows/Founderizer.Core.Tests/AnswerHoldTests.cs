@@ -346,9 +346,10 @@ public sealed class AnswerHoldTests
         CollectionAssert.AreEqual(new long[] { 11, 12, 13 }, released);
     }
 
-    /// <summary>**The store's dispose with a held answer that throws** (the window's Closed): the throw comes out at once,
-    /// in the dispose's own call, before any wait (a throw that waited for the chats' read came after WinUI ended its
-    /// queue, and its line was lost); the other held answer still goes; and the store still ends.</summary>
+    /// <summary>**The store's dispose with a held answer that throws** (the window's Closed): its result is a task that is
+    /// faulted at once, before any wait (by our reading of the code, not measured, a throw that waited for the chats' read
+    /// could come after the process ended, and its line would then be lost), and never a throw of the call itself (a
+    /// caller that discards the task lets nothing out); the other held answer still goes; and the store still ends.</summary>
     [TestMethod]
     public async Task TheDisposeThrowsAHeldAnswersFaultAtOnceAndTheStoreStillEnds()
     {
@@ -359,14 +360,56 @@ public sealed class AnswerHoldTests
         store.SetAnswerDraft(2, "");
         store.Hold(1, CardAnswer.Option(1));
         store.ReleaseFault = need => need == 1 ? new InvalidOperationException("the first") : null;
-        Assert.ThrowsExactly<InvalidOperationException>(() => { _ = store.DisposeAsync(); }, "the throw comes out of the call itself");
-        await Task.Delay(300);
-        var kept = new Outbox(Path.Combine(folder, "outbox.json")).Load();
-        var atHub = Answers(2).Select(w => w.GetProperty("answer").GetString()).ToArray();
-        Assert.IsTrue(atHub.SequenceEqual(new[] { "Send it on Tuesday instead" }) || kept is { NeedId: 2, Text: "Send it on Tuesday instead" },
-                      $"the other answer went: the hub has it ({atHub.Length}) or the outbox keeps it ({kept?.Text})");
+        var ending = store.DisposeAsync();
+        Assert.IsTrue(ending.IsCompleted && ending.IsFaulted, "faulted at once");
+        Assert.IsInstanceOfType<InvalidOperationException>(ending.AsTask().Exception!.InnerException);
+        bool Went() =>
+            Answers(2).Select(w => w.GetProperty("answer").GetString()).SequenceEqual(new[] { "Send it on Tuesday instead" }) ||
+            new Outbox(Path.Combine(folder, "outbox.json")).Load() is { NeedId: 2, Text: "Send it on Tuesday instead" };
+        await Until(Went, "the other answer went: the hub has it or the outbox keeps it");
         var reads = hub.MobileReads;
         await store.RefreshAsync();
         Assert.AreEqual(reads, hub.MobileReads, "the store ended: it reads nothing more");
+    }
+
+    /// <summary>A Changed handler that throws during the dispose (after the store counts as disposed, its throw comes out of
+    /// the step that changed the state, here the end of an accepted task's checked outputs): the throw is the result's,
+    /// faulted at once, and each later step still runs: a press that waits for the store (its reading is no longer
+    /// current) ends, as the cancel of the press waits makes it; and the dispose's rest ends. The bug that this catches:
+    /// the later steps share the outputs' step (or follow it with no step of their own), so that its throw skips them,
+    /// and a press's wait runs on after the store ended.</summary>
+    [TestMethod]
+    public async Task AThrowOfALaterStepOfTheDisposeStopsNoOtherStep()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var store = await Store(clock);
+        hub.Tasks[8] = FourthSetTests.TaskPageJson(8, "completed", accepted: 1);
+        hub.Artifacts[8] = [("outputs/T-8/certificate.txt", "text/plain", "Certificate of the example shop\n"u8.ToArray())];
+        store.OpenTask(8);
+        await store.RefreshAsync();
+        await Until(() => store.State.TaskPages.TryGetValue(8, out var p) && p.Task.Accepted == 1, "the task's page");
+        var changes = 0;
+        store.Changed += (_, _) => Interlocked.Increment(ref changes);
+        await store.ListOutputsAsync();
+        Assert.IsTrue(store.State.Outputs is { Listed: true } && changes > 0, "a screen shows the outputs that the dispose ends");
+        clock.Advance(StoreState.CurrentFor + TimeSpan.FromSeconds(1));
+        store.Press(2, 0);
+        Assert.IsTrue(store.State.WaitingPresses.ContainsKey(2), "a press waits: the reading is no longer current");
+        var thrown = 0;
+        store.Changed += (_, _) =>
+        {
+            if (Interlocked.Exchange(ref thrown, 1) == 0) throw new NotSupportedException("a page's change");
+        };
+        var ending = store.DisposeAsync();
+        Assert.IsTrue(ending.IsCompleted && ending.IsFaulted, "faulted at once");
+        Assert.IsInstanceOfType<NotSupportedException>(ending.AsTask().Exception!.InnerException);
+        Assert.AreEqual(1, thrown, "the outputs' end threw");
+        await Until(() => !store.State.WaitingPresses.ContainsKey(2), "a later step ran: the press's wait ended");
+        Assert.IsNotNull(store.Ending, "the rest of the dispose started");
+        Assert.IsTrue(store.Ending.Wait(TimeSpan.FromSeconds(10)), "and ended");
+        Assert.IsFalse(hub.Writes.Any(w => w.Path == "/ui/needs/2"), "the press never went");
+        var reads = hub.MobileReads;
+        await store.RefreshAsync();
+        Assert.AreEqual(reads, hub.MobileReads, "the store ended");
     }
 }

@@ -83,13 +83,7 @@ internal sealed class FleetServersPage : IStepView
     /// <summary>One server: "Server" over what runs on it, each a mark of 36 over its name in a column of 64.</summary>
     private static Border Box(IReadOnlyList<ServersSketch.Part> parts, string agentName, string shown)
     {
-        var kind = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 5,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Children = { StepMarks.Server(12, Look.Muted), Look.Words(SetupViewWords.Server, 12, 16, Look.Muted, wrap: false) },
-        };
+        var kind = StepMarks.ServerKind();
         var tiles = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, HorizontalAlignment = HorizontalAlignment.Center };
         foreach (var part in parts)
         {
@@ -97,15 +91,7 @@ internal sealed class FleetServersPage : IStepView
             {
                 ServersSketch.Part.Hub => ProductMark.Hub(36),
                 ServersSketch.Part.Manager => StepLook.AgentMark(agentName, 36),
-                _ => new Ellipse
-                {
-                    Width = 36,
-                    Height = 36,
-                    Stroke = Look.Brush(Look.White(0.32)),
-                    StrokeThickness = 1.5,
-                    StrokeDashArray = new DoubleCollection { 0.1 / 1.5, 5.2 / 1.5 },
-                    StrokeDashCap = PenLineCap.Round,
-                },
+                _ => StepMarks.NextRing(36),
             };
             mark.HorizontalAlignment = HorizontalAlignment.Center;
             var words = part switch { ServersSketch.Part.Hub => SetupViewWords.Hub, ServersSketch.Part.Manager => shown, _ => SetupViewWords.Agent };

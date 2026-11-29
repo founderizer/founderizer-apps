@@ -1,0 +1,22 @@
+<Project>
+  <!--
+    The brand of each program of Founderizer for Windows: the app (Founderizer.App.exe), the launcher (Founderizer.exe),
+    and so the setup, which is the launcher with a build inside. Windows shows the icon in the taskbar, Alt+Tab, File
+    Explorer, the Start menu's entry and the list of installed apps (which take the launcher's icon), and the names in
+    Task Manager and the file's Properties. Before 28 November 2026 the programs had none: Windows' default program
+    icon, and the names "Founderizer.App" (the owner's test PC, 28 November 2026). Here, and not in
+    Directory.Build.props, because only programs take it; each copy of the sources for a build takes this folder.
+
+    The icon is the Mac's (Assets/make_app_icon.py makes it from app/AppIcon-1024.png). The company is the product's
+    name, as on the Mac, whose bundle names no company; a signed build's publisher is its certificate's.
+    Founderizer.Windows.Tests takes it too, so that a test reads the icon and the names in an assembly that this file
+    built (BrandTests): the SDK copies an assembly's resources into its program's .exe.
+  -->
+  <PropertyGroup>
+    <FounderizerIcon>$(MSBuildThisFileDirectory)Assets/Founderizer.ico</FounderizerIcon>
+    <ApplicationIcon>$(FounderizerIcon)</ApplicationIcon>
+    <Product>Founderizer</Product>
+    <Company>Founderizer</Company>
+    <AssemblyTitle>Founderizer</AssemblyTitle>
+  </PropertyGroup>
+</Project>

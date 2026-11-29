@@ -168,6 +168,11 @@ public sealed record StagedFile
     /// of the hub's, owner API 1.399): it goes up only to a hub that names `zip_files`, at its first upload and at each
     /// one after it (<see cref="OwnerStore.UploadAsync"/>), as the hub of the moment can change while it waits.</summary>
     public bool AppZip { get; init; }
+    /// <summary>The hub and the database whose number <see cref="File"/> is (<see cref="StoreState.FilePlace"/>): a
+    /// number names that file there only. Null for a file that is not on a hub, and for one that went up before this
+    /// field came, whose place this PC did not keep: such a file goes up again before its message, as one of another
+    /// place does (OwnerStore's FreshFilesAsync, the Mac's forgetFilesOfAnotherFleet).</summary>
+    public string? Place { get; init; }
 
     /// <summary>The hub's id of it, or null while it waits on this PC.</summary>
     public long? Id => File?.Id;
@@ -551,6 +556,18 @@ public sealed record StoreState
     /// <summary>The ids of the files of a composer that the hub holds, in the order he picked them.</summary>
     public IReadOnlyList<long> ReadyFiles(string composer) =>
         Staged.TryGetValue(composer, out var files) ? files.Where(f => f.IsOnHub).Select(f => f.Id!.Value).ToList() : [];
+
+    /// <summary>The most time, by the hub's clock (the reading's <c>time</c> less the file's <c>created</c>), that a
+    /// staged file's number still names its file at a send (the Mac's uploadStaysFor, 45 minutes): the hub deletes an
+    /// upload that no message carries after an hour (hub.py ATTACH_WAIT), and a later upload can get its number, so an
+    /// older file goes up again before its message (OwnerStore's FreshFilesAsync).</summary>
+    public const double UploadStaysFor = 45 * 60;
+
+    /// <summary>The place of a staged file's number: the hub and the database that gave it (<see cref="StagedFile.Place"/>).</summary>
+    public static string FilePlace(Uri hub, string database) => hub.ToString() + "\n" + database;
+
+    /// <summary>The place of the reading of now (<see cref="FilePlace"/>), or null with no reading.</summary>
+    public string? FilesPlace => Hub is { } hub && Fleet is { } fleet ? FilePlace(hub, fleet.Db) : null;
 
     /// <summary>A file of this composer is on its way up, or did not go: its message waits (filesAreWaiting).</summary>
     public bool FilesWait(string composer) => Staged.TryGetValue(composer, out var files) && files.Any(f => !f.IsOnHub);

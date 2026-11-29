@@ -1265,7 +1265,12 @@ private struct NeedAnswered: View {
             }
             if !answer.isEmpty || !files.isEmpty {
                 RowLine()
-                if answer.isEmpty {
+                // **"Your answer" only over his own words**: an AI session's or another hand's answer stands in the
+                // bubble's outline with the AI's mark, as his chat draws the same message (his "B, go ahead")
+                let look = store.answerLook(of: need)
+                if look.outlined {
+                    if !answer.isEmpty { OutlinedAnswer(words: answer, look: look) }
+                } else if answer.isEmpty {
                     Text("Your answer").font(.caption).foregroundStyle(Brand.muted)
                 } else {
                     FieldRow(title: String(l10n: "Your answer"), value: answer)
@@ -2347,12 +2352,13 @@ struct NeedTalkLines: View {
             .background {
                 if look.outlined { shape.strokeBorder(Brand.bubbleEdge, lineWidth: 1) } else { shape.fill(Brand.bubble) }
             }
-            .accessibilityElement(children: .ignore)
-            // "You: " only before his own words (`OwnerHand.Look.spoken`)
-            .accessibilityLabel(Text(verbatim: look.spoken(line.text)))
             .overlay(alignment: .bottomLeading) {
                 if let mark = look.mark { AISessionMark(runtime: mark).offset(AISessionMark.corner) }
             }
+            // one element with the mark in it, so VoiceOver reads the mark's words once: "You: " only before his own
+            // words (`OwnerHand.Look.spoken`)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: look.spoken(line.text)))
             .padding(.leading, room)
             .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -2374,6 +2380,29 @@ struct NeedTalkLines: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: "\(agentName(line.who)): \(line.text)"))
+    }
+}
+
+/// **An answer that another hand wrote for him**, on an answered card (owner feature `message_hands`): its words in the
+/// outline of his bubble, with the AI's mark at its corner, as the chat draws the same message, and one element for
+/// VoiceOver that never says "You".
+struct OutlinedAnswer: View {
+    let words: String
+    let look: OwnerHand.Look
+
+    var body: some View {
+        Text(verbatim: words)
+            .textSelection(.enabled)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Brand.bubbleEdge, lineWidth: 1))
+            .overlay(alignment: .bottomLeading) {
+                if let mark = look.mark { AISessionMark(runtime: mark).offset(AISessionMark.corner) }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(verbatim: look.spoken(words)))
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

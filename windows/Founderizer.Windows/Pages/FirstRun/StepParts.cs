@@ -365,6 +365,8 @@ internal sealed class StepField : Grid
             // as it is typed (in the build VM, "adress" became "address"); text prediction offers words and learns them.
             IsSpellCheckEnabled = false,
             IsTextPredictionEnabled = false,
+            // The placeholder muted in each state, as set 8 draws it (Field: the property, not the resource alone).
+            PlaceholderForeground = Look.Muted,
         };
         foreach (var state in new[] { "", "PointerOver", "Focused", "Disabled" })
         {
@@ -454,15 +456,16 @@ internal static class StepMarks
         };
     }
 
-    /// <summary>**A server** (the Mac's <c>server.rack</c>; set 8 draws it in Fluent's line style, as Segoe Fluent Icons
-    /// has no server): two boxes, a line and a light in each, in a square of 20, at <paramref name="side"/>.</summary>
-    public static Viewbox Server(double side, Brush? brush = null)
+    /// <summary>**A server** (the Mac's <c>server.rack</c>; set 8 draws it in Fluent's line style, as Segoe Fluent
+    /// Icons has no server): two boxes, a line and a light in each, in a square of 20, at <paramref name="side"/>, with
+    /// lines of <paramref name="weight"/> in that square.</summary>
+    public static Viewbox Server(double side, Brush? brush = null, double weight = 1)
     {
         brush ??= Look.Text;
         var canvas = new Canvas { Width = 20, Height = 20 };
         foreach (var top in new[] { 3.5, 11.0 })
         {
-            var box = new Rectangle { Width = 13, Height = 5.5, RadiusX = 1.5, RadiusY = 1.5, Stroke = brush, StrokeThickness = 1 };
+            var box = new Rectangle { Width = 13, Height = 5.5, RadiusX = 1.5, RadiusY = 1.5, Stroke = brush, StrokeThickness = weight };
             Canvas.SetLeft(box, 3.5);
             Canvas.SetTop(box, top);
             canvas.Children.Add(box);
@@ -471,7 +474,7 @@ internal static class StepMarks
         {
             Data = StepLook.Geometry("M6 6.25H10M6 13.75H10"),
             Stroke = brush,
-            StrokeThickness = 1,
+            StrokeThickness = weight,
             StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round,
         });
@@ -484,6 +487,32 @@ internal static class StepMarks
         }
         return new Viewbox { Width = side, Height = side, Child = canvas, IsHitTestVisible = false };
     }
+
+    /// <summary>**"Server" over a server's box** (the Mac's <c>ServerBoxes</c>: <c>server.rack</c> at 11 and the word
+    /// at 12, muted): the mark at 12 with lines of 1.25 in its square of 20, so that at the PC's 100 % it stands as
+    /// strong as in set 8's pictures 5 and 11 (with lines of 1 it read fainter, 28 November 2026).</summary>
+    public static StackPanel ServerKind() => new()
+    {
+        Orientation = Orientation.Horizontal,
+        Spacing = 5,
+        HorizontalAlignment = HorizontalAlignment.Center,
+        Children = { Server(12, Look.Muted, 1.25), Look.Words(SetupViewWords.Server, 12, 16, Look.Muted, wrap: false) },
+    };
+
+    /// <summary>**The place of an agent to come** in a server's box: the Mac's dotted circle of <c>ServerBoxes</c>
+    /// (FleetShapeViews: <c>ShapeMetrics.line</c>, white 32 % at 1.5, round caps, <c>dash: [0.1, 5.2]</c>), a ring of
+    /// <paramref name="side"/> in round dots, one every 5.3. WinUI counts a dash in widths of its stroke, so the Mac's
+    /// points are divided by 1.5. The PC follows the Mac's dots here, not set 8's denser ones (29 November 2026: "match
+    /// the Mac").</summary>
+    public static Ellipse NextRing(double side) => new()
+    {
+        Width = side,
+        Height = side,
+        Stroke = Look.Brush(Look.White(0.32)),
+        StrokeThickness = 1.5,
+        StrokeDashArray = new DoubleCollection { 0.1 / 1.5, 5.2 / 1.5 },
+        StrokeDashCap = PenLineCap.Round,
+    };
 
     /// <summary>**The product's chevrons as a line mark** (the Mac's <c>WayChevrons</c>: FounderizerMark's chevrons with
     /// no plate, their box from 96 to 416 of its 512, strokes of 44 and 54 there).</summary>

@@ -26,7 +26,7 @@
     <!-- FleetCore's rule of a key in a text, whose patterns KeyHoldTests holds KeyInText.cs equal to. -->
     <None Include="../../Sources/FleetCore/KeyInText.swift" Link="sources/KeyInText.swift" CopyToOutputDirectory="PreserveNewest" />
     <!-- The Swift views whose words the library gives the screens (SwiftWordsTests): their literals are the words. -->
-    <None Include="../../Sources/Founderizer/NeedRequestCard.swift;../../Sources/Founderizer/AttachmentViews.swift;../../Sources/Founderizer/FleetView.swift;../../Sources/Founderizer/AgentStatusPanel.swift;../../Sources/Founderizer/ThreadViews.swift;../../Sources/Founderizer/SecretRequestViews.swift" Link="sources/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../Sources/Founderizer/NeedRequestCard.swift;../../Sources/Founderizer/AttachmentViews.swift;../../Sources/Founderizer/FleetView.swift;../../Sources/Founderizer/AgentStatusPanel.swift;../../Sources/Founderizer/ThreadViews.swift;../../Sources/Founderizer/SecretRequestViews.swift;../../Sources/Founderizer/FleetShapeViews.swift" Link="sources/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../ios/Sources/AgentPage.swift;../../ios/Sources/ChatPage.swift" Link="sources/ios/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- The providers' logos that the window reads an AI session's glyph from (OwnerHandTests), and the Mac's string
          catalog that holds the Spanish of the mark's words. -->
@@ -35,8 +35,10 @@
     <!-- The window's own source and project, whose rules WindowRulesTests and OwnerHandTests read: WinUI, which it calls,
          loads in no test. -->
     <None Include="../Founderizer.Windows/**/*.cs;../Founderizer.Windows/**/*.xaml;../Founderizer.Windows/Founderizer.Windows.csproj" Exclude="../Founderizer.Windows/bin/**;../Founderizer.Windows/obj/**" Link="sources/windows/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <!-- The launcher's source: WindowRulesTests holds the starts of a program in it and in the window's. -->
-    <None Include="../Founderizer.Launcher/**/*.cs" Exclude="../Founderizer.Launcher/bin/**;../Founderizer.Launcher/obj/**" Link="sources/launcher/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The launcher's source: WindowRulesTests holds the starts of a program in it and in the window's, and that it takes
+         the programs' brand (Founderizer.Windows/Brand.props), as the window's project does. -->
+    <None Include="../Founderizer.Launcher/**/*.cs;../Founderizer.Launcher/Founderizer.Launcher.csproj" Exclude="../Founderizer.Launcher/bin/**;../Founderizer.Launcher/obj/**" Link="sources/launcher/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Founderizer.Windows/Brand.props" Link="sources/windows/Brand.props" CopyToOutputDirectory="PreserveNewest" />
     <!-- The install's source (the launcher's and the window's library): WindowRulesTests holds that no program of the app
          turns on a crash dump. -->
     <None Include="../Founderizer.Install/**/*.cs;../Founderizer.Install/Founderizer.Install.csproj" Exclude="../Founderizer.Install/bin/**;../Founderizer.Install/obj/**" Link="sources/install/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

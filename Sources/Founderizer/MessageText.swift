@@ -535,8 +535,9 @@ struct OwnerBubble: View {
     var theirs = false
     /// **Whose hand sent these words** (owner feature `message_hands`, `OwnerHand`): words that another hand sent for
     /// him stand in the bubble's outline, still at the right, and an AI session's have its mark in the bubble's lower
-    /// left corner, where a chat app's mark goes (`AISessionMark`; the owner's "B, go ahead" of 24 November 2026).
-    var hand: OwnerHand.Look = .his
+    /// left corner, where a chat app's mark goes (`AISessionMark`; the owner's "B, go ahead" of 24 November 2026). No
+    /// default: a new bubble that left it out would draw an AI session's words as his own.
+    let hand: OwnerHand.Look
     /// The names that his words draw as badges, in an agent's chat (`MessageText.chatNames`).
     var names: ChatNames? = nil
     /// What stands over his words, 6 points over them, inside the bubble and above its fold: the badge of the task or

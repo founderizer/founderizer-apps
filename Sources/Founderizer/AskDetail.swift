@@ -123,7 +123,8 @@ struct AskDetail: View {
                 Text(failure).font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
             }
             if let going, !going.text.isEmpty {
-                OwnerBubble(text: going.text, beside: AnyView(stamp(going.created)))
+                // his own words from this Mac, on their way
+                OwnerBubble(text: going.text, beside: AnyView(stamp(going.created)), hand: .his)
             }
         }
         .padding(.top, 10).padding(.bottom, 14)
@@ -142,7 +143,12 @@ struct AskDetail: View {
                 if message.replaces_request_id != nil {
                     Text("Correction").font(ChatStyle.detail).foregroundStyle(FleetStyle.muted)
                 }
-                if !message.text.isEmpty { OwnerBubble(text: message.text, beside: AnyView(stamp(message.created))) }
+                // the look of its hand (`OwnerHand`): the card shows his own words only (`AskCard.Message.isHis`), so
+                // this is his filled bubble, and a hand that is not his would stand in the outline
+                if !message.text.isEmpty {
+                    OwnerBubble(text: message.text, beside: AnyView(stamp(message.created)),
+                                hand: OwnerHand.look(features: store.state?.ui_features, hand: message.hand, runtime: nil))
+                }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         case .reply(let report):

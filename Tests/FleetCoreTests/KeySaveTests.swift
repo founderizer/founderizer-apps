@@ -149,10 +149,10 @@ struct KeySaveTests {
             "id": 7, "by": "vps", "title": "Enter the API key OTHER_KEY for api.example.com", "why": "", "todo": "", "raised": 20,
             "answer": NSNull(), "answered": NSNull(), "kind": "secret", "secret": ["kind": "api_key"],
         ]))
-        let both = ChatList.line("vps", entries: [try answer(to: 4)], whole: true, needs: [saved, waiting], tasks: [])
+        let both = ChatList.line("vps", entries: [try answer(to: 4)], whole: true, needs: [saved, waiting], tasks: [], features: nil)
         #expect(both?.request?.id == 7 && both?.isSavedKey == false && both?.words == waiting.title)
-        let alone = ChatList.line("vps", entries: [try answer(to: 4)], whole: true, needs: [saved], tasks: [])
+        let alone = ChatList.line("vps", entries: [try answer(to: 4)], whole: true, needs: [saved], tasks: [], features: nil)
         #expect(alone?.request == nil && alone?.isSavedKey == true)
-        #expect(ChatList.line("vps", entries: [], whole: true, needs: [saved], tasks: []) == nil)
+        #expect(ChatList.line("vps", entries: [], whole: true, needs: [saved], tasks: [], features: nil) == nil)
     }
 }

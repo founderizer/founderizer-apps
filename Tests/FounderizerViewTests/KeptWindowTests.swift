@@ -38,41 +38,50 @@ struct KeptWindowTests {
         #expect(KeptWindow.restored(file) == nil)
     }
 
-    @Test @MainActor func aPlainWindowUpgradesAndTheFinalSaveRestoresTheNewestReading() throws {
-        func window(_ db: String) throws -> Data {
-            let fields: [String: Any] = [
-                "schema_version": 1, "db": db, "time": 100, "agents": [], "tasks": [],
-                "holds": [], "outcomes": [], "notes": [], "needs": [], "permissions": [], "messages": [], "reports": [],
-            ]
-            // JSON permits trailing whitespace. Make the first periodic save take longer than the final one.
-            return try JSONSerialization.data(withJSONObject: fields)
-                + Data(repeating: 32, count: db == "periodic" ? 4 * 1024 * 1024 : 4096)
+    /// It makes its store and writes the test's defaults inside a body of its own (`ViewHost.onMainLoop`): outside one,
+    /// they would change under another test's body, which waits in `turn`.
+    @Test func aPlainWindowUpgradesAndTheFinalSaveRestoresTheNewestReading() async throws {
+        struct Seen: Sendable { let first: String?, smaller: Bool, restored: Bool, final: String? }
+        let (seen, _) = try await ViewHost.onMainLoop { () -> Seen in
+            func window(_ db: String) throws -> Data {
+                let fields: [String: Any] = [
+                    "schema_version": 1, "db": db, "time": 100, "agents": [], "tasks": [], "holds": [],
+                    "outcomes": [], "notes": [], "needs": [], "permissions": [], "messages": [], "reports": [],
+                ]
+                // JSON permits trailing whitespace. Make the first periodic save take longer than the final one.
+                return try JSONSerialization.data(withJSONObject: fields)
+                    + Data(repeating: 32, count: db == "periodic" ? 4 * 1024 * 1024 : 4096)
+            }
+            let plain = try window("plain")
+            _ = ViewHost.store(try HubState.decode(plain))
+            let folder = AppFolders.support.appendingPathComponent("Founderizer")
+            guard folder.path.hasPrefix(FileManager.default.temporaryDirectory.path) else {
+                throw ViewHost.Missing(description: "Expected the test folder")
+            }
+            let hub = URL(string: "http://snapshot-\(UUID().uuidString).example.invalid:9")!
+            let file = try #require(StartAgain.readingFiles(of: hub, in: folder).first)
+            let defaults = AppDefaults.store, previous = defaults.string(forKey: "hubAddress")
+            defaults.set(hub.absoluteString, forKey: "hubAddress")
+            defer {
+                defaults.set(previous, forKey: "hubAddress")
+                try? FileManager.default.removeItem(at: file)
+            }
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try plain.write(to: file)
+            let store = FleetStore()
+            let first = store.state?.db
+            store.keepReading(try window("periodic"))
+            let newest = try window("final")
+            store.keepReading(newest)
+            store.writeReading(now: true)
+            let saved = try Data(contentsOf: file)
+            let restored = KeptWindow.restored(saved) == newest
+            let final = FleetStore().state?.db
+            return Seen(first: first, smaller: saved.count < newest.count, restored: restored, final: final)
         }
-        let plain = try window("plain")
-        _ = ViewHost.store(try HubState.decode(plain))
-        let folder = AppFolders.support.appendingPathComponent("Founderizer")
-        guard folder.path.hasPrefix(FileManager.default.temporaryDirectory.path) else {
-            throw ViewHost.Missing(description: "Expected the test folder")
-        }
-        let hub = URL(string: "http://snapshot-\(UUID().uuidString).example.invalid:9")!
-        let file = try #require(StartAgain.readingFiles(of: hub, in: folder).first)
-        let defaults = AppDefaults.store, previous = defaults.string(forKey: "hubAddress")
-        defaults.set(hub.absoluteString, forKey: "hubAddress")
-        defer {
-            defaults.set(previous, forKey: "hubAddress")
-            try? FileManager.default.removeItem(at: file)
-        }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try plain.write(to: file)
-        let store = FleetStore()
-        #expect(store.state?.db == "plain")
-        store.keepReading(try window("periodic"))
-        let newest = try window("final")
-        store.keepReading(newest)
-        store.writeReading(now: true)
-        let saved = try Data(contentsOf: file)
-        #expect(saved.count < newest.count)
-        #expect(KeptWindow.restored(saved) == newest)
-        #expect(FleetStore().state?.db == "final")
+        #expect(seen.first == "plain")
+        #expect(seen.smaller)
+        #expect(seen.restored)
+        #expect(seen.final == "final")
     }
 }

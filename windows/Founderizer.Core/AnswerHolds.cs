@@ -275,7 +275,10 @@ public sealed partial class OwnerStore
     /// <summary>**At the app's end every answer that waits goes at once** (the Mac's releaseAll at a quit): each takes its
     /// path now, in this call, so one that the store can write now is in the outbox before the store ends, and the next
     /// start has it there. One that cannot go in this run (another write on its way, or a reading that is not current)
-    /// goes nowhere, and its request stays open on the hub, as a press that waits for the store does at the app's end.</summary>
+    /// goes nowhere, and its request stays open on the hub, as a press that waits for the store does at the app's end.
+    /// So does one whose file must go up again first (of another hub or database, or older than
+    /// <see cref="StoreState.UploadStaysFor"/>: OwnerStore's FreshFilesAsync): it waits for that upload, the store ends
+    /// meanwhile, and the answer does not reach the outbox; its words stay in its draft.</summary>
     private void ReleaseHeld() => ReleaseEach(State.HeldAnswers.Keys.ToList(), need =>
     {
         if (ReleaseFault?.Invoke(need) is { } fault) throw fault;

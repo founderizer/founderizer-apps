@@ -9,6 +9,10 @@ import Foundation
 /// (`pushed`) answers nothing, and neither does one before his message or one that names another. Nothing while the
 /// chat's read has not brought his message yet. A turn that ended with no report at all is over.
 enum TalkReplies {
+    /// **The agent's newest reply in its chat**: the words of its last report, which the talk reads again and Siri reads
+    /// for "Read Founderizer" (`SiriHub.replies`).
+    static func last(in items: [MobileChatItem]) -> String? { items.last { $0.kind == .report }?.text }
+
     static func reply(to request: UUID, in items: [MobileChatItem], turnEndedAfter: Double?) -> TalkReply {
         let id = request.uuidString
         guard let mine = items.last(where: { $0.kind == .message && $0.key.caseInsensitiveCompare(id) == .orderedSame })
@@ -24,17 +28,23 @@ enum TalkReplies {
     }
 }
 
+extension TalkTask {
+    /// **The open tasks of a reading, as a talk and Siri name them**: each one that has not ended, and whether its
+    /// agent works on it now.
+    static func open(_ heads: [MobileTaskHead]) -> [TalkTask] {
+        heads.filter { !$0.isTerminal }.map {
+            TalkTask(id: $0.id, title: $0.title, agent: $0.owner, works: $0.state == "working" && $0.works != false)
+        }
+    }
+}
+
 /// **The fleet of a talk is the store**: its reading, and its writes through the Outbox (`MobileStore.talkWrite`).
 extension MobileStore: TalkFleet {
     var talkNeeds: [OwnerNeed] { openNeeds }
     var talkOwnerTasks: [(title: String, words: String)] { ownerTasks.map { ($0.title, $0.words) } }
-    var talkTasks: [TalkTask] {
-        openTasks.filter { !$0.isTerminal }.map {
-            TalkTask(id: $0.id, title: $0.title, agent: $0.owner, works: $0.state == "working" && $0.works != false)
-        }
-    }
+    var talkTasks: [TalkTask] { TalkTask.open(openTasks) }
 
-    func lastReply(of agent: String) -> String? { items(for: agent).last { $0.kind == .report }?.text }
+    func lastReply(of agent: String) -> String? { TalkReplies.last(in: items(for: agent)) }
 
     /// The reply in the agent's chat; and **a wait that is not the agent's work ends the wait in the chat's own words**:
     /// its usage limit, or a server that does not answer (`ChatWaiting`).

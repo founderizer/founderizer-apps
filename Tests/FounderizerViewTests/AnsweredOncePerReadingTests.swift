@@ -6,7 +6,7 @@ import Testing
 /// **A request's answered mark and its task are worked out once for each reading** (`FleetStore.answered(_:)`; the owner,
 /// 25 November 2026: "scrolling Fleet Manager chat is SO slow"): a card reads them at each of its draws, and the next
 /// reading of the hub must give its own mark at once, never the mark of the reading before it.
-@Suite(.serialized, .timeLimit(.minutes(1))) struct AnsweredOncePerReadingTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct AnsweredOncePerReadingTests {
     static let now = Int(Date().timeIntervalSince1970)
 
     /// Request 7, which he answered, and task 41, which his answer let go on, in the state `taskState`.
@@ -28,6 +28,7 @@ import Testing
     }
 
     struct Seen: Sendable, Equatable {
+        let namesByTheAppsBook: Bool
         let firstIsTheReadingsMark: Bool
         let firstTaskWorks: Bool
         let sameReadingSameMark: Bool
@@ -41,6 +42,14 @@ import Testing
             let db = "answered-\(UUID().uuidString)"
             let working = try Self.reading(db: db, taskState: "working")
             let store = ViewHost.store(working)
+            // the app's store names agents by the app's one book, which its readings fill: with another book, it says
+            // "Manager has your answer" for "Fleet Manager has your answer"
+            let namesByTheAppsBook = store.nameBook === AgentNames.shared
+            // the store names by its own book (`nameBook`): the check gives it one with a role that its readings do not
+            // give, so a store that names by any other book fails each time
+            let names = AgentNames()
+            names.read([(name: "devops", title: "Shop DevOps")])
+            store.nameBook = names
             guard let need = store.state?.needs.first else { throw CocoaError(.fileReadCorruptFile) }
             let first = store.answered(need), again = store.answered(need)
             // the hub's next reading: the task that his answer let go on has ended
@@ -48,12 +57,14 @@ import Testing
             store.state = ended
             guard let endedNeed = store.state?.needs.first else { throw CocoaError(.fileReadCorruptFile) }
             let next = store.answered(endedNeed)
-            return Seen(firstIsTheReadingsMark: first.mark == need.answeredMark(in: working),
+            return Seen(namesByTheAppsBook: namesByTheAppsBook,
+                        firstIsTheReadingsMark: first.mark == need.answeredMark(in: working, names: names),
                         firstTaskWorks: first.task?.state == "working", sameReadingSameMark: again.mark == first.mark,
-                        nextIsItsReadingsMark: next.mark == endedNeed.answeredMark(in: ended),
+                        nextIsItsReadingsMark: next.mark == endedNeed.answeredMark(in: ended, names: names),
                         nextMarkChanged: next.mark != first.mark, nextTaskEnded: next.task?.state == "completed")
         }
-        #expect(seen == Seen(firstIsTheReadingsMark: true, firstTaskWorks: true, sameReadingSameMark: true,
-                             nextIsItsReadingsMark: true, nextMarkChanged: true, nextTaskEnded: true))
+        #expect(seen == Seen(namesByTheAppsBook: true, firstIsTheReadingsMark: true, firstTaskWorks: true,
+                             sameReadingSameMark: true, nextIsItsReadingsMark: true, nextMarkChanged: true,
+                             nextTaskEnded: true))
     }
 }

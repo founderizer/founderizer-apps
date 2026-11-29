@@ -54,6 +54,118 @@ public sealed class WindowRulesTests
                             Method(Source(file), head), file);
     }
 
+    /// <summary>**Each program of a build takes the brand** (Founderizer.Windows/Brand.props: the product's icon, and
+    /// "Founderizer" as its product, description and company), and sets none of it over the props: the window's project
+    /// and the launcher's, whose program the setup, the Start menu's entry and the list of installed apps show.
+    /// BrandTests reads the brand in an assembly that the props built; this holds that these two take the same props. The
+    /// window shows the same icon (<c>AppWindow.SetIcon</c>, from the file that its project puts beside the program).
+    /// The bugs that this catches: a program that drops the props, or names an icon or a product of its own, and shows
+    /// Windows' default icon or "Founderizer.App" again (the owner's test PC, 28 November 2026); a window that shows
+    /// another icon.</summary>
+    [TestMethod]
+    public void EachProgramTakesTheBrandAndTheWindowShowsItsIcon()
+    {
+        var props = File.ReadAllText(Path.Combine(Root, "Brand.props"));
+        Assert.Contains("<ApplicationIcon>$(FounderizerIcon)</ApplicationIcon>", props);
+        Assert.Contains("<FounderizerIcon>$(MSBuildThisFileDirectory)Assets/Founderizer.ico</FounderizerIcon>", props);
+        foreach (var name in new[] { "Product", "Company", "AssemblyTitle" }) Assert.Contains($"<{name}>Founderizer</{name}>", props, name);
+        foreach (var (project, import) in new[] { (Path.Combine(Root, "Founderizer.Windows.csproj"), "Brand.props"),
+                                                  (Path.Combine(AppContext.BaseDirectory, "sources", "launcher", "Founderizer.Launcher.csproj"), "../Founderizer.Windows/Brand.props") })
+        {
+            var text = File.ReadAllText(project);
+            Assert.Contains($"<Import Project=\"{import}\" />", text, project);
+            foreach (var own in new[] { "<ApplicationIcon", "<Win32Resource", "<Product>", "<Company>", "<AssemblyTitle>", "<FileDescription" })
+                Assert.DoesNotContain(own, text, project);
+        }
+        var content = File.ReadAllText(Path.Combine(Root, "Founderizer.Windows.csproj")).Split('\n').Single(l => l.Contains("<Content Include=\"Assets/Founderizer.ico\"", StringComparison.Ordinal));
+        foreach (var part in new[] { "Link=\"Founderizer.ico\"", "CopyToPublishDirectory=\"PreserveNewest\"" }) Assert.Contains(part, content);
+        var window = Source("MainWindow.xaml.cs");
+        Assert.Contains("ShowIcon();", Method(window, "public MainWindow("));
+        var icon = Method(window, "private void ShowIcon(");
+        Assert.Contains("System.IO.Path.Combine(AppContext.BaseDirectory, \"Founderizer.ico\")", icon);
+        Assert.Contains("AppWindow.SetIcon(icon);", icon);
+    }
+
+    /// <summary>**A field's placeholder stands in its look's colour**, muted (white at 40 % for Add this PC's code), as
+    /// the pictures draw it, never in WinUI's own near white, which reads as typed words. WinUI's TextBox takes that
+    /// colour from its <c>PlaceholderForeground</c>, and from its theme resource only while the property is empty; a
+    /// resource of the box alone did not take (measured on 28 November 2026: the code's "XXXX-XXXX" and Settings'
+    /// address at #D0D0D0, where set 1 draws #8A8A8A). A PasswordBox (the VPS page's password and passphrase) has no such
+    /// property: its template reads the resource of each state. The bugs that this catches: a text box whose placeholder
+    /// colour is a resource only, and a password box with no resource of it.</summary>
+    [TestMethod]
+    public void AFieldsPlaceholderHasItsColourOnTheBox()
+    {
+        var boxes = 0;
+        foreach (var file in Directory.EnumerateFiles(Root, "*.cs", SearchOption.AllDirectories))
+        {
+            var text = File.ReadAllText(file);
+            if (!text.Contains("PlaceholderText", StringComparison.Ordinal)) continue;
+            // A TextBox, or a box of a class of its own over TextBox (the first run's PlainTextBox): the property.
+            if (System.Text.RegularExpressions.Regex.IsMatch(text, @"new\s+\w*TextBox\b"))
+            {
+                boxes++;
+                Assert.Contains("PlaceholderForeground =", text, Path.GetRelativePath(Root, file));
+            }
+            // A PasswordBox has no such property in WinUI 3, and its template reads the theme resource itself: the
+            // resource of each state (measured on the lane, 29 November 2026).
+            if (System.Text.RegularExpressions.Regex.IsMatch(text, @"new\s+\w*PasswordBox\b"))
+            {
+                boxes++;
+                Assert.Contains("Resources[\"TextControlPlaceholderForeground\" + state] = Look.Muted;", text, Path.GetRelativePath(Root, file));
+            }
+        }
+        Assert.IsGreaterThanOrEqualTo(4, boxes, "the boxes with a placeholder: Field, SearchCard, the first run's StepField and SecretField");
+    }
+
+    /// <summary>**The dots of a server's box are the Mac's** (FleetShapeViews: <c>ShapeMetrics.line</c> and its width, round
+    /// caps, the ring of <c>.next</c> with <c>dash: [0.1, 5.2]</c> and the dotted edge of a box with
+    /// <c>ShapeMetrics.dots</c>), in WinUI's units: a dash counts in widths of the stroke, so each of the Mac's points is
+    /// divided by the width. The PC's rule is "match the Mac" (29 November 2026), and one box shows one spacing. The bugs
+    /// that this catches: a ring or an edge whose dots drift from the Mac's, as the PC's did toward set 8's denser
+    /// dots.</summary>
+    [TestMethod]
+    public void TheServersBoxesHaveTheMacsDots()
+    {
+        var mac = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "FleetShapeViews.swift"));
+        var line = System.Text.RegularExpressions.Regex.Match(mac, @"static let line = Color\.white\.opacity\(([0-9.]+)\), lineWidth: CGFloat = ([0-9.]+)");
+        var dots = System.Text.RegularExpressions.Regex.Match(mac, @"static let dots: \[CGFloat\] = \[([0-9.]+), ([0-9.]+)\]");
+        var ring = System.Text.RegularExpressions.Regex.Match(mac, @"case \.next:\s*Circle\(\)\.strokeBorder\(ShapeMetrics\.line, style: StrokeStyle\(lineWidth: ShapeMetrics\.lineWidth, lineCap: \.round, dash: \[([0-9.]+), ([0-9.]+)\]\)\)");
+        Assert.IsTrue(line.Success && dots.Success && ring.Success, "the Mac's dots are not where this test reads them");
+        Assert.Contains("style: StrokeStyle(lineWidth: ShapeMetrics.lineWidth, lineCap: .round, dash: ShapeMetrics.dots)", mac, "the Mac's dotted edge");
+        var (alpha, width) = (line.Groups[1].Value, line.Groups[2].Value);
+        foreach (var (what, mark, on, off) in new[]
+        {
+            ("the ring", Method(Source("Pages/FirstRun/StepParts.cs"), "public static Ellipse NextRing("), ring.Groups[1].Value, ring.Groups[2].Value),
+            ("the box's edge", Method(Source("Pages/FirstRun/SetupParts.cs"), "private static Grid Box("), dots.Groups[1].Value, dots.Groups[2].Value),
+        })
+        {
+            Assert.Contains($"Stroke = Look.Brush(Look.White({alpha}))", mark, what);
+            Assert.Contains($"StrokeThickness = {width},", mark, what);
+            Assert.Contains($"StrokeDashArray = new DoubleCollection {{ {on} / {width}, {off} / {width} }},", mark, what);
+            Assert.Contains("StrokeDashCap = PenLineCap.Round,", mark, what);
+        }
+    }
+
+    /// <summary>**Each field of a provider's token has its provider's guide under it** (the Mac's <c>GuideLink</c> under the
+    /// hub's provider's token and under the manager's own provider's token, on its page and on the build page): in each
+    /// file, one <c>SetupParts.Guide</c> for each field that sends a token. The bug that this catches: a token field
+    /// with no guide, as the build page's had until 29 November 2026.</summary>
+    [TestMethod]
+    public void EachTokenFieldHasItsProvidersGuide()
+    {
+        var fields = 0;
+        foreach (var file in Directory.EnumerateFiles(Root, "*.cs", SearchOption.AllDirectories))
+        {
+            var text = File.ReadAllText(file);
+            var sends = System.Text.RegularExpressions.Regex.Count(text, @"new PasteField\([^;]*Send(Managers)?TokenAsync");
+            if (sends == 0) continue;
+            fields += sends;
+            Assert.AreEqual(sends, System.Text.RegularExpressions.Regex.Count(text, @"SetupParts\.Guide\("), Path.GetRelativePath(Root, file));
+        }
+        Assert.IsGreaterThanOrEqualTo(2, fields, "the token fields: the token page's and the build page's");
+    }
+
     /// <summary>A chat's file goes to the shell only through its marked copy (<c>Fleet/ChatFileCopy.cs</c>), which opens
     /// an inert kind in its own app and shows each other kind selected in File Explorer. The starts of a program in the
     /// window and in the launcher are these, counted in each file, and each other start is not of a chat's file: the
@@ -164,9 +276,12 @@ public sealed class WindowRulesTests
 
     /// <summary>**The wiring of the app's end** (PC piece E1): the app's module initializer makes its start (the exclusion,
     /// the flag of no heap and the handlers) before Main; App installs the UI thread's context and gives the context and
-    /// the queue's wrapper the exit at the queue's shutdown and at the window's close; the launcher and the setup start
-    /// through the same start. The bug that this catches: one of these lines goes, and its part stops with no test to
-    /// say so (the parts' own tests run with stand-ins).</summary>
+    /// the queue's wrapper the exit at the queue's shutdown and at the window's close; the window's first Closed handler
+    /// begins the exit, then calls the store's dispose, then gives its task to DisposeEnd.Ended (exact statements, in this
+    /// order); the launcher and the setup start through the same start. The bugs that this catches: one of these lines
+    /// goes or changes (a dispose's throw that only the proofs' note keeps, a task that nobody reads, an exit that begins
+    /// after the dispose or in a later handler of the close), and its part stops with no test to say so (the parts' own
+    /// tests run with stand-ins).</summary>
     [TestMethod]
     public void TheAppsStartAndExitAreWired()
     {
@@ -174,12 +289,23 @@ public sealed class WindowRulesTests
         foreach (var line in new[] { "[ModuleInitializer]\n    internal static void BeforeAnything() => CrashReports.Begin(\"app\");",
                                      "SynchronizationContext.SetSynchronizationContext(context);",
                                      "queue.ShutdownStarting += (_, _) => { context.BeginExit(); QueueGuard.BeginExit(); };",
-                                     "window.Closed += (_, _) => { context.BeginExit(); QueueGuard.BeginExit(); };",
+                                     "window = new MainWindow(source, History.Asked(arguments), () => { context.BeginExit(); QueueGuard.BeginExit(); }, disposeFailed);",
                                      "QueueGuard.Fault = end;",
+                                     "disposeFailed = e => CrashReports.Dropped(\"app\", \"the store's dispose\", e, (who, line) => InstallFolder.ForUser().Log(who, line));",
                                      "Action<Exception> dropped = e => CrashReports.Dropped(\"app\", \"a continuation\", e, (who, line) => InstallFolder.ForUser().Log(who, line));",
                                      "QueueGuard.Dropped = e => CrashReports.Dropped(\"app\", \"a callback of the queue\", e, (who, line) => InstallFolder.ForUser().Log(who, line));",
                                      "context = new ExitSafeContext(work => queue.TryEnqueue(() => work()), Note, end, dropped);" })
             Assert.Contains(line, app);
+        // The window's first Closed handler starts the exit, before any other handler of the close: its statements, each
+        // a whole line, in this order.
+        var window = Source("MainWindow.xaml.cs");
+        var first = window.IndexOf("Closed += ", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, first);
+        var handler = window[first..window.IndexOf("        };", first, StringComparison.Ordinal)].Split('\n').Select(l => l.Trim()).ToList();
+        var steps = new[] { "beginExit();", "ending = source.DisposeAsync();", "_ = DisposeEnd.Ended(ending, disposeFailed);" }
+            .Select(step => handler.IndexOf(step)).ToArray();
+        Assert.IsTrue(steps[0] >= 0 && steps[0] < steps[1] && steps[1] < steps[2],
+                      $"the first Closed handler begins the exit, then disposes, then reads the dispose's task: lines {string.Join(", ", steps)}");
         var launcher = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "launcher", "Program.cs")).Replace("\r\n", "\n");
         Assert.Contains("private static int Main(string[] args) =>\n        CrashReports.First(", launcher);
         Assert.Contains("CrashReports.RemoveAll(CrashReports.Windows, folder);", launcher);

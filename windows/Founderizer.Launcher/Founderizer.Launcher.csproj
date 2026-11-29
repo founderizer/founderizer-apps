@@ -26,6 +26,10 @@
     <EventSourceSupport>false</EventSourceSupport>
   </PropertyGroup>
 
+  <!-- The icon and the names of each program of the app (../Founderizer.Windows/Brand.props): the Start menu's entry, the list of
+       installed apps and the setup take the launcher's. -->
+  <Import Project="../Founderizer.Windows/Brand.props" />
+
   <ItemGroup>
     <ProjectReference Include="../Founderizer.Install/Founderizer.Install.csproj" />
   </ItemGroup>

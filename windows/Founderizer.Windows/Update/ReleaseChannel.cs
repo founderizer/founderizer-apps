@@ -14,15 +14,17 @@ namespace Founderizer.Windows.Update;
 
 /// <summary>The channel that this build reads, the keys that it trusts and its clock (windows-app-release-design.md,
 /// sections 2 and 6, and the Mac's AppUpdatePolicy). A release build reads our channel and trusts only the lines of
-/// <c>release-key.pub</c>, and those of <c>early-key.pub</c> as well for a fleet that takes releases early (the PC
-/// cannot know that yet: the hub gives the PC no such setting). A build with the proofs' switch takes a test channel,
-/// the certificate of its HTTPS server, its key and a shorter clock from the proofs' variables; a release build holds
-/// none of them, not even their names.</summary>
+/// <c>release-key.pub</c>, and the Mac's early key, the first key line of <c>early-key.pub</c>, as well for a fleet
+/// that takes releases early (the second key line, the release server's key, signs no build; the PC cannot know that
+/// yet: the hub gives the PC no such setting). A build with the proofs' switch takes a test channel, the certificate
+/// of its HTTPS server, its key and a shorter clock from the proofs' variables; a release build holds none of them,
+/// not even their names.</summary>
 internal static class ReleaseChannel
 {
     /// <summary>The lines of release-key.pub (the Mac's shipped keys, app/Sources/FleetCore/AppUpdate.swift).</summary>
     public const string ShippedKeys = "8Gc80zgZcWqA7nX3+lChW09v2cOSi0lfjf4OzFiY2Ao=\npQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY=\n";
-    /// <summary>The line of early-key.pub.</summary>
+    /// <summary>The first key line of early-key.pub, the Mac's early key (the second key line, the release server's
+    /// key, signs no build).</summary>
     public const string EarlyKeys = "VxNkV9MNGrcPp62dGE9/mQjXsfgq7WAfWfnNzWSGZe4=\n";
 
     public static string Channel => TestChannel ?? WindowsUpdate.DefaultChannel;

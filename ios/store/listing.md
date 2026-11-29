@@ -135,3 +135,13 @@ try it: tap See a sample fleet, open a chat, tap the button at the top right, an
 iOS 26. At the first press the phone may not hold Apple's speech model for the language yet: it starts its download,
 the talk says that this iPhone cannot make the words, and a later press works. The talk's microphone and speech
 recognition are used only while it runs, and so is the background audio.
+
+Siri: the app has seven Siri phrases (App Shortcuts, no Siri entitlement), in English and Spanish: "What needs me in
+Founderizer?", "Answer Founderizer", "Message an agent in Founderizer", "New work in Founderizer", "What is running in
+Founderizer?", "Read Founderizer" and "Talk to Founderizer". Each one runs in the app, and on a locked iPhone iOS asks
+for Face ID or the passcode of this iPhone first. A message, new work and an answer are read back and go only after a
+yes; a request for a key, a sign-in, access or money is named and left for the screen. To try it: tap See a sample
+fleet, then say "Hey Siri, what needs me in Founderizer?" while the sample shows: Siri shows one line for each of the
+sample's two requests and says "2 things need you. To answer one, say “Answer Founderizer”." (with no screen, as on
+AirPods, it reads each request). "Answer Founderizer" asks for the answer, reads it back with the request's title, and
+after a yes says "Not sent: This is a sample.", as every write there.

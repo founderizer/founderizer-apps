@@ -39,28 +39,32 @@ struct ChatListTests {
         #expect(ChatList.order(hub, pinned: ["gone", "worker4"]) == ["worker4", "manager", "vps", "studio"])
     }
 
-    /// "You: " stands only before his own words (owner feature `message_hands`): the bugs are an AI session's, a
-    /// connected app's or a later hand's words that read as his on the row, his own that lose it, a hub without the
-    /// feature that changes the row, and a row's line that does not pass the hub's features on.
+    /// "You: " stands only before his own words, and another hand's words have that hand's words before them (owner
+    /// feature `message_hands`; the validator's S1 of 26 November 2026): the bugs are an AI session's, a connected app's
+    /// or a later hand's words that read as his on the row, or with nothing before them as the agent's own; his own that
+    /// lose "You: "; a hub without the feature that changes the row; and a row's line that does not pass the features on.
     @Test func theLineIsTheLastMessageAndHisOwnSaysSo() throws {
-        #expect(ChatList.preview("vps", last: try report("The page is live."), tasks: []) == "The page is live.")
-        #expect(ChatList.preview("vps", last: try message("Is it live?"), tasks: []) == "You: Is it live?")
+        #expect(ChatList.preview("vps", last: try report("The page is live."), tasks: [], features: nil) == "The page is live.")
+        #expect(ChatList.preview("vps", last: try message("Is it live?"), tasks: [], features: nil) == "You: Is it live?")
         // A message of files alone is its files, as the chat shows it.
-        #expect(ChatList.preview("vps", last: try message("", files: ["brief.pdf", "logo.png"]), tasks: [])
+        #expect(ChatList.preview("vps", last: try message("", files: ["brief.pdf", "logo.png"]), tasks: [], features: nil)
                 == "You: brief.pdf, logo.png")
         // Before the first message there is no line, and the row shows the name alone.
-        #expect(ChatList.preview("vps", last: nil, tasks: []) == nil)
-        #expect(ChatList.preview("vps", last: try message(""), tasks: []) == nil)
+        #expect(ChatList.preview("vps", last: nil, tasks: [], features: nil) == nil)
+        #expect(ChatList.preview("vps", last: try message(""), tasks: [], features: nil) == nil)
 
+        // before another hand's words, that hand's words, as the hub's task openings say them; "You: " only before his
         let hands = ["direct_chat", OwnerHand.feature]
-        for hand in ["tool", "connected", "other", "job"] {
+        for (hand, words) in [("tool", "Your AI session: Draft it"), ("connected", "A connected app: Draft it"),
+                              ("other", "A program: Draft it"), ("job", "A program: Draft it"),
+                              ("app", "You: Draft it"), ("device", "You: Draft it"), ("chat", "You: Draft it")] {
             #expect(ChatList.preview("vps", last: try message("Draft **it**", hand: hand), tasks: [], features: hands)
-                    == "Draft it", "\(hand)")
+                    == words, "\(hand)")
         }
-        #expect(ChatList.preview("vps", last: try message("Draft it", hand: "app"), tasks: [], features: hands) == "You: Draft it")
-        #expect(ChatList.preview("vps", last: try message("Draft it", hand: "tool"), tasks: []) == "You: Draft it")
+        #expect(ChatList.preview("vps", last: try message("Draft it"), tasks: [], features: hands) == "You: Draft it")
+        #expect(ChatList.preview("vps", last: try message("Draft it", hand: "tool"), tasks: [], features: nil) == "You: Draft it")
         #expect(ChatList.line("vps", entries: [try message("Draft it", hand: "tool")], whole: true, needs: [], tasks: [],
-                              features: hands)?.words == "Draft it")
+                              features: hands)?.words == "Your AI session: Draft it")
     }
 
     /// The line is the newest thing the agent did: a task that moved after its last message says what it is doing,
@@ -68,11 +72,11 @@ struct ChatListTests {
     /// behind the task. A task that is over, or another agent's, leaves the last message there.
     @Test func theNewestOfItsLastMessageAndItsOpenTaskIsTheLine() throws {
         let last = try report("Done.")  // at 10
-        #expect(ChatList.preview("vps", last: last, tasks: [try task(moved: 50)]) == "The shop page")
-        #expect(ChatList.preview("vps", last: last, tasks: [try task(moved: 5)]) == "Done.")
-        #expect(ChatList.preview("vps", last: nil, tasks: [try task(moved: 5)]) == "The shop page")
-        #expect(ChatList.preview("vps", last: last, tasks: [try task(state: "completed")]) == "Done.")
-        #expect(ChatList.preview("vps", last: last, tasks: [try task(owner: "worker4")]) == "Done.")
+        #expect(ChatList.preview("vps", last: last, tasks: [try task(moved: 50)], features: nil) == "The shop page")
+        #expect(ChatList.preview("vps", last: last, tasks: [try task(moved: 5)], features: nil) == "Done.")
+        #expect(ChatList.preview("vps", last: nil, tasks: [try task(moved: 5)], features: nil) == "The shop page")
+        #expect(ChatList.preview("vps", last: last, tasks: [try task(state: "completed")], features: nil) == "Done.")
+        #expect(ChatList.preview("vps", last: last, tasks: [try task(owner: "worker4")], features: nil) == "Done.")
     }
 
     @Test func markdownIsReadAsTheWordsItShowsOnOneLine() throws {
@@ -86,16 +90,16 @@ struct ChatListTests {
         | a | b |
         |---|---|
         """
-        #expect(ChatList.preview("vps", last: try report(text), tasks: [])
+        #expect(ChatList.preview("vps", last: try report(text), tasks: [], features: nil)
                 == "Two blockers AWS account needs a key See the console quoted a b")
-        #expect(ChatList.preview("vps", last: try report("```\nswift build\n```"), tasks: []) == "swift build")
-        #expect(ChatList.preview("vps", last: try report("  \n\n "), tasks: []) == nil)
+        #expect(ChatList.preview("vps", last: try report("```\nswift build\n```"), tasks: [], features: nil) == "swift build")
+        #expect(ChatList.preview("vps", last: try report("  \n\n "), tasks: [], features: nil) == nil)
     }
 
     /// A long reply is read only as far as one line can show it.
     @Test func aLongReplyIsNotReadToTheEnd() throws {
         let long = String(repeating: "word ", count: 4_000)
-        let line = try #require(ChatList.preview("vps", last: try report(long), tasks: []))
+        let line = try #require(ChatList.preview("vps", last: try report(long), tasks: [], features: nil))
         #expect(line.count < ChatList.reads)
         #expect(line.hasPrefix("word word"))
     }
@@ -154,7 +158,7 @@ struct ChatListTests {
         #expect(ChatList.lastTime(last) == 10)
         #expect(ChatList.lastTime(try message("Is it live?")) == 9)
         // A task that moved after the message changes the line, and not the time.
-        #expect(ChatList.preview("vps", last: last, tasks: [try task(moved: 50)]) == "The shop page")
+        #expect(ChatList.preview("vps", last: last, tasks: [try task(moved: 50)], features: nil) == "The shop page")
         // No message, no time: also where the line names a task.
         #expect(ChatList.lastTime(nil) == nil)
         #expect(ChatList.lastTime(try message("")) == nil)

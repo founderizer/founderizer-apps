@@ -1,0 +1,153 @@
+{
+  "about": "Typed words against an option's words, by the hub's compare (hub.door_answer_words): the letters and digits in one case (Python's str.casefold), with one space where marks, quotes, underscores or spaces stood between them, and no space at either end. Words that give no letter or digit are the same as nothing. On a card with steps, the hub refuses typed words that are the same as an option of the question at hand, and the owner's apps send such words as that option's press.",
+  "made_by": "app/vectors/makers/answer_words.py",
+  "pairs": [
+    {
+      "typed": "Yes",
+      "option": "Yes",
+      "typed_words": "yes",
+      "option_words": "yes",
+      "same": true
+    },
+    {
+      "typed": "yes",
+      "option": "Yes",
+      "typed_words": "yes",
+      "option_words": "yes",
+      "same": true
+    },
+    {
+      "typed": "  yes. ",
+      "option": "Yes",
+      "typed_words": "yes",
+      "option_words": "yes",
+      "same": true
+    },
+    {
+      "typed": "YES!",
+      "option": "Yes",
+      "typed_words": "yes",
+      "option_words": "yes",
+      "same": true
+    },
+    {
+      "typed": "\"Yes\"",
+      "option": "Yes",
+      "typed_words": "yes",
+      "option_words": "yes",
+      "same": true
+    },
+    {
+      "typed": "tess",
+      "option": "Tess",
+      "typed_words": "tess",
+      "option_words": "tess",
+      "same": true
+    },
+    {
+      "typed": "Yes: add it on worker-1",
+      "option": "Yes: add it on worker-1",
+      "typed_words": "yes add it on worker 1",
+      "option_words": "yes add it on worker 1",
+      "same": true
+    },
+    {
+      "typed": "yes add it on worker 1",
+      "option": "Yes: add it on worker-1",
+      "typed_words": "yes add it on worker 1",
+      "option_words": "yes add it on worker 1",
+      "same": true
+    },
+    {
+      "typed": "Yes, add it on worker_1",
+      "option": "Yes: add it on worker-1",
+      "typed_words": "yes add it on worker 1",
+      "option_words": "yes add it on worker 1",
+      "same": true
+    },
+    {
+      "typed": "Yes -- add it, on worker-1!",
+      "option": "Yes: add it on worker-1",
+      "typed_words": "yes add it on worker 1",
+      "option_words": "yes add it on worker 1",
+      "same": true
+    },
+    {
+      "typed": "Tonight",
+      "option": "tonight.",
+      "typed_words": "tonight",
+      "option_words": "tonight",
+      "same": true
+    },
+    {
+      "typed": "Yes please",
+      "option": "Yes",
+      "typed_words": "yes please",
+      "option_words": "yes",
+      "same": false
+    },
+    {
+      "typed": "No",
+      "option": "Yes",
+      "typed_words": "no",
+      "option_words": "yes",
+      "same": false
+    },
+    {
+      "typed": "Nico",
+      "option": "Nicolas",
+      "typed_words": "nico",
+      "option_words": "nicolas",
+      "same": false
+    },
+    {
+      "typed": "Ok",
+      "option": "Yes",
+      "typed_words": "ok",
+      "option_words": "yes",
+      "same": false
+    },
+    {
+      "typed": "yes1",
+      "option": "Yes 1",
+      "typed_words": "yes1",
+      "option_words": "yes 1",
+      "same": false
+    },
+    {
+      "typed": "Si",
+      "option": "S\u00ed",
+      "typed_words": "si",
+      "option_words": "s\u00ed",
+      "same": false
+    },
+    {
+      "typed": "...",
+      "option": "Yes",
+      "typed_words": "",
+      "option_words": "yes",
+      "same": false
+    },
+    {
+      "typed": "",
+      "option": "Yes",
+      "typed_words": "",
+      "option_words": "yes",
+      "same": false
+    },
+    {
+      "typed": "Box 10",
+      "option": "Box 1",
+      "typed_words": "box 10",
+      "option_words": "box 1",
+      "same": false
+    },
+    {
+      "typed": "STRASSE",
+      "option": "Stra\u00dfe",
+      "typed_words": "strasse",
+      "option_words": "strasse",
+      "same": true
+    }
+  ]
+}

@@ -107,4 +107,29 @@ struct OwnerHandTests {
             "ok": true, "request_id": "r-1", "client": "example-tool", "replayed": false, "need": 5, "talk": talk]))
         #expect(receipt.talk?.first?.look(features: Self.on) == Look(outlined: true, mark: .codex))
     }
+
+    /// **A card that an AI session answered draws that answer as the chat draws the message** (the validator's S4, 26
+    /// November 2026): the hand of the message that answered the item. The bugs that this catches: the card says "Your
+    /// answer" over an AI session's words, takes the hand of another message, or outlines his own answer.
+    @Test func aCardsAnswerTakesTheHandOfTheMessageThatAnsweredIt() throws {
+        func message(_ id: String, need: Int?, _ fields: [String: Any]) throws -> OwnerMessage {
+            try JSONDecoder().decode(OwnerMessage.self, from: JSONSerialization.data(withJSONObject: [
+                "request_id": id, "kind": need == nil ? "message" : "answer", "text": "Shared", "event_id": 1,
+                "created": 400.0, "client": "example-client", "recipient": "manager",
+                "need_id": need as Any? ?? NSNull()].merging(fields) { $1 }))
+        }
+        func need(_ id: Int) throws -> OwnerNeed {
+            try JSONDecoder().decode(OwnerNeed.self, from: JSONSerialization.data(withJSONObject: [
+                "id": id, "title": "Pick an account", "why": "", "todo": "", "raised": 9.0, "by": "manager",
+                "answer": "Shared", "answered": 20.0]))
+        }
+        let messages = [try message("a", need: 5, ["hand": "tool", "runtime": "claude-code"]),
+                        try message("b", need: 6, ["hand": "app"]),
+                        try message("c", need: nil, ["hand": "tool", "runtime": "codex"])]
+        #expect(try need(5).answerLook(in: messages, features: Self.on) == Look(outlined: true, mark: .claude))
+        #expect(try need(6).answerLook(in: messages, features: Self.on) == .his)
+        // no message of the reading answered it: his own look, as before
+        #expect(try need(7).answerLook(in: messages, features: Self.on) == .his)
+        #expect(try need(5).answerLook(in: messages, features: ["need_clarify"]) == .his)
+    }
 }

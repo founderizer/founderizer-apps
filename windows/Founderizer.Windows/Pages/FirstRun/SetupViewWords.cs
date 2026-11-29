@@ -30,6 +30,8 @@ internal static class SetupViewWords
 
     /// <summary>The lines that a policy file must get by the owner's own hand (the Mac's <c>PolicyLines</c>).</summary>
     public const string Copy = "Copy", Copied = "Copied";
+    /// <summary>The link under a provider's token field to its guide on founderizer.com (the Mac's <c>GuideLink</c>).</summary>
+    public const string Guide = "Step-by-step guide ↗";
 
     /// <summary>The title of Windows' own picker of the owner's key (the Mac's <c>chooseKey()</c> panel).</summary>
     public const string ChooseKeyTitle = "Choose the SSH private key for this server";

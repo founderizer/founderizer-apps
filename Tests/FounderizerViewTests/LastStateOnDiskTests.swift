@@ -55,6 +55,11 @@ struct LastStateOnDiskTests {
             let asked = hub.requests.filter { $0.path == "/ui/state" }.last?.query
             // The quit, then the next launch: before any read, it draws the reading on the disk, as with no hub.
             NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+            // The launch reads the hub's address from the defaults, as the app does: so it is set again here, with no
+            // turn of the main loop between the set and the launch. While this body waited in a turn, a test of another
+            // suite outside the bodies could run, and its `ViewHost.store` set the address of no hub: the launch then
+            // read no kept file, and drew nothing (ship batches of 29 November 2026).
+            AppDefaults.store.set(hub.address, forKey: "hubAddress")
             let launched = FleetStore()
             return [store.state?.tasks.first?.title, launched.state?.tasks.first?.title, asked]
         }

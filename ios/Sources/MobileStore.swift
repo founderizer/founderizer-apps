@@ -66,6 +66,8 @@ final class MobileStore {
         // Each agent's role, for every line of the app that names an agent (`AgentNames`), as on the Mac.
         didSet {
             AgentNames.shared.read((snapshot?.agents ?? []).map { ($0.name, $0.title) })
+            // Siri learns the agents' names of a new reading, once for each change (`SiriApp.agentsRead`)
+            SiriApp.agentsRead(snapshot?.agents ?? [])
             // The heads that carry an ask as FleetCore's tasks, once for each reading: a chat reads them at every
             // frame (`asks(in:)`). A reading with no ask costs nothing.
             readAskTasks()
@@ -300,7 +302,7 @@ final class MobileStore {
     private(set) var correcting: MobileChatItem?
     var correctionText = ""
     /// The hub takes 1 to 16,000 characters in a message or an answer. A message that carries a file may have none.
-    static let textLimit = 16_000
+    nonisolated static let textLimit = 16_000
     /// Owner feature `attachments`: the files that the owner picked for each chat and each open item, by the key of
     /// that composer. They are kept across a force quit, as the drafts are; the bytes of one that is not on the hub
     /// yet wait beside the Outbox, so a crash in the middle loses nothing and sends nothing twice.
@@ -383,11 +385,16 @@ final class MobileStore {
     /// The time of the newest reply that the owner has seen from each agent, for one hub and one hub generation.
     private var seenReplies: [String: Double] = [:]
     @ObservationIgnored private var seenContext = ""
+    /// **Where the record of the replies that he saw is kept**: the app's settings, or a check's own suite of them, so
+    /// that no check writes the app's real record while other suites read it.
+    private let seenDefaults: UserDefaults
 
     init(deviceKey: DeviceKey = DeviceKey(), signingKey: DeviceSigningKey = DeviceSigningKey(),
          recoveryKey: DeviceRecoveryKey = DeviceRecoveryKey(), recoveryCopy: RecoveryCodeCopy = RecoveryCodeCopy(),
-         client: MobileClient = MobileClient(answering: SampleHub.host, with: SampleHub.self)) {
+         client: MobileClient = MobileClient(answering: SampleHub.host, with: SampleHub.self),
+         seenDefaults: UserDefaults = .standard) {
         self.deviceKey = deviceKey
+        self.seenDefaults = seenDefaults
         self.signingKey = signingKey
         self.recoveryKey = recoveryKey
         self.recoveryCopy = recoveryCopy
@@ -397,7 +404,7 @@ final class MobileStore {
         addressText = UserDefaults.standard.string(forKey: "hubAddress") ?? ""
         hub = (try? MobileClient.address(address)) ?? (try! MobileClient.address(MobileStore.defaultAddress))
         installation = Self.installationLabel()
-        if let seen = UserDefaults.standard.dictionary(forKey: "mobileRepliesSeen"), let context = seen["context"] as? String,
+        if let seen = seenDefaults.dictionary(forKey: "mobileRepliesSeen"), let context = seen["context"] as? String,
            let replies = seen["seen"] as? [String: Double] {
             seenContext = context; seenReplies = replies
         }
@@ -1526,7 +1533,7 @@ final class MobileStore {
             .merging(keyDraftsBeforeSample) { _, kept in kept }
         keyDraftsBeforeSample = [:]
         answers = UserDefaults.standard.dictionary(forKey: "answerDrafts") as? [String: String] ?? [:]
-        let seen = UserDefaults.standard.dictionary(forKey: "mobileRepliesSeen")
+        let seen = seenDefaults.dictionary(forKey: "mobileRepliesSeen")
         seenContext = seen?["context"] as? String ?? ""
         seenReplies = seen?["seen"] as? [String: Double] ?? [:]
     }
@@ -1777,7 +1784,12 @@ final class MobileStore {
     // MARK: The lists of the pages
 
     var agents: [MobileAgent] { snapshot?.agents ?? [] }
-    var openNeeds: [OwnerNeed] { (snapshot?.needs ?? []).sorted { ($0.raised, $0.id) > ($1.raised, $1.id) } }
+    var openNeeds: [OwnerNeed] { Self.newestFirst(snapshot?.needs ?? []) }
+
+    /// The order of Needs you: the newest request first. Siri reads them in the same order (`SiriHub`).
+    nonisolated static func newestFirst(_ needs: [OwnerNeed]) -> [OwnerNeed] {
+        needs.sorted { ($0.raised, $0.id) > ($1.raised, $1.id) }
+    }
     /// The newest answered items, for the folded cards of the chats (fix round 2, item 103) and the line of a row on
     /// Chats (`ChatsPage.waitingRequest`), with none that a new item replaced (`answered(_:holding:)`).
     var answeredNeeds: [OwnerNeed] { Self.answered(snapshot, holding: pending?.needID) }
@@ -1792,26 +1804,32 @@ final class MobileStore {
         (read?.answered_needs ?? []).drawn(holding: held)
     }
     /// The open tasks, newest activity first.
-    var openTasks: [MobileTaskHead] { sorted(snapshot?.tasks ?? []) }
+    var openTasks: [MobileTaskHead] { Self.sorted(snapshot?.tasks ?? []) }
     /// The last tasks that ended, newest first.
-    var endedTasks: [MobileTaskHead] { sorted(snapshot?.recent ?? []) }
+    var endedTasks: [MobileTaskHead] { Self.sorted(snapshot?.recent ?? []) }
     /// The holds that still hold a task, and the outcomes that the owner must record: not those that the task's agent
     /// checks first, while the task runs or waits for its next session (`TaskOutcome.waitsOnOwner`).
     var openHolds: [TaskHold] { snapshot?.holds ?? [] }
-    var openOutcomes: [TaskOutcome] {
-        let routed = routesOutcomes
-        return (snapshot?.outcomes ?? []).filter { outcome in
-            let row = head(outcome.task)
-            return outcome.waitsOnOwner(holds: openHolds, taskEnded: row?.isTerminal, shellOff: shellOff(row?.owner),
+    var openOutcomes: [TaskOutcome] { Self.openOutcomes(in: snapshot) }
+    /// The rule of `openOutcomes` for any reading: Siri reads the hub itself (`SiriHub`).
+    nonisolated static func openOutcomes(in read: MobileSnapshot?) -> [TaskOutcome] {
+        let routed = routesOutcomes(in: read), holds = read?.holds ?? []
+        return (read?.outcomes ?? []).filter { outcome in
+            let row = head(outcome.task, in: read)
+            return outcome.waitsOnOwner(holds: holds, taskEnded: row?.isTerminal, shellOff: shellOff(row?.owner, in: read),
                                         routed: routed)
         }
     }
     /// Whether this hub gives each unknown outcome its `checker` (owner API 1.324; `TaskOutcome.waitsOnOwner`).
-    var routesOutcomes: Bool { snapshot?.ui_features?.contains(TaskOutcome.routedFeature) == true }
+    var routesOutcomes: Bool { Self.routesOutcomes(in: snapshot) }
+    nonisolated static func routesOutcomes(in read: MobileSnapshot?) -> Bool {
+        read?.ui_features?.contains(TaskOutcome.routedFeature) == true
+    }
     /// Whether the agent `name`'s sessions record no outcome (`TaskOutcome.shellOff`), with a `can` that the hub did not
     /// send read as `[]`, as `askReading` reads it.
-    func shellOff(_ name: String?) -> Bool {
-        guard let name, let agent = agent(name) else { return false }
+    func shellOff(_ name: String?) -> Bool { Self.shellOff(name, in: snapshot) }
+    nonisolated static func shellOff(_ name: String?, in read: MobileSnapshot?) -> Bool {
+        guard let name, let agent = read?.agents.first(where: { $0.name == name }) else { return false }
         return TaskOutcome.shellOff(role: agent.role, can: agent.can ?? [])
     }
     /// **The Needs you tab's count is the Mac's Needs you row's** (the owner's yes of 28 October 2026 to D-4: "the same
@@ -1846,12 +1864,16 @@ final class MobileStore {
 
     /// **The tasks that only he can move**, the newest first: an action whose outcome nobody knows ("Outcome not known:
     /// check it") and a stop the helper did not confirm ("Stop not confirmed"), each once.
-    var ownerTasks: [OwnerTask] {
-        let unconfirmed = openHolds.filter { $0.state == "not_confirmed" }
-        let ids = Set(openOutcomes.map(\.task) + unconfirmed.map(\.task))
+    var ownerTasks: [OwnerTask] { Self.ownerTasks(in: snapshot) }
+
+    /// The rule of `ownerTasks` for any reading: Siri reads and counts them as the tab does (`SiriHub`).
+    nonisolated static func ownerTasks(in read: MobileSnapshot?) -> [OwnerTask] {
+        let outcomes = openOutcomes(in: read)
+        let unconfirmed = (read?.holds ?? []).filter { $0.state == "not_confirmed" }
+        let ids = Set(outcomes.map(\.task) + unconfirmed.map(\.task))
         return ids.sorted(by: >).map { id in
-            let head = head(id)
-            if let outcome = openOutcomes.first(where: { $0.task == id }) {
+            let head = head(id, in: read)
+            if let outcome = outcomes.first(where: { $0.task == id }) {
                 return OwnerTask(id: id, title: head?.title ?? outcome.title, owner: head?.owner,
                                  words: String(l10n: "Outcome not known: check it"), symbol: "questionmark.circle")
             }
@@ -1860,18 +1882,26 @@ final class MobileStore {
         }
     }
 
-    private func sorted(_ tasks: [MobileTaskHead]) -> [MobileTaskHead] {
+    /// The order of the tasks: the newest activity first. Siri reads the open ones in the same order (`SiriHub`).
+    nonisolated static func sorted(_ tasks: [MobileTaskHead]) -> [MobileTaskHead] {
         tasks.sorted { ($0.activityTime, $0.id) > ($1.activityTime, $1.id) }
     }
 
     /// One task's head, from the open tasks or the ones that ended.
-    func head(_ id: Int) -> MobileTaskHead? {
-        snapshot?.tasks.first { $0.id == id } ?? snapshot?.recent.first { $0.id == id }
+    func head(_ id: Int) -> MobileTaskHead? { Self.head(id, in: snapshot) }
+    nonisolated static func head(_ id: Int, in read: MobileSnapshot?) -> MobileTaskHead? {
+        read?.tasks.first { $0.id == id } ?? read?.recent.first { $0.id == id }
     }
     func taskPage(_ id: Int) -> MobileTaskPage? { taskPages[id] }
     func agent(_ name: String) -> MobileAgent? { snapshot?.agents.first { $0.name == name } }
     /// The conversation with one agent, oldest last, as far as the phone has read it.
     func items(for agent: String) -> [MobileChatItem] { chatItems[agent] ?? [] }
+
+    /// **The look of his answer to `need`**: the hand of the message that answered it in the agent's chat, as the chat
+    /// draws it (`ChatPage.look`); his own look where this phone holds no such message.
+    func answerLook(of need: OwnerNeed) -> OwnerHand.Look {
+        items(for: need.by).last { $0.answer_to == need.id }.map { ChatPage.look(of: $0, features: features) } ?? .his
+    }
 
     /// The name of each thing that he asked for that the reading's heads name, by his message's request_id.
     var askNames: [String: String] { endedNames.merging(snapshot?.asked ?? [:]) { _, current in current } }
@@ -1913,7 +1943,8 @@ final class MobileStore {
     /// as drawn" of 21 November 2026): FleetCore's own rule (`OwnerNeed.answeredMark`), as the Mac's folded card reads
     /// it, from the reading that the phone holds (`markReading`). Before the first reading: the check.
     func answeredMark(of need: OwnerNeed) -> AnsweredMark {
-        need.answeredMark(in: snapshot.map { Self.markReading($0, ended: endedHeads, of: need) })
+        need.answeredMark(in: snapshot.map { Self.markReading($0, ended: endedHeads, of: need) },
+                          names: AgentNames.shared)
     }
 
     /// **The task that a press of an answered card's mark opens** (his "Both (Recommended)", "Yes, open task" and "Gray
@@ -2079,16 +2110,42 @@ final class MobileStore {
     }
 
     /// A reply came in this agent's chat after the owner last had that chat open.
-    func hasNewReply(from name: String) -> Bool {
-        guard let last = agent(name)?.last, last.isFromAgent else { return false }
-        return last.ts > (seenReplies[name] ?? 0)
+    func hasNewReply(from name: String) -> Bool { agent(name).map(isNewReply) ?? false }
+
+    /// The rule of `hasNewReply` for an agent of any reading of this hub: Siri reads the hub itself, while the app may
+    /// hold no reading (`SiriHub`).
+    func isNewReply(_ agent: MobileAgent) -> Bool {
+        guard let last = agent.last, last.isFromAgent else { return false }
+        return last.ts > (seenReplies[agent.name] ?? 0)
     }
+
+    /// **The same rule for a reading of `hub` and generation `db`**: in another place than the one of the record of what
+    /// he saw, nothing is new, as `markRepliesSeen` takes every reply of a new hub or generation as seen.
+    func isNewReply(_ agent: MobileAgent, hub: URL, db: String) -> Bool {
+        seenContext == Self.seenPlace(hub, db) && isNewReply(agent)
+    }
+
+    /// **The replies that Siri read to him are seen** (`SiriTurn.replies`): each agent's, up to the time of the reply
+    /// that it read, in the record's own place only, so that a second "Read Founderizer" does not read them again and
+    /// Chats does not mark them new. What he heard in the sample fleet is not kept, as what he saw there.
+    func markRead(_ replies: [(agent: String, ts: Double)], hub: URL, db: String) {
+        guard seenContext == Self.seenPlace(hub, db), !replies.isEmpty else { return }
+        var seen = seenReplies
+        for reply in replies { seen[reply.agent] = max(seen[reply.agent] ?? 0, reply.ts) }
+        guard seen != seenReplies else { return }
+        seenReplies = seen
+        guard !sample else { return }
+        seenDefaults.set(["context": seenContext, "seen": seen], forKey: "mobileRepliesSeen")
+    }
+
+    /// The place of the record of what he saw: the hub and its generation.
+    nonisolated static func seenPlace(_ hub: URL, _ db: String) -> String { "\(hub.absoluteString)\n\(db)" }
 
     /// The open chat's replies are seen. A new hub or hub generation takes the replies that it has as seen, so that
     /// only later replies are new.
     func markRepliesSeen() {
         guard let snapshot else { return }
-        let context = "\(hub.absoluteString)\n\(snapshot.db)"
+        let context = Self.seenPlace(hub, snapshot.db)
         var seen = seenContext == context ? seenReplies : [:]
         if seenContext != context {
             for agent in snapshot.agents where agent.last?.isFromAgent == true { seen[agent.name] = agent.last?.ts }
@@ -2099,12 +2156,14 @@ final class MobileStore {
         seenReplies = seen
         // What he saw in the sample fleet is not kept: it ends with the sample (`endSample`).
         guard !sample else { return }
-        UserDefaults.standard.set(["context": context, "seen": seen], forKey: "mobileRepliesSeen")
+        seenDefaults.set(["context": context, "seen": seen], forKey: "mobileRepliesSeen")
     }
 
     // MARK: Can the owner write now?
 
-    var supportsDirectChat: Bool { features.contains("direct_chat") }
+    var supportsDirectChat: Bool { Self.supportsDirectChat(features) }
+    /// The rule of `supportsDirectChat` for the features of any reading (`SiriHub`).
+    nonisolated static func supportsDirectChat(_ features: Set<String>) -> Bool { features.contains("direct_chat") }
     /// This hub takes files with a message (owner feature `attachments`).
     var supportsAttachments: Bool { features.contains("attachments") }
     /// This hub takes Word, Excel and PowerPoint files from the owner too (owner feature `office_files`, UI-API.md 1.251).
@@ -3491,6 +3550,10 @@ final class MobileStore {
 // MARK: The talk (owner feature `voice_talk`; `TalkSession`)
 
 extension MobileStore {
+    /// **Words that a write of the talk or of Siri may carry**: some, and no more than the hub takes (`talkWrite`,
+    /// `SiriHub`).
+    nonisolated static func takesText(_ text: String) -> Bool { !text.isEmpty && text.count <= textLimit }
+
     /// **One write of a talk, after his words or his spoken yes** (`TalkSession`): his words to an agent's chat, his
     /// answer to an open card (an option, the ticked options or his words), or a task's Pause or Stop. It is saved in
     /// the Outbox and sent as every write is (`transmit`), with its own number, once. **It never goes through a
@@ -3529,7 +3592,7 @@ extension MobileStore {
                 return .refused(chatUnavailableWords(recipient) ?? TalkWords.notSent)
             }
         }
-        guard command != nil || (!text.isEmpty && text.count <= Self.textLimit) else { return .refused(TalkWords.notSent) }
+        guard command != nil || Self.takesText(text) else { return .refused(TalkWords.notSent) }
         let request = command.map {
             PendingRequest(hub: hub, database: snapshot.db, client: installation, command: $0, text: "")
         } ?? PendingRequest(hub: hub, database: snapshot.db, client: installation, needID: needID, choice: choice,

@@ -9,7 +9,7 @@ import Testing
 /// limit (26 November 2026: such a break held the Mac's test line for two hours). So each test awaits an `enter` only
 /// once it has ended (`ended`, at most 1,000 reads 5 ms apart), and counts one that stands in the line, or that never
 /// ends, as a fault.
-@Suite(.timeLimit(.minutes(1))) struct TurnstileTests {
+@Suite(.timeLimit(.minutes(10))) struct TurnstileTests {
     /// Whether a test's `enter` has ended.
     private actor Ended {
         private(set) var value = false

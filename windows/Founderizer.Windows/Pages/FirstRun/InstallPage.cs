@@ -120,6 +120,8 @@ internal sealed class InstallPage : IStepView
                 paste = new PasteField(SetupScreens.PasteHere, "first-run-managers-token", t => t.Length >= 20 && !t.Contains(' '),
                                        token => _ = host.Store.SendManagersTokenAsync(token));
                 column.Controls.Children.Add(paste.Field);
+                // Its provider's guide under the field, as on its own page (the Mac's managersTokenFields).
+                if (state.ManagersToken is { } provider) column.Controls.Children.Add(SetupParts.Guide(provider));
                 column.Controls.Children.Add(warning);
                 break;
             case "stop":

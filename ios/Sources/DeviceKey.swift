@@ -13,11 +13,14 @@ import Synchronization
 /// address, which needs none. `has` therefore says "not stored yet", and nothing else on the phone depends on a key.
 /// The enrollment and the bearer token come with the hub slice; this file is where the key lives when they do.
 ///
-/// **One copy more, for a press on a notification.** A ping's answer buttons (`PushNotifications.swift`) run in the
-/// background, where no Face ID sheet can show, so the same key is kept a second time, locked to an unlocked phone
-/// and to nothing else. Every answer button asks iOS for an unlocked phone (`.authenticationRequired`) before it runs,
-/// so a press on a locked phone asks for Face ID or the passcode first. The app's own pages still read the first copy
-/// behind Face ID. Both copies are saved together and removed together.
+/// **One copy more, for what runs with no screen.** A ping's answer buttons (`PushNotifications.swift`) and Siri's
+/// phrases (`SiriIntents.swift`) run in the background, where no Face ID sheet can show, so the same key is kept a
+/// second time, locked to an unlocked phone and to nothing else: it has no presence check of its own. Its two readers
+/// are a press on a ping's answer button (`.authenticationRequired`) and a Siri phrase
+/// (`.requiresLocalDeviceAuthentication`), which iOS runs only on this phone while it is unlocked, so a press or a
+/// phrase on a locked phone asks for Face ID or the passcode first. Neither may give a key, a grant, money or a
+/// sign-in. The app's own pages still read the first copy behind Face ID. Both copies are saved together and removed
+/// together.
 struct DeviceKey: Sendable {
     private let service = "com.pieras.fleet.mobile"
     private let account: String
@@ -132,8 +135,9 @@ struct DeviceKey: Sendable {
     /// The key that a save wrote stays, without its copy for a press, which the next unlock writes.
     struct KeyStays: Error {}
 
-    /// The copy for a press on a notification, or nil when this phone has none. It asks for nothing: it is readable
-    /// whenever the phone is unlocked, which is the only time iOS runs an answer button.
+    /// The copy for a press on a notification and for a Siri phrase, or nil when this phone has none. It asks for
+    /// nothing: it is readable whenever the phone is unlocked, which is the only time iOS runs an answer button or a
+    /// phrase.
     func pressKey() throws -> String? {
         var query = press
         query[kSecReturnData as String] = true

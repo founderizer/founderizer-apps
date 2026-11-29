@@ -159,9 +159,11 @@ struct MobileReadTests {
         #expect(try word(["state": "completed", "accepted": 1]) == "Checked")
         #expect(try word(["state": "completed"]) == "Awaiting check")
         #expect(try word(["state": "auth-required"]) == "Sign-in needed")
-        // Whose answer it waits for, in three words: him, or the agent that asked.
+        // Whose answer it waits for, in three words: him, or the agent that asked. The words name the agent by the
+        // app's one book, which the stores of other checks fill while the checks run side by side ("Fleet Manager" or
+        // "Manager"), so the agent that asks here is one that no check gives a role.
         #expect(try word(["state": "input-required", "requester": "owner"]) == "Waiting for you")
-        #expect(try word(["state": "input-required"]) == "Waiting for Manager")
+        #expect(try word(["state": "input-required", "requester": "juno"]) == "Waiting for Juno")
         // A result that is not a success says so, whatever else holds but a hold: a stop that its helper has not
         // confirmed says "Stopping…" first, as on the Mac (review B4i).
         #expect(try word(["state": "canceled"], limited: ["vps"]) == "Canceled")
@@ -224,7 +226,9 @@ struct MobileReadTests {
         #expect(try state([headFields()]) == .working)
         // An old reading: the look it read, and the mark at rest.
         #expect(try state([headFields()], fresh: false) == .old(.working))
-        #expect(try state([headFields(["state": "input-required"])], fresh: false) == .old(.attention("Waiting for Manager")))
+        // the agent that asks is one that no check gives a role, as in `taskWords`
+        #expect(try state([headFields(["state": "input-required", "requester": "juno"])], fresh: false)
+                == .old(.attention("Waiting for Juno")))
         // A paused task is no work; a stalled one, a wait for its requester and a sign-in say their own word.
         #expect(try state([headFields()], holds: [["id": 1, "task": 7, "kind": "pause", "state": "held", "attempt": 1]])
                 == .online)
@@ -294,9 +298,10 @@ struct MobileReadTests {
     @Test("A task waits on an agent by its name, and never on the hub's own mark")
     func waitingOn() throws {
         #expect(try word(["state": "submitted", "waiting_on": "juno"]) == "Waiting on Juno")
-        // The hub's marks of what a task waits on are its books: the task waits for its requester.
+        // The hub's marks of what a task waits on are its books: the task waits for its requester (one that no check
+        // gives a role, as in `taskWords`).
         #expect(try word(["state": "input-required", "waiting_on": "Q-12", "requester": "owner"]) == "Waiting for you")
-        #expect(try word(["state": "submitted", "waiting_on": "its screen"]) == "Waiting for Manager")
+        #expect(try word(["state": "submitted", "waiting_on": "its screen", "requester": "juno"]) == "Waiting for Juno")
     }
 
     @Test("A request's head is the Mac's: who asks and when, the time today, the weekday in the last week")
@@ -621,24 +626,28 @@ struct MobileReadTests {
         let read = try snapshot(agents: agents, ["ui_features": features, "recent": [failed],
                                                  "answered_needs": [answeredNeed]])
         let need = try #require(read.answered_needs?.first)
-        let red = need.answeredMark(in: MobileStore.markReading(read, ended: [], of: need))
+        // a book of roles of its own: the stores of other checks fill the app's one book while the checks run side by
+        // side, so a mark that named agents by that book said "Fleet Manager" or "Manager" by chance
+        let names = AgentNames()
+        names.read([(name: "manager", title: "Shop Manager"), (name: "vps", title: "Shop VPS")])
+        let red = need.answeredMark(in: MobileStore.markReading(read, ended: [], of: need), names: names)
         #expect(red == .failed(words: "Failed"))
         let redLook = AnsweredMarkView.look(of: red)
         #expect(redLook.symbol == "exclamationmark.circle.fill" && redLook.tint == .failed)
         // an ended head that a chat's read of the ended tasks brought, and an open task in work
         let ended = try head(["id": 41, "title": "Move the shop", "state": "failed", "delivered": 40.0])
         let alone = try snapshot(agents: agents, ["ui_features": features])
-        #expect(need.answeredMark(in: MobileStore.markReading(alone, ended: [ended], of: need)) == red)
+        #expect(need.answeredMark(in: MobileStore.markReading(alone, ended: [ended], of: need), names: names) == red)
         let working = headFields(["id": 41, "title": "Move the shop", "works": true])
         let open = try snapshot(agents: agents, ["ui_features": features, "tasks": [working]])
-        let green = need.answeredMark(in: MobileStore.markReading(open, ended: [], of: need))
-        #expect(green == .working(words: "\("vps".agentLabel) · Move the shop", agent: "vps", title: "Move the shop"))
+        let green = need.answeredMark(in: MobileStore.markReading(open, ended: [], of: need), names: names)
+        #expect(green == .working(words: "Shop VPS · Move the shop", agent: "vps", title: "Move the shop"))
         let greenLook = AnsweredMarkView.look(of: green)
         #expect(greenLook.symbol == "circle.dotted" && greenLook.tint == .work)
         // a hub before the feature: the check, as before
         let older = try snapshot(agents: agents, ["ui_features": ["mobile"], "recent": [failed]])
-        let check = need.answeredMark(in: MobileStore.markReading(older, ended: [], of: need))
-        #expect(check == .done(words: "\("manager".agentLabel) has your answer"))
+        let check = need.answeredMark(in: MobileStore.markReading(older, ended: [], of: need), names: names)
+        #expect(check == .done(words: "Shop Manager has your answer"))
         #expect(AnsweredMarkView.look(of: check).symbol == "checkmark" && AnsweredMarkView.look(of: check).tint == nil)
         // a task that needs him: its own row's mark, in orange
         let orange = AnsweredMarkView.look(of: .attention(symbol: "questionmark.circle", words: "Outcome not known: check it"))
@@ -1028,19 +1037,22 @@ struct MobileChatTests {
         #expect(AISessionMark.words == "Sent by your AI session")
     }
 
-    /// The list of chats writes "You: " before his own last words only (owner feature `message_hands`). The bugs: an AI
-    /// session's, a connected app's or a later hand's words read as his there, or his own lose the "You: ", or a hub
-    /// without the feature changes the row.
-    @Test("The list of chats says \"You: \" before his own words only")
+    /// The list of chats writes "You: " before his own last words only, and another hand's words before that hand's
+    /// (owner feature `message_hands`; the validator's S1 of 26 November 2026). The bugs: an AI session's, a connected
+    /// app's or a later hand's words read as his there, or with nothing before them as the agent's own; his own lose
+    /// the "You: "; or a hub without the feature changes the row.
+    @Test("The list of chats says \"You: \" before his own words only, and the hand's words before another hand's")
     func theChatsRowNamesOnlyHisOwnWords() throws {
         func last(_ fields: String) throws -> MobilePreview {
             try JSONDecoder().decode(MobilePreview.self,
                                      from: Data((#"{"ts": 1, "side": "owner", "preview": "Draft **it**""# + fields + "}").utf8))
         }
         let hands: Set<String> = [OwnerHand.feature]
-        #expect(ChatsPage.lastLine(try last(#", "hand": "tool", "runtime": "claude-code""#), features: hands) == "Draft it")
-        for hand in ["other", "connected", "job"] {
-            #expect(ChatsPage.lastLine(try last(#", "hand": "\#(hand)", "runtime": null"#), features: hands) == "Draft it")
+        #expect(ChatsPage.lastLine(try last(#", "hand": "tool", "runtime": "claude-code""#), features: hands)
+                == "Your AI session: Draft it")
+        #expect(ChatsPage.lastLine(try last(#", "hand": "connected", "runtime": null"#), features: hands) == "A connected app: Draft it")
+        for hand in ["other", "job"] {
+            #expect(ChatsPage.lastLine(try last(#", "hand": "\#(hand)", "runtime": null"#), features: hands) == "A program: Draft it")
         }
         for fields in [#", "hand": "device", "runtime": null"#, #", "hand": null"#, ""] {
             #expect(ChatsPage.lastLine(try last(fields), features: hands) == "You: Draft it", "\(fields)")

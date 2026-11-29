@@ -225,6 +225,9 @@ internal sealed class EndedView : StackPanel
                 Children = { moreWords, chevron },
             },
         };
+        // No words, no press: "Show all" shows once Show gives its words (an Ended that nothing showed drew its chevron
+        // alone).
+        more.Visibility = Visibility.Collapsed;
         more.Click += (_, _) =>
         {
             open = !open;

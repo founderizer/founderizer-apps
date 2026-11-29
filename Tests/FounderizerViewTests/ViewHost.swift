@@ -21,7 +21,8 @@ import Vision
 /// - A test's body runs from the main run loop itself (`onMainLoop`), as AppKit runs the app's events, and gives back
 ///   what it saw; the test checks it after. `Screen` says whether the owner's screen stayed his. **Every test of the
 ///   target makes its windows and sends its events inside such a body**, one body at a time: a test that does it on
-///   its own runs beside the others, and their windows mix.
+///   its own runs beside the others, and their windows mix. The main run loop runs in a block of its own, inside the
+///   run of Swift's main executor (`keepTheMainLoop`), so that AppKit's stops of it end no test process.
 /// - The views draw English, whatever the Mac's language: in a test process `Localized.bundle` is the test program's
 ///   own bundle, which holds no table of the app's languages, so each word is its English key (`ready` checks it).
 ///   A test names a word as the app writes it (`String(l10n:)`), and Vision reads English (`middle`).
@@ -37,16 +38,102 @@ import Vision
         defaults.set("http://127.0.0.1:9", forKey: "hubAddress")
         kept = defaults
         madeFolder = defaults.folder.path
+        // **The executor's run of the main run loop that ends under the tests fails the process with these words**,
+        // in place of a silent exit 0 with half of its tests not run (`keepTheMainLoop`, `MainLoopKeeperTests`). The
+        // end is judged by the code that called exit (`endFails`), not by its thread. It comes before the folder's
+        // removal in this list, so it runs after it.
+        atexit {
+            var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 32)
+            let count = Int(backtrace(&frames, Int32(frames.count)))
+            let images = frames.prefix(count).map { address -> String in
+                var info = Dl_info()
+                guard let address, dladdr(address, &info) != 0, let path = info.dli_fname else { return "?" }
+                return (String(cString: path) as NSString).lastPathComponent
+            }
+            guard ViewHost.endFails(below: images) else { return }
+            let caller = ViewHost.caller(below: images) ?? "?"
+            FileHandle.standardError.write(Data(("ViewHost: the process ends while its tests run: the main run loop's "
+                + "outermost run (Swift's main executor) ended, or a test ended the app (exit called from \(caller)). "
+                + "The run fails here, before the rest of its tests.\n").utf8))
+            fflush(nil)                 // _exit writes out no buffer of stdio: the run's last printed lines with it
+            _exit(1)
+        }
         atexit { if let folder = madeFolder { try? FileManager.default.removeItem(atPath: folder) } }
+        // **No window of a test comes or goes with AppKit's animation** (`WindowAnimationTests`), before AppKit reads
+        // it: such an animation (`_NSWindowTransformAnimation`) holds a thread of the system's pool until a display's
+        // frames end it, and while the Mac's display is off it never ends. On 27 November 2026, with the display off,
+        // a run of the view group held 79 of them, the pool's 80 threads were full, and a picture's reading (Vision)
+        // waited for a thread for ever: the run stood until its silence ended it. The registration domain is this
+        // process's own, so nothing is written.
+        TestDefaults.registerForThisProcess(["NSAutomaticWindowAnimationsEnabled": false])
         _ = NSApplication.shared
         LostKeys.install()              // before the first window: a key that goes nowhere plays no sound
         NSApp.setActivationPolicy(.prohibited)
         // the queue of the app's events runs, so that a key that a view posts again comes back through it
         NSApp.finishLaunching()
+        keepTheMainLoop()
         precondition(Set(Localized.bundle.localizations).isSubset(of: ["en", "Base"]),
                      "the views of a test draw English: the bundle of the app's words holds another language")
     }()
     private static var kept: TestDefaults?
+
+    /// The waits of the bodies (`turn`) that run now, one inside the other.
+    private static var turning = 0
+    /// Whether the keeper of the main run loop runs (`keepTheMainLoop`).
+    private(set) static var keeping = false
+
+    /// **A stop of the main run loop ends no test process** (`MainLoopKeeperTests`). AppKit stops the main run loop
+    /// (CFRunLoopStop) after the window server's events and after a posted event, to end its own wait for the next
+    /// event: a run of the view group of 28 November 2026 had 245 such stops in 250 s, from blocks performed on the
+    /// main run loop and from `-[NSEvent _postAtStart:]`. This process never runs `NSApp.run()`: the outermost run of
+    /// its main run loop is Swift's main executor (CFRunLoopRun). A stop that came while no body waited in `turn`
+    /// ended that run, and Swift then ended the process: exit 0, with half of the group's tests not run and no end
+    /// line (each run of the group of 27 and 28 November 2026 after 21:00 UTC, after 6 to 98 s). So the main run loop
+    /// runs inside that run, in this timer's call, for ever: a stop ends one of its turns, never the executor's run.
+    /// The bodies (`alone`), the main actor's jobs and the app's events all run inside it; Swift Testing ends the
+    /// process itself, from its own thread, when its tests end.
+    ///
+    /// It starts from a timer, and never from a block performed on the run loop: the run loop takes the blocks of one
+    /// pass as one list, so a block that never ends holds the blocks that came with it for ever, and a body among
+    /// them never runs (two of three runs of the group of 28 November 2026 lost a body so, and each test after it
+    /// failed). It starts outside every wait of a body: inside one, it would never let that wait end. Nothing that the
+    /// tests run as a job of the main queue runs the main run loop outside `turn`, so it never starts inside such a
+    /// job, where the main queue's later jobs would wait for it.
+    private static func keepTheMainLoop(after seconds: Double = 0) {
+        let at = CFAbsoluteTimeGetCurrent() + seconds
+        let start = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, at, 0, 0, 0) { _ in
+            MainActor.assumeIsolated {
+                guard turning == 0 else { return keepTheMainLoop(after: 0.05) }   // inside a wait: after it
+                keeping = true
+                while true {
+                    // a mode with nothing to run returns at once: a short rest, and not a loop that takes a core
+                    if CFRunLoopRunInMode(.defaultMode, 1e10, false) == .finished {
+                        Thread.sleep(forTimeInterval: 0.01)
+                    }
+                }
+            }
+        }
+        CFRunLoopAddTimer(CFRunLoopGetMain(), start, .defaultMode)
+    }
+
+    /// The image of the code that called `exit`, from the images of an exit's frames, innermost first: the first frame
+    /// below `exit` (libsystem_c). Nil when no frame of libsystem_c stands in them.
+    nonisolated static func caller(below images: [String]) -> String? {
+        guard let exit = images.firstIndex(of: "libsystem_c.dylib") else { return nil }
+        return images[exit...].first { $0 != "libsystem_c.dylib" }
+    }
+
+    /// **Whether an exit ends the process under its tests**, by the code that called it, on any thread: Swift's main
+    /// executor after its run ended (libswift_Concurrency: the drain of the main queue calls exit when the outermost
+    /// run of the main run loop returns), or the app's end (AppKit: `terminate`). Swift Testing's own end of a run
+    /// (its image, Testing, or the generated runner in the test program) passes. Not by the thread: Swift Testing
+    /// calls exit from its own thread today, but its entry point became `nonisolated(nonsending)` on 6 November 2026,
+    /// and with a toolchain that has it, its good end can come on the main thread (the security reader of the
+    /// artifacts session, 28 November 2026).
+    nonisolated static func endFails(below images: [String]) -> Bool {
+        guard let caller = caller(below: images) else { return false }
+        return caller.hasPrefix("libswift_Concurrency") || caller == "AppKit"
+    }
 
     /// A hub's reading with the manager and the items given, on a hub that names the features given. Each reading is
     /// of a database of its own, so that what the app keeps in memory by hub and database (a card's unsent words) is
@@ -129,10 +216,13 @@ import Vision
     /// a suite's limit to each test, and its clock runs while the test waits here for its turn behind the bodies of
     /// the other suites. A limit of 1 minute failed tests that never ran late on a busy Mac (Release's measurement of
     /// 26 November 2026: SecretCardTests in 4 of 4 first tries, CardGiveNamesTests, OwnFileMenuTests and others; each
-    /// passed alone). `limit` starts only when the body has its turn; the 10 minutes bound each test's wait for it
-    /// (a whole run takes about 4 minutes). **A body that runs past `limit` fails the tests behind it at once**
-    /// (`Turnstile.overran`): it keeps the main loop, so they could not run, and each would wait for its own 10
-    /// minutes, one after the other in a serialized suite, while the Mac's test line waits behind the run.
+    /// passed alone). `limit` starts only when the body has its turn (a whole run takes about 6 minutes). At a
+    /// suite's 10 minutes Swift Testing records an issue and cancels the test's task, but the waits here
+    /// (`Turnstile.enter`, `alone`) are checked continuations, which do not see a cancel: a wait that is stuck does not
+    /// end there. Only a body's `limit` ends it, and then the silence limit of the Mac's test line. **A body that runs
+    /// past `limit` fails the tests behind it at once** (`Turnstile.overran`): it keeps the main loop, so they could
+    /// not run, and each would wait for it, one after the other in a serialized suite, while the line waits behind
+    /// the run.
     nonisolated static func onMainLoop<Seen: Sendable>(limit: Double = 50,
                                                        _ body: @escaping @MainActor () throws -> Seen) async throws
         -> (seen: Seen, screen: Screen) {
@@ -356,6 +446,8 @@ import Vision
     /// the events that a view posted again. A busy Mac takes longer, so a test waits for what it reads, not for a time.
     @discardableResult
     static func turn(_ seconds: Double, until done: () -> Bool = { false }) -> Bool {
+        turning += 1
+        defer { turning -= 1 }
         let end = Date().addingTimeInterval(seconds)
         while Date() < end {
             if done() { return true }

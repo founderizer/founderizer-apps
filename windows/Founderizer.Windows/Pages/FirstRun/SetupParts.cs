@@ -32,6 +32,17 @@ namespace Founderizer.Windows.Pages.FirstRun;
 /// each (<c>ServerBoxes</c>, <c>FleetBuildLine</c>, <c>ServerBoxChoice</c>).</summary>
 internal static class SetupParts
 {
+    /// <summary>**A provider's step-by-step guide** on founderizer.com (<see cref="CloudProviders.Guide"/>): one quiet line
+    /// under the field of its token (the Mac's <c>GuideLink</c>, under each token field: the hub's provider's on its page,
+    /// and the manager's own provider's on its page and on the build page), which opens in the default browser.</summary>
+    public static Button Guide(CloudProvider provider)
+    {
+        var link = StepControls.Link(SetupViewWords.Guide, "cloud-token-guide");
+        var page = provider.Guide();
+        link.Click += (_, _) => _ = global::Windows.System.Launcher.LaunchUriAsync(page);
+        return link;
+    }
+
     // Segoe Fluent Icons, as set 8 names them.
     public static readonly string KeyGlyph = char.ConvertFromUtf32(0xE8D7), ShieldGlyph = char.ConvertFromUtf32(0xEA18),
         LockGlyph = char.ConvertFromUtf32(0xE72E), CheckGlyph = char.ConvertFromUtf32(0xE73E), WarningGlyph = char.ConvertFromUtf32(0xE7BA),
@@ -665,13 +676,7 @@ internal sealed class ServerBoxes : StackPanel
 
     private static Grid Box(IReadOnlyList<ServersSketch.Part> parts, string agentName, string shown, bool dotted, double least)
     {
-        var kind = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 5,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Children = { StepMarks.Server(12, Look.Muted), Look.Words(SetupViewWords.Server, 12, 16, Look.Muted, wrap: false) },
-        };
+        var kind = StepMarks.ServerKind();
         var tiles = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, HorizontalAlignment = HorizontalAlignment.Center };
         foreach (var part in parts)
         {
@@ -679,15 +684,7 @@ internal sealed class ServerBoxes : StackPanel
             {
                 ServersSketch.Part.Hub => ProductMark.Hub(36),
                 ServersSketch.Part.Manager => StepLook.AgentMark(agentName, 36),
-                _ => new Ellipse
-                {
-                    Width = 36,
-                    Height = 36,
-                    Stroke = Look.Brush(Look.White(0.32)),
-                    StrokeThickness = 1.5,
-                    StrokeDashArray = new DoubleCollection { 0.1 / 1.5, 5.2 / 1.5 },
-                    StrokeDashCap = PenLineCap.Round,
-                },
+                _ => StepMarks.NextRing(36),
             };
             mark.HorizontalAlignment = HorizontalAlignment.Center;
             var words = part switch { ServersSketch.Part.Hub => SetupViewWords.Hub, ServersSketch.Part.Manager => shown, _ => SetupViewWords.Agent };
@@ -710,7 +707,9 @@ internal sealed class ServerBoxes : StackPanel
                 RadiusY = 6,
                 Stroke = Look.Brush(Look.White(0.32)),
                 StrokeThickness = 1.5,
-                StrokeDashArray = new DoubleCollection { 0.01, 2 },
+                // The Mac's dots of the box's edge (FleetShapeViews: ShapeMetrics.dots, [0.1, 5.2] at 1.5), as its ring's
+                // (StepMarks.NextRing): one box shows one spacing.
+                StrokeDashArray = new DoubleCollection { 0.1 / 1.5, 5.2 / 1.5 },
                 StrokeDashCap = PenLineCap.Round,
             });
         box.Children.Add(new StackPanel { Padding = new Thickness(10, 10, 10, 12), Spacing = 10, Children = { kind, tiles } });

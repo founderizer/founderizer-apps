@@ -117,7 +117,8 @@ public sealed class InstallTests
     [TestMethod]
     public void AReleaseBuildTrustsTheLinesOfTheTwoKeyFiles()
     {
-        // The lines of release-key.pub and early-key.pub of the fleet repository, as the Mac's AppUpdateTests holds them.
+        // The lines of release-key.pub and the first key line of early-key.pub (the Mac's early key) of the fleet
+        // repository, as the Mac's AppUpdateTests holds them.
         foreach (var name in new[] { "KEY", "CHANNEL", "PIN", "EVERY", "AWAY" })
             Environment.SetEnvironmentVariable("FOUNDERIZER_UPDATE_" + name, null);
         string[] shipped = ["8Gc80zgZcWqA7nX3+lChW09v2cOSi0lfjf4OzFiY2Ao=", "pQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY="];

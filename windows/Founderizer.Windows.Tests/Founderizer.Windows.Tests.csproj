@@ -12,6 +12,9 @@
     <!-- The tests read the sample fleet, which only a build with the proofs' switch shows (Proofs.cs). -->
     <DefineConstants>$(DefineConstants);PROOFS</DefineConstants>
   </PropertyGroup>
+  <!-- The programs' brand (Founderizer.Windows/Brand.props): this project's own assembly carries it too, so that
+       BrandTests reads the icon and the names in an assembly that the props built. -->
+  <Import Project="../Founderizer.Windows/Brand.props" />
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="[18.11.0]" />
     <PackageReference Include="MSTest.TestAdapter" Version="[4.5.1]" />
@@ -45,8 +48,11 @@
     <Compile Include="../Founderizer.Windows/Fleet/TpmOwnerKey.cs" Link="Linked/TpmOwnerKey.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/ExitSafeContext.cs" Link="Linked/ExitSafeContext.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/QueueGuard.cs" Link="Linked/QueueGuard.cs" />
+    <Compile Include="../Founderizer.Windows/Fleet/DisposeEnd.cs" Link="Linked/DisposeEnd.cs" />
     <EmbeddedResource Include="../Founderizer.Windows/Sample/SampleFleet.json" LogicalName="Founderizer.Windows.Sample.SampleFleet.json" />
     <!-- The Mac's string catalog: the window's own words of the first run are held to it (FirstRunWordsTests). -->
     <None Include="../../Localization/Localizable.xcstrings" Link="catalog/Localizable.xcstrings" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The product's icon, whose largest picture BrandTests finds in a built program. -->
+    <None Include="../Founderizer.Windows/Assets/Founderizer.ico" Link="brand/Founderizer.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

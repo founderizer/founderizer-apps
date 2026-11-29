@@ -291,9 +291,9 @@ public static partial class CrashReports
     }
 
     /// <summary>**A throw that the app dropped after its exit began** (<paramref name="what"/>: a continuation of the UI
-    /// thread's context, or a callback of the queue's wrapper): no crash and no end, but its record, one line of the log
-    /// with its types and frames and none of its words; so a throw out of the store's dispose, which comes in the window's
-    /// Closed (OwnerStore.DisposeAsync), leaves its types and frames. A cancel (an OperationCanceledException, which a
+    /// thread's context, a callback of the queue's wrapper, or the store's dispose, whose throw the window's first Closed
+    /// handler takes itself): no crash and no end, but its record, one line of the log with its types and frames and none
+    /// of its words. A cancel (an OperationCanceledException, which a
     /// normal close makes; also a TaskCanceledException of an HttpClient's timeout) writes no line; an AggregateException
     /// of cancels only still writes one. The lines share the run's cap with the tasks' exceptions that nobody read
     /// (<see cref="Lines"/>: 20 lines, and then one line that says that the next ones are not written).</summary>

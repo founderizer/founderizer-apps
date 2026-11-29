@@ -118,6 +118,10 @@ internal sealed class Field : Grid
         }
         box.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
         box.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+        // The placeholder in the pictures' colour in each state. WinUI's TextBox reads the placeholder's colour from
+        // this property, and its theme resource only while the property is empty: a resource of the box alone left the
+        // placeholder in WinUI's own near white, which reads as typed words (measured 28 November 2026).
+        box.PlaceholderForeground = look.Placeholder ?? Look.Muted;
         box.TextChanged += (_, _) => Typed?.Invoke(box.Text);
         box.KeyDown += Key;
 

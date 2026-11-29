@@ -310,14 +310,13 @@ struct ChatsPage: View {
 
     /// The last line of the conversation: who wrote it and its first words. Its words lose their Markdown marks here,
     /// as its bubble draws them, the owner's as an agent's (the Mac's list does the same). **"You: " only before his
-    /// own words**: words that another hand sent for him, which his chat draws in the bubble's outline (owner feature
-    /// `message_hands`, `OwnerHand`), stand alone.
+    /// own words**: words that another hand sent for him, which his chat draws in the bubble's outline, have that hand's
+    /// words before them (owner feature `message_hands`, `OwnerHand.rowLine`).
     static func lastLine(_ last: MobilePreview?, features: Set<String>) -> String {
         // No full stop: an empty line in the Mac's form (fix round 2, item 35).
         guard let last else { return String(l10n: "No messages yet") }
-        let his = !last.isFromAgent
-            && !OwnerHand.look(features: Array(features), hand: last.hand, runtime: last.runtime).outlined
-        let text = his ? String(l10n: "You: \(MessageBlock.plain(last.preview))") : MessageBlock.plain(last.preview)
+        let words = MessageBlock.plain(last.preview)
+        let text = last.isFromAgent ? words : OwnerHand.rowLine(words, features: Array(features), hand: last.hand)
         return text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
     }
 }

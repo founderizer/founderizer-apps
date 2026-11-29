@@ -23,6 +23,7 @@ seven pictures that the owner approved (`windows-app-pictures.md` in the plans f
 | `Founderizer.Owner/Vault/` | the vault's core (step 2, piece L5): the seal, the recovery code, the fingerprints, the secure form as a model, the owner's signatures and their order, the reading of the vault and its plan, the owner access key; held to `../vectors/vault-seal.json` and `owner-replace.json` | any OS |
 | `Founderizer.SelfCheck/` | a small program that runs the vectors, published with Native AOT: the proof that the library and BouncyCastle work with no JIT | any OS |
 | `PARITY.md`, `parity.py` | each feature name of the hub and its state on Windows, and the script that prints each name with no line | |
+| `Founderizer.Windows/Brand.props` | the brand of each program (the app, the launcher, and so the setup, the Start menu's entry and the list of installed apps): the product's icon, `Founderizer.Windows/Assets/Founderizer.ico`, which `Assets/make_app_icon.py` makes from the Mac's `app/AppIcon-1024.png` with the mark's corner, and "Founderizer" as the product, the description and the company. The window shows the same icon (`MainWindow.ShowIcon`, from the file beside the program) | |
 | `../vectors/` | the shared test vectors and `make_vectors.py`, which makes them with the hub's own code | |
 
 The routes are the device routes of `hub.py` `DEVICE_PATHS`: a PC of an owner who has a Mac is an owner device, as
@@ -1067,8 +1068,9 @@ How the window draws the library's first run, for the window pieces after it (U2
   for each refusal of the owner's key (`Fleet/OwnerKeyLine.cs`), until piece L6 repairs them by itself.
 - **The key, the VPS and the build pages (piece U2, `Navigation/Routes.Fleet.cs`)**: `KeyPage` (Your Tailscale key,
   with the Mac's `PolicyLines` for a policy file that the PC may not write), `CloudPage` (A VPS for your fleet),
-  `TokenPage` (a provider's token, "Your fleet" with a combo box under each server, the account's list, the token of
-  the manager's own provider, and the build while the hub's server is made), `VpsPage` (Other VPS: the address, the
+  `TokenPage` (a provider's token with its step-by-step guide under the field, `CloudProviders.Guide`, the Mac's
+  `GuideLink`; "Your fleet" with a combo box under each server, the account's list, the token of the manager's own
+  provider, and the build while the hub's server is made), `VpsPage` (Other VPS: the address, the
   check, the password once, the key's card "SSH key · Choose key" where `VpsView.TakesKey` says, and the passphrase's
   field only for a key with a passphrase), and `InstallPage` (the build page, the stop with each step and Try again, a
   stop for the network's key, checks that did not pass; Report a problem comes with its form, piece U11). The parts are in `SetupParts.cs`
@@ -1310,19 +1312,22 @@ process at a time.
   the end adds one act at its start; each runs once, wrapped, off the UI thread, with one bound of 2 seconds for the
   whole list; none is added yet), then TerminateProcess with exit code 70, also when the line cannot be written: no
   report, and no event 1026 or 1025. A task's exception that nobody read is a line too, and ends nothing; so is a throw
-  that the context or the wrapper drops after the exit began (no line for a cancel), such as a throw out of the store's
-  dispose, which comes in the window's Closed before any wait; these lines share one cap of 20 lines in a run, and then
-  one line that says that the next are not written. update.log also holds the updater's and the launcher's lines,
-  which carry an exception's message (a path can hold the user's name): nothing sends it, and a later send must not send
-  it whole. **The last acts do not run** for a native crash, a native fast fail, `Environment.FailFast`, a stack overflow
-  or a kill: no handler of the app runs there. No program of the app turns on a crash dump (a .NET dump variable, WER's
+  that the context or the wrapper drops after the exit began (no line for a cancel), and a throw out of the store's
+  dispose, which the window's first Closed handler takes itself (it begins the exit before any other handler of the
+  close, and `DisposeEnd.Ended` writes the line of the dispose's task) and which may leave no line (`PARITY.md`); these
+  lines share one cap of 20 lines in a run, and then one line that says that the next are not written.
+  update.log also holds the updater's and the launcher's lines, which carry an exception's message (a path can hold the
+  user's name), and the setup's own full path at each run: nothing sends it, and a later send must not send it whole.
+  **The last acts do not run** for a native crash, a native fast fail, `Environment.FailFast`, a stack overflow or a
+  kill: no handler of the app runs there. No program of the app turns on a crash dump (a .NET dump variable, WER's
   LocalDumps, a just-in-time debugger): `WindowRulesTests.NoProgramOfTheAppTurnsOnACrashDump` holds it, over the
   window's, the launcher's, the install's and the libraries' sources. What the PC's own settings can still take is in
   `PARITY.md`.
 - **The proofs' fault on purpose** (`FOUNDERIZER_FAULT`, proofs' builds only): `pool` throws on a pool thread, `ui` in
   an async void method of the UI thread, `queue` in a callback that the app gives the queue (through `UiQueue`), `xaml`
-  in a handler of a XAML element's event (the window's root, `Loaded`; WinUI's `UnhandledException`), `dispose` out of
-  the store's dispose at the window's close (a dropped throw's line), with words that the line of update.log must not
+  in a handler of a XAML element's event (the window's root, `Loaded`; WinUI's `UnhandledException`), `dispose` as a task
+  of the store's dispose that is faulted at once, at the window's close (the release route of a held answer's throw:
+  `DisposeEnd.Ended` writes its line), with words that the line of update.log must not
   hold. `FOUNDERIZER_FIRST_CHANCE=1` with `FOUNDERIZER_DEBUG_LOG` writes
   each exception as it is thrown, with its stack, to the debug log. A release build reads neither: `Proofs.On` is the
   constant `false` there (`Proofs.cs`), so `Proofs.Variable` gives null and `App`'s debug log is null.

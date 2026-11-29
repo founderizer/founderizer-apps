@@ -124,6 +124,7 @@ The app then ends once the owner has been away from its window for 120 seconds a
 
 **The keys.** A release build trusts only the lines of `release-key.pub` (`Update/ReleaseChannel.cs`, as the Mac's
 `AppUpdate.swift` holds them) and reads the approved track, since the hub gives the PC no setting for early releases
-yet; the lines of `early-key.pub` are there for that day. A build with the proofs' switch takes a test channel, its
-certificate's SHA-256, a test key and a shorter clock from the proofs' variables (`FOUNDERIZER_UPDATE_*`); a release
-build holds none of them, not even their names (`vm/README.md`, "The release in the VM").
+yet; the Mac's early key, the first key line of `early-key.pub`, is there for that day (the file's second key line,
+the release server's key, signs no build). A build with the proofs' switch takes a test channel, its certificate's
+SHA-256, a test key and a shorter clock from the proofs' variables (`FOUNDERIZER_UPDATE_*`); a release build holds
+none of them, not even their names (`vm/README.md`, "The release in the VM").

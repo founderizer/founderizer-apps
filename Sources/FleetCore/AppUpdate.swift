@@ -18,10 +18,11 @@ import Foundation
 /// **The signature decides, never a URL and never a version string.** A manifest that does not verify against the
 /// release key is not read, not recorded and not offered. This build carries those keys (`shippedKeys`), the lines
 /// of the fleet repository's `release-key.pub`, which the website serves at `/.well-known/founderizer-keys`, and the
-/// early key of its `early-key.pub` (`earlyKeys`), which it trusts only while the fleet it drives takes releases
-/// early (PRODUCT.md 4.3, "Who signs a release, and the two tracks"). A build that carries none refuses every
-/// manifest and the screen says so, which is the safe state and not a gap: an app that cannot check an update takes
-/// none.
+/// Mac's early key, the first key line of its `early-key.pub` (`earlyKeys`), which it trusts only while the fleet it
+/// drives takes releases early (PRODUCT.md 4.3, "Who signs a release, and the two tracks"). The second key line of
+/// that file, the release server's early key, signs fleet releases only and never a build, so no build carries it. A
+/// build that carries none refuses every manifest and the screen says so, which is the safe state and not a gap: an
+/// app that cannot check an update takes none.
 ///
 /// **Only our side can refuse, never the Mac.** Founderizer has no subscription since 10 November 2026. Today's
 /// channel still answers `401` or `402` to a fleet whose hub holds no token of the old subscription (PRODUCT.md 4.2),
@@ -53,9 +54,10 @@ public enum AppUpdate {
         pQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY=
         """
 
-    /// The early keys: the lines of `early-key.pub`, which sign each build as it is published. This app trusts them only
-    /// while the fleet it drives takes releases early (`ReleaseState.early`): the owner's own fleet and Macs, which take
-    /// each build before any customer does.
+    /// The early keys of a build: the Mac's early key, the first key line of `early-key.pub`, which signs each build
+    /// as it is published. The file's second key line, the release server's key, signs no build and is not here.
+    /// This app trusts them only while the fleet it drives takes releases early (`ReleaseState.early`): the owner's
+    /// own fleet and Macs, which take each build before any customer does.
     public static let earlyKeys = "VxNkV9MNGrcPp62dGE9/mQjXsfgq7WAfWfnNzWSGZe4="
 
     /// Whether this build can check a manifest at all. A build with no key offers nothing — which is the same
@@ -252,6 +254,102 @@ extension AppUpdate {
     }
 }
 
+// ---------------------------------------------------------------- what an update changed
+
+/// **What changed in an update** (app-train-2026-11-28/DESIGN.md, (c); the owner's answer of 28 November 2026: "the
+/// newest change, then and N more, the list on a press"). The release job serves the list beside the build as
+/// `Founderizer-<version>.changes.json`, and the manifest's signed `notes` is its address with its SHA-256,
+/// `<channel>/downloads/Founderizer-<version>.changes.json?sha256=<hex>` (release-host.py), so the list is as signed as
+/// the build. The Update row shows `lines[0]` and "and N more" (N = `count` - 1); its window shows all of `lines`.
+///
+/// **Every value keeps these rules, so a view needs no check of its own:** `lines` holds 1 to 50 lines, each one line
+/// of 1 to 140 characters with no control character, and `count` is at least `lines.count`. The `init` gives nil for
+/// anything else, and a read of the file or of a kept file gives nil too; a nil is no list, and the row says "Update"
+/// alone.
+public struct AppUpdateChanges: Codable, Equatable, Sendable {
+    /// The version name of the build that the list is for (`AppManifest.version`, "0.1.500").
+    public let version: String
+    /// That build's number (`AppManifest.build`). A list goes only with the build that it was read for
+    /// (`WaitingBuild.changes`).
+    public let build: Int
+    /// The changes, newest first: at most the newest `linesMost`, each one line in plain words for customers, as the
+    /// session that shipped the change wrote it (in English). Never empty.
+    public let lines: [String]
+    /// How many changes the update holds: `lines.count` or more, since `lines` keeps only the newest `linesMost`. The
+    /// row's "and N more" is `count - 1`.
+    public let count: Int
+
+    /// The most lines of a list: `count` holds all the changes.
+    public static let linesMost = 50
+    /// The most characters of one line, counted as Unicode scalars, as release-host.py counts them.
+    public static let lineMost = 140
+    /// The most bytes of the file: 16 KB.
+    public static let fileMost = 16 * 1024
+
+    /// The list, or nil when it breaks a rule of this type: no line, more than `linesMost`, a line that is not one line
+    /// of 1 to `lineMost` characters with no control character, or a count below the lines.
+    public init?(version: String, build: Int, lines: [String], count: Int) {
+        guard (1...AppUpdateChanges.linesMost).contains(lines.count), (lines.count...2_000_000_000).contains(count),
+              lines.allSatisfy(AppUpdateChanges.isLine) else { return nil }
+        self.version = version
+        self.build = build
+        self.lines = lines
+        self.count = count
+    }
+
+    /// A kept list is read by the same rules: a file of the disk can be damaged or come from another build of the app.
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        guard let list = AppUpdateChanges(version: try fields.decode(String.self, forKey: .version),
+                                          build: try fields.decode(Int.self, forKey: .build),
+                                          lines: try fields.decode([String].self, forKey: .lines),
+                                          count: try fields.decode(Int.self, forKey: .count)) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                    debugDescription: "not a list of changes"))
+        }
+        self = list
+    }
+
+    /// One line of a list: 1 to `lineMost` characters, and none of them a control character (C0, DEL, C1), a line end
+    /// (U+2028, U+2029), a mark that turns the order of the text (U+202A to U+202E, U+2066 to U+2069) or a character
+    /// with no width (U+200B to U+200F, U+2060, U+FEFF): the characters of release-host.py's NOT_IN_A_LINE that a Swift
+    /// string can hold. The vectors' `taken_lines` and `refused_lines` hold both rules to the same lines.
+    static func isLine(_ line: String) -> Bool {
+        let scalars = line.unicodeScalars
+        return (1...lineMost).contains(scalars.count) && !scalars.contains { scalar in
+            switch scalar.value {
+            case 0x00...0x1F, 0x7F...0x9F, 0x200B...0x200F, 0x2028...0x202E, 0x2060, 0x2066...0x2069, 0xFEFF: true
+            default: false
+            }
+        }
+    }
+}
+
+extension AppUpdate {
+    /// The address of a manifest's list of changes and the SHA-256 that its signed `notes` gives for it, or nil, and
+    /// then nothing is asked: notes that are not one of our addresses (the rule of `AppManifest.notesLink`), or whose
+    /// query is not exactly `sha256=<64 lower-case hex>`. An old manifest's `<channel>/download` gives nil.
+    static func changesAddress(_ manifest: AppManifest, channel: String) -> (url: URL, sha256: String)? {
+        guard let link = manifest.notesLink(channel: channel), let query = link.query,
+              query.range(of: "^sha256=[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+        return (link, String(query.dropFirst("sha256=".count)))
+    }
+
+    /// The list of changes in `body`, the bytes served at the address of `manifest`'s notes, or nil: more than
+    /// `AppUpdateChanges.fileMost` bytes, a SHA-256 other than `sha256`, no JSON object of exactly version, build, count
+    /// and lines, a version or build other than the manifest's, or a list that breaks a rule of `AppUpdateChanges`.
+    static func readChanges(_ body: Data, sha256: String, manifest: AppManifest) -> AppUpdateChanges? {
+        guard body.count <= AppUpdateChanges.fileMost,
+              SHA256.hash(data: body).map({ String(format: "%02x", $0) }).joined() == sha256,
+              let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              Set(raw.keys) == ["version", "build", "count", "lines"],
+              let version = raw["version"] as? String, version == manifest.version,
+              let build = whole(raw["build"]), build == manifest.build,
+              let count = whole(raw["count"]), let lines = raw["lines"] as? [String] else { return nil }
+        return AppUpdateChanges(version: version, build: build, lines: lines, count: count)
+    }
+}
+
 // ---------------------------------------------------------------- this app, and what the channel offers it
 
 /// The build of Founderizer that is running.
@@ -287,10 +385,39 @@ public struct AppVersion: Equatable, Sendable, Comparable {
 public struct WaitingBuild: Codable, Equatable, Sendable {
     public let version: String
     public let build: Int
+    /// **The list of changes of this build** (`AppUpdateReading.changes`), kept with it, so that the row's words draw in
+    /// the next launch's first frame too. It is only ever the list of this version and build: a list of another one is
+    /// not kept, and gives nil. A nil is no list, and the row says "Update" alone: a build with no list, a list that broke
+    /// a rule of `AppUpdateChanges`, and a file kept before lists came.
+    public let changes: AppUpdateChanges?
 
-    public init(_ manifest: AppManifest) {
+    public init(_ manifest: AppManifest) { self.init(manifest, changes: nil) }
+
+    /// **The build that a reading offers, with its list** (what the app keeps for the next launch's first frame), or nil
+    /// when the reading offers no build.
+    public init?(reading: AppUpdateReading) {
+        guard reading.offered, let manifest = reading.manifest else { return nil }
+        self.init(manifest, changes: reading.changes)
+    }
+
+    /// `manifest`'s build, with `changes` when that list is the one of this version and build.
+    public init(_ manifest: AppManifest, changes: AppUpdateChanges?) {
         version = manifest.version
         build = manifest.build
+        self.changes = WaitingBuild.bound(changes, version: version, build: build)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        version = try fields.decode(String.self, forKey: .version)
+        build = try fields.decode(Int.self, forKey: .build)
+        // A list that does not read is no list: the build it came with still waits.
+        let kept = try? fields.decodeIfPresent(AppUpdateChanges.self, forKey: .changes)
+        changes = WaitingBuild.bound(kept, version: version, build: build)
+    }
+
+    private static func bound(_ changes: AppUpdateChanges?, version: String, build: Int) -> AppUpdateChanges? {
+        changes.flatMap { $0.version == version && $0.build == build ? $0 : nil }
     }
 
     /// It still waits for this Mac only while it is newer than the build that runs: an update that was put in place
@@ -324,9 +451,19 @@ public struct AppUpdateReading: Equatable, Sendable {
     /// **The `URLError` code of a read that got no answer** (status 0), for the day's error report, which names the
     /// network's cause by its fixed word (`AppHealth.update`, W17); nil for every other read and every other error.
     public let urlError: Int?
+    /// **What the offered build changed, for the Update row** (`AppUpdateChanges`: 1 to 50 `lines`, newest first, each
+    /// one line of 1 to 140 characters, and `count` ≥ `lines.count`): the row shows `lines[0]` and "and N more" (N =
+    /// `count` - 1), its window the whole list. **A nil means no list, and the row says "Update" alone:** a read that
+    /// offers no build, a manifest whose signed notes name no list (each build before lists came, whose notes are
+    /// `<channel>/download`), and a list that failed a check: its host, its SHA-256, its size, its version and build,
+    /// or its form, and a list that the site no longer serves (404 or another 4xx: it is gone). A read of the list that
+    /// fails itself (no answer in `AppUpdateChannel.listWait`, or a 5xx) keeps the `earlier` list that
+    /// `AppUpdateChannel.read` was given, when it is one of the same version and build.
+    public let changes: AppUpdateChanges?
 
     public init(status: Int, says: String, manifest: AppManifest? = nil, offered: Bool = false,
-                refused: Bool = false, current: Bool = false, unreachable: Bool = false, urlError: Int? = nil) {
+                refused: Bool = false, current: Bool = false, unreachable: Bool = false, urlError: Int? = nil,
+                changes: AppUpdateChanges? = nil) {
         self.status = status
         self.says = says
         self.manifest = manifest
@@ -335,6 +472,13 @@ public struct AppUpdateReading: Equatable, Sendable {
         self.current = current
         self.unreachable = unreachable
         self.urlError = urlError
+        self.changes = changes
+    }
+
+    /// This reading with the list of changes of its build.
+    func with(changes: AppUpdateChanges?) -> AppUpdateReading {
+        AppUpdateReading(status: status, says: says, manifest: manifest, offered: offered, refused: refused,
+                         current: current, unreachable: unreachable, urlError: urlError, changes: changes)
     }
 }
 
@@ -353,6 +497,14 @@ public struct AppUpdateChannel: Sendable {
     public let early: Bool
     private let keys: [Data]
     private let fetch: Fetch
+    /// The read of a build's list of changes: `fetch` when a test names one, else `listNetwork`.
+    private let listFetch: Fetch
+    /// The longest time that the read of a list may take (`listWait`, or a test's own).
+    private let listTime: TimeInterval
+
+    /// **The longest time that the read of a build's list of changes takes**, so that it never holds the update: the read
+    /// of the channel waits for it, and an Update and Restart, or the install of a build, waits for that read.
+    public static let listWait: TimeInterval = 5
 
     /// - Parameters:
     ///   - channel: our channel, or the one this fleet's own hub names.
@@ -362,17 +514,22 @@ public struct AppUpdateChannel: Sendable {
     ///   - keys: the release keys this read checks with: `AppUpdate.trusted(early:)` unless a test names its own. With
     ///     none, every manifest is refused with one line.
     public init(channel: String = AppUpdate.defaultChannel, fleet: String? = nil, early: Bool = false,
-                keys: [Data]? = nil, fetch: Fetch? = nil) {
+                keys: [Data]? = nil, listWait: TimeInterval = AppUpdateChannel.listWait, fetch: Fetch? = nil) {
         self.channel = channel
         self.fleet = (fleet.map { FleetID.isValid($0) } ?? false) ? fleet : nil
         self.early = early
         self.keys = keys ?? AppUpdate.trusted(early: early)
         self.fetch = fetch ?? AppUpdateChannel.network
+        listFetch = fetch ?? AppUpdateChannel.listNetwork
+        listTime = listWait
     }
 
-    /// Ask the channel what the newest Mac build is, and say what it means for this Mac.
+    /// Ask the channel what the newest Mac build is, and say what it means for this Mac. `earlier` is the list of changes
+    /// that the app holds already (from its last read, or kept from the last launch): a read of the list that fails keeps
+    /// it, when it is the list of the same version and build, so one failed read does not take the row's words away.
     public func read(installed: AppVersion?,
-                     system: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) async -> AppUpdateReading {
+                     system: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+                     earlier: AppUpdateChanges? = nil) async -> AppUpdateReading {
         guard let site = URL(string: channel), site.scheme == "https", site.host != nil else {
             return AppUpdateReading(status: 0, says: String(l10n: "Your team names a release channel that is not an HTTPS address, so Founderizer asked nothing."))
         }
@@ -394,7 +551,48 @@ public struct AppUpdateChannel: Sendable {
         do { manifest = try AppUpdate.check(answer.body, keys: keys, channel: channel) }
         catch let refused as AppUpdateUntrusted { return AppUpdateReading(status: answer.status, says: refused.says) }
         catch { return AppUpdateReading(status: answer.status, says: String(l10n: "The channel answered something this app could not read.")) }
-        return reading(manifest, status: answer.status, installed: installed, system: system)
+        let found = reading(manifest, status: answer.status, installed: installed, system: system)
+        guard found.offered else { return found }
+        return found.with(changes: await changes(of: manifest, earlier: earlier))
+    }
+
+    /// **The list of changes of an offered build** (`AppUpdateReading.changes`): one read of the address that the
+    /// manifest's signed notes name, only when `AppUpdate.changesAddress` gives one, with no fleet id, for at most
+    /// `listTime`. A read that fails itself (no answer, none in time, or a 5xx) gives `earlier` when it is the list of
+    /// this version and build, else nil. Any other answer but 200 is a list that is gone (a list taken down, as one with
+    /// a private value would be), and gives nil, as a file that `AppUpdate.readChanges` refuses does.
+    func changes(of manifest: AppManifest, earlier: AppUpdateChanges?) async -> AppUpdateChanges? {
+        guard let address = AppUpdate.changesAddress(manifest, channel: channel) else { return nil }
+        let same = earlier.flatMap { $0.version == manifest.version && $0.build == manifest.build ? $0 : nil }
+        let read = listFetch
+        guard let answer = await AppUpdateChannel.within(listTime, { try await read(address.url, ["Accept": "application/json"]) }),
+              !(500...599).contains(answer.0) else { return same }
+        guard answer.0 == 200 else { return nil }
+        return AppUpdate.readChanges(answer.1, sha256: address.sha256, manifest: manifest)
+    }
+
+    /// What `work` gives, or nil when it fails or takes longer than `seconds`: then it is cancelled.
+    static func within<Value: Sendable>(_ seconds: TimeInterval,
+                                        _ work: @escaping @Sendable () async throws -> Value) async -> Value? {
+        await withTaskGroup(of: Value?.self) { group in
+            group.addTask { try? await work() }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
+
+    /// The first `most` bytes of `bytes`, and no byte after them is read: a longer answer is never loaded whole.
+    static func capped<Bytes: AsyncSequence>(_ bytes: Bytes, most: Int) async throws -> Data where Bytes.Element == UInt8 {
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count >= most { break }
+        }
+        return data
     }
 
     /// What a checked manifest means for the Mac that is running.
@@ -476,6 +674,22 @@ public struct AppUpdateChannel: Sendable {
         let (data, answer) = try await URLSession(configuration: configuration).data(for: request)
         guard let http = answer as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         return (http.statusCode, data)
+    }
+
+    /// The real read of a list of changes, as `network` reads, with `listWait` for the whole read and at most one byte
+    /// more than `AppUpdateChanges.fileMost`, which `AppUpdate.readChanges` then refuses.
+    private static let listNetwork: Fetch = { url, headers in
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = AppUpdateChannel.listWait
+        configuration.timeoutIntervalForResource = AppUpdateChannel.listWait
+        var request = URLRequest(url: url)
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        let (bytes, answer) = try await URLSession(configuration: configuration).bytes(for: request)
+        guard let http = answer as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (http.statusCode, try await AppUpdateChannel.capped(bytes, most: AppUpdateChanges.fileMost + 1))
     }
 }
 

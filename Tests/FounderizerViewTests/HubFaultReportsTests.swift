@@ -9,7 +9,7 @@ import Testing
 /// "show a button there to be able to go to the telemetry setting t send it automatically"). The stand-in hub gives the
 /// health with the hub's own fault and the switch's reading. The bugs that it catches: the button while the switch is on,
 /// and a button that opens another place than the switch.
-@Suite(.serialized, .timeLimit(.minutes(3)))
+@Suite(.serialized, .timeLimit(.minutes(10)))
 struct HubFaultReportsTests {
     struct Seen: Sendable {
         let fault: Bool

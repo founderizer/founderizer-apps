@@ -50,6 +50,8 @@ struct RefusalWordsVectorsTests {
     /// `people_most`, `handle_owner` and `handle_taken` (a new person at the fleet's most people, and a handle that the
     /// owner or another person has: the English of before, with a code for the join wire's let-in, 28 November 2026)
     /// wait for their Spanish.
+    /// `steps_newest_app` (the press of an app that shows no steps, of an option that goes on to the next question of
+    /// a card with steps, owner API 1.404) waits for its Spanish; an app that draws steps sends the whole press.
     private static let waiting: Set<String> = ["about_unreadable", "card_words_from_tool", "copy_no_room",
                                                "copy_over_format", "handle_owner", "handle_taken", "join_file",
                                                "join_no_code", "join_two",
@@ -59,8 +61,8 @@ struct RefusalWordsVectorsTests {
                                                "restore_no_room",
                                                "role_no_set", "role_sets_contacts_off", "secret_app_setting",
                                                "secret_value_asked",
-                                               "signature_unchecked", "teams_off", "teams_part_missing",
-                                               "update_waits_for_copy"]
+                                               "signature_unchecked", "steps_newest_app", "teams_off",
+                                               "teams_part_missing", "update_waits_for_copy"]
 
     /// The codes that have a case: every code of the hub's table that is not waiting.
     private static func known(_ table: RefusalVectors.Table) -> [String] {

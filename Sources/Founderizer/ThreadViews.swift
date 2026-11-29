@@ -975,15 +975,15 @@ struct TaskRequest: View {
 
     var body: some View {
         if task.requester == "owner" {
-            OwnerBubble(text: task.details)
+            OwnerBubble(text: task.details, hand: .his)
         } else if let words = task.ownersWords {
-            OwnerBubble(text: words)
+            OwnerBubble(text: words, hand: .his)
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 AgentNamed(agent: task.requester) { Text(task.requester.agentLabel).lineLimit(1) }
                     .font(ChatStyle.detail).foregroundStyle(FleetStyle.muted)
                     .accessibilityAddTraits(.isHeader)
-                OwnerBubble(text: task.details, theirs: true)
+                OwnerBubble(text: task.details, theirs: true, hand: .his)
             }
         }
     }

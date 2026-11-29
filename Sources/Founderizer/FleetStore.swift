@@ -425,19 +425,19 @@ final class FleetStore {
     /// thread, and the reading came in between two flicks of a scroll.
     func answered(_ need: OwnerNeed) -> (mark: AnsweredMark, task: FleetTask?) {
         // A view that asks reads `state`, so a new reading draws it again.
-        guard let state else { return (need.answeredMark(in: nil), nil) }
+        guard let state else { return (need.answeredMark(in: nil, names: nameBook), nil) }
         if answeredCache.reading != readingCount { answeredCache = (readingCount, nil, [:]) }
         let key = AnsweredKey(need)
         if let kept = answeredCache.byNeed[key] { return kept }
         let tasks = answeredCache.tasks ?? Dictionary(state.tasks.map { ($0.id, $0) }) { first, _ in first }
         answeredCache.tasks = tasks
         let task = need.task.flatMap { tasks[$0] }
-        let answered = (mark: need.answeredMark(in: state) { tasks[$0] }, task: task)
+        let answered = (mark: need.answeredMark(in: state, names: nameBook) { tasks[$0] }, task: task)
         answeredCache.byNeed[key] = answered
         return answered
     }
-    /// What `OwnerNeed.answeredMark(in:)` reads of a request, so a card given a request that differs from the reading's
-    /// own copy gets its own mark.
+    /// What `OwnerNeed.answeredMark(in:names:)` reads of a request, so a card given a request that differs from the
+    /// reading's own copy gets its own mark.
     private struct AnsweredKey: Hashable {
         let id: Int, task: Int?, teamState: String?, teamReason: String?, given: Bool, chosen: Int?, by: String
         init(_ need: OwnerNeed) {
@@ -447,6 +447,10 @@ final class FleetStore {
     }
     @ObservationIgnored private var answeredCache: (reading: Int, tasks: [Int: FleetTask]?,
                                                     byNeed: [AnsweredKey: (mark: AnsweredMark, task: FleetTask?)]) = (-1, nil, [:])
+    /// **The book of roles that `answered(_:)` names agents by**: the app's one book. A check can give its store a book
+    /// of its own before its first read, and fills it itself: the store's readings still fill the app's book
+    /// (`state`), never this one.
+    @ObservationIgnored var nameBook = AgentNames.shared
     /// **His list "Asked by me" (`HubState.askedByMe`), read once for each reading**, as `asks` is: the Tasks page and
     /// an ask's card read it at each of their frames, and it walks every task of the fleet. nil on a hub that does not
     /// keep the list, where the Tasks page shows no switch.

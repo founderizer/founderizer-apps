@@ -49,14 +49,19 @@ extension OwnerNeed {
     ///   agent that raised it has his answer.
     /// A card that he answered in words keeps no mark, and the key card and the Run card keep their own: the card
     /// decides those, as it did for the check.
-    public func answeredMark(in state: HubState?) -> AnsweredMark {
-        answeredMark(in: state) { id in state?.tasks.first { $0.id == id } }
+    ///
+    /// `names` is the book of roles that the words name each agent by: the app gives its one book
+    /// (`AgentNames.shared`). It has no default, so a call that forgets it does not build: a check gives a book of its
+    /// own, because the stores of other checks fill the app's book while the checks run side by side (App shell, 29
+    /// November 2026: "Fleet Manager has your answer" came out as "Manager has your answer" by timing).
+    public func answeredMark(in state: HubState?, names: AgentNames) -> AnsweredMark {
+        answeredMark(in: state, names: names) { id in state?.tasks.first { $0.id == id } }
     }
 
     /// The same, with its task found by `found` in place of a search of every task of the reading (the Mac's index of
     /// a reading's tasks, `FleetStore.answered(_:)`).
-    public func answeredMark(in state: HubState?, found taskOf: (Int) -> FleetTask?) -> AnsweredMark {
-        let received = AnsweredMark.done(words: String(l10n: "\(by.agentLabel) has your answer"))
+    public func answeredMark(in state: HubState?, names: AgentNames, found taskOf: (Int) -> FleetTask?) -> AnsweredMark {
+        let received = AnsweredMark.done(words: String(l10n: "\(names.label(by)) has your answer"))
         guard let state, state.ui_features?.contains(AnsweredMark.feature) == true else { return received }
         switch team_state {
         case "making": return .working(words: String(l10n: "The hub makes the change"), agent: nil, title: nil)
@@ -74,7 +79,7 @@ extension OwnerNeed {
         default: break
         }
         if mark.inWork {
-            return .working(words: "\(found.owner.agentLabel) · \(found.title)", agent: found.owner, title: found.title)
+            return .working(words: "\(names.label(found.owner)) · \(found.title)", agent: found.owner, title: found.title)
         }
         // his own pause, which the hub confirmed: the row's mark of it, gray. The hub writes a hold "requested", then
         // "stopped" once its stop is confirmed (or "not_confirmed", orange), then "released"; "paused" is only its word

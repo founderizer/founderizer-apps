@@ -155,6 +155,9 @@ internal sealed class FakeHub : IDisposable
 
     public Uri Address => Server.Address;
     public string Db => Snapshot["db"]!.GetValue<string>();
+    /// <summary>The hub's clock: the reading's time, which an upload takes as its created (a test moves it on).</summary>
+    public double Time => Snapshot["time"]!.GetValue<double>();
+    public string TimeText => Time.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
     private string ETag => "\"" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(Snapshot.ToJsonString())))[..16] + "\"";
 
     private byte[]? Answer(Seen seen)
@@ -252,7 +255,7 @@ internal sealed class FakeHub : IDisposable
         {
             if (RefuseUpload is { } refused) return LoopbackHub.Json(refused.Status, refused.Body);
             var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(seen.Body));
-            return LoopbackHub.Json(200, $$"""{"id":7,"name":"{{seen.Header("X-Fleet-Name")}}","mime":"{{seen.Header("Content-Type")}}","size":{{seen.Body.Length}},"sha256":"{{hash}}","created":1.0}""");
+            return LoopbackHub.Json(200, $$"""{"id":7,"name":"{{seen.Header("X-Fleet-Name")}}","mime":"{{seen.Header("Content-Type")}}","size":{{seen.Body.Length}},"sha256":"{{hash}}","created":{{TimeText}}}""");
         }
         if (seen.Method == "POST")
         {

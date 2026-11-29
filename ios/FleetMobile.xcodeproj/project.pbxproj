@@ -60,6 +60,11 @@
 		AC000000000000000000D4 /* TalkAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000D4 /* TalkAudio.swift */; };
 		AC000000000000000000D5 /* TalkPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000D5 /* TalkPage.swift */; };
 		AC000000000000000000D6 /* TalkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000D6 /* TalkTests.swift */; };
+		AC00000000000000000101 /* SiriWords.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000101 /* SiriWords.swift */; };
+		AC00000000000000000102 /* SiriFleet.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000102 /* SiriFleet.swift */; };
+		AC00000000000000000103 /* SiriIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000103 /* SiriIntents.swift */; };
+		AC00000000000000000104 /* SiriTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000104 /* SiriTests.swift */; };
+		AC00000000000000000105 /* AppShortcuts.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000105 /* AppShortcuts.xcstrings */; };
 		AC000000000000000000A2 /* SampleFleetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000A2 /* SampleFleetTests.swift */; };
 		AC000000000000000000A3 /* MobileRefusalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000A3 /* MobileRefusalTests.swift */; };
 		AC000000000000000000B1 /* MobileRecommendedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000B1 /* MobileRecommendedTests.swift */; };
@@ -152,6 +157,11 @@
 		AB000000000000000000D4 /* TalkAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkAudio.swift; sourceTree = "<group>"; };
 		AB000000000000000000D5 /* TalkPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkPage.swift; sourceTree = "<group>"; };
 		AB000000000000000000D6 /* TalkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkTests.swift; sourceTree = "<group>"; };
+		AB00000000000000000101 /* SiriWords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriWords.swift; sourceTree = "<group>"; };
+		AB00000000000000000102 /* SiriFleet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriFleet.swift; sourceTree = "<group>"; };
+		AB00000000000000000103 /* SiriIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriIntents.swift; sourceTree = "<group>"; };
+		AB00000000000000000104 /* SiriTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriTests.swift; sourceTree = "<group>"; };
+		AB00000000000000000105 /* AppShortcuts.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = AppShortcuts.xcstrings; sourceTree = "<group>"; };
 		AB000000000000000000A2 /* SampleFleetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleFleetTests.swift; sourceTree = "<group>"; };
 		AB000000000000000000A3 /* MobileRefusalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileRefusalTests.swift; sourceTree = "<group>"; };
 		AB000000000000000000B1 /* MobileRecommendedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileRecommendedTests.swift; sourceTree = "<group>"; };
@@ -233,6 +243,7 @@
 				AB00000000000000000031 /* PrivacyInfo.xcprivacy */,
 				AB000000000000000000F0 /* Localizable.xcstrings */,
 				AB000000000000000000F5 /* InfoPlist.xcstrings */,
+				AB00000000000000000105 /* AppShortcuts.xcstrings */,
 				AA00000000000000000010 /* Info.plist */,
 				AB00000000000000000032 /* FleetMobile.entitlements */,
 				AA00000000000000000011 /* README.md */,
@@ -288,6 +299,9 @@
 				AB000000000000000000D3 /* TalkFleet.swift */,
 				AB000000000000000000D4 /* TalkAudio.swift */,
 				AB000000000000000000D5 /* TalkPage.swift */,
+				AB00000000000000000101 /* SiriWords.swift */,
+				AB00000000000000000102 /* SiriFleet.swift */,
+				AB00000000000000000103 /* SiriIntents.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -323,6 +337,7 @@
 				AB000000000000000000B1 /* MobileRecommendedTests.swift */,
 				AB000000000000000000E5 /* VoiceNoteTests.swift */,
 				AB000000000000000000D6 /* TalkTests.swift */,
+				AB00000000000000000104 /* SiriTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -500,6 +515,7 @@
 				AC00000000000000000031 /* PrivacyInfo.xcprivacy in Resources */,
 				AC000000000000000000F1 /* Localizable.xcstrings in Resources */,
 				AC000000000000000000F6 /* InfoPlist.xcstrings in Resources */,
+				AC00000000000000000105 /* AppShortcuts.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -622,6 +638,9 @@
 				AC000000000000000000D3 /* TalkFleet.swift in Sources */,
 				AC000000000000000000D4 /* TalkAudio.swift in Sources */,
 				AC000000000000000000D5 /* TalkPage.swift in Sources */,
+				AC00000000000000000101 /* SiriWords.swift in Sources */,
+				AC00000000000000000102 /* SiriFleet.swift in Sources */,
+				AC00000000000000000103 /* SiriIntents.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -654,6 +673,7 @@
 				AC000000000000000000B1 /* MobileRecommendedTests.swift in Sources */,
 				AC000000000000000000E5 /* VoiceNoteTests.swift in Sources */,
 				AC000000000000000000D6 /* TalkTests.swift in Sources */,
+				AC00000000000000000104 /* SiriTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

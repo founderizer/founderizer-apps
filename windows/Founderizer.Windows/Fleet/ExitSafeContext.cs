@@ -95,8 +95,7 @@ internal sealed class ExitSafeContext : SynchronizationContext
                 fault(e);
                 return;
             }
-            // Its record: one line of update.log with its types and frames (so a throw out of the store's dispose, which comes
-            // in the window's Closed, leaves its types and frames there), and the proofs' note.
+            // Its record: one line of update.log with its types and frames, and the proofs' note.
             try { exit.Dropped?.Invoke(e); }
             catch (Exception) { }
             try { exit.Note?.Invoke("exit: a continuation threw after the exit began, and it was dropped"); }

@@ -33,4 +33,12 @@ final class TestDefaults: UserDefaults, @unchecked Sendable {
     deinit {
         try? FileManager.default.removeItem(at: folder)
     }
+
+    /// **A value that this test process reads from its own registration domain**, which lives in memory only: it
+    /// writes no plist anywhere, so it leaves nothing in ~/Library/Preferences. For a value that AppKit reads before
+    /// any view exists (`NSAutomaticWindowAnimationsEnabled`, `ViewHost`); a value of the app's own goes into a
+    /// test's `TestDefaults`.
+    static func registerForThisProcess(_ values: [String: Any]) {
+        UserDefaults.standard.register(defaults: values)
+    }
 }

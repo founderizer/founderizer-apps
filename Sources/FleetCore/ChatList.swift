@@ -21,9 +21,9 @@ public enum ChatList {
     /// after that message, what it is doing (`AgentActivity.doingNow`, the line that row had before), as a chat app
     /// says "typing…". A question the agent asks in its chat while it works is newer than its task, so it is not
     /// hidden behind the task. Nil before the first message, and the row then shows the name alone. **"You: " only
-    /// before his own words**: words that another hand sent for him, which his chat draws in the bubble's outline
-    /// (owner feature `message_hands`, `OwnerHand`; `features`, the hub's), stand alone, as on the iPhone and the PC.
-    public static func preview(_ agent: String, last: ChatEntry?, tasks: [FleetTask], features: [String]? = nil) -> String? {
+    /// before his own words**: words that another hand sent for him, which his chat draws in the bubble's outline, have
+    /// that hand's words before them (owner feature `message_hands`, `OwnerHand.rowLine`; `features`, the hub's).
+    public static func preview(_ agent: String, last: ChatEntry?, tasks: [FleetTask], features: [String]?) -> String? {
         if let doing = AgentActivity.doingNow(agent, tasks: tasks), let moved = moved(agent, tasks: tasks),
            moved >= last?.created ?? 0 {
             return doing
@@ -34,7 +34,7 @@ public enum ChatList {
             // A message of files alone is its files, as the chat shows it.
             let files = (message.attachments ?? []).map(\.name).joined(separator: ", ")
             let words = plain(message.text) ?? plain(files)
-            return message.look(features: features).outlined ? words : words.map { String(l10n: "You: \($0)") }
+            return words.map { OwnerHand.rowLine($0, features: features, hand: message.hand) }
         case nil: return nil
         }
     }
@@ -77,7 +77,8 @@ public enum ChatList {
     /// restart every row said that minute over a chat whose last message was two days old (the owner, 14 November
     /// 2026: "last message is from Thursday but on the sidebar it says 8:09 today"). Nil before the first message.
     public static func lastTime(_ last: ChatEntry?) -> Double? {
-        preview("", last: last, tasks: []) == nil ? nil : last?.created
+        // only whether the last entry has words: the hub's features change none of them into none
+        preview("", last: last, tasks: [], features: nil) == nil ? nil : last?.created
     }
 
     /// **That time as a chat app writes it at the end of a conversation's row** (the owner, 13 November 2026, with

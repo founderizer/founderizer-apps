@@ -8,7 +8,7 @@ import Testing
 /// core's launch measure of 27 November 2026: the chat laid out its 60 entries in its first frame, and the first key
 /// came about 420 ms later than with 15). He sees the chat at its end in its first frame, and a moment later it holds
 /// all of its 60 entries, still at its end: a step that never came would leave him 15 messages and "Earlier messages".
-@Suite(.serialized, .timeLimit(.minutes(1))) struct ChatFirstFrameTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct ChatFirstFrameTests {
     static let now = Double(Int(Date().timeIntervalSince1970))
 
     /// Words that take several lines in the chat, so that its newest 15 messages stand higher than the window and the

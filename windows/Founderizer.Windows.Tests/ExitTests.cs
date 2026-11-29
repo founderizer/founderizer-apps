@@ -179,8 +179,8 @@ public sealed class ExitTests
         Assert.IsFalse(lines[0].Contains("a closed page", StringComparison.Ordinal));
     }
 
-    /// <summary>An async void method's throw that comes after the queue ended (the store's dispose that went async and
-    /// failed after the close): the method throws on a pool thread, .NET posts its throw to the context, the ended queue
+    /// <summary>An async void method's throw that comes after the queue ended (such as a page's method whose read failed
+    /// after the close): the method throws on a pool thread, .NET posts its throw to the context, the ended queue
     /// refuses the post, and the context writes its line, not nothing.</summary>
     [TestMethod]
     public void AnAsyncVoidThrowThatTheEndedQueueRefusesHasItsLine()
@@ -261,9 +261,8 @@ public sealed class ExitTests
     }
 
     /// <summary>After the exit began, a continuation can touch the closed window's parts (a page's async void method whose
-    /// read ended at the close, or the store's dispose, whose held answers go to the outbox): its throw is dropped, and does
-    /// not end a normal close with exit code 70 and a false line of a crash; its one line of update.log, with none of its
-    /// words, is its record also in a release build.</summary>
+    /// read ended at the close): its throw is dropped, and does not end a normal close with exit code 70 and a false line
+    /// of a crash; its one line of update.log, with none of its words, is its record also in a release build.</summary>
     [TestMethod]
     public void AContinuationThatThrowsAfterTheExitBeganIsDroppedAndEndsNothing()
     {
@@ -291,6 +290,30 @@ public sealed class ExitTests
         StringAssert.Contains(line, "dropped");
         StringAssert.Contains(line, "System.InvalidOperationException");
         Assert.IsFalse(line.Contains("a closed page", StringComparison.Ordinal), "none of its words");
+    }
+
+    /// <summary>**The store's dispose's throw at the window's close is its line** (<see cref="DisposeEnd.Ended"/>, which
+    /// the window's first Closed handler gives the dispose's task; the release route): a task that is faulted at once (the
+    /// store's own route, a held answer that threw) writes its line before the call returns, while WinUI's queue still
+    /// runs; one that faults later on the thread pool writes it then; a clean end writes none. Bugs that this catches:
+    /// Ended with no catch (the fault stays in a task that nobody reads, and a held answer's line is lost), or a line that
+    /// waits for the queue. The handler's own call of Ended is the source rule's (TheAppsStartAndExitAreWired).</summary>
+    [TestMethod]
+    public async Task TheDisposesThrowIsItsLineAtOnceOrLater()
+    {
+        var lines = new ConcurrentQueue<Exception>();
+        var once = DisposeEnd.Ended(ValueTask.FromException(new InvalidOperationException("a held answer")), lines.Enqueue);
+        Assert.AreEqual(1, lines.Count, "written before the call returned");
+        Assert.IsTrue(once.IsCompletedSuccessfully, "nothing left in the task");
+        await DisposeEnd.Ended(ValueTask.CompletedTask, lines.Enqueue);
+        Assert.AreEqual(1, lines.Count, "a clean end writes none");
+        var later = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = DisposeEnd.Ended(new ValueTask(later.Task), lines.Enqueue);
+        Assert.AreEqual(1, lines.Count, "nothing before the fault");
+        _ = Task.Run(() => later.SetException(new IOException("the client's end")));
+        await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual(2, lines.Count, "the later fault's line");
+        Assert.IsInstanceOfType<IOException>(lines.Last());
     }
 
     // ------------------------------------------------------------------ no crash report leaves the PC

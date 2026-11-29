@@ -2974,6 +2974,16 @@
         }
       }
     },
+    "%lld things need you." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tienes %lld cosas pendientes."
+          }
+        }
+      }
+    },
     "%lld things that needed you" : {
       "localizations" : {
         "es" : {
@@ -3276,6 +3286,16 @@
         }
       }
     },
+    "1 thing needs you." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tienes 1 cosa pendiente."
+          }
+        }
+      }
+    },
     "1. New GitHub App" : {
       "localizations" : {
         "es" : {
@@ -3466,6 +3486,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Código activo · %@"
+          }
+        }
+      }
+    },
+    "A connected app: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Una app conectada: %@"
           }
         }
       }
@@ -3746,6 +3776,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Un programa en el servidor"
+          }
+        }
+      }
+    },
+    "A program: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un programa: %@"
           }
         }
       }
@@ -5006,6 +5046,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Responder"
+          }
+        }
+      }
+    },
+    "Answer %@'s question “%@” with “%@”?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Responder a la pregunta de %@ «%@» con «%@»?"
           }
         }
       }
@@ -6716,6 +6766,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cerrar la vista"
+          }
+        }
+      }
+    },
+    "Close what is open in Founderizer, then ask again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cierra lo que tienes abierto en Founderizer y vuelve a pedirlo."
           }
         }
       }
@@ -12790,6 +12850,16 @@
         }
       }
     },
+    "Message an agent" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enviar un mensaje a un agente"
+          }
+        }
+      }
+    },
     "Message to %@" : {
       "localizations" : {
         "es" : {
@@ -13286,6 +13356,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Valor nuevo"
+          }
+        }
+      }
+    },
+    "New work" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trabajo nuevo"
           }
         }
       }
@@ -14160,6 +14240,16 @@
         }
       }
     },
+    "None of them takes a spoken answer. They wait for you in Needs you." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ninguna se responde por voz. Te esperan en «Por atender»."
+          }
+        }
+      }
+    },
     "None yet" : {
       "localizations" : {
         "es" : {
@@ -14556,6 +14646,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "No enviado: %@."
+          }
+        }
+      }
+    },
+    "Not sent: it changed on the hub while Siri asked." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No enviado: cambió en el hub mientras Siri preguntaba."
           }
         }
       }
@@ -15076,6 +15176,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Abrir Founderizer"
+          }
+        }
+      }
+    },
+    "Open Founderizer to add this phone first." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abre Founderizer para añadir primero este teléfono."
           }
         }
       }
@@ -16670,6 +16780,16 @@
         }
       }
     },
+    "Read the replies" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leer las respuestas"
+          }
+        }
+      }
+    },
     "Read the server" : {
       "localizations" : {
         "es" : {
@@ -17756,6 +17876,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Repositorio"
+          }
+        }
+      }
+    },
+    "Request" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solicitud"
           }
         }
       }
@@ -19156,6 +19286,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Mensaje para %@"
+          }
+        }
+      }
+    },
+    "Send to %@: “%@”?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Enviar a %@: «%@»?"
           }
         }
       }
@@ -24860,6 +25000,26 @@
         }
       }
     },
+    "There is no agent of that name." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No hay ningún agente con ese nombre."
+          }
+        }
+      }
+    },
+    "There is no new reply." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No hay respuestas nuevas."
+          }
+        }
+      }
+    },
     "There is no reply yet." : {
       "localizations" : {
         "es" : {
@@ -26070,6 +26230,16 @@
         }
       }
     },
+    "This phone could not read its key. Open Founderizer." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este teléfono no pudo leer su clave. Abre Founderizer."
+          }
+        }
+      }
+    },
     "This phone has no fleet yet. Point its camera at the picture on your Mac." : {
       "localizations" : {
         "es" : {
@@ -26526,6 +26696,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Título"
+          }
+        }
+      }
+    },
+    "To answer one, say “Answer Founderizer”." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Para responder, di «Responde en Founderizer»."
           }
         }
       }
@@ -28030,6 +28210,16 @@
         }
       }
     },
+    "What do you want to say?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué le quieres decir?"
+          }
+        }
+      }
+    },
     "What else is missing" : {
       "localizations" : {
         "es" : {
@@ -28060,6 +28250,26 @@
         }
       }
     },
+    "What is running" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Qué está en marcha"
+          }
+        }
+      }
+    },
+    "What is the work?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Cuál es el trabajo?"
+          }
+        }
+      }
+    },
     "What it asks" : {
       "localizations" : {
         "es" : {
@@ -28086,6 +28296,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Qué debes hacer"
+          }
+        }
+      }
+    },
+    "What needs me" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Qué me espera"
           }
         }
       }
@@ -28246,6 +28466,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "¿Qué IA funciona en este Mac?"
+          }
+        }
+      }
+    },
+    "Which agent?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué agente?"
           }
         }
       }
@@ -28870,6 +29100,16 @@
         }
       }
     },
+    "Your AI session: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu sesión de IA: %@"
+          }
+        }
+      }
+    },
     "Your App" : {
       "localizations" : {
         "es" : {
@@ -29066,6 +29306,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tu respuesta"
+          }
+        }
+      }
+    },
+    "Your answer to “%@”?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué respondes a «%@»?"
           }
         }
       }
@@ -29386,6 +29636,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tu hub no respondió. Abre Founderizer para comprobar si se registró tu respuesta."
+          }
+        }
+      }
+    },
+    "Your hub did not answer. Open Founderizer to see whether it went." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu hub no respondió. Abre Founderizer para comprobar si se envió."
           }
         }
       }
@@ -30360,6 +30620,16 @@
         }
       }
     },
+    "on your iPhone" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "en tu iPhone"
+          }
+        }
+      }
+    },
     "or" : {
       "localizations" : {
         "es" : {
@@ -30476,6 +30746,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "root"
+          }
+        }
+      }
+    },
+    "say %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "di %@"
           }
         }
       }

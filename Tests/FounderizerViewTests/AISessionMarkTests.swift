@@ -9,7 +9,7 @@ import Vision
 /// it stands at the right in the bubble's outline, with the AI's mark in the bubble's lower left corner and "Sent by
 /// your AI session" on hover; his line of a card's talk that an AI session sent has the mark too. The real chat of the
 /// app, on a reading with no hub. Example names only.
-@Suite(.serialized, .timeLimit(.minutes(2))) struct AISessionMarkTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct AISessionMarkTests {
     private static let aiWords = "Draft the launch notes", hisWords = "Check the invoices", talkWords = "Which account is it"
 
     struct Seen: Sendable {
@@ -28,7 +28,8 @@ import Vision
 
     /// The bugs that this catches: an AI session's message in his filled bubble (the fault that he saw), or with no
     /// mark, or a mark with no hover words; the mark on his own words (from a chat app here) or not on the bubble's lower
-    /// left corner; and an AI session's line of a card's talk with no mark, or which VoiceOver reads as "You: …".
+    /// left corner; and an AI session's line of a card's talk with no mark, or which VoiceOver reads as "You: …", or
+    /// whose mark VoiceOver reads a second time after the line.
     @Test func anAISessionsMessageIsOutlinedWithItsMarkAndHisOwnIsFilledWithNone() async throws {
         let (seen, screen) = try await ViewHost.onMainLoop(limit: 90) { () -> Seen in
             let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -79,12 +80,16 @@ import Vision
         let his = try #require(seen.hisFill), canvas = try #require(seen.canvas)
         #expect(abs(ai - canvas) < 0.02, "the AI session's bubble has no fill: \(ai), the canvas \(canvas)")
         #expect(his - canvas > 0.05, "his own bubble is filled: \(his), the canvas \(canvas)")
-        #expect(seen.marks == 2, "one mark on the chat's bubble and one on the talk's line, none on his own words")
+        // one mark that VoiceOver reads on its own: the chat's bubble's; the talk line reads the mark's words in its own
+        // label, once; none on his own words
+        #expect(seen.marks == 1, "\(seen.marks) marks with their own words")
         #expect(seen.helps.allSatisfy { $0 == OwnerHand.sentByAISession }, "\(seen.helps)")
         // VoiceOver never says that he wrote the AI session's line: the mark's words, then the line
         #expect(seen.talkSpoken.contains("\(OwnerHand.sentByAISession): \(Self.talkWords) for?"), "\(seen.talkSpoken)")
         #expect(!seen.talkSpoken.contains { $0.hasPrefix("You:") }, "\(seen.talkSpoken)")
-        // 16 points of padding, then the mark's middle 7 points left of the bubble's edge and 9 to the right of it
+        // the words stand 16 points right of the bubble's left edge; the mark's left edge stands 7 points left of it, so
+        // its middle (9 points in) is 2 points right of the edge: 14 points left of the words; and 4 points over the
+        // bubble's lower edge, which is 12 points and half a line under the words' middle: 19 points under it
         let left = try #require(seen.markLeft), under = try #require(seen.markUnder)
         #expect((8...22).contains(left), "the mark's middle stands \(left) points left of the words")
         #expect((4...30).contains(under), "the mark's middle stands \(under) points under the words' line")

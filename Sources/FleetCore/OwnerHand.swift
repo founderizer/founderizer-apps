@@ -5,7 +5,7 @@ import Foundation
 /// does it look like I sent that message? I didn't"): the hub gives each of his messages the hand that sent it
 /// (`hand`, owner API 1.289) and, for an AI session, its program (`runtime`), on `messages[]`, on the message rows of
 /// `GET /ui/older`, on the items of a phone's chat, on his lines of a card's talk and on his guidance of a task
-/// (`steers[]`), and the phone's list of chats leaves out "You: " before such words. The filled bubble stays his own
+/// (`steers[]`), and the lists of chats write the hand's words, not "You: ", before such words. The filled bubble stays his own
 /// words; words that another hand sent stand in the bubble's outline, still at the right, and an AI session's have its
 /// mark in the bubble's lower left corner, where a chat app's mark goes. One rule for every place of both apps.
 public enum OwnerHand {
@@ -50,6 +50,21 @@ public enum OwnerHand {
         }
     }
 
+    /// **The line of a list of chats for his last message** (the Mac's sidebar and search rows, the iPhone's Chats row):
+    /// "You: " before his own words, so that he never reads them as the agent's, and the hand's own words before words
+    /// that another hand sent for him (the validator's S1 of 26 November 2026, in the hub's words of a task's opening):
+    /// "Your AI session: " (any program), "A connected app: ", and "A program: " for another hand and for a later one.
+    /// On a hub without the feature, "You: " as before. No default for the hand: a row that left it out would say
+    /// "You: " before an AI session's words.
+    public static func rowLine(_ words: String, features: [String]?, hand: String?) -> String {
+        guard look(features: features, hand: hand, runtime: nil).outlined, let hand else { return String(l10n: "You: \(words)") }
+        switch hand {
+        case "tool": return String(l10n: "Your AI session: \(words)")
+        case "connected": return String(l10n: "A connected app: \(words)")
+        default: return String(l10n: "A program: \(words)")
+        }
+    }
+
     /// The words of an AI session's mark: its hover text on the Mac, and what VoiceOver reads on both apps.
     public static var sentByAISession: String { String(l10n: "Sent by your AI session") }
 
@@ -78,6 +93,14 @@ extension TaskSteer {
     /// The look of this guidance's bubble in a task's thread (`OwnerHand.look`).
     public func look(features: [String]?) -> OwnerHand.Look {
         OwnerHand.look(features: features, hand: hand, runtime: runtime)
+    }
+}
+
+extension OwnerNeed {
+    /// **The look of his answer to this item** (`OwnerHand.look`): the hand of the message that answered it, which the
+    /// card draws as the chat draws that message; his own look where the reading holds no such message.
+    public func answerLook(in messages: [OwnerMessage], features: [String]?) -> OwnerHand.Look {
+        messages.last { $0.need_id == id }?.look(features: features) ?? .his
     }
 }
 

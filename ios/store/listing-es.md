@@ -56,6 +56,19 @@ Necesitas Founderizer en un Mac. Añade este teléfono desde la app del Mac: Aju
 
 asistente,automatización,aprobaciones,tareas,equipo,negocio,operaciones,atención al cliente,DevOps
 
+## What's new in the next version (4000)
+
+The lines that wait for the next version (its number comes with its version step). Each line joins when its piece is
+on main, and none of them is submitted: a submission takes the owner's own word, and before it each line is checked
+on a real iPhone. Siri's phrases are those of `app/ios/AppShortcuts.xcstrings` (voice stage 3, 388b9d2da, 29 November
+2026); nothing of them ran on a real iPhone yet.
+
+• Siri: di «¿Qué me espera en Founderizer?», «Responde en Founderizer», «Envía un mensaje a un agente en Founderizer», «Trabajo nuevo en Founderizer», «¿Qué está en marcha en Founderizer?», «Lee Founderizer» o «Habla con Founderizer». Siri te lee cada mensaje, respuesta o trabajo nuevo, y solo lo envía después de tu sí. Con el iPhone bloqueado, Siri te pide desbloquearlo primero.
+
+## What's new in the next version, English (4000)
+
+• Siri: say "What needs me in Founderizer?", "Answer Founderizer", "Message an agent in Founderizer", "New work in Founderizer", "What is running in Founderizer?", "Read Founderizer" or "Talk to Founderizer". Siri reads each message, answer or new work back to you, and sends it only after your yes. On a locked iPhone, Siri asks you to unlock it first.
+
 ## What's new in 1.5 (4000)
 
 The same words on the pages of Spain and Mexico (the owner's "submit 1.5", 24 November 2026, 18:40 UTC; the area App

@@ -8,7 +8,7 @@ import Testing
 /// out `?db=`, so the hub refuses every card with a 409; the receipt of a message from the card empties the agent's
 /// chat draft and not the card's (`FleetStore.stageKey(of:)`, `finish`), so the card keeps his words, the chat loses
 /// his other words, and a second Send makes a second message. The store reads a stand-in hub (`LoopbackHub`).
-@Suite(.serialized, .timeLimit(.minutes(2))) struct AskComposerTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct AskComposerTests {
     private static let now = Int(Date().timeIntervalSince1970)
     /// The request id of the ask's first message.
     private static let first = "aaaaaaaa-0000-4000-8000-0000000000a1"

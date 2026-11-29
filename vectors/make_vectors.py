@@ -272,6 +272,15 @@ def windows_text(build):
                       "true" if build["hold"] else "false"]) + "\n"
 
 
+def release_host():
+    """The web host's forced command (app/release-host.py), whose read_changes checks the list of changes of a build."""
+    spec = importlib.util.spec_from_file_location("release_host_of_the_vectors",
+                                                  os.path.join(ROOT, "app", "release-host.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def release_manifests(releases, autopublish):
     seed = label_bytes("release key")
     public = releases.public_key(seed)
@@ -342,6 +351,52 @@ def release_manifests(releases, autopublish):
         ("a size of zero", dict(app_manifest, size=0)),
     ]
     app_refused += [{"name": name, "refused_by": "shape", "manifest": manifest} for name, manifest in shape_refused]
+
+    # The same build with its list of changes (app-train-2026-11-28/DESIGN.md, (c)): the file that release-host.py takes
+    # as the fourth file of a publish, checked with its read_changes, and the manifest whose signed notes name the file's
+    # address with its SHA-256. The app reads the file with AppUpdate.readChanges (AppUpdateReading.changes).
+    host = release_host()
+    lines = ["The newest change, in plain words", "The change before it", "The oldest change that the list keeps"]
+    body = json.dumps({"version": build["version"], "build": build["build"], "count": 4, "lines": lines})
+    if host.read_changes(body.encode(), build["version"], str(build["build"])) is None:
+        raise SystemExit("release-host.py refuses the vector's list of changes")
+    # One line of a list, which the host and the app take or refuse alike (AppUpdateChanges.isLine): characters are
+    # Unicode scalars, not UTF-16 units, UTF-8 bytes or letters. No half of a UTF-16 pair: no JSON reader of the apps
+    # reads a file with one.
+    taken_lines = [
+        {"name": "140 characters", "line": "x" * 140},
+        {"name": "140 characters in 150 UTF-16 units and 300 UTF-8 bytes", "line": "\u00e9" * 130 + "\U0001F600" * 10},
+        {"name": "140 characters in 70 letters", "line": "e\u0301" * 70},
+        {"name": "plain words with marks", "line": 'Invoices with a PDF reach the inbox again (the "Update" row, 100%).'},
+    ]
+    # The character just outside each range of refused ones, so that a range of either side that grows by one fails.
+    for code in (0x00A0, 0x200A, 0x2010, 0x2027, 0x202F, 0x205F, 0x2061, 0x2065, 0x206A, 0xFEFE):
+        taken_lines.append({"name": f"U+{code:04X}, beside a refused range", "line": f"one{chr(code)}two"})
+    refused_lines = [{"name": "no character", "line": ""},
+                     {"name": "141 characters", "line": "x" * 141},
+                     {"name": "141 characters in 151 UTF-16 units", "line": "\u00e9" * 131 + "\U0001F600" * 10},
+                     {"name": "142 characters in 71 letters", "line": "e\u0301" * 71}]
+    for name, character in (("NUL", "\x00"), ("a tab", "\t"), ("a line feed", "\n"), ("a carriage return", "\r"),
+                            ("an escape", "\x1b"), ("U+001F, the top of C0", "\x1f"), ("DEL", "\x7f"), ("U+0080", "\x80"), ("NEL", "\x85"),
+                            ("U+009F", "\x9f"), ("a zero-width space", "\u200b"), ("a zero-width joiner", "\u200d"),
+                            ("a right-to-left mark", "\u200f"), ("a line separator", "\u2028"),
+                            ("a paragraph separator", "\u2029"), ("a left-to-right embedding", "\u202a"),
+                            ("a right-to-left override", "\u202e"), ("a left-to-right isolate", "\u2066"),
+                            ("a pop of an isolate", "\u2069"), ("a word joiner", "\u2060"), ("a byte order mark", "\ufeff")):
+        refused_lines.append({"name": name, "line": f"one{character}two"})
+    for case in taken_lines + refused_lines:
+        one = json.dumps({"version": build["version"], "build": build["build"], "count": 1, "lines": [case["line"]]})
+        if (host.read_changes(one.encode(), build["version"], str(build["build"])) is None) == (case in taken_lines):
+            raise SystemExit(f"release-host.py {'refuses' if case in taken_lines else 'takes'} {case['name']}")
+    listed = dict(build, notes=f"{channel}/downloads/Founderizer-{build['version']}.changes.json?sha256="
+                               + hashlib.sha256(body.encode()).hexdigest())
+    listed_text = autopublish.app_text(listed)
+    changes = {"about": "A build whose signed notes name its list of changes: the body is the file's bytes (UTF-8), "
+                        "whose SHA-256 the notes carry, and lines and count are what the app reads from it. Each of "
+                        "taken_lines is one line of a list, and none of refused_lines is.",
+               "manifest": dict(listed, signature=b64(releases.sign(seed, listed_text.encode()))),
+               "signed_text": listed_text, "body": body, "lines": lines, "count": 4,
+               "taken_lines": taken_lines, "refused_lines": refused_lines}
 
     # A build of Founderizer for Windows (windows-app-release-design.md, section 2): the third kind of signed text,
     # with the arch. Its signature verifies as no Mac build (autopublish.app_text of the same fields) and as no fleet
@@ -416,7 +471,8 @@ def release_manifests(releases, autopublish):
             "made_by": MADE_BY, "public_key": b64(public), "other_public_key": b64(other),
             "keys_text": keys_text, "keys_text_refused": bad_keys,
             "fleet": {"manifest": fleet_manifest, "signed_text": fleet_text.decode(), "refused": fleet_refused},
-            "app": {"channel": channel, "manifest": app_manifest, "signed_text": app_text, "refused": app_refused},
+            "app": {"channel": channel, "manifest": app_manifest, "signed_text": app_text, "refused": app_refused,
+                    "changes": changes},
             "windows": {"channel": channel, "arch": "arm64", "manifest": windows_manifest, "signed_text": win_text,
                         "mac_text_of_its_fields": as_mac, "refused": windows_refused},
             "message_hex": message.hex(), "message_signature": b64(good), "loose": loose}

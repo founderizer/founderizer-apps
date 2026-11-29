@@ -1033,11 +1033,12 @@ struct NeedTalkLines: View {
                                 shape.fill(ChatStyle.bubble)
                             }
                         }
-                        // "You: " only before his own words (`OwnerHand.Look.spoken`)
-                        .accessibilityElement(children: .ignore).accessibilityLabel(Text(verbatim: look.spoken(line.text)))
                         .overlay(alignment: .bottomLeading) {
                             if let mark = look.mark { AISessionMark(runtime: mark).offset(ChatAppMark.corner) }
                         }
+                        // one element with the mark in it, so VoiceOver reads the mark's words once: "You: " only before
+                        // his own words (`OwnerHand.Look.spoken`)
+                        .accessibilityElement(children: .ignore).accessibilityLabel(Text(verbatim: look.spoken(line.text)))
                         .padding(.leading, 48)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                 } else {
@@ -1060,6 +1061,11 @@ extension FleetStore {
     /// The files that went with his answer to `need`: the ones on the message that answered it.
     func answerFiles(of need: OwnerNeed) -> [MessageAttachment] {
         state?.messages.last { $0.need_id == need.id }?.attachments ?? []
+    }
+
+    /// The look of his answer to `need`: the hand of the message that answered it (`OwnerNeed.answerLook`).
+    func answerLook(of need: OwnerNeed) -> OwnerHand.Look {
+        need.answerLook(in: state?.messages ?? [], features: state?.ui_features)
     }
 }
 
@@ -1115,9 +1121,12 @@ struct NeedAnswerGiven: View {
                 NeedRunOutput(output: need.run_output ?? "")
             }
         } else if !answer.isEmpty || !files.isEmpty {
+            // **"Your answer" only over his own words**: an AI session's or another hand's answer stands in the bubble's
+            // outline with the AI's mark, as his chat draws the same message (`HandOutline`; his "B, go ahead")
+            let look = store.answerLook(of: need)
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Your answer").font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
+                    if !look.outlined { Text("Your answer").font(FormMetrics.detail).foregroundStyle(FleetStyle.muted) }
                     // **His answer whole, as the card's words are drawn** (the owner, 20 November 2026: "ok but use
                     // always the agent badges and icons!!"): the chat's look, and each name that the card links as its
                     // badge (`CardNames`), where it was plain text of 12 points; words that he typed keep a role as he
@@ -1125,6 +1134,7 @@ struct NeedAnswerGiven: View {
                     if !answer.isEmpty {
                         MessageText(text: answer, chat: true, card: true, names: names,
                                     asWritten: HisAnswer.typed(need, answer, inWords: need.answeredInWords))
+                            .modifier(HandOutline(look: look))
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if !files.isEmpty { MessageFilesView(store: store, files: files, alignment: .leading) }

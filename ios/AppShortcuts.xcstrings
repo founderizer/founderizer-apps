@@ -1,0 +1,126 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Answer ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Responde en ${applicationName}"
+          }
+        }
+      }
+    },
+    "Answer in ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contesta en ${applicationName}"
+          }
+        }
+      }
+    },
+    "Message ${agent} in ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envía un mensaje a ${agent} en ${applicationName}"
+          }
+        }
+      }
+    },
+    "Message an agent in ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Envía un mensaje a un agente en ${applicationName}"
+          }
+        }
+      }
+    },
+    "New work in ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Trabajo nuevo en ${applicationName}"
+          }
+        }
+      }
+    },
+    "Read ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lee ${applicationName}"
+          }
+        }
+      }
+    },
+    "Read the replies in ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lee las respuestas de ${applicationName}"
+          }
+        }
+      }
+    },
+    "Talk to ${applicationName}" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Habla con ${applicationName}"
+          }
+        }
+      }
+    },
+    "What is running in ${applicationName}?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué está en marcha en ${applicationName}?"
+          }
+        }
+      }
+    },
+    "What is waiting for me in ${applicationName}?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué tengo pendiente en ${applicationName}?"
+          }
+        }
+      }
+    },
+    "What needs me in ${applicationName}?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué me espera en ${applicationName}?"
+          }
+        }
+      }
+    },
+    "What's running in ${applicationName}?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Qué se está haciendo en ${applicationName}?"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

@@ -4878,7 +4878,7 @@
    "annotations": {
     "readOnlyHint": false
    },
-   "description": "Access: The owner's standing for one resource in the grantable pool: the manager may hand it out itself up to max. Leave max out to take the entry back, so the owner alone gives this resource. It changes no grant of its own. On a fleet with a central vault, a standing for a secret is refused, and nothing is sent, when the hub's reading of the vault shows that no give of the manager from it could bring the value to a server (the secret is not in the signed pool, the owner signed no grant of it for a server, and no server's vault holds a copy of it): on the Mac where the Founderizer app runs, share_secret of its program (~/.founderizer/cli) sets it with the owner's signature, as the owner does in the app, on Secrets (Who may give it). A standing that the reading cannot judge is sent, and taking the entry back always goes; for a secret, the owner's signed pool statement then stays in the vault until the app ends it.",
+   "description": "Access: The owner's standing for one resource in the grantable pool: the manager may hand it out itself up to max. Leave max out to take the entry back, so the owner alone gives this resource. It changes no grant of its own. A resource repo:<account>/* with max read, write or deploy sets the owner's level for each repository of that GitHub account that has no row of its own and that the fleet holds or its GitHub App reaches: the manager may give each up to that level; an Operator gets one only while the level is write or deploy, and the door then commits there for it; the door's commit targets of the account open at that level too; a repository that the door made goes at write at most and never to an Operator, and a kept one stays the owner's. A repository's own row, and an Only you on it, still wins. Max left out on such a row takes the account's row back: then each repository of it goes by its own row, or by the default, again. On a fleet with a central vault, a standing for a secret is refused, and nothing is sent, when the hub's reading of the vault shows that no give of the manager from it could bring the value to a server (the secret is not in the signed pool, the owner signed no grant of it for a server, and no server's vault holds a copy of it): on the Mac where the Founderizer app runs, share_secret of its program (~/.founderizer/cli) sets it with the owner's signature, as the owner does in the app, on Secrets (Who may give it). A standing that the reading cannot judge is sent, and taking the entry back always goes; for a secret, the owner's signed pool statement then stays in the vault until the app ends it.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -6255,5 +6255,5 @@
    "whole": []
   }
  ],
- "version": "0230c7a313f8341d73d067cbf6a4f1e173940a4dd08f8237d12292320adfb0e0"
+ "version": "f9fa3b32b154ea42874494b1053c5ae6e1cf6ab164b4c69ea223373c74c76f25"
 }

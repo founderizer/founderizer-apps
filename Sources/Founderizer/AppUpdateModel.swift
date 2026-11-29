@@ -172,14 +172,14 @@ final class AppAutoUpdate {
     /// hub), and so does this app until then.
     private func askBeforeHub(store: FleetStore) async {
         defer { working = false }
-        let reading = await AppUpdateChannel().read(installed: running)
+        let reading = await AppUpdateChannel().read(installed: running, earlier: listed)
         facts.read(reading)
         guard !reading.unreachable else { failed(); return }
         automatic = true
         readBeforeHub = true
         reached(reading)
         waiting = reading.offered ? reading.manifest : nil
-        decided(store)
+        decided(store, reading)
     }
 
     /// **Founderizer › Check for Updates…** (`UpdateCheck`): one read of our channel now, as the timed read asks it —
@@ -193,7 +193,7 @@ final class AppAutoUpdate {
         releases = releases ?? store.reading("releases") ?? store.keptReleases.reading(of: store.state?.db)
         let reading = await AppUpdateChannel(channel: releases?.channel ?? AppUpdate.defaultChannel,
                                              fleet: releases?.entitlement.fleet, early: releases?.early ?? false)
-            .read(installed: running)
+            .read(installed: running, earlier: listed)
         facts.read(reading)
         if !reading.unreachable { reached(reading) }
         return reading
@@ -224,22 +224,27 @@ final class AppAutoUpdate {
         defer { working = false }
         guard let releases = try? await HubClient().releases(hub: hub, database: database) else { failed(); return }
         automatic = releases.automatic
-        guard automatic else { waiting = nil; reached(nil); decided(store); return }
+        guard automatic else { waiting = nil; reached(nil); decided(store, nil); return }
         let reading = await AppUpdateChannel(channel: releases.channel, fleet: releases.entitlement.fleet,
                                              early: releases.early ?? false)
-            .read(installed: running)
+            .read(installed: running, earlier: listed)
         facts.read(reading)
         guard !reading.unreachable else { failed(); return }
         reached(reading)
         waiting = reading.offered ? reading.manifest : nil
-        decided(store)
+        decided(store, reading)
     }
 
+    /// The list of changes that the app holds already, for a read whose read of the list fails
+    /// (`AppUpdateChannel.read`'s `earlier`): this launch's, or the one kept from the last launch.
+    private var listed: AppUpdateChanges? { known?.changes ?? keptWaiting.reading?.changes }
+
     /// This launch's own read decided what waits: it replaces the build kept from the last launch, and goes to disk with
-    /// the fleet's reading for the next launch's first frame (`WaitingBuild`).
-    private func decided(_ store: FleetStore) {
+    /// the fleet's reading for the next launch's first frame (`WaitingBuild(reading:)`: the build that `reading` offers,
+    /// with its list of changes).
+    private func decided(_ store: FleetStore, _ reading: AppUpdateReading?) {
         keptWaiting = KeptReading()
-        store.keepForNextLaunch(waiting.map(WaitingBuild.init), as: "app-update")
+        store.keepForNextLaunch(reading.flatMap(WaitingBuild.init(reading:)), as: "app-update")
     }
 
     /// A read that failed: the next one comes sooner, nothing this launch knows changes, and the build kept from the last

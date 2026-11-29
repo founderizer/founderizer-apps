@@ -21,8 +21,8 @@ struct ChatAppMark: View {
             .accessibilityLabel(app == "whatsapp" ? "Sent from WhatsApp" : "Sent from Discord")
     }
 
-    /// **Where the mark stands on a bubble**: its centre 9 points left of the bubble's lower left corner's edge and 9
-    /// under it (`ChatPage`, `NeedTalkLines`). An AI session's mark stands there too (`AISessionMark`).
+    /// **Where the mark stands on a bubble**: its lower left corner 9 points left of the bubble's and 9 under it
+    /// (`ChatPage`). An AI session's mark stands at the Mac's corner (`AISessionMark.corner`).
     static let corner = CGSize(width: -9, height: 9)
 
     /// The chat app of a message's client label (`messageSource`): the hub's channels write their own

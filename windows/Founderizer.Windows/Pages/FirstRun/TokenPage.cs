@@ -109,6 +109,7 @@ internal sealed class TokenPage : IStepView
                     paste = new PasteField(field.Words, field.Id, t => t.Length >= 20 && !t.Contains(' '),
                                            token => _ = managers ? host.Store.SendManagersTokenAsync(token) : host.Store.SendTokenAsync(token));
                     column.Controls.Children.Add(paste.Field);
+                    column.Controls.Children.Add(SetupParts.Guide(provider));
                 }
                 column.Controls.Children.Add(warning);
                 return;

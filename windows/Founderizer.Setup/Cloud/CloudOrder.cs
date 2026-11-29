@@ -53,6 +53,12 @@ public static partial class CloudProviders
         _ => new Uri("https://cloud.linode.com/profile/tokens"),
     };
 
+    /// <summary>**Its step-by-step guide on founderizer.com** (the Mac's <c>CloudProvider.guide</c>, the owner's "Yes,
+    /// as drawn" of 25 November 2026 to the link under each key page's field): the page of its name, and the Spanish
+    /// one under <c>/es</c> for an app whose words are Spanish (the PC's are not yet).</summary>
+    public static Uri Guide(this CloudProvider provider, bool spanish = false) =>
+        new($"https://founderizer.com{(spanish ? "/es" : "")}/guides/{provider.Raw()}");
+
     internal static string Api(this CloudProvider provider) => provider switch
     {
         CloudProvider.Hetzner => "https://api.hetzner.cloud/v1",

@@ -155,9 +155,10 @@ struct AppUpdateTests {
     }
 
     @Test func thisBuildCarriesTheReleaseKeysItChecksWith() {
-        // The lines of `release-key.pub` and `early-key.pub` in the fleet repository. A build that carried another
-        // line, or none, would refuse every update we publish, so this test is the one that would catch a character
-        // lost on the way. The early key is trusted only for a fleet that takes releases early.
+        // The lines of `release-key.pub`, and the first key line of `early-key.pub` (the Mac's early key: the
+        // second, the release server's, signs no build), in the fleet repository. A build that carried another line,
+        // or none, would refuse every update we publish, so this test is the one that would catch a character lost
+        // on the way. The early key is trusted only for a fleet that takes releases early.
         #expect(AppUpdate.keys(AppUpdate.shippedKeys).map { $0.base64EncodedString() } ==
                 ["8Gc80zgZcWqA7nX3+lChW09v2cOSi0lfjf4OzFiY2Ao=", "pQ2RwJ1nL5KXI7dv6Pt71GHMqk61hMA0NQmPUwlSFiY="])
         #expect(AppUpdate.keys(AppUpdate.earlyKeys).map { $0.base64EncodedString() } ==
@@ -537,6 +538,246 @@ struct AppUpdateTests {
         #expect(!install(published: false))                                 // a development build stays
         #expect(!install(offered: false))                                   // nothing newer, or it is held
         #expect(!install(busy: true))                                       // a request of his is on its way
+    }
+
+    // ------------------------------------------------------------ the update's list of changes (P4)
+
+    /// The list of changes of a build, as release-host.py takes it beside the build's files.
+    private static func listBody(version: String = "2026.11.1", build: Any = 42, count: Any = 3,
+                                 lines: Any = ["Invoices with a PDF reach the inbox again", "The app starts faster"],
+                                 extra: [String: Any] = [:]) throws -> Data {
+        var fields: [String: Any] = ["version": version, "build": build, "count": count, "lines": lines]
+        for (name, value) in extra { fields[name] = value }
+        return try JSONSerialization.data(withJSONObject: fields)
+    }
+
+    private static func hex(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+
+    /// The build whose signed notes name the list `body` by its SHA-256, or by `sha256`, as release-host.py signs them.
+    private static func listed(_ body: Data, sha256: String? = nil) -> Build {
+        var build = Build()
+        build.notes = "https://platform.founderizer.com/downloads/Founderizer-2026.11.1.changes.json?sha256="
+            + (sha256 ?? hex(body))
+        return build
+    }
+
+    /// One read of a channel that answers `build`'s signed manifest at releases/app and `list` at every other address
+    /// (none: no answer), for a Mac that runs `installed`.
+    private func readWithList(_ build: Build, list: (Int, Data)?, installed: AppVersion = AppVersion(name: "2026.10.1", build: 12),
+                              earlier: AppUpdateChanges? = nil, listWait: TimeInterval = AppUpdateChannel.listWait,
+                              listTakes: TimeInterval = 0, asked: Asked = Asked()) async throws -> AppUpdateReading {
+        let (key, published) = pair()
+        let manifest = try build.json(signedBy: key)
+        return await AppUpdateChannel(channel: Self.channel, fleet: "0123456789abcdef", keys: [published],
+                                      listWait: listWait) { url, headers in
+            asked.note(url, headers)
+            if url.path == "/releases/app" { return (200, manifest) }
+            if listTakes > 0 { try await Task.sleep(nanoseconds: UInt64(listTakes * 1_000_000_000)) }
+            guard let list else { throw URLError(.notConnectedToInternet) }
+            return list
+        }.read(installed: installed, system: Self.sonoma, earlier: earlier)
+    }
+
+    /// **An offered build gives its list for the Update row** (the owner's answer of 28 November 2026: "the newest
+    /// change, then and N more, the list on a press"): the lines and the count of the file that its signed notes name,
+    /// read once, with no fleet id. Bug: the read asks another address, sends the fleet id with a download, or gives the
+    /// row the number of lines in place of the count of changes, which the 50 lines do not all hold.
+    @Test func anOfferedBuildGivesTheLinesAndCountOfItsSignedList() async throws {
+        let body = try Self.listBody()
+        let asked = Asked()
+        let reading = try await readWithList(Self.listed(body), list: (200, body), asked: asked)
+        #expect(reading.offered)
+        #expect(reading.changes?.lines == ["Invoices with a PDF reach the inbox again", "The app starts faster"])
+        #expect(reading.changes?.count == 3)
+        #expect(reading.changes?.version == "2026.11.1" && reading.changes?.build == 42)
+        #expect(asked.count == 2)
+        #expect(asked.last?.url.absoluteString == Self.listed(body).notes)
+        #expect(asked.last?.headers[AppUpdate.fleetHeader] == nil)
+    }
+
+    /// **A list that is not the one its notes signed gives none, and the build is still offered** (the design's (c)):
+    /// another hash, other bytes, more than 16 KB, another version or build, an answer other than 200, and no answer.
+    /// Bug: a check is missing, so a list changed on the way, a list of another build, or a file too large for the row
+    /// reaches the row; or a list that fails takes the offer of the build away.
+    @Test func aListWithAWrongHashSizeVersionOrBuildGivesNone() async throws {
+        let good = try Self.listBody()
+        let big = good + Data(repeating: 0x20, count: AppUpdateChanges.fileMost + 1 - good.count)
+        let edge = good + Data(repeating: 0x20, count: AppUpdateChanges.fileMost - good.count)
+        let otherVersion = try Self.listBody(version: "2026.10.1"), otherBuild = try Self.listBody(build: 41)
+        let cases: [(String, Build, (Int, Data)?)] = [
+            ("another hash", Self.listed(good, sha256: String(repeating: "0", count: 64)), (200, good)),
+            ("other bytes than the signed ones", Self.listed(good), (200, try Self.listBody(count: 4))),
+            ("more than 16 KB", Self.listed(big), (200, big)),
+            ("another version", Self.listed(otherVersion), (200, otherVersion)),
+            ("another build", Self.listed(otherBuild), (200, otherBuild)),
+            ("an answer other than 200", Self.listed(good), (404, good)),
+            ("no answer", Self.listed(good), nil),
+        ]
+        for (name, build, list) in cases {
+            let reading = try await readWithList(build, list: list)
+            #expect(reading.offered, "\(name)")
+            #expect(reading.changes == nil, "\(name)")
+        }
+        let atMost = try await readWithList(Self.listed(edge), list: (200, edge))
+        #expect(atMost.changes?.count == 3)                                     // exactly 16 KB is a list
+    }
+
+    /// **Notes that name no list of ours give none, and nothing more is asked**: an old manifest's
+    /// `<channel>/download` (each build before lists came), no notes, a query other than exactly `sha256=<hex>`, and
+    /// another host, plain HTTP or a user in the address; and a build that is not offered asks for no list. Bug: the read
+    /// fetches any notes address (another host's), or each five-minute read of an up-to-date Mac fetches the list.
+    @Test func notesThatNameNoListOfOursGiveNoneAndAskNothing() async throws {
+        let body = try Self.listBody(), hash = Self.hex(body)
+        let file = "https://platform.founderizer.com/downloads/Founderizer-2026.11.1.changes.json"
+        for notes in ["https://platform.founderizer.com/download", nil, "\(file)?sha256=\(hash.uppercased())",
+                      "\(file)?sha256=\(hash)&more=1", "\(file)?sha256=\(hash.dropLast())", file] {
+            var build = Build()
+            build.notes = notes
+            let asked = Asked()
+            let reading = try await readWithList(build, list: (200, body), asked: asked)
+            #expect(reading.offered && reading.changes == nil, "\(notes ?? "no notes")")
+            #expect(asked.count == 1, "\(notes ?? "no notes")")
+        }
+        // The manifest's own read refuses notes of another host, so the address alone is asked here.
+        for notes in ["https://example.net/downloads/Founderizer-2026.11.1.changes.json?sha256=\(hash)",
+                      "http://platform.founderizer.com/downloads/Founderizer-2026.11.1.changes.json?sha256=\(hash)",
+                      "https://someone@platform.founderizer.com/downloads/Founderizer-2026.11.1.changes.json?sha256=\(hash)"] {
+            var build = Build()
+            build.notes = notes
+            #expect(AppUpdate.changesAddress(build.manifest, channel: Self.channel) == nil, "\(notes)")
+        }
+        // A build that is not offered: this one runs already, it is held, or it needs a newer macOS.
+        var held = Self.listed(body), newer = Self.listed(body)
+        held.hold = true
+        newer.minimum = "26.0"
+        for (name, build, installed) in [("the build that runs", Self.listed(body), AppVersion(name: "2026.11.1", build: 42)),
+                                         ("a held build", held, AppVersion(name: "2026.10.1", build: 12)),
+                                         ("a build for a newer macOS", newer, AppVersion(name: "2026.10.1", build: 12))] {
+            let asked = Asked()
+            let reading = try await readWithList(build, list: (200, body), installed: installed, asked: asked)
+            #expect(!reading.offered && reading.changes == nil && asked.count == 1, "\(name)")
+        }
+    }
+
+    /// **The read of the list never holds the update** (the readers' round 2): it ends within
+    /// `AppUpdateChannel.listWait`, so an Update and Restart, or the install of a build, which waits for the read, waits
+    /// no longer; and a read of the list that fails itself (no answer, none in time, a 5xx) keeps the earlier list of
+    /// the same version and build, so one failed read does not take the row's words away, while a 404 (the list was
+    /// taken down) gives none. Bug: the read of the list has no limit of its own (only the 20 s of a silent network,
+    /// after a whole body), a failed read gives "Update" alone, a list taken down stays on each Mac that read it until
+    /// the next build, or a list of another build is kept.
+    @Test func aListReadThatFailsOrTakesTooLongHoldsNothingAndKeepsTheEarlierList() async throws {
+        let body = try Self.listBody()
+        let earlier = try #require(AppUpdateChanges(version: "2026.11.1", build: 42, lines: ["The list read before"], count: 1))
+        let started = Date()
+        let slow = try await readWithList(Self.listed(body), list: (200, body), earlier: earlier, listWait: 0.2, listTakes: 30)
+        #expect(Date().timeIntervalSince(started) < 10)
+        #expect(slow.offered && slow.changes == earlier)
+        for (name, list) in [("no answer", nil), ("an error of the site", (500, body)), ("a site that restarts", (503, body))]
+                as [(String, (Int, Data)?)] {
+            let reading = try await readWithList(Self.listed(body), list: list, earlier: earlier)
+            #expect(reading.offered && reading.changes == earlier, "\(name)")
+        }
+        // A list that is gone is no list, a list of another build is not this build's, and a file that its check
+        // refuses is no list.
+        for status in [404, 410, 403] {
+            let gone = try await readWithList(Self.listed(body), list: (status, body), earlier: earlier)
+            #expect(gone.offered && gone.changes == nil, "\(status)")
+        }
+        let older = try #require(AppUpdateChanges(version: "2026.10.1", build: 12, lines: ["An older list"], count: 1))
+        let otherBuild = try await readWithList(Self.listed(body), list: nil, earlier: older)
+        #expect(otherBuild.offered && otherBuild.changes == nil)
+        let refused = try await readWithList(Self.listed(body), list: (200, try Self.listBody(count: 4)), earlier: earlier)
+        #expect(refused.offered && refused.changes == nil)
+        #expect(AppUpdateChannel.listWait == 5)
+    }
+
+    /// **A list's answer is read to one byte past its limit and no further** (the readers' round 2): the real read
+    /// takes at most `AppUpdateChanges.fileMost` + 1 bytes, which `AppUpdate.readChanges` then refuses. Bug: an answer
+    /// of any length is loaded whole before the 16 KB check.
+    @Test func aListAnswerIsReadOnlyToOneBytePastItsLimit() async throws {
+        let endless = AsyncStream<UInt8>(unfolding: { 0x20 })
+        let most = AppUpdateChanges.fileMost + 1
+        let read = try await AppUpdateChannel.capped(endless, most: most)
+        #expect(read.count == most)
+        let short = AsyncStream<UInt8> { going in
+            for byte in Data("{}".utf8) { going.yield(byte) }
+            going.finish()
+        }
+        let whole = try await AppUpdateChannel.capped(short, most: most)
+        #expect(whole == Data("{}".utf8))
+    }
+
+    /// **A list keeps its rules, or there is none**, so the row needs no guess (the App shell area's ask): 1 to 50
+    /// lines, a count of at least its lines, and the file's four fields (the rule of one line is held to the vectors'
+    /// lines, `SharedVectorsTests`). Bug: a list of no line gives the row no `lines[0]`, a count below the lines gives
+    /// "and -1 more", or 51 lines pass the limit that the file's 16 KB and the window count on.
+    @Test func aListThatBreaksARuleIsNoList() throws {
+        func read(_ body: Data) -> AppUpdateChanges? {
+            AppUpdate.readChanges(body, sha256: Self.hex(body), manifest: Build().manifest)
+        }
+        let widest = Array(repeating: String(repeating: "x", count: 140), count: 50)
+        let widestBody = try Self.listBody(count: 50, lines: widest)
+        let oneBody = try Self.listBody(count: 1, lines: ["One change"])
+        #expect(read(widestBody)?.lines == widest)
+        #expect(read(oneBody)?.count == 1)
+        let broken: [([String], Int)] = [([], 0), ([], 3), (["one", "two"], 1), (Array(repeating: "a", count: 51), 51),
+                                         (["one", ""], 2)]
+        for (lines, count) in broken {
+            let body = try Self.listBody(count: count, lines: lines)
+            #expect(read(body) == nil, "\(lines) \(count)")
+            #expect(AppUpdateChanges(version: "2026.11.1", build: 42, lines: lines, count: count) == nil, "\(lines)")
+        }
+        let noCount: [String: Any] = ["version": "2026.11.1", "build": 42, "lines": ["a"]]
+        let wrongForm = [try JSONSerialization.data(withJSONObject: noCount),
+                         try Self.listBody(extra: ["notes": "more"]), try Self.listBody(lines: ["a", 5] as [Any]),
+                         try Self.listBody(count: "3"), Data("not json".utf8), Data(#"["a list"]"#.utf8)]
+        for body in wrongForm { #expect(read(body) == nil, "\(String(decoding: body, as: UTF8.self))") }
+    }
+
+    /// **The kept build keeps only the list of its own version and build** (the App shell area's ask: the row draws in
+    /// the launch's first frame from `WaitingBuild`): the list goes to disk and back with its build; a list of another
+    /// version or build, a list that breaks a rule on disk, and a file kept before lists came give nil, and the build
+    /// still waits. Bug: the row shows the list of an older update over a newer build, or a damaged list on disk loses
+    /// the waiting build.
+    @Test func aKeptBuildKeepsOnlyTheListOfItsOwnVersionAndBuild() throws {
+        let manifest = Build().manifest
+        let list = try #require(AppUpdateChanges(version: "2026.11.1", build: 42, lines: ["One change"], count: 1))
+        let kept = WaitingBuild(manifest, changes: list)
+        #expect(kept.changes == list)
+        #expect(WaitingBuild.kept(try JSONEncoder().encode(Optional(kept)))?.changes == list)
+        #expect(WaitingBuild(manifest, changes: AppUpdateChanges(version: "2026.10.1", build: 42, lines: ["Older"],
+                                                                 count: 1)).changes == nil)
+        #expect(WaitingBuild(manifest, changes: AppUpdateChanges(version: "2026.11.1", build: 41, lines: ["Older"],
+                                                                 count: 1)).changes == nil)
+        #expect(WaitingBuild.kept(Data(#"{"version": "2026.11.1", "build": 42}"#.utf8)) == WaitingBuild(manifest))
+        // From a reading, as the app keeps it: the build that it offers with its list, and nothing when it offers none.
+        let offered = AppUpdateReading(status: 200, says: "", manifest: manifest, offered: true, changes: list)
+        #expect(WaitingBuild(reading: offered) == kept)
+        #expect(WaitingBuild(reading: AppUpdateReading(status: 200, says: "", manifest: manifest, current: true,
+                                                       changes: list)) == nil)
+        #expect(WaitingBuild(reading: AppUpdateReading(status: 0, says: "", unreachable: true)) == nil)
+        for other in [#"{"version": "2026.10.1", "build": 12, "count": 1, "lines": ["Older"]}"#,
+                      #"{"version": "2026.11.1", "build": 42, "count": 0, "lines": []}"#,
+                      #"{"version": "2026.11.1", "build": 42, "count": 1, "lines": ["one\ntwo"]}"#, #""a list""#] {
+            let file = Data((#"{"version": "2026.11.1", "build": 42, "changes": "# + other + "}").utf8)
+            #expect(WaitingBuild.kept(file) == WaitingBuild(manifest), "\(other)")
+        }
+    }
+
+    /// **The Mac app keeps the waiting build with its list** (the readers' round 2): its target has no tests, so its
+    /// source is read, with each run of spaces and line ends as one space. Bug: the keep goes back to
+    /// `WaitingBuild.init` of the manifest alone, and the next launch's first frame says "Update" alone.
+    @Test func theMacAppKeepsTheWaitingBuildFromItsReading() throws {
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let model = try String(contentsOf: app.appendingPathComponent("Sources/Founderizer/AppUpdateModel.swift"),
+                               encoding: .utf8).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        #expect(model.contains("store.keepForNextLaunch(reading.flatMap(WaitingBuild.init(reading:)), as: \"app-update\")"))
+        #expect(!model.contains("WaitingBuild.init)") && !model.contains("WaitingBuild($0"))
+        // Each read of the channel hands over the list that the app holds, and each keep the read that decided.
+        #expect(model.components(separatedBy: ".read(installed: running, earlier: listed)").count == 4)
+        #expect(!model.contains("decided(store)"))
     }
 
     /// What the injected read was asked, kept where a `@Sendable` closure may write it.

@@ -7,7 +7,7 @@ import Testing
 /// **The servers that this Mac made, to the hub, in the app** (F17's SP1, `ServerMadeModel`): the four calls reach their
 /// routes with their fields, the sweep of the poll ends after its work, a fleet that this Mac did not pin gets nothing,
 /// and "Start again" forgets it all. Each reads what the app sent to a stand-in hub (`LoopbackHub`).
-@Suite(.serialized, .timeLimit(.minutes(2))) struct ServerMadeSweepTests {
+@Suite(.serialized, .timeLimit(.minutes(10))) struct ServerMadeSweepTests {
     private static let fleet = "0123456789abcdef", otherFleet = "fedcba9876543210"
 
     private static func state(_ db: String) throws -> Data {

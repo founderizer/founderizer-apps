@@ -674,7 +674,7 @@ public sealed class FourthSetTests
         return e;
     }
 
-    private static JsonObject TaskPageJson(long id, string state, long? accepted) => new()
+    internal static JsonObject TaskPageJson(long id, string state, long? accepted) => new()
     {
         ["db"] = "gen1", ["cursor"] = 1, ["notes"] = new JsonArray(), ["holds"] = new JsonArray(), ["outcomes"] = new JsonArray(),
         ["task"] = new JsonObject
