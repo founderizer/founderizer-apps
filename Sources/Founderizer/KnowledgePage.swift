@@ -79,6 +79,14 @@ struct KnowledgePage: View {
     /// **The parts that the strip's check found when it asked** (`ask`): "Keep it" keeps these, and only these, so a
     /// part that came in whole after the strip came up (a menu paste, a drop) asks again (round 2 of 24 November 2026).
     @State private var asked: Set<String> = []
+    /// **The box's own text view**, the one that had the cursor when the box took it (`takeBoxView`): "Paste it
+    /// anyway" pastes there and nowhere else (`paste`). It compared the text view's text with the box's words, so an
+    /// empty field that took the cursor while the box was empty got the key (reader 1 of 26 November 2026).
+    @State private var boxView = BoxView()
+    /// The window of the box, whose first responder is the box's text view while the box has the cursor.
+    @State private var boxWindow = OwnWindow()
+    /// A weak reference to the box's text view: it goes with its view.
+    @MainActor private final class BoxView { weak var view: NSTextView? }
     /// **The hub and the generation of the box's text**, from the moment that it opened: its saves go there and
     /// nowhere else, also after the app moved to another hub or generation (round 2: the old generation's text could
     /// replace the same path in the new one).
@@ -600,11 +608,36 @@ struct KnowledgePage: View {
         .animation(SaveState.lineMotion, value: problem)
         .frame(maxWidth: FormMetrics.formWidth, alignment: .topLeading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: typing) { was, now in if was && !now { save(draft) } }
+        .onChange(of: typing) { was, now in
+            if was && !now { save(draft) }
+            if now {
+                takeBoxView()
+                // AppKit can move the cursor after the change: take the view then, if it was not there now
+                Task { @MainActor in if boxView.view == nil { takeBoxView() } }
+            }
+        }
+        // his words changed in the box: the view that shows them is the box's (also when it was not taken above, or
+        // the view taken was the one that had the cursor before the box)
+        .onChange(of: draft?.text) { _, text in if let text { takeBoxView(showing: text) } }
         .task(id: draft?.text) { await heldKeyCheck() }
         .keyPasteGuard(store: store, composer: typing && SecretEntryView.isOffered(by: store) ? box : nil)
+        .ownWindow(boxWindow)
         // The question of a key goes with the box, so no other box waits behind it.
-        .onDisappear { if store.heldKey?.composer == box { store.heldKey = nil } }
+        .onDisappear {
+            if store.heldKey?.composer == box { store.heldKey = nil }
+            boxView.view = nil
+        }
+    }
+
+    /// The box has the cursor (`typing`): its window's first responder is the box's own text view (`boxView`). With
+    /// `words`, only a text view that shows them: the box's words just changed, so the view with the cursor that shows
+    /// them is the box's (Reader B, 28 November 2026: the focus change can come before AppKit moves the cursor, or
+    /// while the box has no window yet).
+    private func takeBoxView(showing words: String? = nil) {
+        guard typing, let view = boxWindow.window?.firstResponder as? NSTextView, view.isEditable, !view.isFieldEditor,
+              words.map({ view.string == $0 }) ?? true
+        else { return }
+        boxView.view = view
     }
 
     /// The box's name in the guard of a key (`HeldKey`): its file, in its hub's database.
@@ -774,12 +807,13 @@ struct KnowledgePage: View {
     /// **The paste of "Paste it anyway"**, as Cmd+V would have made it: the text that the guard checked at Cmd+V, not the
     /// clipboard of now, at the cursor of the box's own text view, which had the cursor at Cmd+V (`KeyCut.target`):
     /// never into another field that has the cursor meanwhile, and nothing when the box is gone. The box's words then
-    /// hold the pasted text, also when the text view took no insert. A text view whose text is not the box's words is
-    /// not the box (a field that took the cursor just before Cmd+V, a search field, a stale view): nothing goes
-    /// anywhere then, and the box's words never take that view's text.
+    /// hold the pasted text, also when the text view took no insert. A text view that is not the box's own
+    /// (`boxView`: a field that took the cursor just before Cmd+V, a search field, a stale view) gets nothing, also when
+    /// its text is the box's words (two empty texts), and the box's words never take that view's text. Nothing goes
+    /// either while the box's own view shows other words than the box's.
     private func paste(_ held: HeldKey, into path: String) {
         guard let pasted = held.checked, let edit = draft, edit.path == path, let view = KeyCut.target,
-              view.window != nil, view.isEditable, view.string == edit.text
+              view === boxView.view, view.window != nil, view.isEditable, view.string == edit.text
         else { return }
         let place = view.selectedRange(), words = view.string as NSString
         guard NSMaxRange(place) <= words.length else { return }

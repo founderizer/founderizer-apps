@@ -37,7 +37,7 @@ internal sealed class WindowsNotices
         this.ui = ui;
         this.state = state;
         this.open = open;
-        source.Notified += (_, due) => ui.TryEnqueue(() => Show(due));
+        source.Notified += (_, due) => ui.Enqueue(() => Show(due));
     }
 
     /// <summary>Registers the app with Windows' notifications as the window opens: a press goes to this app while it runs
@@ -164,7 +164,7 @@ internal sealed class WindowsNotices
         ((notice.Need ?? 0).ToString(CultureInfo.InvariantCulture), notice.Context.Length > 64 ? notice.Context[..64] : notice.Context);
 
     private void Invoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args) =>
-        ui.TryEnqueue(() => Pressed(args.Arguments));
+        ui.Enqueue(() => Pressed(args.Arguments));
 
     /// <summary>A press on a notification: Needs you at its request while the reading still lists it, else only the
     /// window to the front. Before the store's first reading (a start that the press made), it waits for that reading.</summary>

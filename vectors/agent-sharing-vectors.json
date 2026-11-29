@@ -30,7 +30,7 @@
   "hello_sealed_base64": "AAECAwQFBgcICQoLZejbVEJyJbBqad6tzVD1eKNrzWTJULOe+sEW/kDs/ubA7qxWKoOw49bZVl7atHvDqJqu0TXjaVwgJucCyjVEd7tYkPfzkqG1N334W5niWErLXtbhFLl7kG41vnLD1QGAts+V2/v6zfSwcd/2CTbaODCrMK5cyo7DzP4m4TWGWiueTdXvMOTn/QExbjyZWk/PEDGHtF36LL46PGy2biFoNpvwyX58kRezIashgtqWbbY1Tr3ck8ngnurHIP4I84KGAOqth2V3AlfsCNLWJ4SkUDktBNyya3xy1y8k/W/S2sX/+ZRM7o83T8vlNUIAqaAGE1p9G+zc3AqrA8tGq1WoNy9D1Tw/4OtMJC34Lq7lttQ=",
   "list_json": "{\"id\":\"0f8fad5b-d9cb-469f-a165-70867728950e\",\"op\":\"list\"}",
   "list_sealed_base64": "AAECAwQFBgcICQoLbXiuIMDlSPHjUngX+9PtGlmEP5BGvYz6Ts2+qZ3ZS47/FbjrQCFI0frO/zuQMpB1rjrjGoMh/1FWqsMamkvyp4V0IV4JtD4fE+4opVZSjf1i2rWWf+GXRajC1HB9rgTr9NtT0lv4Kn5MhfowTzKWdgiUXaJI0PVZNgceCGNqN7f6tgdyCABbEyTZKI2GGfFy512wsz5DIEi6Wu6hWs5SbFr6boTLpcdsSI1C6xEim5wZNAoHRbzbp4Q/YUZHLDAaUerOxum9slz8ATvsQOD4z2VkPu4EizKl59AOYpugLTm8tAKjzbO+Lp8WMcY7S6SPbaGH9V+2gQStKBqSjTD6+ZmvM/YG32+vtMQtalTScDo=",
-  "messages_about": "One example of each message of the protocol after hello and the list request: name, box (where it goes; the accept's proof goes inside accept), key (a value of this file), nonce (hex, its own), json (the plain text, UTF-8 with no escape of non-ASCII), plain_length (its padded length), sealed_length and sealed_base64. Each end seals json, padded, with key and nonce and gets sealed_base64, and opens sealed_base64 and gets json, padded. Each end's test also WRITES each entry of write_and_compare from its parsed value with its own JSON writer and compares the bytes with json: Foundation and .NET escape '/', '+' and characters that are not ASCII unless they are told not to. A limit of a text counts Unicode code points (Python's len, the Mac's unicodeScalars, Windows' runes); the sealed size is a second limit. 'send 4000 at the edge' has a text of 4,000 code points whose sealed size is the most that fits; 'send 4000 over the edge' has 4,000 code points too, does not fit sealed, and has no nonce and no sealed bytes: each end refuses to seal it, with the code too_long (refused_with), which covers a text of more than 4,000 code points and a text that does not fit sealed. Each of the two texts also has a character above U+FFFF and a combining mark, so its 4,000 code points are 4,001 units of UTF-16 and 3,999 graphemes. 'send 4001' has 4,001 code points (4,001 units of UTF-16, 4,000 graphemes, as Swift's String.count counts them) and fits sealed: the hub opens it and refuses it with too_long (refused_with), so an end that counts graphemes takes a text that the hub refuses. 'list waiting company' is the answer to list of a device that waits for the owner's code while the fleet has the company's part: company holds the company's name (or null), its logo's value (the first 16 lower-case hex characters of the SHA-256 of the logo's PNG, or null) and logo128, the large logo's value (made the same way from the large logo's PNG of 128 x 128 pixels, or null), the same fields as a member's list, and nothing else of the fleet (decisions D146 and D149). 'device' is the request of a member's phone (B9): its push token, its build's environment and its seal key for this one link (b64u); its answers are 'device answer' and one 'device refused <code>' for each code. 'read with an act' is an answer to 'read' whose agent's message carries a question that waits for the member (P1's act: its key of 16 hex characters, its kind and state, and options and recommended, null for a question with no options); 'send answers' is a send whose words answer that question, by the act's key (answers): its answers are those of 'send', and a key that is not an act of this member with this agent is unknown.",
+  "messages_about": "One example of each message of the protocol after hello and the list request: name, box (where it goes; the accept's proof goes inside accept), key (a value of this file), nonce (hex, its own), json (the plain text, UTF-8 with no escape of non-ASCII), plain_length (its padded length), sealed_length and sealed_base64. Each end seals json, padded, with key and nonce and gets sealed_base64, and opens sealed_base64 and gets json, padded. Each end's test also WRITES each entry of write_and_compare from its parsed value with its own JSON writer and compares the bytes with json: Foundation and .NET escape '/', '+' and characters that are not ASCII unless they are told not to. A limit of a text counts Unicode code points (Python's len, the Mac's unicodeScalars, Windows' runes); the sealed size is a second limit. 'send 4000 at the edge' has a text of 4,000 code points whose sealed size is the most that fits; 'send 4000 over the edge' has 4,000 code points too, does not fit sealed, and has no nonce and no sealed bytes: each end refuses to seal it, with the code too_long (refused_with), which covers a text of more than 4,000 code points and a text that does not fit sealed. Each of the two texts also has a character above U+FFFF and a combining mark, so its 4,000 code points are 4,001 units of UTF-16 and 3,999 graphemes. 'send 4001' has 4,001 code points (4,001 units of UTF-16, 4,000 graphemes, as Swift's String.count counts them) and fits sealed: the hub opens it and refuses it with too_long (refused_with), so an end that counts graphemes takes a text that the hub refuses. 'list waiting company' is the answer to list of a device that waits for the owner's code while the fleet has the company's part: company holds the company's name (or null), its logo's value (the first 16 lower-case hex characters of the SHA-256 of the logo's PNG, or null) and logo128, the large logo's value (made the same way from the large logo's PNG of 128 x 128 pixels, or null), the same fields as a member's list, and nothing else of the fleet (decisions D146 and D149). 'device' is the request of a member's phone (B9): its push token, its build's environment and its seal key for this one link (b64u); its answers are 'device answer' and one 'device refused <code>' for each code. 'read with an act' is an answer to 'read' whose agent's message carries a question that waits for the member (P1's act: its key of 16 hex characters, its kind and state, and options and recommended, null for a question with no options); 'send answers' is a send whose words answer that question, by the act's key (answers): its answers are those of 'send', and a key that is not an act of this member with this agent is unknown. 'read with options' is such an answer whose act has the agent's options (2 to 6 labels of one line, at most 50 characters each) and recommended, the number of one of them, counted from 1; 'answer' is the member's press of one of them: the act's key and the option's number from 1, never words. Its answers are 'answer answer' (n is the press's row in the chat, which read serves as the member's own, with the label as its text) and one 'answer refused <code>' for each code; each code is final, slow too, so a press that was refused is pressed again as a new request.",
   "write_and_compare": [
     "accept",
     "not ascii"
@@ -505,6 +505,116 @@
       "plain_length": 256,
       "sealed_length": 284,
       "sealed_base64": "AAEkD+wEGXBsUFe3p5Zebk1mgUcd/H5cuzmANzrNT55AHAhMl83cWB5p2rJo1H0mu/Fb7pZYYJrDxFq52eOcDJIML543Hz4y2iGGpoR1FM0kkl8TELb0cKlRGsKF0AJ0CuArlyvju+KdCwwRTHPlf0RgyPaRutJgztAexN2S7jy7McE3NcxfdECKsDUznhiLd2AnjshDH7bfjcOSBCU6iMewKBwvvIFFw7cYqCEZGgd4InYE4xOn8RoLChiCbTRNrix/Eh0xf87/lSzVSYrg1/gb0/KuWHG2R3YjZ3p43Ed9xwYUYL53wHsFmLWuz2Sja7IijzVmF3iXlVLftFz6EJMQmXp7UlKf4jjYKTde3PUNnAt74Z21bnNLOLs="
+    },
+    {
+      "name": "read with options",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "247252b6128b0a0bb2a12604",
+      "json": "{\"id\":\"0ba18f1b-4a90-48a8-b538-91109f8cd4ef\",\"ok\":true,\"messages\":[{\"n\":3,\"who\":\"agent\",\"text\":\"Which day suits you for the review?\",\"at\":1794399060,\"act\":{\"id\":\"31a05917b556eaee\",\"kind\":\"question\",\"state\":\"open\",\"options\":[\"Thursday\",\"Friday\"],\"recommended\":2}}],\"more\":false,\"replying\":false}",
+      "plain_length": 512,
+      "sealed_length": 540,
+      "sealed_base64": "JHJSthKLCguyoSYEM2w72CNABuIUzZsBLjZH7UY+1r6tWFycKEOGA7J7GXnsnAH/aWWPqQttifzkqCCmgHsOy/S2+zPb0NbhlsJggjIFTFQAEHZO2s5rTfbdMhscM25Rm8tQs+mPjRr93AgQfC5yC/kfdVQQK+lcgYGqE5LSqysCSkcPBOJwon+40OtHgc/SLkABZa2KOEbRYKyfJKiY/pkcim1sSFmy9mad5oXWrkrt37TePVn1SnSqSTnf9qXqQ6fTLn43I1BQtGb8xbOKP05GbML5Q0fMte1KArx790iGNEIfkr3vuRuY2d0kkmE2BagTpyd8H9kR7Kask5xMbRGZ5mUTfAOmBVB9Jy87kTqDLKjwzNBW7EdW0jf5h7NQdRd9qo6RAGWTj8B2/ViWy+p96WO78yGT+z92lrgNkhoV5ag1N/vtORSjdjMFThlM6p2KMf5Xcjx4x/sd1bb8MNa/LbXLvzrYEhxL1z1Vd22FpJ9BEzTJhWlpodXz+6WHgOq+p0+eueMiBAlv/TVdULnl0Tc/c/4UXFoF82LUFufgZ4ZXW+3ZJFhtW6TN+35VWE+UScfpmjN7oBRuknniuVugQl3Ya/h5HiwjQ+Ve10kHV2KI53vwgA5hMbkZIpunvU4CpytZD5q6XidYhHKJ5MhokMguXXAq1TzjjuuEuny1/jxmB5OgUFDxxeO6sHboMh0QCr1vstoa6eHY"
+    },
+    {
+      "name": "answer",
+      "box": "box_up",
+      "key": "k_up",
+      "nonce": "31f757f31827166d8ee0fcdd",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"op\":\"answer\",\"act\":\"31a05917b556eaee\",\"option\":1}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "MfdX8xgnFm2O4PzdyuoEMzdQmRGgYZFu4Aq/i+8nEYTVj3gsI5DMgwF5b9yNYkJxjN0BGogt3LdO4D1qtTX9EuKvwDWhyjt+uFW596cwspwX7zBgjOBnSaIvSBdUto3GaDv+deoIYsqb/VpQF/Ttscs+XdPCTK2mwIqL96onwfAfl+0UqxMZVD7wqm3OTNcCUENFbBkpsBotWY7RbMtzsqK3zeEGmjbYkIEO1ckM1dloPZGwP6TZIdXxwq1Acpt5hWBlP5CuUNQdNRZ+8ncjRA6TCWJD9rcMZIBKQeBJdahd3vv55n6AhsSgBEm7e8IlqZshoddqluFgNviTdqYqg7dyAGDVMyPXDufMs2oOy8XRkOidvwreG/uBp2o="
+    },
+    {
+      "name": "answer answer",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "ace1e01232c54846f0c585da",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":true,\"n\":4}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "rOHgEjLFSEbwxYXaM66kCgN8mJekIVE5wHLuh28TRDjyJsIqqghSxDzhnNHUI2sYB40K+5bm15RHlsI5wNSB+Scv+g2XJJ05kdNnt9wc5g7PEIR6Iz8p/7yws5/TtsEw/mU3ovtztCeVlJZY647e718GRAG2E1Sdc3HEQOVIdwOCzqcnreXkb/C0MBX5kSNA2waRtCZC1SdQDh/Q+UfMa4Ywh0TthMiqtbYhb47YrfJrXFdm9YWEzjTgXp9G5YbLebzSCuIYMeoPG8WXmkeJXfvaAJF84gHU/XS5Q5m3j0tjUyRHri5QOUKSU/pXE9KQxItnwtn8/Jy5kBlWsODGhBkiFGfx2AUQQ3SmUa/eF5LcRUd6s4OTAeIhFKQ="
+    },
+    {
+      "name": "answer refused unknown",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "1fe0efe69e82b72854236477",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"unknown\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "H+Dv5p6CtyhUI2R3wy0fYrp2hs6yNzNsh+2clonkwRDMYiOJMTzsOQSCk/RxmjxHmn3pPnkvTmTVJR6zdWmoqswDW7izqzjhAGzaoqnNIQ0I+xC7LIWV0HIapJwXwhNy6lncrlAhHkzKM+t7FYukhN95GdXePQidpit6QqW+RIt0BFkYQxhtyR2B1gAUfKg+RCgsjVSVwOMyuMwcAyAh4ZNJamV9ubaERlq3hBNRU/qQ+Yfey5Bu4yxusx5JqzlllaCmluXn7vrILx1iLNDPoetxUMiw/wZrpMm96X0q17U8CbqKXIC7pFMRRVEi70XKo5z5/8UMknD9OwWB99vqR+XZMcfeiRLMlx6QIr1XAEopnliXm4Bi8Gmu5nc="
+    },
+    {
+      "name": "answer refused answered",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "9453a698abc5052ebd19fdbe",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"answered\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "lFOmmKvFBS69Gf2+BVkocKv2rxSBFi4o0EigE0cMSXAypMkWO3RnlIU/Ziq4VdtHlrrXbGcpKXMXckCTGjNpNn0vxyWTMHkSk8Z22JOt6PcjtJZsGLiwEan4in4F2asRji7ckXYMxMGNkJnal/rmWApBX+FSSXzYk1nVgcLraKGjWsDtYRxKA9yBf50jIobAW1d8tCFGq3k3ZciBhQ02IozMFBq/Oh3evGc9lTSHUKR+fltmFXwBcFrqKDf/F2jRVa6brSYchGCQ1jKakzUu45C8ms3nUUBB2waje2606DDuxGCkcx/IIAQaU3pge0WfjXDYCS3AB6R0UMfiBDtZpFx8XJdNjxG1IgV/lu3Af5oI/pHD1+SiGgexYMk="
+    },
+    {
+      "name": "answer refused paused",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "7c4da7a42d0bfe3b4aca549c",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"paused\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "fE2npC0L/jtKylScvzJyOtIrHwSJ9bUgEXmdh3NEWdh52sqNSiKetdnidaTmmlG/F5VWH3RACLahGMKd11eNDk9bUYcVdv/DgytV3WzghD/VBfpj/6jNm02D6Gfm93TrD+fygPsIV0xOwgU7elGkNTn8WoREQ1ig6ShVTJFgPSJJ07HTWBb8bpirDuX+26ruKqaPlOFwG8GqtBKp0uQx99n6+VIoLcnM05Yz8HtKBRo38dz07zTJn2yYxhl9U4KjZ7aeXuvuQ9qKDovS9jE9AbpowaLrz4PY8BZvY6/gxzmUhqCFyKrjwC+uQHaCPnI1zT7qfQJiFh+lkbL04YZtk8VflFtGLl4wjF8cP3a9FYQjBBiUqNZQM9nJfgo="
+    },
+    {
+      "name": "answer refused slow",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "ab34c80df8e5a6ed75d261b9",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"slow\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "qzTIDfjlpu110mG5lLq/gdvr4rWKbbnHRVemFnAYB0vwZqXzURrCzsgm+WMB4UV9fRWJZ3MbHN1U/653BDntc3hlJ2zZlLOFCHgoXvj9wy7b3T04xtiUI+5uJsutLxvx0twZgv4GkLB1amvCFqRaXtXa0GOgrN8XgLJ2CPPx3gdHpm5mzf3YCUdo6LlSLqL4bldOuoSGyKaJLdbRjf+WZ8UAJjEpEgu0r3Ne3eRpq6wrvHpKDd5BI0/ijzzi/g1vdXRN16jeofTyEK94yLDcJHt3w71EX11gVpu+7/in6nzirVU0k5N3n7Glcf/hXyY1UuIFu9wSeCwbpPnJid9FoAKuaPLGXWSiIxnQxdeYYvlnPBl06tPk+H7iCCo="
+    },
+    {
+      "name": "answer refused held",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "3c14db63483161178c735d9b",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"held\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "PBTbY0gxYReMc12bP1M5yV2bsQroI+G0GVIiznHI63q6UGcNRuMfWA3SpXy+Yhi8fYlUXH7HbCjJ++61GY8Z2jL10yT3flSDQ638ZFmrhOBQZjSALa0YxB1p8ZzIvfsxYHhzq+w6FR+2g2zigxWMpXajdycir5NWuKTaiN4ozQF6Md3lXCLk/qXruFbJvGqfqhW1gG2sZwrTqFYM429fifPlxGXzrSBNo8J3hVMVqOJcC+rC4OgC55ouNr2sAB/n0z9kvovKA8e/+gJwNX6Zyj3a279Pj98Xz52tFu6iGj8teBWP2HdRfbLC75w4MDNQ6N7g93eLxxnjOynCNAjzHuvdzhHKnpvCBWcQ25EPZ+Oi5o7U720Ja0eSSyI="
+    },
+    {
+      "name": "answer refused busy",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "a2289d94adc2615fc31a0a57",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"busy\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "oiidlK3CYV/DGgpX2iMPaTb+35l8CFTghvmkVgHzaZPFp9KUieKGuDdkJ2oek1bcRuKsvOXokbEmwPekweEmQono6U6ULDgVwaDz/XePnFUngb4+8N5dKv6nkmzlapb8TBZd0vHsUXXwmKzngDugl4WoHYfx1Vb1cXC8c+aZj8SZF1nEYmv3lXRNeEkGa6J6c9c3SWUYZjRpL422LrRPDQPXqp+Ybg5GW5zlQAJeu9dOh/hFfjnfadnAxAhjyWPiXvGDyLKuv3bVc+fADUt+wp54+chH38pFOV+/1DLjL9XBUFnCrkr2BUSnthkZnUCrcEuEccypKJwiJ9GdBPtJPNsuLSyfGzZrISzKNfIdFQb39ulY/E+XrGQixNc="
+    },
+    {
+      "name": "answer refused cannot_chat",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "7144f9a8fb3f9ddd4e85f929",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"cannot_chat\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "cUT5qPs/nd1OhfkpAYYMU8yR3pcxTnWa0SmUkc1+Xv1m+/6KIrtdXHBvG0X4FiGAe29CJ2SdFMb4yQOYbEYKro1whjs9U1KV4zVJkjiT5ZGyyGCDnQJ1v63nryHFxDcMLPlwW8INWKEBUZqcq30lfnIr9fjGZMJ2uKTp8br7wSENGSr28sPRlEuzTn8guHUvnHQtzgHTVc2BoMt4e1ump0SLU8ZbjN5uDs0SXZNWhLL5emVJyK6UiR9d94aO8MQ8lxqq0FKZr5WYZgayFi3OYPA3XMdWBkVUbHBFJh9ECKBc7Kngb/AyM4814HhKfxqs1Z6U4BKpWwfahSt4m2uo4Wl/BrkzhABAVXEutgL0fZEqTtSBUVl5iQABwlA="
+    },
+    {
+      "name": "answer refused limit",
+      "box": "box_down",
+      "key": "k_down",
+      "nonce": "2433f1cc7456ff92d0c7cdab",
+      "json": "{\"id\":\"cd14c119-b7f3-4b4b-bcd1-52022e5d502a\",\"ok\":false,\"code\":\"limit\"}",
+      "plain_length": 256,
+      "sealed_length": 284,
+      "sealed_base64": "JDPxzHRW/5LQx82rN6EFvvWgYECxuub6qBFG8q6OgNvDdezudZlCyCbdLcqRXg4bdKbN62uZILVBhiobYpVmsO6zqfIucRy97DA8RBkFiLO5GXyvInLWurlJbVcHTgxuq4a6ZQo1GIDyOrcVaVq+H15gnX6fVSWy7RDrlRVBGld20JwlCWgq14yvjQbxZt/546hji5t3xlo7z501CwTez+4NDp/U2e83TwlAllM0Pe4OyxikqoQeHwYb0MVoI3MFtn6g8/KOLivlrTYgZA26kg1oeTqpumZ3jMGvp40q5/+3Xpjs5yuJmDUgrypBwv2ND3HosFeuamkeMvnXepEzAZ7odvWyyqu8tmc38CSlFaoJC96iAzHUtogBofM="
     }
   ],
   "refused": {

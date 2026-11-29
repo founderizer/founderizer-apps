@@ -1,0 +1,315 @@
+{
+  "made_by": "app/vectors/makers/act_press.py",
+  "about": "P1's press (UI-API.md 1.407): the plain JSON of each message, which the link seals as agent-sharing-vectors.json shows. 'offer' is the request and the answer of `read` whose agent's message carries a question act with options: options are 2 to options_most labels of one line, at most label_most characters each, as the hub keeps them, and recommended is the number of one of them, counted from 1. 'press' is the app's `answer`: the act's id and the option's number, counted from 1, never words, with a request id of its own. 'answer' is the hub's answer when the press is taken: n is the press's row in the chat, which `read` then serves as the member's own message with the label as its text ('read_after'; the act is answered there). 'refused' has one case for each code of a press that is not taken, in the order of the table: the press that gets it, the answer, the line that the app shows under the press (null: none, the act is answered), and the act as `read` gives it after it. Every code is final, slow too: the same request again gets the same answer, and the app's next press is a new request with a new id. The act's id is random on a hub; each `at` is the row's time.",
+  "limits": {
+    "options_least": 2,
+    "options_most": 6,
+    "label_most": 50,
+    "numbers_from": 1
+  },
+  "offer": {
+    "request": {
+      "id": "3a082ed8-fbd8-4256-8a21-5db249b82790",
+      "op": "read",
+      "agent": "atlas",
+      "after": 0
+    },
+    "answer": {
+      "id": "3a082ed8-fbd8-4256-8a21-5db249b82790",
+      "ok": true,
+      "messages": [
+        {
+          "n": 1,
+          "who": "you",
+          "text": "Hello",
+          "at": 1763000000
+        },
+        {
+          "n": 2,
+          "who": "agent",
+          "text": "Which day suits you for the review?",
+          "at": 1763000060,
+          "act": {
+            "id": "31a05917b556eaee",
+            "kind": "question",
+            "state": "open",
+            "options": [
+              "Thursday",
+              "Friday"
+            ],
+            "recommended": 2
+          }
+        }
+      ],
+      "more": false,
+      "replying": false
+    }
+  },
+  "press": {
+    "id": "da9641d3-3ef4-4e68-b802-a1a972cfebd8",
+    "op": "answer",
+    "act": "31a05917b556eaee",
+    "option": 1
+  },
+  "answer": {
+    "id": "da9641d3-3ef4-4e68-b802-a1a972cfebd8",
+    "ok": true,
+    "n": 3
+  },
+  "read_after": {
+    "request": {
+      "id": "2e97ad36-9741-400c-93a6-a5462ae851dc",
+      "op": "read",
+      "agent": "atlas",
+      "after": 0
+    },
+    "messages": [
+      {
+        "n": 1,
+        "who": "you",
+        "text": "Hello",
+        "at": 1763000000
+      },
+      {
+        "n": 2,
+        "who": "agent",
+        "text": "Which day suits you for the review?",
+        "at": 1763000060,
+        "act": {
+          "id": "31a05917b556eaee",
+          "kind": "question",
+          "state": "answered",
+          "options": [
+            "Thursday",
+            "Friday"
+          ],
+          "recommended": 2
+        }
+      },
+      {
+        "n": 3,
+        "who": "you",
+        "text": "Thursday",
+        "at": 1763000120
+      }
+    ]
+  },
+  "refused": [
+    {
+      "code": "unknown",
+      "when": "the press names an option that the act does not have (option 3 of 2); also a key that is no act of this person, a key of another form, and an act that ended",
+      "final": true,
+      "line": "Not sent.",
+      "press": {
+        "id": "2cce192b-914f-4b7d-940c-393ab534cb96",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 3
+      },
+      "answer": {
+        "id": "2cce192b-914f-4b7d-940c-393ab534cb96",
+        "ok": false,
+        "code": "unknown"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "open",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    },
+    {
+      "code": "answered",
+      "when": "the act has its answer already: here a second press after the first one",
+      "final": true,
+      "line": null,
+      "press": {
+        "id": "7edf3d04-cbb7-4304-9ab0-dcdf39f734de",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 2
+      },
+      "answer": {
+        "id": "7edf3d04-cbb7-4304-9ab0-dcdf39f734de",
+        "ok": false,
+        "code": "answered"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "answered",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    },
+    {
+      "code": "paused",
+      "when": "the owner turned Pause all on",
+      "final": true,
+      "line": "Not sent. <label> cannot chat now.",
+      "press": {
+        "id": "721a007d-7233-408b-a517-866a6cf1bc4e",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 1
+      },
+      "answer": {
+        "id": "721a007d-7233-408b-a517-866a6cf1bc4e",
+        "ok": false,
+        "code": "paused"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "open",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    },
+    {
+      "code": "slow",
+      "when": "the link sent more than 20 messages and presses in the last minute",
+      "final": true,
+      "line": "Not sent.",
+      "press": {
+        "id": "a869a7e9-88cd-4756-a48e-b3c356932aa4",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 1
+      },
+      "answer": {
+        "id": "a869a7e9-88cd-4756-a48e-b3c356932aa4",
+        "ok": false,
+        "code": "slow"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "open",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    },
+    {
+      "code": "held",
+      "when": "the link is held until the day ends, because a saved secret was sent",
+      "final": true,
+      "line": "Not sent.",
+      "press": {
+        "id": "cf33f324-a911-4f10-af42-5c26bce948cb",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 1
+      },
+      "answer": {
+        "id": "cf33f324-a911-4f10-af42-5c26bce948cb",
+        "ok": false,
+        "code": "held"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "open",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    },
+    {
+      "code": "busy",
+      "when": "the day's count of all links is full",
+      "final": true,
+      "line": "Not sent.",
+      "press": {
+        "id": "c8cacc61-245b-4ca5-b7a1-a1251ac07e0f",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 1
+      },
+      "answer": {
+        "id": "c8cacc61-245b-4ca5-b7a1-a1251ac07e0f",
+        "ok": false,
+        "code": "busy"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "open",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    },
+    {
+      "code": "cannot_chat",
+      "when": "the owner paused the conversation; also an agent that cannot chat now, a role with tools off and a person whose access with the agent is narrowed",
+      "final": true,
+      "line": "Not sent. <label> cannot chat now.",
+      "press": {
+        "id": "3f1b5096-3b2b-4c99-8fb5-e4baae91693e",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 1
+      },
+      "answer": {
+        "id": "3f1b5096-3b2b-4c99-8fb5-e4baae91693e",
+        "ok": false,
+        "code": "cannot_chat"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "open",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    },
+    {
+      "code": "limit",
+      "when": "the person's own daily limit is reached",
+      "final": true,
+      "line": "Not sent. You reached today's limit.",
+      "press": {
+        "id": "86697329-4849-4577-8c0d-146531a6a9b2",
+        "op": "answer",
+        "act": "31a05917b556eaee",
+        "option": 1
+      },
+      "answer": {
+        "id": "86697329-4849-4577-8c0d-146531a6a9b2",
+        "ok": false,
+        "code": "limit"
+      },
+      "act_after": {
+        "id": "31a05917b556eaee",
+        "kind": "question",
+        "state": "open",
+        "options": [
+          "Thursday",
+          "Friday"
+        ],
+        "recommended": 2
+      }
+    }
+  ]
+}

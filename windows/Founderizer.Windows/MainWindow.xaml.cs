@@ -117,9 +117,16 @@ public sealed partial class MainWindow : Window
         history.Changed += ShowPage;
         ShowPane();
         ShowPage();
-        source.Changed += (_, change) => DispatcherQueue.TryEnqueue(() => Apply(change.State, change.ArrivedTicks));
-        settings.AnimationsEnabledChanged += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        // **A window that closed draws nothing more** (PC piece E1): the store's dispose ends its reads, and their last
+        // change comes after the close. A throw in a callback of the queue ends the app with a stowed exception (0xC000027B)
+        // and a crash report, and a closed window's parts can throw (Azure lane 2, 28 November 2026).
+        source.Changed += (_, change) => DispatcherQueue.Enqueue(() =>
         {
+            if (!closed) Apply(change.State, change.ArrivedTicks);
+        });
+        settings.AnimationsEnabledChanged += (_, _) => DispatcherQueue.Enqueue(() =>
+        {
+            if (closed) return;
             ShowPane();
             page?.Show(state, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
         });
@@ -128,11 +135,12 @@ public sealed partial class MainWindow : Window
         // closed is asked nothing more: its Visible throws (0x800710DD), and the app would end with a crash report.
         Closed += (_, _) => closed = true;
         VisibilityChanged += (_, _) => Front();
-        AppWindow.Changed += (_, e) =>
+        AppWindow.OnChanged(e =>
         {
+            if (closed) return;
             if (e.DidPresenterChange) Front();
             if (e.DidSizeChange || e.DidPresenterChange) LeastSize();
-        };
+        });
         Closed += async (_, _) => await source.DisposeAsync();
         Front();
 
@@ -190,12 +198,13 @@ public sealed partial class MainWindow : Window
             clock = DispatcherQueue.CreateTimer();
             clock.Interval = TimeSpan.FromSeconds(30);
             clock.IsRepeating = true;
-            clock.Tick += (_, _) =>
+            clock.OnTick(() =>
             {
+                if (closed) return;
                 ShowPane();
                 ShowLine();
                 page?.Show(state, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
-            };
+            });
         }
         if (front) clock.Start();
         else clock.Stop();
@@ -354,7 +363,7 @@ public sealed partial class MainWindow : Window
             readingTimer = DispatcherQueue.CreateTimer();
             readingTimer.Interval = TimeSpan.FromSeconds(1);
             readingTimer.IsRepeating = false;
-            readingTimer.Tick += (_, _) => { if (pane.Reading) ReadingLine.Visibility = Visibility.Visible; };
+            readingTimer.OnTick(() => { if (!closed && pane.Reading) ReadingLine.Visibility = Visibility.Visible; });
         }
         readingTimer.Start();
     }
@@ -459,7 +468,7 @@ public sealed partial class MainWindow : Window
         {
             // **From "Connecting to your hub" to the manager's setup** (piece U3): the first run hands the window over by
             // itself, at the manager's page, where its setup shows while it gets its server and its sign-in.
-            setup.Changed += (_, s) => { if (s.HandedOver) DispatcherQueue.TryEnqueue(HandedOver); };
+            setup.Changed += (_, s) => { if (s.HandedOver) DispatcherQueue.Enqueue(() => { if (!closed) HandedOver(); }); };
         }
         Func<SetupState?>? sample = null;
 #if PROOFS
@@ -496,6 +505,7 @@ public sealed partial class MainWindow : Window
     /// <summary>The setup's own change: once it ends or no longer shows, the manager's chat takes its page.</summary>
     private void SetupChanged()
     {
+        if (closed) return;
         if (SetupMoved()) ShowPage();
     }
 

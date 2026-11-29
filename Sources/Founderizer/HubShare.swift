@@ -12,7 +12,9 @@ import Observation
 /// that step stopped. No second step starts beside the first. A fleet that is made again at the same address has
 /// another generation, and so a model of its own with no words of the fleet before it.
 ///
-/// **Nothing here starts the step by itself.** `run` has one caller, the Continue of the slider's page on this Mac.
+/// **Nothing here starts the step by itself.** `run` has two callers, both a press of the owner on this Mac: the Continue
+/// of the slider's page, and a move onto the hub's own server from the Server menu of an agent's Runs on (`move`; F1 of
+/// the owner's feedback, 22 November 2026, his "Yes, with that one confirmation").
 @MainActor @Observable final class HubShareModel {
     private let hub: URL
     private let database: String
@@ -30,8 +32,119 @@ import Observation
     private var reads = 0
     /// The reads that the wait for the hub's reading of its own server takes at most: 45 reads, 2 seconds apart.
     static let readsMost = 45
+    /// **A move onto the hub's own server runs now** (`move`): the command, this Mac's step, the wait for the hub's
+    /// reading, or the move again.
+    private(set) var moving = false
+    /// The agent of the newest such move on this run of the app, and what stopped it: its Server row says it in orange
+    /// once the confirmation's card is closed. nil while it runs and once the agent moved.
+    private(set) var mover: String?
+    private(set) var moveWords: String?
+    /// The server of that move: its stop goes once the hub's read says that the server takes the agent now, or that it
+    /// runs there (`MoveMenu.refusalEnded`), on any later visit of the page.
+    private(set) var moveServer: String?
+    /// The reads of the hub's read of where the agent can go after root's step, at most: `readsMost`, 2 seconds apart.
+    var moveReads = HubShareModel.readsMost
+    /// **A root run, in place of the run over the owner's own SSH** (`CentralVaultModel.rootRun`), for a test of this
+    /// model: for the program given, whether it ended well and what it printed. nil in the app.
+    var rootStep: (@MainActor (FleetStore, String) async throws -> (ok: Bool, output: String))?
 
     init(hub: URL, database: String) { self.hub = hub; self.database = database }
+
+    /// **A move onto the hub's own server from the Server menu of Runs on** (F1 P8; the owner's picture 3, "Yes, as
+    /// drawn"). With his confirmation (`share`), once a root run of no weight shows that this Mac reaches that server as
+    /// root (`OneServerProbe`), the hub writes that its own server takes agents, and moves the agent at
+    /// once when that server has its server service. Else this Mac's step there makes that service (`run`, as the
+    /// slider's Continue does), the hub's read of where the agent can go says that the server takes it, and the same
+    /// move again runs, as onto every server. Without `share` the hub's server takes agents already and has no
+    /// service yet: the step and the move are left. The same confirmation again after a step that stopped gets the
+    /// hub's same answer, and the step runs again. `step`: the hub's read says that the server has no service yet
+    /// (its `service` wait): only then do the root route and root's step run, so a Mac with no root SSH there does a
+    /// move that the hub can do alone. It waits for the hub's read by a count of reads (`MoveMenu.sendsAfterRootStep`:
+    /// the new service's first reading), and after the count it sends the move anyway, whose refusal says why in the
+    /// hub's words. nil once the agent moved, else the hub's words or the step's.
+    func move(agent: String, server: String, share: Bool, step: Bool = true, store: FleetStore) async -> String? {
+        let elsewhere = String(l10n: "Founderizer has no current status of the hub.")
+        guard store.hub == hub, store.state?.db == database else { return elsewhere }
+        guard !running, !moving else { return String(l10n: "A step on the hub's server runs already. Try again when it has ended.") }
+        moving = true; mover = agent; moveWords = nil; moveServer = server
+        defer { moving = false }
+        if share {
+            // the root route first, where root's step comes: a Mac that cannot run it on that server writes no word
+            if step, let words = await probe(store: store, server: server) { return keepStop(words) }
+            switch await send(agent: agent, server: server, share: true, store: store) {
+            case .refused(let words): return keepStop(words)
+            case .moved: await store.refresh(); return nil
+            case .rootStep:
+                if !step, let words = await probe(store: store, server: server) { return keepStop(words) }
+            }
+        }
+        await run(store: store, server: server)
+        if stopped { return keepStop(words ?? String(l10n: "The hub has not answered. Try again.")) }
+        for _ in 0..<moveReads {
+            guard store.hub == hub, store.state?.db == database else { return keepStop(elsewhere) }
+            if let read = try? await HubClient().moveTargets(hub: hub, database: database, agent: agent),
+               MoveMenu.sendsAfterRootStep(read.servers.first(where: { $0.name == server })) { break }
+            guard (try? await store.nap(2)) != nil else { return keepStop(elsewhere) }
+        }
+        switch await send(agent: agent, server: server, share: false, store: store) {
+        case .refused(let words): return keepStop(words)
+        case .moved, .rootStep: await store.refresh(); return nil
+        }
+    }
+
+    /// **The root route to the hub's server** (`OneServerProbe`): nil when it ended well, else the words of its stop.
+    private func probe(store: FleetStore, server: String) async -> String? {
+        do {
+            let run = try await root(OneServerProbe.program(), store: store)
+            if run.ok { return nil }
+            let last = run.output.split(whereSeparator: \.isNewline).last.map { String($0.prefix(300)) }
+            return String(l10n: "The install on \(server) stopped: \(last ?? String(l10n: "It gave no reason."))")
+        } catch {
+            return HubError.said(error) ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    /// One run as root on the hub's machine: the test's own (`rootStep`), or over the owner's own SSH.
+    private func root(_ program: String, store: FleetStore) async throws -> (ok: Bool, output: String) {
+        if let rootStep { return try await rootStep(store, program) }
+        let answer = try await store.vaultModel().rootRun(program, store: store)
+        return (answer.ok, answer.output)
+    }
+
+    /// The move's words of a stop, kept for the agent's Server row.
+    private func keepStop(_ words: String) -> String {
+        moveWords = words
+        return words
+    }
+
+    /// The Server row of `agent` has shown its words, and a new press is on its way, or the hub's read says that its
+    /// cause has passed: they go.
+    func forgetMove(of agent: String) {
+        if mover == agent, !moving { mover = nil; moveWords = nil; moveServer = nil }
+    }
+
+    private enum Sent { case moved, rootStep, refused(String) }
+
+    /// One move command against the team.json that the app reads now, once more after another write changed it.
+    private func send(agent: String, server: String, share: Bool, store: FleetStore) async -> Sent {
+        for attempt in 0..<2 {
+            do {
+                let team = try await HubClient().team(hub: hub, database: database)
+                guard store.hub == hub, store.state?.db == database else { return .refused(String(l10n: "The hub has not answered. Try again.")) }
+                switch try await HubClient().moveAgent(hub: hub, database: database, client: store.installation,
+                                                       agent: agent, sha256: team.sha256, server: server, shareHub: share) {
+                case .moved: return .moved
+                case .rootStep: return .rootStep
+                }
+            } catch let HubError.refusal(refused) {
+                if refused.status == 409, attempt == 0, refused.means(.teamChanged) { continue }
+                return .refused(refused.words)
+            } catch {
+                return .refused(String(l10n: "The hub has not answered. Try again."))
+            }
+        }
+        return .refused(String(l10n: "The hub has not answered. Try again."))
+    }
 
     /// **The step, as root on the hub's own server over the owner's connection**, as the central vault's install runs
     /// (`CentralVaultModel.rootRun`): the server gets its vault and its server service. `server`: the hub's server by
@@ -45,8 +158,8 @@ import Observation
         running = true; done = false; stopped = false; words = nil; reads = 0
         defer { running = false }
         do {
-            let answer = try await store.vaultModel().rootRun(OneServerRemote.program(), store: store)
-            switch OneServerRemote.outcome(answer.output) {
+            let output = try await root(OneServerRemote.program(), store: store).output
+            switch OneServerRemote.outcome(output) {
             case .done: done = true
             case .stopped(let says): stop(String(l10n: "The install on \(server) stopped: \(says)"))
             }

@@ -6,7 +6,8 @@
 # VM (an LSA secret, never the registry). Then Windows restarts, and the desktop session of "builder" starts by itself.
 # No RDP is opened.
 # It prints the SSH host key ("hostkey ..."), lets an administrator's rise go on with no question (UAC stays on), and
-# turns on the audit of process creation, so that each elevated start of the run is in Windows' security log.
+# turns on the audit of process creation, so that each elevated start of the run is in Windows' security log. It turns
+# Windows Error Reporting and Windows' diagnostic data off, as ../cloud/setup.ps1 does on the build machines.
 param([Parameter(Mandatory = $true)][string]$Key64, [Parameter(Mandatory = $true)][string]$From64,
       [Parameter(Mandatory = $true)][string]$Cer64)
 $ErrorActionPreference = 'Stop'
@@ -139,12 +140,27 @@ if ($LASTEXITCODE -ne 0) { throw 'the audit of process creation was not turned o
 if ($LASTEXITCODE -ne 0) { throw 'the audit of the starts of Windows was not turned on' }
 # Windows' page "Send diagnostic data to Microsoft" covers the whole desktop at each sign-in until somebody answers it
 # (seen on the build machines of ../cloud/README.md, 23 November 2026), over Founderizer's window: Windows' own policy
-# turns the page off, and the diagnostic data is "Required only", the smaller of the page's two choices.
-foreach ($pair in @(@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE', 'DisablePrivacyExperience'),
-                    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry'))) {
-    New-Item -Path $pair[0] -Force | Out-Null
-    New-ItemProperty -Path $pair[0] -Name $pair[1] -PropertyType DWord -Value 1 -Force | Out-Null
+# turns the page off. The level of the diagnostic data is set below, with the crash reports.
+New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Force | Out-Null
+New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Name DisablePrivacyExperience -PropertyType DWord -Value 1 -Force | Out-Null
+# No crash report leaves the PC (../cloud/README.md, "No crash reports"), so a test host or a test build that crashes
+# sends nothing to Microsoft. From 25 to 28 November 2026 the image's own consent (DefaultConsent 4, "all data", outside
+# the policies) let lane 3 upload the crash reports of the proofs' app. Machine policies of Windows: "Disable Windows
+# Error Reporting" (Disabled 1), the one that stops the reports (measured on lane 1); under it "Configure Default
+# consent" at "Always ask before sending data" (Consent\DefaultConsent 1) with "Ignore custom consent settings"
+# (Consent\DefaultOverrideBehavior 1), which are no second wall (measured: they did not stop an upload); and "Allow
+# diagnostic data" at "Diagnostic data off" (DataCollection\AllowTelemetry 0, which Windows Server takes), for the crash
+# data of Windows' own diagnostic data. And Defender's "Send file samples when further analysis is required" at "Never
+# send" (Spynet\SubmitSamplesConsent 2), so that it uploads no unsigned test build; its cloud protection stays on.
+# azure-pc-make.sh's forward (at the end of create, and each time it runs) reads them (../no-reports.ps1, with the other
+# ways out), and stops there at a fault.
+$wer = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'
+foreach ($set in @(@($wer, 'Disabled', 1), @("$wer\Consent", 'DefaultConsent', 1), @("$wer\Consent", 'DefaultOverrideBehavior', 1),
+                   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry', 0),
+                   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', 'SubmitSamplesConsent', 2))) {
+    if (-not (Test-Path -LiteralPath $set[0])) { New-Item -Path $set[0] -Force | Out-Null }
+    New-ItemProperty -LiteralPath $set[0] -Name $set[1] -PropertyType DWord -Value $set[2] -Force | Out-Null
 }
 Set-Content -Path 'C:\ProgramData\fz-proof-a\done' -Value (Get-Date -Format o)
 & shutdown.exe /r /t 20 /c 'fz-proof-a: restart for the automatic sign-in'
-'set up: SSH by key from one address, the test certificate trusted, the automatic sign-in of builder; Windows restarts in 20 seconds'
+'set up: SSH by key from one address, the test certificate trusted, the automatic sign-in of builder, no crash reports; Windows restarts in 20 seconds'

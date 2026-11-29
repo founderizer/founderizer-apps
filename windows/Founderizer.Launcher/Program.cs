@@ -15,8 +15,13 @@ namespace Founderizer.Launcher;
 /// <summary>The launcher of the Start menu, its removal, and the setup (the project file says which is which).</summary>
 internal static class Program
 {
+    /// <summary>Before any other work, this program's file name goes out of Windows Error Reporting's reports for this
+    /// user, and an exception that nothing caught ends it with a line of update.log only (CrashReports).</summary>
     [STAThread]
-    private static int Main(string[] args)
+    private static int Main(string[] args) =>
+        CrashReports.First(typeof(Program).Assembly.GetManifestResourceInfo("build.zip") is null ? "launcher" : "setup", () => Run(args));
+
+    private static int Run(string[] args)
     {
         using var carried = typeof(Program).Assembly.GetManifestResourceStream("build.zip");
         if (carried is not null) return Setup.Run(carried, args);
@@ -265,6 +270,8 @@ internal static class Removal
             // A launcher that waited for a new build's first good start may have started the current build again.
             EndApps(folder);
             WindowsEntries.Remove(folder);
+            // The values that took the app's own programs out of Windows Error Reporting's reports go too.
+            CrashReports.RemoveAll(CrashReports.Windows, folder);
             Program.RemoveFolder(folder.Builds);
             Program.RemoveFolder(folder.Updates);
             foreach (var name in new[] { "current", "previous", "next", "failed", "update.log" })

@@ -39,8 +39,9 @@ public struct ChatAskRow: Identifiable, Sendable, Equatable {
     public let until: Double?
 
     /// `agent`: the agent of the chat. `state`: the reading that `ask` came from, for the holds and the usage limits
-    /// that a task's mark reads.
-    public init(_ ask: Ask, agent: String, state: HubState?) {
+    /// that a task's mark reads. `subtaskWaits`: that reading's `HubState.subtaskWaits` when the caller has it already
+    /// (the Mac's store works it out once for each reading), which walks every task of the fleet; nil works it out here.
+    public init(_ ask: Ask, agent: String, state: HubState?, subtaskWaits: [Int: [String]]? = nil) {
         id = ask.id
         title = ask.title
         if let wait = ask.wait {
@@ -77,7 +78,7 @@ public struct ChatAskRow: Identifiable, Sendable, Equatable {
                 // nothing else holds it (`parkedOnly`), else the agents whose subtasks it waits for, else its task's
                 // state word.
                 until = open.parkedUntil(in: state)
-                if let agents = state?.subtaskWaits[open.id], mark.words == TaskWords.working {
+                if mark.words == TaskWords.working, let agents = (subtaskWaits ?? state?.subtaskWaits)?[open.id] {
                     line = HubState.subtaskWords(agents)
                 } else {
                     line = mark.words

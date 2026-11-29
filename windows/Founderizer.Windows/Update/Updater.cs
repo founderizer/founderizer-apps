@@ -46,6 +46,7 @@ internal sealed class Updater
     private bool confirmed;
     private bool swapping;
     private long? waiting;
+    private bool closed;
 
     /// <summary>The install and the build of this process, or null when it does not run from an install (the VM's
     /// output folder, a developer's build): such a build takes no update.</summary>
@@ -77,7 +78,9 @@ internal sealed class Updater
             Readings.Note($"update: the window is {e.WindowActivationState}; away since {awaySince?.ToString("HH:mm:ss", CultureInfo.InvariantCulture) ?? "-"}");
             CheckSwap();
         };
-        source.Changed += (_, _) => ui.TryEnqueue(CheckSwap);
+        source.Changed += (_, _) => ui.Enqueue(CheckSwap);
+        // A window that closed is asked nothing more (its AppWindow throws), also by a change that comes after.
+        window.Closed += (_, _) => closed = true;
         CompositionTarget.Rendering += FirstFrame;
     }
 
@@ -261,7 +264,7 @@ internal sealed class Updater
             }
         }
         waiting = manifest.Build;
-        ui.TryEnqueue(CheckSwap);
+        ui.Enqueue(CheckSwap);
     }
 
     /// <summary>On the window's thread: ends the app for the waiting build once the owner has been away for
@@ -269,6 +272,7 @@ internal sealed class Updater
     /// is asked about again at the store's next change.</summary>
     private void CheckSwap()
     {
+        if (closed) return;
         // A window that is minimized, or behind another window, has its owner away, also when Windows raised no
         // deactivation (Win+M and the shell's "minimize all" raise none).
         if (awaySince is null && !swapping)
@@ -295,7 +299,7 @@ internal sealed class Updater
                     awayTick = ui.CreateTimer();
                     awayTick.Interval = TimeSpan.FromSeconds(10);
                     awayTick.IsRepeating = true;
-                    awayTick.Tick += (_, _) => CheckSwap();
+                    awayTick.OnTick(() => CheckSwap());
                 }
                 if (!awayTick.IsRunning) awayTick.Start();
             }
@@ -310,7 +314,7 @@ internal sealed class Updater
             {
                 swapTimer = ui.CreateTimer();
                 swapTimer.IsRepeating = false;
-                swapTimer.Tick += (_, _) => CheckSwap();
+                swapTimer.OnTick(() => CheckSwap());
             }
             swapTimer.Stop();
             swapTimer.Interval = left;

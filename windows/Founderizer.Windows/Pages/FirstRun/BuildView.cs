@@ -8,6 +8,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows.Pages.FirstRun;
 
@@ -93,7 +94,7 @@ internal sealed class BuildView
             clock = host.Queue.CreateTimer();
             clock.Interval = TimeSpan.FromSeconds(20);
             clock.IsRepeating = true;
-            clock.Tick += (_, _) => { if (state is { } s) boxes.Lines(BuildRows.Of(s, choiceOpen, DateTimeOffset.UtcNow)); };
+            clock.OnTick(() => { if (state is { } s) boxes.Lines(BuildRows.Of(s, choiceOpen, DateTimeOffset.UtcNow)); });
         }
         if (!clock.IsRunning) clock.Start();
     }

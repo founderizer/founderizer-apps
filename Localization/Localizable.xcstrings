@@ -1045,6 +1045,16 @@
         }
       }
     },
+    "%@ is answering" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ está respondiendo"
+          }
+        }
+      }
+    },
     "%@ is at its usage limit until %@." : {
       "localizations" : {
         "es" : {
@@ -3860,6 +3870,16 @@
         }
       }
     },
+    "A step on the hub's server runs already. Try again when it has ended." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ya hay un paso en curso en el servidor del hub. Inténtalo de nuevo cuando termine."
+          }
+        }
+      }
+    },
     "A text has at most %@ characters. This text has %@." : {
       "localizations" : {
         "es" : {
@@ -4990,6 +5010,16 @@
         }
       }
     },
+    "Answer %@'s question: “%@”?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Responder a la pregunta de %@: «%@»?"
+          }
+        }
+      }
+    },
     "Answer not confirmed" : {
       "localizations" : {
         "es" : {
@@ -5270,6 +5300,16 @@
         }
       }
     },
+    "Asks you" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Te pregunta"
+          }
+        }
+      }
+    },
     "Asks you first" : {
       "localizations" : {
         "es" : {
@@ -5396,6 +5436,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copia de seguridad"
+          }
+        }
+      }
+    },
+    "Before: “%@”" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Antes: «%@»"
           }
         }
       }
@@ -8230,6 +8280,16 @@
         }
       }
     },
+    "End" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terminar"
+          }
+        }
+      }
+    },
     "End it" : {
       "localizations" : {
         "es" : {
@@ -9460,6 +9520,26 @@
         }
       }
     },
+    "Founderizer may not turn your speech into words. Allow it in the iPhone's Settings." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Founderizer no puede convertir tu voz en palabras. Permítelo en Ajustes del iPhone."
+          }
+        }
+      }
+    },
+    "Founderizer may not use the microphone. Allow it in the iPhone's Settings." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Founderizer no puede usar el micrófono. Permítelo en Ajustes del iPhone."
+          }
+        }
+      }
+    },
     "Founderizer needs you" : {
       "localizations" : {
         "es" : {
@@ -9686,6 +9766,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "De %@ · %@"
+          }
+        }
+      }
+    },
+    "From %@: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De %@: %@"
           }
         }
       }
@@ -12260,6 +12350,16 @@
         }
       }
     },
+    "Listening" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escuchando"
+          }
+        }
+      }
+    },
     "Live desktop" : {
       "localizations" : {
         "es" : {
@@ -12780,12 +12880,42 @@
         }
       }
     },
+    "More is in the chat." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hay más en el chat."
+          }
+        }
+      }
+    },
     "More secure" : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Más seguro"
+          }
+        }
+      }
+    },
+    "Move" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mover"
+          }
+        }
+      }
+    },
+    "Move %@ to the hub's server?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Mover a %@ al servidor del hub?"
           }
         }
       }
@@ -12810,6 +12940,56 @@
         }
       }
     },
+    "Moves to %@ when %@ answers" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se mueve a %@ cuando %@ responda"
+          }
+        }
+      }
+    },
+    "Moves to %@ when %@ is free" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se mueve a %@ cuando %@ esté libre"
+          }
+        }
+      }
+    },
+    "Moves to %@ when %@ is ready" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se mueve a %@ cuando %@ esté listo"
+          }
+        }
+      }
+    },
+    "Moves to %@ when its turn ends" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se mueve a %@ cuando termine su turno"
+          }
+        }
+      }
+    },
+    "Moving" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Moviendo"
+          }
+        }
+      }
+    },
     "Moving %@" : {
       "localizations" : {
         "es" : {
@@ -12826,6 +13006,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Moviendo un archivo"
+          }
+        }
+      }
+    },
+    "Mute" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Silenciar"
           }
         }
       }
@@ -13070,6 +13260,16 @@
         }
       }
     },
+    "New work for %@: “%@”?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Trabajo nuevo para %@: «%@»?"
+          }
+        }
+      }
+    },
     "Newark, USA" : {
       "localizations" : {
         "es" : {
@@ -13086,6 +13286,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Siguiente"
+          }
+        }
+      }
+    },
+    "No" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No"
           }
         }
       }
@@ -13890,6 +14100,16 @@
         }
       }
     },
+    "No words were heard." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se ha oído ninguna palabra."
+          }
+        }
+      }
+    },
     "None" : {
       "localizations" : {
         "es" : {
@@ -14390,6 +14610,16 @@
         }
       }
     },
+    "Nothing is running" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No hay nada en marcha"
+          }
+        }
+      }
+    },
     "Nothing needs you" : {
       "localizations" : {
         "es" : {
@@ -14826,6 +15056,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Abre Founderizer para responder."
+          }
+        }
+      }
+    },
+    "Open Founderizer to stop a task." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abre Founderizer para detener una tarea."
           }
         }
       }
@@ -15860,12 +16100,32 @@
         }
       }
     },
+    "Pause the voice note" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pausar la nota de voz"
+          }
+        }
+      }
+    },
     "Pause “%@”" : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Pausar «%@»"
+          }
+        }
+      }
+    },
+    "Pause “%@”?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Pausar «%@»?"
           }
         }
       }
@@ -15996,6 +16256,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Plan"
+          }
+        }
+      }
+    },
+    "Play the voice note" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reproducir la nota de voz"
           }
         }
       }
@@ -16846,6 +17116,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reconectando"
+          }
+        }
+      }
+    },
+    "Record a voice note" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Grabar una nota de voz"
+          }
+        }
+      }
+    },
+    "Recording" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Grabando"
           }
         }
       }
@@ -18210,6 +18500,16 @@
         }
       }
     },
+    "Say \"yes\" or \"no\", or press." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Di «sí» o «no», o pulsa."
+          }
+        }
+      }
+    },
     "Scan this code" : {
       "localizations" : {
         "es" : {
@@ -18750,6 +19050,16 @@
         }
       }
     },
+    "Send the voice note again" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Volver a enviar la nota de voz"
+          }
+        }
+      }
+    },
     "Send this answer" : {
       "localizations" : {
         "es" : {
@@ -19016,6 +19326,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Se envía con el informe"
+          }
+        }
+      }
+    },
+    "Sent." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enviado."
           }
         }
       }
@@ -19820,6 +20140,16 @@
         }
       }
     },
+    "Speaking" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hablando"
+          }
+        }
+      }
+    },
     "Stale" : {
       "localizations" : {
         "es" : {
@@ -20080,12 +20410,32 @@
         }
       }
     },
+    "Stop recording" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detener la grabación"
+          }
+        }
+      }
+    },
     "Stop the task" : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Detener la tarea"
+          }
+        }
+      }
+    },
+    "Stop “%@”?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Detener «%@»?"
           }
         }
       }
@@ -20570,6 +20920,16 @@
         }
       }
     },
+    "Take the voice note out" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quitar la nota de voz"
+          }
+        }
+      }
+    },
     "Taken %@ · fleet %@ · %@ · %@" : {
       "localizations" : {
         "es" : {
@@ -20586,6 +20946,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Retirando %lld de %lld"
+          }
+        }
+      }
+    },
+    "Talk" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hablar"
           }
         }
       }
@@ -20840,6 +21210,16 @@
         }
       }
     },
+    "That one waits for you in Needs you." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esa te espera en «Por atender»."
+          }
+        }
+      }
+    },
     "That password does not open this Mac's screen." : {
       "localizations" : {
         "es" : {
@@ -20876,6 +21256,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Ese servidor no acepta ninguna de las claves SSH de este Mac, y pide una contraseña."
+          }
+        }
+      }
+    },
+    "That sounded like a key. Keys never go by voice." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eso parecía una clave. Las claves nunca van por voz."
           }
         }
       }
@@ -24430,6 +24820,16 @@
         }
       }
     },
+    "There is no reply yet." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aún no hay respuesta."
+          }
+        }
+      }
+    },
     "There is nothing to paste." : {
       "localizations" : {
         "es" : {
@@ -25520,6 +25920,16 @@
         }
       }
     },
+    "This iPhone cannot make the words. Try again later." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este iPhone no puede transcribir las palabras. Inténtalo más tarde."
+          }
+        }
+      }
+    },
     "This is a setting of this app, not of your hub. Tell us, and we will put it right." : {
       "localizations" : {
         "es" : {
@@ -26056,6 +26466,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Este texto contiene algo que parece una clave. Quítalo y luego envía."
+          }
+        }
+      }
+    },
+    "Throw the recording away" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Descartar la grabación"
           }
         }
       }
@@ -27120,6 +27540,16 @@
         }
       }
     },
+    "Voice note · %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nota de voz · %@"
+          }
+        }
+      }
+    },
     "Wait for it to come back" : {
       "localizations" : {
         "es" : {
@@ -27786,6 +28216,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Qué agentes pueden usarlo"
+          }
+        }
+      }
+    },
+    "Which one?" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Cuál?"
           }
         }
       }

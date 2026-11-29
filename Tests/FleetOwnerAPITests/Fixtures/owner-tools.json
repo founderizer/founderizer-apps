@@ -34,6 +34,7 @@
   "jpeg": "image/jpeg",
   "jpg": "image/jpeg",
   "json": "application/json",
+  "m4a": "audio/mp4",
   "markdown": "text/markdown",
   "md": "text/markdown",
   "pdf": "application/pdf",
@@ -6254,5 +6255,5 @@
    "whole": []
   }
  ],
- "version": "6c64fbd9c2011abe433955ec7cb25c8dda3b691c54ac318f89ae57e7bbc9be84"
+ "version": "0230c7a313f8341d73d067cbf6a4f1e173940a4dd08f8237d12292320adfb0e0"
 }

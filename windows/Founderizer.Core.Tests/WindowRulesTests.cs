@@ -97,4 +97,91 @@ public sealed class WindowRulesTests
         Assert.Contains("public static void Open(MessageAttachment file, byte[] bytes) => ChatFileCopy.Open(file, bytes);",
                         sources.Single(s => s.Name == "Pages/States.cs").Text);
     }
+
+    /// <summary>No program of the app, and no library that runs in its process, turns on a crash dump of its own process or
+    /// of the program that it starts: no .NET
+    /// dump variable (the DOTNET_ or COMPlus_ forms of DbgEnableMiniDump, DbgMiniDumpName and DbgMiniDumpType,
+    /// EnableCrashReport, the createdump diagnostics) and no key of WER's LocalDumps or of a just-in-time debugger
+    /// (AeDebug). A dump holds the process's memory: a key in use, a chat's words. The bug that this catches: a start
+    /// that turns one on for a diagnosis, and stays so.</summary>
+    [TestMethod]
+    public void NoProgramOfTheAppTurnsOnACrashDump()
+    {
+        var sources = Path.Combine(AppContext.BaseDirectory, "sources");
+        var parts = new[] { "windows", "launcher", "install", "core", "owner", "remote", "setup" };
+        foreach (var known in new[] { "windows/App.xaml.cs", "launcher/Program.cs", "install/CrashReports.cs", "core/OwnerStore.cs",
+                                      "owner/Founderizer.Owner.csproj", "remote/SshRemote.cs", "setup/Founderizer.Setup.csproj" })
+            Assert.IsTrue(File.Exists(Path.Combine(sources, known)), known);
+        var dump = new System.Text.RegularExpressions.Regex(
+            @"DbgEnableMiniDump|DbgMiniDump|EnableCrashReport|CreateDump|EnableDumpOnSigTerm|\bAeDebug\b|\bLocalDumps\b",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        var found = parts
+            .SelectMany(part => Directory.EnumerateFiles(Path.Combine(sources, part), "*", SearchOption.AllDirectories))
+            .Where(file => dump.IsMatch(File.ReadAllText(file)))
+            .Select(file => Path.GetRelativePath(sources, file).Replace('\\', '/'))
+            .OrderBy(name => name, StringComparer.Ordinal);
+        Assert.AreEqual("", string.Join(", ", found));
+    }
+
+    /// <summary>Every callback that the window gives WinUI's queue, every tick of a queue's timer, every change handler of
+    /// the AppWindow and every end of a composition batch goes through its one wrapper (<c>Fleet/UiQueue.cs</c>, <c>QueueGuard</c>), which takes a throw to the app's own end; the one other
+    /// TryEnqueue is the UI thread's context's own, whose callbacks it wraps itself. The bug that this catches: a new
+    /// callback given to the queue around the wrapper, whose throw ends the app with WinUI's stowed exception, a crash
+    /// report and no last act.</summary>
+    [TestMethod]
+    public void EveryCallbackThatTheWindowGivesTheQueueGoesThroughItsOneWrapper()
+    {
+        var sources = Directory.EnumerateFiles(Root, "*.cs", SearchOption.AllDirectories)
+            .Select(f => (Name: Path.GetRelativePath(Root, f).Replace('\\', '/'), Text: File.ReadAllText(f).Replace("\r\n", "\n")))
+            .ToList();
+        string Counts(string pattern) => string.Join(", ", sources
+            .Select(s => (s.Name, Count: System.Text.RegularExpressions.Regex.Count(s.Text, pattern)))
+            .Where(s => s.Count > 0).OrderBy(s => s.Name, StringComparer.Ordinal).Select(s => $"{s.Name} {s.Count}"));
+        Assert.AreEqual("App.xaml.cs 1, Fleet/UiQueue.cs 2", Counts(@"\.TryEnqueue\s*\("));
+        Assert.AreEqual("Fleet/UiQueue.cs 1", Counts(@"\.Tick\s*\+="));
+        Assert.AreEqual("Fleet/UiQueue.cs 1", Counts(@"\.Completed\s*\+="));
+        Assert.AreEqual("", Counts(@"\bAppWindow\.Changed\s*\+="));
+        Assert.Contains("context = new ExitSafeContext(work => queue.TryEnqueue(() => work()), Note, end, dropped);",
+                        sources.Single(s => s.Name == "App.xaml.cs").Text);
+        Assert.Contains("QueueGuard.Fault = end;", sources.Single(s => s.Name == "App.xaml.cs").Text);
+        // The wrapper's own wrap: each of the five ways runs its work inside QueueGuard, and the one-argument run takes the
+        // app's end, its exit and its note.
+        var ways = sources.Single(s => s.Name == "Fleet/UiQueue.cs").Text;
+        foreach (var head in new[] { "public static bool Enqueue(this DispatcherQueue queue, Action work)",
+                                     "public static bool Enqueue(this DispatcherQueue queue, DispatcherQueuePriority priority, Action work)",
+                                     "public static void OnTick(this DispatcherQueueTimer timer, Action work)",
+                                     "public static void OnChanged(this AppWindow window, Action<AppWindowChangedEventArgs> work)",
+                                     "public static void OnCompleted(this CompositionScopedBatch batch, Action work)" })
+        {
+            var at = ways.IndexOf(head, StringComparison.Ordinal);
+            Assert.IsGreaterThanOrEqualTo(0, at, head);
+            var body = ways[at..ways.IndexOf(';', at)];
+            Assert.Contains("QueueGuard.Run(", body, head);
+        }
+        Assert.Contains("public static void Run(Action work) => Run(work, Fault, () => exitBegun, Note, Dropped);",
+                        sources.Single(s => s.Name == "Fleet/QueueGuard.cs").Text);
+    }
+
+    /// <summary>**The wiring of the app's end** (PC piece E1): the app's module initializer makes its start (the exclusion,
+    /// the flag of no heap and the handlers) before Main; App installs the UI thread's context and gives the context and
+    /// the queue's wrapper the exit at the queue's shutdown and at the window's close; the launcher and the setup start
+    /// through the same start. The bug that this catches: one of these lines goes, and its part stops with no test to
+    /// say so (the parts' own tests run with stand-ins).</summary>
+    [TestMethod]
+    public void TheAppsStartAndExitAreWired()
+    {
+        var app = Source("App.xaml.cs");
+        foreach (var line in new[] { "[ModuleInitializer]\n    internal static void BeforeAnything() => CrashReports.Begin(\"app\");",
+                                     "SynchronizationContext.SetSynchronizationContext(context);",
+                                     "queue.ShutdownStarting += (_, _) => { context.BeginExit(); QueueGuard.BeginExit(); };",
+                                     "window.Closed += (_, _) => { context.BeginExit(); QueueGuard.BeginExit(); };",
+                                     "QueueGuard.Fault = end;",
+                                     "Action<Exception> dropped = e => CrashReports.Dropped(\"app\", \"a continuation\", e, (who, line) => InstallFolder.ForUser().Log(who, line));",
+                                     "QueueGuard.Dropped = e => CrashReports.Dropped(\"app\", \"a callback of the queue\", e, (who, line) => InstallFolder.ForUser().Log(who, line));",
+                                     "context = new ExitSafeContext(work => queue.TryEnqueue(() => work()), Note, end, dropped);" })
+            Assert.Contains(line, app);
+        var launcher = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "launcher", "Program.cs")).Replace("\r\n", "\n");
+        Assert.Contains("private static int Main(string[] args) =>\n        CrashReports.First(", launcher);
+        Assert.Contains("CrashReports.RemoveAll(CrashReports.Windows, folder);", launcher);
+    }
 }

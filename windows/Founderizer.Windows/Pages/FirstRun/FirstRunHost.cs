@@ -110,7 +110,7 @@ internal sealed class FirstRunHost : Grid
         KeyboardAccelerators.Add(Key(VirtualKey.Escape, () => { if (back.Visibility == Visibility.Visible) store.Back(); }));
         KeyboardAccelerators.Add(Key(VirtualKey.Enter, () => view?.Enter()));
 
-        settings.AnimationsEnabledChanged += (_, _) => queue.TryEnqueue(Show);
+        settings.AnimationsEnabledChanged += (_, _) => queue.Enqueue(Show);
         Loaded += (_, _) =>
         {
             if (open) return;
@@ -122,7 +122,7 @@ internal sealed class FirstRunHost : Grid
         Unloaded += (_, _) => Close();
     }
 
-    private void Changed(object? sender, SetupState state) => host.Queue.TryEnqueue(Show);
+    private void Changed(object? sender, SetupState state) => host.Queue.Enqueue(Show);
 
     /// <summary>The frame leaves the window (Add this PC): the page's own work and the reads stop. The store stays.</summary>
     public void Close()
@@ -192,7 +192,7 @@ internal sealed class FirstRunHost : Grid
             poll = host.Queue.CreateTimer();
             poll.Interval = TimeSpan.FromSeconds(2);
             poll.IsRepeating = true;
-            poll.Tick += (_, _) => _ = ReadPcAsync();
+            poll.OnTick(() => _ = ReadPcAsync());
         }
         if (!poll.IsRunning) poll.Start();
     }

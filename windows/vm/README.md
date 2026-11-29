@@ -39,9 +39,10 @@ In this folder:
 
 | File | What |
 | --- | --- |
-| `vm.sh` | the helper: create, start, stop, status, run, copy, desktop, picture, screen, keys |
+| `vm.sh` | the helper: create, start, stop, status, run, copy, desktop, picture, screen, keys, no-reports |
 | `autounattend.xml` | the answer file of Windows Setup; it holds no secret |
-| `setup/first-logon.ps1` | runs once at the first sign-in: drivers, SSH, power, password, automatic sign-in |
+| `setup/first-logon.ps1` | runs once at the first sign-in: drivers, SSH, power, no crash reports, password, automatic sign-in |
+| `no-reports.ps1` | the read of `vm.sh` create, start and no-reports (and of `cloud/cloud.sh`): whether a crash can leave the machine or leave a dump of it |
 | `make-setup-iso.sh` | makes the setup disc |
 | `launcher/` | the launcher's source, its build script and its one entitlement |
 | `setup/install-dotnet.ps1` | installs the .NET 10 SDK in the VM |
@@ -100,8 +101,8 @@ user), and run `create`. The downloads can stay in the first VM's folder: name t
 ## Use it
 
 ```
-app/windows/vm/vm.sh start                     # starts QEMU detached and waits until SSH answers
-app/windows/vm/vm.sh run 'dotnet --version'    # one PowerShell command in an SSH session
+app/windows/vm/vm.sh start                     # starts QEMU detached, waits until SSH answers, reads back that no crash report leaves the VM
+app/windows/vm/vm.sh run 'dotnet --version'    # one PowerShell command in an SSH session, after the read (fix: with none)
 app/windows/vm/vm.sh run 'New-Item -ItemType Directory -Force -Path C:\fz\src\windows, C:\fz\src\vectors, C:\fz\setup | Out-Null'
 app/windows/vm/vm.sh copy app/windows/Directory.Build.props app/windows/global.json app/windows/nuget.config \
     app/windows/Founderizer.Core app/windows/Founderizer.Install app/windows/Founderizer.Owner \
@@ -173,6 +174,32 @@ who wants the VM in UTM can make a Windows VM there (Arm64, UEFI, TPM, NVMe, the
   pause away and puts the active hours back as they were. Neither restarts Windows: a restart also ends a Tailscale
   sign-in link that waits for the owner (the restart of 14 November did, and the VM needed a new link).
 - The display, the disk and the VM never sleep; no hibernation; no lock at wake.
+- No crash leaves the VM, and no dump of one stays: tests and test builds run here too. The first-logon script sets the
+  machine policies of the Azure lanes (`cloud/README.md`, "No crash reports", which names Microsoft's documents and what
+  was measured): `Disabled` 1 (the one wall), `Consent\DefaultConsent` 1 and `Consent\DefaultOverrideBehavior` 1 (no
+  second wall), and `DataCollection\AllowTelemetry` at 1, the lowest level of Windows 11 Pro ("Diagnostic data off" is
+  for Windows Server, Enterprise and Education only). "Required" still holds app-crash events, so it also stops
+  DiagTrack and sets its start to Disabled, and sets Defender's sample submission to "Never send"
+  (`SubmitSamplesConsent` 2). `create` and each `start` read all of it with `no-reports.ps1` (also: no just-in-time
+  debugger, no Image File Execution Options or SilentProcessExit of our programs, no local dump, no agent that sends the
+  event log). At a fault they set nothing, and name the one command that closes it, with the VM's own `FZ_VM_DIR` and
+  `FZ_VM_PORT`; then `start` again. For a VM made before 28 November 2026 the command is:
+
+  ```
+  app/windows/vm/vm.sh fix 'reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultConsent /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultOverrideBehavior /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" /v SubmitSamplesConsent /t REG_DWORD /d 2 /f; Set-Service -Name DiagTrack -StartupType Disabled; Stop-Service -Name DiagTrack -Force'
+  ```
+
+  The build VM and proof A's clean base were made before it; both have it since 28 November 2026 (by that command, and
+  each read clean). A copy of the clean PC takes it from the base: a copy's failure line says to give the command to
+  the base. `run`, `desktop`, `picture` and `hold` read first too, and refuse at a fault; only `fix` runs a command with no read,
+  for the command of a failed read. The mark `no-reports-clean` in the VM's folder is only the record of the last clean
+  read (`create`, `start`, `stop` and a failed read remove it); `proof-a/build-setup.sh` reads the build VM when it runs
+  already. The clean PC no
+  longer shows a customer's Windows Error Reporting or Defender: a crash makes no report there, and Defender's block
+  at first sight is off (it needs samples). So the app's own exclusion from Windows Error Reporting (E1, part 2) cannot
+  be proved on it. Proof A's PC at Azure gets the Server values from `proof-a/azure-pc-setup.ps1` (`AllowTelemetry`
+  0), and `proof-a/azure-pc-make.sh forward` reads them with `vm.sh no-reports` before any tool reaches it, and stops
+  its forward at a fault. Not run on proof A's PC at Azure yet (none exists now).
 - UAC stays on. The desktop session runs as a normal user; an SSH session of an administrator is elevated. On the
   Azure PC of proof A (the built-in Administrator with `FilterAdministratorToken` 1) a task of `vm.sh desktop` has the
   full token, and a program that it starts directly runs elevated: proof A starts its programs there through explorer

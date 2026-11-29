@@ -661,9 +661,11 @@ struct KnowledgeKeyHoldTests {
     /// **"Paste it anyway" puts nothing anywhere when the text view that had the cursor at Cmd+V is not the box's** (a
     /// reader's finding of 26 November 2026): a field took the cursor just before Cmd+V, while the box's guard still
     /// watched, and the paste wrote that field's text, with the key, over the box's words, which the next save would
-    /// write over his file. Now neither the box nor the field changes, and no save carries the key.
+    /// write over his file. Then the paste checked that the view's text was the box's words, so a field as empty as the
+    /// box got the key (reader 1 of 26 November 2026). Here he empties the box and an empty field takes the cursor:
+    /// neither the box nor the field changes, and no save carries the key.
     @Test func aPasteWhoseCursorWasInAnotherFieldChangesNothing() async throws {
-        let start = "The launch is on Monday.", note = "A note."
+        let start = "The launch is on Monday.", note = ""
         let (seen, screen) = try await ViewHost.onMainLoop(limit: 100) { () -> OtherField in
             let board = NSPasteboard.withUniqueName()
             KeyCut.board = board
@@ -678,6 +680,9 @@ struct KnowledgeKeyHoldTests {
                 board.setString(" " + Self.keyText, forType: .string)
                 window.makeFirstResponder(box)
                 ViewHost.turn(1)
+                // he empties the box
+                Self.type("", into: box)
+                ViewHost.turn(1)
                 // another field takes the cursor, and Cmd+V comes before the page turns (a busy Mac); the test reads
                 // the box by its own view from here on, as `box(in:)` would find the field first
                 let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 240, height: 40))
@@ -690,7 +695,7 @@ struct KnowledgeKeyHoldTests {
                 Self.press("key-hold-go-on", in: window)
                 ViewHost.turn(2)
                 seen.boxText = box.string
-                seen.boxSame = box.string == start
+                seen.boxSame = box.string.isEmpty
                 seen.fieldSame = field.string == note
                 seen.keySent = Self.posts(hub).contains { ($0["text"] as? String)?.contains(Self.keyText) == true }
                 return seen

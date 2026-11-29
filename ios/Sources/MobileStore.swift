@@ -313,6 +313,14 @@ final class MobileStore {
     /// The chats' drafts that look like a key, which stand in memory only (`keepChatDrafts`), as they were when he
     /// opened the sample fleet: its end loads the drafts from the disk, and gives these back too.
     @ObservationIgnored private var keyDraftsBeforeSample: [String: String] = [:]
+    /// The files that stood in the composers when he opened the sample fleet: its end gives them back, as the drafts.
+    @ObservationIgnored private var stagedBeforeSample: [String: [StagedFile]] = [:]
+    /// **The voice notes of the sample fleet**, by number: once a recording ends, its sound is on this phone in memory
+    /// only. It goes when nothing holds it any more (`dropLooseSampleSounds`), and all of them go with the sample
+    /// (`stageInSample`).
+    private var sampleSounds: [Int: MessageAttachment] = [:]
+    /// The number of the sample's newest sound. It only goes down, so no number is given twice.
+    @ObservationIgnored private var lastSampleSound = 0
     /// The uploads that run now, by their own number.
     private(set) var uploading: Set<UUID> = []
     /// The bytes of the files that the pages show, by attachment number, newest last. A page reads them through
@@ -778,6 +786,13 @@ final class MobileStore {
         // a send that got no answer goes again by itself only while the app stays in front (F10, C1)
         inFront = value
         if !value { resend = nil }
+        // **A talk keeps the reads and this phone's key while the screen is locked** (`talkKeeps`), and the talk knows
+        // when the leave came and when it ended (its bounds while locked, `TalkSession.lockedMost`)
+        if !value, talkKeeps {
+            if !leftWhileTalking { leftWhileTalking = true; talking?.behind(true) }
+            return
+        }
+        if leftWhileTalking { leftWhileTalking = false; talking?.behind(false) }
         // **The app that hosts the unit tests reads no hub** (fix round 2): it starts with no hub address of a check's
         // own, and the built-in one is the owner's real hub, which no test may reach.
         guard !Self.hostsTests else { return }
@@ -832,6 +847,30 @@ final class MobileStore {
 
     /// The key stays in memory past the leave only for the answers that wait to go (`lockKeyAtTheLeave`).
     @ObservationIgnored private var keyKeptForSends = false
+
+    /// **A talk runs** (`TalkSession`; the owner's yes of 25 November 2026 to the talk, which goes on when the screen
+    /// locks): the move to the back keeps this phone's key in memory and the reads on while it runs, so that his words
+    /// still go and the agent's reply still comes. Its End, its minute of silence or a lost connection ends it, and
+    /// then the leave that waited runs: the key goes and the reads stop.
+    /// **Only a live talk keeps it** (the review of 25 November 2026): the store holds the talk weakly, so a talk that is
+    /// freed without its End keeps nothing, and the next read runs the leave that waited (`talkLeaveIfDone`).
+    var talkKeeps: Bool { talking.map { $0.state != .ended && $0.problem == nil } ?? false }
+    @ObservationIgnored private weak var talking: TalkSession?
+    /// The app is in the back while a talk keeps the key (the screen is locked, or another app is in front).
+    @ObservationIgnored private(set) var leftWhileTalking = false
+
+    /// The talk that keeps the key now, or nil at its end: with none, the leave that waited for it runs.
+    func keepTalk(_ talk: TalkSession?) {
+        talking = talk
+        talkLeaveIfDone()
+    }
+
+    /// The leave that waited for a talk runs once no live talk keeps the key: the key goes and the reads stop.
+    private func talkLeaveIfDone() {
+        guard !talkKeeps, leftWhileTalking else { return }
+        leftWhileTalking = false
+        setForeground(false)
+    }
 
     /// **The key goes as the app leaves the front, once each answer that waits to go has started with it**
     /// (`releaseHeldAnswers`, `wait`): a send reads the key in the turn that its wait ends (`transmit`), so the key
@@ -963,6 +1002,8 @@ final class MobileStore {
 
     private func readOnce() async {
         defer { lastReadUptime = ProcessInfo.processInfo.systemUptime; firstReadWaits = false }
+        // a talk that was freed without its End keeps no key: its leave runs now
+        talkLeaveIfDone()
         // A phone with no hub reads nothing: no hub can answer the built-in address, and no line may say one did not.
         guard !hasNoHub else { return }
         // The Mac's code link is joining this phone: its first read goes with the key that the enrolment gives.
@@ -1450,6 +1491,8 @@ final class MobileStore {
         guard !sample else { return }
         SampleHub.begin()
         keyDraftsBeforeSample = drafts.filter { KeyInText.contains($0.value) }
+        stagedBeforeSample = staged
+        staged = [:]
         sample = true
         use(SampleHub.address)
         tab = .chats
@@ -1467,7 +1510,7 @@ final class MobileStore {
 
     /// Takes the sample off this phone: a write of it that waits or that was refused, and the drafts written in it,
     /// which were never kept (`setDraft`), so the drafts of before it come back, those that look like a key too
-    /// (`keyDraftsBeforeSample`).
+    /// (`keyDraftsBeforeSample`). Its voice notes go too, also one that plays, so no hub's composer ever holds one.
     private func endSample() {
         sample = false
         if let left = pending, left.hub == SampleHub.address, (try? outbox.clear(matching: left.requestID)) != nil {
@@ -1475,6 +1518,10 @@ final class MobileStore {
         }
         sendError = nil
         fileFailed(nil)
+        VoicePlayer.shared.stop()
+        sampleSounds = [:]
+        staged = stagedBeforeSample
+        stagedBeforeSample = [:]
         drafts = (UserDefaults.standard.dictionary(forKey: "agentDrafts") as? [String: String] ?? [:])
             .merging(keyDraftsBeforeSample) { _, kept in kept }
         keyDraftsBeforeSample = [:]
@@ -1891,9 +1938,9 @@ final class MobileStore {
     /// it (the review of 21 November 2026). nil otherwise.
     func pausable(_ need: OwnerNeed) -> Int? {
         guard features.contains(Self.taskControls), let snapshot, let task = need.task, !need.isOpen else { return nil }
-        // his Pause of this task that goes, that did not go, or that the hub refused: it is on its way, or its own line
-        // under the card stands for it (`pauseState`)
-        if let pending, case .control(let paused, .pause)? = pending.command, paused == task, pending.hub == hub,
+        // his Pause (or a talk's Stop) of this task that goes, that did not go, or that the hub refused: it is on its way,
+        // or its own line under the card stands for it (`pauseState`)
+        if let pending, case .control(let paused, _)? = pending.command, paused == task, pending.hub == hub,
            pending.database == snapshot.db {
             return nil
         }
@@ -1920,8 +1967,10 @@ final class MobileStore {
 
     /// **His Pause of `task` that did not go, as its card's line says it** (the review of 21 November 2026): a Pause
     /// that waits unsent and goes nowhere by itself, and one that the hub refused, which ended by itself with no words.
+    /// **Also a talk's Stop or Pause** (`talkWrite`), which waits in the Outbox as a Pause does, and every later write
+    /// behind it.
     func pauseState(of task: Int) -> PauseState? {
-        if let pending, case .control(let paused, .pause)? = pending.command, paused == task, pending.hub == hub,
+        if let pending, case .control(let paused, _)? = pending.command, paused == task, pending.hub == hub,
            pending.database == snapshot?.db, pending.refusal == nil, !sending {
             return .notSent
         }
@@ -1943,7 +1992,7 @@ final class MobileStore {
     /// saved and sent as every write is, through the Outbox and once: a Pause of it that waits unsent goes again with
     /// its own number (`retry`), never as a second one.
     func pause(task: Int) async {
-        if let pending, case .control(let paused, .pause)? = pending.command, paused == task, pending.refusal == nil,
+        if let pending, case .control(let paused, _)? = pending.command, paused == task, pending.refusal == nil,
            pending.hub == hub, pending.database == snapshot?.db {
             return await retry()
         }
@@ -2187,6 +2236,7 @@ final class MobileStore {
     func setDraft(_ text: String, for name: String) {
         guard drafts[name] ?? "" != text else { return }
         if text.isEmpty { drafts[name] = nil } else { drafts[name] = text }
+        if text.isEmpty, !sample { VoiceMarks.clear(Self.stageKey(agent: name)) }     // its next words are typed ones
         keepChatDrafts()
     }
 
@@ -2329,6 +2379,7 @@ final class MobileStore {
         let key = String(need)
         guard answers[key] ?? "" != text else { return }
         if text.isEmpty { answers[key] = nil } else { answers[key] = text }
+        if text.isEmpty, !sample { VoiceMarks.clear(Self.stageKey(need: need)) }      // its next words are typed ones
         keepAnswerDrafts()
     }
 
@@ -2375,8 +2426,9 @@ final class MobileStore {
     /// goes up with its own number; the message that carries it names only that number.
     func stage(_ data: Data, name: String, mime: String, for composer: String) async {
         guard storageError == nil else { return }
-        // The sample fleet takes no file, as it takes no write: the hub's refusal, at once, where a file's words go.
-        guard !sample else {
+        // The sample fleet takes no file, as it takes no write: the hub's refusal, at once, where a file's words go. Only
+        // the sound of a voice note that he records there stays, on this phone (`stageInSample`).
+        guard !sample || (mime == VoiceNote.mime && supportsVoiceNotes) else {
             fileFailed(MobileError.refusal(HubRefusal(status: 409, hubWords: SampleHub.refusal), auth: nil).notSentWords)
             return
         }
@@ -2384,7 +2436,9 @@ final class MobileStore {
             fileFailed(String(l10n: "A message carries at most \(MessageAttachment.perMessage) files."))
             return
         }
-        guard MessageAttachment.sendable(mime, office: supportsOfficeFiles) else {
+        // (a voice note's sound, from the composer's microphone, to a hub that takes it: `VoiceNotes`)
+        guard MessageAttachment.sendable(mime, office: supportsOfficeFiles)
+                || (mime == VoiceNote.mime && supportsVoiceNotes) else {
             fileFailed(MessageAttachment.typeWords(office: supportsOfficeFiles))
             return
         }
@@ -2394,6 +2448,7 @@ final class MobileStore {
         }
         let file = StagedFile(requestID: UUID(), name: MessageAttachment.safeName(name, mime: mime), mime: mime,
                               size: data.count)
+        guard !sample else { return stageInSample(data, as: file, for: composer) }
         do { try write(data, of: file) }
         catch {
             fileFailed(String(l10n: "Cannot keep this file on the phone. Nothing was sent."), detail: error.localizedDescription)
@@ -2405,9 +2460,51 @@ final class MobileStore {
         await upload(file, for: composer)
     }
 
-    /// Sends one staged file up, with its own number. A file that is already on the hub never goes again.
+    /// **A voice note in the sample fleet**: he records it and hears it there, and its sound never leaves this phone.
+    /// While it records, the recorder writes the sound to a temporary file, as on a hub (`VoiceNotes`), and deletes
+    /// that file at the end. From then on the sound is in memory only, with a number of the sample's own, under zero,
+    /// which no hub gives a file: nothing more is written, and nothing goes up. At his Send the words are refused as
+    /// typed ones are ("This is a sample"), and their bubble plays the sound (`sampleSound`).
+    private func stageInSample(_ data: Data, as file: StagedFile, for composer: String) {
+        lastSampleSound -= 1
+        let sound = MessageAttachment(id: lastSampleSound, name: file.name, mime: file.mime,
+                                      size: file.size, sha256: MessageAttachment.digest(data),
+                                      created: Date().timeIntervalSince1970)
+        sampleSounds[sound.id] = sound
+        fileData[sound.id] = data
+        fileSums[sound.id] = sound.sha256
+        fileFailed(nil)
+        stand(sound, in: composer)
+    }
+
+    /// A voice note of the sample stands in a composer, with its number, as a file that is up does.
+    private func stand(_ sound: MessageAttachment, in composer: String) {
+        staged[composer, default: []].append(StagedFile(requestID: UUID(), name: sound.name, mime: sound.mime,
+                                                        size: sound.size, attachmentID: sound.id))
+    }
+
+    /// The voice note of a message of the sample fleet, which its bubble plays from this phone; nil on a hub.
+    func sampleSound(of request: PendingRequest) -> MessageAttachment? {
+        request.attachments.lazy.compactMap { self.sampleSounds[$0] }.first
+    }
+
+    /// **The sample's sounds that nothing holds go from memory**: a chip of a composer or the request that waits holds
+    /// each one. The next Send, a Discard with words in the field and a refused answer leave the others, which stayed
+    /// until Leave with no bound.
+    private func dropLooseSampleSounds() {
+        guard !sampleSounds.isEmpty else { return }
+        let held = Set(staged.values.joined().compactMap(\.attachmentID) + (pending?.attachments ?? []))
+        for id in Array(sampleSounds.keys) where !held.contains(id) {
+            sampleSounds[id] = nil
+            fileData[id] = nil
+            fileSums[id] = nil
+        }
+    }
+
+    /// Sends one staged file up, with its own number. A file that is already on the hub never goes again, and nothing
+    /// goes up from the sample fleet.
     func upload(_ file: StagedFile, for composer: String) async {
-        guard snapshot != nil, !file.isOnHub, !uploading.contains(file.requestID) else { return }
+        guard snapshot != nil, !sample, !file.isOnHub, !uploading.contains(file.requestID) else { return }
         guard let data = try? Data(contentsOf: stagedURL(file)) else {
             change(file, in: composer) { $0.failure = String(l10n: "The bytes of this file are gone from the phone. Pick it again.") }
             return
@@ -2441,6 +2538,10 @@ final class MobileStore {
     func removeStaged(_ file: StagedFile, for composer: String) {
         guard !uploading.contains(file.requestID) else { return }
         try? FileManager.default.removeItem(at: stagedURL(file))
+        if let sound = file.attachmentID.flatMap({ sampleSounds.removeValue(forKey: $0) }) {     // the sample's own
+            fileData[sound.id] = nil
+            fileSums[sound.id] = nil
+        }
         staged[composer] = stagedFiles(for: composer).filter { $0.requestID != file.requestID }
         if staged[composer]?.isEmpty == true { staged[composer] = nil }
         keepStaged()
@@ -2483,8 +2584,9 @@ final class MobileStore {
         keepStaged()
     }
 
+    /// (The sample's files are never kept, as its drafts.)
     private func keepStaged() {
-        guard let data = try? JSONEncoder().encode(staged) else { return }
+        guard !sample, let data = try? JSONEncoder().encode(staged) else { return }
         UserDefaults.standard.set(data, forKey: "stagedFiles")
     }
 
@@ -2500,6 +2602,12 @@ final class MobileStore {
               let made = MessageAttachment.thumbnail(data, maxPixels: 160) else { return nil }
         stagedThumbs[file.requestID] = made
         return made
+    }
+
+    /// The bytes of a staged file on this phone, for a voice note's chip, which plays them.
+    func stagedBytes(_ file: StagedFile) -> Data? {
+        if let sound = file.attachmentID.flatMap({ sampleSounds[$0] }) { return heldBytes(of: sound) }
+        return try? Data(contentsOf: stagedURL(file))
     }
 
     private func stagedURL(_ file: StagedFile) -> URL {
@@ -3081,6 +3189,12 @@ final class MobileStore {
                                      recipient: needID == nil && supportsDirectChat ? recipient : nil,
                                      replacesRequestID: replaces, attachments: files, approval: approval,
                                      clarifies: clarifies, text: text)
+        // words from a voice note go marked as spoken, also after an edit (`VoiceMarks`), before the Outbox holds them
+        // (the sample fleet has no marks: `put`)
+        if !sample {
+            VoiceMarks.take(for: request, composer: needID.map(Self.stageKey(need:)) ?? Self.stageKey(agent: recipient),
+                            recommended: needID.flatMap { id in snapshot.needs.first { $0.id == id }?.recommended })
+        }
         if let needID { answersTaken[needID] = nil; takenAtRead[needID] = nil }
         do {
             try outbox.save(request)
@@ -3094,6 +3208,17 @@ final class MobileStore {
         // both while the message went. A message that is refused gives them back when the owner discards it.
         if needID == nil {
             if replaces == nil { setDraft("", for: recipient) } else { correctionText = "" }
+        }
+        // In the sample fleet his voice note goes with the request that carries it, to a chat's bubble or a card's
+        // answer: no receipt comes there that takes it out of its composer (`finish`), and the microphone stands in the
+        // empty field again.
+        if sample {
+            let composer = needID.map(Self.stageKey(need:)) ?? Self.stageKey(agent: recipient)
+            staged[composer] = stagedFiles(for: composer).filter { file in
+                file.attachmentID.map { !files.contains($0) } ?? true
+            }
+            if staged[composer]?.isEmpty == true { staged[composer] = nil }
+            dropLooseSampleSounds()
         }
         return request
     }
@@ -3123,6 +3248,7 @@ final class MobileStore {
             storageError = String(l10n: "Cannot clear the refused request. Sending is blocked.")
             storageErrorDetail = error.localizedDescription
         }
+        dropLooseSampleSounds()
     }
 
     /// **A refused request leaves before the next write is saved** (`canWrite`): by the steps of his Discard, so a
@@ -3150,6 +3276,16 @@ final class MobileStore {
             }
             return
         }
+        // **The sample's voice note goes back to its chat with its words, and also with none** (`save` took it out of
+        // the composer): only to a field that holds no words of his since, as his words, and no file.
+        if request.needID == nil, request.command == nil, request.replacesRequestID == nil,
+           let sound = sampleSound(of: request) {
+            let name = request.recipient ?? "manager", composer = Self.stageKey(agent: name)
+            guard draft(for: name).isEmpty else { return }
+            if stagedFiles(for: composer).isEmpty { stand(sound, in: composer) }
+            if !request.text.isEmpty { setDraft(request.text, for: name) }
+            return
+        }
         guard request.needID == nil, request.command == nil, !request.text.isEmpty else { return }
         if let replaced = request.replacesRequestID {
             if correcting?.key == replaced, correctionText.isEmpty { correctionText = request.text }
@@ -3173,7 +3309,8 @@ final class MobileStore {
                 let receipt = try await client.command(request, key: key)
                 try finish(request, talk: receipt.talk)
             } else {
-                let receipt = try await client.send(request, key: key)
+                let receipt = try await client.send(request, key: key, spoken: VoiceMarks.flag(of: request),
+                                                    talk: VoiceMarks.talks(request.requestID))
                 try finish(request, editedInPlace: receipt.edited == true
                     ? receipt.message_request_id ?? request.replacesRequestID : nil)
             }
@@ -3348,5 +3485,80 @@ final class MobileStore {
         }
         let name = agentName(pending.recipient ?? "manager")
         return pending.replacesRequestID == nil ? String(l10n: "Message to \(name)") : String(l10n: "Correction to \(name)")
+    }
+}
+
+// MARK: The talk (owner feature `voice_talk`; `TalkSession`)
+
+extension MobileStore {
+    /// **One write of a talk, after his words or his spoken yes** (`TalkSession`): his words to an agent's chat, his
+    /// answer to an open card (an option, the ticked options or his words), or a task's Pause or Stop. It is saved in
+    /// the Outbox and sent as every write is (`transmit`), with its own number, once. **It never goes through a
+    /// composer**: no draft, no staged file and no voice note's mark of a field changes, because the words of a talk
+    /// never stood in one. Words with a key's shape go nowhere (`KeyInText`), and a card that takes no answer by voice
+    /// takes none (`VoiceNote.answersByVoice`). Words go marked as spoken, and words to a chat with `talk` as words of a
+    /// live talk (`VoiceMarks.remember`). What came of it: sent, refused with the words of its line, or no answer of the
+    /// hub (the request waits in the Outbox, with Try again in the chat).
+    func talkWrite(_ words: String, to recipient: String, needID: Int? = nil, choice: Int? = nil,
+                   choices: [Int]? = nil, command: OwnerCommand? = nil, talk: Bool = false) async -> TalkSent {
+        let text = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        if KeyInText.contains(text) { return .key }
+        // **While the screen is locked, a talk answers no card and stops no task** (`leftWhileTalking`): words to a chat,
+        // new work and a Pause go
+        if leftWhileTalking, needID != nil { return .refused(TalkWords.never) }
+        if leftWhileTalking, case .control(_, .stop)? = command { return .refused(TalkWords.stopLocked) }
+        guard canWrite, let snapshot, clearRefused() else {
+            return .refused(storageError ?? keyWords ?? unavailableWords ?? TalkWords.notSent)
+        }
+        if let needID {
+            guard let need = openNeeds.first(where: { $0.id == needID }), VoiceNote.answersByVoice(need) else {
+                return .refused(TalkWords.never)
+            }
+            if let choice, !need.choices.indices.contains(choice) || Self.startsOnTheMac(need, choice) {
+                return .refused(TalkWords.notSent)
+            }
+            if let choices, !need.combines || choices.isEmpty || !choices.allSatisfy(need.choices.indices.contains) {
+                return .refused(TalkWords.notSent)
+            }
+        } else if let command {
+            guard features.contains(Self.taskControls) else { return .refused(TalkWords.notSent) }
+            // the refusal of an earlier Pause or Stop of this task is no word about this one (as `pause(task:)`)
+            if case .control(let task, _) = command { pauseRefusals[task] = nil }
+        } else {
+            guard canChat(with: recipient) else {
+                return .refused(chatUnavailableWords(recipient) ?? TalkWords.notSent)
+            }
+        }
+        guard command != nil || (!text.isEmpty && text.count <= Self.textLimit) else { return .refused(TalkWords.notSent) }
+        let request = command.map {
+            PendingRequest(hub: hub, database: snapshot.db, client: installation, command: $0, text: "")
+        } ?? PendingRequest(hub: hub, database: snapshot.db, client: installation, needID: needID, choice: choice,
+                            choices: choices, recipient: needID == nil && supportsDirectChat ? recipient : nil,
+                            text: text)
+        if command == nil, choice == nil, choices == nil {
+            VoiceMarks.remember(request.requestID, talk: talk && needID == nil)
+        }
+        if let needID { answersTaken[needID] = nil; takenAtRead[needID] = nil }
+        do {
+            try outbox.save(request)
+            pending = request
+        } catch {
+            storageError = String(l10n: "Cannot save this request. Nothing was sent.")
+            storageErrorDetail = error.localizedDescription
+            return .refused(storageError ?? TalkWords.notSent)
+        }
+        await transmit(request)
+        if let waiting = pending, waiting.requestID == request.requestID {
+            if let line = waiting.notSentLine { return .refused(line) }
+            // **a Pause or a Stop of a talk that got no answer leaves the Outbox at once**: the talk says "Not sent", he
+            // can say it again, and no later write waits behind it unseen (the hub refuses a Stop of a stopped task)
+            guard command != nil, !sending, (try? outbox.clear(matching: request.requestID)) != nil else { return .lost }
+            pending = nil
+            sendError = nil
+            return .refused(TalkWords.notSent)
+        }
+        // a refused Pause or Stop leaves the Outbox by itself, with its words on its task (`pauseState`)
+        if case .control(let task, _)? = command, case .refused(let line)? = pauseState(of: task) { return .refused(line) }
+        return .sent(request.requestID)
     }
 }

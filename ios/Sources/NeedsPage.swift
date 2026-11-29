@@ -1994,6 +1994,13 @@ struct NeedAnswerBox: View {
         let waiting = store.filesAreWaiting(for: composer)
         let canSend = sent == nil && taken == nil && store.canWrite && !waiting && trimmed.count <= MobileStore.textLimit
             && (!trimmed.isEmpty || !files.isEmpty)
+        // **The microphone in Send's place while the box is empty** (element 5), on a card that takes a voice note
+        let voice = VoiceNotes.shared
+        let showsMic = voice.idle && VoiceNote.showsOnCard(
+            need, features: store.features, phoneReady: VoiceNote.phoneReady, words: text.wrappedValue,
+            staged: !store.stagedFiles(for: composer).isEmpty,
+            answering: sent != nil || taken != nil || store.heldAnswer(to: need.id) != nil
+                || store.givenAnswer(to: need.id) != nil || store.waitingPresses[need.id] != nil)
         VStack(alignment: .leading, spacing: 8) {
             AttachmentStrip(store: store, composer: composer)
             // Over the field: under it, the keyboard stands on the line, as over the field of Needs clarification. Keep
@@ -2008,6 +2015,11 @@ struct NeedAnswerBox: View {
                     }
                     .accessibilityIdentifier("answer-keep-\(need.id)")
                 }
+            }
+            // a recording stands in the place of the box's row (element 2)
+            if let recording = voice.recording(of: composer) {
+                VoiceRecordingLine(voice: voice, recording: recording)
+                    .background { Self.capsule.fill(Brand.bubble) }
             }
             HStack(alignment: .bottom, spacing: 0) {
                 // As in a chat: the round buttons stop growing at the largest ordinary text size.
@@ -2049,6 +2061,14 @@ struct NeedAnswerBox: View {
                 .accessibilityIdentifier("send-answer-\(need.id)")
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .frame(height: line + 28)
+                .overlay {
+                    if showsMic {
+                        VoiceMicButton(fill: Brand.accent, glyph: Brand.surface) {
+                            Task { await voice.start(.answer(need.id), into: store) }
+                        }
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    }
+                }
             }
             // "+" concentric with the capsule's round end, as Send is and as in a chat (margins pass, fault 6).
             .padding(.leading, 3).padding(.trailing, 7)
@@ -2056,6 +2076,7 @@ struct NeedAnswerBox: View {
                 Self.capsule.fill(Brand.bubble)
                     .onTapGesture { focused = true }
             }
+            .voiceHides(voice.recording(of: composer) != nil)
             // **The files of the answer on its way stay under the field until the item folds** (polish pass): the
             // send's and, after the receipt, the taken answer's, in the same row, so its pictures stay drawn. The row
             // went at the receipt, one read before the fold.
@@ -2069,6 +2090,10 @@ struct NeedAnswerBox: View {
         .onChange(of: store.answerDraft(for: need.id)) { _, words in
             if let keyHold, keyHold.words != words { self.keyHold = nil }
         }
+        // a voice note's line goes with his words, and the recording stops, its words kept, when the box goes, as in a
+        // chat (`VoiceNotes`)
+        .onChange(of: store.answerDraft(for: need.id)) { _, _ in VoiceNotes.shared.typed(in: composer) }
+        .onDisappear { VoiceNotes.shared.left(composer) }
     }
 }
 
@@ -2536,6 +2561,8 @@ struct NeedFooter: View {
     private func note(count: Int, most: Int, files waiting: Bool) -> (words: String, isWarning: Bool)? {
         if let words = store.storageError { return (words, true) }
         if let words = store.fileError { return (words, true) }
+        // no words heard in a recording, or a permission that he refused (`VoiceNotes`)
+        if let words = VoiceNotes.shared.note(for: MobileStore.stageKey(need: need.id)) { return (words, true) }
         if waiting {
             return (store.uploading.isEmpty ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
                     store.uploading.isEmpty)

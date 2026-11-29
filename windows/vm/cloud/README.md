@@ -43,14 +43,14 @@ that.
 
 ```
 export FZ_AZURE_TENANT=<the tenantId that `az account list --all` gives for the subscription that pays>
-app/windows/vm/cloud/cloud.sh 1 start              # start lane 1's machine; wait for SSH and builder's desktop
+app/windows/vm/cloud/cloud.sh 1 start              # start lane 1's machine; wait for SSH and builder's desktop; read back that no crash report leaves it
 app/windows/vm/cloud/cloud.sh 1 build              # from your worktree: send its app/ sources, then the x64 build, signed with the machine's test key
 app/windows/vm/cloud/cloud.sh 1 test               # send the sources again, then Founderizer.Windows.Tests
 app/windows/vm/cloud/cloud.sh 1 build --proofs     # the proofs' build into C:\fz\out\x64-proofs
 app/windows/vm/cloud/cloud.sh 1 desktop 'Start-Process explorer.exe -ArgumentList C:\fz\out\x64-proofs\Founderizer.App.exe'
 app/windows/vm/cloud/cloud.sh 1 picture /tmp/window.png
 app/windows/vm/cloud/cloud.sh 1 keys tab tab ret ctrl-a
-app/windows/vm/cloud/cloud.sh 1 run 'dotnet --list-sdks'
+app/windows/vm/cloud/cloud.sh 1 run 'dotnet --list-sdks'    # run reads first (no crash leaves the lane); fix runs with no read
 FZ_VM_USER=<session> app/windows/vm/cloud/cloud.sh 1 hold      # the machine is this session's until release
 FZ_VM_USER=<session> app/windows/vm/cloud/cloud.sh 1 release
 app/windows/vm/cloud/cloud.sh 1 stop               # deallocate it when the work no longer needs it
@@ -143,6 +143,137 @@ app/windows/vm/cloud/cloud.sh list                 # each lane's machine and its
 | Secrets | None. No GitHub key: the sources come from the builder's worktree on the Mac. No key or token is stored |
 | Idle rule | `idle.ps1`, a task of SYSTEM every 10 minutes and at each start: the machine is in use while an SSH connection is open or `dotnet`, `MSBuild`, `testhost` or `VBCSCompiler` runs. After 2 hours with neither (counted from the last use or the last start), the machine deallocates itself through Azure's API with its own managed identity: the token comes from Azure's metadata service for that one call and is written nowhere, and the identity's one role is DevTest Labs User at the scope of this VM (read, start, restart and deallocate this VM; nothing else exists at that scope). A hold does not keep a machine up. Each deallocation is a line of `C:\ProgramData\fz-cloud\idle.log` |
 | Night | Azure's auto-shutdown deallocates each machine at 01:00 Madrid time, also during a run: `start` brings it back |
+| Crash reports | None leave the machine, and no dump stays: Windows Error Reporting and Windows' diagnostic data are off by Windows' own machine policies, which `setup.ps1` sets; `make` and each `start` read them, with the other ways out (`../no-reports.ps1`), and fail at a fault ("No crash reports", below) |
+
+## No crash reports
+
+No lane sends a crash of any test to Microsoft, and none keeps a dump of one: a test build or a test host can crash too.
+From 25 to 28 November 2026 lane 3 uploaded the crash reports of the proofs' app, each about a second after its crash,
+and lane 2 those of a test host (`testhost.exe` of `Founderizer.Core.Tests`, six on 28 November; one of them named
+`bad_module_info`, whose `TargetAppId` and event 1026 name `testhost.exe`). The image's own consent is `DefaultConsent`
+4, "all data", in `HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Consent`, with no policy: so Windows Error
+Reporting (WER) sent each report, and was set to send the dump when Microsoft's server asked for it, with no question.
+These are our own build machines, so the settings are for the whole machine.
+
+**What `setup.ps1` sets** (machine policies, each a REG_DWORD, under `HKLM\SOFTWARE\Policies\Microsoft`):
+
+| Value | Set to | Why |
+| --- | --- | --- |
+| `Windows\Windows Error Reporting\Disabled` | 1 | "Disable Windows Error Reporting": **the one wall**. With it, WER makes no report at all (measured below) |
+| `Windows\Windows Error Reporting\Consent\DefaultConsent` | 1 | "Always ask before sending data". **No second wall**: it did not stop an upload (phase B below). It stays as a harmless extra |
+| `Windows\Windows Error Reporting\Consent\DefaultOverrideBehavior` | 1 | "Ignore custom consent settings", so that no other consent value comes before the one above. The same: no wall |
+| `Windows\DataCollection\AllowTelemetry` | 0 | "Allow diagnostic data" at "Diagnostic data off": Windows' own diagnostic data (DiagTrack) can carry an app's crash event, which WER's policy does not cover. Windows Server takes 0 |
+| `Windows Defender\Spynet\SubmitSamplesConsent` | 2 | Defender's "Send file samples when further analysis is required" at "Never send". Windows' default (1, "send safe samples automatically") lets Defender upload an unsigned test build that it does not know: the program's code. Cloud protection stays on for detection: it still sends file hashes and metadata, not files. "Never send" also turns off Defender's block at first sight, which needs samples |
+
+**What each read holds** (`../no-reports.ps1`, over SSH; it changes nothing, and a statement that fails stops it with
+no "clean" line), and a fault fails the verb:
+
+- the values above, with `AllowTelemetry` at or below the edition's lowest level: 0 on Windows Server, Enterprise and
+  Education (an edition that the read does not know gets 1, and a 0 there is kept). Other editions take 0 as 1
+  ("Required"), which still holds app-crash events: there the level is 1, and DiagTrack must be stopped, with its start
+  Disabled (the local VM, Windows 11 Pro: `../README.md`);
+- Defender's own `SubmitSamplesConsent` (`Get-MpPreference`) is 2 too, so that a policy that Defender does not take,
+  or a read that fails while its service is there, is a fault (its command: `Set-MpPreference -SubmitSamplesConsent
+  NeverSend`);
+- no just-in-time debugger: `Auto` is not 1 in `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug`, and the
+  same under `WOW6432Node` (with `Auto` 1, Windows starts that debugger at each crash, before WER);
+- for our programs (`Founderizer*.exe`: the app, the launcher and the setup; `testhost*.exe`; `dotnet.exe`; the lanes'
+  control `fz-wer-control.exe`): no key at all under `Image File Execution Options` (one key for both registry views: a
+  value written in one shows in the other, measured on lane 1) and under `SilentProcessExit` (both views). Either can
+  start another program or write a dump at the program's end, also through a subkey with a path (`UseFilter`,
+  `FilterFullPath`), and our programs need no entry;
+- no local dump: no key `LocalDumps` under `...\Windows Error Reporting` in `HKLM` and in builder's `HKCU`, and no
+  `DOTNET_DbgEnableMiniDump`, `DOTNET_EnableCrashReport` or their `COMPlus_` forms in the machine's, the user's or the
+  session's own environment (the last has no command: remove it at its source, for example sshd's service value
+  `Environment`, then restart the machine). The commands name builder's hive by its SID (`HKU\<SID>\...`), so that
+  they also work as SYSTEM, through Azure's run command. Such a dump is a copy of the program's
+  memory on the machine, which another program can send. `test` asks for no hang dump either: its
+  `--blame-hang-timeout 30m` still ends a test that hangs, with `--blame-hang-dump-type none`;
+- no agent of Azure that can send the Application log, whose events 1000, 1025 and 1026 hold an exception's message
+  and stack: no Azure Monitor Agent, no Log Analytics agent (`HealthService`), no diagnostics extension (its services,
+  its processes, and Azure's extensions in `C:\Packages\Plugins`). `machine.json` installs none.
+
+A start that finds a fault sets nothing. Its line names each fault and the one command that closes each fault that a
+command can close (an agent is removed by hand). Run it, then `start` again. For a machine made before 28 November 2026
+it is:
+
+```
+cloud.sh <lane> fix 'reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultConsent /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultOverrideBehavior /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f; Restart-Service -Name DiagTrack -Force; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" /v SubmitSamplesConsent /t REG_DWORD /d 2 /f'
+```
+
+**Each verb that can start a program reads first:** `make`, `start`, `sync`, `build`, `test`, `run`, `desktop`,
+`picture`, `keys` and `hold` (the last five through `vm.sh`), also on a machine that an older `cloud.sh`, Azure's own
+start or a person started, and after a deallocation by the idle rule or the night. At a fault they refuse, and name the
+command. Only `fix` runs a command with no read, for that command, and `copy`, `release`, `status` and `stop` start no
+program on the machine. The mark `$FZ_CLOUD_HOME/lane-<lane>/no-reports-clean` on this Mac is only the record of the
+last clean read: `make`, `start` and `stop` remove it, a failed read removes it, and nothing opens a verb because of it.
+`vm.sh` reads the same way, with the same record in the VM's folder (`../README.md`); proof A's tools go through it.
+
+Lanes 1, 2 and 3 have all of it since 28 November 2026 (lane 1 by the block of `setup.ps1` and by the failure line's
+command, lanes 2 and 3 by the failure line's command; then a start read clean on each). So do the local build VM and
+proof A's clean base (`../README.md`). Proof A's PC at Azure (`../proof-a/azure-pc-setup.ps1`) gets the same values
+from its setup, and `azure-pc-make.sh forward` reads them (`vm.sh no-reports`) before any tool reaches it; at a
+fault it stops its forward, and the failure line gives the command through Azure's run command.
+
+**Microsoft's documents** (Microsoft Learn, read on 28 November 2026):
+
+- "ErrorReporting Policy CSP", `DisableWindowsErrorReporting` (the policy `WerDisable_2` of `ErrorReporting.admx`):
+  the key and the value `Disabled`; with the policy on, WER sends no problem information to Microsoft, and the policy
+  comes before the older "Turn off Windows Error Reporting" and the user's own settings. "Windows Error Reporting and
+  Windows diagnostics enablement guidance" turns WER on with the same value at 0.
+- "ADMX_ErrorReporting Policy CSP": `WerDefaultConsent_2` gives four consent levels, and no default level that never
+  sends (only "Customize consent settings" has a 0, for named event types only); `WerConsentOverride_2` makes the
+  default consent come before every other consent setting. `DontSendAdditionalData` is not set: it only refuses
+  Microsoft's requests for more data about a report, and with `Disabled` 1 there is no report.
+- "Configure Windows diagnostic data in your organization": the levels and their `AllowTelemetry` values; "Diagnostic
+  data off" sends no Windows diagnostic data and is only for Windows Server, Enterprise and Education; at "Required",
+  crash metadata goes; the settings cover only the parts of Windows, not other programs.
+- Windows Server 2025 has these policies: lane 1's own `C:\Windows\PolicyDefinitions\ErrorReporting.admx` holds them,
+  and Windows' own `Get-WindowsErrorReporting` says `Disabled` once the policy is there (`Enabled` before).
+
+**Measured on lane 1** (28 November 2026), with a control: a .NET program of three lines with no data, which ends once
+by an unhandled exception and once by `Environment.FailFast`. "Sent" is read from each `Report.wer` (UTF-16): sent when
+its `UploadTime` is above 0 or a `Response.` field is there; queued when it lies in a `ReportQueue` with neither; else
+"may have been sent". The folder alone never decides.
+
+| Phase | Values | Report folders | WER's events 1001 | Sent |
+| --- | --- | --- | --- | --- |
+| A | the three WER values, `ForceQueue` 1 | none | none | none |
+| B | the consent values only, no `Disabled`, `ForceQueue` 1 | 2, in the archive | 4 | **2**, about 1 s after each crash, each with a fault bucket from Microsoft and no CAB (`Cab Id` 0) |
+| C | the three WER values again, put back by the failure line's command, `ForceQueue` 1 | none | none | none |
+| D | `Disabled` alone, with the image's `DefaultConsent` 4, `ForceQueue` 1 | none | none | none |
+| E | all four values, put back by the failure line's command, no `ForceQueue` | none | none (of any program) | none |
+
+So `Disabled` 1 is the one wall: with it Windows makes no report, also with the image's `DefaultConsent` 4. The consent
+values did not stop the upload of a report in an SSH session, and `ForceQueue` 1 did not hold it in the queue. With
+`Disabled` 1 only the local events 1000 (Application Error) and 1025 or 1026 (.NET Runtime) stay in the Application
+log. The two reports of phase B (the control's name, version and exception, no data of ours) went to Microsoft; their
+two archive folders were removed then (an archive entry is the record of a send, and is no longer removed). No later
+run removes `Disabled` again.
+
+**A DNS lookup check is no proof of "no send".** The DNS cache, read after each phase, showed no lookup of WER's
+addresses, also in phase B, when two reports went. So the proof stays on the report folders, their upload times and
+the events 1001; DNS and connection lines are a second witness that never decides. The `AllowTelemetry` part is
+shown by its value and Microsoft's document only: no local record shows what DiagTrack sends.
+
+**What still goes out after these settings** (Microsoft's documents above, and "Manage connections from Windows
+operating system components to Microsoft services"):
+
+- Windows' own services that are not diagnostic data: Windows Update and Delivery Optimization (applied by hand,
+  "Windows' updates" below), Microsoft Defender's cloud protection (file hashes and metadata, not files: its sample
+  submission is "Never send", and `C:\fz` and the .NET folders are not scanned), SmartScreen, the time service, the network check, the
+  certificate checks, the settings endpoint `settings-win.data.microsoft.com` (Microsoft: it uploads no diagnostic
+  data), and the device sign-in `login.live.com`;
+- what other programs send by their own settings, which Windows' policies do not cover: Microsoft Edge and its updater,
+  and the .NET SDK's own telemetry (the SDK's commands, and the stack of a crash of the SDK itself, not of our
+  program): `build` and `test` turn it off (`DOTNET_CLI_TELEMETRY_OPTOUT`), but a `dotnet` command of `run` does not
+  unless it sets that variable; and what the app and the Windows App SDK send by themselves (the app's own piece);
+- Azure's own VM agent talks to the Azure host (the run command), and the idle rule calls Azure's API to deallocate
+  the machine; neither ships the event log.
+
+**Not proved:** proof A's PC at Azure (none exists now), a crash of a program in builder's desktop session (the control
+ran over SSH), a crash of the real test host or of the app with every value set, and what DiagTrack sends at
+`AllowTelemetry` 0 (no local record shows it).
 
 ## Make a machine
 
@@ -200,7 +331,8 @@ Two faults that the first make found, fixed in `setup.ps1`:
   `../proof-a/azure-pc-setup.ps1`, which has the same fix now.
 - **Windows' page "Send diagnostic data to Microsoft"** covered the whole desktop at the first sign-in, over the app's
   window. Windows' own policy turns it off (`DisablePrivacyExperience` 1), with the diagnostic data "Required only"
-  (`AllowTelemetry` 1), the smaller of the page's two choices. Nobody answered the page. Proof A's
+  (`AllowTelemetry` 1), the smaller of the page's two choices; since 28 November 2026 `AllowTelemetry` is 0 ("No crash
+  reports"). Nobody answered the page. Proof A's
   `../proof-a/azure-pc-setup.ps1` has the same policy now.
 
 **The time with the image's host key, as it was.** Lanes 1 and 3 were made before that fix: lane 1 ran with the image's
@@ -231,7 +363,8 @@ cloud.sh <lane> run "Remove-ItemProperty -Path HKLM:\SOFTWARE\Microsoft\Windows\
 | --- | --- |
 | `cloud.sh` | the tool: make, start, stop, status, list, sync, build, test, and vm.sh's run, copy, desktop, picture, screen, keys, hold, release |
 | `machine.json` | the deployment of one machine (subscription scope: its resource group and all in it) |
-| `setup.ps1` | the machine's setup, once, by Azure's run command: SSH, sign-in, UAC, power, Defender, the idle rule |
+| `setup.ps1` | the machine's setup, once, by Azure's run command: SSH, sign-in, UAC, power, Defender, the idle rule, no crash reports |
+| `../no-reports.ps1` | the read of each `make` and `start` (and of `vm.sh`): whether a crash can leave the machine or leave a dump of it |
 | `idle.ps1` | the idle rule |
 | `install-sdk.ps1` | the exact .NET SDK for x64 |
 | `display.ps1` | the screen of builder's desktop session |

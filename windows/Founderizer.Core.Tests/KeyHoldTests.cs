@@ -77,32 +77,60 @@ public sealed class KeyHoldTests
     private static RequestCard Card(OwnerStore store, long need) =>
         Screens.Card(store.State, store.State.Fleet!.Needs.First(n => n.Id == need), [], DateTimeOffset.UtcNow, Utc);
 
+    /// <summary>Bug that this catches (the review of round 2): a pattern of the C# rule differs from FleetCore's in an
+    /// alternative that no vector names (a service's prefix, a length, a signed token's top of 4,096 letters for each
+    /// part), so a key that the Mac and the iPhone hold back goes from a PC, or words that they let go wait here; or a
+    /// pattern that the Mac adds and this copy does not have. So each raw literal of KeyInText.swift stands in a
+    /// <c>static let</c>, and each <c>static let</c> with literals is in <see cref="KeyInText.Patterns"/> under its name,
+    /// with the same literals, word for word (the 13 shapes of a plain search are <c>patterns</c>, in their order). By
+    /// name, not by place: a literal that the Mac adds or moves fails only by its own name.</summary>
+    [TestMethod]
+    public void TheShapesAreFleetCoresLiterals()
+    {
+        var swift = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "KeyInText.swift"));
+        const string literal = "#\"(.*?)\"#";
+        var lets = Regex.Matches(swift, @"static let (\w+)").ToArray();
+        var named = new System.Collections.Generic.Dictionary<string, string[]>();
+        for (var i = 0; i < lets.Length; i++)
+        {
+            var end = i + 1 < lets.Length ? lets[i + 1].Index : swift.Length;
+            var literals = Regex.Matches(swift[lets[i].Index..end], literal).Select(m => m.Groups[1].Value).ToArray();
+            if (literals.Length > 0) named[lets[i].Groups[1].Value] = literals;
+        }
+        Assert.AreEqual(Regex.Matches(swift, literal).Count, named.Values.Sum(l => l.Length),
+                        "each raw literal of KeyInText.swift stands in a static let");
+        CollectionAssert.AreEquivalent(named.Keys.ToArray(), KeyInText.Patterns.Keys.ToArray(),
+                                       "the names of KeyInText.swift's patterns");
+        foreach (var (name, literals) in named)
+            CollectionAssert.AreEqual(literals, KeyInText.Patterns[name].ToArray(), $"{name}, as written in KeyInText.swift");
+    }
+
     /// <summary>Bug that this catches: the C# rule differs from FleetCore's on one of its cases (a shape's pattern, a
     /// limit of the random run, the value after `=`, the path of a web address, a place counted in other units than
-    /// UTF-16, a word boundary or a space that ICU and Apple read otherwise than .NET), so a key that the Mac and the
-    /// iPhone hold back goes from a PC, or words that they let go wait here. So each text of the Swift's vectors gives
-    /// the place that the Swift found, and each run the Swift's answer; and the 15 shapes and the run are FleetCore's
-    /// literals, word for word, so that an alternative that no vector names (a service's prefix, a length) cannot differ
-    /// either (the review of round 2).</summary>
+    /// UTF-16, a word boundary or a space that ICU and Apple read otherwise than .NET, a walk that leaves out a find), so
+    /// a key that the Mac and the iPhone hold back goes from a PC, or words that they let go wait here. So each text of
+    /// the Swift's vectors gives the place that the Swift found first, and every part that the Swift's <c>all</c> found
+    /// (<c>parts</c>: the hub hashes these for "Keep it", and a fault of a later part, such as a private key's bound
+    /// counted in code points, the validator's N2, is no fault of the first); and each run the Swift's answer.</summary>
     [TestMethod]
     public void TheRuleFindsWhatFleetCoresRuleFinds()
     {
-        var swift = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "KeyInText.swift"));
-        var literals = Regex.Matches(swift, "#\"(.*?)\"#").Select(m => m.Groups[1].Value).ToArray();
-        Assert.AreEqual(16, literals.Length, "FleetCore's 15 shapes and its run");
-        CollectionAssert.AreEqual(literals, KeyInText.Patterns.ToArray(), "the patterns of KeyInText.swift, as written");
         var vectors = Vectors.Read("key-in-text.json");
-        var (found, none) = (0, 0);
+        var (found, none, several) = (0, 0, 0);
         foreach (var vector in vectors.GetProperty("texts").EnumerateArray())
         {
+            var what = vector.GetProperty("what").GetString();
             var text = string.Concat(vector.GetProperty("text").EnumerateArray().Select(p => p.GetString()));
             var place = vector.GetProperty("found");
             (int, int)? expected = place.ValueKind == System.Text.Json.JsonValueKind.Null ? null
                 : (place[0].GetInt32(), place[1].GetInt32());
-            Assert.AreEqual(expected, KeyInText.First(text), vector.GetProperty("what").GetString());
+            Assert.AreEqual(expected, KeyInText.First(text), what);
+            var parts = Parts(vector);
+            CollectionAssert.AreEqual(parts, KeyInText.All(text).ToArray(), $"{what}: its parts");
             if (expected is null) none++; else found++;
+            if (parts.Length > 1) several++;
         }
-        Assert.IsTrue(found >= 25 && none >= 15, "the file has both kinds");
+        Assert.IsTrue(found >= 25 && none >= 15 && several >= 2, "the file has both kinds, and texts of several parts");
         var (random, plain) = (0, 0);
         foreach (var run in vectors.GetProperty("runs").EnumerateArray())
         {
@@ -113,6 +141,10 @@ public sealed class KeyHoldTests
         }
         Assert.IsTrue(random >= 100 && plain >= 10, "the runs have both answers");
     }
+
+    /// <summary>The <c>parts</c> of one text of the shared vectors, as <c>(location, length)</c> in UTF-16 units.</summary>
+    private static (int Start, int Length)[] Parts(System.Text.Json.JsonElement vector) =>
+        vector.GetProperty("parts").EnumerateArray().Select(p => (p[0].GetInt32(), p[1].GetInt32())).ToArray();
 
     /// <summary>Bug that this catches (FleetCore b9d6aa270, 24 November 2026): ICU's word rule without the circled and
     /// squared Latin letters (U+24B6-24E9, U+1F130-1F149, U+1F150-1F169, U+1F170-1F189), or with the signs next to them that
@@ -142,18 +174,27 @@ public sealed class KeyHoldTests
     /// a find of <c>://</c> that counts before U+1ACF or U+0897, which .NET's data may lack, so that a run is let through
     /// as an address's path; or a shape's <c>\b</c> that sees a boundary before a spacing mark of Grapheme_Extend
     /// (U+09BE, U+1D165) or one of Apple's private-use joiners (U+F870), so that a key is let through or held where the
-    /// Mac does the other. <c>KeyJoiners.cs</c> is written from the shared vectors' <c>tables</c>, which the Mac
-    /// measures (<c>make_key_joiners.py</c>), and must hold them as they are.</summary>
+    /// Mac does the other. The same for the word characters of that <c>\b</c> and for the whitespace where a run's word
+    /// begins (the spec of 28 November 2026, S3): a letter newer than .NET's data (U+A7CE of Unicode 17), or one of
+    /// Apple's private-use letters (U+F882), read as no word character, so that a key glued to it is held here and let
+    /// through on the Mac; or a space of Apple's that is none of .NET's. <c>KeyTables.cs</c> is written from the shared
+    /// vectors' <c>tables</c>, which the Mac measures (<c>make_key_tables.py</c>), and must hold them as they are. The
+    /// shared vectors hold a key glued to U+A7CE and to U+F882, with the Mac's answers (.NET 10's own data reads U+A7CB of
+    /// Unicode 16 as a letter already).</summary>
     [TestMethod]
-    public void TheJoinersAreTheTablesThatTheMacMeasured()
+    public void TheRuleReadsTheTablesThatTheMacMeasured()
     {
         var tables = Vectors.Read("key-in-text.json").GetProperty("tables");
         (int, int)[] Of(string name) =>
             tables.GetProperty(name).EnumerateArray().Select(r => (r[0].GetInt32(), r[1].GetInt32())).ToArray();
         CollectionAssert.AreEqual(Of("address_marks"), KeyInText.AddressMarks.Select(r => (r.First, r.Last)).ToArray(),
-                                  "the address's joiners: run make_key_joiners.py");
+                                  "the address's joiners: run make_key_tables.py");
         CollectionAssert.AreEqual(Of("boundary_skips"), KeyInText.BoundarySkips.Select(r => (r.First, r.Last)).ToArray(),
-                                  "the boundary's joiners: run make_key_joiners.py");
+                                  "the boundary's joiners: run make_key_tables.py");
+        CollectionAssert.AreEqual(Of("word"), KeyInText.WordCharacters.Select(r => (r.First, r.Last)).ToArray(),
+                                  "the boundary's word characters: run make_key_tables.py");
+        CollectionAssert.AreEqual(Of("breaks"), KeyInText.Breaks.Select(r => (r.First, r.Last)).ToArray(),
+                                  "Apple's whitespace: run make_key_tables.py");
         var joining = 0;
         for (var code = 0x20; code <= 0xFFFF; code++)
             if (KeyInText.Words.ExtendsFind((char)code)) joining++;
@@ -169,7 +210,8 @@ public sealed class KeyHoldTests
     /// <summary>Bugs that this catches (the Door area's reader, 25 November 2026; FleetCore's <c>savedForm</c>): a knowledge
     /// file checked in its raw text where the hub checks the form that it saves, so that a private key whose lines end in
     /// CR LF is kept as a part that the hub does not have, or a run after U+001F is let through here and refused there.
-    /// Each case of the shared vectors' <c>saved</c>: the text, its saved form, and the first find in that form.</summary>
+    /// Each case of the shared vectors' <c>saved</c>: the text, its saved form, and the first find and every part in
+    /// that form (the parts that "Keep it" hashes for the hub).</summary>
     [TestMethod]
     public void AKnowledgeFilesTextIsCheckedAsTheHubSavesIt()
     {
@@ -184,6 +226,7 @@ public sealed class KeyHoldTests
             var place = vector.GetProperty("found");
             (int, int)? expected = place.ValueKind == System.Text.Json.JsonValueKind.Null ? null : (place[0].GetInt32(), place[1].GetInt32());
             Assert.AreEqual(expected, KeyInText.First(saved), what);
+            CollectionAssert.AreEqual(Parts(vector), KeyInText.All(saved).ToArray(), $"{what}: its parts");
         }
     }
 
@@ -191,21 +234,51 @@ public sealed class KeyHoldTests
     /// shape search that runs a shape's tail over the whole run at each start, so that <c>" " + "eyJ-"</c> repeated (each
     /// "eyJ" after "-" has a word boundary, and each try of the signed token scans the run for a ".") or <c>"ask-"</c>
     /// repeated (no boundary at any "sk-", which a search reached through its tail) takes minutes for a text of a few
-    /// hundred kilobytes, which he pastes or a file holds. Each must be read in one pass: under two seconds for 400 KB,
-    /// many times what one pass takes on the lane.</summary>
+    /// hundred kilobytes, which he pastes or a file holds. And a lazy search of a private key's END line, which reads up
+    /// to 20,000 units after each header (the spec of 28 November 2026, S2: a megabyte of headers with no END line took
+    /// about 10 s on the Mac). Each must be read in one pass, its first find and all its parts: under two seconds for
+    /// 400 KB (1.4 MB of headers), many times what one pass takes on the lane. And a failed try of a signed token whose
+    /// first part has exactly 4,096 letters (Reader B, 28 November 2026): a skip rule with "&lt;" for "&lt;=" goes on at
+    /// e - 4,099, the start itself, and finds that start again for ever, on the PC alone.</summary>
     [TestMethod, Timeout(30_000)]
     public void ALongWordOfShapeStartsIsReadInOnePass()
     {
-        foreach (var (what, text) in new[]
+        const string header = "-----BEGIN " + "PRIVATE KEY-----\n";
+        foreach (var (what, text, first, parts) in new (string, string, (int, int)?, int)[]
                  {
-                     ("eyJ- repeated after a space", " " + string.Concat(Enumerable.Repeat("eyJ-", 100_000))),
-                     ("ask- repeated", string.Concat(Enumerable.Repeat("ask-", 100_000))),
+                     ("eyJ- repeated after a space", " " + string.Concat(Enumerable.Repeat("eyJ-", 100_000)), null, 0),
+                     ("ask- repeated", string.Concat(Enumerable.Repeat("ask-", 100_000)), null, 0),
+                     ("a private key's header with no END line", string.Concat(Enumerable.Repeat(header, 50_000)), (0, 27), 50_000),
+                     ("a failed signed token whose first part has 4,096 letters",
+                      " eyJ" + string.Concat(Enumerable.Repeat("aB3x", 1_024)) + ".x", null, 0),
                  })
         {
             var clock = Stopwatch.StartNew();
-            Assert.IsNull(KeyInText.First(text), what);
-            Assert.IsTrue(clock.Elapsed < TimeSpan.FromSeconds(2), $"{what}, 100,000 times: {clock.Elapsed.TotalSeconds:F2} s");
+            Assert.AreEqual(first, KeyInText.First(text), what);
+            Assert.AreEqual(parts, KeyInText.All(text).Count, what);
+            Assert.IsTrue(clock.Elapsed < TimeSpan.FromSeconds(2), $"{what}, many times: {clock.Elapsed.TotalSeconds:F2} s");
         }
+    }
+
+    /// <summary>Bug that this catches (the spec of 28 November 2026, S1): a long run after "eyJ" with no "." hides a
+    /// signed token later in the text. On the Mac, ICU's backtrack stack overflowed at about 100,000 letters, and then no
+    /// find of the shape was given for the whole text; a walk that ends at a failed try, or that skips past the end of
+    /// its run, does the same. So " eyJ" + 400,000 letters, a space and a token give the token, as the text's one part,
+    /// in under two seconds. Too large for the shared vectors, so each copy of the rule holds it in its own test.</summary>
+    [TestMethod, Timeout(30_000)]
+    public void ASignedTokenAfterAVeryLongRunIsFound()
+    {
+        const string token = "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiJleGFtcGxlIn0" + ".c2lnbmF0dXJl" + "LWV4YW1wbGU";
+        var text = " eyJ" + string.Concat(Enumerable.Repeat("aB3x", 100_000)) + " " + token;
+        var clock = Stopwatch.StartNew();
+        var first = KeyInText.First(text);
+        var all = KeyInText.All(text);
+        var time = clock.Elapsed;
+        Console.WriteLine($"the token after 400,000 letters: {time.TotalMilliseconds:F0} ms");
+        (int, int)? place = (text.Length - token.Length, token.Length);
+        Assert.AreEqual(place, first, "the token is the first find");
+        CollectionAssert.AreEqual(new[] { place.Value }, all.ToArray(), "and the one part");
+        Assert.IsTrue(time < TimeSpan.FromSeconds(2), $"{time.TotalSeconds:F2} s");
     }
 
     /// <summary>Bug that this catches (the validator's S1 and point 2; the Mac's 93e76f7cd): a picture's run with "=" inside

@@ -607,6 +607,11 @@ struct ErrorReportsTests {
 struct ErrorReportsDayTests {
     static let fleet = "0123456789abcdef"
     static let t0 = Date(timeIntervalSince1970: 1_763_300_000)
+    /// The funnel's tests: a year after `t0`, 2026-11-16, a day that our site takes for the first page (`firstDay`).
+    static let pageT0 = Date(timeIntervalSince1970: 1_794_836_000)
+    /// Our site's first day of the funnel at 00:00 UTC (founderizer-web, docs/CONTRACTS.md, "The funnel":
+    /// FUNNEL_FIRST_DAY of src/lib/errors.ts): it refuses the whole block for an earlier day.
+    static let firstDay = (day: "2026-10-01", start: Date(timeIntervalSince1970: 1_790_812_800))
     static let hour: TimeInterval = 3600
     static let hub = "http://hub.example:8765/"
 
@@ -1829,21 +1834,17 @@ struct ErrorReportsDayTests {
 
     // ------------------------------------------------------------ the funnel's first page (Q8)
 
-    /// **The funnel waits until our site takes it** (the SMB audit's Q8): our site refuses a report with a key that it
-    /// does not know, so a build that sent the first page before the website area's change is live would have the
-    /// report of every first run refused. The app's own sender sends nothing for it then, and the day stays on the Mac
-    /// for after the flip. The flip to true, in a commit of its own, replaces this test.
-    @MainActor @Test func theFunnelWaitsUntilOurSiteTakesIt() async throws {
-        #expect(!FunnelPage.ourSiteTakesIt)
+    /// **The app's own sender carries the first page** (the SMB audit's Q8, the release order of the design note's
+    /// "Dormant until our site takes it"): our site takes the block since founderizer-web 9e30fb0, with the privacy
+    /// page's sentences that the owner gave, so this build's default is on (28 November 2026). A merge that brought the
+    /// dormant value back would stop each Mac's first page from counting, with no fault to see.
+    @MainActor @Test func theAppsOwnSenderCarriesTheFirstPage() async throws {
+        #expect(FunnelPage.ourSiteTakesIt)
         let none = "http://fleet.invalid:8765/"
-        let h = Harness("FunnelDormant", funnel: nil)
+        let h = Harness("FunnelOn", at: Self.pageT0, funnel: nil)
         FirstRunReports.choose(true, at: h.now, in: h.defaults)
-        for wait in [0.0, 60.0, ErrorReportsDay.day] {
-            h.now += wait
-            await h.tick(answers: false, reach: .hostNotFound, hub: none)
-        }
-        #expect(h.sent.isEmpty)
-        #expect(FunnelPage.waiting(now: h.now, in: h.defaults) == ErrorReport.Funnel(page: "2025-11-16"))
+        await h.tick(answers: false, reach: .hostNotFound, hub: none)
+        #expect(h.sent.count == 1 && h.sent.first?.body["funnel"] as? [String: String] == ["page": "2026-11-16"])
     }
 
     /// **The first page goes once, with no hub, and only as a day** (Q8, the owner's rule: only that a step happened
@@ -1852,7 +1853,7 @@ struct ErrorReportsDayTests {
     /// and the hub's day after it send it no more: a Mac that sent it at each report would count each Mac each day.
     @MainActor @Test func theFirstPageGoesOnceWithNoHubAndOnlyAsADay() async throws {
         let none = "http://fleet.invalid:8765/"
-        let h = Harness("FunnelPageNoHub", funnel: true)
+        let h = Harness("FunnelPageNoHub", at: Self.pageT0, funnel: true)
         FirstRunReports.choose(true, at: h.now, in: h.defaults)
         h.now += ErrorReportsDay.day + 60
         FirstRunReports.choose(true, at: h.now, in: h.defaults)        // a later press keeps the day of the first
@@ -1860,7 +1861,7 @@ struct ErrorReportsDayTests {
         #expect(h.sent.count == 1 && h.sent.first?.channel == nil)
         let body = try #require(h.sent.first?.body)
         #expect(Set(body.keys) == ["from", "version", "system", "funnel"])
-        #expect(body["funnel"] as? [String: String] == ["page": "2025-11-16"])
+        #expect(body["funnel"] as? [String: String] == ["page": "2026-11-16"])
         for wait in [60.0, Self.hour, ErrorReportsDay.day] {
             h.now += wait
             await h.tick(answers: false, reach: .hostNotFound, hub: none)
@@ -1879,7 +1880,7 @@ struct ErrorReportsDayTests {
     /// "on" would never count the people who said yes later.
     @MainActor @Test func aFirstPageFromBeforeTheSwitchsOnGoesOnceAfterIt() async throws {
         let none = "http://fleet.invalid:8765/"
-        let h = Harness("FunnelPageAfterOn", funnel: true)
+        let h = Harness("FunnelPageAfterOn", at: Self.pageT0, funnel: true)
         FirstRunReports.choose(false, at: h.now, in: h.defaults)
         for _ in 0..<3 {
             await h.tick(answers: false, hub: none)
@@ -1895,7 +1896,7 @@ struct ErrorReportsDayTests {
         h.now += ErrorReportsDay.look
         await h.tick()
         #expect(h.sent.count == 1 && h.sent.first?.body["fleet"] as? String == Self.fleet)
-        #expect(h.sent.first?.body["funnel"] as? [String: String] == ["page": "2025-11-16"])
+        #expect(h.sent.first?.body["funnel"] as? [String: String] == ["page": "2026-11-16"])
         h.now += ErrorReportsDay.day
         await h.tick()
         #expect(h.sent.count == 2 && h.sent.last?.body["funnel"] == nil)
@@ -1908,31 +1909,96 @@ struct ErrorReportsDayTests {
     /// send it. A report with no hub that held the first page alone has nothing left to send again.
     @Test func aRefusedFirstPageWaitsADayAndTheRestGoesAtOnce() async throws {
         let defaults = TestDefaults("FunnelPageRefused")
-        FirstRunReports.choose(false, at: Self.t0, in: defaults)
-        let page = try #require(FunnelPage.waiting(now: Self.t0, in: defaults))
+        FirstRunReports.choose(false, at: Self.pageT0, in: defaults)
+        let page = try #require(FunnelPage.waiting(now: Self.pageT0, in: defaults))
         let report = try #require(ErrorReport(fleet: Self.fleet, version: "0.1.499 (499)", system: nil, crashes: [],
                                               app: Self.day(), funnel: page))
         var bodies: [[String: Any]] = []
-        let failure = await ErrorReportsDay.deliver(report, day: true, at: Self.t0, in: defaults) { sent in
+        let failure = await ErrorReportsDay.deliver(report, day: true, at: Self.pageT0, in: defaults) { sent in
             bodies.append(try Self.json(sent.body()))
             if sent.funnel != nil { throw ErrorReportError.refused(400) }
         }
         #expect(failure == nil)
         #expect(bodies.count == 2 && bodies[0]["funnel"] != nil && bodies[1]["funnel"] == nil && bodies[1]["app"] != nil)
-        #expect(FunnelPage.waiting(now: Self.t0 + ErrorReportsDay.day - 1, in: defaults) == nil)
-        #expect(FunnelPage.waiting(now: Self.t0 + ErrorReportsDay.day, in: defaults) == page)
+        #expect(FunnelPage.waiting(now: Self.pageT0 + ErrorReportsDay.day - 1, in: defaults) == nil)
+        #expect(FunnelPage.waiting(now: Self.pageT0 + ErrorReportsDay.day, in: defaults) == page)
 
         let alone = try #require(ErrorReport.noHub(version: "0.1.499 (499)", system: nil, app: nil, funnel: page))
         bodies = []
-        let refused = await ErrorReportsDay.deliver(alone, day: true, at: Self.t0 + ErrorReportsDay.day,
+        let refused = await ErrorReportsDay.deliver(alone, day: true, at: Self.pageT0 + ErrorReportsDay.day,
                                                     in: defaults) { sent in
             bodies.append(try Self.json(sent.body()))
             throw ErrorReportError.refused(400)
         }
         #expect(refused as? ErrorReportError == .refused(400) && bodies.count == 1 && bodies[0]["fleet"] == nil)
 
-        await ErrorReportsDay.deliver(report, day: true, at: Self.t0 + 2 * ErrorReportsDay.day, in: defaults) { _ in }
-        #expect(FunnelPage.waiting(now: Self.t0 + 3 * ErrorReportsDay.day, in: defaults) == nil)
+        await ErrorReportsDay.deliver(report, day: true, at: Self.pageT0 + 2 * ErrorReportsDay.day,
+                                      in: defaults) { _ in }
+        #expect(FunnelPage.waiting(now: Self.pageT0 + 3 * ErrorReportsDay.day, in: defaults) == nil)
+    }
+
+    /// **A first page of a day before our site's first day sends nothing, and waits** (Q8, the contract's "The
+    /// funnel"): our site refuses the whole block for such a day, so a Mac whose clock gave one would have each report
+    /// with it refused, and its page would never count. A press on that clock keeps no day, and no report with no hub
+    /// goes for it alone; the next press on a right clock counts, also one at 00:00 UTC of the first day.
+    @MainActor @Test func aFirstPageBeforeOurSitesFirstDaySendsNothingAndWaits() async throws {
+        #expect(FunnelPage.firstDay == Self.firstDay.day)
+        #expect(FunnelPage.day(of: Self.firstDay.start) == Self.firstDay.day)
+        #expect(FunnelPage.day(of: Self.firstDay.start - 1) == "2026-09-30")
+        let none = "http://fleet.invalid:8765/"
+        let h = Harness("FunnelPageEarly", at: Self.firstDay.start - 1, funnel: true)
+        FirstRunReports.choose(true, at: h.now, in: h.defaults)
+        await h.tick(answers: false, reach: .hostNotFound, hub: none)
+        #expect(h.sent.isEmpty, "a report went with a first page of a day before our site's first day")
+        #expect(FunnelPage.waiting(now: h.now, in: h.defaults) == nil && !h.defaults.bool(forKey: FunnelPage.takenKey))
+        h.now = Self.firstDay.start
+        FirstRunReports.choose(true, at: h.now, in: h.defaults)
+        await h.tick(answers: false, reach: .hostNotFound, hub: none)
+        #expect(h.sent.count == 1 && h.sent.first?.body["funnel"] as? [String: String] == ["page": Self.firstDay.day])
+    }
+
+    /// **A kept first page before our site's first day stays out, and the day goes without it** (Q8): a day that an
+    /// earlier build kept on a wrong clock makes no block, so the Mac's day goes alone, and the page is not marked as
+    /// sent. A Mac that sent it would lose the day's block to a 400 each day; one that marked it as sent would never
+    /// count a page that a right clock later gives.
+    @MainActor @Test func aKeptPageBeforeOurSitesFirstDayStaysOutAndTheDayGoes() async throws {
+        let h = Harness("FunnelPageKeptEarly", at: Self.pageT0, funnel: true)
+        h.defaults.set("2026-09-30", forKey: FunnelPage.dayKey)
+        await h.tick()
+        #expect(h.sent.count == 1 && h.sent.first?.body["app"] != nil && h.sent.first?.body["funnel"] == nil)
+        #expect(!h.defaults.bool(forKey: FunnelPage.takenKey))
+        FunnelPage.reached(at: h.now, in: h.defaults)
+        h.now += ErrorReportsDay.day
+        await h.tick()
+        #expect(h.sent.count == 2 && h.sent.last?.body["funnel"] as? [String: String] == ["page": "2026-11-16"])
+    }
+
+    /// **A first page of a day after tomorrow waits, and goes when the clock reaches it** (Q8, the contract's "The
+    /// funnel": our site refuses the whole block for a day after its tomorrow). A press while the Mac's clock was two
+    /// days ahead keeps a later day; once the clock is right, that day makes no block and is not marked as sent, so
+    /// the Mac's day goes alone, and the page goes with the day on the day before it. A new press on a right clock
+    /// gives the later day way, as a kept early day. A Mac that sent it would have a 400 for its block each day until
+    /// then; one that marked it as sent would never count it.
+    @MainActor @Test func aPageKeptAheadOfTheClockWaitsAndGoesWhenTheClockReachesIt() async throws {
+        let ahead = Self.pageT0 + 2 * ErrorReportsDay.day                       // 2026-11-18
+        let h = Harness("FunnelPageAhead", at: Self.pageT0, funnel: true)
+        FunnelPage.reached(at: ahead, in: h.defaults)
+        await h.tick()
+        #expect(h.sent.count == 1 && h.sent.first?.body["app"] != nil && h.sent.first?.body["funnel"] == nil)
+        #expect(!h.defaults.bool(forKey: FunnelPage.takenKey))
+        h.now += ErrorReportsDay.day
+        await h.tick()
+        #expect(h.sent.count == 2 && h.sent.last?.body["funnel"] as? [String: String] == ["page": "2026-11-18"])
+
+        let pressed = TestDefaults("FunnelPageAheadPressed")
+        FunnelPage.reached(at: ahead, in: pressed)
+        FunnelPage.reached(at: Self.pageT0, in: pressed)
+        #expect(FunnelPage.waiting(now: Self.pageT0, in: pressed) == ErrorReport.Funnel(page: "2026-11-16"))
+        // A kept day that is the press's tomorrow is kept: our site takes it.
+        let tomorrow = TestDefaults("FunnelPageAheadTomorrow")
+        FunnelPage.reached(at: Self.pageT0 + ErrorReportsDay.day, in: tomorrow)
+        FunnelPage.reached(at: Self.pageT0, in: tomorrow)
+        #expect(FunnelPage.waiting(now: Self.pageT0, in: tomorrow) == ErrorReport.Funnel(page: "2026-11-17"))
     }
 
     /// **What came of the report of an install that stopped** (`ErrorReportsDay.installReport`, for the page of that

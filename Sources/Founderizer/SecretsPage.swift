@@ -609,8 +609,8 @@ struct SecretsPage: View {
 
     // MARK: detail
 
-    /// The detail of one secret: its name and kind, each agent with its access and its control, and
-    /// it, and Remove for a secret that nobody has. Done, Esc or a click outside closes it.
+    /// The detail of one secret: its name and kind, the agents that can use it and, behind its caret, each agent with
+    /// its access and its control, and Remove for a secret that nobody has. Done, Esc or a click outside closes it.
     ///
     /// **A secret that left the list closes its detail by itself** (`SecretsList.card`; a Fable read of 22 November
     /// 2026): a key that left the fleet somewhere else kept its badge while this Mac's kept list was old, and the card
@@ -681,10 +681,18 @@ struct SecretsPage: View {
             }
             if let entry, let reading {
                 let holders = reading.holders(reference, entry, agents: agents)
-                FormSection("Available to", footer: entry.isAPIKey
-                            ? String(l10n: "Agents use the key without seeing it. With Reads it, the key is in the agent's sessions.")
-                            : String(l10n: "Agents sign in with it. They never see the password.")) {
-                    ForEach(agents, id: \.self) { access($0, reference: reference, entry: entry, reading: reading) }
+                // **Who can use it, as Add secret and a key request's form show it** (the owner, 26 November 2026, of
+                // this sheet with a row for each of fifteen agents, fourteen of them "No access" with Give, and a footer:
+                // "this huge UI is not acceptable in any case"; his rule of 21 November 2026 and his caret of 23 November
+                // 2026, `SecretAccessFold`): a line for each level that has agents, with their faces, and no footer. The
+                // caret opens the row of each agent with its control, Give for one with no access, and closes them.
+                FormSection("Available to") {
+                    SecretAccessFold(lines: SecretsList.accessLines(SecretsList.levels(of: reference, entry, listed: reading.listed),
+                                                                    holders: agents, login: !entry.isAPIKey),
+                                     open: Binding(get: { card.kept.accessOpen }, set: { card.kept.accessOpen = $0 }))
+                    if card.kept.accessOpen {
+                        ForEach(agents, id: \.self) { access($0, reference: reference, entry: entry, reading: reading) }
+                    }
                 }
                 if let resources, let resource = resources.resource(Self.resourceID(reference)),
                    let kind = resources.kind(of: resource) {

@@ -15,9 +15,10 @@ private func item(_ reference: String, _ entry: TeamLogin, listed: [String] = []
 }
 
 struct SecretsListTests {
-    /// **A profile that lists a secret makes its agent a holder, as a grant does, in the hub's order.** The bug: the
+    /// **A profile that lists a secret makes its agent a holder, as a grant does, in the hub's order.** The bugs: the
     /// row counts only grants, so a secret that a profile lists says "No agent", shows no face, and Delete sends its
-    /// removal, which the hub refuses and which stops the work.
+    /// removal, which the hub refuses and which stops the work; or the lines of its sheet leave that agent out, so the
+    /// sheet says nobody uses a key that the agent uses, or show a read key as used.
     @Test func aGrantAndAProfileThatListsTheSecretBothMakeAHolder() {
         let entry = key("SHOP_KEY", grants: ["writer": "read", "support": "use"])
         #expect(SecretsList.holders(of: "bws://a", entry, agents: agents, listed: ["bws://a": ["builder", "support"]])
@@ -25,6 +26,10 @@ struct SecretsListTests {
         // Profiles that were not read count for nothing; a profile that lists another reference neither.
         #expect(SecretsList.holders(of: "bws://a", entry, agents: agents, listed: nil) == ["support", "writer"])
         #expect(SecretsList.holders(of: "bws://a", key("FREE_KEY"), agents: agents, listed: ["bws://b": ["tester"]]).isEmpty)
+        // the sheet's levels: a listed agent with no grant uses it, and a grant keeps its own level
+        #expect(SecretsList.levels(of: "bws://a", entry, listed: ["bws://a": ["builder", "writer"]])
+                == ["writer": .read, "support": .use, "builder": .use])
+        #expect(SecretsList.levels(of: "bws://a", entry, listed: nil) == ["writer": .read, "support": .use])
     }
 
     /// **Each word of the filter stands in the name or in the note, case and accents folded.** The bugs: a filter that

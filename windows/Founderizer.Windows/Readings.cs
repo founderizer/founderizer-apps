@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using Microsoft.UI.Xaml.Media;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows;
 
@@ -35,11 +36,11 @@ public static class Readings
         var timer = blockTimer = queue.CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(5);
         timer.IsRepeating = false;
-        timer.Tick += (_, _) =>
+        timer.OnTick(() =>
         {
             Write("ui-thread-blocked 4000");
             System.Threading.Thread.Sleep(4000);
-        };
+        });
         timer.Start();
     }
 
@@ -72,7 +73,7 @@ public static class Readings
         var timer = scrollTimer = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
         timer.Interval = TimeSpan.FromSeconds(5);
         timer.IsRepeating = false;
-        timer.Tick += (_, _) =>
+        timer.OnTick(() =>
         {
             // First 120 frames at rest, for the window's own frame interval; then the scroll, frame by frame, with the
             // rows that came into view, the views made for them and the garbage collections of each frame.
@@ -130,7 +131,7 @@ public static class Readings
                 Write("scroll-intervals " + string.Join(' ', intervals.ConvertAll(v => v.ToString("F1", CultureInfo.InvariantCulture))));
             }
             CompositionTarget.Rendering += Rendered;
-        };
+        });
         timer.Start();
     }
 

@@ -331,4 +331,42 @@ public sealed class AnswerHoldTests
         Assert.IsTrue(atHub.SequenceEqual(new[] { "Send it on Tuesday instead" }) || kept is { NeedId: 2, Text: "Send it on Tuesday instead" },
                       $"the hub has it ({atHub.Length}) or the outbox keeps it ({kept?.Text})");
     }
+
+    /// <summary>At the app's end each held answer goes, also when one before it throws: the others still go, and the
+    /// first throw goes on after them (the owner's held answers are not lost behind one that failed).</summary>
+    [TestMethod]
+    public void AtTheEndEachHeldAnswerGoesAlsoWhenOneBeforeItThrows()
+    {
+        var released = new List<long>();
+        Assert.ThrowsExactly<InvalidOperationException>(() => OwnerStore.ReleaseEach(new long[] { 11, 12, 13 }, need =>
+        {
+            released.Add(need);
+            if (need == 11) throw new InvalidOperationException("the first");
+        }));
+        CollectionAssert.AreEqual(new long[] { 11, 12, 13 }, released);
+    }
+
+    /// <summary>**The store's dispose with a held answer that throws** (the window's Closed): the throw comes out at once,
+    /// in the dispose's own call, before any wait (a throw that waited for the chats' read came after WinUI ended its
+    /// queue, and its line was lost); the other held answer still goes; and the store still ends.</summary>
+    [TestMethod]
+    public async Task TheDisposeThrowsAHeldAnswersFaultAtOnceAndTheStoreStillEnds()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var store = await Store(clock);
+        store.SetAnswerDraft(2, "Send it on Tuesday instead");
+        store.Hold(2, CardAnswer.Typed);
+        store.SetAnswerDraft(2, "");
+        store.Hold(1, CardAnswer.Option(1));
+        store.ReleaseFault = need => need == 1 ? new InvalidOperationException("the first") : null;
+        Assert.ThrowsExactly<InvalidOperationException>(() => { _ = store.DisposeAsync(); }, "the throw comes out of the call itself");
+        await Task.Delay(300);
+        var kept = new Outbox(Path.Combine(folder, "outbox.json")).Load();
+        var atHub = Answers(2).Select(w => w.GetProperty("answer").GetString()).ToArray();
+        Assert.IsTrue(atHub.SequenceEqual(new[] { "Send it on Tuesday instead" }) || kept is { NeedId: 2, Text: "Send it on Tuesday instead" },
+                      $"the other answer went: the hub has it ({atHub.Length}) or the outbox keeps it ({kept?.Text})");
+        var reads = hub.MobileReads;
+        await store.RefreshAsync();
+        Assert.AreEqual(reads, hub.MobileReads, "the store ended: it reads nothing more");
+    }
 }

@@ -10,8 +10,9 @@
 #                                 its quota, the deployment (machine.json), the setup (setup.ps1, by Azure's run command,
 #                                 which also brings back the SSH host key), the SDK (install-sdk.ps1) and the screen
 #                                 (display.ps1). --what-if reads and checks only: nothing is made
-#   cloud.sh <lane> start         start it, let this Mac's address in again if it changed, and wait for SSH and for the
-#                                 desktop session of builder
+#   cloud.sh <lane> start         start it, let this Mac's address in again if it changed, wait for SSH and for the
+#                                 desktop session of builder, and read that no crash leaves it (../no-reports.ps1):
+#                                 the start fails at a fault, and sets nothing
 #   cloud.sh <lane> stop          deallocate it: its processor and memory cost nothing until the next start
 #   cloud.sh <lane> status        Azure's power state, the size, the address, who holds it
 #   cloud.sh list                 each lane's machine and its power state
@@ -31,7 +32,9 @@
 #                                 sync of the current folder's worktree, then dotnet test of Founderizer.Windows.Tests
 #                                 (a test that hangs for 30 minutes ends the run), with FOUNDERIZER_TPM_TESTS from
 #                                 Azure's own fact of the machine (its vTPM, read at make and start): 1 or 0
-#   cloud.sh <lane> run <command>          as vm.sh run: one PowerShell command over SSH
+#   cloud.sh <lane> run <command>          as vm.sh run: one PowerShell command over SSH, after the read of
+#                                          ../no-reports.ps1 (sync, build, test, desktop, picture, keys and hold read too)
+#   cloud.sh <lane> fix <command>          the same with no read: only for the command of a failed read
 #   cloud.sh <lane> copy <from> <to>       as vm.sh copy; vm:<path> is the machine's side
 #   cloud.sh <lane> desktop <command>      as vm.sh desktop: in builder's desktop session
 #   cloud.sh <lane> picture [file.png]     as vm.sh picture
@@ -148,6 +151,29 @@ wait_ready() {
     done
 }
 
+# No crash leaves a machine (README.md, "No crash reports"): the read of ../no-reports.ps1 (the machine policy Disabled
+# of Windows Error Reporting at 1, the one that stops its reports; the consent policies; AllowTelemetry at the edition's
+# lowest level; no just-in-time debugger, no local dump, no agent that sends the event log). setup.ps1 sets the values;
+# make and each start read them, and stop at a fault. They never set a value: the failure line names the one command
+# that closes each fault that a command can close (a machine made before 28 November 2026 needs it once).
+check_no_error_reports() {
+    local said faults fix then=""
+    # The mark is only the record of the last clean read: each verb that can start a program reads again.
+    rm -f "$machine_dir/no-reports-clean"
+    said="$(vm_ps "$(cat "$here/../no-reports.ps1")" | tr -d '\r')" ||
+        die "the read of crash reports on lane $lane's machine did not run (above); the machine runs: cloud.sh $lane start again, or cloud.sh $lane stop"
+    if printf '%s\n' "$said" | grep -qx clean && ! printf '%s\n' "$said" | grep -q '^fault: '; then
+        printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf '%s\n' "$said" | sed -n 's/^edition: //p')" > "$machine_dir/no-reports-clean"
+        say "no crash reports: $(printf '%s\n' "$said" | sed -n 's/^edition: //p'); Disabled, DefaultConsent and DefaultOverrideBehavior 1, AllowTelemetry at that level, Defender's samples never sent, no debugger, no IFEO or SilentProcessExit of our programs, no local dump, no agent of the event log"
+        return 0
+    fi
+    faults="$(printf '%s\n' "$said" | sed -n 's/^fault: //p' | sed '$!s/$/;/' | tr '\n' ' ' | sed 's/ $//')"
+    fix="$(printf '%s\n' "$said" | sed -n 's/^fix: //p')"
+    [ -n "$faults" ] || die "the read of crash reports on lane $lane's machine gave no verdict: $(printf '%s' "$said" | tr '\n' ' ')"
+    [ -n "$fix" ] && then=" Close it once, then start again: cloud.sh $lane fix '$fix'"
+    die "lane $lane's machine can send a crash to Microsoft or keep a dump of it: $faults. The machine runs, and costs while it runs; sync, build, test, run, desktop, picture, keys and hold refuse until a clean read.$then"
+}
+
 # vm.sh's SSH verbs on this machine: its folder, its address, port 22, and known_hosts from Azure's run command.
 use_machine() {
     [ -f "$machine_dir/address" ] && [ -s "$machine_dir/known_hosts" ] || die "no machine of lane $lane on this Mac: cloud.sh $lane make"
@@ -155,6 +181,8 @@ use_machine() {
     [[ "$address" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ && "$address" != 127.* ]] ||
         die "no IPv4 address of lane $lane's machine in $machine_dir/address"
     export FZ_VM_DIR="$machine_dir" FZ_VM_HOST="$address" FZ_VM_PORT=22 FZ_VM_KEY="$key_file"
+    # vm.sh's run, desktop, picture and hold read first; their failure lines name the lane and its fix verb.
+    export FZ_VM_NAME="lane $lane's machine" FZ_VM_FIX="cloud.sh $lane fix"
 }
 answers() { nc -z -G 5 "$address" 22 >/dev/null 2>&1; }
 vm() {
@@ -167,7 +195,8 @@ vm() {
     return "$code"
 }
 # One PowerShell text over vm.sh run.
-vm_ps() { vm run "$1"; }
+# One PowerShell text over vm.sh fix, with no read of its own: each verb of cloud.sh that runs one reads at its top.
+vm_ps() { vm fix "$1"; }
 
 # The size: offered in the region with no restriction, x64, Gen2, Trusted launch; and the quota of its family.
 check_size() {
@@ -256,7 +285,7 @@ print("what-if: %d changes; status %s; nothing was made" % (len(changes), r.get(
 
     mkdir -p "$machine_dir"
     chmod 700 "$home" "$machine_dir"
-    rm -f "$machine_dir/address" "$machine_dir/known_hosts"
+    rm -f "$machine_dir/address" "$machine_dir/known_hosts" "$machine_dir/no-reports-clean"
     note start "deployment $deployment: $name in $region, $size"
     if ! parameters | az_sub deployment sub create --name "$deployment" "${arguments[@]}" --parameters @/dev/stdin -o none; then
         note failed "deployment $deployment"
@@ -297,6 +326,7 @@ print("what-if: %d changes; status %s; nothing was made" % (len(changes), r.get(
     wait_ready 900 || die "no SSH answer with a desktop session of builder in 15 minutes; the machine costs until: cloud.sh $lane stop"
     note ready "$name at $address: SSH by key, builder signed in"
     note_tpm
+    check_no_error_reports
 
     say "the SDK $sdk for x64"
     vm_ps 'New-Item -ItemType Directory -Force -Path C:\fz\setup | Out-Null'
@@ -497,14 +527,17 @@ command_of_lane() {
         start)
             azure
             [ -f "$machine_dir/address" ] || die "no machine of lane $lane on this Mac: cloud.sh $lane make"
+            rm -f "$machine_dir/no-reports-clean"
             az_sub vm start -g "$group" -n "$name" -o none
             note started "$name"
             note_tpm
             let_mac_in
             wait_ready 900 || die "no SSH answer with a desktop session of builder in 15 minutes after the start"
+            check_no_error_reports
             say "lane $lane's machine runs: $address. It costs while it runs: cloud.sh $lane stop" ;;
         stop)
             azure
+            rm -f "$machine_dir/no-reports-clean"
             az_sub vm deallocate -g "$group" -n "$name" -o none
             note stopped "$name: deallocated"
             say "lane $lane's machine is deallocated: $(power_state)" ;;
@@ -515,7 +548,7 @@ command_of_lane() {
                 "$(power_state)" "$(cat "$machine_dir/address" 2>/dev/null || echo 'no address on this Mac')"
             [ -f "$machine_dir/in-use" ] && printf 'held by %s since %s\n' "$(cut -f1 "$machine_dir/in-use")" "$(cut -f2 "$machine_dir/in-use")"
             return 0 ;;
-        sync) sync_sources "$@" ;;
+        sync) check_no_error_reports; sync_sources "$@" ;;
         build|test)
             local sync=yes proofs="" filter="" text
             while [ $# -gt 0 ]; do
@@ -526,6 +559,8 @@ command_of_lane() {
                     *) die "unknown option $1" ;;
                 esac
             done
+            # A fresh read at the top of each build and test, also with --no-sync.
+            check_no_error_reports
             [ -n "$sync" ] && sync_sources
             # A run on sources that one sync left whole (its mark), and a file that tells a sync that this run still
             # uses C:\fz\src: .building-<process>, with the process's start, which goes at the run's end.
@@ -564,7 +599,8 @@ Set-Content -Path C:\\fz\\out\\SOURCE.txt -Value (\$others + \"\${folder}: \$sou
 $(cat <<'PS'
 'source: ' + (Get-Content C:\fz\src\SOURCE.txt)
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'
-$arguments = @('test', 'C:\fz\src\windows\Founderizer.Windows.Tests\Founderizer.Windows.Tests.csproj', '-nologo', '--blame-hang-timeout', '30m')
+# A test that hangs for 30 minutes ends the run, with no dump of the test host (a dump would be a copy of its memory).
+$arguments = @('test', 'C:\fz\src\windows\Founderizer.Windows.Tests\Founderizer.Windows.Tests.csproj', '-nologo', '--blame-hang-timeout', '30m', '--blame-hang-dump-type', 'none')
 if ($filter) { $arguments += @('--filter', $filter) }
 & "$env:ProgramFiles\dotnet\dotnet.exe" @arguments
 PS
@@ -575,6 +611,7 @@ try {
 $text
 } finally { Remove-Item -LiteralPath \$building -Force -ErrorAction SilentlyContinue }" ;;
         run) [ $# -gt 0 ] || die "run needs a command"; vm run "$@" ;;
+        fix) [ $# -gt 0 ] || die "fix needs a command"; vm fix "$@" ;;
         copy) [ $# -ge 2 ] || die "copy needs a source and a destination"; vm copy "$@" ;;
         desktop) [ $# -gt 0 ] || die "desktop needs a command"; vm desktop "$@" ;;
         picture|screen) vm picture "${1:-}" ;;
@@ -586,7 +623,8 @@ $text
             done
             vm desktop "\$names = '$*'
 $(cat "$here/keys.ps1")" ;;
-        hold|release) vm "$verb" ;;
+        hold) vm hold ;;
+        release) vm release ;;
         *) usage ;;
     esac
 }

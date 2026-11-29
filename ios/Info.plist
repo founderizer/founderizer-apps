@@ -37,6 +37,13 @@
      digest and one Ed25519 signature check. Hashing and signature checking are exempt. -->
 <key>ITSAppUsesNonExemptEncryption</key><false/>
 <key>NSFaceIDUsageDescription</key><string>Founderizer unlocks this phone's own key for the hub.</string>
+<!-- A voice note (VoiceNotes): the microphone records it, and the phone makes its words itself. The microphone's line
+     says the one rule of a voice note, once, at the first recording. -->
+<key>NSMicrophoneUsageDescription</key><string>To record a voice note for your agents. Never say a password or a key.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>Your words are made on this iPhone.</string>
+<!-- A talk with an agent (TalkSession) goes on while the screen is locked: its sound session is active only while a
+     talk runs, and its End gives the sound back. No other background mode. -->
+<key>UIBackgroundModes</key><array><string>audio</string></array>
 <!-- Plain HTTP inside the tailnet, the same pattern as app/Info.plist: the hub's Tailscale address, and the
      loopback address of the owner app's fixture (ui_fixture.py) for a check on this Mac. -->
 <key>NSAppTransportSecurity</key><dict>

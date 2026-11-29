@@ -372,35 +372,46 @@ renamed or removed without a word to the screens lane.
   drawn" of 22 November 2026 to `windows-key-hold-2026-11-22.png`, and his "Yes, as shown (Recommended)" of the same
   day to `windows-key-hold-card-2026-11-22.png` and `windows-key-hold-clarify-2026-11-22.png`): in the chat's
   composer, a request's answer box and the field of Needs clarification.
-  - The rule is `KeyInText` (`First(text)`, its place in UTF-16 units, and `Contains`), FleetCore's rule for rule;
-    `app/vectors/key-in-text.json`, which FleetCore's `KeyInTextVectorsTests` writes, holds the two equal
-    (`KeyHoldTests`), and the test holds its 15 shapes and its run equal to the literals of `KeyInText.swift`. The
+  - The rule is `KeyInText` (`First(text)`, its place in UTF-16 units, `Contains`, and `All(text)`, every part in the
+    order of the text, which a knowledge file's "Keep it" would hash; `First` is the first part of `All`: the first of
+    the shapes' finds that count, `Shaped`, unless a random run ends before it), FleetCore's rule for rule;
+    `app/vectors/key-in-text.json`, which FleetCore's `KeyInTextVectorsTests` writes, holds the two equal: each text's
+    first find and its `parts` (`KeyHoldTests`), and the test holds its 13 shapes of a plain search, the private key's
+    three patterns, the signed token's two and its run equal to the literals of `KeyInText.swift`, each by the name of
+    its `static let` (`KeyInText.Patterns`). No part of a shape is written `[set]{n,}` but `[set]{n}[set]*`, as the
+    Mac writes it for ICU's backtrack stack: the same finds in .NET. The
     vectors hold each text in parts that a reader joins, so that no file holds a key's whole shape. Where .NET's own
     rules differ from the Mac's, the rule takes the Mac's: ICU's word boundary (`KeyInText.Boundary`: a combining mark
     or a format character is skipped, a letter outside the first plane is a letter, and so are the circled and squared
     Latin letters), Apple's whitespace, which holds the zero-width space, and Foundation's search where it looks for
-    `://`, `?` and `#` in a web address (by UTF-16 unit). Two of those rules take their joiners from the tables that the
-    Mac measures and writes into the shared vectors (`tables`), never from .NET's own Unicode data: a find of `://`,
-    `?` or `#` does not count before one of `address_marks` (1,141 units of the first plane, `Words.ExtendsFind`), and
-    a shape's `\b` looks past each of `boundary_skips` (2,344 scalars: the marks, the format characters, every
-    character of Grapheme_Extend and Apple's private-use joiners, `Skipped`). `KeyJoiners.cs` holds them, written by
-    `Founderizer.Core/make_key_joiners.py` from the file, and `KeyHoldTests` holds the two equal. A run in the base64 of a
+    `://`, `?` and `#` in a web address (by UTF-16 unit). Each of those rules takes its characters from the tables that
+    the Mac measures and writes into the shared vectors (`tables`), never from .NET's own Unicode data: a find of `://`,
+    `?` or `#` does not count before one of `address_marks` (1,141 units of the first plane, `Words.ExtendsFind`), a
+    shape's `\b` looks past each of `boundary_skips` (2,344 scalars: the marks, the format characters, every character
+    of Grapheme_Extend and Apple's private-use joiners, `Skipped`), its word characters are `word` (149,440 scalars that
+    ICU's `\w` matches, `IsWord`: so a letter of Unicode 17 that .NET 10's data does not have, such as U+A7CE, and
+    Apple's private-use letters, such as U+F882, are letters here too), and a run's word begins after one of `breaks` (Apple's
+    whitespace and new lines, `IsBreak`) or half of a pair. `KeyTables.cs` holds the four, written by
+    `Founderizer.Core/make_key_tables.py` from the file, and `KeyHoldTests` holds them equal. A run in the base64 of a
     picture's `data:` address is no key: in one word,
     "data:image/", only a media type's units, ";base64,", only base64's letters up to the run, and the run base64, with
     "=" only at its end; any other unit, "=" too, ends the picture until another "data:image/". The marks and the
     letters are ASCII, compared by unit. What that still lets through and what it holds by choice is written at
     `Words.InPicture`. Each word of the text is read once, in one pass, with its address's marks found once
     (`KeyInText.Words`, `Facts`), as FleetCore's. Each shape that begins with `\b` is tried only at its literal start
-    (`ShapeHeads`, the hub's `KEY_SHAPE_HEADS`) where ICU's boundary holds, in place, and a failed try of the signed
-    token leaves out the rest of its run, so `" " + "eyJ-"` or `"ask-"` repeated is read in one pass (the hub's
-    c75f493ae). `KeyInText.SavedForm` is a knowledge file's text as the hub saves it
+    (`ShapeHeads`, the hub's `KEY_SHAPE_HEADS`) where ICU's boundary holds, in place, so `"ask-"` repeated is read in one
+    pass (the hub's c75f493ae). A signed token's three parts have 8 to 4,096 letters each (the third too: a find ends
+    4,096 letters into a longer run), and a failed try of it leaves out the later starts that fail too: after a first
+    part of at most 4,096 letters the rest of its run, after a longer one all but the run's last 4,099 units (`Finds`),
+    so `" " + "eyJ-"` repeated is read in one pass and `" eyJ" + 5,000 letters + "-eyJ…"` finds the token after the
+    "-". A private key is its header and the first END line that begins at most 20,000 UTF-16 units after it, else the
+    header alone: each start of an END line is found once, and the first after each header by a binary search
+    (`PrivateKeys`), as the hub's `key_private_finds` and FleetCore's walk, in place of a lazy search that read 20,000
+    units after each header. `KeyInText.SavedForm` is a knowledge file's text as the hub saves it
     (line ends as "\n", each other control character as a space), which a knowledge file's check and the parts that he
-    keeps must read; the PC writes no knowledge file yet (it only reads `GET /ui/knowledge`), so nothing calls it, and
-    each guard of the PC reads the raw text. The vectors' `saved` cases hold it equal to FleetCore's. **A known
-    difference that no table covers:** the word characters of a shape's `\b` (`IsWord`: letters, digits, marks) come
-    from each platform's own Unicode data, so a letter of Unicode 16 or 17 that .NET 10's data does not have, or one of
-    Apple's private-use characters that ICU reads as a letter, is no word character here: the PC sees a boundary where
-    the Mac sees none, and holds a key that the Mac lets through. The PC holds more, never less, so it is no leak.
+    keeps must read; the PC writes no knowledge file yet (it only reads `GET /ui/knowledge`), so nothing calls it or
+    `All`, and each guard of the PC reads the raw text. The vectors' `saved` cases hold it equal to FleetCore's, with
+    the parts of the saved form.
   - `ComposerModel.KeyHold`, `AnswerBoxModel.KeyHold` and `ClarifyModel.KeyHold` (`KeyHoldModel`): while the box's
     words hold such a key and he did not keep it (`StoreState.HoldsKey(box, text)`, the boxes `KeyHold.Chat(agent)`,
     `Answer(need)` and `Talk(need)`), draw the hold over the line inside the field's edge, its `Words`, its `Line` and
@@ -500,7 +511,7 @@ renamed or removed without a word to the screens lane.
 var store = new OwnerStore(new StoreSettings { Folder = folder, Keys = keys, ClientLabel = label });
 var page = Screens.FirstPage(store.State);
 var pane = Screens.Pane(store.State, page, DateTimeOffset.UtcNow, ScreenContext.Local);
-store.Changed += (_, change) => dispatcher.TryEnqueue(() =>
+store.Changed += (_, change) => dispatcher.Enqueue(() =>
 {
     var next = Screens.Pane(change.After, page, DateTimeOffset.UtcNow, ScreenContext.Local);
     foreach (var name in RowDiff.Of(pane.Agents, next.Agents, row => row.Key).Changed) rows[name].Show(next.Agents.First(r => r.Name == name));
@@ -1254,6 +1265,62 @@ process at a time.
   of the table of services. And a write waits 15 seconds for its answer, as each write of this client, where the Mac's
   vault client waits 20: a save that the hub did not confirm goes again under the same reference, and each other step
   again with Try again.
+
+## The app's end and its crashes (PC piece E1)
+
+- **The end of the app is no crash.** The UI thread's SynchronizationContext is `ExitSafeContext`
+  (`Founderizer.Windows/Fleet/ExitSafeContext.cs`), which `App`'s constructor installs in place of the dispatcher's own.
+  After the window closes, WinUI ends the window's DispatcherQueue, and an await of the UI thread whose work completes
+  after that (a read of the hub, the live wait, a send, an upload, a picture, a delay of the store) can no longer post
+  its continuation. Once the exit has begun (the window's `Closed`, or the queue's `ShutdownStarting`), the context drops
+  such a continuation; before the exit, a refused one is still a fault. It is the app's one way for this: no await
+  needs a helper or a `ConfigureAwait` of its own. A dropped continuation leaves no part of a file: each file of the
+  store and the libraries is written whole and then moved in place with no await between, and a draft is kept at each
+  key press.
+- **The queue's one wrapper.** Each callback that the app gives the queue, each tick of a queue's timer, the AppWindow's
+  change handler and a composition batch's end go through `UiQueue` (`Fleet/UiQueue.cs`: `Enqueue`, `OnTick`,
+  `OnChanged`, `OnCompleted`), which runs them in `QueueGuard`: after the exit began, a callback does not run; before
+  it, a throw goes to the app's own end below, as does a throw of a continuation of the context (an async void method's
+  exception). WinUI raises no UnhandledException for these, and would end the app with a stowed exception (0xC000027B),
+  event 1000 and a crash report. `WindowRulesTests` holds that no other file calls `TryEnqueue`, adds a `Tick` or a
+  batch's `Completed`, or adds an `AppWindow.Changed`. A window that closed draws nothing more (`MainWindow`'s `closed`,
+  and the updater's).
+- **No crash report leaves the PC.** Each program of the app's own
+  (`Founderizer.App.exe`, the launcher `Founderizer.exe`, the setup `Founderizer-Setup-<version>-<arch>.exe`) takes its
+  file name out of Windows Error Reporting's reports for this user at each start, before any other work, in one body
+  (`CrashReports.First`): the app from its module initializer (`FirstWork` in `App.xaml.cs`, which .NET runs before
+  Main), the launcher and the setup at the start of Main. It is `WerAddExcludedApplication(name, false)`: one value under
+  `HKCU\Software\Microsoft\Windows\Windows Error Reporting\ExcludedApplications`, no administrator, no value of the
+  machine, read back; a failure is one line of update.log and stops nothing. The same work calls
+  `WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP)`, so that a report that WER still makes carries no heap dump, by
+  Windows' rule for the flag (not measured). WER matches by
+  the file name only (`PARITY.md`). A name whose value the start made goes into the install folder's
+  `crash-reports-off`, and the removal takes away only those values. Part 2d measured it on lane 2: with WER's policies
+  lifted, the no-data control was reported and sent with no exclusion, and had no report with it, for an unhandled
+  exception, FailFast and a native fast fail (`PARITY.md`).
+- **No crash text in Windows' event log.** An exception that nothing caught (any thread, WinUI's own
+  `UnhandledException`, the wrapper and the context) is one line of update.log with its types and frames and none of
+  its words (at most 32 K characters: a bound of the line, not of the log, which the launcher trims at its own start),
+  then the last acts (`LastActs.Process`: a part of the app that must clean something before
+  the end adds one act at its start; each runs once, wrapped, off the UI thread, with one bound of 2 seconds for the
+  whole list; none is added yet), then TerminateProcess with exit code 70, also when the line cannot be written: no
+  report, and no event 1026 or 1025. A task's exception that nobody read is a line too, and ends nothing; so is a throw
+  that the context or the wrapper drops after the exit began (no line for a cancel), such as a throw out of the store's
+  dispose, which comes in the window's Closed before any wait; these lines share one cap of 20 lines in a run, and then
+  one line that says that the next are not written. update.log also holds the updater's and the launcher's lines,
+  which carry an exception's message (a path can hold the user's name): nothing sends it, and a later send must not send
+  it whole. **The last acts do not run** for a native crash, a native fast fail, `Environment.FailFast`, a stack overflow
+  or a kill: no handler of the app runs there. No program of the app turns on a crash dump (a .NET dump variable, WER's
+  LocalDumps, a just-in-time debugger): `WindowRulesTests.NoProgramOfTheAppTurnsOnACrashDump` holds it, over the
+  window's, the launcher's, the install's and the libraries' sources. What the PC's own settings can still take is in
+  `PARITY.md`.
+- **The proofs' fault on purpose** (`FOUNDERIZER_FAULT`, proofs' builds only): `pool` throws on a pool thread, `ui` in
+  an async void method of the UI thread, `queue` in a callback that the app gives the queue (through `UiQueue`), `xaml`
+  in a handler of a XAML element's event (the window's root, `Loaded`; WinUI's `UnhandledException`), `dispose` out of
+  the store's dispose at the window's close (a dropped throw's line), with words that the line of update.log must not
+  hold. `FOUNDERIZER_FIRST_CHANCE=1` with `FOUNDERIZER_DEBUG_LOG` writes
+  each exception as it is thrown, with its stack, to the debug log. A release build reads neither: `Proofs.On` is the
+  constant `false` there (`Proofs.cs`), so `Proofs.Variable` gives null and `App`'s debug log is null.
 
 ## Before the first release
 

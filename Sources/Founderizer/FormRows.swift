@@ -32,7 +32,9 @@ enum FormMetrics {
     /// app came to show 19 sizes from 8 to 44 points.
     static let pageTitle = Font.system(size: 26, weight: .medium)
     /// A row's title, a card's title, the head of a page's own sidebar ("Settings", an agent's name), a plan's name.
-    static let title = Font.system(size: 13, weight: .medium)
+    static let title = Font.system(size: titleSize, weight: .medium)
+    /// The size of `title`, where a view needs it as a number: the column of a card's row titles (`FormRowColumn`).
+    static let titleSize: CGFloat = 13
     /// A row's words, a value, a field's words.
     static let text = Font.system(size: 13)
     /// A detail, a footer, a time, a T-number, a table's small words, a count.
@@ -208,6 +210,9 @@ struct FormRow<Control: View>: View {
     private let warning: String?
     private let control: Control
     @Environment(\.stepText) private var stepText
+    /// **Where the values of the card's rows stand** (`formValues`): at each row's right end, after one column of the
+    /// titles, or under each title.
+    @Environment(\.formValues) private var values
 
     @_disfavoredOverload
     init(_ title: String, symbol: String? = nil, detail: String? = nil, warning: String? = nil, @ViewBuilder control: () -> Control) {
@@ -242,7 +247,61 @@ struct FormRow<Control: View>: View {
         // **A control that does not fit beside its title goes under it** (T-17), where a capsule wrapped its words
         // or pushed the card past the window's edge at 960 points. The title and the control have to fit, and the
         // detail needs `FormMetrics.detailRoom` of the room they leave, or its own width where it is shorter; it wraps
-        // in the rest, so a wide window keeps every row as it was.
+        // in the rest, so a wide window keeps every row as it was. The rows of a card whose values start at one place
+        // take one rule for the whole card (`formValues`): after one column of the titles, or each under its title.
+        Group {
+            switch values {
+            case .ends: ends
+            case .column(let column): columns(column)
+            case .under: under
+            }
+        }
+        .font(FormMetrics.onStep(stepText) ?? FormMetrics.text)
+        .padding(.horizontal, FormMetrics.rowInset)
+        .frame(minHeight: lines > 1 ? FormMetrics.twoLineRow : FormMetrics.row)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .contain)
+    }
+
+    /// **The row of a card whose values start after one column of the titles** (`FormValues.column`; the owner, 26
+    /// November 2026, of a key request's card: "on a card, alignment is very important"): the title in the column, then
+    /// the control from there to the row's end, 16 points after the column, and the detail and the warning under the
+    /// control. **The title stands on the first line of its value** (`firstLine`): on a field's middle, and on the first
+    /// line of words that break over lines.
+    private func columns(_ column: CGFloat) -> some View {
+        HStack(alignment: .firstLine, spacing: 0) {
+            leading
+            Text(title).font(titleFont).foregroundStyle(FleetStyle.text).fixedSize()
+                .alignmentGuide(.firstLine) { $0[.firstTextBaseline] - FormRowColumn.capMiddle }
+                .frame(minWidth: column, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                control.alignmentGuide(.firstLine) { min($0[VerticalAlignment.center], $0[.firstTextBaseline] - FormRowColumn.capMiddle) }
+                if lines > 1 { FormNotes(detail: detail, link: link, warning: warning) }
+            }
+            .padding(.leading, 16).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// **The row of a card whose values stand under their titles** (`FormValues.under`): a value that does not fit
+    /// beside the column of the titles, in a narrow card, puts every row of its card this way, so the values still start
+    /// at one place, the row's leading edge: the title, then the control over the row's width, then the detail and the
+    /// warning.
+    private var under: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                leading
+                Text(title).font(titleFont).foregroundStyle(FleetStyle.text)
+            }
+            control.frame(maxWidth: .infinity, alignment: .leading)
+            if lines > 1 { FormNotes(detail: detail, link: link, warning: warning) }
+        }
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The row with its control at its right end, or under its title where it does not fit beside it.
+    private var ends: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .center, spacing: 0) {
                 leading
@@ -266,12 +325,49 @@ struct FormRow<Control: View>: View {
                 Spacer(minLength: 0)
             }
         }
-        .font(FormMetrics.onStep(stepText) ?? FormMetrics.text)
-        .padding(.horizontal, FormMetrics.rowInset)
-        .frame(minHeight: lines > 1 ? FormMetrics.twoLineRow : FormMetrics.row)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .contain)
     }
+}
+
+extension VerticalAlignment {
+    /// The middle of the first line of a row's value, which its title stands on in a row whose values start after one
+    /// column of the titles (`FormRow.columns`): a field's middle, or the middle of the capitals of the first line of
+    /// words; the detail under the control, and the lines of words after the first, do not move the title down.
+    private enum FirstLine: AlignmentID {
+        static func defaultValue(in context: ViewDimensions) -> CGFloat { context[VerticalAlignment.center] }
+    }
+    fileprivate static let firstLine = VerticalAlignment(FirstLine.self)
+}
+
+/// **Where the values of a card's rows stand**: at each row's right end (`ends`, every card but a request's form),
+/// after one column of the titles (`column`, its width), or under each title (`under`). A card sets it on all its rows
+/// at once (`SecretEntryView.requestValues`), so its values start at one place.
+enum FormValues: Equatable {
+    case ends, column(CGFloat), under
+}
+
+extension EnvironmentValues {
+    @Entry var formValues: FormValues = .ends
+}
+
+/// **The column of a card's row titles**, after which the values of its rows start (`FormValues.column`): the widest of
+/// the titles, in a row title's type, 13 points medium on a page and the step's size on a setup step (`stepText`).
+enum FormRowColumn {
+    static func width(of titles: [String], size: CGFloat?) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: size ?? FormMetrics.titleSize, weight: .medium)
+        return titles.map { ($0 as NSString).size(withAttributes: [.font: font]).width.rounded(.up) }.max() ?? 0
+    }
+    /// The width of a value's words in a row: a variable name, monospaced, at a row's 13 points.
+    static func monospaced(_ words: String) -> CGFloat {
+        (words as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: FormMetrics.titleSize, weight: .regular)])
+            .width.rounded(.up)
+    }
+    /// **The least room of a field beside the column** of the titles: with less, a card's values stand under their
+    /// titles. A key or a password is pasted, and 200 points show enough of it; the card's own window gives a field 172
+    /// points at its least width, 340 points.
+    static let fieldLeast: CGFloat = 200
+    /// From a line's baseline to the middle of its capitals, at a row's 13 points: where a title stands on its value's
+    /// first line.
+    static let capMiddle: CGFloat = 4.5
 }
 
 extension FormRow where Control == EmptyView {

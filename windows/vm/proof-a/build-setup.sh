@@ -56,7 +56,8 @@ if [ -f "$build_vm_dir/in-use" ]; then
     held_before=yes
 fi
 started=""
-if ! vm_running_at "$build_vm_dir"; then "$vm_sh" start; started=yes; fi
+# vm.sh start reads that no crash leaves the build VM (../no-reports.ps1); a VM that runs already gets the same read.
+if ! vm_running_at "$build_vm_dir"; then "$vm_sh" start; started=yes; else "$vm_sh" no-reports "run build-setup.sh again"; fi
 "$vm_sh" hold
 finish() {
     local code=$?

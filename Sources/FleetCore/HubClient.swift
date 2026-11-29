@@ -704,6 +704,21 @@ public final class HubClient: Sendable {
         return list
     }
 
+    /// `GET /ui/team/agents/<agent>/move` (owner feature `agent_move_targets`; F1 P7 of the owner's feedback): each
+    /// server, and whether this agent can move there (`MoveTargets`).
+    public func moveTargets(hub: URL, database: String, agent: String) async throws -> MoveTargets {
+        guard agent.range(of: AgentPlacement.namePattern, options: .regularExpression) != nil else {
+            throw HubError.invalidResponse
+        }
+        var parts = URLComponents(url: hub.appendingPathComponent("ui/team/agents/\(agent)/move"),
+                                  resolvingAgainstBaseURL: false)!
+        parts.queryItems = [.init(name: "db", value: database)]
+        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: 262_144)
+        let read = try JSONDecoder().decode(MoveTargets.self, from: data)
+        guard read.db == database, read.agent == agent else { throw HubError.invalidResponse }
+        return read
+    }
+
     /// `POST /ui/servers/join`: a one-time join code for one new server, with the line for that server. The hub gives
     /// the code once and keeps only its SHA-256; a new code cancels the open one. The app keeps the code in the page only.
     /// `name` is the server's name on a hub from before `server_names`; a hub with it names the server by its name in

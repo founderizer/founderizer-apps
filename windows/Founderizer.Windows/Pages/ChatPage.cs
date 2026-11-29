@@ -181,7 +181,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         loadTimer = DispatcherQueue.CreateTimer();
         loadTimer.Interval = TimeSpan.FromSeconds(1);
         loadTimer.IsRepeating = false;
-        loadTimer.Tick += (_, _) => loadLine.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
+        loadTimer.OnTick(() => loadLine.Visibility = loading ? Visibility.Visible : Visibility.Collapsed);
         var chat = new Grid { Children = { thread.Scroll, voidMark, loadPlace, fade, shadow, pill, latest, bar, note, composer } };
         Children.Add(Banded.Wrap(chat, band));
         SetColumn(panel, 1);

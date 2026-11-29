@@ -362,8 +362,8 @@ final class FleetStore {
         // beside it where the agent is an entry of its own (the owner's answers of 22 November 2026).
         didSet {
             AgentNames.shared.read((state?.agents ?? []).map { ($0.name, $0.title) })
-            askCache = nil
             askedByMeCache = nil
+            askCache = nil; subtaskWaitsCache = nil; waitingCache = [:]; workCards = [:]
             openTasksByAgent = Dictionary(grouping: (state?.tasks ?? []).lazy.filter { !$0.isTerminal }, by: \.owner)
             newestReplies = (state?.reports ?? []).reduce(into: [:]) { newest, reply in
                 let agent = reply.chatAgent
@@ -459,6 +459,47 @@ final class FleetStore {
     }
     /// The list of this reading once it was read (`.some(nil)`: this hub keeps none), else nil.
     @ObservationIgnored private var askedByMeCache: AskedByMe??
+    /// **The agents whose open subtasks each task waits for (`HubState.subtaskWaits`), worked out once for each
+    /// reading**: the row of each thing that he asked for and that waits reads it, in the chat (`ChatAskRow`) and in the
+    /// panel's card Asked (`AskedCard`), and each read walked every task of the fleet (3,010 on his) at each draw.
+    var subtaskWaits: [Int: [String]] {
+        // The view that asks reads `state`, so a new reading draws it again.
+        guard let state else { return [:] }
+        if let subtaskWaitsCache { return subtaskWaitsCache }
+        let read = state.subtaskWaits
+        subtaskWaitsCache = read
+        workedOut.subtaskWaits += 1
+        return read
+    }
+    @ObservationIgnored private var subtaskWaitsCache: [Int: [String]]?
+    /// **What each agent's chat waits for, worked out once for each reading and each value of what else it reads**
+    /// (`chatWaiting(for:onItsWay:answers:)`): the chat's line, the rows of his asks and each agent's row of the sidebar
+    /// (`thinks`) read it at each draw, and each read filters every message and reply of the fleet.
+    @ObservationIgnored var waitingCache: [WaitingKey: ChatWaiting?] = [:]
+    struct WaitingKey: Hashable { let agent: String, sending: Bool, fresh: Bool, answers: Bool }
+    /// **The card Work of each agent's panel, made once for each reading** (`WorkCard`; the owner, 26 November 2026, of
+    /// typing while the fleet's readings come in): the panel drew it again at each key that he typed, and each one walks
+    /// every task of the fleet.
+    func workCard(of agent: String) -> WorkCard? {
+        // The view that asks reads `state`, so a new reading draws it again.
+        guard let state else { return nil }
+        if let kept = workCards[agent] { return kept }
+        let card = WorkCard(state, agent: agent, asks: asks)
+        workCards[agent] = card
+        workedOut.workCards += 1
+        return card
+    }
+    @ObservationIgnored private var workCards: [String: WorkCard] = [:]
+    /// How many times each piece of the work of one reading was worked out: a test holds each to one for each reading.
+    struct WorkedOut: Equatable { var subtaskWaits = 0, waiting = 0, workCards = 0 }
+    @ObservationIgnored var workedOut = WorkedOut()
+    /// How many times the window's body ran (`FleetView`): a key of his draws the composer alone (`ComposerScope`), and a
+    /// test holds the window to no draw for his keys.
+    @ObservationIgnored var windowDraws = 0
+    /// How many entries each agent's chat held at its first draw and at its last (`ManagerView`): a test holds the first
+    /// draw of a long chat to its newest rows (`ManagerView.firstRows`) and the later draws to all of them.
+    @ObservationIgnored var chatDraws: [String: (first: Int, last: Int)] = [:]
+    func drewChat(_ agent: String, entries: Int) { chatDraws[agent] = (chatDraws[agent]?.first ?? entries, entries) }
     private(set) var chatTimeline = ChatTimeline()
     /// The page this app opens on when somebody asked for one with
     /// `-openPage settings.<tab> | agent.<name>.<section> | task.<id> | needs | tasks | …`, which is how one screen can

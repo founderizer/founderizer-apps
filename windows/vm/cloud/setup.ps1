@@ -4,9 +4,10 @@
 # Windows' OpenSSH server with that key only and from that address only, and the automatic sign-in of the user "builder"
 # with a new password that is made here and never leaves the machine (an LSA secret, never the registry), and new SSH
 # host keys (the image's are the same on every machine of the image). It also
-# installs the machine's idle rule (idle.ps1, a task of SYSTEM every 10 minutes), keeps the display on with no lock, and
-# keeps Defender's scan out of the build folders. Then Windows restarts, and the desktop session of "builder" starts by
-# itself. No RDP is opened. It prints the SSH host key ("hostkey ...").
+# installs the machine's idle rule (idle.ps1, a task of SYSTEM every 10 minutes), keeps the display on with no lock,
+# keeps Defender's scan out of the build folders, and turns Windows Error Reporting and Windows' diagnostic data off.
+# Then Windows restarts, and the desktop session of "builder" starts by itself. No RDP is opened. It prints the SSH host
+# key ("hostkey ...").
 param([Parameter(Mandatory = $true)][string]$Key64, [Parameter(Mandatory = $true)][string]$From64,
       [Parameter(Mandatory = $true)][string]$Idle64)
 $ErrorActionPreference = 'Stop'
@@ -111,12 +112,27 @@ foreach ($name in 'DefaultPassword', 'AutoLogonCount') { Remove-ItemProperty -Pa
 # Server Manager opens at each sign-in of an administrator on Windows Server: not on this machine's desktop.
 New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\ServerManager' -Name DoNotOpenServerManagerAtLogon -PropertyType DWord -Value 1 -Force | Out-Null
 # Windows' page "Send diagnostic data to Microsoft" covers the whole desktop at each sign-in until somebody answers it
-# (seen on fz-build-1, 23 November 2026): Windows' own policy turns the page off, and the diagnostic data is "Required
-# only", the smaller of the page's two choices.
-foreach ($pair in @(@('HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE', 'DisablePrivacyExperience'),
-                    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry'))) {
-    New-Item -Path $pair[0] -Force | Out-Null
-    New-ItemProperty -Path $pair[0] -Name $pair[1] -PropertyType DWord -Value 1 -Force | Out-Null
+# (seen on fz-build-1, 23 November 2026): Windows' own policy turns the page off. The level of the diagnostic data
+# is set below, with the crash reports.
+New-Item -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Force | Out-Null
+New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Name DisablePrivacyExperience -PropertyType DWord -Value 1 -Force | Out-Null
+# No crash report leaves the machine (README.md, "No crash reports"), so a test host or a test build that crashes sends
+# nothing to Microsoft. From 25 to 28 November 2026 the image's own consent (DefaultConsent 4, "all data", outside the
+# policies) let lane 3 upload the crash reports of the proofs' app. Machine policies of Windows: "Disable Windows Error
+# Reporting" (Disabled 1), the one that stops the reports (measured on lane 1); under it "Configure Default consent" at
+# "Always ask before sending data" (Consent\DefaultConsent 1) with "Ignore custom consent settings"
+# (Consent\DefaultOverrideBehavior 1), which are no second wall (measured: they did not stop an upload); and "Allow
+# diagnostic data" at "Diagnostic data off" (DataCollection\AllowTelemetry 0, which Windows Server takes), for the crash
+# data of Windows' own diagnostic data. And Defender's "Send file samples when further analysis is required" at "Never
+# send" (Spynet\SubmitSamplesConsent 2), so that it uploads no unsigned test build; its cloud protection stays on.
+# cloud.sh reads them at make and at each start (../no-reports.ps1, with the other ways out), and stops there at a
+# fault.
+$wer = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'
+foreach ($set in @(@($wer, 'Disabled', 1), @("$wer\Consent", 'DefaultConsent', 1), @("$wer\Consent", 'DefaultOverrideBehavior', 1),
+                   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry', 0),
+                   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', 'SubmitSamplesConsent', 2))) {
+    if (-not (Test-Path -LiteralPath $set[0])) { New-Item -Path $set[0] -Force | Out-Null }
+    New-ItemProperty -LiteralPath $set[0] -Name $set[1] -PropertyType DWord -Value $set[2] -Force | Out-Null
 }
 # No Remote Desktop: the network security group has no rule for it, and Windows takes no such connection either.
 Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Type DWord -Value 1
@@ -153,4 +169,4 @@ Register-ScheduledTask -TaskName 'fz-cloud-idle' -Action $action -Trigger $every
 
 Set-Content -Path (Join-Path $folder 'done') -Value (Get-Date -Format o)
 & shutdown.exe /r /t 20 /c 'fz-cloud: restart for the automatic sign-in'
-'set up: SSH by key from one address, the automatic sign-in of builder, the idle rule; Windows restarts in 20 seconds'
+'set up: SSH by key from one address, the automatic sign-in of builder, the idle rule, no crash reports; Windows restarts in 20 seconds'

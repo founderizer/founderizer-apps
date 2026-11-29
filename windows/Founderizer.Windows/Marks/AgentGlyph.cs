@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.UI;
 using Windows.UI.ViewManagement;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows.Marks;
 
@@ -56,7 +57,7 @@ public sealed class AgentGlyph : Grid
 
     /// <summary>Windows' animation effects were turned on or off: the motion follows at once.</summary>
     private void AnimationsChanged(UISettings sender, UISettingsAnimationsEnabledChangedEventArgs args) =>
-        DispatcherQueue?.TryEnqueue(Update);
+        DispatcherQueue?.Enqueue(Update);
 
     private void Build()
     {
@@ -175,10 +176,10 @@ public sealed class AgentGlyph : Grid
         var batch = c.CreateScopedBatch(CompositionBatchTypes.Animation);
         visual.StartAnimation(property, tween);
         batch.End();
-        batch.Completed += (_, _) => DispatcherQueue.TryEnqueue(() =>
+        batch.OnCompleted(() => DispatcherQueue.Enqueue(() =>
         {
             if (moving && generation == mine) visual.StartAnimation(property, loop);
-        });
+        }));
     }
 
     /// <summary>Work ends on the glyph at rest, not with a snap: each part goes back from where it shows now to rest,

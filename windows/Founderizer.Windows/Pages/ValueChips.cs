@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows.Pages;
 
@@ -201,7 +202,7 @@ internal sealed class ValueChips : Grid
             if (made is null) return null;
             made.Interval = Copied;
             made.IsRepeating = false;
-            made.Tick += (_, _) => { copied = false; Show(); };
+            made.OnTick(() => { copied = false; Show(); });
             return made;
         }
 

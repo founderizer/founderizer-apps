@@ -6,7 +6,8 @@
 #   2. installs Windows' own OpenSSH server, key only, reachable only from the host; lets no connection to
 #      Tailscale's addresses leave by any card but Tailscale's own; and reaches the host at 10.0.2.2 only on the
 #      ports of its test servers (58440 to 58459);
-#   3. keeps the display and the VM awake, with no lock;
+#   3. keeps the display and the VM awake, with no lock, turns Windows Error Reporting off, keeps Windows'
+#      diagnostic data at its lowest level, and stops DiagTrack;
 #   4. replaces the throwaway password of the answer file with a random one that
 #      never leaves the VM, and makes the user sign in by itself at each start;
 #   5. restarts Windows, so that the next start proves the automatic sign-in.
@@ -121,6 +122,27 @@ try {
     New-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement' -Force | Out-Null
     Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement' `
         -Name ScoobeSystemSettingEnabled -Type DWord -Value 0
+
+    Step 'crash reports'
+    # No crash leaves the VM: the machine policies of the Azure lanes (../cloud/setup.ps1 and ../cloud/README.md, "No
+    # crash reports"): "Disable Windows Error Reporting" (Disabled 1), the one that stops the reports; "Configure
+    # Default consent" at "Always ask before sending data" (Consent\DefaultConsent 1) with "Ignore custom consent
+    # settings" (Consent\DefaultOverrideBehavior 1), which are no second wall; and "Allow diagnostic data" at "Send
+    # required diagnostic data" (DataCollection\AllowTelemetry 1), the lowest level of Windows 11 Pro ("Diagnostic data
+    # off" is for Windows Server, Enterprise and Education only). Required diagnostic data still holds app-crash events,
+    # so DiagTrack (Connected User Experiences and Telemetry) is stopped, and its start is Disabled. Defender's "Send
+    # file samples when further analysis is required" is "Never send" (Spynet\SubmitSamplesConsent 2), so that it
+    # uploads no unsigned test build; its cloud protection stays on. vm.sh reads all of it at create and at each start
+    # (../no-reports.ps1), and stops there at a fault (README.md in the folder above).
+    $wer = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'
+    foreach ($set in @(@($wer, 'Disabled', 1), @("$wer\Consent", 'DefaultConsent', 1), @("$wer\Consent", 'DefaultOverrideBehavior', 1),
+                       @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry', 1),
+                       @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', 'SubmitSamplesConsent', 2))) {
+        if (-not (Test-Path -LiteralPath $set[0])) { New-Item -Path $set[0] -Force | Out-Null }
+        New-ItemProperty -LiteralPath $set[0] -Name $set[1] -PropertyType DWord -Value $set[2] -Force | Out-Null
+    }
+    Set-Service -Name DiagTrack -StartupType Disabled
+    Stop-Service -Name DiagTrack -Force
 
     Step 'password and automatic sign-in'
     Add-Type -TypeDefinition @'

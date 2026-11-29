@@ -1,5 +1,6 @@
 import AppKit
 import FleetCore
+import SwiftUI
 import Testing
 @testable import Founderizer
 
@@ -89,6 +90,234 @@ import Testing
         #expect(abs(step.bubble - step.form) <= 1,
                 "on Needs you, his bubble ends at \(step.bubble), the fields' boxes at \(step.form)")
         #expect(screen.stayedHis)
+    }
+
+    /// **A key card's parts end at one right edge, and its values start at one place** (the owner, 26 November 2026, of
+    /// a key request's card in a chat: "also on a card, alignment is very important and this does not look good at
+    /// all"). The bugs that this catches: the form stops at a width of its own while Copy prompt and the steps run to the
+    /// card's edge, so the card has two right edges; or the variable name stands right-aligned over a Key field of a
+    /// fixed width, so the name and the field start at two places.
+    @Test func aKeyCardsPartsEndAtOneRightEdgeAndItsValuesStartAtOnePlace() async throws {
+        let (seen, screen) = try await ViewHost.onMainLoop { () -> [CGFloat]? in
+            try Self.keyStore([Self.keyNeed(73, env: "EXAMPLE_REPORT_READ_KEY", site: "https://reports.example.com")]) { store in
+                store.destination = .agent("manager")
+                // as wide as his Mac's chat, where the card is wider than a form page's cards
+                let window = ViewHost.window(store, size: NSSize(width: 1500, height: 900))
+                defer { ViewHost.close(window) }
+                ViewHost.turn(20) { Self.element(in: window, { $0.identifier == "secret-password" }) != nil }
+                // the steps under Details, open, as in his picture
+                if let details = Self.element(in: window, { $0.identifier == "need-more-73" }) { Self.press(details) }
+                // Copy prompt's, Save's and the Key field's right edges, then where the variable name and the Key field
+                // start
+                let edges = Self.steady(window) {
+                    guard let prompt = Self.element(in: window, { $0.identifier == "need-prompt-73" }),
+                          let save = Self.element(in: window, { $0.identifier == "secret-save" }),
+                          let name = Self.element(in: window, { $0.identifier == "secret-env" }),
+                          let key = Self.box(of: "secret-password", in: window) else { return nil }
+                    return [Self.frame(of: prompt).maxX, Self.frame(of: save).maxX, key.right, Self.frame(of: name).minX, key.left]
+                }
+                try ViewHost.picture(of: window, as: "key-card.png")
+                return edges
+            }
+        }
+        let edges = try #require(seen, "the chat's card shows Copy prompt, the variable name, the Key field and Save")
+        let (prompt, save, key, name, field) = (edges[0], edges[1], edges[2], edges[3], edges[4])
+        // Copy prompt is the app's icon button (main, 27 November 2026): its circle, `IconMetrics.small` wide, stands in
+        // the middle of its frame, `IconMetrics.side` wide, so the circle ends 3 points before the frame
+        let circle = prompt - (IconMetrics.side - IconMetrics.small) / 2
+        #expect(abs(circle - save) <= 1, "Copy prompt's circle ends at \(circle), Save at \(save)")
+        // the form's card ends where Save ends, and the Key field 16 points inside it, as every row of a card
+        #expect(abs(key + FormMetrics.rowInset - save) <= 1.5, "the Key field ends at \(key), Save at \(save)")
+        #expect(abs(name - field) <= 1, "the variable name starts at \(name), the Key field at \(field)")
+        #expect(screen.stayedHis)
+    }
+
+    /// **A variable name that does not fit beside the column of the titles stands under its title, on one line, and so
+    /// does every value of its card** (the validator's read of 27 November 2026 of the card's own window, 420 points
+    /// wide at first: a long name broke inside the name, with "Variable name" between its two lines). The bugs: the rows
+    /// keep the column in a card too narrow for its widest value, or only the long value's row goes under its title, so
+    /// the card's values start at two places. The card stands as its own window draws it, at that window's width; the
+    /// pictures also show it at the window's least width, 340 points, and a login request with no known site.
+    @Test func aLongVariableNameStandsUnderItsTitleOnOneLineInTheCardsOwnWindow() async throws {
+        let (seen, screen) = try await ViewHost.onMainLoop { () -> [CGFloat]? in
+            try Self.keyStore([Self.keyNeed(75, env: "EXAMPLE_CRM_REPORT_READ_KEY_FOR_ACME_INC", site: "https://crm.example.com"),
+                               Self.loginNeed(77)]) { store in
+                var seen: [CGFloat]?
+                for width in [420, 340] as [CGFloat] {
+                    for need in store.state?.needs ?? [] {
+                        let view = NSHostingView(rootView: NeedRequestCard(store: store, need: need)
+                            .environment(\.glyphTeam, ["manager"])
+                            .frame(width: width).frame(maxHeight: .infinity, alignment: .top)
+                            .background(FleetStyle.surface).preferredColorScheme(.dark))
+                        view.sizingOptions = []
+                        let window = ViewHost.window(showing: view, size: NSSize(width: width, height: 560))
+                        defer { ViewHost.close(window) }
+                        ViewHost.turn(20) { Self.element(in: window, { $0.identifier == "secret-password" }) != nil }
+                        // the variable name's height and where it starts, and where the Key field starts
+                        let read = Self.steady(window) { () -> [CGFloat]? in
+                            guard let key = Self.box(of: "secret-password", in: window) else { return nil }
+                            guard need.id == 75 else { return [key.left] }
+                            guard let name = Self.element(in: window, { $0.identifier == "secret-env" }) else { return nil }
+                            return [Self.frame(of: name).height, Self.frame(of: name).minX, key.left]
+                        }
+                        try ViewHost.picture(of: window, as: "key-card-window-\(Int(width))\(need.id == 77 ? "-login" : "").png")
+                        if width == 420, need.id == 75 { seen = read }
+                    }
+                }
+                return seen
+            }
+        }
+        let read = try #require(seen, "the card shows the variable name and the Key field")
+        #expect(read[0] < 24, "the name stands on one line: \(read[0]) points high")
+        #expect(abs(read[1] - read[2]) <= 1, "the name starts at \(read[1]), the Key field at \(read[2])")
+        #expect(screen.stayedHis)
+    }
+
+    /// **A key request with no site starts its three values at one place in its card, and the request at hand on Needs
+    /// you keeps its rows** (the validator's read of 27 November 2026). The bugs: the column of the titles counts other
+    /// rows than the card draws, so "Service address", the widest title, pushes its field past the others (the rows'
+    /// conditions stood in two places); or the request at hand on Needs you takes the card's column and its fields,
+    /// which stand 260 points wide at each row's end there.
+    @Test func aKeyRequestWithNoSiteStartsItsValuesAtOnePlaceAndKeepsItsRowsOnNeedsYou() async throws {
+        let (seen, screen) = try await ViewHost.onMainLoop { () -> [CGFloat]? in
+            try Self.keyStore([Self.keyNeed(76, env: "EXAMPLE_REPORT_READ_KEY", site: nil)]) { store in
+                store.destination = .agent("manager")
+                let window = ViewHost.window(store, size: NSSize(width: 1500, height: 900))
+                defer { ViewHost.close(window) }
+                ViewHost.turn(20) { Self.element(in: window, { $0.identifier == "secret-url" }) != nil }
+                // in the chat's card: where the variable name, the Key field and the Service address field start
+                let card = Self.steady(window) { () -> [CGFloat]? in
+                    guard let name = Self.element(in: window, { $0.identifier == "secret-env" }),
+                          let key = Self.box(of: "secret-password", in: window),
+                          let address = Self.box(of: "secret-url", in: window) else { return nil }
+                    return [Self.frame(of: name).minX, key.left, address.left]
+                }
+                try ViewHost.picture(of: window, as: "key-card-no-site.png")
+                // on Needs you, the request at hand: the widths of the two fields' boxes
+                store.destination = .needs
+                ViewHost.turn(20) { Self.element(in: window, { $0.identifier == "secret-url" }) != nil }
+                let step = Self.steady(window) { () -> [CGFloat]? in
+                    guard let key = Self.box(of: "secret-password", in: window),
+                          let address = Self.box(of: "secret-url", in: window) else { return nil }
+                    return [key.right - key.left, address.right - address.left]
+                }
+                try ViewHost.picture(of: window, as: "key-request-at-hand-no-site.png")
+                guard let card, let step else { return nil }
+                return card + step
+            }
+        }
+        let read = try #require(seen, "the card and the request at hand show the variable name and the two fields")
+        #expect(abs(read[0] - read[1]) <= 1 && abs(read[2] - read[1]) <= 1,
+                "in the card, the name starts at \(read[0]), the Key field at \(read[1]), the Service address at \(read[2])")
+        #expect(abs(read[3] - 260) <= 1.5 && abs(read[4] - 260) <= 1.5,
+                "on Needs you, the Key field is \(read[3]) points wide and the Service address \(read[4]), as before")
+        #expect(screen.stayedHis)
+    }
+
+    /// **A store of the app on a stand-in hub with these open requests of the manager**, whose central vault answers
+    /// with the key that this Mac pinned, so each key form shows its fields; with the app read as an assistive app reads
+    /// it (`AXEnhancedUserInterface`).
+    @MainActor private static func keyStore<Seen>(_ needs: [[String: Any]], _ body: (FleetStore) throws -> Seen) throws -> Seen {
+        let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        NSApp.accessibilitySetValue(true, forAttribute: enhanced)
+        defer { NSApp.accessibilitySetValue(false, forAttribute: enhanced) }
+        let database = "view-test-\(UUID().uuidString)"
+        let state = try JSONSerialization.data(withJSONObject: [
+            "schema_version": 1, "db": database, "time": Int(Date().timeIntervalSince1970),
+            "agents": [["name": "manager", "role": "manager", "runtime": "claude", "can": [], "placed": true]],
+            "tasks": [], "holds": [], "outcomes": [], "notes": [], "needs": needs, "permissions": [], "messages": [],
+            "reports": [],
+            "ui_features": [SecretEntryView.feature, "secret_grants", CentralVault.feature, "secret_clarify"]] as [String: Any])
+        let hub = try LoopbackHub(state: state)
+        defer { hub.stop() }
+        hub.give(try JSONSerialization.data(withJSONObject: [
+            "db": database, "fleet": Self.fleet, "machines": [], "held": [:],
+            "central": ["ok": true, "recipient": Self.recipient, "fleet": Self.fleet, "pins": [:], "grants": [], "pool": []],
+        ]), at: "/ui/vault")
+        _ = ViewHost.store(try HubState.decode(state))         // the test's own defaults and folder
+        AppDefaults.store.set(hub.address, forKey: "hubAddress")
+        let store = FleetStore()
+        CentralVaultPins.pin(Self.recipient, hub: store.hub, fleet: Self.fleet)
+        Task { await store.refresh() }
+        guard ViewHost.turn(10, until: { store.canWrite }) else {
+            throw ViewHost.Missing(description: "the stand-in hub's reading did not come")
+        }
+        return try body(store)
+    }
+
+    /// An open API key request of the manager for this variable, with its steps behind Details, for a site or none.
+    private static func keyNeed(_ id: Int, env: String, site: String?) -> [String: Any] {
+        var secret: [String: Any] = ["kind": "api_key", "env": env]
+        if let site { secret["site"] = site }
+        return ["id": id, "title": "Enter the API key \(env)", "why": "So the reports app can read the ticket report.",
+                "details": "1. Paste the same value that the report's checks use.\n2. If you no longer have that value, make a "
+                    + "new random one, paste it here, and also replace it where the checks read it, so both places hold the same key.",
+                "todo": "", "raised": Date().timeIntervalSince1970 - 300, "by": "manager", "answered": NSNull(), "kind": "secret",
+                "secret": secret]
+    }
+
+    /// An open login request of the manager with no site: its card asks for the address too.
+    private static func loginNeed(_ id: Int) -> [String: Any] {
+        ["id": id, "title": "Enter a login for the reports app", "why": "The agent reads the ticket report.", "todo": "",
+         "raised": Date().timeIntervalSince1970 - 300, "by": "manager", "answered": NSNull(), "kind": "secret",
+         "secret": ["kind": "login"]]
+    }
+
+    /// What `read` gives once two reads 0.2 s apart agree: a layout that still moves gives nil, after 8 seconds.
+    @MainActor private static func steady(_ window: NSWindow, _ read: () -> [CGFloat]?) -> [CGFloat]? {
+        for _ in 0..<40 {
+            let first = read()
+            ViewHost.turn(0.2)
+            if let first, first == read() { return first }
+        }
+        return nil
+    }
+
+    /// The left and right edges of the box of the field with this identifier, on the screen (`boxSides`).
+    @MainActor private static func box(of identifier: String, in window: NSWindow) -> (left: CGFloat, right: CGFloat)? {
+        element(in: window, { $0.identifier == identifier }).flatMap { boxSides(of: frame(of: $0), in: window) }
+    }
+
+    /// VoiceOver's press, as AppKit makes it for an `AXPress`.
+    @MainActor private static func press(_ element: NSObject) {
+        let press = NSSelectorFromString("accessibilityPerformPress")
+        typealias Press = @convention(c) (AnyObject, Selector) -> Bool
+        _ = unsafeBitCast(element.method(for: press), to: Press.self)(element, press)
+    }
+
+    /// **The left and right edges of a field's box as he sees it**, on the screen, read in the window's picture: on the
+    /// field's middle 13 points, from 24 points left of its frame to 24 points right of it, the columns that stand out of
+    /// the card's ground on 90 % of those lines or more. The box's edge line is straight over 12 of its 28 points; the
+    /// letters of a title or of the field's words are 10 points high at most, and stand out on fewer lines. The left edge
+    /// is the first such column, and the right edge the first one right of the field's middle, so the edge of the card
+    /// that holds the field, 16 points further, never counts.
+    @MainActor private static func boxSides(of field: NSRect, in window: NSWindow) -> (left: CGFloat, right: CGFloat)? {
+        guard let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            return nil
+        }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        let local = view.convert(window.convertFromScreen(field), from: nil)
+        let scale = CGFloat(rep.pixelsWide) / view.bounds.width
+        let middle = (view.isFlipped ? local.midY : view.bounds.height - local.midY) * scale
+        let rows = Int(middle - 6.5 * scale)..<Int(middle + 6.5 * scale)
+        let first = max(0, Int((local.minX - 24) * scale)), end = min(rep.pixelsWide, Int((local.maxX + 24) * scale))
+        guard first < end, rows.lowerBound >= 0, rows.upperBound <= rep.pixelsHigh else { return nil }
+        func light(_ x: Int, _ y: Int) -> CGFloat {
+            guard let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return 0 }
+            return color.redComponent + color.greenComponent + color.blueComponent
+        }
+        guard let darkest = (first..<end).map({ light($0, Int(middle)) }).min() else { return nil }
+        let lines = (first..<end).filter { x in
+            Double(rows.filter { light(x, $0) > darkest + 0.3 }.count) >= 0.9 * Double(rows.count)
+        }
+        let half = Int(local.midX * scale)
+        guard let left = lines.first, let right = lines.first(where: { $0 > half }) else { return nil }
+        @MainActor func back(_ x: Int) -> CGFloat {
+            window.convertToScreen(view.convert(NSRect(x: CGFloat(x) / scale, y: local.midY, width: 0, height: 0), to: nil)).minX
+        }
+        // the right edge line ends at the column after its last lit one
+        let last = lines.drop { $0 < right }.reduce(right) { $1 == $0 + 1 ? $1 : $0 }
+        return (back(left), back(last + 1))
     }
 
     private static let question = "We no longer use this account, it can be removed"

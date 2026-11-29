@@ -42,6 +42,19 @@ struct ManagerView: View {
     @State private var farFromEnd = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var visibleCount = 60
+    /// **The chat's first frame lays out its newest rows only** (Hub core's launch measure, 27 November 2026: the chat
+    /// laid out all of its 60 entries in one stack in its first frame, 852 ms from the launch to that frame on his fleet's
+    /// reading, 521 ms with 15 of them): `firstRows` entries, then `rowsPerTurn` more at each step, a task on the main
+    /// actor that the frame before it starts, a moment after that frame so that a key or a click that came meanwhile
+    /// goes first, until all of `visibleCount` stand (`grow`). While they come, the chat keeps its bottom where it stands
+    /// (`keepsBottom`): what shows does not move, and the rows come in over it. Rows that do not fill the chat's room
+    /// in the first frame, and a chat of no more entries, take all of them at once; Earlier messages and a search's
+    /// match draw the whole at once too. nil: all stand.
+    @State private var growing: Int? = Self.firstRows
+    /// The chat keeps its bottom when its rows grow: while `growing`, and in the update that draws its last rows; from
+    /// the next one on, rows that come keep their place, as before (`defaultScrollAnchor(_:for: .sizeChanges)`).
+    @State private var keepsBottom = true
+    static let firstRows = 15, rowsPerTurn = 15
     /// The newest reply when the chat drew first: a reply after it arrives while he looks, and fades in.
     @State private var shownUpTo: Int?
     /// The waiting line as it showed last, and whether it showed in the frame before this one: a reply that comes
@@ -90,7 +103,30 @@ struct ManagerView: View {
     /// now, as that chat's do. It is a row of the chat, over the row that the chat scrolls to, so the chat opens with
     /// it and keeps it when a reply comes (`threadRows`). A task's thread keeps the same room (`TaskView`).
     static let endRoom: CGFloat = 88
-    private var entries: [ChatEntry] { store.chatTimeline.entries(for: agent, limit: visibleCount) }
+    private var entries: [ChatEntry] {
+        let all = store.chatTimeline.entries(for: agent, limit: visibleCount)
+        guard let growing else { return all }
+        return Array(all.suffix(max(growing, Self.rowsToFill(all))))
+    }
+    /// **How many of the newest entries fill the chat's room, by their words alone**, so the first frame's rows are never
+    /// shorter than the room: an entry takes at least a line for each 120 characters, 20 points a line and 28 points
+    /// to the next one (each entry draws higher: its leading, its footer, a card or a row of an ask), and the room is
+    /// at most the height of the app's highest window. Short entries take more of the first frame's rows; long ones,
+    /// as an agent's replies, take `firstRows`.
+    static func rowsToFill(_ all: [ChatEntry]) -> Int {
+        let room = NSApp.windows.map(\.frame.height).max() ?? 1000
+        var height = 0.0, count = 0
+        for entry in all.reversed() where height < room {
+            let words: String
+            switch entry {
+            case .message(let message): words = message.text
+            case .report(let report): words = report.text
+            }
+            height += Double(max(1, (words.count + 119) / 120)) * 20 + 28
+            count += 1
+        }
+        return count
+    }
     /// His message to this agent on its way, until the reading holds the hub's copy (fix round 3, item 11).
     private var requestOnItsWay: PendingRequest? { store.messageOnItsWay(to: agent, kept: sent) }
     /// His answers to requests of this agent on their way, his words or an option that he pressed, until the reading
@@ -169,15 +205,19 @@ struct ManagerView: View {
     var body: some View {
         // Read once for the rows and for the chat's end, which follows a row that comes.
         let asks = self.asks
+        // What it waits for, read once for its line and the two changes that follow it.
+        let waiting = self.waiting
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Self.entrySpacing - Self.footer) {
                     if store.chatTimeline.count(for: agent) > visibleCount {
-                        Button("Earlier messages", systemImage: "arrow.up") { visibleCount += 60 }
+                        Button("Earlier messages", systemImage: "arrow.up") { growing = nil; keepsBottom = false; visibleCount += 60 }
                             .buttonStyle(.plain).font(ChatStyle.detail).foregroundStyle(FleetStyle.muted)
                             .frame(maxWidth: .infinity).padding(.bottom, 8 + Self.footer)
                     }
-                    let whole = entries.count >= store.chatTimeline.count(for: agent)
+                    let shown = entries
+                    let whole = shown.count >= store.chatTimeline.count(for: agent)
+                    let _ = store.drewChat(agent, entries: shown.count)
                     let held = drawn
                     let needs = mine
                     let places = ChatRequestPlaces.inTime(needs: needs, in: held, whole: whole, answered: .atItsAnswer)
@@ -231,7 +271,8 @@ struct ManagerView: View {
                         case .ask(let id):
                             if let ask = askByID[id] {
                                 // Rows under one reply stand 8 points apart, as the cards of a lane of Tasks.
-                                ChatAskLine(store: store, row: ChatAskRow(ask, agent: agent, state: store.state))
+                                ChatAskLine(store: store, row: ChatAskRow(ask, agent: agent, state: store.state,
+                                                                          subtaskWaits: store.subtaskWaits))
                                     .padding(.bottom, Self.footer - (Self.askFollows(index, in: rows) ? Self.entrySpacing - 8 : 0))
                                     .id(row.id)
                             }
@@ -270,6 +311,19 @@ struct ManagerView: View {
             // No row gets or loses its selectable words while the chat moves (`ChatWordsSelection`).
             .scrollsAsAChat(selection, store: store)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
+            // the rows that come after the first frame come in over what shows, which stays where it stands
+            .defaultScrollAnchor(keepsBottom ? .bottom : nil, for: .sizeChanges)
+            .onAppear { grow() }
+            .onChange(of: growing) { _, now in
+                // the last rows stand: a chat that follows its end stands there (rows that came over a first frame
+                // shorter than its room left it at their top)
+                if now == nil, end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+                grow()
+            }
+            // newest rows that do not fill the room would stand at its top and move down as the rest came: all at once
+            .onScrollGeometryChange(for: Bool.self, of: { $0.contentSize.height <= $0.containerSize.height }) { _, short in
+                if short, growing != nil { growing = nil }
+            }
             // Text that scrolls up fades under the pill instead of running under it (T-20).
             .topFade(56)
             .onAppear { shownUpTo = store.state?.reports.lazy.filter { $0.chatAgent == agent }.map(\.id).max() ?? 0 }
@@ -360,6 +414,7 @@ struct ManagerView: View {
         store.chatFocus = nil
         let all = store.chatTimeline.entries(for: agent, limit: .max)
         guard let from = all.firstIndex(where: { $0.created >= focus.at }) else { return }
+        growing = nil; keepsBottom = false
         visibleCount = max(visibleCount, MessageSearch.drawn(count: all.count, index: from))
         end.followsLatest = false
         // His answer to a request is no row of its own: the card of that request stands in its place.
@@ -378,6 +433,28 @@ struct ManagerView: View {
             // that stands at the chat's end takes nothing from there** (`ChatEnd`; the owner, 14 November 2026): the
             // chat still follows, and Latest does not show over a chat with nothing under it.
             end.followsLatest = false
+        }
+    }
+
+    /// **The next rows after the chat's first frame** (`growing`): `rowsPerTurn` more a moment after the frame that this
+    /// one draws, so that a key or a click that came meanwhile goes first; the frame of those asks for the next ones
+    /// (`onChange(of: growing)`), until all of the chat's entries up to `visibleCount` stand. Then the bottom is let go
+    /// one update later (`keepsBottom`).
+    private func grow() {
+        let all = min(visibleCount, store.chatTimeline.count(for: agent))
+        let fill = growing == nil ? 0 : Self.rowsToFill(store.chatTimeline.entries(for: agent, limit: visibleCount))
+        if let first = growing, max(first, fill) < all {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(8))
+                guard let now = growing else { return }
+                let next = max(now, fill) + Self.rowsPerTurn
+                growing = next >= all ? nil : next
+            }
+        } else if growing != nil {
+            // no more entries than the first frame's: they all stand already
+            growing = nil; keepsBottom = false
+        } else if keepsBottom {
+            Task { @MainActor in keepsBottom = false }
         }
     }
 
@@ -407,7 +484,7 @@ struct ManagerView: View {
     /// and the row under it is a folded card too, so the two stand 8 points apart.
     private func requestCard(_ need: OwnerNeed, ask: Ask?, together: Bool) -> some View {
         NeedRequestCard(store: store, need: need,
-                        ask: ask.map { ChatAskRow($0, agent: agent, state: store.state) })
+                        ask: ask.map { ChatAskRow($0, agent: agent, state: store.state, subtaskWaits: store.subtaskWaits) })
             // the card stands on the chat's page: an answer held here keeps its wait on every page, and the badge's
             // Undo brings him back to this chat (`AnswerHolds.Place`)
             .environment(\.cardOnPage, true)
@@ -454,10 +531,20 @@ extension FleetStore {
     /// message, this Mac's own request on its way (`onItsWay`), and the two things that stop the agent running at all,
     /// its usage limit and its server going quiet.
     /// `answers`: false leaves his answers to requests out (`FleetAgent.chatWaiting`), as the rows of his asks wait.
+    /// **Worked out once for each reading** and each value of what else it reads (`waitingCache`): the chat's line, the
+    /// rows of his asks and each row of the sidebar read it at each draw, and each read filters every message and reply.
     func chatWaiting(for agent: String, onItsWay: Bool, answers: Bool = true) -> ChatWaiting? {
-        guard let state, let entry = state.agents.first(where: { $0.name == agent }) else { return nil }
-        return entry.chatWaiting(in: state, sending: sending && onItsWay, fresh: isFresh,
-                                 until: { fleetComingTime($0, now: state.time) }, answers: answers)
+        // A view that asks reads `state`, `sending` and what `isFresh` reads, so a change of any of them draws it again.
+        guard let state else { return nil }
+        let key = WaitingKey(agent: agent, sending: sending && onItsWay, fresh: isFresh, answers: answers)
+        if let kept = waitingCache[key] { return kept }
+        let waiting = state.agents.first(where: { $0.name == agent }).flatMap { entry in
+            entry.chatWaiting(in: state, sending: key.sending, fresh: key.fresh,
+                              until: { fleetComingTime($0, now: state.time) }, answers: answers)
+        }
+        waitingCache[key] = waiting
+        workedOut.waiting += 1
+        return waiting
     }
 
     /// **Whether an agent works on his newest chat message now**: its chat says "Thinking". Its glyph then moves and

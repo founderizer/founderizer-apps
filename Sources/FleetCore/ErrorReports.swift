@@ -113,30 +113,43 @@ public enum FirstRunReports {
 /// has the other four steps. It goes only in a report that goes anyway, under the switch: in the report with no hub
 /// while the owner's "Send" waits for one, else with the Mac's day after the switch is on, so a page from before the
 /// switch's "on" goes after it. It goes once: a report that our site took ends it (`taken`); a 400 to a report with
-/// it holds it a day (`hold`). **It waits until our site takes it** (`ourSiteTakesIt`). Design:
+/// it holds it a day (`hold`). **Our site takes it** since 28 November 2026 (`ourSiteTakesIt`). Design:
 /// ~/dev/founderizer-plans/smb-x100-audit-2026-11-25/q8-funnel-design.md.
 public enum FunnelPage {
-    /// **Our site takes the block.** False until it does: our site refuses a report with a key that it does not know.
-    /// The website area's change goes live first, with the privacy page's sentences that the owner saw; then this is
-    /// true, in a commit of its own. The default of `ErrorReportsSending`'s `funnel`.
-    public static let ourSiteTakesIt = false
+    /// **Our site takes the block**, since 28 November 2026: founderizer-web 9e30fb0 is live, with the privacy page's
+    /// sentences that the owner gave, and this is true in a commit of its own (the design note's "Dormant until our
+    /// site takes it", step 3). The default of `ErrorReportsSending`'s `funnel`.
+    public static let ourSiteTakesIt = true
     /// The contract's form of a day.
     static let dayPattern = #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#
+    /// **Our site's first day of the funnel** (the contract's "The funnel", `FUNNEL_FIRST_DAY`): our site refuses
+    /// the whole block for an earlier day. Founderizer's code began on 9 October 2026, so such a day comes only from a
+    /// wrong clock: no block is made of it (`ErrorReport.Funnel`), so no report goes for it, and it is never sent.
+    static let firstDay = "2026-10-01"
     static let dayKey = "funnelPageDay"
     static let takenKey = "funnelPageSent"
     /// The end of the wait after our site refused a report with it, in seconds since 1970.
     static let holdKey = "funnelPageHold"
 
-    /// The owner's first press on a card of the page: its day is kept, once.
+    /// The owner's first press on a card of the page: its day is kept, once. A press on a clock that gives a day
+    /// before `firstDay` keeps none. A kept day that makes no block (an earlier build kept it on a wrong clock), or
+    /// that is later than the day after this press's day (a clock that was ahead), gives way: the next press on a
+    /// right clock counts.
     static func reached(at now: Date, in defaults: UserDefaults) {
-        guard defaults.string(forKey: dayKey) == nil, let day = day(of: now) else { return }
+        guard let day = Self.day(of: now), ErrorReport.Funnel(page: day) != nil,
+              let tomorrow = Self.day(of: now + ErrorReportsDay.day) else { return }
+        if let kept = defaults.string(forKey: dayKey), ErrorReport.Funnel(page: kept) != nil, kept <= tomorrow {
+            return
+        }
         defaults.set(day, forKey: dayKey)
     }
 
-    /// **The block that a report carries now**, or nil: no day kept, a report that our site took carried it, or our
-    /// site refused one with it less than a day ago.
+    /// **The block that a report carries now**, or nil: no day kept, a day before `firstDay`, a day later than the
+    /// day after this clock's day (our site refuses a day after its tomorrow: the page waits for the clock, as a
+    /// hub's step does), a report that our site took carried it, or our site refused one with it less than a day ago.
     public static func waiting(now: Date = Date(), in defaults: UserDefaults = AppDefaults.store) -> ErrorReport.Funnel? {
-        guard !defaults.bool(forKey: takenKey), let day = defaults.string(forKey: dayKey) else { return nil }
+        guard !defaults.bool(forKey: takenKey), let day = defaults.string(forKey: dayKey),
+              let tomorrow = Self.day(of: now + ErrorReportsDay.day), day <= tomorrow else { return nil }
         let hold = defaults.object(forKey: holdKey) as? Double
         if let hold = ErrorReportsDay.valid(hold, now: now), now.timeIntervalSince1970 < hold { return nil }
         return ErrorReport.Funnel(page: day)
@@ -317,9 +330,10 @@ public struct ErrorReport: Encodable, Equatable, Sendable {
     public struct Funnel: Encodable, Equatable, Sendable {
         public let page: String
 
-        /// The block, or nil for a day out of the contract's form (`FunnelPage.day`).
+        /// The block, or nil for a day out of the contract's form (`FunnelPage.day`) or before our site's first day
+        /// (`FunnelPage.firstDay`), for which our site would refuse the block.
         public init?(page: String) {
-            guard ErrorReport.matches(page, FunnelPage.dayPattern) else { return nil }
+            guard ErrorReport.matches(page, FunnelPage.dayPattern), page >= FunnelPage.firstDay else { return nil }
             self.page = page
         }
     }
@@ -1729,7 +1743,7 @@ public enum InstallReportState: Equatable, Sendable {
         self.remember = remember
     }
 
-    /// The funnel's first page that a report carries now, or nil (`FunnelPage.waiting`; none until our site takes it).
+    /// The funnel's first page that a report carries now, or nil (`FunnelPage.waiting`; none while `funnel` is false).
     private func page(at now: Date) -> ErrorReport.Funnel? {
         funnel ? FunnelPage.waiting(now: now, in: defaults) : nil
     }

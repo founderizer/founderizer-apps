@@ -371,6 +371,22 @@ import Vision
     static func fieldWords(in window: NSWindow) -> String? {
         (window.firstResponder as? NSTextView)?.string
     }
+
+    /// **A picture of the window as it draws now, for a person's look**, as a PNG file in the folder that
+    /// `FOUNDERIZER_PICTURES` names, and nothing when a run does not name one.
+    static func picture(of window: NSWindow, as name: String) throws {
+        guard let folder = ProcessInfo.processInfo.environment["FOUNDERIZER_PICTURES"] else { return }
+        guard let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            throw Missing(description: "no picture of the window")
+        }
+        view.layoutSubtreeIfNeeded()
+        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw Missing(description: "no PNG of the window")
+        }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+    }
 }
 
 /// The key window of an app that is not in front: AppKit gives the keys to the key window, and an app that is not

@@ -443,8 +443,9 @@ final class MobileClient: Sendable {
     /// went, or the phone does not take it.
     func upload(_ data: Data, name: String, mime: String, requestID: UUID, client: String, hub: URL, key: String?,
                 database: String) async throws -> MessageAttachment {
-        // the store offers Word, Excel and PowerPoint only to a hub with `office_files` (MobileStore.stage)
-        guard MessageAttachment.sendable(mime, office: true) else { throw AttachmentError.type }
+        // the store offers Word, Excel and PowerPoint only to a hub with `office_files`, and a voice note's sound only
+        // to a hub with `voice_notes` (MobileStore.stage)
+        guard MessageAttachment.sendable(mime, office: true) || mime == Self.voiceMime else { throw AttachmentError.type }
         guard !data.isEmpty, data.count <= MessageAttachment.sizeLimit else { throw AttachmentError.tooLarge }
         var request = Self.request("ui/attachments", hub: hub, key: key,
                                    query: [URLQueryItem(name: "db", value: database)], method: "POST")
@@ -471,26 +472,46 @@ final class MobileClient: Sendable {
     }
 
     /// One owner write, with the request's own number, its generation and this phone's client label, as the Mac app
-    /// sends them. The receipt must name the same request, or the phone does not take it as confirmed.
-    func send(_ pending: PendingRequest, key: String?) async throws -> SendReceipt {
+    /// sends them. The receipt must name the same request, or the phone does not take it as confirmed. `spoken`: its
+    /// words came from a voice note, or (false) a correction's words were typed (`VoiceMarks.flag`); nil sends no field.
+    /// `talk`: they are words of a live talk (`VoiceMarks.talks`).
+    func send(_ pending: PendingRequest, key: String?, spoken: Bool? = nil, talk: Bool = false) async throws -> SendReceipt {
         var request = Self.request(pending.route, hub: pending.hub, key: key, method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(pending.client, forHTTPHeaderField: "X-Fleet-Client")
-        request.httpBody = try pending.body()
+        request.httpBody = try Self.body(of: pending, spoken: spoken, talk: talk)
         let (data, _) = try await perform(request)
         let receipt = try JSONDecoder().decode(SendReceipt.self, from: data)
         guard receipt.matches(pending) else { throw MobileError.invalidResponse }
         return receipt
     }
 
+    /// **The body of a write, with `"spoken": true` when its words came from a voice note** (owner feature
+    /// `voice_notes`): the app's claim, which gives no right; the hub tells the agent that a word can be wrong. A
+    /// correction says `false`, so that the hub drops that note for words that he typed. nil: no field, as before.
+    /// **`"talk": true` beside `"spoken": true`** for the words of a live talk to an agent's chat (owner feature
+    /// `voice_talk`): the hub then asks the agent for a reply that reads well aloud. The hub takes it only with spoken
+    /// words and only on a chat message, so no other body carries it.
+    static func body(of pending: PendingRequest, spoken: Bool?, talk: Bool = false) throws -> Data {
+        let body = try pending.body()
+        guard let spoken, var fields = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { return body }
+        fields["spoken"] = spoken
+        if talk, spoken, pending.needID == nil, pending.command == nil { fields["talk"] = true }
+        return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+    }
+
+    /// The type of a voice note's sound, as the hub keeps it: AAC in an MPEG-4 file (`VoiceNote`).
+    static let voiceMime = "audio/mp4"
+
     /// **His message under a card** (Needs clarification, owner feature `need_clarify`) and **a task's Pause from an
-    /// answered card** (`MobileStore.pause(task:)`), the two owner commands of this phone: each goes as the Mac sends it,
+    /// answered card** (`MobileStore.pause(task:)`), or its Pause or Stop after his spoken yes in a talk
+    /// (`MobileStore.talkWrite`), the owner commands of this phone: each goes as the Mac sends it,
     /// and its receipt is a command's, which names the item and carries its talk with his message in it, or names the
     /// task's hold (`ControlReceipt.matches`). An answer's receipt has an event and a time, which a command's has not:
     /// read as one, every message that the hub took would wait as "Not sent", and its Try again too.
     func command(_ pending: PendingRequest, key: String?) async throws -> ControlReceipt {
         switch pending.command {
-        case .needTalk?, .control(_, .pause)?: break
+        case .needTalk?, .control(_, .pause)?, .control(_, .stop)?: break
         default: throw MobileError.invalidResponse
         }
         var request = Self.request(pending.route, hub: pending.hub, key: key, method: "POST")

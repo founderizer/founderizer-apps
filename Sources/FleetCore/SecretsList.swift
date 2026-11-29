@@ -26,6 +26,14 @@ public enum SecretsList {
         agents.filter { entry.grants?[$0] != nil || listed?[reference]?.contains($0) == true }
     }
 
+    /// **Each holder's level of one secret**, for the lines of its sheet (`accessLines`): its grant, and Uses it for an
+    /// agent whose profile lists the reference and that has no grant (the older grant, which its profile changes).
+    public static func levels(of reference: String, _ entry: TeamLogin, listed: [String: [String]]?) -> [String: SecretGrant] {
+        var levels = (entry.grants ?? [:]).compactMapValues(SecretGrant.init(rawValue:))
+        for agent in listed?[reference] ?? [] where levels[agent] == nil { levels[agent] = .use }
+        return levels
+    }
+
     /// The most holders that a row draws as faces and names; past them, "+N".
     public static let named = 3
 

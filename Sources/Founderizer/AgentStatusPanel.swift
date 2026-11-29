@@ -72,7 +72,8 @@ struct AgentStatusPanel: View {
 
     var body: some View {
         let asked = askedCard(agent)
-        let work = store.state.map { WorkCard($0, agent: agent, asks: store.asks) }
+        // made once for each reading (`FleetStore.workCard(of:)`): this body runs again at each draw of the window
+        let work = store.workCard(of: agent)
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let current = store.state?.agents.first(where: { $0.name == agent }) { content(current, asked: asked, work: work) }
@@ -106,7 +107,7 @@ struct AgentStatusPanel: View {
         // A fleet that this Mac has not drawn the card for yet shows nothing that ended.
         return AskedCard(store.asks, agent: agent,
                          after: max(seen["\(state.db)/"] ?? .infinity, seen["\(state.db)/\(agent)"] ?? -.infinity),
-                         state: state)
+                         state: state, subtaskWaits: store.subtaskWaits)
     }
 
     /// He has seen what ended in this agent's card.
@@ -120,7 +121,8 @@ struct AgentStatusPanel: View {
 
     @ViewBuilder private func content(_ agent: FleetAgent, asked: AskedCard, work: WorkCard?) -> some View {
         let state = store.state
-        let open = state?.tasks.filter { $0.owner == agent.name && !$0.isTerminal } ?? []
+        // its open tasks as the sidebar's row has them, grouped once for each reading (`openTasksByAgent`)
+        let open = store.openTasksByAgent[agent.name] ?? []
         let presence = agent.presence(isFresh: store.isFresh, serverTime: time, openTasks: open, holds: state?.holds ?? [],
                                       waits: state?.ownerWaits(of: open) ?? [:], request: state?.ownKeyRequest(of: agent.name),
                                       thinking: store.thinks(agent.name))

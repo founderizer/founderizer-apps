@@ -260,5 +260,17 @@ public sealed class StoreSource : IFleetSource
 
     public Task ReadDeviceAsync() => store.ReadDeviceAsync();
 
-    public ValueTask DisposeAsync() => store.DisposeAsync();
+    public ValueTask DisposeAsync()
+    {
+#if PROOFS
+        // The proofs' fault on purpose at the store's dispose (FOUNDERIZER_FAULT=dispose): the store ends, and a throw comes
+        // out of its dispose in the window's Closed, as a held answer's throw does; the lane reads its line in update.log.
+        if (Proofs.Variable("FOUNDERIZER_FAULT") == "dispose")
+        {
+            _ = store.DisposeAsync();
+            throw new InvalidOperationException("a fault of the proofs at the store's dispose, https://hub.example.test/");
+        }
+#endif
+        return store.DisposeAsync();
+    }
 }

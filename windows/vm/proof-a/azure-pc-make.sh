@@ -10,7 +10,8 @@
 #                                        Azure's run command), a wait for SSH after its restart, and forward
 #   azure-pc-make.sh forward             SSH's forward from 127.0.0.1:52260 on this Mac to the PC's SSH, and the copy
 #                                        "azure" for the other tools (FZ_PROOF_A_COPY=azure): vm.sh run, copy, desktop
-#                                        and picture reach the PC through it, and secret.sh types through its pipe
+#                                        and picture reach the PC through it, and secret.sh types through its pipe. It
+#                                        first reads that no crash leaves the PC (vm.sh no-reports), and stops at a fault
 #   azure-pc-make.sh elevated <since>    the starts with a full administrator's token of the user builder since that
 #                                        time (UTC), from Windows' audit of process creation: the run's record. On this
 #                                        PC an administrator's rise has no question (run 1 on the ARM VM proves it)
@@ -75,6 +76,15 @@ forward() {
     # vm.sh's SSH goes to 127.0.0.1:<port>: the same host key under that name.
     sed -n "s|^[^ ]* |[127.0.0.1]:$port |p" "$proof_files/azure/known_hosts" > "$dir/known_hosts"
     use_copy azure
+    # No crash leaves the PC (../cloud/README.md, "No crash reports"): vm.sh's read of ../no-reports.ps1 stops here at a
+    # fault, before any tool reaches the PC. Then the forward stops too, so the one command that closes the fault goes by
+    # Azure's run command (as SYSTEM: a key in builder's own HKCU stays, and its next read says so). Only a clean read
+    # writes the copy's mark, which vm.sh's desktop, picture and hold need.
+    if ! "$vm_sh" no-reports "run azure-pc-make.sh forward again (the forward is stopped until then)" \
+        "az vm run-command invoke --subscription <the subscription's id> -g $group -n $name --command-id RunPowerShellScript --scripts"; then
+        pkill -f "ssh .*-L 127.0.0.1:$port:127.0.0.1:22 " 2>/dev/null || true
+        proof_die "the forward to $address is stopped: no tool reaches the PC until its read is clean (the line above)"
+    fi
     "$vm_sh" run 'New-Item -ItemType Directory -Force -Path C:\fz\proof-a, C:\fz\setup | Out-Null'
     "$vm_sh" copy "$proof_here/focus.ps1" "$proof_here/watch.ps1" "$proof_here/team-read.ps1" "$proof_here/type-pipe.ps1" \
         "$proof_here/elevation.ps1" "$proof_here/probe.cmd" vm:C:/fz/proof-a/

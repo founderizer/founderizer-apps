@@ -49,6 +49,8 @@ struct ChatPage: View {
     /// those exact words. It belongs to these words of this send, in this mode: an edit of the box, or a correction
     /// that opens or ends, ends it, and the next Send asks again.
     @State private var keyHold: MobileStore.ChatKeyHold?
+    /// **The talk with this agent, while its screen is up** (elements 6 and 7; `TalkSession`).
+    @State private var talk: TalkSession?
 
     private var items: [MobileChatItem] { store.items(for: agent) }
     /// The open requests this agent raised, the oldest first, as the conversation reads.
@@ -325,6 +327,19 @@ struct ChatPage: View {
         .toolbarBackground(Brand.canvas, for: .navigationBar)
         .toolbarBackgroundVisibility(.visible, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
+        // **Talk at the top right** (element 6; the owner's yes of 25 November 2026): a spoken talk with this agent,
+        // on a hub that takes it, on a phone that makes the words, in a chat that takes messages
+        .toolbar {
+            if VoiceNotes.shared.idle, TalkSession.shows(features: store.features, phoneReady: VoiceNote.phoneReady,
+                                                        canChat: store.canChat(with: agent)) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { talk = .make(for: agent, in: store) } label: { Image(systemName: "waveform") }
+                        .accessibilityLabel(Text("Talk"))
+                        .accessibilityIdentifier("talk")
+                }
+            }
+        }
+        .fullScreenCover(item: $talk) { TalkPage(session: $0) }
         .hubBanner(store)
     }
 
@@ -842,16 +857,18 @@ struct ChatPage: View {
     @ViewBuilder private func bubble(_ item: MobileChatItem, fromAgent: Bool, app: String? = nil,
                                      mark: OwnerHand.Runtime? = nil) -> some View {
         let look = fromAgent ? OwnerHand.Look.his : Self.look(of: item, features: store.features)
+        // **His voice note plays in his bubble, under its words** (element 4), and its file row is not drawn as well
+        let (sound, files) = VoiceNote.split(item.attachments, fromAgent: fromAgent)
         let body = VStack(alignment: fromAgent ? .leading : .trailing, spacing: 4) {
             // A message may carry files and no words: then the files are the message, and no empty bubble shows.
-            if !item.text.isEmpty {
+            if !item.text.isEmpty || sound != nil {
                 if fromAgent {
                     ReplyText(text: item.text)
                         .textSelection(.enabled)
                         .foregroundStyle(Color.primary)
                         .multilineTextAlignment(.leading)
                 } else {
-                    ReplyText(text: item.text)
+                    VoiceBubbleWords(text: item.text, sound: sound, store: store)
                         .textSelection(.enabled)
                         .foregroundStyle(Color.primary)
                         .multilineTextAlignment(.leading)
@@ -874,8 +891,8 @@ struct ChatPage: View {
                         }
                 }
             }
-            if !item.attachments.isEmpty {
-                AttachmentGallery(store: store, files: item.attachments,
+            if !files.isEmpty {
+                AttachmentGallery(store: store, files: files,
                                   alignment: fromAgent ? .leading : .trailing)
             }
             if item.replaces != nil {
@@ -958,10 +975,16 @@ struct ChatPage: View {
     /// the time's place under it (`waitingSlot`), as this platform's own chat does; a bubble faded until it is
     /// confirmed takes the words with it, and the words are the part that has to stay readable.
     private func waitingBubble(_ request: PendingRequest) -> some View {
-        VStack(alignment: .trailing, spacing: 4) {
+        // A voice note of the sample fleet: its sound stays on this phone, so this bubble is the one that plays it, as a
+        // sent one does (element 4).
+        let sound = store.sampleSound(of: request)
+        return VStack(alignment: .trailing, spacing: 4) {
             // A 422 empties the text on this phone; then the bubble goes and only the reason stays.
-            if !request.text.isEmpty {
-                Text(verbatim: request.text)
+            if !request.text.isEmpty || sound != nil {
+                Group {
+                    if let sound { VoiceBubbleWords(text: request.text, sound: sound, store: store) }
+                    else { Text(verbatim: request.text) }
+                }
                     .textSelection(.enabled)
                     .foregroundStyle(Color.primary)
                     .multilineTextAlignment(.leading)
@@ -1009,6 +1032,8 @@ struct ChatPage: View {
                 // 8 at the top, and 6 more.
                 AttachmentStrip(store: store, composer: composerKey).padding(.horizontal, 14).padding(.top, 6)
             }
+            // **A recording stands in the place of the row** (element 2): its words, the bin, the time and the stop
+            if let recording = voice.recording(of: composerKey) { VoiceRecordingLine(voice: voice, recording: recording) }
             HStack(alignment: .bottom, spacing: 0) {
                 // The two buttons stop growing at the largest ordinary text size, each with its 44-point touch, so
                 // the field keeps its room: at the largest size they took 153 points and the field read "Mess…".
@@ -1045,10 +1070,20 @@ struct ChatPage: View {
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                 .frame(height: line + 28)
                 .accessibilityIdentifier(isCorrecting ? "send-correction" : agent == "manager" ? "send-goal" : "send-message")
+                // **The microphone in Send's place while the field is empty** (element 1; `VoiceNote.showsInChat`)
+                .overlay {
+                    if showsMic {
+                        VoiceMicButton(fill: look.mid, glyph: Self.arrow(on: look.mid)) {
+                            Task { await voice.start(.chat(agent), into: store) }
+                        }
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    }
+                }
             }
             // **"+" is concentric with the capsule's round end, as Send is** (margins pass, fault 6): its centre stood
             // 28.8 points from the end, Send's 25.
             .padding(.leading, Self.rowStart).padding(.trailing, 7)
+            .voiceHides(voice.recording(of: composerKey) != nil)
             if let note {
                 // **On the left edge of the words that it counts** (margins pass, fault 5): it started 33.6 points to
                 // their left, under "+".
@@ -1081,6 +1116,9 @@ struct ChatPage: View {
             if let keyHold, keyHold.words != words { self.keyHold = nil }
         }
         .onChange(of: store.correcting?.key) { _, _ in keyHold = nil }
+        // a voice note's line goes with his words, and the recording stops, its words kept, when the chat goes
+        .onChange(of: text.wrappedValue) { _, _ in voice.typed(in: composerKey) }
+        .onDisappear { voice.left(composerKey) }
     }
 
     /// His Send, or his Keep it of the words that a Send held back: the store decides once, on the box's words, and
@@ -1099,6 +1137,15 @@ struct ChatPage: View {
 
     /// "+" stands at the start of the field's line, before the words.
     private var showsPlus: Bool { store.supportsAttachments && !isCorrecting }
+    /// The voice notes of the phone: one recording at a time (`VoiceNotes`).
+    private var voice: VoiceNotes { VoiceNotes.shared }
+    /// The microphone stands in Send's place (`VoiceNote.showsInChat`), while no recording runs.
+    private var showsMic: Bool {
+        voice.idle && VoiceNote.showsInChat(features: store.features, phoneReady: VoiceNote.phoneReady,
+                                            words: text.wrappedValue, correcting: isCorrecting,
+                                            canChat: store.canChat(with: agent),
+                                            staged: !store.stagedFiles(for: composerKey).isEmpty)
+    }
     /// From the capsule's left end to the start of its line, where "+" stands (44 points, so its centre is 25 from the
     /// end), and to the words when no "+" stands there.
     private static let rowStart: CGFloat = 3
@@ -1136,6 +1183,8 @@ struct ChatPage: View {
         // His Send held back words that look like a key: Needs you's own line, over a file's failure, which his
         // press did not answer.
         if keyLine != nil { return (String(l10n: "That looks like a key. Never send a key in a message."), true) }
+        // no words heard in a recording, or a permission that he refused (`VoiceNotes`)
+        if let words = voice.note(for: composerKey) { return (words, true) }
         if let words = store.fileError { return (words, true) }
         if store.filesAreWaiting(for: composerKey) {
             return (store.uploading.isEmpty ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),

@@ -336,6 +336,9 @@ struct AsksTests {
                            task(21, "working", owner: "ops", works: true, parent: 20)],
                           messages: [message("sub", asked: "Waits for a subtask")])
         #expect(AskedCard(sub.asks, agent: "lead", after: 0, state: sub).waits.map(\.line) == [HubState.subtaskWords(["ops"])])
+        // the waits that the caller worked out once for the reading are the ones it says (the Mac's store)
+        #expect(AskedCard(sub.asks, agent: "lead", after: 0, state: sub, subtaskWaits: [20: ["web"]]).waits.map(\.line)
+                == [HubState.subtaskWords(["web"])])
         #expect(card.rows[0].request == 7 && card.rows[0].words == "Need 7" && card.rows[0].task == 1)
         #expect(card.rows[1].worker == "dev" && card.rows[1].doing == "Runs the tests" && card.rows[1].task == 2)
         #expect(card.rows[1].line.hasSuffix(" · Runs the tests") && card.rows[1].moves)

@@ -14,10 +14,10 @@ struct FleetView: View {
     /// box's place while the box had the keyboard set a value that was true already, and so took no keyboard.
     @FocusState private var correctionFocused: Bool
     /// **The @ list of the chat's box** (owner feature `agent_tags`; `AgentTags`, `AgentTagList`): the box's selection,
-    /// the lighter row, and the "@" whose list he closed with Esc or ended with a pick, which stays closed for it.
-    @State private var tagCaret: TextSelection?
-    @State private var tagRow = 0
-    @State private var tagClosedAt: Int?
+    /// the lighter row, and the "@" whose list he closed with Esc or ended with a pick, which stays closed for it. In an
+    /// object of its own (`ComposerTag`): the caret moves at each key, and a value of the window's own state that moves
+    /// ran the window's whole body again, wherever it was read (`ComposerScope`).
+    @State private var tag = ComposerTag()
     /// The composers whose key the owner chose to keep in the message: no second question while it is there.
     @State private var keyAllowed: Set<String> = []
     /// The agent whose chat just took the place of its setup: its box takes the keyboard as it shows (the owner, 26
@@ -59,6 +59,7 @@ struct FleetView: View {
     }
 
     var body: some View {
+        let _ = store.windowDraws += 1
         VStack(spacing: 0) {
             if !store.launched && store.state == nil {
                 // The first read of this launch is on its way: the background only, so a fleet's window is never
@@ -100,7 +101,7 @@ struct FleetView: View {
                     // another page it does not show, so it cannot look like a message to another agent.
                     if case .agent(let name) = store.destination, setupAgent == nil, startingAgent == nil, accountAgent == nil {
                         if let editing = store.editingMessage, editing.chatRecipient == name { editMessagePanel(editing) }
-                        else { composer() }
+                        else { ComposerScope { composer() } }
                     }
                 }.frame(minWidth: FleetStyle.pageMinWidth, maxWidth: .infinity)
                 // **A page that comes fades in**, and the panel beside it with it (`marksPageChange`, `pageClear`): this
@@ -936,7 +937,17 @@ struct FleetView: View {
     private func composer() -> some View {
         // **Empty in the frame he sends**, with his bubble (fix round 3, item 11): while the draft is his message on its
         // way the field shows nothing, and what he writes meanwhile is his next draft.
-        let text: Binding<String> = Binding(get: { store.composerText(for: store.chatAgent) }, set: { store.setDraft($0, for: store.chatAgent) })
+        // **The words of the chat that this box draws**: a key that comes before the box draws another chat (a click on
+        // another agent and a key with no draw between them, as a busy Mac gives them) never takes this chat's words
+        // into the other chat's draft; it goes into this chat, or into neither, and his next key after the draw goes
+        // into the chat that opened. Read at each key, the agent was the other chat's, and the field's words went into
+        // its draft. A send waits for the same draw (`drawsOpenChat`).
+        let agent = store.chatAgent
+        let text: Binding<String> = Binding(get: { store.composerText(for: agent) }, set: { store.setDraft($0, for: agent) })
+        // **A send checks the words that it sends**: the paste-a-key guard reads this box's words, and the store sends
+        // the open chat's draft, so a Return or a Send that comes before the box draws the chat that a press opened
+        // sends nothing (the next one, after the draw, checks and sends that chat's words).
+        let drawsOpenChat = { agent == store.chatAgent }      // asked at the press, not at the draw
         let trimmed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let routeAvailable = store.canChat(with: store.chatAgent)
         // Owner feature attachments: the files that the owner picked for this composer.
@@ -950,21 +961,21 @@ struct FleetView: View {
         // the box's own, and a Backspace that ends a tag takes it whole (`afterDelete`).
         let words = text.wrappedValue
         let tags = words.contains("@") ? store.agentTags(except: store.chatAgent) : nil
-        let caret = Self.tagCaret(tagCaret, in: words)
+        let caret = Self.tagCaret(tag.caret, in: words)
         let asked = composerFocused && routeAvailable ? caret.flatMap { tags?.query(in: words, caret: $0) } : nil
-        let tagged = asked.flatMap { $0.at == tagClosedAt ? nil : $0 }
+        let tagged = asked.flatMap { $0.at == tag.closedAt ? nil : $0 }
         let rows = tagged.map { tags?.rows(for: $0.letters) ?? [] } ?? []
-        // the one stop at the two ends: ↓ and ↑ move from it (`tagRow` may stand past an end)
-        let lighter = min(max(tagRow, 0), max(rows.count - 1, 0))
+        // the one stop at the two ends: ↓ and ↑ move from it (`tag.row` may stand past an end)
+        let lighter = min(max(tag.row, 0), max(rows.count - 1, 0))
         let pick: (AgentTags.Row) -> Void = { row in
             guard let tags, let tagged, let caret else { return }
             let edit = tags.pick(row, in: words, at: tagged.at, caret: caret)
-            tagClosedAt = tagged.at
+            tag.closedAt = tagged.at
             text.wrappedValue = edit.text
-            tagCaret = TextSelection(insertionPoint: Self.tagIndex(edit.caret, in: edit.text))
+            tag.caret = TextSelection(insertionPoint: Self.tagIndex(edit.caret, in: edit.text))
         }
         return ComposerCapsule(focus: $composerFocused) {
-            if !rows.isEmpty { AgentTagList(rows: rows, lighter: lighter, hover: { tagRow = $0 }, pick: pick) }
+            if !rows.isEmpty { AgentTagList(rows: rows, lighter: lighter, hover: { tag.row = $0 }, pick: pick) }
             // What the line needs said stands over it, inside the capsule, which grows upward for it: the files
             // that wait, why this chat takes no message, the guard of a pasted key, and what is wrong with the text.
             StagedFilesStrip(store: store, composer: composer)
@@ -987,7 +998,7 @@ struct FleetView: View {
             if store.supportsAttachments { AttachFilesButton(store: store, composer: composer) }
             // The placeholder names the agent it writes to, as the pill over the conversation does (D-6, his yes of
             // 28 October 2026 to keeping "Message Atlas").
-            TextField("Message \(store.chatAgent.agentLabel)", text: text, selection: $tagCaret, axis: .vertical)
+            TextField("Message \(store.chatAgent.agentLabel)", text: text, selection: Bindable(tag).caret, axis: .vertical)
                 .disabled(!routeAvailable)
                 .focused($composerFocused)
                 .task(id: focusChat) {
@@ -1003,7 +1014,7 @@ struct FleetView: View {
                 .onKeyPress(keys: [.return], phases: .down) { press in
                     // Return of an input method's text in the making (Pinyin, Korean, Japanese) is the method's own
                     if press.modifiers.contains(.shift) || Self.composing { return .ignored }
-                    guard canSend else { return .handled }
+                    guard canSend, drawsOpenChat() else { return .handled }
                     sendChat(text.wrappedValue, composer: composer)
                     return .handled
                 }
@@ -1027,11 +1038,11 @@ struct FleetView: View {
                     switch press.key {
                     case .downArrow, .upArrow:
                         guard press.modifiers.isDisjoint(with: [.shift, .control, .option, .command]) else { return .ignored }
-                        tagRow = press.key == .downArrow ? lighter + 1 : lighter - 1
+                        tag.row = press.key == .downArrow ? lighter + 1 : lighter - 1
                     case .return, .tab:
                         guard !press.modifiers.contains(.shift) else { return .ignored }
                         pick(rows[lighter])
-                    case .escape: tagClosedAt = tagged.at
+                    case .escape: tag.closedAt = tagged.at
                     default: return .ignored
                     }
                     return .handled
@@ -1043,24 +1054,24 @@ struct FleetView: View {
                 .onChange(of: text.wrappedValue) { old, now in
                     // the caret after the delete says which of two spaces went (`afterDelete(caret:)`)
                     if composerFocused, now.utf8.count < old.utf8.count,
-                       let edit = tags?.afterDelete(old: old, new: now, caret: Self.tagCaret(tagCaret, in: now)) {
+                       let edit = tags?.afterDelete(old: old, new: now, caret: Self.tagCaret(tag.caret, in: now)) {
                         text.wrappedValue = edit.text
-                        tagCaret = TextSelection(insertionPoint: Self.tagIndex(edit.caret, in: edit.text))
+                        tag.caret = TextSelection(insertionPoint: Self.tagIndex(edit.caret, in: edit.text))
                     }
-                    if let closed = tagClosedAt, Array(now.unicodeScalars).dropFirst(closed).first != "@"
+                    if let closed = tag.closedAt, Array(now.unicodeScalars).dropFirst(closed).first != "@"
                         || now.unicodeScalars.count(where: { $0 == "@" }) > old.unicodeScalars.count(where: { $0 == "@" }) {
-                        tagClosedAt = nil
+                        tag.closedAt = nil
                     }
                 }
                 // the row whose label his letters are, else the first (`AgentTags.start`)
                 .onChange(of: rows.map(\.agent) + [tagged?.letters ?? ""]) {
-                    tagRow = tagged.flatMap { tags?.start(for: $0.letters, in: rows) } ?? 0
+                    tag.row = tagged.flatMap { tags?.start(for: $0.letters, in: rows) } ?? 0
                 }
-                .onChange(of: store.chatAgent) { tagCaret = nil; tagClosedAt = nil; tagRow = 0 }
+                .onChange(of: store.chatAgent) { tag.caret = nil; tag.closedAt = nil; tag.row = 0 }
             // No "Connection required" here (D-2, 28 October 2026): the notice over the page is the one sign of an
             // outage, and Send shows only while it can send.
             SendSlot(shows: canSend) {
-                Button { sendChat(text.wrappedValue, composer: composer) } label: {
+                Button { if drawsOpenChat() { sendChat(text.wrappedValue, composer: composer) } } label: {
                     // A message on its way takes Send away with the words he sent: "Thinking" under his message says
                     // that it went, and Send comes back with the next words.
                     SendMark(agent: store.chatAgent)
@@ -1419,6 +1430,23 @@ struct SendMark: View {
             .frame(width: IconMetrics.side, height: IconMetrics.side)
             .background(tint?.fill ?? FleetStyle.accent, in: Circle())
     }
+}
+
+/// **The state of the chat's box's @ list** (`FleetView.composer()`): the box's selection, the lighter row and the "@"
+/// whose list he closed. Only the composer reads it, so a caret that moves draws the composer and nothing else.
+@Observable @MainActor final class ComposerTag {
+    var caret: TextSelection?
+    var row = 0
+    var closedAt: Int?
+}
+
+/// **A key draws the composer alone** (the owner, 26 November 2026, of typing and switching chats while the fleet's
+/// readings come in): the composer's words and all that it works out from them are read in this view's body, so his
+/// draft is no part of what the window's body reads, and a key no longer draws the sidebar's rows, the chat's panel
+/// and the page beside it again. The composer is the window's own (`FleetView.composer()`), with its state and its focus.
+private struct ComposerScope<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
 }
 
 /// **The chat's composer: one capsule of one line at rest** (the owner's yes of 28 October 2026, D-6, after Grok Bot's

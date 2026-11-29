@@ -1,6 +1,6 @@
-"""Writes KeyJoiners.cs from the `tables` of app/vectors/key-in-text.json, which FleetCore's KeyInTextVectorsTests measures
-on a Mac: the joiners that the key rule holds as written lists, not from .NET's own Unicode data. KeyHoldTests holds the
-two equal. Run from app/windows: python3 Founderizer.Core/make_key_joiners.py"""
+"""Writes KeyTables.cs from the `tables` of app/vectors/key-in-text.json, which FleetCore's KeyInTextVectorsTests measures
+on a Mac: the sets of characters that the key rule holds as written lists, not from .NET's own Unicode data. KeyHoldTests
+holds the two equal. Run from app/windows: python3 Founderizer.Core/make_key_tables.py"""
 import json
 import os
 
@@ -25,7 +25,9 @@ def table(name, ranges, width):
 
 marks = table('AddressMarks', tables['address_marks'], 120)
 skips = table('BoundarySkips', tables['boundary_skips'], 120)
-source = f'''// Written by make_key_joiners.py from app/vectors/key-in-text.json's `tables`: change that file, then run the script.
+word = table('WordCharacters', tables['word'], 120)
+breaks = table('Breaks', tables['breaks'], 120)
+source = f'''// Written by make_key_tables.py from app/vectors/key-in-text.json's `tables`: change that file, then run the script.
 namespace Founderizer.Core;
 
 public static partial class KeyInText
@@ -45,7 +47,24 @@ public static partial class KeyInText
     [
 {skips[3]}
     ];
+
+    /// <summary>**The word characters of a shape's <c>\\b</c>** ({word[1]:,} scalars in {word[2]} ranges): <c>tables.word</c>
+    /// of the shared vectors, the scalars that ICU's <c>\\w</c> matches on the Mac that wrote them, over U+0000 to
+    /// U+10FFFF without the surrogates (<see cref="IsWord"/>).</summary>
+    internal static readonly (int First, int Last)[] WordCharacters =
+    [
+{word[3]}
+    ];
+
+    /// <summary>**Where the word of a run begins: Apple's whitespace and new lines** ({breaks[1]:,} scalars in {breaks[2]}
+    /// ranges): <c>tables.breaks</c> of the shared vectors, <c>CharacterSet.whitespacesAndNewlines</c> on the Mac that
+    /// wrote them (<see cref="IsBreak"/>; half of a pair ends a word too).</summary>
+    internal static readonly (int First, int Last)[] Breaks =
+    [
+{breaks[3]}
+    ];
 }}
 '''
-open(os.path.join(here, 'KeyJoiners.cs'), 'w', encoding='utf-8', newline='\n').write(source)
-print('KeyJoiners.cs:', marks[1], 'address marks in', marks[2], 'ranges;', skips[1], 'boundary skips in', skips[2], 'ranges')
+open(os.path.join(here, 'KeyTables.cs'), 'w', encoding='utf-8', newline='\n').write(source)
+print('KeyTables.cs:', marks[1], 'address marks in', marks[2], 'ranges;', skips[1], 'boundary skips in', skips[2], 'ranges;',
+      word[1], 'word characters in', word[2], 'ranges;', breaks[1], 'breaks in', breaks[2], 'ranges')

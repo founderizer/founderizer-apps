@@ -2455,21 +2455,48 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    /// <summary>**The store's end.** His answers that wait on their cards go first (ReleaseHeld), then each other step;
+    /// each step runs also when one before it throws. The throws come out at the end of this synchronous part, in the
+    /// caller's own step (the window's Closed, while WinUI's queue still runs, so that the throw's line is written): a
+    /// throw that waited for the chats' read came after the queue ended, and its line was lost. The wait for the chats'
+    /// read and the client's end run on the thread pool, and the returned task is theirs.</summary>
+    public ValueTask DisposeAsync()
     {
-        // His answers that wait on their cards go now, before anything of the store ends (ReleaseHeld).
-        ReleaseHeld();
+        var faults = new List<Exception>();
+        void Step(Action step)
+        {
+            try
+            {
+                step();
+            }
+            catch (Exception e)
+            {
+                faults.Add(e);
+            }
+        }
+        Step(ReleaseHeld);
         disposed = true;
-        ageWatch?.Cancel();
-        frontLoop?.Cancel();
-        chatsCancel?.Cancel();
-        StopEvents();
-        EndOutputs(null);
-        StopWatching();
-        lock (pressWaits) foreach (var wait in pressWaits.Values) wait.Cancel.Cancel();
-        lock (answerWaits) foreach (var wait in answerWaits.Values) wait.Cancel.Cancel();
-        if (chatsReading is not null) { try { await chatsReading; } catch (Exception) { } }
-        client.Dispose();
+        Step(() => ageWatch?.Cancel());
+        Step(() => frontLoop?.Cancel());
+        Step(() => chatsCancel?.Cancel());
+        Step(StopEvents);
+        Step(() => EndOutputs(null));
+        Step(StopWatching);
+        Step(() => { lock (pressWaits) foreach (var wait in pressWaits.Values) wait.Cancel.Cancel(); });
+        Step(() => { lock (answerWaits) foreach (var wait in answerWaits.Values) wait.Cancel.Cancel(); });
+        var reading = chatsReading;
+        var rest = Task.Factory.StartNew(async () =>
+        {
+            if (reading is not null)
+            {
+                try { await reading.ConfigureAwait(false); }
+                catch (Exception) { }
+            }
+            client.Dispose();
+        }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).Unwrap();
+        if (faults.Count == 1) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(faults[0]).Throw();
+        if (faults.Count > 1) throw new AggregateException(faults);
+        return new ValueTask(rest);
     }
 }
 

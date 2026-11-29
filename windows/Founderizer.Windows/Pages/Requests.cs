@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI.ViewManagement;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows.Pages;
 
@@ -178,7 +179,7 @@ internal sealed class AnswerParts
         {
             timer.Interval = TimeSpan.FromSeconds(1);
             timer.IsRepeating = false;
-            timer.Tick += (_, _) => DrawSending(true);
+            timer.OnTick(() => DrawSending(true));
         }
 
         // The drawings: "Needs clarification" in the muted grey, 12 on 16 at the leading side of a chat's card, 15 on
@@ -253,7 +254,7 @@ internal sealed class AnswerParts
         {
             // the cursor comes once the field stands, as the key card's field takes it
             var box = clarifyBox.Box;
-            box.DispatcherQueue?.TryEnqueue(() =>
+            box.DispatcherQueue?.Enqueue(() =>
             {
                 box.Focus(FocusState.Programmatic);
                 box.Select(box.Text.Length, 0);
@@ -555,7 +556,7 @@ internal sealed class AnswerMarkView : Grid
                 tagRest = DispatcherQueue.CreateTimer();
                 tagRest.Interval = TagRest;
                 tagRest.IsRepeating = false;
-                tagRest.Tick += (_, _) => OpenTag();
+                tagRest.OnTick(() => OpenTag());
             }
             tagRest.Start();
         };
@@ -756,7 +757,7 @@ internal sealed class AnswerMarkView : Grid
 
     /// <summary>Windows' animation effects were turned on or off: the mark follows at once.</summary>
     private void AnimationsChanged(UISettings sender, UISettingsAnimationsEnabledChangedEventArgs args) =>
-        DispatcherQueue?.TryEnqueue(() => { Rest(); Turn(); });
+        DispatcherQueue?.Enqueue(() => { Rest(); Turn(); });
 
     private void Turn()
     {

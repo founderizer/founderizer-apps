@@ -276,9 +276,35 @@ public sealed partial class OwnerStore
     /// path now, in this call, so one that the store can write now is in the outbox before the store ends, and the next
     /// start has it there. One that cannot go in this run (another write on its way, or a reading that is not current)
     /// goes nowhere, and its request stays open on the hub, as a press that waits for the store does at the app's end.</summary>
-    private void ReleaseHeld()
+    private void ReleaseHeld() => ReleaseEach(State.HeldAnswers.Keys.ToList(), need =>
     {
-        foreach (var need in State.HeldAnswers.Keys.ToList()) Release(need, null);
+        if (ReleaseFault?.Invoke(need) is { } fault) throw fault;
+        Release(need, null);
+    });
+
+    /// <summary>A test's fault in the synchronous path of one held answer at the store's end (the dispose's tests);
+    /// null in the app.</summary>
+    internal Func<long, Exception?>? ReleaseFault { get; set; }
+
+    /// <summary>Each answer goes, also when one before it throws; then the first throw goes on (all of them, when more
+    /// than one threw), and the dispose keeps it for the end of its synchronous part (<see cref="DisposeAsync"/>).</summary>
+    internal static void ReleaseEach(IReadOnlyList<long> needs, Action<long> release)
+    {
+        List<Exception>? faults = null;
+        foreach (var need in needs)
+        {
+            try
+            {
+                release(need);
+            }
+            catch (Exception e)
+            {
+                (faults ??= []).Add(e);
+            }
+        }
+        if (faults is null) return;
+        if (faults.Count == 1) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(faults[0]).Throw();
+        throw new AggregateException(faults);
     }
 
     /// <summary>The press of an answer, on the path that it took before the hold; the ticks and his typed words wait for

@@ -146,6 +146,9 @@ struct SecretProgress: Equatable {
     /// Not file-private, as the fields above are: it holds no value, and a view test sets a row in it as the row's
     /// control does, because the control's list is a window on his screen, which no test opens.
     var draft: SecretFormDraft?
+    /// **The rows of the agents under the lines of a key's sheet are open** (`SecretAccessFold` on the Secrets page's
+    /// card of a secret): its card's own, so a sheet opens with its lines alone and its two builds show one state.
+    var accessOpen = false
 }
 
 /// **The form's choices and words**, which a form keeps in its own state, or in its card's item (`SecretValueKept`):
@@ -266,7 +269,8 @@ struct SecretEntryView: View {
     private var loginField: Binding<LoginSecret> { Binding(get: { login }, set: { login = $0 }) }
     /// The access that each agent gets, by name. An agent that is not in it gets none.
     private var access: [String: SecretGrant] { get { draft.access } nonmutating set { draft.access = newValue } }
-    /// **The rows of the agents are open under the lines of Who can use it** (`accessFold`): what they give is in `access`.
+    /// **The rows of the agents are open under the lines of Who can use it** (`SecretAccessFold`): what they give is in
+    /// `access`.
     private var managing: Bool { get { draft.managing } nonmutating set { draft.managing = newValue } }
     /// The agents whose row the owner set himself in this form. A replace shows each other agent's level of now, and
     /// only a row that he set, or that a request proposes, makes a step (`SecretReplaceAccess`).
@@ -442,8 +446,47 @@ struct SecretEntryView: View {
     /// stands up to the form's width (`body`). His talk over the form takes it in its first frame, so the bubble does not
     /// jump. A request's form has no Kind choice, so its kind is the request's.
     static func width(of need: OwnerNeed, onStep: Bool) -> CGFloat {
+        guard onStep else { return .infinity }          // in its card, the card's width (`inCard`)
         let preset = SecretPreset(need: need)
         return fieldsAlone(preset, kind: preset.kind, onStep: onStep) ? SetupMetrics.field : FormMetrics.formWidth
+    }
+    /// **A request's form in its card takes the card's width** (the owner, 26 November 2026, of a key request's card in
+    /// a chat: "also on a card, alignment is very important and this does not look good at all"): its form and its
+    /// buttons end where the card's words and Copy prompt end. It stood 680 points wide in a wider card, so the card had
+    /// two right edges.
+    private var inCard: Bool { compact && isRequest && !onStep }
+    /// A field of the form: 260 points at the right end of its row, and in a request's card from where the values start
+    /// to the row's end (`requestValues`).
+    private var fieldWidth: CGFloat? { inCard ? nil : 260 }
+    /// **The rows that `rows` draws**, in one place, which the column of a request's titles reads too
+    /// (`requestValues`): an address row for a site that the form does not know (Address for a login, Service address
+    /// for a key, which a new value of a key has not), and a key's Variable name, but on a request for a new value of a
+    /// key that its request names. A request that names its variable shows it as words (`variableIsWords`).
+    private var showsAddressRow: Bool { !knowsSite && (login.kind == .login || preset.replace == nil) }
+    private var showsVariableRow: Bool { login.kind == .apiKey && (!variableIsWords || preset.replace == nil) }
+    private var variableIsWords: Bool { isRequest && !preset.env.isEmpty }
+    /// **Where a request's values stand in its card** (the owner, 26 November 2026, of a key request's card: "also on
+    /// a card, alignment is very important and this does not look good at all"; the variable name stood right-aligned
+    /// over a Key field of 260 points): after one column of its rows' titles, as wide as the widest title that `rows`
+    /// draws (`FormValues.column`), while the widest value fits beside it; else every row of the card under its title
+    /// (`rows`). `width` is the room that the column needs: the row's two insets, the column, its 16 points and the widest
+    /// value, the variable name's words or a field's least room (`FormRowColumn.fieldLeast`). Nil outside a card: Add
+    /// secret and the request at hand on Needs you keep a control at each row's end.
+    private var requestValues: (column: CGFloat, width: CGFloat)? {
+        guard inCard else { return nil }
+        var titles: [String] = []
+        if login.kind == .login {
+            if showsAddressRow { titles.append(String(l10n: "Address")) }
+            titles += [String(l10n: "User name"), String(l10n: "Password")]
+        } else {
+            if showsVariableRow { titles.append(String(l10n: "Variable name")) }
+            titles.append(String(l10n: "Key"))
+            if showsAddressRow { titles.append(String(l10n: "Service address")) }
+        }
+        if noteField { titles.append(String(l10n: "Note")) }
+        let column = FormRowColumn.width(of: titles, size: stepText)
+        let words = showsVariableRow && variableIsWords ? FormRowColumn.monospaced(preset.env) : 0
+        return (column, 2 * FormMetrics.rowInset + column + 16 + max(words, FormRowColumn.fieldLeast))
     }
     /// Save can go: the vault's key is known, and what he typed is a login or a key.
     private var canSave: Bool { !busy && central != nil && login.problem == nil && context != nil }
@@ -528,10 +571,10 @@ struct SecretEntryView: View {
                 if valueLook == .failed { actions }
             } else if onStep { stepActions } else { actions }
         }
-        // **The form's width** (margins row 26): Add secret's cards take the 680 points of every form page's cards, as a
-        // secret request's form does in its card in a chat. It stood 560, 120 points short of the cards beside it.
-        // Under a request at hand it stands in the middle of the step, as its title does.
-        .frame(maxWidth: FormMetrics.formWidth, alignment: onStep ? .center : .leading)
+        // **The form's width** (margins row 26): Add secret's cards take the 680 points of every form page's cards. It
+        // stood 560, 120 points short of the cards beside it. A request's form in its card takes the card's width
+        // (`inCard`). Under a request at hand it stands in the middle of the step, as its title does.
+        .frame(maxWidth: inCard ? .infinity : FormMetrics.formWidth, alignment: onStep ? .center : .leading)
         .task { await start() }
         .task(id: preset.need) { await readFits() }
         // A form that goes ends what its card drew for it: a save that ran on is the reading's to show. The part
@@ -839,7 +882,22 @@ struct SecretEntryView: View {
             .onChange(of: login) { _, _ in centralLogin = nil }
     }
 
-    private var rows: some View {
+    /// The rows of the form; in a request's card, with its values after one column of the titles where the widest value
+    /// fits beside it, and else each under its title (`requestValues`; the validator's read of 27 November 2026: in the
+    /// card's own window, 420 points wide, a long variable name broke inside the name with its title between the lines).
+    @ViewBuilder private var rows: some View {
+        if let values = requestValues {
+            ViewThatFits(in: .horizontal) {
+                rowsCard.environment(\.formValues, .column(values.column))
+                    .frame(idealWidth: values.width, maxWidth: .infinity, alignment: .leading)
+                rowsCard.environment(\.formValues, .under)
+            }
+        } else {
+            rowsCard
+        }
+    }
+
+    private var rowsCard: some View {
         // The page header or the request's card says what this is: the form's card has no heading of its own, and a
         // request's form has no footer either (the owner, 29 October 2026: "the panel should be much more compact").
         FormSection(footer: isRequest ? nil : footer) {
@@ -851,16 +909,16 @@ struct SecretEntryView: View {
                 }
             }
             if login.kind == .login {
-                if !knowsSite {
+                if showsAddressRow {
                     FormRow("Address", detail: String(l10n: "The sign-in page, with https://.")) {
                         TextField(text: loginField.url, prompt: Text(verbatim: "")) { Text("https://") }
-                            .fieldPlaceholder("https://", shows: login.url.isEmpty).fleetField().frame(width: 260).accessibilityIdentifier("secret-url")
+                            .fieldPlaceholder("https://", shows: login.url.isEmpty).fleetField().frame(width: fieldWidth).accessibilityIdentifier("secret-url")
                     }
                 }
                 FormRow("User name") { TextField(text: loginField.username, prompt: Text(verbatim: "")) { Text("User name or email") }
-                    .fieldPlaceholder(String(l10n: "User name or email"), shows: login.username.isEmpty).fleetField().frame(width: 260).accessibilityIdentifier("secret-user") }
+                    .fieldPlaceholder(String(l10n: "User name or email"), shows: login.username.isEmpty).fleetField().frame(width: fieldWidth).accessibilityIdentifier("secret-user") }
                 FormRow("Password") { SecureField(text: loginField.password, prompt: Text(verbatim: "")) { Text("Password") }
-                    .fieldPlaceholder(String(l10n: "Password"), shows: login.password.isEmpty).fleetField().frame(width: 260).accessibilityIdentifier("secret-password") }
+                    .fieldPlaceholder(String(l10n: "Password"), shows: login.password.isEmpty).fleetField().frame(width: fieldWidth).accessibilityIdentifier("secret-password") }
                 // A request asks for the login alone: an authenticator's seed, if a site needs one, goes in on Secrets.
                 if !isRequest {
                     if withSeed {
@@ -876,32 +934,34 @@ struct SecretEntryView: View {
                 }
             } else {
                 // A request for a new value of a key has the Key row and the note alone: its key is the card's title.
-                if isRequest && !preset.env.isEmpty {
-                    if preset.replace == nil {
+                if showsVariableRow {
+                    if variableIsWords {
                         FormRow("Variable name") {
+                            // a name wider than the whole card breaks over lines, never past the card
                             Text(preset.env).font(FormMetrics.text.monospaced()).textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("secret-env")
+                        }
+                    } else {
+                        FormRow("Variable name", detail: String(l10n: "The agent's name for the key, for example OPENAI_API_KEY.")) {
+                            TextField(text: loginField.env, prompt: Text(verbatim: "")) { Text("OPENAI_API_KEY") }
+                                .fieldPlaceholder("OPENAI_API_KEY", shows: login.env.isEmpty).font(FormMetrics.text.monospaced()).fleetField().frame(width: fieldWidth)
                                 .accessibilityIdentifier("secret-env")
                         }
                     }
-                } else {
-                    FormRow("Variable name", detail: String(l10n: "The agent's name for the key, for example OPENAI_API_KEY.")) {
-                        TextField(text: loginField.env, prompt: Text(verbatim: "")) { Text("OPENAI_API_KEY") }
-                            .fieldPlaceholder("OPENAI_API_KEY", shows: login.env.isEmpty).font(FormMetrics.text.monospaced()).fleetField().frame(width: 260)
-                            .accessibilityIdentifier("secret-env")
-                    }
                 }
                 FormRow("Key") { SecureField(text: loginField.password, prompt: Text(verbatim: "")) { Text("Key") }
-                    .fieldPlaceholder(String(l10n: "Key"), shows: login.password.isEmpty).fleetField().frame(width: 260).accessibilityIdentifier("secret-password") }
-                if !knowsSite && preset.replace == nil {
+                    .fieldPlaceholder(String(l10n: "Key"), shows: login.password.isEmpty).fleetField().frame(width: fieldWidth).accessibilityIdentifier("secret-password") }
+                if showsAddressRow {
                     FormRow("Service address", detail: String(l10n: "Optional. With it, an agent can call the service with the key (call_api).")) {
                         TextField(text: loginField.url, prompt: Text(verbatim: "")) { Text("https://api.example.com") }
-                            .fieldPlaceholder("https://api.example.com", shows: login.url.isEmpty).fleetField().frame(width: 260).accessibilityIdentifier("secret-url")
+                            .fieldPlaceholder("https://api.example.com", shows: login.url.isEmpty).fleetField().frame(width: fieldWidth).accessibilityIdentifier("secret-url")
                     }
                 }
             }
             if noteField {
                 FormRow("Note") { TextField(text: noteWordsField, prompt: Text(verbatim: "")) { Text("Note") }
-                    .fieldPlaceholder(String(l10n: "Note"), shows: secretNote.isEmpty).fleetField().frame(width: 260).accessibilityIdentifier("secret-note")
+                    .fieldPlaceholder(String(l10n: "Note"), shows: secretNote.isEmpty).fleetField().frame(width: fieldWidth).accessibilityIdentifier("secret-note")
                     .help(secretNote).onChange(of: secretNote) { old, now in noteChanged(old, now) } }
             }
             waitRow
@@ -925,95 +985,18 @@ struct SecretEntryView: View {
     /// access does not need to show at all", and of Add secret, "well if it's the same idea, then it should also apply";
     /// then 23 November 2026, of the link Manage under the lines: "instead of Manage, just show a caret at the end of the
     /// Reads it row and expand the list, and then let it collapse again,so we can remove the Manage button", and his
-    /// "Yes, as drawn" to its pictures): a line for each level that has agents, Uses it and then Reads it, with their
-    /// faces (`SecretsList.accessLines`), and a caret at the end of the last line. The lines are one press (`accessFold`)
-    /// that opens the row of each agent with its control under them, and a second press closes the rows. The lines stay
-    /// at the top while the rows are open, and draw again as he changes a row. **A press changes no access**: the lines
-    /// and the rows draw from `access`, and Save gives `access`, open or closed. The section has no footer.
+    /// "Yes, as drawn" to its pictures): the lines of each level that has agents, with their faces and the caret
+    /// (`SecretAccessFold`), and under them, while a press has opened them, the row of each agent with its control
+    /// (`accessRow`). **A press changes no access**: the lines and the rows draw from `access`, and Save gives `access`,
+    /// open or closed. The section has no footer.
     private var accessChoice: some View {
         FormSection(compact ? nil : String(l10n: "Who can use it")) {
-            accessFold
+            SecretAccessFold(lines: SecretsList.accessLines(access, holders: holders, login: login.kind == .login),
+                             open: Binding(get: { managing }, set: { managing = $0 }))
             if managing {
                 ForEach(holders, id: \.self) { agent in accessRow(agent) }
             }
         }
-    }
-
-    /// **The lines of Who can use it, as one press** (`CardFoldStyle`: the hand and a light fill under the pointer, over
-    /// the whole width), with a hairline between two lines, as between two rows. A new key has no agent with access: one
-    /// muted line "No agent" holds the caret. VoiceOver reads one button: each level with its agents' names, whether the
-    /// rows are open, and while they are closed the words that the pointer shows.
-    private var accessFold: some View {
-        let lines = SecretsList.accessLines(access, holders: holders, login: login.kind == .login)
-        let words = lines.map { String(l10n: "\(Self.word($0.level)): \($0.agents.map(\.agentLabel).joined(separator: ", "))") }
-        let press = { managing.toggle() }
-        return Button(action: press) {
-            VStack(alignment: .leading, spacing: 0) {
-                if lines.isEmpty { noAgentLine }
-                ForEach(lines, id: \.level) { line in
-                    if line != lines.first { Rule().padding(.horizontal, FormMetrics.rowInset) }
-                    accessLine(line, caret: line == lines.last)
-                }
-            }
-        }
-        .buttonStyle(CardFoldStyle(fill: managing ? .top : .whole))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(lines.isEmpty ? String(l10n: "No agent") : words.joined(separator: "; "))
-        .accessibilityValue(managing ? String(localized: "Open (a state)", defaultValue: "Open", bundle: Localized.bundle,
-                                              locale: Localized.digits) : String(l10n: "Closed"))
-        .accessibilityAddTraits(.isButton)
-        // The element stands for the button, so it has the button's press (`ActivityCard`).
-        .accessibilityAction(.default, press)
-        // No hover words on the press itself: on macOS an outer hover wins over an inner one, also an empty one, so it
-        // would hide each face's own name. The words stand on the level's mark and word, on "No agent" and on the caret
-        // (`foldHint`), and VoiceOver hears them as the hint.
-        .accessibilityHint(foldHint)
-        .accessibilityIdentifier("secret-access-fold")
-    }
-
-    /// The words of a press that opens the rows, on the parts of the lines that are no face: shown only while the rows
-    /// are closed.
-    private var foldHint: Text { managing ? Text(verbatim: "") : Text("Show each agent with its access") }
-
-    private static func word(_ level: SecretGrant) -> String { level == .read ? String(l10n: "Reads it") : String(l10n: "Uses it") }
-
-    /// **One level of Who can use it**: the level's mark and word as its control shows them, then the faces of its
-    /// agents, which overlap, each with its name under the pointer, and "+N" past `SecretsList.lineFaces`, with the names
-    /// that it stands for under the pointer, so a line never grows past the 340 points of a card's own window. The
-    /// level's word begins where an open row's name begins (50 points in, `RowMark`). The last line has the caret at its
-    /// end.
-    private func accessLine(_ line: SecretsList.AccessLine, caret: Bool) -> some View {
-        let (shown, rest) = SecretsList.lineFaces(line.agents)
-        return HStack(spacing: 10) {
-            HStack(spacing: 0) {
-                RowMark {
-                    Image(systemName: line.level == .read ? "eye" : "lock").font(IconMetrics.symbol(12)).foregroundStyle(FleetStyle.muted)
-                }
-                Text(Self.word(line.level)).font(FormMetrics.title).foregroundStyle(FleetStyle.text).lineLimit(1).fixedSize()
-            }
-            .help(foldHint)
-            HolderFaces(names: shown, named: true)
-            if !rest.isEmpty {
-                Text(verbatim: String(l10n: "+\(rest.count)")).font(FormMetrics.detail).foregroundStyle(FleetStyle.muted).monospacedDigit()
-                    .lineLimit(1).fixedSize()
-                    .help(rest.map(\.agentLabel).joined(separator: ", "))
-            }
-            Spacer(minLength: 0)
-            if caret { FoldChevron(opens: !managing).help(foldHint) }
-        }
-        .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 8).frame(minHeight: 40)
-    }
-
-    /// No agent has access: one muted line in the place of the levels' lines, with its words where theirs begin.
-    private var noAgentLine: some View {
-        HStack(spacing: 10) {
-            Text("No agent").font(FormMetrics.title).foregroundStyle(FleetStyle.muted).lineLimit(1).fixedSize()
-                .help(foldHint)
-                .padding(.leading, FormMetrics.markColumn + FormMetrics.markGap)
-            Spacer(minLength: 0)
-            FoldChevron(opens: !managing).help(foldHint)
-        }
-        .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 8).frame(minHeight: 40)
     }
 
     private func accessRow(_ agent: String) -> some View {
@@ -1519,6 +1502,94 @@ extension SecretEntryView {
         _ = try await SecretsClient().add(hub: hub, database: database, client: installation, login: reference, title: title,
                                           kind: kind, variable: variable, address: address,
                                           fingerprints: SecretFingerprint.of(value, salts: salts))
+    }
+}
+
+/// **The lines of Who can use it, as one press** (the owner, 21 November 2026: "do not show all agents, show the agent
+/// icons ... for every group of agents with the same access level", "No, no access does not need to show at all";
+/// 23 November 2026, the caret at the end of the last line, and his "Yes, as drawn"): a line for each level that has
+/// agents, Uses it and then Reads it, with their faces (`SecretsList.accessLines`), and a caret at the end of the last
+/// line. A press opens the rows of the agents (`open`), which its place draws under the lines, and a second press
+/// closes them; the lines stay at the top while the rows are open. `CardFoldStyle`: the hand and a light fill under the
+/// pointer, over the whole width, with a hairline between two lines, as between two rows. A secret that no agent has:
+/// one muted line "No agent" holds the caret. VoiceOver reads one button: each level with its agents' names, whether
+/// the rows are open, and while they are closed the words that the pointer shows. **Add secret, a key request's form
+/// and the Secrets page's sheet of a key draw it** (the owner, 26 November 2026, of that sheet with a row for each of
+/// fifteen agents and a footer: "this huge UI is not acceptable in any case").
+struct SecretAccessFold: View {
+    let lines: [SecretsList.AccessLine]
+    @Binding var open: Bool
+
+    var body: some View {
+        let words = lines.map { String(l10n: "\(Self.word($0.level)): \($0.agents.map(\.agentLabel).joined(separator: ", "))") }
+        let press = { open.toggle() }
+        return Button(action: press) {
+            VStack(alignment: .leading, spacing: 0) {
+                if lines.isEmpty { noAgentLine }
+                ForEach(lines, id: \.level) { line in
+                    if line != lines.first { Rule().padding(.horizontal, FormMetrics.rowInset) }
+                    accessLine(line, caret: line == lines.last)
+                }
+            }
+        }
+        .buttonStyle(CardFoldStyle(fill: open ? .top : .whole))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(lines.isEmpty ? String(l10n: "No agent") : words.joined(separator: "; "))
+        .accessibilityValue(open ? String(localized: "Open (a state)", defaultValue: "Open", bundle: Localized.bundle,
+                                          locale: Localized.digits) : String(l10n: "Closed"))
+        .accessibilityAddTraits(.isButton)
+        // The element stands for the button, so it has the button's press (`ActivityCard`).
+        .accessibilityAction(.default, press)
+        // No hover words on the press itself: on macOS an outer hover wins over an inner one, also an empty one, so it
+        // would hide each face's own name. The words stand on the level's mark and word, on "No agent" and on the caret
+        // (`foldHint`), and VoiceOver hears them as the hint.
+        .accessibilityHint(foldHint)
+        .accessibilityIdentifier("secret-access-fold")
+    }
+
+    /// The words of a press that opens the rows, on the parts of the lines that are no face: shown only while the rows
+    /// are closed.
+    private var foldHint: Text { open ? Text(verbatim: "") : Text("Show each agent with its access") }
+
+    private static func word(_ level: SecretGrant) -> String { level == .read ? String(l10n: "Reads it") : String(l10n: "Uses it") }
+
+    /// **One level of Who can use it**: the level's mark and word as its control shows them, then the faces of its
+    /// agents, which overlap, each with its name under the pointer, and "+N" past `SecretsList.lineFaces`, with the names
+    /// that it stands for under the pointer, so a line never grows past the 340 points of a card's own window. The
+    /// level's word begins where an open row's name begins (50 points in, `RowMark`). The last line has the caret at its
+    /// end.
+    private func accessLine(_ line: SecretsList.AccessLine, caret: Bool) -> some View {
+        let (shown, rest) = SecretsList.lineFaces(line.agents)
+        return HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                RowMark {
+                    Image(systemName: line.level == .read ? "eye" : "lock").font(IconMetrics.symbol(12)).foregroundStyle(FleetStyle.muted)
+                }
+                Text(Self.word(line.level)).font(FormMetrics.title).foregroundStyle(FleetStyle.text).lineLimit(1).fixedSize()
+            }
+            .help(foldHint)
+            HolderFaces(names: shown, named: true)
+            if !rest.isEmpty {
+                Text(verbatim: String(l10n: "+\(rest.count)")).font(FormMetrics.detail).foregroundStyle(FleetStyle.muted).monospacedDigit()
+                    .lineLimit(1).fixedSize()
+                    .help(rest.map(\.agentLabel).joined(separator: ", "))
+            }
+            Spacer(minLength: 0)
+            if caret { FoldChevron(opens: !open).help(foldHint) }
+        }
+        .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 8).frame(minHeight: 40)
+    }
+
+    /// No agent has access: one muted line in the place of the levels' lines, with its words where theirs begin.
+    private var noAgentLine: some View {
+        HStack(spacing: 10) {
+            Text("No agent").font(FormMetrics.title).foregroundStyle(FleetStyle.muted).lineLimit(1).fixedSize()
+                .help(foldHint)
+                .padding(.leading, FormMetrics.markColumn + FormMetrics.markGap)
+            Spacer(minLength: 0)
+            FoldChevron(opens: !open).help(foldHint)
+        }
+        .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 8).frame(minHeight: 40)
     }
 }
 

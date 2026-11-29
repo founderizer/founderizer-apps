@@ -17,6 +17,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Windows.UI;
 using Windows.UI.ViewManagement;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows.Pages.Agents.Setup;
 
@@ -128,7 +129,7 @@ internal sealed class ManagerSetupPage : Grid
             e.Handled = true;
         };
         KeyboardAccelerators.Add(escape);
-        settings.AnimationsEnabledChanged += (_, _) => queue.TryEnqueue(() => { drawn = null; Show(); });
+        settings.AnimationsEnabledChanged += (_, _) => queue.Enqueue(() => { drawn = null; Show(); });
         Loaded += (_, _) => Open();
         Unloaded += (_, _) => Close();
     }
@@ -166,7 +167,7 @@ internal sealed class ManagerSetupPage : Grid
             holdTimer = queue.CreateTimer();
             holdTimer.Interval = TimeSpan.FromSeconds(1);
             holdTimer.IsRepeating = false;
-            holdTimer.Tick += (_, _) => { held = true; Show(); };
+            holdTimer.OnTick(() => { held = true; Show(); });
             holdTimer.Start();
         }
         Show();
@@ -184,7 +185,7 @@ internal sealed class ManagerSetupPage : Grid
         bar?.Rest();
     }
 
-    private void Changed(object? sender, ManagerSetupView view) => queue.TryEnqueue(() =>
+    private void Changed(object? sender, ManagerSetupView view) => queue.Enqueue(() =>
     {
         Show();
         changed();
@@ -461,7 +462,7 @@ internal sealed class CodeBox : Grid
         back = DispatcherQueue.GetForCurrentThread().CreateTimer();
         back.Interval = TimeSpan.FromSeconds(2);
         back.IsRepeating = false;
-        back.Tick += (_, _) => Say(SetupViewWords.Copy);
+        back.OnTick(() => Say(SetupViewWords.Copy));
         // A second press says Copied again for its own two seconds.
         copy.Click += (_, _) =>
         {

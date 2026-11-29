@@ -332,6 +332,11 @@ struct ChatAsksTests {
         // A task whose subtasks are open waits for their agents, as the board says it.
         let subtasks = try row(state, "b")
         #expect(subtasks.line == HubState.subtaskWords(["ops"]) && subtasks.tint == .quiet)
+        // **The waits that the caller worked out once for the reading are the ones it says** (the Mac's store, once for
+        // each reading), the same as its own: a row that worked them out again at each draw walked every task.
+        let ask = try #require(state.asks.first { $0.id == "b" })
+        #expect(ChatAskRow(ask, agent: "dev", state: state, subtaskWaits: state.subtaskWaits) == subtasks)
+        #expect(ChatAskRow(ask, agent: "dev", state: state, subtaskWaits: [2: ["web"]]).line == HubState.subtaskWords(["web"]))
     }
 
     @Test func aRowThatWaitsForHimSaysSo() throws {

@@ -113,3 +113,25 @@ service. No sign-in service, no payment processor, no analytics, no ads.
 
 Also: the app creates no account (5.1.1(v)). The plain-HTTP exception is for the owner's hub, at an address that the
 build cannot know.
+
+Microphone and speech recognition: in a chat, and in the answer box of a request, a microphone stands in the place of
+Send while the field is empty, and a tap records a voice note, with a red dot and the time on screen while it records.
+The phone makes the words itself, with Apple's on-device speech recognition; they stand in the field until the user
+presses Send, and the sound goes with the message only to the owner's own hub, never to us or to another service. The
+microphone's permission line says the one rule: never say a password or a key. To see it on iOS 26 or later: tap See a
+sample fleet, open a chat, press the microphone, speak and press the red square. The words appear in the field, the
+sound over it. Press Send: the message shows, with a play line that plays the sound, and "Not sent: This is a sample.",
+as every write there. No file leaves the phone. If the first press says "This iPhone cannot make the words", iOS is
+getting Apple's speech model: press again a little later.
+
+Talk and background audio: a button at the top right of each chat opens a full-screen talk with that agent. The phone
+listens, and when the user stops speaking it sends the words into the chat as a message; it waits for the agent's reply
+with a soft sound and reads the reply aloud with Apple's voice. An answer to a request, new work and a stop of a task are
+read back and go only after a spoken yes or a press of Yes. The talk goes on while the screen is locked, which is why the
+app declares the audio background mode, for at most ten minutes, and there it answers no request and stops no task; it
+ends with End, after a minute of silence, when the hub stops answering, or when a call comes while the screen is locked. To
+try it: tap See a sample fleet, open a chat, tap the button at the top right, and speak (for example "What needs me?" or
+"Is the sale ready?"); the reply is read aloud; tap End. The sample answers inside the app and sends nothing. Talk needs
+iOS 26. At the first press the phone may not hold Apple's speech model for the language yet: it starts its download,
+the talk says that this iPhone cannot make the words, and a later press works. The talk's microphone and speech
+recognition are used only while it runs, and so is the background audio.

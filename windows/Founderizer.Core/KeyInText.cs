@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -19,105 +18,210 @@ namespace Founderizer.Core;
 /// Swift rule writes, hold the two equal.</summary>
 public static partial class KeyInText
 {
-    /// <summary>The keys with a shape of their own, as FleetCore's KeyInText.swift writes them, literal for literal (a test
-    /// compares the two files). A private key matches from its first line to its last.</summary>
+    /// <summary>The keys with a shape of their own that a plain search of their pattern finds, as FleetCore's
+    /// KeyInText.swift writes them, literal for literal (a test compares the two files). A private key
+    /// (<see cref="PrivateKeys"/>) and a signed token (<see cref="TokenPattern"/>) have a walk of their own;
+    /// <see cref="ShapeFinds"/> reads all of them in one order. No part is written <c>[set]{n,}</c>: ICU's backtrack
+    /// stack overflowed on it at some 350,000 to 600,000 letters, and the Mac then found no key of that shape in the whole
+    /// text; <c>[set]{n}[set]*</c> matches the same letters in the same order of tries. .NET has no such stack, so here
+    /// the form only keeps the literals the Mac's.</summary>
     internal static readonly string[] ShapePatterns =
     {
-        @"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]{0,20000}?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?",
-        @"\bsk-(?:ant-[a-z0-9]+-|proj-|svcacct-|admin-|or-v1-)?[A-Za-z0-9_-]{20,}",      // Anthropic, OpenAI, OpenRouter
-        @"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}", @"\bwhsec_[A-Za-z0-9]{20,}",          // Stripe
-        @"\bgh[pousr]_[A-Za-z0-9]{30,}", @"\bgithub_pat_[A-Za-z0-9_]{40,}", @"\bglpat-[A-Za-z0-9_-]{20,}",
-        @"\bxox[abposr]-[A-Za-z0-9-]{10,}", @"\bxapp-[A-Za-z0-9-]{10,}",                     // Slack
-        @"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", @"\bAIza[0-9A-Za-z_-]{35}",                          // AWS, Google
-        @"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",                                       // SendGrid
-        @"\b(?:hf|gsk|r8|npm|xai|pplx|tvly|lin_api|shpat|shpss|dop_v1)_[A-Za-z0-9_-]{20,}",
-        @"\b(?:xai|pplx)-[A-Za-z0-9]{30,}",
-        @"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",                    // a signed token
+        // Anthropic, OpenAI, OpenRouter
+        @"\bsk-(?:ant-[a-z0-9]+-|proj-|svcacct-|admin-|or-v1-)?[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*",
+        // Stripe
+        @"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16}[A-Za-z0-9]*",
+        @"\bwhsec_[A-Za-z0-9]{20}[A-Za-z0-9]*",
+        // GitHub, GitLab
+        @"\bgh[pousr]_[A-Za-z0-9]{30}[A-Za-z0-9]*",
+        @"\bgithub_pat_[A-Za-z0-9_]{40}[A-Za-z0-9_]*",
+        @"\bglpat-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*",
+        // Slack
+        @"\bxox[abposr]-[A-Za-z0-9-]{10}[A-Za-z0-9-]*",
+        @"\bxapp-[A-Za-z0-9-]{10}[A-Za-z0-9-]*",
+        // AWS, Google
+        @"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        @"\bAIza[0-9A-Za-z_-]{35}",
+        // SendGrid
+        @"\bSG\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*",
+        // Hugging Face, Groq, Replicate, npm, xAI, Perplexity, Tavily, Linear, Shopify, DigitalOcean
+        @"\b(?:hf|gsk|r8|npm|xai|pplx|tvly|lin_api|shpat|shpss|dop_v1)_[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*",
+        @"\b(?:xai|pplx)-[A-Za-z0-9]{30}[A-Za-z0-9]*",
     };
+
+    /// <summary>**A private key: its header, then its END line**, which begins at most <see cref="PrivateMost"/> UTF-16
+    /// units after the header's end (<see cref="PrivateKeys"/>). <see cref="PrivateEndsPattern"/> finds each start of an
+    /// END line, so each is read once.</summary>
+    internal const string PrivateHeadPattern = @"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----";
+    internal const string PrivateEndPattern = @"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----";
+    internal const string PrivateEndsPattern = @"(?=-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)";
+    private const int PrivateMost = 20_000;
+
+    /// <summary>**A signed token: three parts, each of 8 to 4,096 letters** (28 November 2026; the hub's and the Mac's
+    /// copies have the same pattern). On the Mac, with no top, ICU's backtrack stack overflowed at about 100,000 letters
+    /// after " eyJ" with no ".", and then the Mac found no token in the whole text. With the top, a try costs at most
+    /// about 8,200 steps. The third part takes at most 4,096 letters too: a find ends 4,096 letters into a longer run,
+    /// in all three copies. Each find begins at a start of <see cref="TokenStartPattern"/> (<see cref="Finds"/>).</summary>
+    internal const string TokenPattern = @"\beyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}";
+    internal const string TokenStartPattern = @"\beyJ";
+
+    /// <summary>The most letters of one part of a signed token, as <see cref="TokenPattern"/> writes it.</summary>
+    private const int TokenPartMost = 4096;
 
     /// <summary>A run that can be a key with no shape of its own: base64 and URL-safe letters, at least 32 of them.</summary>
     internal const string RunPattern = @"[A-Za-z0-9+/=_-]{32,4096}";
 
-    /// <summary>The literal start of each shape that begins with `\b`, which every find of it begins with (null for the
-    /// private key, which begins with none), in the order of <see cref="ShapePatterns"/>: the hub's
-    /// <c>KEY_SHAPE_HEADS</c>. Each shape's pattern begins with its start (<see cref="Compile"/> checks it).</summary>
-    internal static readonly string?[] ShapeHeads =
+    /// <summary>The literal start of each shape of <see cref="ShapePatterns"/>, which every find of it begins with, in
+    /// their order: the hub's <c>KEY_SHAPE_HEADS</c>. Each shape's pattern begins with `\b` and its start
+    /// (<see cref="Compile"/> checks it).</summary>
+    internal static readonly string[] ShapeHeads =
     [
-        null, "sk-", "(?:sk|rk)_", "whsec_", "gh[pousr]_", "github_pat_", "glpat-", "xox[abposr]-", "xapp-", "(?:AKIA|ASIA)",
-        "AIza", @"SG\.", "(?:hf|gsk|r8|npm|xai|pplx|tvly|lin_api|shpat|shpss|dop_v1)_", "(?:xai|pplx)-", "eyJ",
+        "sk-", "(?:sk|rk)_", "whsec_", "gh[pousr]_", "github_pat_", "glpat-", "xox[abposr]-", "xapp-", "(?:AKIA|ASIA)",
+        "AIza", @"SG\.", "(?:hf|gsk|r8|npm|xai|pplx|tvly|lin_api|shpat|shpss|dop_v1)_", "(?:xai|pplx)-",
     ];
 
-    /// <summary>One shape as .NET runs it: its pattern without the `\b` at its start or its end, which
-    /// <see cref="Boundary"/> checks as ICU does. A shape with a literal start has <c>Starts</c>, its start alone, which
-    /// .NET finds with its fast search for a literal, and <c>Anchored</c>, its pattern tried at one place; <c>SkipsRun</c>:
-    /// a failed try leaves out the starts inside its run (<see cref="FirstOf"/>).</summary>
-    private sealed record Shape(Regex Regex, bool Before, bool After, Regex? Starts = null, Regex? Anchored = null, bool SkipsRun = false);
+    /// <summary>One shape that begins with `\b` and a literal start, as .NET runs it: <c>Starts</c>, its start alone,
+    /// which .NET finds with its fast search for a literal, and <c>Anchored</c>, its pattern without the `\b` at its
+    /// start or its end, tried at one place; <see cref="Boundary"/> checks each `\b` as ICU does (<c>After</c>: the
+    /// pattern ends with one). <c>SkipsRun</c>: a failed try leaves out later starts (<see cref="Finds"/>).</summary>
+    private sealed record Shape(Regex Starts, Regex Anchored, bool After, bool SkipsRun);
 
-    private static readonly Shape[] Shapes = ShapePatterns.Zip(ShapeHeads, Compile).ToArray();
+    /// <summary>The shapes of <see cref="ShapePatterns"/>, then the signed token.</summary>
+    private static readonly Shape[] Shapes = CompileAll();
+
+    private static readonly Regex PrivateHead = new(PrivateHeadPattern, RegexOptions.CultureInvariant);
+    private static readonly Regex PrivateEnd = new(@"\G" + PrivateEndPattern, RegexOptions.CultureInvariant);
+    private static readonly Regex PrivateEnds = new(PrivateEndsPattern, RegexOptions.CultureInvariant);
 
     private static readonly Regex Run = new(RunPattern, RegexOptions.CultureInvariant);
 
-    private static Shape Compile(string pattern, string? head)
+    /// <summary>Each shape of <see cref="ShapePatterns"/> with its start, then the signed token. A shape with no start
+    /// would not run at all (a zip leaves it out), so a count that differs stops here.</summary>
+    private static Shape[] CompileAll()
     {
-        var before = pattern.StartsWith(@"\b", StringComparison.Ordinal);
-        var after = pattern.EndsWith(@"\b", StringComparison.Ordinal);
-        var body = pattern[(before ? 2 : 0)..^(after ? 2 : 0)];
-        if (body.Contains(@"\b", StringComparison.Ordinal))
-            throw new InvalidOperationException("a word boundary inside a shape: " + pattern);
-        var regex = new Regex(body, RegexOptions.CultureInvariant);
-        if (head is null) return new Shape(regex, before, after);
-        if (!before || !body.StartsWith(head, StringComparison.Ordinal))
-            throw new InvalidOperationException("a shape that does not begin with its start: " + pattern);
-        return new Shape(regex, before, after, new Regex(head, RegexOptions.CultureInvariant),
-                         new Regex(@"\G" + body, RegexOptions.CultureInvariant), SkipsRun: head == "eyJ");
+        if (ShapePatterns.Length != ShapeHeads.Length)
+            throw new InvalidOperationException($"{ShapePatterns.Length} shapes and {ShapeHeads.Length} starts of shapes");
+        return [.. ShapePatterns.Zip(ShapeHeads, (pattern, head) => Compile(pattern, head, skipsRun: false)),
+                Compile(TokenPattern, TokenStartPattern[2..], skipsRun: true)];
     }
 
-    /// <summary>The first match of a shape whose word boundaries hold where ICU, the Mac's regular expressions, sees
-    /// them. A boundary is zero-width, so the first place that passes gives the match that ICU gives. **A shape with a
-    /// literal start is tried only where its start is and ICU's boundary holds, in place** (the hub's
-    /// <c>key_shape_finds_by_start</c>, 25 November 2026): a search from each place ran the shape's tail over the whole
-    /// run at each start whose boundary failed, so <c>"ask-"</c> repeated took minutes for a megabyte. And a failed try
-    /// of the signed token (<c>eyJ R\.eyJ R\.R</c>, R a run of <c>[A-Za-z0-9_-]</c> with no ".") leaves out each later
-    /// start inside its run: the first R of each ends where the run ends, and the rest is the same, so each of them fails
-    /// as it did (<c>" " + "eyJ-"</c> repeated read the run again from each start). The finds stay the same.</summary>
-    private static Match? FirstOf(Shape shape, string text)
+    /// <summary>One shape that begins with `\b` and <paramref name="head"/>. With <paramref name="skipsRun"/> (the
+    /// signed token), each of its three parts has the top that the skip rule of <see cref="Finds"/> counts with,
+    /// <see cref="TokenPartMost"/>: a top in the pattern that differs from it skips starts that can match.</summary>
+    private static Shape Compile(string pattern, string head, bool skipsRun)
     {
-        if (shape.Starts is { } starts && shape.Anchored is { } anchored)
+        var top = "{8," + TokenPartMost + "}";
+        if (skipsRun && pattern.Split(top).Length - 1 != 3)
+            throw new InvalidOperationException($"a signed token whose three parts do not each have {top}: " + pattern);
+        var after = pattern.EndsWith(@"\b", StringComparison.Ordinal);
+        if (!pattern.StartsWith(@"\b", StringComparison.Ordinal))
+            throw new InvalidOperationException("a shape that does not begin with a word boundary: " + pattern);
+        var body = pattern[2..^(after ? 2 : 0)];
+        if (body.Contains(@"\b", StringComparison.Ordinal))
+            throw new InvalidOperationException("a word boundary inside a shape: " + pattern);
+        if (!body.StartsWith(head, StringComparison.Ordinal))
+            throw new InvalidOperationException("a shape that does not begin with its start: " + pattern);
+        return new Shape(new Regex(head, RegexOptions.CultureInvariant), new Regex(@"\G" + body, RegexOptions.CultureInvariant),
+                         after, skipsRun);
+    }
+
+    /// <summary>**Each find of each key with a shape of its own**, by shape, each in the order of the text (FleetCore's
+    /// <c>shapeFinds</c>): a private key (<see cref="PrivateKeys"/>), each shape of <see cref="ShapePatterns"/>, and a
+    /// signed token. Each find is the one that a plain search of its shape gives, as NSRegularExpression gives it: the
+    /// first match at or after the end of the one before.</summary>
+    private static IEnumerable<IEnumerable<(int Start, int Length)>> ShapeFinds(string text)
+    {
+        yield return PrivateKeys(text);
+        foreach (var shape in Shapes) yield return Finds(shape, text);
+    }
+
+    /// <summary>**The finds of one shape whose word boundaries hold where ICU, the Mac's regular expressions, sees them.**
+    /// A boundary is zero-width, so the first place that passes gives the match that ICU gives. The shape is tried only
+    /// where its start is and ICU's boundary holds, in place (the hub's <c>key_shape_finds_by_start</c>, 25 November
+    /// 2026): a search from each place ran the shape's tail over the whole run at each start whose boundary failed, so
+    /// <c>"ask-"</c> repeated took minutes for a megabyte.
+    ///
+    /// A failed try of the signed token leaves out the later starts that fail too (<c>" " + "eyJ-"</c> repeated read the
+    /// run again from each start). Let e be the end of the run of <c>[A-Za-z0-9_-]</c> that begins at the start s: no
+    /// letter of the run is ".", so the first part of each start in the run ends at e. When the first part at s has at
+    /// most 4,096 letters (e - s - 3), each later start in the run fails too (the same rest after e, a shorter first
+    /// part), and the walk goes on at e. When it has more, a later start whose first part has at most 4,096 letters can
+    /// match, so the walk goes on at the first of them, e - 4,099 (<c>" eyJ" + 5,000 letters + "-eyJ…"</c> holds a token
+    /// after the "-"). The same walk in the hub's and the Mac's copies; the finds stay those of a plain search.</summary>
+    private static IEnumerable<(int Start, int Length)> Finds(Shape shape, string text)
+    {
+        for (var at = 0; at < text.Length; )
         {
-            for (var at = 0; at < text.Length; )
+            var head = shape.Starts.Match(text, at);
+            if (!head.Success) yield break;
+            // The next start can begin inside this one: the search goes on from the unit after it.
+            var start = head.Index;
+            at = start + 1;
+            // A start after an ASCII letter, digit or "_" has no boundary for ICU either: every start begins with an
+            // ASCII letter.
+            if (start > 0 && IsAsciiWord(text[start - 1]) || !Boundary(text, start)) continue;
+            var match = shape.Anchored.Match(text, start);
+            if (match.Success)
             {
-                var head = starts.Match(text, at);
-                if (!head.Success) return null;
-                // The next start can begin inside this one: the search goes on from the unit after it.
-                var start = head.Index;
-                at = start + 1;
-                // A start after an ASCII letter, digit or "_" has no boundary for ICU either: every start begins with an
-                // ASCII letter.
-                if (start > 0 && IsAsciiWord(text[start - 1]) || !Boundary(text, start)) continue;
-                var match = anchored.Match(text, start);
-                if (match.Success && (!shape.After || Boundary(text, match.Index + match.Length))) return match;
-                if (!match.Success && shape.SkipsRun) at = RunEnd(text, start);
+                if (shape.After && !Boundary(text, match.Index + match.Length)) continue;
+                yield return (match.Index, match.Length);
+                at = match.Index + match.Length;
             }
-            return null;
+            else if (shape.SkipsRun)
+            {
+                var end = RunEnd(text, start);
+                at = end - start - 3 <= TokenPartMost ? end : end - TokenPartMost - 3;
+            }
         }
-        for (var at = 0; at <= text.Length; )
+    }
+
+    /// <summary>**The private keys of a text in one pass**, as the hub's <c>key_private_finds</c> and FleetCore's
+    /// <c>privateKeys</c> find them: the first header from the end of the find before, with the first END line that
+    /// begins at or after the header's end and at most <see cref="PrivateMost"/> UTF-16 units after it, else the header
+    /// alone. Each start of an END line is found once, and the first one after each header by a binary search. The lazy
+    /// search (<c>[\s\S]{0,20000}?</c>) read up to 20,000 units after each header, so a megabyte of headers with no END
+    /// line took seconds; and ICU counted its 20,000 in code points, so a block of more than 10,000 emoji was one part on
+    /// the Mac and the header alone here and on the hub (the validator's N2, 28 November 2026).</summary>
+    private static IEnumerable<(int Start, int Length)> PrivateKeys(string text)
+    {
+        List<int>? ends = null;
+        for (var at = 0; ; )
         {
-            var match = shape.Regex.Match(text, at);
-            if (!match.Success) return null;
-            if ((!shape.Before || Boundary(text, match.Index)) && (!shape.After || Boundary(text, match.Index + match.Length)))
-                return match;
-            at = match.Index + 1;
+            var header = PrivateHead.Match(text, at);
+            if (!header.Success) yield break;
+            ends ??= PrivateEnds.Matches(text).Select(m => m.Index).ToList();
+            var after = header.Index + header.Length;
+            var end = after;
+            var next = ends.BinarySearch(after);
+            if (next < 0) next = ~next;
+            if (next < ends.Count && ends[next] - after <= PrivateMost && PrivateEnd.Match(text, ends[next]) is { Success: true } line)
+                end = line.Index + line.Length;
+            yield return (header.Index, end - header.Index);
+            at = end;
         }
-        return null;
+    }
+
+    /// <summary>Whether <paramref name="range"/> overlaps one of <paramref name="ranges"/>, which do not overlap each
+    /// other and are in the order of the text: the first of them that ends after <paramref name="range"/> begins is the
+    /// only one that can.</summary>
+    private static bool Overlaps((int Start, int Length) range, List<(int Start, int Length)> ranges)
+    {
+        int low = 0, high = ranges.Count;
+        while (low < high)
+        {
+            var middle = low + (high - low) / 2;
+            if (ranges[middle].Start + ranges[middle].Length > range.Start) high = middle;
+            else low = middle + 1;
+        }
+        return low < ranges.Count && ranges[low].Start < range.Start + range.Length;
     }
 
     /// <summary>**ICU's `\b`** (its isWordBoundary): no boundary before a joiner that it looks past
     /// (<see cref="Skipped"/>: the marks, the format characters such as a zero-width space or joiner, the spacing marks of
-    /// Grapheme_Extend and Apple's private-use joiners); else a boundary where a word character meets a character that
-    /// is none, with the joiners before the place skipped. .NET's own `\b` reads a combining mark as a word character, a
-    /// format character as none, and half of a pair as none, so a key after " \u0301", after "a\u200B" or after a
-    /// letter outside the first plane was held on the Mac and not here. Word characters as ICU's: letters, letter
-    /// numbers, marks, digits, connector punctuation, and the zero-width joiner and non-joiner.</summary>
+    /// Grapheme_Extend and Apple's private-use joiners); else a boundary where a word character (<see cref="IsWord"/>)
+    /// meets a character that is none, with the joiners before the place skipped. .NET's own `\b` reads a combining mark
+    /// as a word character, a format character as none, and half of a pair as none, so a key after " \u0301", after
+    /// "a\u200B" or after a letter outside the first plane was held on the Mac and not here.</summary>
     internal static bool Boundary(string text, int at)
     {
         var here = false;
@@ -182,37 +286,59 @@ public static partial class KeyInText
         return false;
     }
 
-    /// <summary>A word character as ICU's: also the circled and squared Latin letters, which its <c>\w</c> holds by their
-    /// Alphabetic property though their category is a symbol (U+24B6-24E9; the squared, negative circled and
-    /// negative squared capitals U+1F130-1F149, U+1F150-1F169 and U+1F170-1F189, and not the symbols between them).
-    /// Measured against ICU over every code point on 24 November 2026: the same for each assigned one but Apple's
-    /// private-use U+F870-F8D6, and the code points that Unicode 17 assigned, which .NET 10's data does not have.</summary>
-    private static bool IsWord(Rune rune) => rune.Value is 0x200C or 0x200D or (>= 0x24B6 and <= 0x24E9) or (>= 0x1F130 and <= 0x1F149) or
-        (>= 0x1F150 and <= 0x1F169) or (>= 0x1F170 and <= 0x1F189) || Rune.GetUnicodeCategory(rune) is
-        UnicodeCategory.UppercaseLetter or UnicodeCategory.LowercaseLetter or UnicodeCategory.TitlecaseLetter or
-        UnicodeCategory.ModifierLetter or UnicodeCategory.OtherLetter or UnicodeCategory.LetterNumber or
-        UnicodeCategory.NonSpacingMark or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark or
-        UnicodeCategory.DecimalDigitNumber or UnicodeCategory.ConnectorPunctuation;
+    /// <summary>**A word character as ICU reads one**: a scalar that ICU's <c>\w</c> matches on the Mac that wrote the
+    /// shared vectors (<see cref="WordCharacters"/>, <c>tables.word</c>): letters, letter numbers, marks, digits,
+    /// connector punctuation, the zero-width joiner and non-joiner, the circled and squared Latin letters, and Apple's
+    /// private-use letters. Not .NET's own Unicode data, which reads Apple's private-use letters (such as U+F882) as no
+    /// letter and may lack the newest letters (Unicode 17's, such as U+A7CE), so that it saw a boundary between such a
+    /// letter and a key, where the Mac sees none. Half of a pair (U+FFFD here) is none.</summary>
+    private static bool IsWord(Rune rune) => InRanges(rune.Value, WordCharacters);
 
-    /// <summary>The 15 shapes and the run, as written: what the test compares with FleetCore's file.</summary>
-    internal static IReadOnlyList<string> Patterns => [.. ShapePatterns, RunPattern];
+    /// <summary>The patterns as written, by the name of the <c>static let</c> of KeyInText.swift that holds each (the 13
+    /// shapes of a plain search are its <c>patterns</c>, in their order): what the test compares with FleetCore's
+    /// file.</summary>
+    internal static IReadOnlyDictionary<string, IReadOnlyList<string>> Patterns => new Dictionary<string, IReadOnlyList<string>>
+    {
+        ["patterns"] = ShapePatterns,
+        ["privateHead"] = [PrivateHeadPattern],
+        ["privateEnd"] = [PrivateEndPattern],
+        ["privateEnds"] = [PrivateEndsPattern],
+        ["token"] = [TokenPattern],
+        ["tokenStart"] = [TokenStartPattern],
+        ["run"] = [RunPattern],
+    };
+
+    /// <summary>**The finds of the keys with a shape of their own that count**, in the order of the text (FleetCore's
+    /// <c>shaped</c>): each find of each shape, in the order of <see cref="ShapeFinds"/>, that overlaps no find of a
+    /// shape before it. The finds of one shape do not overlap each other, so each shape's finds merge into the list once,
+    /// and the list stays in the order of the text. <see cref="First"/> takes the first of them, so it is the first part
+    /// of <see cref="All"/> (Readers A and B, 28 November 2026: "glpat-sk-…" gave the GitLab find from the first and the
+    /// OpenAI find from all, because each shape's first find was compared by its place alone).</summary>
+    private static List<(int Start, int Length)> Shaped(string text)
+    {
+        var shaped = new List<(int Start, int Length)>();
+        foreach (var finds in ShapeFinds(text))
+        {
+            var own = finds.Where(find => !Overlaps(find, shaped)).ToList();
+            if (own.Count == 0) continue;
+            shaped.AddRange(own);
+            shaped.Sort((one, other) => one.Start.CompareTo(other.Start));
+        }
+        return shaped;
+    }
 
     /// <summary>The first part of <paramref name="text"/> that looks like a key (its first UTF-16 unit and its count of
-    /// them), or null.</summary>
+    /// them), or null: the first part of <see cref="All"/>.</summary>
     public static (int Start, int Length)? First(string text)
     {
-        (int Start, int Length)? found = null;
-        foreach (var shape in Shapes)
-        {
-            if (FirstOf(shape, text) is { } match && (found is not { } before || match.Index < before.Start))
-                found = (match.Index, match.Length);
-        }
+        var shaped = Shaped(text);
+        (int Start, int Length)? found = shaped.Count > 0 ? shaped[0] : null;
         // A run comes first only when it ends before the key with a shape begins: a run that holds that key is no better
         // a guess at it, and `NAME=sk-…` is the key and not its name.
         var read = new Words(text);
         foreach (Match match in Run.Matches(text))
         {
-            if (found is { } shaped && match.Index + match.Length > shaped.Start) continue;
+            if (found is { } key && match.Index + match.Length > key.Start) continue;
             var value = Assigned(match.Index, match.Length, text);
             if (value.Length >= 32 && !read.InPicture(value.Start, value.Length) && !read.InAddressPath(value.Start) &&
                 LooksRandom(text.Substring(value.Start, value.Length)))
@@ -221,6 +347,28 @@ public static partial class KeyInText
                 break;
             }
         }
+        return found;
+    }
+
+    /// <summary>**Every part of <paramref name="text"/> that looks like a key** (FleetCore's <c>all</c>, the hub's
+    /// <c>keys_in_text</c>), each as its first UTF-16 unit and its count of them, in the order of the text: each key with a
+    /// shape of its own, and each run that reads as random outside of them (<see cref="First"/> finds one). A find that
+    /// overlaps a find of a shape before it (in the order of <see cref="ShapeFinds"/>) is no part of its own, and a run
+    /// that holds a key with a shape is that key. These are the parts that a knowledge file's "Keep it" hashes for the
+    /// hub (<c>key_kept</c>); the PC writes no knowledge file yet, so only the shared vectors' <c>parts</c> read it.</summary>
+    public static IReadOnlyList<(int Start, int Length)> All(string text)
+    {
+        var shaped = Shaped(text);
+        var found = new List<(int Start, int Length)>(shaped);
+        var read = new Words(text);
+        foreach (Match match in Run.Matches(text))
+        {
+            var value = Assigned(match.Index, match.Length, text);
+            if (value.Length >= 32 && !Overlaps(value, shaped) && !read.InPicture(value.Start, value.Length) &&
+                !read.InAddressPath(value.Start) && LooksRandom(text.Substring(value.Start, value.Length)))
+                found.Add(value);
+        }
+        found.Sort((one, other) => one.Start.CompareTo(other.Start));
         return found;
     }
 
@@ -295,13 +443,14 @@ public static partial class KeyInText
         return entropy >= 4.2 && changes >= 0.4 && wordy / total < 0.4;
     }
 
-    /// <summary>Apple's whitespacesAndNewlines: .NET's whitespace and the zero-width space (U+200B). Measured over the
-    /// first plane on 24 November 2026: the two sets are the same then (neither holds U+001C to U+001F).</summary>
-    private static bool IsSpace(char c) => char.IsWhiteSpace(c) || c == (char)0x200B;
+    /// <summary>**Apple's whitespacesAndNewlines**, as measured on the Mac that wrote the shared vectors
+    /// (<see cref="Breaks"/>, <c>tables.breaks</c>: U+0009-000D, U+0020, U+0085, U+00A0, U+1680, U+2000-200B, U+2028,
+    /// U+2029, U+202F, U+205F and U+3000), not .NET's own whitespace (which lacks U+200B).</summary>
+    private static bool IsBreak(char c) => InRanges(c, Breaks);
 
     /// <summary>**The words of a text, read once from its first unit to its last** (FleetCore's <c>Words</c>, d739adb48):
     /// each run read its word back to the space before it, so a long word, such as a picture's data in a Markdown file,
-    /// took seconds for a megabyte. A word reaches from the last whitespace (<see cref="IsSpace"/>) or half of a pair
+    /// took seconds for a megabyte. A word reaches from the last whitespace (<see cref="IsBreak"/>) or half of a pair
     /// before a place, as a run's word was read (the Mac reads one UTF-16 unit as a scalar, which stops at half of a
     /// pair); each place asked for is at or after the one before.</summary>
     internal struct Words(string text)
@@ -459,8 +608,9 @@ public static partial class KeyInText
         private readonly bool Ends(int index, string mark) =>
             index + 1 >= mark.Length && text.AsSpan(index + 1 - mark.Length, mark.Length).SequenceEqual(mark);
 
-        /// <summary>A unit that ends a word: whitespace, or half of a pair, where the walk back from a run stopped.</summary>
-        private static bool Stops(char unit) => char.IsSurrogate(unit) || IsSpace(unit);
+        /// <summary>A unit that ends a word: Apple's whitespace (<see cref="IsBreak"/>), or half of a pair, where the walk
+        /// back from a run stopped.</summary>
+        private static bool Stops(char unit) => char.IsSurrogate(unit) || IsBreak(unit);
 
         /// <summary>Base64's letters, without its "=".</summary>
         private static bool IsLetter(char c) => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '+' or '/';

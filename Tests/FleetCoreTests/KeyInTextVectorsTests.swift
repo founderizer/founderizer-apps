@@ -3,7 +3,8 @@ import Testing
 @testable import FleetCore
 
 /// **The vectors of the guard of a key in a text** (`app/vectors/key-in-text.json`): what `KeyInText.first(in:)` finds
-/// in each example text, as a place in its UTF-16 units, and what `KeyInText.looksRandom` says of each run. The Windows
+/// in each example text, and each part that `KeyInText.all(in:)` gives (`parts`), as places in its UTF-16 units, and
+/// what `KeyInText.looksRandom` says of each run. The Windows
 /// app's library (`windows/Founderizer.Core`, `KeyInText.cs`) holds its own rule equal to this file, so the Mac, the
 /// iPhone and a PC hold back the same words before they go.
 ///
@@ -210,7 +211,70 @@ struct KeyInTextVectorsTests {
         ("a key after a circled capital letter", "\u{24B6}" + shapeOnly),
         ("a key after a squared capital letter", "\u{1F130}" + shapeOnly),
         ("a key after a squared sign that is no letter", "\u{1F14A}" + shapeOnly),
+        // A key right before a combining accent: the AWS key's \b at its end sees no boundary, and the other finds end
+        // before the mark (the follow-ups of 28 November 2026)
+        ("an AWS key right before a combining accent", key("AKIA", "IOSFODNN7EXAMPLE") + "\u{0301}"),
+        ("a key right before a combining accent", shapeOnly + "\u{0301}"),
+        ("a run right before a combining accent", "use " + random + "\u{0301}"),
+        // The measured tables `word` and `breaks`: a letter of Unicode 16 is a word character, and Apple's whitespace
+        // is no word character and ends a run's word
+        ("an AWS key glued to a letter of Unicode 16", "\u{A7CB}" + key("AKIA", "IOSFODNN7EXAMPLE")),
+        // .NET 10 reads U+A7CB as a letter already (App shell, 28 November 2026): a letter of Unicode 17, and one of
+        // Apple's letters of private use that the boundary does not look past, each before and after the key
+        ("an AWS key after a letter of Unicode 17", "\u{A7CE}" + key("AKIA", "IOSFODNN7EXAMPLE")),
+        ("an AWS key before a letter of Unicode 17", key("AKIA", "IOSFODNN7EXAMPLE") + "\u{A7CE}"),
+        ("an AWS key after one of Apple's letters of private use", "\u{F882}" + key("AKIA", "IOSFODNN7EXAMPLE")),
+        ("an AWS key before one of Apple's letters of private use", key("AKIA", "IOSFODNN7EXAMPLE") + "\u{F882}"),
+        ("a key after an ideographic space", "\u{3000}" + shapeOnly),
+        ("a key after an Ogham space mark", "\u{1680}" + shapeOnly),
+        ("a run after a web address and an ideographic space", "https://example.com/files/\u{3000}" + random),
+        ("a run after a web address and an Ogham space mark", "https://example.com/files/\u{1680}" + random),
+        // The merge of the shapes' finds keeps them in the order of the text: a shape that comes first in the list of
+        // shapes and later in the text, and the run of the key before it (Reader A, 28 November 2026)
+        ("a GitHub token before a Stripe key", "New: " + gitHub + ". Old: " + key("sk_test_", "EXAMPLEexample0123456789") + "."),
+        // The first part is the first of all parts: a find that overlaps the find of a shape before it in the list is
+        // no part, also when it begins first (Readers A and B, 28 November 2026)
+        ("a GitLab token's prefix glued to an OpenAI key", key("glpat-sk-", "abcdefghijklmnopqrstuvwxyz")),
+        ("a signed token whose third part runs into an OpenAI key",
+         " " + key("eyJ", "abcdefgh") + "." + key("eyJ", "abcdefgh") + ".abc-" + key("sk-", "abcdefghij0123456789xyz")),
         ("nothing", ""),
+    ]
+
+    /// Letters of a made-up key's part, `count` of them, which read as no random run.
+    static func letters(_ count: Int) -> String {
+        String(repeating: "aB3x", count: count / 4) + String("aB3x".prefix(count % 4))
+    }
+
+    /// A made-up signed token whose three parts have these counts of letters.
+    static func token(_ first: Int, _ second: Int, _ third: Int) -> String {
+        key("eyJ", letters(first)) + "." + key("eyJ", letters(second)) + "." + letters(third)
+    }
+
+    static let header = key("-----BEGIN ", "PRIVATE KEY-----"), endLine = key("-----END ", "PRIVATE KEY-----")
+
+    /// **The texts at the limits of the two shapes that KeyInText finds by a walk** (the follow-ups of 28 November
+    /// 2026): a signed token's parts at 4,096 letters and the start after a long first part (`tokens`), and the 20,000
+    /// UTF-16 units between a private key's header and its END line (`privateKeys`). They hold no other key-like part,
+    /// so `KeyInTextTests` holds each to a plain search of the two shapes too.
+    static let limits: [(what: String, text: String)] = [
+        ("a signed token whose first part has 4,096 letters", " " + token(4096, 8, 8)),
+        ("a signed token whose first part has 4,097 letters", " " + token(4097, 8, 8)),
+        ("a signed token after a first part of 5,000 letters in its run", " " + key("eyJ", letters(5000)) + "-" + token(8, 8, 8)),
+        ("a signed token whose first part has 4,096 letters after a longer one in its run",
+         " " + key("eyJ", letters(1000)) + "-" + token(4096, 8, 8)),
+        ("a signed token whose third part has 5,000 letters", " " + token(8, 8, 5000)),
+        ("a signed token whose second part has 4,096 letters", " " + token(8, 4096, 8)),
+        ("a signed token whose second part has 4,097 letters", " " + token(8, 4097, 8)),
+        ("a private key with 20,000 units between its header and its last line",
+         header + "\n" + letters(19_998) + "\n" + endLine),
+        ("a private key with 20,001 units between its header and its last line",
+         header + "\n" + letters(19_999) + "\n" + endLine),
+        ("a private key with 10,000 emoji between its header and its last line",
+         header + String(repeating: "\u{1F600}", count: 10_000) + endLine),
+        ("a private key with 10,001 emoji between its header and its last line",
+         header + String(repeating: "\u{1F600}", count: 10_001) + endLine),
+        ("many private keys' headers and one last line far after them",
+         String(repeating: header + "\n", count: 40) + letters(19_000) + "\n" + endLine),
     ]
 
     /// **Texts whose saved form (`KeyInText.savedForm`, the hub's `knowledge_saved_text`) is not the text**: what a
@@ -254,32 +318,43 @@ struct KeyInTextVectorsTests {
         return runs
     }
 
-    /// The text as parts that a reader joins: each text is cut whole into pieces of eight UTF-16 units (nine where the
+    /// The text as pieces that a reader joins: each text is cut whole into pieces of eight UTF-16 units (nine where the
     /// eighth is the first half of a pair), because a key can stand where the rule finds none, or after the one that it
     /// finds.
-    static func parts(_ text: String) -> [String] {
+    static func pieces(_ text: String) -> [String] {
         let words = text as NSString
         guard words.length > 0 else { return [text] }
-        var parts: [String] = []
+        var pieces: [String] = []
         var at = 0
         while at < words.length {
             var length = min(8, words.length - at)
             if at + length < words.length, UTF16.isLeadSurrogate(words.character(at: at + length - 1)) { length += 1 }
-            parts.append(words.substring(with: NSRange(location: at, length: length)))
+            pieces.append(words.substring(with: NSRange(location: at, length: length)))
             at += length
         }
-        return parts
+        return pieces
     }
 
-    /// **The joiners that each port holds as written lists, not from its own Unicode data** (the readers of 25 November
-    /// 2026: the hub's Python has Unicode 15.0, .NET and Apple each their own, and Apple's also counts some characters
-    /// of private use), each measured on the Mac that writes the file, from the parts that KeyInText uses, as ranges
-    /// of scalars `[first, last]`:
+    /// **Each part of `text` that `KeyInText.all` gives**, as `[location, length]` in UTF-16 units, in the order of the
+    /// text: what the hub's check compares and `key_kept` hashes, and the PC's `All`. `found` holds only the first, and
+    /// the validator's N2 was a fault of the parts (28 November 2026).
+    static func parts(_ text: String) -> [[Int]] {
+        KeyInText.all(in: text).map { NSRange($0.startIndex..<$0.endIndex, in: text) }.map { [$0.location, $0.length] }
+    }
+
+    /// **The sets of scalars that each port holds as written lists, not from its own Unicode data** (the readers of 25
+    /// November 2026: the hub's Python has Unicode 15.0, .NET and Apple each their own, and Apple's also counts some
+    /// characters of private use), each measured on the Mac that writes the file, from the parts that KeyInText uses,
+    /// as ranges of scalars `[first, last]`:
     /// - `address_marks`: each unit of the BMP after which Foundation's search of a word's "://", "?" or "#" does not
     ///   find it (KeyInText's `stands`; `theAddressRuleReadsMarksAsFoundationDoes` holds Swift's own rule to it);
     /// - `boundary_skips`: each scalar that ICU's `\b` (the shapes' word boundary, NSRegularExpression) looks past, as
-    ///   it looks back for a word character, and before which it sees no boundary.
-    /// Both are measured live, so `theKeyVectorsAreTheCommittedFile` can fail on a Mac whose system has other Unicode data
+    ///   it looks back for a word character, and before which it sees no boundary;
+    /// - `word`: each scalar that NSRegularExpression's `\w` matches, the word characters that ICU's `\b` reads
+    ///   (28 November 2026: the hub's own Unicode categories missed a letter newer than its Unicode);
+    /// - `breaks`: each scalar of Apple's `whitespacesAndNewlines`, where the word of a run begins (`Words`); each port
+    ///   adds the halves of a pair, which no scalar is (the validator's N1).
+    /// All are measured live, so `theKeyVectorsAreTheCommittedFile` can fail on a Mac whose system has other Unicode data
     /// than the Mac that wrote the file: that failure says the tables of the ports are due for a new measurement.
     static func tables() -> [String: Any] {
         func ranges(_ values: [UInt32]) -> [[UInt32]] {
@@ -288,12 +363,35 @@ struct KeyInTextVectorsTests {
             }
         }
         return [
-            "about": "Joiners as ranges of scalars [first, last], measured on the Mac that wrote this file: address_marks, the "
+            "about": "Sets of scalars as ranges [first, last], measured on the Mac that wrote this file: address_marks, the "
                 + "units of the BMP after which a word's \"://\", \"?\" or \"#\" does not count; boundary_skips, the "
-                + "scalars that a shape's \\b looks past. Each port holds these lists, not its own Unicode data.",
+                + "scalars that a shape's \\b looks past; word, the scalars that \\w matches, which a shape's \\b reads; "
+                + "breaks, Apple's whitespace and new lines, where the word of a run begins (each port adds the halves of "
+                + "a pair). "
+                + "Each port holds these lists, not its own Unicode data.",
             "address_marks": ranges(addressMarks()),
             "boundary_skips": ranges(boundarySkips()),
+            "word": ranges(wordScalars()),
+            "breaks": ranges(breakScalars()),
         ]
+    }
+
+    /// The scalars that NSRegularExpression's `\w` matches: one search of a text of every scalar but the surrogates,
+    /// in their order, where each match is one scalar.
+    static func wordScalars() -> [UInt32] {
+        var every = String.UnicodeScalarView()
+        every.append(contentsOf: (0...0x10FFFF).compactMap { Unicode.Scalar($0) })
+        let text = String(every) as NSString, word = try! NSRegularExpression(pattern: #"\w"#)
+        return word.matches(in: text as String, range: NSRange(location: 0, length: text.length)).compactMap {
+            text.substring(with: $0.range).unicodeScalars.first?.value
+        }
+    }
+
+    /// The scalars of Apple's `whitespacesAndNewlines`.
+    static func breakScalars() -> [UInt32] {
+        (0...0x10FFFF).compactMap { value in
+            Unicode.Scalar(value).flatMap { CharacterSet.whitespacesAndNewlines.contains($0) ? $0.value : nil }
+        }
     }
 
     /// The units of the BMP after which Foundation's search does not find "://" (whitespace ends a word, so none). The
@@ -325,15 +423,16 @@ struct KeyInTextVectorsTests {
     }
 
     static func document() throws -> Data {
-        let cases = texts.map { what, text -> [String: Any] in
+        let cases = (texts + limits).map { what, text -> [String: Any] in
             let found = KeyInText.first(in: text).map { NSRange($0, in: text) }
-            return ["what": what, "text": parts(text),
+            return ["what": what, "text": pieces(text), "parts": parts(text),
                     "found": found.map { [$0.location, $0.length] } ?? NSNull()]
         }
         let document: [String: Any] = [
-            "about": "What FleetCore's KeyInText finds in each example text (`found`: its first UTF-16 unit and its count of "
-                + "them, or null), and what KeyInText.looksRandom says of each run. Join the parts of each text: no part "
-                + "holds a key's whole shape. Every key here is made up.",
+            "about": "What FleetCore's KeyInText finds in each example text: `found`, the first part that looks like a key "
+                + "(its first UTF-16 unit and its count of them, or null), and `parts`, each such part in the order of the "
+                + "text (KeyInText.all, in the same units); and what KeyInText.looksRandom says of each run. Join the "
+                + "pieces of each text: no piece holds a key's whole shape. Every key here is made up.",
             "made_by": madeBy,
             "texts": cases,
             "runs": runs().map { ["run": $0, "random": KeyInText.looksRandom($0)] as [String: Any] },
@@ -341,7 +440,7 @@ struct KeyInTextVectorsTests {
             "saved": saved.map { what, text -> [String: Any] in
                 let form = KeyInText.savedForm(text)
                 let found = KeyInText.first(in: form).map { NSRange($0, in: form) }
-                return ["what": what, "text": parts(text), "saved": parts(form),
+                return ["what": what, "text": pieces(text), "saved": pieces(form), "parts": parts(form),
                         "found": found.map { [$0.location, $0.length] } ?? NSNull()]
             },
         ]

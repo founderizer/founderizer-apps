@@ -29,8 +29,14 @@ import ui_fixture as uf     # noqa: E402
 
 OUT = os.path.join(HERE, "Sources", "SampleFleetData.swift")
 DATABASE = "sample"
-# What a sample does not do: wait on changes, ask for pings, or take a recovery copy. Each would call the network.
-NOT_IN_SAMPLE = {"push", "sealed_push", "live_changes", "recovery_copy"}
+# What a sample does not do: wait on changes, ask for pings, or take a recovery copy. Each would call the network. A voice
+# note is in it, so that App Review can press the microphone: a reviewer records it and hears it on the phone. Its sound
+# stays there: the recorder writes a temporary file while it records, as on a hub, and deletes it at the end; then the
+# sound is in memory only (MobileStore.stageInSample), because a sample takes no file: nothing goes up, no hub has it.
+# Nor the hand of each owner's message (message_hands): the fixture writes its messages with no hand, which the hub
+# reads as "other", and an app that marks a message of an AI session or a program would mark the sample's own words so.
+# A hub before that feature gave no `hand` and no `runtime` of a message, so the sample gives none either (no_hands).
+NOT_IN_SAMPLE = {"push", "sealed_push", "live_changes", "recovery_copy", "message_hands"}
 
 # **One sample for each language of the app** (app/Localization/shipped, and English): a phone in Spanish sees a
 # Spanish company's fleet, and the App Store's Spanish screenshots show it. Each language is made in its own process
@@ -251,6 +257,18 @@ def relative(value, now, generation):
     return value
 
 
+def no_hands(mobile, chats):
+    """The sample's messages as a hub before message_hands gave them: no `hand` and no `runtime` of a message, in each
+    chat's items and in each agent's `last`. An agent's own `runtime` (claude, codex) stays."""
+    for agent in mobile.get("agents") or []:
+        for key in ("hand", "runtime"):
+            (agent.get("last") or {}).pop(key, None)
+    for chat in chats.values():
+        for item in chat.get("items") or []:
+            for key in ("hand", "runtime"):
+                item.pop(key, None)
+
+
 def one():
     """The sample of this process's language, as its JSON, into a file (`--one <language> <file>`)."""
     # The hub's clock stands still at one whole second while the sample is made, so that every time is a whole number
@@ -264,6 +282,8 @@ def one():
         mobile.pop("token", None)       # the change token is for live_changes, which the sample does not do
         mobile["time"] = moment
         chats = {a["name"]: read(sample.base, f"/ui/mobile/chat/{a['name']}") for a in mobile["agents"]}
+        if "message_hands" in NOT_IN_SAMPLE:
+            no_hands(mobile, chats)
         ids = sorted({t["id"] for t in (mobile.get("tasks") or []) + (mobile.get("recent") or [])})
         tasks = {str(i): read(sample.base, f"/ui/mobile/task/{i}") for i in ids}
         data = relative({"mobile": mobile, "chats": chats, "tasks": tasks}, moment, sample.db)

@@ -1,7 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- The tests of the screens' own parts that call no WinUI: the sample fleet as the store's state, read by the
        library's models, the window's history, the publisher check, Tailscale's install and sign-in link, the first
-       run's own parts, and the marked copy of a chat's file. They need no window; the plan runs them on Windows. -->
+       run's own parts, the marked copy of a chat's file, and the app's end and crashes (the UI thread's context over a
+       stand-in queue, the crash reports' exclusion). They need no window; the plan runs them on Windows. -->
   <PropertyGroup>
     <!-- Windows' target: the Windows parts of the key and of Tailscale are tested on Windows. -->
     <TargetFramework>net10.0-windows</TargetFramework>
@@ -42,6 +43,8 @@
     <Compile Include="../Founderizer.Windows/Pages/ThreadRows.cs" Link="Linked/ThreadRows.cs" />
     <Compile Include="../Founderizer.Windows/Update/ReleaseChannel.cs" Link="Linked/ReleaseChannel.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/TpmOwnerKey.cs" Link="Linked/TpmOwnerKey.cs" />
+    <Compile Include="../Founderizer.Windows/Fleet/ExitSafeContext.cs" Link="Linked/ExitSafeContext.cs" />
+    <Compile Include="../Founderizer.Windows/Fleet/QueueGuard.cs" Link="Linked/QueueGuard.cs" />
     <EmbeddedResource Include="../Founderizer.Windows/Sample/SampleFleet.json" LogicalName="Founderizer.Windows.Sample.SampleFleet.json" />
     <!-- The Mac's string catalog: the window's own words of the first run are held to it (FirstRunWordsTests). -->
     <None Include="../../Localization/Localizable.xcstrings" Link="catalog/Localizable.xcstrings" CopyToOutputDirectory="PreserveNewest" />

@@ -4,6 +4,7 @@ using Founderizer.Core;
 using Founderizer.Windows.Marks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows.Pages;
 
@@ -125,7 +126,7 @@ internal sealed class ThreadList
         {
             if (measureQueued) return;
             measureQueued = true;
-            Scroll.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            Scroll.DispatcherQueue.Enqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 measureQueued = false;
                 Measure();
@@ -206,7 +207,7 @@ internal sealed class ThreadList
         followRoom |= room;
         if (followQueued) return;
         followQueued = true;
-        Scroll.DispatcherQueue.TryEnqueue(() =>
+        Scroll.DispatcherQueue.Enqueue(() =>
         {
             bool forRoom = followRoom;
             followQueued = followRoom = false;

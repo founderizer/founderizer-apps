@@ -35,5 +35,13 @@
     <None Include="../Founderizer.Windows/**/*.cs;../Founderizer.Windows/**/*.xaml;../Founderizer.Windows/Founderizer.Windows.csproj" Exclude="../Founderizer.Windows/bin/**;../Founderizer.Windows/obj/**" Link="sources/windows/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- The launcher's source: WindowRulesTests holds the starts of a program in it and in the window's. -->
     <None Include="../Founderizer.Launcher/**/*.cs" Exclude="../Founderizer.Launcher/bin/**;../Founderizer.Launcher/obj/**" Link="sources/launcher/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The install's source (the launcher's and the window's library): WindowRulesTests holds that no program of the app
+         turns on a crash dump. -->
+    <None Include="../Founderizer.Install/**/*.cs;../Founderizer.Install/Founderizer.Install.csproj" Exclude="../Founderizer.Install/bin/**;../Founderizer.Install/obj/**" Link="sources/install/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The libraries that run in the app's process: the same rule reads them. -->
+    <None Include="../Founderizer.Core/**/*.cs;../Founderizer.Core/Founderizer.Core.csproj" Exclude="../Founderizer.Core/bin/**;../Founderizer.Core/obj/**" Link="sources/core/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Founderizer.Owner/**/*.cs;../Founderizer.Owner/Founderizer.Owner.csproj" Exclude="../Founderizer.Owner/bin/**;../Founderizer.Owner/obj/**" Link="sources/owner/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Founderizer.Remote/**/*.cs;../Founderizer.Remote/Founderizer.Remote.csproj" Exclude="../Founderizer.Remote/bin/**;../Founderizer.Remote/obj/**" Link="sources/remote/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Founderizer.Setup/**/*.cs;../Founderizer.Setup/Founderizer.Setup.csproj" Exclude="../Founderizer.Setup/bin/**;../Founderizer.Setup/obj/**" Link="sources/setup/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

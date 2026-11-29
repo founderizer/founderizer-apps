@@ -3,10 +3,17 @@
 # in UTM's own QEMU, run with no window, driven over SSH with a key.
 #
 #   vm.sh create              make the VM from the downloads and install Windows (once)
-#   vm.sh start               start the VM and wait until SSH answers
+#   vm.sh start               start the VM, wait until SSH answers, and read that no crash leaves it (no-reports.ps1):
+#                             the start fails at a fault, and sets nothing
+#   vm.sh no-reports [<then> [<run>]]   the same read on any machine that vm.sh reaches; <then> is the step that the
+#                             failure line names after its command, and <run> how that command runs (proof-a/
+#                             azure-pc-make.sh forward gives Azure's run command). run, desktop, picture and hold read
+#                             first too, and refuse at a fault. The mark no-reports-clean in FZ_VM_DIR is only the
+#                             record of the last clean read
 #   vm.sh stop                shut Windows down and wait until QEMU has ended
 #   vm.sh status              say whether the VM runs, and its uptime
-#   vm.sh run <command>       run a PowerShell command in the VM (an SSH session)
+#   vm.sh run <command>       run a PowerShell command in the VM (an SSH session), after the read of no-reports.ps1
+#   vm.sh fix <command>       the same with no read: only for the command of a failed read
 #   vm.sh copy <from> <to>    copy files with scp; write the VM's side as vm:<path>
 #   vm.sh desktop <command>   run a PowerShell command in the signed-in user's desktop
 #                             session, wait for it, and print its output
@@ -155,6 +162,40 @@ wait_for_ssh() {
         sleep 5
         waited=$((waited + 5))
     done
+}
+
+# No crash leaves the machine (README.md, "What Windows Setup and the first-logon script change in Windows"): the read
+# of no-reports.ps1 (the machine policy Disabled of Windows Error Reporting at 1, the one that stops its reports; the
+# consent policies; AllowTelemetry at the edition's lowest level, and DiagTrack stopped and off where that level is 1;
+# no just-in-time debugger, no local dump, no agent that sends the event log). setup/first-logon.ps1 sets the values in
+# the VM, proof-a/azure-pc-setup.ps1 on proof A's PC at Azure; create, each start and no-reports read them, and stop at a
+# fault. run, desktop, picture and hold read first too. They never set a value: the failure line names the one
+# command that closes each fault that a command can close, with vm.sh fix (a machine made before 28 November 2026
+# needs it once). A caller names the machine and its fix verb in FZ_VM_NAME and FZ_VM_FIX (cloud/cloud.sh: "lane 1's
+# machine", "cloud.sh 1 fix"); they change the words only. check_no_error_reports <what the caller does after it> [<run>]
+check_no_error_reports() {
+    local again="$1" run="${2:-${FZ_VM_FIX:-}}" who="${FZ_VM_NAME:-the machine of $dir}" said faults fix then="" base
+    # The mark is only the record of the last clean read: each verb that can start a program reads again.
+    rm -f "$dir/no-reports-clean"
+    said="$(vm_ps "$(cat "$here/no-reports.ps1")" | tr -d '\r')" ||
+        die "the read of crash reports on $who did not run, or stopped at an error (above); it runs"
+    if printf '%s\n' "$said" | grep -qx clean && ! printf '%s\n' "$said" | grep -q '^fault: '; then
+        printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf '%s\n' "$said" | sed -n 's/^edition: //p')" > "$dir/no-reports-clean"
+        say "no crash reports: $(printf '%s\n' "$said" | sed -n 's/^edition: //p'); Disabled, DefaultConsent and DefaultOverrideBehavior 1, AllowTelemetry at that level, Defender's samples never sent, no debugger, no IFEO or SilentProcessExit of our programs, no local dump, no agent of the event log"
+        return 0
+    fi
+    faults="$(printf '%s\n' "$said" | sed -n 's/^fault: //p' | sed '$!s/$/;/' | tr '\n' ' ' | sed 's/ $//')"
+    fix="$(printf '%s\n' "$said" | sed -n 's/^fix: //p')"
+    [ -n "$faults" ] || die "the read of crash reports on $who gave no verdict: $(printf '%s' "$said" | tr '\n' ' ')"
+    [ -n "$run" ] || run="FZ_VM_DIR='$dir' FZ_VM_PORT=$port app/windows/vm/vm.sh fix"
+    [ -n "$fix" ] && then=" Close it once, then $again: $run '$fix'"
+    # A copy of proof A's clean PC (proof-a/clean-pc.sh) takes its state from the base: the command goes to the base.
+    case "$(basename "$dir")" in
+        founderizer-windows-proof-a-copy-*)
+            base="${dir%-copy-*}"
+            [ -f "$dir/remote" ] || then="$then (this is a copy of proof A's clean PC: give the command to its base, $base, started on its own port, so that each later copy has it)" ;;
+    esac
+    die "$who can send a crash to Microsoft or keep a dump of it: $faults. It runs; run, desktop, picture and hold refuse until a clean read.$then"
 }
 
 # Starts a program in a new session, detached from this shell, and writes its pid.
@@ -407,6 +448,7 @@ create_vm() {
         sleep 5
         waited=$((waited + 5))
     done
+    check_no_error_reports "go on with vm.sh start"
     say "Windows is installed, and $user is signed in"
 }
 
@@ -511,9 +553,10 @@ if [ -n "$remote" ]; then
     esac
 fi
 case "$command" in
-    create) create_vm ;;
-    start) start_vm; wait_for_ssh 600; say "the VM runs; SSH answers on 127.0.0.1:$port" ;;
-    stop) stop_vm ;;
+    create) rm -f "$dir/no-reports-clean"; create_vm ;;
+    start) rm -f "$dir/no-reports-clean"; start_vm; wait_for_ssh 600; check_no_error_reports "start again"; say "the VM runs; SSH answers on 127.0.0.1:$port" ;;
+    no-reports) check_no_error_reports "${1:-run vm.sh no-reports again}" "${2:-}" ;;
+    stop) rm -f "$dir/no-reports-clean"; stop_vm ;;
     status)
         if running; then
             printf 'running, pid %s\n' "$(cat "$run_dir/qemu.pid")"
@@ -522,12 +565,14 @@ case "$command" in
         else
             echo "stopped"
         fi ;;
-    run) [ $# -gt 0 ] || die "run needs a command"; vm_ps "$*" ;;
+    run) [ $# -gt 0 ] || die "run needs a command"; check_no_error_reports "run it again"; vm_ps "$*" ;;
+    fix) [ $# -gt 0 ] || die "fix needs a command"; vm_ps "$*" ;;
     copy) [ $# -ge 2 ] || die "copy needs a source and a destination"; copy_files "$@" ;;
     desktop)
+        check_no_error_reports "run it again"
         case "$*" in *frames.ps1*|*notify.ps1*|*toastpress.ps1*) no_value_on_screen ;; esac
         desktop "$@" ;;
-    picture) no_value_on_screen; picture "${1:-}" ;;
+    picture) check_no_error_reports "take it again"; no_value_on_screen; picture "${1:-}" ;;
     screen)
         no_value_on_screen
         out="${1:-$PWD/windows-screen-$(date +%Y%m%d-%H%M%S).png}"
@@ -596,7 +641,7 @@ for c in line:
     __import__("time").sleep(0.12)
 print(f"typed {len(line)} characters")
 ' "$qmp_socket" ;;
-    hold) hold_updates ;;
+    hold) check_no_error_reports "hold again"; hold_updates ;;
     release) release_updates ;;
     *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

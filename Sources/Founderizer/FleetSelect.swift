@@ -46,12 +46,14 @@ struct FleetOption<Value: Hashable> {
     var section: String?
     /// An action that deletes: its words and its mark in red.
     var destructive: Bool
+    /// A mark in the check mark's column of a row that has no check mark (`FleetMenuItem.trailing`).
+    var trailing: String?
 
     @_disfavoredOverload
     init(_ value: Value, _ title: String, subtitle: String? = nil, detail: String? = nil, mark: FleetSelectMark = .none,
-         section: String? = nil, destructive: Bool = false) {
+         section: String? = nil, destructive: Bool = false, trailing: String? = nil) {
         self.value = value; self.title = title; self.subtitle = subtitle; self.detail = detail; self.mark = mark; self.section = section
-        self.destructive = destructive
+        self.destructive = destructive; self.trailing = trailing
     }
 }
 
@@ -109,7 +111,7 @@ struct FleetSelect<Value: Hashable, Label: View>: View {
         let items = options.map { option in
             FleetMenuItem(title: option.title, subtitle: option.subtitle, detail: option.detail, mark: option.mark,
                           checked: selection != nil && option.value == selection || checked.contains(option.value),
-                          destructive: option.destructive,
+                          trailing: option.trailing, destructive: option.destructive,
                           section: option.section)
         }
         // The row he chose, as the list showed it, to the page's newest action (`FleetMenuAnchor.Spot`).

@@ -1671,6 +1671,38 @@ extension SampleFleetTests {
 }
 
 extension SampleFleetTests {
+    /// **The bubble of a voice note in the sample fleet plays its sound** (`ChatPage.waitingBubble`, element 4 of the voice
+    /// page): the sample refuses the message, so this bubble is the only one that it gets. The bug that this stops: after
+    /// Send the sound is nowhere on the chat's page, so App Review cannot play what it recorded.
+    @MainActor @Test("the refused voice note of the sample has its play line in its bubble, and a typed message has none",
+                     .timeLimit(.minutes(1)))
+    func aVoiceNotesBubbleInTheSample() async throws {
+        try await Self.withoutHub {
+            let store = MobileStore()
+            try #require(store.pending == nil, "the simulator holds a request of its own")
+            store.startSample()
+            defer { store.leaveSample() }
+            store.chatRoute = [.chat("wren")]
+            await store.refresh()
+            let window = CardWindow(ChatPage(store: store, agent: "wren"))
+            defer { window.close() }
+            let play = "Play the voice note"
+            store.setDraft("Ship it on Monday.", for: "wren")
+            await store.send(to: "wren")
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(window.labels.contains("Not sent: This is a sample.") && !window.labels.contains(play))
+            store.setDraft("Ship it on Tuesday.", for: "wren")
+            await store.stage(Data("the sound of a voice note".utf8), name: VoiceNote.name, mime: VoiceNote.mime,
+                              for: MobileStore.stageKey(agent: "wren"))
+            await store.send(to: "wren")
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(window.labels.contains(play), "the bubble has no play line")
+            #expect(store.pending?.notSentLine == "Not sent: This is a sample.")
+        }
+    }
+}
+
+extension SampleFleetTests {
     /// **The chats' drafts and the files that he picked belong to their generation** (`MobileStore.readSnapshot`,
     /// `composersPlace`, `forgetComposers`): at the first read of another generation they go, from memory, from the
     /// disk and with the files' bytes; a read of the same one keeps them, also at another form of the hub's address,
@@ -2052,6 +2084,20 @@ private final class PictureHub: LoopbackHub, @unchecked Sendable {
         window.rootViewController = nil
         Self.accessibility(false)
     }
+
+    /// **A picture of the card as it draws now, for a person's look**, as a PNG file in the folder that
+    /// `FOUNDERIZER_PICTURES` names (`TEST_RUNNER_FOUNDERIZER_PICTURES` for `xcodebuild test`), and nothing when a run
+    /// names none: the card's own height in the middle of the window, where it stands.
+    func picture(as name: String) throws {
+        guard let folder = ProcessInfo.processInfo.environment["FOUNDERIZER_PICTURES"] else { return }
+        let bounds = window.bounds
+        let fits = window.rootViewController?.view.sizeThatFits(CGSize(width: bounds.width, height: .greatestFiniteMagnitude)).height
+        let high = min(bounds.height, (fits ?? bounds.height) + 32)
+        let png = UIGraphicsImageRenderer(bounds: CGRect(x: 0, y: (bounds.height - high) / 2, width: bounds.width, height: high))
+            .pngData { _ in window.drawHierarchy(in: bounds, afterScreenUpdates: true) }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try png.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name))
+    }
 }
 
 extension SampleFleetTests {
@@ -2282,6 +2328,7 @@ extension SampleFleetTests {
             ])
             let keyCard = CardWindow(NeedCard(store: store, need: key, header: true))
             try await Task.sleep(for: .milliseconds(300))
+            try keyCard.picture(as: "key-card-iphone.png")
             let keyParts = Set(keyCard.parts.keys), keyWords = keyCard.labels
             keyCard.close()
             #expect(keyParts.contains("secret-need-10"), "the key card has no line with the key")

@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 using Windows.UI.ViewManagement;
+using Founderizer.Windows.Fleet;
 
 namespace Founderizer.Windows.Marks;
 
@@ -69,7 +70,7 @@ public sealed class ShimmerText : Grid
 
     /// <summary>Windows' animation effects were turned on or off: the motion follows at once.</summary>
     private void AnimationsChanged(UISettings sender, UISettingsAnimationsEnabledChangedEventArgs args) =>
-        DispatcherQueue?.TryEnqueue(Update);
+        DispatcherQueue?.Enqueue(Update);
 
     private void Update()
     {

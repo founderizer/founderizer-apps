@@ -152,7 +152,14 @@ struct AttachmentStrip: View {
         if !files.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 10) {
-                    ForEach(files) { chip($0) }
+                    ForEach(files) { file in
+                        // a voice note waits as its chip, "Voice note · 0:12" (element 3)
+                        if file.mime == VoiceNote.mime {
+                            VoiceNoteChip(store: store, file: file, composer: composer, removable: sending == nil)
+                        } else {
+                            chip(file)
+                        }
+                    }
                 }
                 .padding(.top, 8)
             }

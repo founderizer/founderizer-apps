@@ -232,9 +232,11 @@ public struct AskedCard: Sendable, Equatable {
     /// came after this time: the newest end that he has seen in this agent's card, and for a Mac that reads a fleet
     /// for the first time, that first reading's time, so that it does not show the fleet's whole past. `state`: the
     /// reading that `asks` came from, for the marks and the words of the things that only wait (the holds, the usage
-    /// limits and the subtasks that a task's wait reads).
-    public init(_ asks: [Ask], agent: String, after: Double, state: HubState? = nil) {
+    /// limits and the subtasks that a task's wait reads). `subtaskWaits`: that reading's `HubState.subtaskWaits` when
+    /// the caller has it already; nil works it out here, once for the card.
+    public init(_ asks: [Ask], agent: String, after: Double, state: HubState? = nil, subtaskWaits: [Int: [String]]? = nil) {
         var rows: [Row] = [], waits: [Row] = []
+        var subtasks = subtaskWaits
         for ask in asks where ask.isIn(chatOf: agent) {
             if let wait = ask.wait {
                 var request: Int?
@@ -248,7 +250,8 @@ public struct AskedCard: Sendable, Equatable {
                                 task: task.id, end: nil, until: nil))
             } else if !ask.isOver {
                 // Why it waits, and the task that a click opens, as its row in the chat says them.
-                let quiet = ChatAskRow(ask, agent: agent, state: state)
+                if subtasks == nil { subtasks = state?.subtaskWaits ?? [:] }
+                let quiet = ChatAskRow(ask, agent: agent, state: state, subtaskWaits: subtasks)
                 waits.append(Row(id: ask.id, title: ask.title, mark: .quiet(symbol: quiet.symbol, word: quiet.line), worker: nil,
                                  moves: quiet.moves, doing: nil, request: nil, waits: nil, failedWord: nil, task: quiet.task,
                                  end: nil, until: quiet.until))

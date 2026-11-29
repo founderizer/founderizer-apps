@@ -87,6 +87,14 @@ final class AgentSettingsModel {
         if let list = try? await HubClient().servers(hub: hub, database: database) { servers = list }
     }
 
+    /// **Where the agent can move** (`MoveTargets`, owner feature `agent_move_targets`), for the menu of its Server row:
+    /// read while the hub has the read. A read that fails keeps the one before.
+    private(set) var targets: MoveTargets?
+
+    func readTargets() async {
+        if let read = try? await HubClient().moveTargets(hub: hub, database: database, agent: agent) { targets = read }
+    }
+
     /// Keeps a reading for this model's hub generation only: a read that answers after the window moved to another
     /// keeps nothing there.
     private func keep(_ value: Any?, as name: String) {
@@ -200,7 +208,9 @@ final class AgentSettingsModel {
 /// just that: the provider", "If I have Claude, dont show anything about codex", and his "Yes, as shown" the same day to
 /// its picture. So it is one card:
 ///
-///   - **Server**: its name, which opens the server's page; a fault of that machine is the row's orange line.
+///   - **Server**: its name, which opens the server's page; a fault of that machine is the row's orange line. On a hub
+///     that says where an agent can move, the name is a menu of the servers that take it (`serverMenu`; F1 of the
+///     owner's feedback of 22 November 2026).
 ///   - **AI provider**: the provider's logo and its name as Add agent names it ("Claude", "ChatGPT"; `aiName`), and a
 ///     menu of the two only where the hub can switch the agent to the other one. A press on the other one opens its
 ///     setup and its switch under the row (`ProviderView`); the agent's own one closes them again.
@@ -244,6 +254,13 @@ struct AgentSetupView: View {
     /// second itself, as `Held` does.
     @State private var opened = ContinuousClock.now
     @State private var quietOver = false
+    /// A move from the Server menu is on its way, and the hub's words when it refused one, with the server that it
+    /// refused: the words go once the hub's read says that the server takes the agent now (`MoveMenu.refusalEnded`).
+    @State private var moving = false
+    @State private var moveError: String?
+    @State private var refusedServer: String?
+    /// The confirmation of a move onto the hub's own server of a hub that takes no agents (picture 3), while it shows.
+    @State private var hubMove: HubMoveRequest?
 
     /// The agent's machine, read before its Settings first open (`PagePrefetch`).
     static let prefetch = PagePrefetch("machines", feature: "machines") { try await HubClient().machines(hub: $0, database: $1) }
@@ -299,6 +316,19 @@ struct AgentSetupView: View {
                 async let machines: Void = model.readMachines()
                 _ = await (team, machines)
                 if features.contains(AgentRename.feature) { await model.readServers() }
+                if features.contains(MoveTargets.feature) {
+                    await model.readTargets()
+                    // the orange line of a refusal shows only while it is true (UI-PATTERNS.md): a turn that ended.
+                    // The stop of a move onto the hub's own server is the model's, so it goes on any later visit too.
+                    if let targets = model.targets {
+                        if let refused = refusedServer, MoveMenu.refusalEnded(server: refused, in: targets) {
+                            moveError = nil; refusedServer = nil
+                        }
+                        let share = store.hubShare()
+                        if share.mover == agent, let server = share.moveServer,
+                           MoveMenu.refusalEnded(server: server, in: targets) { share.forgetMove(of: agent) }
+                    }
+                }
                 // A sign-in, a machine check or a rename that he waits for is answered in seconds.
                 let quick = model.machine?.check?.isPending == true || model.machine?.login?.isOpen == true ||
                     AgentRename.job(of: agent, in: model.servers)?.isOpen == true
@@ -310,6 +340,13 @@ struct AgentSetupView: View {
         .task {
             do { try await Task.sleep(until: opened + LoadingLine.quiet, clock: .continuous) } catch { return }
             quietOver = true
+        }
+        // A press on the hub's own server of a hub that takes no agents: its confirmation over the window (picture 3).
+        .fleetModal(item: $hubMove) { request in
+            HubMoveCard(store: store, request: request) { hubMove = nil }
+                .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
+                .environment(\.glyphPresence, FleetSelectMark.agent(agent, state: store.state, isFresh: store.isFresh)
+                                .presence.map { [agent: $0] } ?? [:])
         }
         // Rename… or Deactivate from the agent's row in the sidebar: this page opened for it, and does it here.
         .onChange(of: store.agentAction, initial: true) { _, request in
@@ -325,22 +362,148 @@ struct AgentSetupView: View {
     /// while it is wrong — **on the row's own line, beside the server's name**, so the row keeps its one height and
     /// nothing under it moves when the words come or go (the rows moved 12 pt). A provider that is signed out is the
     /// Account row's to say.
+    ///
+    /// **On a hub that says where an agent can move, the capsule is a menu** (`serverMenu`; F1 of the owner's feedback
+    /// of 22 November 2026: "moving an agent to an existing server should be a one-click action", his "The Server row
+    /// becomes a menu, as the AI provider row", and his "Yes, as drawn" to its pictures). A refusal of a move is the
+    /// row's orange line, in the hub's words. While a move waits (F1 P3: the hub's `waiting`, which no hub gives yet) the
+    /// same place has the muted line of picture 2a.
     @ViewBuilder private func serverRow(_ state: FleetAgent) -> some View {
         if features.contains("machines") {
             let machine = model.machine
+            let own = model.targets?.server ?? machine?.machine
             FormRow("Server", symbol: (machine?.os.name ?? "").hasPrefix("macOS") ? "desktopcomputer" : "server.rack") {
                 HStack(spacing: FleetSpace.inside) {
-                    if let warning = serverWarning(state) {
+                    if let warning = moveStop ?? serverWarning(state) {
                         Text(warning).font(FormMetrics.detail).foregroundStyle(.orange).lineLimit(1)
                             .textSelection(.enabled).accessibilityIdentifier("settings-server-warning")
+                    } else if let line = MoveMenu.line(model.targets) {
+                        Text(line).font(FormMetrics.detail).foregroundStyle(FleetStyle.muted).lineLimit(1)
+                            .accessibilityIdentifier("settings-server-move")
                     }
-                    Button(machine?.machine ?? String(l10n: "Open")) { store.destination = .server(machine?.machine ?? agent) }
-                        .buttonStyle(FleetOutlineButtonStyle())
-                        .help("Its server: system, Founderizer, security, CPU, memory, disk and agents")
-                        .accessibilityIdentifier("settings-server")
+                    // A menu once the hub's read says that this agent moves with nothing to drop (`offersMoves`: its
+                    // signed logins and the Fleet Manager's vault stay behind until F1 P5); else today's button.
+                    if let own, features.contains(MoveTargets.feature), state.placed, model.targets?.offersMoves == true {
+                        serverMenu(own: own)
+                    } else {
+                        Button(machine?.machine ?? String(l10n: "Open")) { store.destination = .server(machine?.machine ?? agent) }
+                            .buttonStyle(FleetOutlineButtonStyle())
+                            .help("Its server: system, Founderizer, security, CPU, memory, disk and agents")
+                            .accessibilityIdentifier("settings-server")
+                    }
                 }
             }
         }
+    }
+
+    /// What a press in the Server menu chose: a server of the fleet, New server, or Open of the agent's own server.
+    enum ServerChoice: Hashable {
+        case server(String)
+        case newServer
+        case open(String)
+    }
+
+    /// **The Server menu** (picture 1): the servers that can take the agent (`MoveMenu.rows`), each with its mark and
+    /// its name, "Hub" beside the hub's own server, the check mark on the agent's own server and the clock on the server
+    /// where its move waits to go (picture 2b); then New server; then, under a line, Open of its own server, which is the
+    /// capsule's press of before.
+    private func serverMenu(own: String) -> some View {
+        let rows = model.targets.map { MoveMenu.rows($0) } ?? []
+        let mac = rows.first { $0.here }?.mac ?? (model.machine?.os.name ?? "").hasPrefix("macOS")
+        return FleetSelect("Server", options: Self.serverOptions(rows, own: own), selection: ServerChoice.server(own),
+                           onSelect: { pick($0, rows: rows) }) {
+            FleetSelectLabel(title: own, mark: .symbol(mac ? "desktopcomputer" : "server.rack"))
+        }
+        .disabled(moving || store.hubShare().moving)
+        .accessibilityIdentifier("settings-server")
+    }
+
+    /// The menu's options in the picture's order. "New server" is the last choice of the servers (F2's seam: there it
+    /// opens Add server for this agent).
+    static func serverOptions(_ rows: [MoveMenu.Row], own: String) -> [FleetOption<ServerChoice>] {
+        rows.map { row in
+            FleetOption(ServerChoice.server(row.server), row.server, detail: row.hub ? String(l10n: "Hub") : nil,
+                        mark: .symbol(row.mac ? "desktopcomputer" : "server.rack"), trailing: row.waitsHere ? "clock" : nil)
+        } + [FleetOption(ServerChoice.newServer, String(l10n: "New server"), mark: .symbol("plus")),
+             FleetOption(ServerChoice.open(own), String(l10n: "Open \(own)"), mark: .symbol("arrow.up.forward.square"),
+                         section: " ")]
+    }
+
+    /// **One press in the Server menu.** A server that can take the agent: the move goes at once, against the newest
+    /// team.json, and nothing asks first (picture 1), except the hub's own server of a hub that takes no agents, whose
+    /// confirmation shows (picture 3). The hub's own server that has no server service yet: this Mac's step there
+    /// first, then the move (`HubShareModel.move`). Those two are F1 P8's, which is held: no row gives them now
+    /// (`MoveMenu.hubMoveHeld`). The agent's own server changes nothing here: a press there ends a
+    /// move that waits, once the hub keeps such moves (F1 P3), and today no move waits.
+    private func pick(_ choice: ServerChoice, rows: [MoveMenu.Row]) {
+        switch choice {
+        case .open(let name): store.destination = .server(name)
+        case .newServer: newServer()
+        case .server(let name):
+            let press = MoveMenu.press(rows.first { $0.server == name })
+            guard press != .nothing, !moving else { return }
+            moveError = nil; refusedServer = name
+            store.hubShare().forgetMove(of: agent)
+            switch press {
+            case .confirm:
+                hubMove = HubMoveRequest(agent: agent, server: name, step: rows.first { $0.server == name }?.service ?? true)
+            case .rootStepFirst:
+                let share = store.hubShare()
+                Task {
+                    guard await store.writable() else { return }
+                    moveError = await share.move(agent: agent, server: name, share: false, store: store)
+                }
+            case .move: Task { await move(to: name) }
+            case .nothing: break
+            }
+        }
+    }
+
+    /// New server, the menu's last choice of the servers: Add server, as its button on the Servers page opens it. F2 of
+    /// the owner's feedback (piece P1) makes it Add server for this agent, which then goes onto the new server.
+    private func newServer() {
+        store.destination = .addServer
+    }
+
+    /// The move of the agent onto a server that takes it, against the newest team.json, once more after another write
+    /// changed it. A refusal is the Server row's orange line, in the hub's words.
+    private func move(to server: String) async {
+        guard !moving, let database = store.state?.db else { return }
+        moving = true
+        defer { moving = false }
+        guard await store.writable() else { return }
+        for attempt in 0..<2 {
+            do {
+                let team = try await HubClient().team(hub: store.hub, database: database)
+                _ = try await HubClient().moveAgent(hub: store.hub, database: database, client: store.installation,
+                                                    agent: agent, sha256: team.sha256, server: server, shareHub: false)
+                await store.refresh()
+                async let machines: Void = model.readMachines()
+                async let targets: Void = model.readTargets()
+                _ = await (machines, targets)
+                return
+            } catch let HubError.refusal(refused) {
+                if refused.status == 409, attempt == 0, refused.means(.teamChanged) { continue }
+                moveError = refused.words; return
+            } catch {
+                moveError = String(l10n: "The hub has not answered. Try again."); return
+            }
+        }
+    }
+
+    /// What stopped the newest move from the menu: the hub's refusal, or the words of a move onto the hub's own server
+    /// whose confirmation's card is closed. It stands before a fault of the machine, as the answer to his own press.
+    private var moveStop: String? {
+        let share = store.hubShare()
+        return Self.moveStop(error: moveError, agent: agent, mover: share.mover, moving: share.moving,
+                             words: share.moveWords)
+    }
+
+    /// The words of `moveStop`: the refusal of this page's own move, else the stop of a move onto the hub's own server
+    /// of this agent, once that move does not run any more.
+    static func moveStop(error: String?, agent: String, mover: String?, moving: Bool, words: String?) -> String? {
+        if let error { return error }
+        return mover == agent && !moving ? words : nil
     }
 
     private func serverWarning(_ state: FleetAgent) -> String? {

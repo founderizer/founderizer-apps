@@ -9,37 +9,163 @@ import Foundation
 /// match is all but certain), and a long unbroken run of letters and digits in both cases that reads as random. It
 /// is a guard and not a filter: the owner can always go on, and a text that it misses is no worse than before.
 public enum KeyInText {
-    /// The keys with a shape of their own. A private key matches from its first line to its last.
-    private static let shapes: [NSRegularExpression] = [
-        #"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]{0,20000}?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?"#,
-        #"\bsk-(?:ant-[a-z0-9]+-|proj-|svcacct-|admin-|or-v1-)?[A-Za-z0-9_-]{20,}"#,     // Anthropic, OpenAI, OpenRouter
-        #"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"#, #"\bwhsec_[A-Za-z0-9]{20,}"#,          // Stripe
-        #"\bgh[pousr]_[A-Za-z0-9]{30,}"#, #"\bgithub_pat_[A-Za-z0-9_]{40,}"#, #"\bglpat-[A-Za-z0-9_-]{20,}"#,
-        #"\bxox[abposr]-[A-Za-z0-9-]{10,}"#, #"\bxapp-[A-Za-z0-9-]{10,}"#,                     // Slack
-        #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#, #"\bAIza[0-9A-Za-z_-]{35}"#,                          // AWS, Google
-        #"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"#,                                       // SendGrid
-        #"\b(?:hf|gsk|r8|npm|xai|pplx|tvly|lin_api|shpat|shpss|dop_v1)_[A-Za-z0-9_-]{20,}"#,
-        #"\b(?:xai|pplx)-[A-Za-z0-9]{30,}"#,
-        #"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"#,                    // a signed token
+    /// The keys with a shape of their own that a plain search of their pattern finds. A private key (`privateKeys`)
+    /// and a signed token (`tokens`) have a walk of their own; `shapeFinds` reads all of them in one order. **No part is
+    /// written `[set]{n,}`**, which ICU runs as a counted loop with one frame on its backtrack stack for each letter: at
+    /// some 350,000 to 600,000 letters the stack overflowed, and NSRegularExpression then gave no find of that shape in
+    /// the whole text (" sk-" + 500,000 letters + " " + a key found nothing; Reader A, 28 November 2026). `[set]{n}[set]*`
+    /// matches the same letters in the same order of tries, and ICU runs its `*` with no frame for each letter.
+    private static let patterns: [NSRegularExpression] = [
+        // Anthropic, OpenAI, OpenRouter
+        #"\bsk-(?:ant-[a-z0-9]+-|proj-|svcacct-|admin-|or-v1-)?[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*"#,
+        #"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16}[A-Za-z0-9]*"#, #"\bwhsec_[A-Za-z0-9]{20}[A-Za-z0-9]*"#,      // Stripe
+        #"\bgh[pousr]_[A-Za-z0-9]{30}[A-Za-z0-9]*"#, #"\bgithub_pat_[A-Za-z0-9_]{40}[A-Za-z0-9_]*"#,
+        #"\bglpat-[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*"#,
+        #"\bxox[abposr]-[A-Za-z0-9-]{10}[A-Za-z0-9-]*"#, #"\bxapp-[A-Za-z0-9-]{10}[A-Za-z0-9-]*"#,               // Slack
+        #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#, #"\bAIza[0-9A-Za-z_-]{35}"#,                                     // AWS, Google
+        #"\bSG\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*\.[A-Za-z0-9_-]{16}[A-Za-z0-9_-]*"#,                       // SendGrid
+        #"\b(?:hf|gsk|r8|npm|xai|pplx|tvly|lin_api|shpat|shpss|dop_v1)_[A-Za-z0-9_-]{20}[A-Za-z0-9_-]*"#,
+        #"\b(?:xai|pplx)-[A-Za-z0-9]{30}[A-Za-z0-9]*"#,
     ].map { try! NSRegularExpression(pattern: $0) }
+
+    /// **A private key: its header, then its END line**, which begins at most `privateMost` UTF-16 units after the
+    /// header's end (the shape was `HEADER(?:[\s\S]{0,20000}?END)?`, whose lazy part ICU counts in code points, and the
+    /// hub and the PC in UTF-16 units: the validator's N2, 28 November 2026). `privateEnds` finds each start of an END
+    /// line, so each is read once.
+    private static let privateHead = try! NSRegularExpression(pattern: #"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"#)
+    private static let privateEnd = try! NSRegularExpression(pattern: #"-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----"#)
+    private static let privateEnds = try! NSRegularExpression(pattern: #"(?=-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)"#)
+    private static let privateMost = 20_000
+
+    /// **A signed token: three parts, each of 8 to 4,096 letters** (28 November 2026). With no top, ICU's backtrack
+    /// stack overflowed at about 100,000 letters after " eyJ" with no ".", and then NSRegularExpression found no token
+    /// in the whole text. With the top, a try costs at most about 8,200 steps. The same pattern in the hub's and the
+    /// PC's copies of the rule. Each find of it begins at a find of `tokenStart`.
+    private static let token = try! NSRegularExpression(
+        pattern: #"\beyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,4096}\.[A-Za-z0-9_-]{8,4096}"#)
+    private static let tokenStart = try! NSRegularExpression(pattern: #"\beyJ"#)
 
     /// A run that can be a key with no shape of its own: base64 and URL-safe letters, at least 32 of them.
     private static let run = try! NSRegularExpression(pattern: #"[A-Za-z0-9+/=_-]{32,4096}"#)
 
-    /// The first part of `text` that looks like a key, or nil.
-    public static func first(in text: String) -> Range<String.Index>? {
-        let whole = NSRange(text.startIndex..., in: text)
-        var found: NSRange?
-        for shape in shapes {
-            if let match = shape.firstMatch(in: text, range: whole), found.map({ match.range.location < $0.location }) ?? true {
-                found = match.range
+    /// **The text's UTF-16 units in a buffer of their own**, which NSRegularExpression reads in place. A Swift string
+    /// has no such buffer, so a search of it with transparent bounds copies the whole text first: each try of a walk
+    /// would cost the text's length.
+    static func units(_ text: String) -> NSString {
+        let words = text as NSString, count = words.length
+        guard count > 0, let memory = malloc(count * MemoryLayout<unichar>.stride) else { return words }
+        let buffer = memory.bindMemory(to: unichar.self, capacity: count)
+        words.getCharacters(buffer, range: NSRange(location: 0, length: count))
+        return NSString(charactersNoCopy: buffer, length: count, freeWhenDone: true)
+    }
+
+    /// **Each find of each key with a shape of its own**, by shape, each in the order of the text: a private key
+    /// (`privateKeys`), each pattern of `patterns`, and a signed token (`tokens`). Each find is the one that a plain
+    /// search of its shape gives: the first match at or after the end of the one before.
+    static func shapeFinds(in units: NSString) -> [[NSRange]] {
+        let string = units as String, whole = NSRange(location: 0, length: units.length)
+        return [privateKeys(in: units)] + patterns.map { $0.matches(in: string, range: whole).map(\.range) }
+            + [tokens(in: units)]
+    }
+
+    /// **The private keys of a text in one pass**, as the hub's `key_private_finds` finds them: the first header from
+    /// the end of the find before, with the first END line that begins at or after the header's end and at most
+    /// `privateMost` units after it, else the header alone. The lazy search read up to 20,000 units after each header,
+    /// so a megabyte of headers with no END line took about 10 s.
+    private static func privateKeys(in units: NSString) -> [NSRange] {
+        let string = units as String, length = units.length
+        var out: [NSRange] = [], at = 0, ends: [Int]?
+        while let header = privateHead.firstMatch(in: string, range: NSRange(location: at, length: length - at)) {
+            let starts = ends ?? privateEnds.matches(in: string, range: NSRange(location: 0, length: length)).map(\.range.location)
+            ends = starts
+            let after = NSMaxRange(header.range)
+            var end = after
+            let next = firstIndex(starts) { $0 >= after }
+            if next < starts.count, starts[next] - after <= privateMost,
+               let line = privateEnd.firstMatch(in: string, options: .anchored,
+                                                range: NSRange(location: starts[next], length: length - starts[next])) {
+                end = NSMaxRange(line.range)
             }
+            out.append(NSRange(location: header.range.location, length: end - header.range.location))
+            at = end
         }
-        let words = text as NSString
+        return out
+    }
+
+    /// **The signed tokens of a text in one pass**, as the walks of the hub (`key_shape_finds_by_start`) and of the PC
+    /// find them: each start that `tokenStart` finds, from the end of the find before, tried in place. A failed try
+    /// leaves out the later starts that fail too. Let `end` be the end of the run of the token's letters that begins at
+    /// the start: no letter of the run is ".", so the first part of each start in the run ends at `end`. After a first
+    /// part of at most 4,096 letters, each later start in the run fails too (the same rest after `end`, a shorter first
+    /// part), and the walk goes on at `end`. After a longer one, a later start whose first part has at most 4,096
+    /// letters can match, so the walk goes on at the first of them, `end` - 4,099 (3 units for "eyJ"). A plain search
+    /// tried each start of a long run: " " + "eyJ-" x 10,000 took 8.7 s, and a megabyte took minutes.
+    private static func tokens(in units: NSString) -> [NSRange] {
+        let string = units as String, length = units.length
+        var out: [NSRange] = [], at = 0
+        tokenStart.enumerateMatches(in: string, options: [], range: NSRange(location: 0, length: length)) { start, _, _ in
+            guard let start = start?.range.location, start >= at else { return }
+            if let match = token.firstMatch(in: string, options: [.anchored, .withTransparentBounds],
+                                            range: NSRange(location: start, length: length - start)) {
+                out.append(match.range)
+                at = NSMaxRange(match.range)
+                return
+            }
+            var end = start
+            while end < length, isTokenLetter(units.character(at: end)) { end += 1 }
+            at = end - start - 3 <= 4096 ? end : end - 4099
+        }
+        return out
+    }
+
+    /// A letter of a signed token's parts: A-Z, a-z, 0-9, "_" and "-".
+    private static func isTokenLetter(_ unit: unichar) -> Bool {
+        (0x41...0x5A).contains(unit) || (0x61...0x7A).contains(unit) || (0x30...0x39).contains(unit)
+            || unit == 0x5F || unit == 0x2D
+    }
+
+    /// The first index of `items` whose item `holds`, or their count: `holds` is false for each item before it and
+    /// true for each item after it.
+    private static func firstIndex<Item>(_ items: [Item], where holds: (Item) -> Bool) -> Int {
+        var low = 0, high = items.count
+        while low < high {
+            let middle = (low + high) / 2
+            if holds(items[middle]) { high = middle } else { low = middle + 1 }
+        }
+        return low
+    }
+
+    /// **The finds of the keys with a shape of their own that count**, in the order of the text: each find of each
+    /// shape, in the order of `shapeFinds`, that overlaps no find of a shape before it. The finds of one shape do not
+    /// overlap each other, so each shape's finds merge into the list once, and the list stays in the order of the text
+    /// (a megabyte of private keys' headers compared each with each before). `first(in:)` takes the first of them, so
+    /// it is the first part of `all(in:)` (Reader A and B, 28 November 2026: "glpat-sk-…" gave the GitLab find from
+    /// `first` and the OpenAI find from `all`, and "Save it as a secret" cut what `first` gave).
+    static func shaped(in units: NSString) -> [NSRange] {
+        var shaped: [NSRange] = []
+        for finds in shapeFinds(in: units) {
+            let own = finds.filter { !overlaps($0, shaped) }
+            if !own.isEmpty { shaped = (shaped + own).sorted { $0.location < $1.location } }
+        }
+        return shaped
+    }
+
+    /// Whether `range` overlaps one of `ranges`, which do not overlap each other and are in the order of the text: the
+    /// first of them that ends after `range` begins is the only one that can.
+    private static func overlaps(_ range: NSRange, _ ranges: [NSRange]) -> Bool {
+        let next = firstIndex(ranges) { NSMaxRange($0) > range.location }
+        return next < ranges.count && ranges[next].location < NSMaxRange(range)
+    }
+
+    /// The first part of `text` that looks like a key, or nil: the first part of `all(in:)`, which it reads no
+    /// further than it needs.
+    public static func first(in text: String) -> Range<String.Index>? {
+        let words = units(text), string = words as String, whole = NSRange(location: 0, length: words.length)
+        var found = shaped(in: words).first
         var read = Words(words)
         // A run comes first only when it ends before the key with a shape begins: a run that holds that key is no
         // better a guess at it, and `NAME=sk-…` is the key and not its name.
-        for match in run.matches(in: text, range: whole) where found.map({ NSMaxRange(match.range) <= $0.location }) ?? true {
+        for match in run.matches(in: string, range: whole) where found.map({ NSMaxRange(match.range) <= $0.location }) ?? true {
             let value = assigned(match.range, of: words)
             if value.length >= 32, !read.inPicture(value), !read.inAddressPath(value.location),
                looksRandom(words.substring(with: value)) { found = value; break }
@@ -266,18 +392,11 @@ public enum KeyInText {
     /// key with a shape of its own, and each run that reads as random outside of them (`first(in:)` finds one). A
     /// knowledge file's box asks only about a part that the hub's text of the file does not hold already.
     public static func all(in text: String) -> [Substring] {
-        let whole = NSRange(text.startIndex..., in: text)
-        func overlaps(_ range: NSRange, _ ranges: [NSRange]) -> Bool {
-            ranges.contains { NSIntersectionRange($0, range).length > 0 }
-        }
-        var shaped: [NSRange] = []
-        for shape in shapes {
-            for match in shape.matches(in: text, range: whole) where !overlaps(match.range, shaped) { shaped.append(match.range) }
-        }
-        let words = text as NSString
+        let words = units(text), string = words as String, whole = NSRange(location: 0, length: words.length)
+        let shaped = Self.shaped(in: words)
         var found = shaped, read = Words(words)
         // A run that holds a key with a shape is that key, as in `first(in:)`; its value after `NAME=` is what counts.
-        for match in run.matches(in: text, range: whole) {
+        for match in run.matches(in: string, range: whole) {
             let value = assigned(match.range, of: words)
             if value.length >= 32, !overlaps(value, shaped), !read.inPicture(value),
                !read.inAddressPath(value.location), looksRandom(words.substring(with: value)) { found.append(value) }

@@ -57,6 +57,9 @@ struct FleetMenuItem {
     var mark: FleetSelectMark = .none
     /// The check mark of a list's selection.
     var checked = false
+    /// **A mark of its own in the check mark's column**, an SF Symbol, for a row with no check mark: the clock of the
+    /// server where an agent's move waits to go (the Server menu of Runs on, the owner's picture 2b of 22 November 2026).
+    var trailing: String?
     var enabled = true
     /// An item that deletes, in red.
     var destructive = false
@@ -133,7 +136,7 @@ struct FleetMenuItem {
     /// Whether any row has a mark: then every row keeps the mark's column, so their words begin at one place.
     var marks: Bool { items.contains { !$0.mark.isNone } }
     /// Whether any row has the check mark: then every row keeps its column, as a list of several ticks always does.
-    var checks: Bool { ticks || items.contains(where: \.checked) }
+    var checks: Bool { ticks || items.contains { $0.checked || $0.trailing != nil } }
 
     /// The shown row under a point of the panel, in its own points, only where the rows show.
     func row(at point: CGPoint) -> Int? {
@@ -299,8 +302,13 @@ struct FleetMenuList: View {
             }.lineLimit(1)
             Spacer(minLength: 12)
             if model.checks {
-                Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(FleetStyle.text)
-                    .opacity(model.checked(index) ? 1 : 0).accessibilityHidden(true)
+                if let trailing = item.trailing, !model.checked(index) {
+                    Image(systemName: trailing).font(.system(size: 12)).foregroundStyle(FleetStyle.muted)
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(FleetStyle.text)
+                        .opacity(model.checked(index) ? 1 : 0).accessibilityHidden(true)
+                }
             }
         }
         .padding(.leading, FleetMenuMetrics.lead).padding(.trailing, FleetMenuMetrics.trail)

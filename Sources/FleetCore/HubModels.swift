@@ -729,6 +729,9 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// an open item of the manager's that is no conversation's question and no key request), as the hub decides it;
     /// nil from a hub before that version. The card draws its link only then (`clarifies`).
     public let clarify: Bool?
+    /// Owner feature `voice_notes`: true when the card takes an answer by voice, as the hub decides it (never a key, a
+    /// sign-in, access or money); nil from a hub before it. Not in `signsTheSame`, as `recommended`.
+    public let voice: Bool?
     /// His talk with the manager under the card, oldest first: his messages and its replies (`NeedMessage`); nil or
     /// empty for an item with none.
     public let talk: [NeedMessage]?

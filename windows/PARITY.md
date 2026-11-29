@@ -104,6 +104,8 @@ Mac, and a device route is all that the PC reaches.
 | `server_names` | waits (2.1) | |
 | `mac_setup` | not planned | the sitting at a new Mac runs on that Mac |
 | `agent_move` | waits (2.2) | |
+| `agent_move_targets` | waits (2.2) | where an agent can move, the Server menu of Runs on on the Mac (F1 P7); the menu leaves out each server with a `why` (`shares_server` too), so the PC needs words for a `why` code only on a page that shows one |
+| `agent_move_share_hub` | waits (2.2) | a move onto the hub's own server with the owner's confirmation (F1 P8), held: no hub lists it until P8's piece (UI-API.md 1.390); then root's step on that server runs over the owner's own SSH, which a PC gets with F3 |
 | `server_access` | waits (2.1) | |
 | `servers_for_apps` | waits (2.1) | |
 | `sealed_push` | not planned | decision D4 |
@@ -191,6 +193,77 @@ Mac, and a device route is all that the PC reaches.
   (`BuildDownload`). The publisher check, the unpack, the launcher and the swap wait for the screens; the release job
   and the website wait (`~/dev/founderizer-plans/windows-app-release-design.md`).
 - **Pings while the app is closed**: not planned in step 1 (decision D4).
+- **No crash at the app's end, and no crash report leaves the PC** (PC piece E1, 28 November 2026): built. The Mac
+  sends its own crash reports only with the owner's switch (`error_reports`); the PC sends none, and Windows Error
+  Reporting (WER) sends none of the app's for the kinds that part 2d measured (below).
+  (1) **The end.** The UI thread's context is `ExitSafeContext` (`Fleet/ExitSafeContext.cs`, installed by `App`): once
+  the window closed or the queue began its shutdown, it drops a continuation that WinUI's ended queue refuses, where
+  the dispatcher's own context threw on a pool thread and ended the process with 0xE0434352; before the exit, a refused
+  continuation is still a fault. Each callback that the app gives the queue, each timer's tick, the AppWindow's change
+  handler and a composition batch's end go through one wrapper (`Fleet/UiQueue.cs`, `QueueGuard`); after the exit
+  began, such a callback does not run. A callback that throws, there or in the context (an async void method's
+  exception), goes to the app's own end (3): WinUI raises no UnhandledException for it and would end the app with a
+  stowed exception (0xC000027B) and event 1000. `WindowRulesTests` holds that no callback goes around the wrapper. A
+  window that closed draws nothing more.
+  (2) **The exclusion.** Each program of the app's own takes its file name out of WER's reports for this user at each
+  start, before any other work (`CrashReports.First`, one body for the app's module initializer, the launcher and the
+  setup): `WerAddExcludedApplication(name, false)`, one value of HKCU only, read back; a failure is a line of
+  update.log and stops nothing. **WER matches by the file name only**: each other program named `Founderizer.App.exe`,
+  `Founderizer.exe` or `Founderizer-Setup-<version>-<arch>.exe` is out of this user's reports too, and a copy of the
+  app under another name is not. A name whose value was not there before goes into the install folder's record, and
+  the removal (`--uninstall`) takes away only those values; a value that another program set stays. When the value
+  cannot be read before or after its exclusion, the record keeps nothing, a line of update.log says so, and the removal
+  leaves that value. The same first work calls `WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP)` for the process (Door's
+  second layer): by Windows' rule for the flag (not measured: 2d removed only the exclusion), a report that WER still
+  makes carries no heap dump; the memory that the stacks point to can still hold small parts of data. The flag does not
+  change a dump that a setting of the PC asks for (below).
+  (3) **An exception that nothing caught** (`AppDomain.UnhandledException`, WinUI's `Application.UnhandledException`,
+  and the wrapper and the context above; each measured on lane 2 with a fault on purpose, `FOUNDERIZER_FAULT`) is one
+  line of update.log, with its types and frames and none of its words, at
+  most 32 K characters (a bound of the line, not of the log: the launcher trims the log to its newest half megabyte at
+  its own start, when it is over one megabyte), then the last acts of the app's parts (`LastActs`, at most 2 seconds), then the end by TerminateProcess
+  (exit code 70), also when the line cannot be written: no report, and no event 1026 or 1025 of ".NET Runtime" in
+  Windows' Application log. A task's exception that nobody read is a line too, and ends nothing. A throw after the
+  exit began (a continuation, also an async void method's throw that the ended queue refuses, or a callback of the
+  queue, as the window closes) is dropped, and is no crash: its record is one line of update.log with its types and
+  frames. So a throw out of the store's dispose, which comes in the window's Closed before any wait of the dispose
+  (`OwnerStore.DisposeAsync`), leaves its types and frames (measured on lane 2 with a fault on purpose at the dispose,
+  `FOUNDERIZER_FAULT=dispose`). A cancel, which a normal close makes, writes none (also a TaskCanceledException of an
+  HttpClient's timeout; an AggregateException of cancels only still writes one). These lines and those of tasks'
+  exceptions share one cap: 20 lines in a run, and then one line that says that the next are not written. A held
+  answer that cannot go at the end usually leaves no line (no finalizer runs at the exit): one that the outbox could
+  not take is the store's storage error (whose words are never written to the log), one whose later part fails ends in
+  its own task, and one that waits for its turn stops at the dispose. At the end each held answer goes, also when one
+  before it throws, and each other step of the dispose still runs.
+  **What can still reach WER or the log**, kind by kind: an access violation in native code (such as WinUI's
+  `Application.Start`), a native fast fail (0xC0000409, such as WinUI's input module `Microsoft.UI.Input.dll` ending
+  the app with FAST_FAIL_FATAL_APP_EXIT, seen in two reports of lane 3 on 25 November 2026), `Environment.FailFast` and
+  a stack overflow run no handler of the app and no last act. WER makes no report of them as far as the exclusion holds (2d measured it for a native fast
+  fail and for FailFast); where it does not hold, the report has no heap dump, by Windows' rule for the flag (not
+  measured). A kill makes no report and no event. A window that does not answer and that the owner closes can make a
+  hang report and event 1002: as far as the exclusion holds, no report; the event is Windows' own; neither is
+  measured. A stack overflow of .NET can write
+  event 1026 with its frames. For the others, Windows writes its own event 1000 ("Application Error": the program and its path, which holds the user's
+  folder (C:\Users\<name>\...) and which each user of the PC can read, its module and the exception's code, no words of the
+  exception) or .NET's event of a fatal error (1025 for FailFast). **The PC's own settings, which the app does not
+  change:** a machine policy of WER can override the user's settings; an administrator's `LocalDumps` (also
+  `LocalDumps\<exe>`) can still write a local dump, a full one with the heap at `DumpType=2`, and a just-in-time
+  debugger (`AeDebug` with `Auto=1`) can still start, for a crash that no handler of the app takes; a .NET dump variable
+  that the user or an administrator set (`DOTNET_DbgEnableMiniDump`: with the heap by default, full at
+  `DOTNET_DbgMiniDumpType=4`) can write a dump of such a crash. The flag of no heap changes none of these. For an exception that the app's handler takes, none of
+  them runs, as TerminateProcess ends the process before them. **No program of the app, and no library in its process,
+  turns on a crash dump** (no .NET dump variable, no LocalDumps or AeDebug key; `WindowRulesTests`). **The Windows App
+  SDK's own telemetry:** its packages have no build property of telemetry; what its runtime logs goes through Windows'
+  own diagnostic data, under the PC's setting, which the app does not change.
+  **update.log holds other lines too:** the updater's and the launcher's lines carry an exception's message (a path can
+  hold the user's name). Nothing sends update.log; a later send of it must not send it whole.
+  **2d, measured on Azure lane 2 (Windows Server 2025), 28 November 2026:** with the machine policies Disabled removed
+  and AllowTelemetry at 1 for the control's time, and both consent policies kept at 1, a control with no data named
+  `Founderizer.App.exe` with its exclusion removed was reported and SENT three times (CLR20r3 for an unhandled
+  exception and for FailFast, BEX64 for int 29h, a native fast fail; events 1001); the same control with the app's
+  exclusion made had no report folder and no event 1001 for the same three ends; the real app's faults (pool, ui, queue)
+  from a fresh copy had no report and no event. So the consent policies did not stop the reports, and the per-user
+  exclusion did. Not measured: an access violation in native code and a stack overflow.
 - **An answer that waits 5 seconds with Undo, Pause on an answered card while its task works, and a press of its mark
   that opens the task** (the Mac's `AnswerHolds` and `NeedRequestCard.lineEnd`, 21 November 2026; the owner's "Yes, 5
   seconds (Recommended)", "Both (Recommended)", "Yes, open task", "Gray pause, as the row" and "Yes, Undo there
