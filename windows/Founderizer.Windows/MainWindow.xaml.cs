@@ -102,7 +102,7 @@ public sealed partial class MainWindow : Window
         AgentRows.ItemsSource = rows;
 
         // The title bar is the window's own (W1, W2): tall, as it carries Back, with Windows' caption buttons in the
-        // page's colours. The window opens over the whole screen, as the Mac app does.
+        // page's colours. The window opens at 1440 x 900 in the middle of its screen, or over a small one (OpenPlace).
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
         var bar = AppWindow.TitleBar;
@@ -116,7 +116,7 @@ public sealed partial class MainWindow : Window
         bar.ButtonPressedBackgroundColor = Color.FromArgb(0x0A, 255, 255, 255);
         bar.ButtonPressedForegroundColor = Color.FromArgb(255, 0xE6, 0xE6, 0xE6);
         ShowIcon();
-        if (AppWindow.Presenter is OverlappedPresenter presenter) presenter.Maximize();
+        OpenPlace();
         // The least window (picture 11, the Mac's 960 by 560), in the screen's own pixels at the window's scale; the
         // pane and the panel give up width before the chat below 1440.
         Root.Loaded += (_, _) =>
@@ -240,6 +240,23 @@ public sealed partial class MainWindow : Window
         accelerator.Invoked += invoked;
         return accelerator;
     }
+
+    /// <summary>**Where the window opens** (Fleet/WindowPlace.cs), at each start as on the Mac, which keeps no place: 1440 x
+    /// 900 effective pixels in the middle of the work area of the screen that Windows opens it on, or the whole screen when
+    /// that work area is 1440 x 900 or smaller.</summary>
+    private void OpenPlace()
+    {
+        if (AppWindow.Presenter is not OverlappedPresenter presenter) return;
+        var area = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary).WorkArea;
+        var scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
+        var frame = (Math.Max(0, AppWindow.Size.Width - AppWindow.ClientSize.Width), Math.Max(0, AppWindow.Size.Height - AppWindow.ClientSize.Height));
+        var opening = WindowPlace.First(new WindowPlace.Screen(new WindowPlace.Box(area.X, area.Y, area.Width, area.Height), scale > 0 ? scale : 1), frame);
+        if (opening.Outer is { } box) AppWindow.MoveAndResize(new RectInt32(box.X, box.Y, box.Width, box.Height));
+        if (opening.Maximized) presenter.Maximize();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr window);
 
     /// <summary>**The window's icon**, which the taskbar and Alt+Tab show: the program's own
     /// (Founderizer.Windows/Brand.props), from its file beside Founderizer.App.exe, where Windows picks each size that

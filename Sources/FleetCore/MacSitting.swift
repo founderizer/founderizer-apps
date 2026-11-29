@@ -380,13 +380,30 @@ public struct MacAppleEventsWatch: Equatable, Sendable {
 }
 
 /// What the installer keeps on that Mac between two starts: the page it stands on, so that a power cut does not lose
-/// the owner's place, and the name of the root step it started. It holds no secret: the order stays in memory, and an
-/// install stopped before the join starts again from a new link code.
+/// the owner's place, and the name of the root step it started, with the installer's build that started it. It holds
+/// no secret: the order stays in memory, and an install stopped before the join starts again from a new link code.
 public struct MacSittingRecord: Codable, Equatable, Sendable {
     public var page: MacSittingPage
     public var run: String?
+    /// The installer's build (CFBundleVersion) that started `run`; none in a record from before 29 November 2026.
+    public var build: String?
 
-    public init(page: MacSittingPage, run: String? = nil) { self.page = page; self.run = run }
+    public init(page: MacSittingPage, run: String? = nil, build: String? = nil) {
+        self.page = page; self.run = run; self.build = build
+    }
+
+    /// **Whether a later opening comes back to the kept root step** (the run that `run` names): while it still runs,
+    /// when it ended well (the pages after the join come next), and when it failed only for the same build of the
+    /// installer, whose stop is still the true one. A failed run of another build is no sitting to come back to: a
+    /// release that fixes the stop (as 0.1.519 fixed the Chrome step of macOS 27.2) would else show the old stop
+    /// again and never run its own root step (mac-mini-1, 29 November 2026). The installer then starts as on a Mac
+    /// with no kept run: from the link code, or, on a Mac that has joined, with a new root step.
+    public func resumes(runs: Bool, status: Int?, build: String) -> Bool {
+        guard page == .setup, run != nil else { return false }
+        if runs { return true }         // a run of another build that still runs is watched too: never left unwatched
+        guard let status else { return false }
+        return status == 0 || self.build == build
+    }
 
     public static func read(_ url: URL) -> MacSittingRecord? {
         (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(MacSittingRecord.self, from: $0) }

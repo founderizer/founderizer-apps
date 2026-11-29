@@ -2905,15 +2905,16 @@ final class FleetStore {
 
     /// His words to the chat's agent, or his answer to a request in words: the box's words, or `words` where the app
     /// gives them (a reply that he pressed, `NeedAnswerBox.sendQuickReply`), with the box's files either way. Words
-    /// given here leave his box's own words as they are.
-    func send(needID: Int? = nil, words: String? = nil) async {
+    /// given here leave his box's own words as they are. `steps`: on a card with steps, the indexes that he pressed
+    /// before the question that his words answer (owner feature `need_steps`).
+    func send(needID: Int? = nil, words: String? = nil, steps: [Int]? = nil) async {
         let text = words ?? needID.map { answers[String($0)] ?? "" } ?? draft(for: chatAgent)
         let recipient = needID.flatMap { id in state?.needs.first { $0.id == id }?.by } ?? chatAgent
         let composer = needID.map { Self.stageKey(need: $0) } ?? Self.stageKey(agent: chatAgent)
         // A file that went up an hour ago may be another file under its number by now: it goes up again first.
         guard let ready = await freshFiles(for: composer) else { return }
         let (files, gifts) = outgoing(ready, of: composer)
-        await sendText(text, needID: needID, recipient: recipient, files: files, gifts: gifts)
+        await sendText(text, needID: needID, recipient: recipient, files: files, gifts: gifts, steps: steps)
     }
 
     /// **The files of a composer as a message carries them**: a skill that he gives, in a box that takes skills, goes
@@ -2938,6 +2939,9 @@ final class FleetStore {
         guard canWrite, let state, openNeeds.contains(where: { $0.id == need.id }) else { return }
         let options = need.choices
         guard options.indices.contains(choice) else { return }
+        // owner feature need_steps: on a card with steps only an option of the first question that ends the card (No)
+        // goes as one press; an option that goes on sends nothing (`NeedAnswerBox`), and the hub refuses it
+        if need.questions != nil, need.pressing(choice, after: []) != .ends(choice) { return }
         var approval: (statement: String, signature: String)?
         var refusal: String?
         switch await DoorCallSigning.approval(for: need, choice: choice, store: self, hub: hub, database: state.db) {
@@ -2992,6 +2996,25 @@ final class FleetStore {
         guard !ticked.isEmpty, ticked.allSatisfy(need.choices.indices.contains) else { return }
         let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
                                      choices: ticked, text: ticked.map { need.choices[$0] }.joined(separator: "; "))
+        do {
+            try outbox.save(request)
+            pending = request
+            sending = true
+        } catch {
+            storageFailed(String(l10n: "Cannot save this answer. Nothing was sent."), cause: error)
+            return
+        }
+        await transmit(request)
+    }
+
+    /// **His whole press on a card with steps** (owner feature `need_steps`, owner API 1.404): the index of the option
+    /// that he pressed at each question, and the hub writes a line for each. The same outbox, receipt and replay as a
+    /// press. Only on the card that he pressed: the reading's open item with the same questions.
+    func answer(_ need: OwnerNeed, steps pressed: [Int]) async {
+        guard canWrite, let state, let open = openNeeds.first(where: { $0.id == need.id }),
+              open.questions != nil, open.questions == need.questions, open.wholePress(pressed) else { return }
+        let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
+                                     steps: pressed, text: open.questionsAnswer(pressed))
         do {
             try outbox.save(request)
             pending = request
@@ -3098,7 +3121,8 @@ final class FleetStore {
     }
 
     private func sendText(_ value: String, needID: Int? = nil, recipient: String, replaces: String? = nil,
-                          files: [Int] = [], gifts: [Int] = [], about: MessagePlace? = nil, ask: String? = nil) async {
+                          files: [Int] = [], gifts: [Int] = [], about: MessagePlace? = nil, ask: String? = nil,
+                          steps: [Int]? = nil) async {
         guard canWrite, let state else { return }
         guard needID != nil || canChat(with: recipient) else { return }
         guard files.isEmpty || supportsAttachments else { return }
@@ -3109,6 +3133,13 @@ final class FleetStore {
         // A message carries text, or files, or both. Without a file it must carry text, as the hub asks.
         guard !text.isEmpty || !files.isEmpty || !gifts.isEmpty, text.count <= 16_000 else { return }
         if let needID, !openNeeds.contains(where: { $0.id == needID }) { return }
+        // owner feature need_steps: his words at a later question of a card with steps go with the indexes that he
+        // pressed before it, on that card only, and always with words (files go with words there)
+        let steps = steps.flatMap { $0.isEmpty ? nil : $0 }
+        if let steps {
+            guard let needID, let open = openNeeds.first(where: { $0.id == needID }), open.pressedSoFar(steps),
+                  !text.isEmpty else { return }
+        }
         // `about` only on a hub that takes it: an older hub refuses a field that it does not know.
         let about = state.ui_features?.contains("message_about") == true ? about : nil
         // `ask` only on a hub that takes it, as `about`
@@ -3117,6 +3148,7 @@ final class FleetStore {
         // words decide, so a tag typed in full counts and a broken one is words. [] stops the hub's own reading.
         let mentions = needID == nil ? agentTags(except: recipient)?.mentions(in: text) : nil
         let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: needID,
+                                     steps: steps, stepsThenWords: true,
                                      recipient: needID == nil && supportsDirectChat ? recipient : nil,
                                      replacesRequestID: replaces, attachments: files, about: about, mentions: mentions,
                                      skills: gifts.isEmpty ? nil : gifts.map { .give($0) }, ask: ask, text: text)

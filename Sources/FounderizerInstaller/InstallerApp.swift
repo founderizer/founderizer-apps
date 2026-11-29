@@ -79,6 +79,8 @@ final class InstallerModel {
     /// What the root step writes: its one word, its log and its end. Only root can write here.
     private static let state = URL(fileURLWithPath: "/var/run/founderizer-setup")
     private static let record = home.appendingPathComponent(".fleet/sitting.json")
+    /// This installer's build, kept with the root step that it starts (MacSittingRecord.resumes).
+    private static let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
     private static let loginItem = home.appendingPathComponent("Library/LaunchAgents/com.founderizer.installer.plist")
     private static let installed = "/Applications/Founderizer Installer.app"
     private static let restartMark = "/Users/Shared/.founderizer-restart"
@@ -174,8 +176,8 @@ final class InstallerModel {
             try? FileManager.default.removeItem(at: Self.work.appendingPathComponent(name))
         }
         let kept = MacSittingRecord.read(Self.record)
-        if let kept, kept.page == .setup, let run = kept.run, rootStepRuns || file("exit").flatMap({
-            MacSittingRead.status($0, run: run) }) != nil {
+        let status = kept?.run.flatMap { run in file("exit").flatMap { MacSittingRead.status($0, run: run) } }
+        if let kept, let run = kept.run, kept.resumes(runs: rootStepRuns, status: status, build: Self.build) {
             self.run = run
             page = .setup
             return watchRootStep()
@@ -393,7 +395,8 @@ final class InstallerModel {
         NSApplication.shared.activate()
         NSApplication.shared.windows.forEach { $0.orderFrontRegardless() }
         if next.isSmallWindow { keepInView() }
-        try? MacSittingRecord(page: next, run: next == .setup ? run : nil).write(Self.record)
+        try? MacSittingRecord(page: next, run: next == .setup ? run : nil, build: next == .setup ? Self.build : nil)
+            .write(Self.record)
         guard !cameBack else { return }
         switch next {
         case .automaticLogin: watchAutomaticLogin()

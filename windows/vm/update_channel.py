@@ -8,11 +8,11 @@ Only a build with the proofs' switch reads it, from the proofs' variables (FOUND
 a release build holds neither its address nor its key. The test key is made here, in the channel's own folder (outside
 any repository, the user's only), and is never a release key.
 
-    test_channel.py setup  --folder DIR                 make the test key and the TLS certificate once; print the
+    update_channel.py setup  --folder DIR                 make the test key and the TLS certificate once; print the
                                                         proofs' variables
-    test_channel.py offer  --folder DIR --zip FILE --version V --build N --arch A [--slot A] [--tamper what] [--cut]
-    test_channel.py none   --folder DIR [--slot A]      offer nothing for that kind of PC (404)
-    test_channel.py serve  --folder DIR [--port P]      serve until stopped; each request is a line of requests.log
+    update_channel.py offer  --folder DIR --zip FILE --version V --build N --arch A [--slot A] [--tamper what] [--cut]
+    update_channel.py none   --folder DIR [--slot A]      offer nothing for that kind of PC (404)
+    update_channel.py serve  --folder DIR [--port P]      serve until stopped; each request is a line of requests.log
 
 --tamper: "signature" (one bit of the signature changed), "sha256" (the checksum of other bytes, signed). --slot: the
 kind of PC whose read gets this manifest (the "other arch" refusal offers an x64 build to an arm64 PC). --cut: the next

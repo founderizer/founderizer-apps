@@ -150,6 +150,19 @@ Mac, and a device route is all that the PC reaches.
 
 ## What no feature name carries
 
+- **Where the window opens** (`Fleet/WindowPlace.cs`, `MainWindow.OpenPlace`; the owner's answer of 29 November 2026 to
+  point 4 of the PC's branding list, "1440 x 900, centred"):
+  - **The first window** is 1440 x 900 in the middle of the work area (the screen less the taskbar) of the screen that
+    Windows opens it on. On a work area of 1440 x 900 or smaller, in either side, or one too small for the window with
+    its edges (the parts that resize it), it opens over the whole screen (maximized). He can always make it larger or
+    smaller; its least size stays the Mac's 960 x 560.
+  - **The unit is the effective pixel** (the screen's own pixels divided by its scale), for the size and for the compare
+    with the work area: 1440 x 900 are the Mac's points, and a Mac point is a Windows effective pixel, so the window looks
+    as large at each scale (1800 x 1125 of the screen's pixels at 125 %), and "1440 x 900 or smaller" means the same
+    screen room at each scale (a 1920 x 1080 screen at 150 % is 1280 x 688 and opens the window over the whole screen).
+  - **As the Mac: no window place is kept; each start opens the first window.** The Mac opens over the whole visible
+    screen at each start, also after a smaller window was closed (`FounderizerApp.swift`: `defaultWindowPlacement`,
+    `restorationBehavior(.disabled)`).
 - **The background repair of servers that exist** (the Mac's sweep in `OwnerAccessSweep.swift` and `FleetStore.swift`: `ServerHardening`, `ServerMemory`, `ServerRestart`, `ServerUplink`, and the start guard for cloud-init's units that the area Setup, servers and owner tools builds now): **waits.** On a server that exists, the hub's own included, these root steps come only from the owner's Mac, so a fleet whose owner has only a PC gets each guard on new servers (the installers) and never on the servers that exist. The owner, 22 November 2026: "we need something reliable for ALL servers". It adds no element to a screen. Its order is rule 7 of section 0.1 of `~/dev/founderizer-plans/reliability-test-fleet-2026-11-21.md` (tested with the fault made on purpose, one server first, his fleet before the customers' track, one step takes it back), and its root part is read by the area Door and security, as the Mac's is. It needs the owner's computer on a PC (Windows step 2) before it can run. Piece L6 (the library, `Founderizer.Setup/RootJobs`) has the engine, the hardening, the browser parts and the access line, with the Mac's programs byte for byte; no round runs before the window's U4 starts it, and `ServerMemory`, `ServerRestart`, `ServerUplink` and `ServerLibraries` are the plan's L15.
 - **No first host key of a Mac, or of a server that the hub has not reported as Linux, at any port** (the Mac's
   `macServer` rule, `93d95edfb` and `b64e9670f`: such a key is the owner's own step, and `ssh` keeps none by itself):

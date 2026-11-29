@@ -2188,6 +2188,16 @@
         }
       }
     },
+    "%@'s device asks to join" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El dispositivo de %@ pide unirse"
+          }
+        }
+      }
+    },
     "%@'s own service, which is what loads the new checkout." : {
       "localizations" : {
         "es" : {
@@ -4726,6 +4736,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Permite las notificaciones de Founderizer en Ajustes del Sistema."
+          }
+        }
+      }
+    },
+    "Allowed" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Permitido"
           }
         }
       }
@@ -8386,6 +8406,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Terminadas"
+          }
+        }
+      }
+    },
+    "Ended (a join item)" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terminado"
           }
         }
       }
@@ -14620,6 +14650,56 @@
         }
       }
     },
+    "Not sent." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No enviado."
+          }
+        }
+      }
+    },
+    "Not sent. %@ cannot chat now." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No enviado. %@ no puede responder en el chat ahora."
+          }
+        }
+      }
+    },
+    "Not sent. The limit is 4,000 characters." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No enviado. El límite es de 4.000 caracteres."
+          }
+        }
+      }
+    },
+    "Not sent. The message held a saved secret." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No enviado. El mensaje contenía un secreto guardado."
+          }
+        }
+      }
+    },
+    "Not sent. You reached today's limit." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No enviado. Has llegado al límite de hoy."
+          }
+        }
+      }
+    },
     "Not sent: %@" : {
       "localizations" : {
         "es" : {
@@ -17350,6 +17430,16 @@
         }
       }
     },
+    "Refuse" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rechazar"
+          }
+        }
+      }
+    },
     "Refused" : {
       "localizations" : {
         "es" : {
@@ -19836,6 +19926,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "La configuración devolvió un estado no válido. Vuelve a conectar antes de continuar."
+          }
+        }
+      }
+    },
+    "Shared by %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Compartido por %@"
           }
         }
       }
@@ -26896,6 +26996,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Escríbelo en Founderizer en tu teléfono: Ajustes, Añadir este teléfono."
+          }
+        }
+      }
+    },
+    "Type the code that %@ sees in Founderizer." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escribe el código que %@ ve en Founderizer."
           }
         }
       }

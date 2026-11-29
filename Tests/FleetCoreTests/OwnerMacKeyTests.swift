@@ -1325,6 +1325,8 @@ struct OwnerMacKeyTests {
             "GuideProgram.swift": "an AI provider's own download of its program",
             "SellerModels.swift": "a seller's public list of its models (OpenCode Go, OpenRouter, Ollama), with no key",
             "OwnerHub.swift": "the program inside the app, which reads the key for its own request (OwnerKeyTests)",
+            "SharedLinksMailbox.swift": "the platform's link mailbox (/api/link/wait and /api/link/put), which a member's "
+                + "device reads with its link's own keys, never the owner's hub",
         ]
         #expect(Self.bareSends(in: "session.data(for: request)") == 1)
         #expect(Self.bareSends(in: "try await session\n    .data(\n        for: request)") == 1)

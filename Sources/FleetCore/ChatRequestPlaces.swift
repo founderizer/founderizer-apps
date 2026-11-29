@@ -199,14 +199,33 @@ extension OwnerNeed {
     /// shows no message of his for it.
     /// **His words about a key request are words too** (Needs clarification, API 1.249): the form of such a request
     /// answered it with no secret, so its card has no check either.
+    /// **On a card with steps his answer is words where the hub kept no press of his** (owner feature `need_steps`,
+    /// design section 2): no index at all, or fewer than the card's questions that are not the first question's option
+    /// that ends it (No). `chosen` is the first index of every press there, also of his words at a later question.
     public var answeredInWords: Bool {
-        !isOpen && chosen == nil && (chose ?? []).isEmpty && (!asksForSecret || secret?.clarified == true) && run_status == nil
+        if let steps, steps.count >= 2 {
+            guard !isOpen else { return false }
+            guard let pressed = steps_chosen else { return true }
+            return pressed.count < steps.count && !(pressed.count == 1 && steps[0].endsCard(pressed[0]))
+        }
+        return !isOpen && chosen == nil && (chose ?? []).isEmpty && (!asksForSecret || secret?.clarified == true)
+            && run_status == nil
     }
 
     /// `words` are an option of this request, or its ticked options as the hub joins them: what a press writes as the
     /// answer. It tells a press from his own words while the reading still has the request open. The hub's words of a
     /// press of Run are a press too (`NeedRun.answerWords`).
+    /// **On a card with steps a press is the hub's lines of it** (owner feature `need_steps`): a line for each question,
+    /// "<label>: <option>", or the one line of the first question's option that ends the card ("Add: No").
     public func offers(_ words: String) -> Bool {
+        if let steps, steps.count >= 2 {
+            let lines = words.components(separatedBy: "\n")
+            func pressed(_ line: String, of question: NeedQuestion, only: [String]? = nil) -> Bool {
+                (only ?? question.options).contains { line == "\(question.label): \($0)" }
+            }
+            if lines.count == 1, pressed(lines[0], of: steps[0], only: steps[0].ends ?? []) { return true }
+            return lines.count == steps.count && zip(lines, steps).allSatisfy { pressed($0, of: $1) }
+        }
         if choices.contains(words) { return true }
         if run_command != nil, words.hasPrefix(NeedRun.answerPrefix) { return true }
         let parts = words.components(separatedBy: "; ")
@@ -215,6 +234,9 @@ extension OwnerNeed {
 }
 
 extension PendingRequest {
-    /// An answer to a request in his own words, or with files alone: no option that he pressed or ticked.
-    public var answersInWords: Bool { needID != nil && command == nil && choice == nil && choices == nil && ran == nil }
+    /// An answer to a request in his own words, or with files alone: no option that he pressed or ticked. **A whole
+    /// press on a card with steps is a press** (`steps`), and his words after the questions that he pressed are words.
+    public var answersInWords: Bool {
+        needID != nil && command == nil && choice == nil && choices == nil && ran == nil && (steps == nil || stepsThenWords)
+    }
 }

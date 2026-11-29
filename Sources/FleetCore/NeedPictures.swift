@@ -16,8 +16,14 @@ public enum AppDraws {
     /// The owner key's signature of the grant at the press of a card's Give of a key (`GrantSigning.cardGive`): the
     /// hub raises such a card only while the Mac app says it, because its press gives nothing without the signature.
     public static let keyGive = "key_give"
+    /// A card with steps (owner API 1.404; the owner's "B: steps" and his "Yes, build it" of 28 November 2026 to the
+    /// pictures of the other places): two or three questions of one job, answered one after the other
+    /// (`OwnerNeed.questions`). **Said only while each place of this build that draws a card draws them**: the request
+    /// at hand on Needs you (`NeedStep`), and the card (`NeedRequestCard`) in a chat, in its own window and on the job's
+    /// detail card (`JobDetail`).
+    public static let needSteps = "need_steps"
     /// Exactly the names that this build draws, or does.
-    public static let names = [needPictures, keyGive]
+    public static let names = [needPictures, keyGive, needSteps]
     /// The header's value: the names with commas between them.
     public static var value: String { names.joined(separator: ",") }
 }

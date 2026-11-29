@@ -757,31 +757,44 @@ private struct NeedStep: View {
         return need.why.count <= NeedTalk.why && Self.oneParagraph(need.why)
     }
 
+    /// **Owner feature `need_steps`: the card's questions and where he stands** (`CardQuestions`), while the request is
+    /// open here; nil for a card with none.
+    private var questions: QuestionsAt? { ended ? nil : CardQuestions.shared.at(need, in: store) }
+
     var body: some View {
         let names = store.cardNames(for: need)
+        // owner feature need_steps (the owner's "B: steps", picture B): the marks under the line of who asks; a later
+        // question has its question in the title's place, and its answers only
+        let asked = questions
+        let first = asked?.first ?? true
         VStack(spacing: 0) {
             // The step's mark is its subject, not a status: the glyph draws no dot here (`SetupStep`).
             AgentGlyph(name: need.by, size: SetupMetrics.mark, jumps: took).environment(\.glyphDots, false)
             fromLine.padding(.top, 14)
-            Text(need.shownTitle).font(SetupMetrics.titleFont).foregroundStyle(FleetStyle.text)
+            if let asked {
+                QuestionMarks(need: need.id, at: asked, onStep: true) { back in
+                    CardQuestions.shared.set(Array(asked.pressed.prefix(back)), on: need, in: store)
+                }.padding(.top, 16)
+            }
+            Text(asked?.later ?? need.shownTitle).font(SetupMetrics.titleFont).foregroundStyle(FleetStyle.text)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 .accessibilityAddTraits(.isHeader).padding(.top, 14)
             // owner feature need_takeover: Take over under the title, where a take-over has no reason (its title is its
             // step); its press opens the take-over card, which says itself what goes wrong (`TakeOverCard`)
-            if let way = takeOverWay {
+            if first, let way = takeOverWay {
                 NeedTakeOverButton(need: need.id, connection: way) {
                     Task { await store.takeOver(need) }
                 }.padding(.top, 14)
             }
-            if !need.why.isEmpty { why(names: names).padding(.top, 12) }
-            if !task.isEmpty {
+            if first, !need.why.isEmpty { why(names: names).padding(.top, 12) }
+            if first, !task.isEmpty {
                 taskWords(names: names).padding(.top, 12)
                 // the owner's "Open the page" (19 November 2026): a step on one page of the app opens it
                 CardPageButton(store: store, need: need, names: names, task: task, top: 12, centred: centred)
             }
-            if hasMore { moreLink.padding(.top, 10) }
-            if expanded, need.details != nil || (!todo.isEmpty && task.isEmpty) { more(names: names).padding(.top, 14) }
-            answers(names: names).padding(.top, 24)
+            if first, hasMore { moreLink.padding(.top, 10) }
+            if first, expanded, need.details != nil || (!todo.isEmpty && task.isEmpty) { more(names: names).padding(.top, 14) }
+            answers(names: names, first: first).padding(.top, 24)
         }
         .frame(maxWidth: SetupMetrics.cardsWidth)
         // a name in its words opens its page in this window (`FleetStore.openCardLink`)
@@ -912,13 +925,14 @@ private struct NeedStep: View {
     }
 
     /// What he answers with; for a request that ended, what he answered.
-    private func answers(names: CardNames) -> some View {
+    private func answers(names: CardNames, first: Bool) -> some View {
         VStack(spacing: 10) {
             // owner feature need_clarify: **his talk with the manager stands over the answers, and over his answer once
             // the request ended**, read only (the area of Needs-you, 20 November 2026: "the talk stands in the card"
             // holds after his answer too): it is outside the answers' switch, so it keeps its place when he answers,
             // and his answer moves up from where he gave it to just under the talk (`answerTop` is the box's own)
-            let talk = need.shownTalk(features: store.state?.ui_features)
+            // (owner feature need_steps: at the first question only)
+            let talk = first ? need.shownTalk(features: store.state?.ui_features) : []
             if !talk.isEmpty {
                 // **Over a key's form, his talk is as wide as the form**, in the middle as the form is, so his bubble
                 // ends where the form ends (`SecretFormWidth`); it keeps that width once the request ended, so it does

@@ -744,6 +744,11 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// agent's ("Withdrawn by …", "Replaced by …") or a conversation's deputy ("P-<id> <name>"). nil from a hub before
     /// it, as for his own answer. Not in `signsTheSame`, as `recommended`.
     public var answered_by: String? = nil
+    /// Teams design 4, D12: on an item of kind `join`, the person whose device asks (`{"person": name}`), from which the
+    /// app writes the item's words in the device's language (`NeedJoinWords`), or a-join-wire.md v19's form of it; nil
+    /// on every other item and from a hub before it. Each of its fields is read softly (`NeedJoin`), so a `join` of
+    /// another shape never stops the read of the state. Not in `signsTheSame`, as `recommended`.
+    public var join: NeedJoin? = nil
     /// Owner feature `need_marks` (API 1.280): where a team card's plan stands after his yes ("making", "made" or
     /// "not_made"), and with "not_made" the hub's one or two sentences for him; nil on every other item and from a hub
     /// before that version. The card's mark reads them (`answeredMark`). Not in `signsTheSame`, as `recommended`: they
@@ -759,6 +764,15 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// The answer does not change: a press of an option's words sends its index. Not in `signsTheSame`, as
     /// `recommended`.
     public var pictures: [MessageAttachment]? = nil
+    /// Owner feature `need_steps` (owner API 1.404; the owner's "B: steps" of 28 November 2026): the two or three
+    /// questions of one job that the card asks one after the other (`NeedQuestion`), the first one's question its title
+    /// and its options and recommended the item's own; nil for an item with none and from a hub before that version.
+    /// The card draws them from these two alone (`questions`). Not in `signsTheSame`, as `recommended`.
+    public var steps: [NeedQuestion]? = nil
+    /// The index of the option that he pressed at each question, one for each question pressed, once he answered an
+    /// item with steps; nil while it is open, for his words at the first question and for an item with none. `chosen`
+    /// is the first of them.
+    public var steps_chosen: [Int]? = nil
     /// **The options that only Founderizer on a Mac or a PC can press, by their index in `choices`** (the lane "Give on
     /// the iPhone": the owner's "Line to the Mac" of 19 November 2026 to the phone's picture, and his "Yes, add it" of
     /// the same day for the door's card). The hub refuses them from a phone: Give, the first option of an item that

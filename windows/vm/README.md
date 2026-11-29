@@ -51,7 +51,7 @@ In this folder:
 | `pictures/` | the proofs with pictures: a scripted run and the writes (`ui.ps1`), frames of motion (`frames.ps1`, `motion.py`, `changes.py`), comparisons with the approved pictures (`compare.py`, `glyphs.py`, `sheet.py`), the desktop for pictures (`look.ps1`) |
 | `scratch_hub.py` | a scratch hub on the Mac that the VM's app reads, and the changes for the proofs |
 | `tailnet/find-hub.cs` | the library's own search for the hub on the owner's private network, run in the VM |
-| `test_channel.py` | the test channel of the update on the Mac: manifests that a test key signed, and the builds' zips, over HTTPS on 127.0.0.1 |
+| `update_channel.py` | the test channel of the update on the Mac: manifests that a test key signed, and the builds' zips, over HTTPS on 127.0.0.1 |
 | `../release/build-release.ps1` | the build of a release: the zip and the setup of each kind of PC (`../release/README.md`) |
 | `release-proofs/` | the release's proofs in the VM: the install's state (`state.ps1`), and the zips whose file has another signer or none (`make-refusals.ps1`) |
 | `cloud/` | the x64 build machines at Azure, one for each builder lane, with `vm.sh`'s verbs over SSH (`cloud/README.md`); `vm.sh` reaches one with `FZ_VM_HOST` |
@@ -178,28 +178,31 @@ who wants the VM in UTM can make a Windows VM there (Arm64, UEFI, TPM, NVMe, the
   machine policies of the Azure lanes (`cloud/README.md`, "No crash reports", which names Microsoft's documents and what
   was measured): `Disabled` 1 (the one wall), `Consent\DefaultConsent` 1 and `Consent\DefaultOverrideBehavior` 1 (no
   second wall), and `DataCollection\AllowTelemetry` at 1, the lowest level of Windows 11 Pro ("Diagnostic data off" is
-  for Windows Server, Enterprise and Education only). "Required" still holds app-crash events, so it also stops
-  DiagTrack and sets its start to Disabled, and sets Defender's sample submission to "Never send"
-  (`SubmitSamplesConsent` 2). `create` and each `start` read all of it with `no-reports.ps1` (also: no just-in-time
-  debugger, no Image File Execution Options or SilentProcessExit of our programs, no local dump, no agent that sends the
-  event log). At a fault they set nothing, and name the one command that closes it, with the VM's own `FZ_VM_DIR` and
-  `FZ_VM_PORT`; then `start` again. For a VM made before 28 November 2026 the command is:
+  for Windows Server, Enterprise and Education only). "Required" still holds app-crash events, so it also stops the two
+  services of Windows' diagnostic data, DiagTrack and dmwappushservice, and sets their start to Disabled (as on the
+  lanes, where `AllowTelemetry` 0 did not keep Windows' diagnostic data off the network), sets Defender's sample
+  submission to "Never send" (`SubmitSamplesConsent` 2), and turns off the telemetry of Defender's core service
+  (`Features\DisableCoreService1DSTelemetry` 1). `create` and each `start` read all of it with `no-reports.ps1` (also:
+  no just-in-time debugger, no Image File Execution Options or SilentProcessExit of our programs, no local dump, no
+  agent that sends the event log). At a fault they set nothing, and name the one command that closes it, with the VM's
+  own `FZ_VM_DIR` and `FZ_VM_PORT`; then `start` again. For a VM made before 28 November 2026 the command is:
 
   ```
-  app/windows/vm/vm.sh fix 'reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultConsent /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultOverrideBehavior /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" /v SubmitSamplesConsent /t REG_DWORD /d 2 /f; Set-Service -Name DiagTrack -StartupType Disabled; Stop-Service -Name DiagTrack -Force'
+  app/windows/vm/vm.sh fix 'reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultConsent /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultOverrideBehavior /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" /v SubmitSamplesConsent /t REG_DWORD /d 2 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Features" /v DisableCoreService1DSTelemetry /t REG_DWORD /d 1 /f; Set-Service -Name DiagTrack -StartupType Disabled; Stop-Service -Name DiagTrack -Force; Set-Service -Name dmwappushservice -StartupType Disabled; Stop-Service -Name dmwappushservice -Force'
   ```
 
   The build VM and proof A's clean base were made before it; both have it since 28 November 2026 (by that command, and
-  each read clean). A copy of the clean PC takes it from the base: a copy's failure line says to give the command to
-  the base. `run`, `desktop`, `picture` and `hold` read first too, and refuse at a fault; only `fix` runs a command with no read,
-  for the command of a failed read. The mark `no-reports-clean` in the VM's folder is only the record of the last clean
-  read (`create`, `start`, `stop` and a failed read remove it); `proof-a/build-setup.sh` reads the build VM when it runs
-  already. The clean PC no
-  longer shows a customer's Windows Error Reporting or Defender: a crash makes no report there, and Defender's block
-  at first sight is off (it needs samples). So the app's own exclusion from Windows Error Reporting (E1, part 2) cannot
-  be proved on it. Proof A's PC at Azure gets the Server values from `proof-a/azure-pc-setup.ps1` (`AllowTelemetry`
-  0), and `proof-a/azure-pc-make.sh forward` reads them with `vm.sh no-reports` before any tool reaches it, and stops
-  its forward at a fault. Not run on proof A's PC at Azure yet (none exists now).
+  each read clean), but for what the read holds since 29 November 2026 (dmwappushservice, and the telemetry of
+  Defender's core service): where it is not off yet, the next start fails, and its line names the command. A copy of the
+  clean PC takes it from the base: a copy's failure line says to give the command to the base. `run`, `desktop`,
+  `picture` and `hold` read first too, and refuse at a fault; only `fix` runs a command with no read, for the command of
+  a failed read. The mark `no-reports-clean` in the VM's folder is only the record of the last clean read (`create`,
+  `start`, `stop` and a failed read remove it); `proof-a/build-setup.sh` reads the build VM when it runs already. The
+  clean PC no longer shows a customer's Windows Error Reporting or Defender: a crash makes no report there, and
+  Defender's block at first sight is off (it needs samples). So the app's own exclusion from Windows Error Reporting
+  (E1, part 2) cannot be proved on it. Proof A's PC at Azure gets the Server values from `proof-a/azure-pc-setup.ps1`
+  (`AllowTelemetry` 0), and `proof-a/azure-pc-make.sh forward` reads them with `vm.sh no-reports` before any tool
+  reaches it, and stops its forward at a fault. Not run on proof A's PC at Azure yet (none exists now).
 - UAC stays on. The desktop session runs as a normal user; an SSH session of an administrator is elevated. On the
   Azure PC of proof A (the built-in Administrator with `FilterAdministratorToken` 1) a task of `vm.sh desktop` has the
   full token, and a program that it starts directly runs elevated: proof A starts its programs there through explorer
@@ -457,9 +460,9 @@ channel on the Mac, with the proofs' build: only it reads the test channel's add
 from the user's environment, so that the app that the Start menu entry starts reads them too.
 
 ```
-python3 -I app/windows/vm/test_channel.py setup --folder <folder>    # once: the test key and the TLS certificate
-python3 -I app/windows/vm/test_channel.py serve --folder <folder> &  # https://10.0.2.2:58443 for the VM
-python3 -I app/windows/vm/test_channel.py offer --folder <folder> --zip <build's zip> --version 0.1.1 --build 2 --arch arm64
+python3 -I app/windows/vm/update_channel.py setup --folder <folder>    # once: the test key and the TLS certificate
+python3 -I app/windows/vm/update_channel.py serve --folder <folder> &  # https://10.0.2.2:58443 for the VM
+python3 -I app/windows/vm/update_channel.py offer --folder <folder> --zip <build's zip> --version 0.1.1 --build 2 --arch arm64
 ```
 
 - `setup` prints the proofs' variables: `FOUNDERIZER_UPDATE_CHANNEL` (the channel), `FOUNDERIZER_UPDATE_KEY` (the

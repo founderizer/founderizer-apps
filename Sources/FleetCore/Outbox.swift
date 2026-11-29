@@ -13,6 +13,13 @@ public struct PendingRequest: Codable, Equatable, Sendable {
     /// Owner feature `need_talk` (API 1.106): the options he ticked on an item whose options combine, their indexes in
     /// order. The hub joins their words as the answer, so `text` holds them for this app to show and is not sent.
     public let choices: [Int]?
+    /// **Owner feature `need_steps` (owner API 1.404): on a card with steps, the index of the option that he pressed at
+    /// each question, in order.** Alone (`stepsThenWords` false) it is his whole press, an index for each question: the
+    /// hub writes a line for each, and `text` holds those lines for this app to show and is not sent. With
+    /// `stepsThenWords` his own words answer the question after them: `text` holds his words, which go as `answer`.
+    /// nil on every other request, and on one that a version before it saved.
+    public let steps: [Int]?
+    public let stepsThenWords: Bool
     public let recipient: String?
     public let command: OwnerCommand?
     public let replacesRequestID: String?
@@ -65,13 +72,13 @@ public struct PendingRequest: Codable, Equatable, Sendable {
     /// for one that an older version refused (its words are in `refusal`).
     public var hubRefusal: HubRefusal?
 
-    public init(hub: URL, database: String, client: String, needID: Int? = nil, choice: Int? = nil, choices: [Int]? = nil, recipient: String? = nil, replacesRequestID: String? = nil, command: OwnerCommand? = nil, attachments: [Int] = [], approval: (statement: String, signature: String)? = nil, ran: NeedRunResult? = nil, clarifies: Bool = false, about: MessagePlace? = nil, mentions: [AgentTags.Mention]? = nil, skills: [MessageSkill]? = nil, ask: String? = nil, text: String) {
+    public init(hub: URL, database: String, client: String, needID: Int? = nil, choice: Int? = nil, choices: [Int]? = nil, steps: [Int]? = nil, stepsThenWords: Bool = false, recipient: String? = nil, replacesRequestID: String? = nil, command: OwnerCommand? = nil, attachments: [Int] = [], approval: (statement: String, signature: String)? = nil, ran: NeedRunResult? = nil, clarifies: Bool = false, about: MessagePlace? = nil, mentions: [AgentTags.Mention]? = nil, skills: [MessageSkill]? = nil, ask: String? = nil, text: String) {
         requestID = UUID()
         // Only the words of a request's answer: no option, no ticked options, no run and no command are words about
         // it. Nor a request with files, a statement or a message that it replaces: the route of those words takes
         // none of them, so its receipt would name none, and the request would wait in the Outbox with no way out.
         self.clarifies = clarifies && needID != nil && choice == nil && choices == nil && ran == nil && command == nil
-            && attachments.isEmpty && approval == nil && replacesRequestID == nil
+            && attachments.isEmpty && approval == nil && replacesRequestID == nil && (steps ?? []).isEmpty
         self.attachments = attachments
         statement = needID == nil ? nil : approval?.statement
         signature = needID == nil ? nil : approval?.signature
@@ -81,6 +88,12 @@ public struct PendingRequest: Codable, Equatable, Sendable {
         self.needID = needID
         self.choice = needID == nil ? nil : choice
         self.choices = needID == nil || choice != nil ? nil : choices.map { Array(Set($0)).sorted() }
+        // Only an answer that presses no option, ticks none and runs nothing; none pressed is no list (his words at the
+        // first question go as an answer of today).
+        let stepped = needID == nil || choice != nil || choices != nil || ran != nil || command != nil ? nil
+            : steps.flatMap { $0.isEmpty ? nil : $0 }
+        self.steps = stepped
+        self.stepsThenWords = stepped != nil && stepsThenWords
         self.recipient = recipient
         self.command = command
         self.replacesRequestID = replacesRequestID
@@ -106,6 +119,9 @@ public struct PendingRequest: Codable, Equatable, Sendable {
         needID = try saved.decodeIfPresent(Int.self, forKey: .needID)
         choice = try saved.decodeIfPresent(Int.self, forKey: .choice)
         choices = try saved.decodeIfPresent([Int].self, forKey: .choices)
+        // A request that a version before the steps saved has none.
+        steps = (try? saved.decodeIfPresent([Int].self, forKey: .steps)) ?? nil
+        stepsThenWords = steps != nil && ((try? saved.decodeIfPresent(Bool.self, forKey: .stepsThenWords)) ?? nil) == true
         recipient = try saved.decodeIfPresent(String.self, forKey: .recipient)
         command = try saved.decodeIfPresent(OwnerCommand.self, forKey: .command)
         replacesRequestID = try saved.decodeIfPresent(String.self, forKey: .replacesRequestID)
@@ -186,6 +202,11 @@ public struct PendingRequest: Codable, Equatable, Sendable {
         if let choice, needID != nil { fields["choice"] = choice }
         else if let choices, needID != nil { fields["choices"] = choices }
         else if let ran, needID != nil { fields["ran"] = ["status": ran.status, "output": ran.output] }
+        else if let steps, needID != nil {
+            // owner feature need_steps: the indexes that he pressed, and his words at the question after them
+            fields["steps"] = steps
+            if stepsThenWords { fields["answer"] = text }
+        }
         else if clarifies, needID != nil {
             // his words about a key request, alone: that route takes no file, no statement and no other field
             fields["clarify"] = text
@@ -250,7 +271,8 @@ public struct Outbox: Sendable {
         if let existing = try load(),
            existing.requestID != request.requestID || existing.hub != request.hub ||
             existing.database != request.database || existing.needID != request.needID ||
-            existing.choice != request.choice ||
+            existing.choice != request.choice || existing.steps != request.steps ||
+            existing.stepsThenWords != request.stepsThenWords ||
             existing.command != request.command || existing.recipient != request.recipient || existing.replacesRequestID != request.replacesRequestID ||
             existing.attachments != request.attachments ||
             existing.statement != request.statement || existing.signature != request.signature ||

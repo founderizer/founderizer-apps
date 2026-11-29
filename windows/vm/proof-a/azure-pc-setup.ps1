@@ -152,14 +152,22 @@ New-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE' -Name Di
 # diagnostic data" at "Diagnostic data off" (DataCollection\AllowTelemetry 0, which Windows Server takes), for the crash
 # data of Windows' own diagnostic data. And Defender's "Send file samples when further analysis is required" at "Never
 # send" (Spynet\SubmitSamplesConsent 2), so that it uploads no unsigned test build; its cloud protection stays on.
-# azure-pc-make.sh's forward (at the end of create, and each time it runs) reads them (../no-reports.ps1, with the other
-# ways out), and stops there at a fault.
+# Defender's "Turn on telemetry for Defender core service" is off (Features\DisableCoreService1DSTelemetry 1): that
+# service sent its own telemetry to mobile.events.data.microsoft.com (lane 1, 29 November 2026). The services of
+# Windows' diagnostic data, DiagTrack and dmwappushservice, are stopped, with their start Disabled: AllowTelemetry 0
+# did not keep Windows' diagnostic data off the network (lanes 3 and 1, 29 November 2026).
+# azure-pc-make.sh's forward (at the end of create, and each time it runs) reads all of it (../no-reports.ps1, with the
+# other ways out), and stops there at a fault.
 $wer = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'
 foreach ($set in @(@($wer, 'Disabled', 1), @("$wer\Consent", 'DefaultConsent', 1), @("$wer\Consent", 'DefaultOverrideBehavior', 1),
                    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry', 0),
-                   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', 'SubmitSamplesConsent', 2))) {
+                   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', 'SubmitSamplesConsent', 2),
+                   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Features', 'DisableCoreService1DSTelemetry', 1))) {
     if (-not (Test-Path -LiteralPath $set[0])) { New-Item -Path $set[0] -Force | Out-Null }
     New-ItemProperty -LiteralPath $set[0] -Name $set[1] -PropertyType DWord -Value $set[2] -Force | Out-Null
+}
+foreach ($name in 'DiagTrack', 'dmwappushservice') {
+    if (Get-Service -Name $name -ErrorAction SilentlyContinue) { Set-Service -Name $name -StartupType Disabled; Stop-Service -Name $name -Force }
 }
 Set-Content -Path 'C:\ProgramData\fz-proof-a\done' -Value (Get-Date -Format o)
 & shutdown.exe /r /t 20 /c 'fz-proof-a: restart for the automatic sign-in'

@@ -36,9 +36,10 @@ struct NeedPicturesTests {
                 guard parts.count == 2, parts[0].lowercased() == AppDraws.header.lowercased() else { return nil }
                 return Set(parts[1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
             }
-            #expect(said == [[AppDraws.needPictures, AppDraws.keyGive]], "present: \(present)")
+            #expect(said == [[AppDraws.needPictures, AppDraws.keyGive, AppDraws.needSteps]], "present: \(present)")
         }
-        #expect(AppDraws.names == [AppDraws.needPictures, AppDraws.keyGive], "a name is said only once the build does it")
+        #expect(AppDraws.names == [AppDraws.needPictures, AppDraws.keyGive, AppDraws.needSteps],
+                "a name is said only once the build does it")
     }
 
     /// **A picture over another option's words is a wrong choice made blind**: three options with two pictures, a file

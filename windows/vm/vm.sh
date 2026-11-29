@@ -166,7 +166,7 @@ wait_for_ssh() {
 
 # No crash leaves the machine (README.md, "What Windows Setup and the first-logon script change in Windows"): the read
 # of no-reports.ps1 (the machine policy Disabled of Windows Error Reporting at 1, the one that stops its reports; the
-# consent policies; AllowTelemetry at the edition's lowest level, and DiagTrack stopped and off where that level is 1;
+# consent policies; AllowTelemetry at the edition's lowest level; DiagTrack and dmwappushservice stopped and Disabled;
 # no just-in-time debugger, no local dump, no agent that sends the event log). setup/first-logon.ps1 sets the values in
 # the VM, proof-a/azure-pc-setup.ps1 on proof A's PC at Azure; create, each start and no-reports read them, and stop at a
 # fault. run, desktop, picture and hold read first too. They never set a value: the failure line names the one
@@ -181,7 +181,7 @@ check_no_error_reports() {
         die "the read of crash reports on $who did not run, or stopped at an error (above); it runs"
     if printf '%s\n' "$said" | grep -qx clean && ! printf '%s\n' "$said" | grep -q '^fault: '; then
         printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf '%s\n' "$said" | sed -n 's/^edition: //p')" > "$dir/no-reports-clean"
-        say "no crash reports: $(printf '%s\n' "$said" | sed -n 's/^edition: //p'); Disabled, DefaultConsent and DefaultOverrideBehavior 1, AllowTelemetry at that level, Defender's samples never sent, no debugger, no IFEO or SilentProcessExit of our programs, no local dump, no agent of the event log"
+        say "no crash reports: $(printf '%s\n' "$said" | sed -n 's/^edition: //p'); Disabled, DefaultConsent and DefaultOverrideBehavior 1, AllowTelemetry at that level, DiagTrack and dmwappushservice stopped and Disabled, Defender's samples never sent and its core service's telemetry off, no debugger, no IFEO or SilentProcessExit of our programs, no local dump, no agent of the event log"
         return 0
     fi
     faults="$(printf '%s\n' "$said" | sed -n 's/^fault: //p' | sed '$!s/$/;/' | tr '\n' ' ' | sed 's/ $//')"

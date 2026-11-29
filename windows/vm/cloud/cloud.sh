@@ -153,7 +153,8 @@ wait_ready() {
 
 # No crash leaves a machine (README.md, "No crash reports"): the read of ../no-reports.ps1 (the machine policy Disabled
 # of Windows Error Reporting at 1, the one that stops its reports; the consent policies; AllowTelemetry at the edition's
-# lowest level; no just-in-time debugger, no local dump, no agent that sends the event log). setup.ps1 sets the values;
+# lowest level; DiagTrack and dmwappushservice stopped and Disabled; no just-in-time debugger, no local dump, no agent
+# that sends the event log). setup.ps1 sets the values;
 # make and each start read them, and stop at a fault. They never set a value: the failure line names the one command
 # that closes each fault that a command can close (a machine made before 28 November 2026 needs it once).
 check_no_error_reports() {
@@ -164,7 +165,7 @@ check_no_error_reports() {
         die "the read of crash reports on lane $lane's machine did not run (above); the machine runs: cloud.sh $lane start again, or cloud.sh $lane stop"
     if printf '%s\n' "$said" | grep -qx clean && ! printf '%s\n' "$said" | grep -q '^fault: '; then
         printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(printf '%s\n' "$said" | sed -n 's/^edition: //p')" > "$machine_dir/no-reports-clean"
-        say "no crash reports: $(printf '%s\n' "$said" | sed -n 's/^edition: //p'); Disabled, DefaultConsent and DefaultOverrideBehavior 1, AllowTelemetry at that level, Defender's samples never sent, no debugger, no IFEO or SilentProcessExit of our programs, no local dump, no agent of the event log"
+        say "no crash reports: $(printf '%s\n' "$said" | sed -n 's/^edition: //p'); Disabled, DefaultConsent and DefaultOverrideBehavior 1, AllowTelemetry at that level, DiagTrack and dmwappushservice stopped and Disabled, Defender's samples never sent and its core service's telemetry off, no debugger, no IFEO or SilentProcessExit of our programs, no local dump, no agent of the event log"
         return 0
     fi
     faults="$(printf '%s\n' "$said" | sed -n 's/^fault: //p' | sed '$!s/$/;/' | tr '\n' ' ' | sed 's/ $//')"

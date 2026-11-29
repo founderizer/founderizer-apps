@@ -12,13 +12,15 @@ $faults = New-Object System.Collections.Generic.List[string]
 $fix = New-Object System.Collections.Generic.List[string]
 $cv = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 # "Diagnostic data off" (AllowTelemetry 0) is for Windows Server, Enterprise and Education only. Other editions take 0 as
-# "Required" (1), which still sends app-crash events: there the lowest level is 1, and DiagTrack must be stopped and off.
+# "Required" (1), which still sends app-crash events: there the lowest level is 1. On each edition the services of
+# Windows' diagnostic data are stopped and off too (below).
 $lowest = if ("$($cv.EditionID)" -match '^(Server|Enterprise|Education)') { 0 } else { 1 }
 "edition: $($cv.EditionID) ($($cv.ProductName)), lowest diagnostic data level $lowest"
 $wer = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'
 foreach ($want in @(@($wer, 'Disabled', 1), @("$wer\Consent", 'DefaultConsent', 1), @("$wer\Consent", 'DefaultOverrideBehavior', 1),
                     @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection', 'AllowTelemetry', $lowest),
-                    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', 'SubmitSamplesConsent', 2))) {
+                    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', 'SubmitSamplesConsent', 2),
+                    @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Features', 'DisableCoreService1DSTelemetry', 1))) {
     $key = Get-Item -LiteralPath $want[0] -ErrorAction SilentlyContinue
     $found = if ($key -and $null -ne $key.GetValue($want[1])) { '{0} {1}' -f $key.GetValueKind($want[1]), $key.GetValue($want[1]) } else { 'not set' }
     # AllowTelemetry may be below the edition's lowest level too (an edition that this file does not know gets 1, and a
@@ -27,23 +29,48 @@ foreach ($want in @(@($wer, 'Disabled', 1), @("$wer\Consent", 'DefaultConsent', 
     if (-not $ok) {
         $faults.Add("the machine policy $($want[0].Replace('HKLM:\', 'HKLM\'))\$($want[1]) is $found, not a DWORD $($want[2])")
         $fix.Add("reg.exe add ""$($want[0].Replace('HKLM:\', 'HKLM\'))"" /v $($want[1]) /t REG_DWORD /d $($want[2]) /f")
-        if ($want[1] -eq 'AllowTelemetry' -and $lowest -eq 0) { $fix.Add('Restart-Service -Name DiagTrack -Force') }
     }
 }
-# Defender's own value, which a policy that it does not take (Tamper Protection) leaves as it was: 2 is "Never send". A
-# read that fails is a fault too while Defender's service is there.
+# Defender's own values, which a policy that it does not take (Tamper Protection) leaves as they were.
+# SubmitSamplesConsent 2 is "Never send". DisableCoreServiceTelemetry True stops the telemetry of Defender's core
+# service (MDCoreSvc, MpDefenderCoreService.exe), which looked up mobile.events.data.microsoft.com on lane 1 with
+# DiagTrack and dmwappushservice off (29 November 2026). A read that fails is a fault too while the service is there.
+# A core service that started before the command can keep its telemetry until it starts again, so its fault names a
+# restart of the machine after the command. A platform with the core service and no DisableCoreServiceTelemetry is older
+# than that setting: no command here closes it, only an update of the platform.
 $defender = Get-Service -Name WinDefend -ErrorAction SilentlyContinue
-try { $samples = (Get-MpPreference -ErrorAction Stop).SubmitSamplesConsent } catch { $samples = $null }
-"Defender: " + $(if ($defender) { "the service $($defender.Status)" } else { 'no service' }) + ", SubmitSamplesConsent " + $(if ($null -eq $samples) { 'not read' } else { "$samples" })
+$core = Get-Service -Name MDCoreSvc -ErrorAction SilentlyContinue
+try { $mp = Get-MpPreference -ErrorAction Stop } catch { $mp = $null }
+$samples = if ($mp) { $mp.SubmitSamplesConsent } else { $null }
+$telemetry = if ($mp -and $mp.PSObject.Properties['DisableCoreServiceTelemetry']) { $mp.DisableCoreServiceTelemetry } else { $null }
+"Defender: " + $(if ($defender) { "the service $($defender.Status)" } else { 'no service' }) + ", SubmitSamplesConsent " + $(if ($null -eq $samples) { 'not read' } else { "$samples" }) +
+    "; its core service: " + $(if ($core) { "$($core.Status)" } else { 'none' }) + ", DisableCoreServiceTelemetry " + $(if ($null -eq $telemetry) { 'not read' } else { "$telemetry" })
 if (($null -eq $samples -and $defender) -or ($null -ne $samples -and "$samples" -ne '2' -and "$samples" -ne 'NeverSend')) {
     $faults.Add("Microsoft Defender can upload a test build that it does not know: its SubmitSamplesConsent is " + $(if ($null -eq $samples) { 'not read' } else { "$samples" }) + ", not 2 (Never send)")
     $fix.Add('Set-MpPreference -SubmitSamplesConsent NeverSend')
 }
-$diag = Get-Service -Name DiagTrack -ErrorAction SilentlyContinue
-"DiagTrack: " + $(if ($diag) { "$($diag.Status), start $($diag.StartType)" } else { 'no such service' })
-if ($lowest -eq 1 -and $diag -and ("$($diag.Status)" -ne 'Stopped' -or "$($diag.StartType)" -ne 'Disabled')) {
-    $faults.Add("this edition takes no AllowTelemetry 0, and DiagTrack is $($diag.Status) with start $($diag.StartType), not Stopped and Disabled")
-    $fix.Add('Set-Service -Name DiagTrack -StartupType Disabled; Stop-Service -Name DiagTrack -Force')
+$restart = 'then restart the machine, so that the core service starts with its telemetry off (a lane: cloud.sh <lane> stop, then start; else Restart-Computer)'
+if ($core -and $mp -and -not $mp.PSObject.Properties['DisableCoreServiceTelemetry']) {
+    try { $platform = (Get-MpComputerStatus -ErrorAction Stop).AMProductVersion } catch { $platform = 'not read' }
+    $faults.Add("Microsoft Defender's core service sends its own telemetry (mobile.events.data.microsoft.com), and this Defender platform ($platform) has no DisableCoreServiceTelemetry: update Defender's platform (Windows Update), $restart")
+} elseif ($core -and "$telemetry" -ne 'True') {
+    $faults.Add("Microsoft Defender's core service sends its own telemetry (mobile.events.data.microsoft.com): its DisableCoreServiceTelemetry is " + $(if ($null -eq $telemetry) { 'not read' } else { "$telemetry" }) + ", not True. Run the command, $restart")
+    $fix.Add('Set-MpPreference -DisableCoreServiceTelemetry $true')
+}
+# The services of Windows' own diagnostic data: Connected User Experiences and Telemetry (DiagTrack), which Microsoft
+# names as the user of v10 and self.events.data.microsoft.com, and the WAP Push Message Routing Service
+# (dmwappushservice). AllowTelemetry 0 did not keep the diagnostic data off the network: on lane 3 (29 November 2026,
+# Windows Server 2025, AllowTelemetry 0, WER's Disabled 1) Windows' own processes looked up
+# v20.events.data.microsoft.com after a crash of a test. So on each edition both are stopped, each with its start
+# Disabled: no program and no trigger can start a service whose start is Disabled. A service that the edition does not
+# have is no fault.
+foreach ($name in 'DiagTrack', 'dmwappushservice') {
+    $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+    "${name}: " + $(if ($service) { "$($service.Status), start $($service.StartType)" } else { 'no such service' })
+    if ($service -and ("$($service.Status)" -ne 'Stopped' -or "$($service.StartType)" -ne 'Disabled')) {
+        $faults.Add("the service $name of Windows' diagnostic data is $($service.Status) with start $($service.StartType), not Stopped and Disabled")
+        $fix.Add("Set-Service -Name $name -StartupType Disabled; Stop-Service -Name $name -Force")
+    }
 }
 # A just-in-time debugger with Auto 1 starts at each unhandled exception, before Windows Error Reporting.
 foreach ($path in 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug') {

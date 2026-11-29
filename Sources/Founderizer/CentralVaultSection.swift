@@ -53,6 +53,10 @@ final class CentralVaultModel {
     /// Mac's defaults, not here.
     private var tcpWindow: VaultTries?
     private var tcpWindowFor: String?
+    /// The tries of the hub's ports step (`HubPorts`), and the hub's release they were for. A done step is kept for one
+    /// release in this Mac's defaults, not here.
+    private var portsRule: VaultTries?
+    private var portsRuleFor: String?
     /// What the vault confirmed in this session, which the hub's reading shows up to a minute later, because the hub
     /// reads the vault's status once a minute. Without them a pin would read as missing for that minute.
     private var confirmedRecovery: String?
@@ -166,6 +170,7 @@ final class CentralVaultModel {
                     await keySwapRound(store)
                     await poolRound(store)
                 }
+                await keepPortsRule(store)      // last: its run can wait up to an hour for apt's lock
                 return
             }
         }
@@ -486,6 +491,38 @@ final class CentralVaultModel {
             let target = try await self.hubTarget(machine, database: database, record: reading?.hub?.reach)
             return try await SSHRun.run(CentralVaultRemote.arguments(target: target, program: program), to: target,
                                         timeout: 900).output
+        }
+    }
+
+    /// **The kernel rule of the hub's ports** (`HubPorts.round`), at the end of a round, after its other steps: once for
+    /// each release of each hub, the step's own run as root on the hub's machine, reached as for the install and the TCP
+    /// step, with the strict check of the host key. The round waits for it, so this app starts no two runs of root's
+    /// clone at once. Its time-out is an hour: its `kit-clone` can make root's first clone, and the rule's install can
+    /// wait for apt's lock twice to put nftables on a server that has none (ports.py `nft_package`). Its outcome sets
+    /// only its own tries, or keeps that release of the hub as done; a hub's next release gets one more run, which costs
+    /// the reading alone where the rule holds. A new generation of the hub keeps the tries, as the servers' tries are
+    /// kept: done is kept for each generation already, and a hub that changes its generation at each reading would
+    /// else get a root run in each round. A try that failed goes to this app's log, with nothing on a page.
+    private func keepPortsRule(_ store: FleetStore) async {
+        guard store.hub == hub, store.isFresh, let database = store.state?.db, database == self.database else { return }
+        let releases = store.reading("releases") as ReleaseState? ?? store.keptReleases.reading(of: database)
+        let release = releases?.current?.version
+        (portsRule, portsRuleFor) = HubPorts.tries(portsRule, for: release, after: portsRuleFor)
+        let hub = hub, reading = reading, before = portsRule?.failures ?? 0
+        portsRule = await HubPorts.round(reading, hub: hub, release: release, tries: portsRule) { program in
+            let machine: String
+            if let own = reading?.hub?.machine {
+                machine = own
+            } else {
+                machine = CentralVault.hubMachine(in: try await HubClient().machines(hub: hub, database: database).machines)
+            }
+            // the hub's own machine, as for the install and the TCP step (`hubTarget`)
+            let target = try await self.hubTarget(machine, database: database, record: reading?.hub?.reach)
+            return try await SSHRun.run(CentralVaultRemote.arguments(target: target, program: program), to: target,
+                                        timeout: 3600).output
+        }
+        if let tries = portsRule, tries.failures > before {
+            Self.log.notice("the hub's ports step at release \(release ?? "", privacy: .public) failed (try \(tries.failures, privacy: .public) of \(VaultTries.most, privacy: .public)): \(tries.reason, privacy: .public)")
         }
     }
 

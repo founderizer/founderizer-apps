@@ -90,6 +90,31 @@ struct MacSittingTests {
         #expect(String(decoding: try Data(contentsOf: file), as: UTF8.self) == "{\"page\":\"claude\"}")
         try MacSittingRecord(page: .setup, run: "ab12").write(file)
         #expect(MacSittingRecord.read(file)?.run == "ab12")
+        try MacSittingRecord(page: .setup, run: "ab12", build: "520").write(file)
+        #expect(MacSittingRecord.read(file) == MacSittingRecord(page: .setup, run: "ab12", build: "520"))
+        // A record of a build from before the field: its run, with no build.
+        try Data(#"{"page":"setup","run":"D956"}"#.utf8).write(to: file)
+        #expect(MacSittingRecord.read(file) == MacSittingRecord(page: .setup, run: "D956"))
+    }
+
+    /// **A later opening comes back to a kept root step that runs, that ended well, or that failed in this same build;
+    /// a failed run of another build is no sitting to come back to.** The bug that this catches: on 29 November 2026
+    /// the installer 0.1.519, which fixed the Chrome step of macOS 27.2, read the run that 0.1.518 had started and that
+    /// had failed there, showed its stop again, and never ran its own root step. So did every Mac that met that stop.
+    @Test func aFailedRootStepOfAnotherBuildIsNoSittingToComeBackTo() {
+        let old = MacSittingRecord(page: .setup, run: "D956")                      // a record from before the build
+        let made = MacSittingRecord(page: .setup, run: "D956", build: "519")
+        #expect(made.resumes(runs: true, status: nil, build: "520"))                // it still runs
+        #expect(old.resumes(runs: true, status: nil, build: "520"))
+        #expect(made.resumes(runs: false, status: 0, build: "520"))                 // it ended well: the pages go on
+        #expect(old.resumes(runs: false, status: 0, build: "520"))
+        #expect(made.resumes(runs: false, status: 1, build: "519"))                 // its stop is still the true one
+        #expect(!made.resumes(runs: false, status: 1, build: "520"))                // a later build starts again
+        #expect(!old.resumes(runs: false, status: 1, build: "520"))
+        #expect(!made.resumes(runs: false, status: nil, build: "519"))              // no end and no process
+        #expect(!MacSittingRecord(page: .setup).resumes(runs: true, status: 0, build: "520"))      // no run kept
+        let other = MacSittingRecord(page: .claude, run: "D956", build: "520")     // another page keeps no run to watch
+        #expect(!other.resumes(runs: true, status: 0, build: "520"))
     }
 
     @Test func eachCommandIsReadAsItAnswers() {

@@ -134,7 +134,19 @@ struct NeedAnswerBox: View {
     /// His talk over the answers of an open item in a chat's card (`OwnerNeed.shownTalk`). An answered chat card shows
     /// it in its parts, and the step on Needs you over its answers itself (`NeedStep.answers`), where it stays when he
     /// answers.
-    private var talk: [NeedMessage] { need.isOpen && !onStep ? need.shownTalk(features: store.state?.ui_features) : [] }
+    private var talk: [NeedMessage] {
+        need.isOpen && !onStep && atFirst ? need.shownTalk(features: store.state?.ui_features) : []
+    }
+    /// **Owner feature `need_steps`: the card's questions and where he stands** (`CardQuestions`), or nil for a card
+    /// with none. The box answers the question at hand: its options, its badge, its keys and its words.
+    private var questions: QuestionsAt? { CardQuestions.shared.at(need, in: store) }
+    /// At the first question (or a card with none): only there his talk and Needs clarification stand.
+    private var atFirst: Bool { questions?.first ?? true }
+    /// The options of the question at hand, or the card's own.
+    private var shownChoices: [String] { questions.map { $0.first ? need.choices : $0.current.options } ?? need.choices }
+    /// The option of the question at hand whose words he typed (`NeedQuestion.option(typed:)`), or nil: his Return
+    /// presses it, as a press of its row, also while the hub cannot take a write.
+    private var typedOption: Int? { questions?.current.option(typed: trimmed) }
     /// **The card stands on a page of the main window** (a chat; `cardOnPage`): with the step of Needs you, the place of
     /// a held answer is the page that shows (`AnswerHolds.Place`); in the card's own window, that window, which becomes
     /// the badge of it (`NeedWindows`); else a card that is on neither (the job's detail card).
@@ -181,7 +193,10 @@ struct NeedAnswerBox: View {
     /// Owner feature `need_recommended` (API 1.269): the row of the answer that the agent recommends, or nil
     /// (`OwnerNeed.recommendedRow`).
     private var recommendation: NeedRecommended.Row? {
-        need.recommendedRow(features: store.state?.ui_features, replies: Self.quickReplies)
+        if let questions, !questions.first {
+            return questions.current.recommendedOption(features: store.state?.ui_features).map { .option($0) }
+        }
+        return need.recommendedRow(features: store.state?.ui_features, replies: Self.quickReplies)
     }
     /// What the badge stands on, which its fill covers: the canvas under the request at hand, a card in a chat.
     private var ground: Color { onStep ? FleetStyle.canvas : FleetStyle.surface }
@@ -211,7 +226,13 @@ struct NeedAnswerBox: View {
     private var composer: String? { need.takesFiles ? FleetStore.stageKey(need: need.id) : nil }
     /// Empty while his answer is on its way, as the chat's field (fix round 3, item 11).
     private var text: Binding<String> {
-        Binding(get: { store.answerText(for: need) }, set: { store.answers[String(need.id)] = $0 })
+        // owner feature need_steps: at a later question his words are that question's, in memory (`CardQuestions`)
+        if let questions, !questions.first {
+            let need = need, store = store
+            return Binding(get: { CardQuestions.shared.words(of: need, in: store) },
+                           set: { CardQuestions.shared.setWords($0, of: need, in: store) })
+        }
+        return Binding(get: { store.answerText(for: need) }, set: { store.answers[String(need.id)] = $0 })
     }
     private var trimmed: String { text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// The guard's own key for this box, beside the composers of the chats.
@@ -220,7 +241,7 @@ struct NeedAnswerBox: View {
     /// Files alone are an answer, as they are a message; a file that is still going up holds the send.
     private var canSend: Bool {
         store.canWrite && !(composer.map(store.filesAreWaiting) ?? false) && trimmed.count <= 16_000
-            && (!trimmed.isEmpty || !(composer.map(store.readyFiles) ?? []).isEmpty)
+            && (!trimmed.isEmpty || questions == nil && !(composer.map(store.readyFiles) ?? []).isEmpty)
     }
 
     /// One answer the agent offered: its own words on their own row, the whole width of the request, so that
@@ -445,7 +466,7 @@ struct NeedAnswerBox: View {
             } else {
                 let waiting = AnswerWaits.shared.press(of: need)
                 VStack(alignment: .leading, spacing: onStep ? 8 : 7) {
-                    ForEach(Array(need.choices.enumerated()), id: \.offset) { index, option in
+                    ForEach(Array(shownChoices.enumerated()), id: \.offset) { index, option in
                         // **Never drawn grey** (fix round 2): a press that comes while the hub cannot take it waits, and
                         // goes when it can, its option saying "Sending…" meanwhile (`AnswerWaits`).
                         let sending = waiting?.choice == index
@@ -455,8 +476,10 @@ struct NeedAnswerBox: View {
                         // owner feature need_recommended: the answer that the agent recommends, with its badge
                         let marks = recommended == .option(index)
                         Button {
-                            guard !(onStep && SecondClick.isNow) else { return }
+                            // on a card with steps in every place: the second click would fall on the next question
+                            guard !((onStep || questions != nil) && SecondClick.isNow) else { return }
                             marked = nil
+                            guard !goesOn(index) else { return }
                             answered?(false, tops[index] ?? 0)
                             holdOption(index)
                         } label: {
@@ -489,7 +512,7 @@ struct NeedAnswerBox: View {
                         .accessibilityIdentifier("owner-answer")
                         .onKeyPress(keys: [.return], phases: .down) { press in
                             if press.modifiers.contains(.shift) { return .ignored }
-                            guard canSend else { return .handled }
+                            guard canSend || typedOption != nil else { return .handled }
                             sendAnswer()
                             return .handled
                         }
@@ -541,7 +564,7 @@ struct NeedAnswerBox: View {
             // No "Connection required" under it (D-2): the notice over the page is the one sign of an outage, as in
             // the chat's composer.
             // owner feature need_clarify: the quiet link Needs clarification under his answer, and its field in its place
-            if clarifies {
+            if clarifies && atFirst {
                 if clarifying { clarifyBox } else { clarifyLink }
             }
         }
@@ -581,7 +604,7 @@ struct NeedAnswerBox: View {
             clarifyFocused = true
             return true
         }
-        let choices = need.choices
+        let choices = shownChoices
         if let digit = event.charactersIgnoringModifiers.flatMap({ Int($0) }), (1...9).contains(digit) {
             // A number with no option is a key as any other: the mark goes.
             guard digit <= choices.count else { marked = nil; return false }
@@ -606,6 +629,7 @@ struct NeedAnswerBox: View {
                 holdTicked(chosen)
             } else if let option = marked, choices.indices.contains(option) {
                 marked = nil
+                guard !goesOn(option) else { return true }
                 answered?(false, tops[option] ?? 0)
                 holdOption(option)
             } else {
@@ -704,22 +728,59 @@ private struct SendingWords: View {
 extension NeedAnswerBox {
     /// Sends the answer, unless it holds what looks like a key that the owner did not choose to keep.
     private func sendAnswer() {
-        guard !(onStep && SecondClick.isNow) else { return }
+        guard !((onStep || questions != nil) && SecondClick.isNow) else { return }
         if guards && !keyAllowed && KeyInText.contains(text.wrappedValue) {
             store.heldKey = HeldKey(composer: guardKey, hold: .text)
+            return
+        }
+        // owner feature need_steps: **words that are an option of the question at hand are that option's press**, by
+        // the hub's compare (`NeedQuestion.option(typed:)`), so "Yes" typed at the first question goes on as its press
+        // does, and he never meets the hub's refusal of an option's words
+        if let option = typedOption {
+            guard !goesOn(option) else { return }
+            answered?(true, tops[-1] ?? 0)
+            holdOption(option)
             return
         }
         answered?(true, tops[-1] ?? 0)
         guard let database = store.state?.db else { return }
         let store = store, id = need.id, hub = store.hub
+        // owner feature need_steps: his words at a later question go with the indexes that he pressed before it; they
+        // are that question's own words (`CardQuestions.words`), not the store's draft
+        let steps = questions?.pressed ?? [], later = steps.isEmpty ? nil : text.wrappedValue
         let shown = PendingRequest(hub: hub, database: database, client: store.installation, needID: id,
-                                   text: text.wrappedValue)
+                                   steps: steps, stepsThenWords: true, text: text.wrappedValue)
         AnswerHolds.shared.hold(need, store: store, place: holdPlace, shown: shown,
                                 names: store.cardNames(for: need)) {
             // **It waits while the hub cannot take it**, as a press does (review): another answer can be on its way
             // when the wait ends, and a send then went nowhere
             guard await store.writable(), store.hub == hub, store.state?.db == database else { return }
-            await store.send(needID: id)
+            await store.send(needID: id, words: later, steps: steps)
+        }
+    }
+
+    /// **Owner feature `need_steps`: a press that goes on to the next question** (design section 5): the next question
+    /// comes in this frame, with no motion, nothing is sent or held, and the field of Your answer empties, so his words
+    /// at one question never go as the next one's answer. True when the press went on.
+    private func goesOn(_ index: Int) -> Bool {
+        guard let questions, case .goesOn(let now)? = need.pressing(index, after: questions.pressed) else { return false }
+        marked = nil
+        store.answers[String(need.id)] = nil
+        CardQuestions.shared.set(now, on: need, in: store)
+        return true
+    }
+
+    /// **His whole press on a card with steps waits as a press does** (`holdOption`), and then goes as `steps`: an index
+    /// for each question. Undo brings the card back at its last question, with his earlier presses kept.
+    private func holdSteps(_ whole: [Int]) {
+        guard let database = store.state?.db else { return }
+        let store = store, need = need, hub = store.hub
+        let shown = PendingRequest(hub: hub, database: database, client: store.installation, needID: need.id,
+                                   steps: whole, text: need.questionsAnswer(whole))
+        AnswerHolds.shared.hold(need, store: store, place: holdPlace, shown: shown, names: store.cardNames(for: need)) {
+            // it waits while the hub cannot take it, as a press does
+            guard await store.writable(), store.hub == hub, store.state?.db == database else { return }
+            await store.answer(need, steps: whole)
         }
     }
 
@@ -732,6 +793,15 @@ extension NeedAnswerBox {
     /// Held, the page changed by itself 5 seconds after the card had completed (F12, A1). As his next answer, it sends
     /// the answer that waited before it.
     private func holdOption(_ index: Int) {
+        // owner feature need_steps: an option of the last question sends his whole press, and the first question's
+        // option that ends the card (No) goes as one press, below; no other press of such a card sends
+        if let questions {
+            switch need.pressing(index, after: questions.pressed) {
+            case .sends(let whole)?: holdSteps(whole); return
+            case .ends?: break
+            default: return
+            }
+        }
         guard need.choices.indices.contains(index), let database = store.state?.db else { return }
         let store = store, need = need
         if index == 0, need.add_device == 1 || need.github_app != nil {
@@ -1534,7 +1604,10 @@ struct NeedRequestCard: View {
     /// `badges`. The badge's look and press come from `cardBadges` on the view around it, which stands over the title's
     /// own press (its fold), so the badge takes its press and the rest of the title keeps its own.
     @ViewBuilder private func titleWords(badges: Bool) -> some View {
-        if badges, let names = titleNames, let key = titleKey {
+        if let later = questions?.later {
+            // owner feature need_steps: a later question's own question, in the title's place
+            Text(verbatim: later).font(titleFont)
+        } else if badges, let names = titleNames, let key = titleKey {
             // the badge's name in the link colour of every badge, not the window's accent (review)
             CardBadgeText.text(Self.marked(key.name, in: heading), names: names, size: ChatStyle.size).font(titleFont)
                 .tint(FleetStyle.link)
@@ -1624,10 +1697,22 @@ struct NeedRequestCard: View {
         }
     }
 
-    /// The whole card's parts over its answer.
+    /// **Owner feature `need_steps`: the card's questions and where he stands** (`CardQuestions`), while the card is
+    /// open and no answer of his is on its way; nil for a card with none.
+    private var questions: QuestionsAt? { onItsWay == nil ? CardQuestions.shared.at(need, in: store) : nil }
+
+    /// The whole card's parts over its answer. **On a card with steps the marks stand over the title**, and a later
+    /// question has its question, the line of who asks and its answers only (the owner's "Yes, build it" of 28 November
+    /// 2026 to the pictures of the chat's card and of the card's own window).
     private var parts: some View {
         let names = store.cardNames(for: need)
+        let first = questions?.first ?? true
         return VStack(alignment: .leading, spacing: 10) {
+            if let questions {
+                QuestionMarks(need: need.id, at: questions) { back in
+                    CardQuestions.shared.set(Array(questions.pressed.prefix(back)), on: need, in: store)
+                }
+            }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Button { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { expanded.toggle() } } label: {
                     HStack(alignment: .firstTextBaseline) {
@@ -1678,7 +1763,7 @@ struct NeedRequestCard: View {
 
             // The reason and the task are two parts of one message: a message's room between them. A take-over has
             // neither: its title is its step.
-            if !need.why.isEmpty || !task.isEmpty {
+            if first, !need.why.isEmpty || !task.isEmpty {
                 VStack(alignment: .leading, spacing: ChatStyle.blockSpacing) {
                     if expanded || short {
                         MessageText(text: need.why, chat: true, card: true, names: names, values: true)
@@ -1701,7 +1786,7 @@ struct NeedRequestCard: View {
             // **The link stands where he pressed it, and what it opens comes under it**, as on Needs you
             // (`NeedStep`; the owner, 20 November 2026: "The Details link seems to be positioned incorrectly"):
             // the details came in over it, and the link went down under them.
-            if hasMore {
+            if first, hasMore {
                 HStack(spacing: 10) {
                     Button {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { expanded.toggle() }
@@ -1730,14 +1815,14 @@ struct NeedRequestCard: View {
                     Spacer(minLength: 8)
                 }
             }
-            if expanded, let details = need.details {
+            if first, expanded, let details = need.details {
                 // **The door's card shows its script line for line** (API 1.125, review point 5.6): one code block, as
                 // the request at hand on Needs you draws it, which this Mac hashes before it signs Run it once
                 // (`DoorCall.checked`).
                 MessageText(text: details, chat: true, script: need.door_script != nil, card: true,
                             names: need.door_script != nil ? nil : names, values: need.door_script == nil)
             }
-            if expanded, !todo.isEmpty, task.isEmpty {
+            if first, expanded, !todo.isEmpty, task.isEmpty {
                 Text("What it needs from you").font(FormMetrics.detailTitle)
                     .foregroundStyle(FleetStyle.muted).padding(.top, 2)
                 MessageText(text: todo, chat: true, card: true, names: names, values: true)

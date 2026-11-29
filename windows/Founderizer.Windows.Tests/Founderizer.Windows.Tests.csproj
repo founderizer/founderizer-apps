@@ -46,6 +46,7 @@
     <Compile Include="../Founderizer.Windows/Pages/ThreadRows.cs" Link="Linked/ThreadRows.cs" />
     <Compile Include="../Founderizer.Windows/Update/ReleaseChannel.cs" Link="Linked/ReleaseChannel.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/TpmOwnerKey.cs" Link="Linked/TpmOwnerKey.cs" />
+    <Compile Include="../Founderizer.Windows/Fleet/WindowPlace.cs" Link="Linked/WindowPlace.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/ExitSafeContext.cs" Link="Linked/ExitSafeContext.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/QueueGuard.cs" Link="Linked/QueueGuard.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/DisposeEnd.cs" Link="Linked/DisposeEnd.cs" />

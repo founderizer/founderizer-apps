@@ -143,7 +143,7 @@ app/windows/vm/cloud/cloud.sh list                 # each lane's machine and its
 | Secrets | None. No GitHub key: the sources come from the builder's worktree on the Mac. No key or token is stored |
 | Idle rule | `idle.ps1`, a task of SYSTEM every 10 minutes and at each start: the machine is in use while an SSH connection is open or `dotnet`, `MSBuild`, `testhost` or `VBCSCompiler` runs. After 2 hours with neither (counted from the last use or the last start), the machine deallocates itself through Azure's API with its own managed identity: the token comes from Azure's metadata service for that one call and is written nowhere, and the identity's one role is DevTest Labs User at the scope of this VM (read, start, restart and deallocate this VM; nothing else exists at that scope). A hold does not keep a machine up. Each deallocation is a line of `C:\ProgramData\fz-cloud\idle.log` |
 | Night | Azure's auto-shutdown deallocates each machine at 01:00 Madrid time, also during a run: `start` brings it back |
-| Crash reports | None leave the machine, and no dump stays: Windows Error Reporting and Windows' diagnostic data are off by Windows' own machine policies, which `setup.ps1` sets; `make` and each `start` read them, with the other ways out (`../no-reports.ps1`), and fail at a fault ("No crash reports", below) |
+| Crash reports | None leave the machine, and no dump stays: Windows Error Reporting and Windows' diagnostic data are off by Windows' own machine policies, and the two services of the diagnostic data are stopped and Disabled, which `setup.ps1` sets; `make` and each `start` read them, with the other ways out (`../no-reports.ps1`), and fail at a fault ("No crash reports", below) |
 
 ## No crash reports
 
@@ -164,17 +164,30 @@ These are our own build machines, so the settings are for the whole machine.
 | `Windows\Windows Error Reporting\Consent\DefaultOverrideBehavior` | 1 | "Ignore custom consent settings", so that no other consent value comes before the one above. The same: no wall |
 | `Windows\DataCollection\AllowTelemetry` | 0 | "Allow diagnostic data" at "Diagnostic data off": Windows' own diagnostic data (DiagTrack) can carry an app's crash event, which WER's policy does not cover. Windows Server takes 0 |
 | `Windows Defender\Spynet\SubmitSamplesConsent` | 2 | Defender's "Send file samples when further analysis is required" at "Never send". Windows' default (1, "send safe samples automatically") lets Defender upload an unsigned test build that it does not know: the program's code. Cloud protection stays on for detection: it still sends file hashes and metadata, not files. "Never send" also turns off Defender's block at first sight, which needs samples |
+| `Windows Defender\Features\DisableCoreService1DSTelemetry` | 1 | "Turn on telemetry for Defender core service" off. Defender's core service (`MDCoreSvc`, `MpDefenderCoreService.exe`) sends its own telemetry to `mobile.events.data.microsoft.com`, which `AllowTelemetry` and the two services below do not cover (lane 1, below). Its configuration service (ECS, `ecs.office.com`) stays on: it brings Defender's fixes |
+
+And the two services of Windows' diagnostic data are stopped, with their start Disabled, on each edition: `DiagTrack`
+(Connected User Experiences and Telemetry) and `dmwappushservice` (WAP Push Message Routing Service). A start that is
+Disabled lets no program and no trigger start a service; only a change of the start can. With dmwappushservice off,
+the sync of device management (MDM, such as Intune) stops: no machine here is enrolled. `AllowTelemetry` 0 alone did
+not keep the diagnostic data off the network: DiagTrack still looked up its addresses (lanes 3 and 1, 29 November
+2026: "The services of the diagnostic data", below).
 
 **What each read holds** (`../no-reports.ps1`, over SSH; it changes nothing, and a statement that fails stops it with
 no "clean" line), and a fault fails the verb:
 
 - the values above, with `AllowTelemetry` at or below the edition's lowest level: 0 on Windows Server, Enterprise and
   Education (an edition that the read does not know gets 1, and a 0 there is kept). Other editions take 0 as 1
-  ("Required"), which still holds app-crash events: there the level is 1, and DiagTrack must be stopped, with its start
-  Disabled (the local VM, Windows 11 Pro: `../README.md`);
+  ("Required"), which still holds app-crash events: there the level is 1 (the local VM, Windows 11 Pro: `../README.md`);
+- `DiagTrack` and `dmwappushservice` are Stopped, each with its start Disabled, on each edition: either one running, or
+  with another start (Automatic, Manual), is a fault; a service that the edition does not have is none;
 - Defender's own `SubmitSamplesConsent` (`Get-MpPreference`) is 2 too, so that a policy that Defender does not take,
   or a read that fails while its service is there, is a fault (its command: `Set-MpPreference -SubmitSamplesConsent
-  NeverSend`);
+  NeverSend`); and while its core service is there, Defender's own `DisableCoreServiceTelemetry` is True, the same way
+  (its command: `Set-MpPreference -DisableCoreServiceTelemetry $true`, then a restart of the machine, so that the core
+  service starts with its telemetry off: `cloud.sh <lane> stop`, then `start`, because a `start` of a machine that runs
+  restarts nothing). A platform that has the core service and not that setting is older than it: its fault names an
+  update of Defender's platform, and no command;
 - no just-in-time debugger: `Auto` is not 1 in `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug`, and the
   same under `WOW6432Node` (with `Auto` 1, Windows starts that debugger at each crash, before WER);
 - for our programs (`Founderizer*.exe`: the app, the launcher and the setup; `testhost*.exe`; `dotnet.exe`; the lanes'
@@ -195,10 +208,11 @@ no "clean" line), and a fault fails the verb:
 
 A start that finds a fault sets nothing. Its line names each fault and the one command that closes each fault that a
 command can close (an agent is removed by hand). Run it, then `start` again. For a machine made before 28 November 2026
-it is:
+it is as below; a machine that took the values of 28 November 2026 needs only its last five commands, those of 29
+November 2026 (Defender's core service and the two services):
 
 ```
-cloud.sh <lane> fix 'reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultConsent /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultOverrideBehavior /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f; Restart-Service -Name DiagTrack -Force; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" /v SubmitSamplesConsent /t REG_DWORD /d 2 /f'
+cloud.sh <lane> fix 'reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultConsent /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting\Consent" /v DefaultOverrideBehavior /t REG_DWORD /d 1 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v AllowTelemetry /t REG_DWORD /d 0 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Spynet" /v SubmitSamplesConsent /t REG_DWORD /d 2 /f; reg.exe add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Features" /v DisableCoreService1DSTelemetry /t REG_DWORD /d 1 /f; Set-Service -Name DiagTrack -StartupType Disabled; Stop-Service -Name DiagTrack -Force; Set-Service -Name dmwappushservice -StartupType Disabled; Stop-Service -Name dmwappushservice -Force'
 ```
 
 **Each verb that can start a program reads first:** `make`, `start`, `sync`, `build`, `test`, `run`, `desktop`,
@@ -211,9 +225,12 @@ last clean read: `make`, `start` and `stop` remove it, a failed read removes it,
 
 Lanes 1, 2 and 3 have all of it since 28 November 2026 (lane 1 by the block of `setup.ps1` and by the failure line's
 command, lanes 2 and 3 by the failure line's command; then a start read clean on each). So do the local build VM and
-proof A's clean base (`../README.md`). Proof A's PC at Azure (`../proof-a/azure-pc-setup.ps1`) gets the same values
-from its setup, and `azure-pc-make.sh forward` reads them (`vm.sh no-reports`) before any tool reaches it; at a
-fault it stops its forward, and the failure line gives the command through Azure's run command.
+proof A's clean base (`../README.md`). What the read holds since 29 November 2026 (the two services and the telemetry of
+Defender's core service): lanes 1 and 2 since that day (the failure line's command, then a read clean, and on lane 1 a
+start too); lane 3 and the local VMs take it at their next start, whose failure line names the command. Proof A's PC at
+Azure (`../proof-a/azure-pc-setup.ps1`) gets the same values from its setup, and `azure-pc-make.sh forward` reads them
+(`vm.sh no-reports`) before any tool reaches it; at a fault it stops its forward, and the failure line gives the command
+through Azure's run command.
 
 **Microsoft's documents** (Microsoft Learn, read on 28 November 2026):
 
@@ -228,6 +245,13 @@ fault it stops its forward, and the failure line gives the command through Azure
 - "Configure Windows diagnostic data in your organization": the levels and their `AllowTelemetry` values; "Diagnostic
   data off" sends no Windows diagnostic data and is only for Windows Server, Enterprise and Education; at "Required",
   crash metadata goes; the settings cover only the parts of Windows, not other programs.
+- "Microsoft Defender Core service overview" (read on 29 November 2026): the service is part of Defender Antivirus on
+  Windows Server 2019 and later, and uses `ecs.office.com/config/v1/MicrosoftWindowsDefenderClient` (ECS, its
+  configuration) and `*.events.data.microsoft.com` (`mobile.events.data.microsoft.com/OneCollector/1.0`, its
+  telemetry). The policies `Features\DisableCoreService1DSTelemetry` and `Features\DisableCoreServiceECSIntegration`
+  at 1 turn each off, as `Set-MpPreference -DisableCoreServiceTelemetry` and `-DisableCoreServiceECSIntegration` do.
+  Microsoft recommends the defaults: with the telemetry off, Microsoft sees less of Defender's own faults on these
+  machines. ECS stays on here, because without it Defender's fixes wait for its updates.
 - Windows Server 2025 has these policies: lane 1's own `C:\Windows\PolicyDefinitions\ErrorReporting.admx` holds them,
   and Windows' own `Get-WindowsErrorReporting` says `Disabled` once the policy is there (`Enabled` before).
 
@@ -253,17 +277,73 @@ run removes `Disabled` again.
 
 **A DNS lookup check is no proof of "no send".** The DNS cache, read after each phase, showed no lookup of WER's
 addresses, also in phase B, when two reports went. So the proof stays on the report folders, their upload times and
-the events 1001; DNS and connection lines are a second witness that never decides. The `AllowTelemetry` part is
-shown by its value and Microsoft's document only: no local record shows what DiagTrack sends.
+the events 1001; DNS and connection lines are a second witness that never decides. No local record shows what
+DiagTrack sends; the DNS client's log shows when it looks up its addresses (below).
+
+**The services of the diagnostic data** (29 November 2026). On lane 3, with the DNS client's log on
+(`Microsoft-Windows-DNS-Client/Operational`), Windows' own processes looked up `v20.events.data.microsoft.com` after a
+crash of a test, and earlier `mobile.events.data.microsoft.com`, with `Disabled` 1 and `AllowTelemetry` 0; the app and
+its browsers looked up no name. Microsoft's "Connection endpoints for Windows 11 Enterprise" (read on 29 November 2026)
+names the Connected User Experiences and Telemetry component (DiagTrack) as the user of `v10.events.data.microsoft.com`
+and `self.events.data.microsoft.com`. Measured on lane 1 with the same log. Each window: the log on and empty, a lookup
+of `fz-dns-control.events.data.microsoft.com` by a PowerShell of the window (the read's own control: each window found
+it), the test crash of the control of no data (an unhandled exception and `Environment.FailFast`; no WER report folder
+and no event 1001 in any window), a read of `../no-reports.ps1`, and the DNS read at the window's end. The windows of 15
+minutes or more also read that no other run reached the machine in them (its boot, the marks of a sync and of a build,
+and the hold on this Mac); a first run of them was void, because another session's build and test ran on the lane in it.
+
+| Window | DiagTrack; dmwappushservice | Lookups of `*.events.data.microsoft.com` (events 3006) |
+| --- | --- | --- |
+| 5.5 minutes, before the fix (started 2.5 minutes after the boot) | Running, Automatic; Stopped, Manual | none |
+| 5.5 minutes, right after the fix (the failure line's command) | Stopped, Disabled; Stopped, Disabled | none |
+| 5.5 minutes, after a stop and a start | Stopped, Disabled, from the boot; the same | none |
+| 15 minutes, the image's own state (started 1.5 minutes after the boot) | Running, Automatic; Stopped, Manual | **DiagTrack's svchost (`svchost -k utcsvc`, its one service): `v10.events.data.microsoft.com` and `v20.events.data.microsoft.com`, 33 s after the test crash** |
+| 15 minutes, after the fix | Stopped, Disabled; Stopped, Disabled | none by an svchost. **Defender's core service (`MpDefenderCoreService.exe`, the service `MDCoreSvc`): `mobile.events.data.microsoft.com`, 30 minutes after the boot**, with its configuration `ecs.office.com` in the same second: most probably the service's own cycle, not the test crash (13 minutes before) |
+| 25 minutes from the boot (26 minutes in all: it ended before the core service's cycle, so it does not show the policy at work), after the core service's telemetry is off too (its policy alone: Defender took it) | Stopped, Disabled; Stopped, Disabled | after the test crash, none. At the boot, before it: Defender's core service, `mobile.events.data.microsoft.com`, once, 9 s after the boot, the first boot after the policy (no `ecs.office.com`) |
+| 50 minutes from a boot (the window holds the boot), after the core service's fault: the policy and Defender's value off, the failure line's command, then the stop and the start that the fault names | Stopped, Disabled; Stopped, Disabled | **none, by any process**. The control is in it: the core service looked up its configuration `ecs.office.com` 6 minutes after the boot |
+
+So the process that lane 3 saw (`v20.events.data.microsoft.com`) is DiagTrack, which does not look up at each crash
+(none in the first window). With both services stopped and Disabled no svchost looked up `*.events.data.microsoft.com`
+in the three windows after the fix. But Defender's core service did (`mobile.events.data.microsoft.com`, the name that
+lane 3 saw earlier): its telemetry is not Windows' diagnostic data, and Microsoft documents its own policy (above). With
+the policy `Features\DisableCoreService1DSTelemetry` 1, which Defender took (its own `DisableCoreServiceTelemetry`
+True), no process looked up `*.events.data.microsoft.com` in the 25 minutes after the test crash; but that window ended
+26 minutes after the boot, before the core service's own cycle (30 minutes after the boot in the window before it), and
+held no `ecs.office.com`. The window from a boot to 50 minutes holds the core service's own `ecs.office.com` lookup (6
+minutes after the boot) and no lookup of `*.events.data.microsoft.com` by any process: from a boot, the policy keeps the
+core service's telemetry off the network. The other lookups of the windows were Windows Update (`wuauserv`, and Delivery
+Optimization, `DoSvc`), the certificate lists (`CryptSvc`), the push notifications (`WpnService`,
+`client.wns.windows.com`), the proxy search (`WinHttpAutoProxySvc`, `wpad`), Defender's cloud protection (`MsMpEng`:
+`wdcp.microsoft.com`, `reflector.defender.microsoft.com`), the settings endpoint `settings-win.data.microsoft.com`
+(`taskhostw`), the device sign-in `login.live.com` and `pti.store.microsoft.com` (short-lived processes), and at the
+boot the time service, the network check, Edge's updater (`msedge.api.cdp.microsoft.com`, `config.edge.skype.com`) and
+the Start menu (`officeclient.microsoft.com`, `odc.officeapps.live.com`): none is Windows' diagnostic data (below).
+
+**Known limit.** The first start of the core service after the policy can still look up
+`mobile.events.data.microsoft.com`: on Windows Server 2025 (Defender platform 4.18.26100.4) the first boot after the
+policy did, once, 9 s after the boot; a later boot did not (the 50-minute window, where the policy was off for 25 s
+only, in a boot whose core service had started with it). Most probably that lookup sends what the service held from a
+boot with its telemetry on; the log cannot show whether a send follows (a lookup is no proof of a send). As a rule it
+comes before any build or test of that boot, but not always: after an update of Defender's platform, the core service
+can start again while the machine runs. Only a block of that service's network (a firewall rule for
+`MpDefenderCoreService.exe`) would end it, and that also ends its configuration (ECS), which brings Defender's fixes:
+not done here.
+
+**How to read the DNS client's log.** The DNS client's own service (`Dnscache`, in an svchost) writes the events 3009
+to 3020 and 1016 of each lookup, also of a lookup that another process makes; only the events 3006 ("DNS query is
+called") and 3008 come from the process that looks up. So a count by process over all events names an svchost for
+each lookup: count the events 3006 only, and name an svchost by the services in its process (`Win32_Service` by its
+process id).
 
 **What still goes out after these settings** (Microsoft's documents above, and "Manage connections from Windows
 operating system components to Microsoft services"):
 
 - Windows' own services that are not diagnostic data: Windows Update and Delivery Optimization (applied by hand,
-  "Windows' updates" below), Microsoft Defender's cloud protection (file hashes and metadata, not files: its sample
-  submission is "Never send", and `C:\fz` and the .NET folders are not scanned), SmartScreen, the time service, the network check, the
-  certificate checks, the settings endpoint `settings-win.data.microsoft.com` (Microsoft: it uploads no diagnostic
-  data), and the device sign-in `login.live.com`;
+  "Windows' updates" below), the push notifications (`client.wns.windows.com`), Microsoft Defender's cloud protection
+  (file hashes and metadata, not files: its sample submission is "Never send", and `C:\fz` and the .NET folders are not
+  scanned) and the configuration of its core service (ECS, `ecs.office.com`; its telemetry is off), SmartScreen, the
+  time service, the network check, the certificate checks, the settings endpoint `settings-win.data.microsoft.com`
+  (Microsoft: it uploads no diagnostic data), and the device sign-in `login.live.com`;
 - what other programs send by their own settings, which Windows' policies do not cover: Microsoft Edge and its updater,
   and the .NET SDK's own telemetry (the SDK's commands, and the stack of a crash of the SDK itself, not of our
   program): `build` and `test` turn it off (`DOTNET_CLI_TELEMETRY_OPTOUT`), but a `dotnet` command of `run` does not
@@ -272,8 +352,9 @@ operating system components to Microsoft services"):
   the machine; neither ships the event log.
 
 **Not proved:** proof A's PC at Azure (none exists now), a crash of a program in builder's desktop session (the control
-ran over SSH), a crash of the real test host or of the app with every value set, and what DiagTrack sends at
-`AllowTelemetry` 0 (no local record shows it).
+ran over SSH), a crash of the real test host or of the app with every value set, what DiagTrack sent at
+`AllowTelemetry` 0 before the two services were off (no local record shows it, only its lookups), and a window of the
+DNS client's log longer than 50 minutes from a boot.
 
 ## Make a machine
 
