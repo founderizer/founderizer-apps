@@ -184,4 +184,47 @@ public sealed class WindowRulesTests
         Assert.Contains("private static int Main(string[] args) =>\n        CrashReports.First(", launcher);
         Assert.Contains("CrashReports.RemoveAll(CrashReports.Windows, folder);", launcher);
     }
+
+    /// <summary>**The welcome page's scale reads nothing that it sets, and the window's least size does not set itself
+    /// again from inside its own set** (the PC fixes of 28 November 2026). The bugs that this catches: Fit measures the
+    /// words' panel, whose height holds the two gaps that Fit sets (the layout then need not settle: a restore of the
+    /// window ended the app with a LayoutCycleException); the gap over the card is the card's own margin again, so that
+    /// the card's height holds the scale; LeastSize sets the least size from inside its own set, or sets equal values
+    /// again (after a change of the screen's scale to 150 %, the window stopped answering); and a call that came inside
+    /// the set is dropped (a set that moves the window to a screen of another scale keeps the old least size).</summary>
+    [TestMethod]
+    public void TheWelcomeScaleReadsNothingThatItSetsAndTheLeastSizeDoesNotSetItselfAgain()
+    {
+        var page = Source("Pages/FirstRun/WelcomePage.cs");
+        var fit = Method(page, "private void Fit()");
+        Assert.Contains("fixedWords = title.DesiredSize.Height + way.DesiredSize.Height + addThisPc.DesiredSize.Height;", fit);
+        Assert.Contains("double next = WelcomePlan.Scale(column.ActualWidth, room, fixedWords);", fit);
+        Assert.DoesNotContain("words.DesiredSize", fit);
+        Assert.Contains("wayRoom.Padding = new Thickness(0, WelcomePlan.TitleGap * scale - Look.TitleNudge, 0, 0);", fit);
+        Assert.DoesNotContain("way.Margin", page);
+        Assert.Contains("wayRoom.Child = way;", page);
+        Assert.Contains("words.Children.Add(wayRoom);", page);
+        Assert.DoesNotContain("words.Children.Add(way);", page);
+
+        var window = Source("MainWindow.xaml.cs");
+        Assert.AreEqual(2, System.Text.RegularExpressions.Regex.Count(window, @"PreferredMinimum(Width|Height)\s*=(?!=)"), "the least size is set in LeastSize alone");
+        var least = Method(window, "private void LeastSize()");
+        string[] parts =
+        [
+            "if (settingLeast)\n        {\n            leastAgain = true;\n            return;\n        }",
+            "if (presenter.PreferredMinimumWidth == width && presenter.PreferredMinimumHeight == height) return;",
+            "settingLeast = true;",
+            "presenter.PreferredMinimumWidth = width;",
+            "presenter.PreferredMinimumHeight = height;",
+            "finally\n        {\n            settingLeast = false;\n        }",
+            "if (leastAgain)\n        {\n            leastAgain = false;\n            LeastSize();\n        }",
+        ];
+        int before = -1;
+        foreach (var part in parts)
+        {
+            int at = least.IndexOf(part, StringComparison.Ordinal);
+            Assert.IsGreaterThan(before, at, part);
+            before = at;
+        }
+    }
 }

@@ -22,7 +22,6 @@ namespace Founderizer.Windows.Pages.FirstRun;
 /// scroll: in a shorter or a narrower one the team, its lines and the two gaps take one smaller scale.</summary>
 internal sealed class WelcomePage : IStepView
 {
-    private const double TeamGap = 48, TitleGap = 32, LeastScale = 0.4;
     private static readonly double WayWidth = (StepLook.CardsWidth - 14) / 2;
 
     private readonly StepHost host;
@@ -32,6 +31,8 @@ internal sealed class WelcomePage : IStepView
     private readonly StackPanel words = new();
     private readonly TextBlock title = StepLook.Words("", size: 30, line: 36, semibold: true);
     private readonly Button way;
+    /// <summary>The card in the gap over it: the gap is this holder's, so that the card's own height holds no scale.</summary>
+    private readonly Border wayRoom = new();
     private readonly Button addThisPc;
     private readonly List<Path> lines = new();
     private readonly List<Ellipse> workDots = new();
@@ -112,8 +113,9 @@ internal sealed class WelcomePage : IStepView
         addThisPc = StepControls.Link(SetupScreens.AddThisPc, "first-run-add-this-pc");
         addThisPc.Margin = new Thickness(0, 22 - 2, 0, 0);
         addThisPc.Click += (_, _) => host.AddThisPc();
+        wayRoom.Child = way;
         words.Children.Add(title);
-        words.Children.Add(way);
+        words.Children.Add(wayRoom);
         words.Children.Add(addThisPc);
         column.Children.Add(words);
 
@@ -203,27 +205,28 @@ internal sealed class WelcomePage : IStepView
         words.Opacity = WelcomePlan.Words(t);
     }
 
-    /// <summary>One scale for the team, its lines and the two gaps: 1 where the page fits as the mock has it; less in a
-    /// column narrower than the team, and in a window too short for the page with no scroll; never under 0.4.</summary>
+    /// <summary>The team's one scale (<see cref="WelcomePlan.Scale"/>), from the window's height and the heights of the
+    /// title, the card and the link alone: never from a height that holds a gap of the scale, which would make the scale
+    /// change its own input at each layout.</summary>
     private void Fit()
     {
-        double next = 1;
-        if (column.ActualWidth > 0) next = Math.Min(next, column.ActualWidth / WelcomePlan.Width);
+        double? room = null;
+        double fixedWords = 0;
         if (column.XamlRoot is { } window && window.Size.Height > 0)
         {
             words.Measure(new Size(column.ActualWidth > 0 ? column.ActualWidth : StepLook.WelcomeWidth, double.PositiveInfinity));
             // The page's room under the window's title bar, less the room that a step keeps over and under it.
-            double free = window.Size.Height - 48 - 128 - words.DesiredSize.Height;
-            next = Math.Min(next, free / (WelcomePlan.Height + TeamGap + TitleGap));
+            room = window.Size.Height - 48 - 128;
+            fixedWords = title.DesiredSize.Height + way.DesiredSize.Height + addThisPc.DesiredSize.Height;
         }
-        next = Math.Max(LeastScale, next);
+        double next = WelcomePlan.Scale(column.ActualWidth, room, fixedWords);
         if (Math.Abs(next - scale) < 0.001 && teamRoom.Width > 0) return;
         scale = next;
         team.RenderTransform = new ScaleTransform { ScaleX = scale, ScaleY = scale };
         teamRoom.Width = WelcomePlan.Width * scale;
         teamRoom.Height = WelcomePlan.Height * scale;
-        words.Margin = new Thickness(0, TeamGap * scale + Look.TitleNudge, 0, 0);
-        way.Margin = new Thickness(0, TitleGap * scale - Look.TitleNudge, 0, 0);
+        words.Margin = new Thickness(0, WelcomePlan.TeamGap * scale + Look.TitleNudge, 0, 0);
+        wayRoom.Padding = new Thickness(0, WelcomePlan.TitleGap * scale - Look.TitleNudge, 0, 0);
     }
 
     private static void Place(FrameworkElement mark, (double X, double Y) at)

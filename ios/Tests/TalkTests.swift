@@ -122,11 +122,11 @@ struct TalkTests {
     /// agent), or no agent's name in the wait.
     @Test("the state in one word, and the agent's name while it answers")
     func stateWords() {
-        #expect(TalkSession.words(of: .listening, agent: "nova") == "Listening")
-        #expect(TalkSession.words(of: .sending, agent: "nova") == "Sending")
-        #expect(TalkSession.words(of: .answering, agent: "nova") == "\("nova".agentLabel) is answering")
-        #expect(TalkSession.words(of: .speaking, agent: "nova") == "Speaking")
-        #expect(TalkSession.words(of: .asks, agent: "nova") == "Asks you")
+        #expect(TalkSession.words(of: .listening, agent: "nova", names: Talk.names()) == "Listening")
+        #expect(TalkSession.words(of: .sending, agent: "nova", names: Talk.names()) == "Sending")
+        #expect(TalkSession.words(of: .answering, agent: "manager", names: Talk.names()) == "Office Manager is answering")
+        #expect(TalkSession.words(of: .speaking, agent: "nova", names: Talk.names()) == "Speaking")
+        #expect(TalkSession.words(of: .asks, agent: "nova", names: Talk.names()) == "Asks you")
     }
 
     /// The bug that this stops: Talk on a hub that does not mark the words of a talk (its agent would write a long
@@ -279,7 +279,7 @@ struct TalkTests {
         }
         let back = try await readBack("Answer: move it to the VPS")
         #expect(back.act == .answer(7, .option(0)) && back.subject == "Move the export to another machine?")
-        #expect(back.question == TalkWords.answer("Move it to the VPS", to: "manager"))
+        #expect(back.question == "Answer Office Manager's question: “Move it to the VPS”?")
         try await talk.sentence("Yes, but wait")
         #expect(talk.fleet.writes == 0 && talk.voice.last == TalkWords.notSent && talk.session.readBack == nil)
         talk.voice.end()
@@ -646,7 +646,16 @@ struct TalkTests {
     private init(fleet: Fleet, over other: (any TalkFleet)?, agent: String, defaults: UserDefaults, every: Duration?) {
         self.fleet = fleet
         session = TalkSession(agent: agent, fleet: other ?? fleet, microphone: mic, speech: ears, speaker: voice,
-                              clock: clock, defaults: defaults, every: every)
+                              clock: clock, defaults: defaults, every: every, names: Self.names())
+    }
+
+    /// **The talk's own book of roles**: the store of another check fills the app's one book from its reading at any
+    /// time, while checks run side by side, so a talk that read that book said "Fleet Manager" or "Manager" by chance.
+    /// The Manager's role here is one that no other check gives, so a talk that names by the app's book fails each time.
+    nonisolated static func names() -> AgentNames {
+        let names = AgentNames()
+        names.read([(name: "manager", title: "Office Manager")])
+        return names
     }
 
     /// Until no task of the talk runs.
@@ -993,7 +1002,7 @@ extension SampleFleetTests {
         talk.voice.end()
         try await talk.sentence("The email")
         let back = try #require(talk.session.readBack)
-        #expect(back.question == TalkWords.answer("Send it on Monday", to: "manager"))
+        #expect(back.question == "Answer Office Manager's question: “Send it on Monday”?")
         talk.voice.end()
         try await talk.sentence("Yes")
         #expect(talk.voice.last == "Not sent: This is a sample.")

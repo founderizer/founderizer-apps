@@ -77,6 +77,9 @@
     "no_such_person": "no such person",
     "person_blocked": "you blocked this person",
     "person_handles_most": "a person has at most {most} handles",
+    "people_most": "this fleet already has {most} people",
+    "handle_owner": "that handle is one of your own, so no person can have it",
+    "handle_taken": "another person already has that {app} handle",
     "agent_no_telegram_bot": "{agent} has no Telegram bot",
     "bot_name_unknown": "the bot has not said its name yet: try again when the bot is connected",
     "token_bot_account": "a token is for a Discord or Telegram account",
@@ -222,6 +225,12 @@
     ],
     "person_handles_most": [
       "most"
+    ],
+    "people_most": [
+      "most"
+    ],
+    "handle_taken": [
+      "app"
     ],
     "agent_no_telegram_bot": [
       "agent"

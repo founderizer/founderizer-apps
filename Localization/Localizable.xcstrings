@@ -6580,6 +6580,16 @@
         }
       }
     },
+    "Choose…" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elegir…"
+          }
+        }
+      }
+    },
     "Chosen" : {
       "localizations" : {
         "es" : {
@@ -6756,6 +6766,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Comando"
+          }
+        }
+      }
+    },
+    "Company" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Empresa"
           }
         }
       }
@@ -12470,6 +12490,16 @@
         }
       }
     },
+    "Logo" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Logotipo"
+          }
+        }
+      }
+    },
     "London, UK" : {
       "localizations" : {
         "es" : {
@@ -17356,6 +17386,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Quítalo de esta lista. Su valor se queda en las bóvedas."
+          }
+        }
+      }
+    },
+    "Remove logo" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quitar el logotipo"
           }
         }
       }

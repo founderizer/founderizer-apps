@@ -60,6 +60,25 @@ internal static class WelcomePlan
     public static double Width => 2 * Agents.Max(a => Math.Abs(a.Dx)) + AgentSize;
     public static double Height => 368 + AgentSize / 2 - Top;
 
+    /// <summary>The gap over the title and the gap over the card at a scale of 1, and the least scale (the Mac's
+    /// <c>SetupMetrics.welcomeTeamGap</c>, <c>welcomeTitleGap</c> and <c>welcomeLeastScale</c>).</summary>
+    public const double TeamGap = 48, TitleGap = 32, LeastScale = 0.4;
+
+    /// <summary>**One scale for the team, its lines and the two gaps** (the Mac's <c>WelcomePage.scale</c>): 1 where the
+    /// page fits as the mock has it; less in a column narrower than the team, and in a room too short for the page with
+    /// no scroll, the largest scale at which it fits with 1 to spare, so that no rounding to whole pixels makes it scroll;
+    /// never under 0.4. <paramref name="room"/> is the page's height in the window (null before the window has a size),
+    /// and <paramref name="words"/> the height of the title, the card and the link with no gap: the parts that no scale
+    /// changes. A height that holds a gap of the scale makes the scale read its own output, and WinUI's layout then need
+    /// not settle: on 28 November 2026 a restore of the window ended the app with a LayoutCycleException.</summary>
+    public static double Scale(double column, double? room, double words)
+    {
+        double scale = 1;
+        if (column > 0) scale = Math.Min(scale, column / Width);
+        if (room is { } height) scale = Math.Min(scale, (height - words - 1) / (Height + TeamGap + TitleGap));
+        return Math.Max(LeastScale, scale);
+    }
+
     public static (double X, double Y) ManagerAt => (Width / 2, 208 - Top);
 
     public static (double X, double Y) At(Agent agent) => (Width / 2 + agent.Dx, 368 - 0.00014 * agent.Dx * agent.Dx - Top);

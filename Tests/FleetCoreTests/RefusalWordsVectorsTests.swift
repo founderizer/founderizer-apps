@@ -47,11 +47,16 @@ struct RefusalWordsVectorsTests {
     /// not keep, owner API 1.335) waits for its Spanish; the knowledge page reads the code (`KnowledgePage.reason`).
     /// `owner_code_from_tool` (an owner link code that an AI session or a program asked for, owner API 1.400) waits
     /// for its Spanish; the Mac app makes that code with the owner's own hand, so it does not meet the refusal.
+    /// `people_most`, `handle_owner` and `handle_taken` (a new person at the fleet's most people, and a handle that the
+    /// owner or another person has: the English of before, with a code for the join wire's let-in, 28 November 2026)
+    /// wait for their Spanish.
     private static let waiting: Set<String> = ["about_unreadable", "card_words_from_tool", "copy_no_room",
-                                               "copy_over_format", "join_file", "join_no_code", "join_two",
+                                               "copy_over_format", "handle_owner", "handle_taken", "join_file",
+                                               "join_no_code", "join_two",
                                                "knowledge_key", "knowledge_unread", "link_active", "link_channel",
                                                "link_file", "link_from_tool", "link_key", "link_most", "link_no_agent",
-                                               "owner_code_from_tool", "profile_unread", "restore_no_room",
+                                               "owner_code_from_tool", "people_most", "profile_unread",
+                                               "restore_no_room",
                                                "role_no_set", "role_sets_contacts_off", "secret_app_setting",
                                                "secret_value_asked",
                                                "signature_unchecked", "teams_off", "teams_part_missing",

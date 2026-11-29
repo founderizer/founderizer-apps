@@ -204,6 +204,32 @@ public sealed class FirstRunTests
         Assert.AreEqual(1, WelcomePlan.Words(end));
     }
 
+    /// <summary>**The welcome team takes the largest scale at which the page fits its room with no scroll** (the Mac's
+    /// <c>WelcomePage.scale</c>): 1 where the page fits as the mock has it, never under 0.4, and between the two the page
+    /// fills its room to 1 under its end, as the Mac's does, so that no rounding to whole pixels makes it scroll. The
+    /// bugs: the gaps of the scale counted twice (the page measured its words with the gaps that the scale gave them: the
+    /// team was smaller than its room, and on 28 November 2026 a restore of the window gave a layout that never settled,
+    /// and the app ended), the gaps forgotten (the page scrolls), and the room taken whole (a scroll of 1 or 2 pixels
+    /// after the rounding).</summary>
+    [TestMethod]
+    public void TheWelcomeTeamTakesTheLargestScaleThatFitsItsRoom()
+    {
+        // The title, the card and the link with no gap, in the page's column of 800.
+        const double words = 210, column = 800;
+        double whole = WelcomePlan.Height + WelcomePlan.TeamGap + WelcomePlan.TitleGap;
+        Assert.AreEqual(1, WelcomePlan.Scale(column, null, words), "before the window has a size");
+        Assert.AreEqual(1, WelcomePlan.Scale(column, whole + words + 1, words), "a room that holds the page at 1 with 1 to spare");
+        for (double room = 300; room <= 1100; room += 0.5)
+        {
+            double scale = WelcomePlan.Scale(column, room, words);
+            Assert.IsTrue(scale is >= WelcomePlan.LeastScale and <= 1, $"room {room}: {scale}");
+            double page = whole * scale + words;
+            if (scale > WelcomePlan.LeastScale) Assert.IsTrue(page <= room - 1 + 1e-9, $"room {room}: the page of {page} scrolls, or keeps no 1 to spare");
+            if (scale is > WelcomePlan.LeastScale and < 1) Assert.AreEqual(room - 1, page, 1e-9, $"room {room}: the page of {page} does not fill it");
+        }
+        Assert.AreEqual(700 / WelcomePlan.Width, WelcomePlan.Scale(700, 2000, words), 1e-12, "a column narrower than the team");
+    }
+
     // ------------------------------------------------------------------ the line of a refused owner key
 
     /// <summary>The bug: the owner's computer says the phone's sentence for a refusal of its own key ("The hub refused this

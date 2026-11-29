@@ -153,6 +153,8 @@ struct TalkTask: Equatable, Sendable {
     /// The agent of the talk, and the agent that takes new work.
     let agent: String
     static let manager = "manager"
+    /// The book by which the talk's words name each agent (`init`).
+    @ObservationIgnored let names: AgentNames
 
     private(set) var state: State = .starting
     /// His last words, or what the phone asks him (a read-back, "Which one?", a key's line).
@@ -232,10 +234,15 @@ struct TalkTask: Equatable, Sendable {
     private enum After { case listen, ask, answer }
 
     /// `every`: how often the talk looks at its clock; nil in a check, which calls `tick()` itself.
+    /// `names`: the book of the agents' roles that the talk's words name them by: the app's one book, which the store
+    /// fills from each reading; a check gives a book of its own, which no other check changes while the talk runs.
+    /// Only here is the app's book the default: each function of the talk's words takes the book with no default, so
+    /// a call that forgets it does not build.
     init(agent: String, fleet: any TalkFleet, microphone: any TalkMicrophone, speech: any VoiceWords,
          speaker: any TalkSpeaker, clock: any TalkClock, defaults: UserDefaults = .standard,
-         every: Duration? = .milliseconds(100)) {
+         every: Duration? = .milliseconds(100), names: AgentNames = .shared) {
         self.agent = agent
+        self.names = names
         self.fleet = fleet
         self.microphone = microphone
         self.speech = speech
@@ -257,15 +264,15 @@ struct TalkTask: Equatable, Sendable {
     var stateWords: String {
         if let problem { return problem }
         // while the phone says a read-back, it asks him already (as drawn)
-        if state == .speaking, readBack != nil { return Self.words(of: .asks, agent: agent) }
-        return Self.words(of: state, agent: agent)
+        if state == .speaking, readBack != nil { return Self.words(of: .asks, agent: agent, names: names) }
+        return Self.words(of: state, agent: agent, names: names)
     }
 
-    static func words(of state: State, agent: String) -> String {
+    static func words(of state: State, agent: String, names: AgentNames) -> String {
         switch state {
         case .starting, .listening: String(l10n: "Listening")
         case .sending: String(l10n: "Sending")
-        case .answering: String(l10n: "\(agentName(agent)) is answering")
+        case .answering: String(l10n: "\(names.label(agent)) is answering")
         case .speaking: String(l10n: "Speaking")
         case .asks: String(l10n: "Asks you")
         case .ended: ""
@@ -574,9 +581,9 @@ struct TalkTask: Equatable, Sendable {
         if let choice { return pick(sentence, from: choice) }
         switch TalkWords.meaning(of: sentence) {
         case .needs:
-            reply(TalkWords.needs(fleet.talkNeeds, tasks: fleet.talkOwnerTasks))
+            reply(TalkWords.needs(fleet.talkNeeds, tasks: fleet.talkOwnerTasks, names: names))
         case .running:
-            reply(TalkWords.running(fleet.talkTasks.filter(\.works)))
+            reply(TalkWords.running(fleet.talkTasks.filter(\.works), names: names))
         case .lastReply:
             if let last = fleet.lastReply(of: agent) {
                 let spoken = TalkWords.speech(of: last, else: language)
@@ -594,7 +601,7 @@ struct TalkTask: Equatable, Sendable {
             if cards.count == 1 { return answer(words, on: cards[0]) }
             ask(.answer(words, cards))
         case .work(let words):
-            readBack(.work(words), TalkWords.work(words, for: Self.manager), subject: nil)
+            readBack(.work(words), TalkWords.work(words, for: Self.manager, names: names), subject: nil)
         case .control(let action, let words):
             if locked, action == .stop { return refuse(sentence: TalkWords.stopLocked) }
             // **"stop" or "pause" counts only for an open task that its words name**: else it goes to the agent
@@ -649,7 +656,8 @@ struct TalkTask: Equatable, Sendable {
             return say([TalkWords.phone(TalkWords.never)])
         }
         let press = TalkWords.press(words, on: need)
-        readBack(.answer(need.id, press), TalkWords.answer(TalkWords.words(of: press, on: need), to: need.by),
+        readBack(.answer(need.id, press),
+                 TalkWords.answer(TalkWords.words(of: press, on: need), to: need.by, names: names),
                  subject: need.shownTitle)
     }
 

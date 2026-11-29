@@ -481,15 +481,17 @@ enum TalkWords {
     static var noReply: String { String(l10n: "There is no reply yet.") }
 
     /// "What needs me?": each open item with the agent that asks, and each task that only he can move.
-    static func needs(_ needs: [OwnerNeed], tasks: [(title: String, words: String)]) -> String {
-        let items = needs.map { String(l10n: "From \(agentName($0.by)): \($0.shownTitle)") }
+    static func needs(_ needs: [OwnerNeed], tasks: [(title: String, words: String)],
+                      names: AgentNames) -> String {
+        let items = needs.map { String(l10n: "From \(names.label($0.by)): \($0.shownTitle)") }
             + tasks.map { "\($0.title): \($0.words)" }
         return items.isEmpty ? String(l10n: "Nothing needs you") : list(items)
     }
 
     /// "What is running?": each task that its agent works on now.
-    static func running(_ tasks: [TalkTask]) -> String {
-        tasks.isEmpty ? String(l10n: "Nothing is running") : list(tasks.map { "\(agentName($0.agent)): \($0.title)" })
+    static func running(_ tasks: [TalkTask], names: AgentNames) -> String {
+        tasks.isEmpty ? String(l10n: "Nothing is running")
+            : list(tasks.map { "\(names.label($0.agent)): \($0.title)" })
     }
 
     /// "Which one?", with each one by its number.
@@ -502,11 +504,11 @@ enum TalkWords {
         lines.compactMap { sentence($0.trimmingCharacters(in: .whitespacesAndNewlines)) }.joined(separator: " ")
     }
 
-    static func answer(_ words: String, to agent: String) -> String {
-        String(l10n: "Answer \(agentName(agent))'s question: “\(words)”?")
+    static func answer(_ words: String, to agent: String, names: AgentNames) -> String {
+        String(l10n: "Answer \(names.label(agent))'s question: “\(words)”?")
     }
-    static func work(_ words: String, for agent: String) -> String {
-        String(l10n: "New work for \(agentName(agent)): “\(words)”?")
+    static func work(_ words: String, for agent: String, names: AgentNames) -> String {
+        String(l10n: "New work for \(names.label(agent)): “\(words)”?")
     }
     static func control(_ action: ControlAction, _ title: String) -> String {
         action == .pause ? String(l10n: "Pause “\(title)”?") : String(l10n: "Stop “\(title)”?")

@@ -223,13 +223,46 @@ public sealed partial class MainWindow : Window
     /// not maximized.</summary>
     private (int Width, int Height) frame = (0, 0);
 
+    /// <summary>The least size is being set: a set raises AppWindow.Changed at once, inside it.</summary>
+    private bool settingLeast;
+
+    /// <summary>A call came inside the set: the least size is read once more after the set, for a set that moved the
+    /// window to a screen of another scale.</summary>
+    private bool leastAgain;
+
+    /// <summary>**The window's least size**, set again only when it changes, and never from inside its own set: each
+    /// set of a preferred minimum raises AppWindow.Changed with a change of size inside the set, and that event calls
+    /// this again. After a change of the screen's scale to 150 % under a maximized window (28 November 2026, lane 2),
+    /// each set raised the next one, and the window stopped answering, with its UI thread busy in that chain. A call
+    /// inside the set is kept, and done once after it: the equal values then end the chain.</summary>
     private void LeastSize()
     {
+        if (settingLeast)
+        {
+            leastAgain = true;
+            return;
+        }
         if (AppWindow.Presenter is not OverlappedPresenter presenter || Content?.XamlRoot is not { } root) return;
         if (presenter.State == OverlappedPresenterState.Restored)
             frame = (Math.Max(0, AppWindow.Size.Width - AppWindow.ClientSize.Width), Math.Max(0, AppWindow.Size.Height - AppWindow.ClientSize.Height));
-        presenter.PreferredMinimumWidth = (int)Math.Ceiling(Widths.LeastWidth * root.RasterizationScale) + frame.Width;
-        presenter.PreferredMinimumHeight = (int)Math.Ceiling(Widths.LeastHeight * root.RasterizationScale) + frame.Height;
+        int width = (int)Math.Ceiling(Widths.LeastWidth * root.RasterizationScale) + frame.Width;
+        int height = (int)Math.Ceiling(Widths.LeastHeight * root.RasterizationScale) + frame.Height;
+        if (presenter.PreferredMinimumWidth == width && presenter.PreferredMinimumHeight == height) return;
+        settingLeast = true;
+        try
+        {
+            presenter.PreferredMinimumWidth = width;
+            presenter.PreferredMinimumHeight = height;
+        }
+        finally
+        {
+            settingLeast = false;
+        }
+        if (leastAgain)
+        {
+            leastAgain = false;
+            LeastSize();
+        }
     }
 
     /// <summary>The buttons in the title bar take the pointer; the rest of it moves the window.</summary>

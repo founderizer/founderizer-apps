@@ -127,6 +127,14 @@ struct SettingsPage: View {
     private var profile: OwnerProfilePage? {
         get { store.reading("profile.page") } nonmutating set { store.keep(newValue, as: "profile.page") }
     }
+    /// Feature `company` (Founderizer for Teams, owner API 1.349): the company's name and logo, the rows Company and Logo
+    /// of Your profile, read at each read of General's loop: a write changes no generation, and `GET /ui/state` does not
+    /// carry them, so a change from another of his devices shows at the next read.
+    private var company: CompanyPage? {
+        get { store.reading("company.page") } nonmutating set { store.keep(newValue, as: "company.page") }
+    }
+    /// The rows' company writes: the loop keeps a company reading only from a read that started after the last one.
+    @State private var companyWrites = CompanyWrites()
     /// Report a problem's window, which Help's row opens as the Help menu does.
     @Environment(\.openWindow) private var openWindow
 
@@ -180,6 +188,8 @@ struct SettingsPage: View {
             let features = store.state?.ui_features ?? []
             let chat = features.contains(ChatApps.feature), models = features.contains(DefaultModels.feature)
             let own = features.contains(OwnerProfile.feature)
+            // the company's rows stand in Your profile: no read while there is no section to hold them
+            let teams = own && features.contains(CompanyProfile.feature)
             guard shown == .general, chat || models || own else { return }
             asked = .now
             while !Task.isCancelled {
@@ -190,11 +200,17 @@ struct SettingsPage: View {
                     async let chatRead = chat ? try? await AgentPage.readAccounts(store, hub: hub, database: db, from: channelsStart) : nil
                     async let modelsRead = models ? try? await DefaultModelsClient().read(hub: hub, database: db) : nil
                     async let profileRead = own ? try? await OwnerProfileClient().read(hub: hub, database: db) : nil
-                    let (freshChannels, freshDefaults, freshProfile) = await (chatRead, modelsRead, profileRead)
+                    let companyMark = companyWrites.mark
+                    async let companyRead = teams ? try? await CompanyProfileClient().read(hub: hub, database: db) : nil
+                    let (freshChannels, freshDefaults, freshProfile, freshCompany)
+                        = await (chatRead, modelsRead, profileRead, companyRead)
                     if !Task.isCancelled {
                         if let freshChannels { store.keep(freshChannels, as: AgentPage.channelsName, from: channelsStart) }
                         if let freshDefaults { store.keep(freshDefaults, as: "defaults.page", from: start) }
                         if let freshProfile { store.keep(freshProfile, as: "profile.page", from: start) }
+                        // of this generation only (the readings above check it through `from`), and only from a
+                        // read that no company write of the page began or ended during (`CompanyWrites`)
+                        if let freshCompany, store.state?.db == db, companyWrites.accepts(companyMark) { company = freshCompany }
                     }
                 }
                 if !Task.isCancelled { answered = true }
@@ -215,7 +231,7 @@ struct SettingsPage: View {
     private var generalReads: String {
         let features = store.state?.ui_features ?? []
         return "\(features.contains(ChatApps.feature))/\(features.contains(DefaultModels.feature))/"
-            + "\(features.contains(OwnerProfile.feature))"
+            + "\(features.contains(OwnerProfile.feature))/\(features.contains(CompanyProfile.feature))"
     }
 
     /// The channels or the default models are offered and not read yet on this page.
@@ -223,7 +239,9 @@ struct SettingsPage: View {
         let features = store.state?.ui_features ?? []
         return !answered && (features.contains(ChatApps.feature) && channels == nil ||
                              features.contains(DefaultModels.feature) && defaults == nil ||
-                             features.contains(OwnerProfile.feature) && profile == nil)
+                             features.contains(OwnerProfile.feature) && profile == nil ||
+                             features.contains(OwnerProfile.feature) && features.contains(CompanyProfile.feature)
+                                && company == nil)
     }
 
     /// What is left here is what he sets: when Founderizer tells him something, and whether his agents receive
@@ -244,8 +262,12 @@ struct SettingsPage: View {
         Group {
             // Owner feature owner_profile: the name that the agents call him by, above Notifications (his "Mac account
             // + Settings row" to its picture, 16 November 2026). No section from a hub that does not know the setting.
+            // Under Name, the rows Company and Logo only while the hub lists `company` (Founderizer for Teams; his "Yes,
+            // there" of 25 November 2026): with the feature gone, a kept reading draws nothing.
             if let profile, profile.name != nil {
-                OwnerProfileSection(store: store, page: profile) { self.profile = $0 }
+                let teams = store.state?.ui_features?.contains(CompanyProfile.feature) == true
+                OwnerProfileSection(store: store, page: profile, company: teams ? company : nil, writes: companyWrites,
+                                    reloaded: { self.profile = $0 }, companyReloaded: { self.company = $0 })
             }
             FormSection("Notifications") {
                 // No line under it (D-2): the row's words say what it does.
