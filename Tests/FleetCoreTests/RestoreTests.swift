@@ -305,4 +305,52 @@ private func task(_ id: Int) -> [String: Any] {
     #expect(RestoreRefusal.wroteNothing(RestoreError.notACopy) == RestoreError.notACopy.errorDescription)
     #expect(RestoreRefusal.wroteNothing(RestoreError.cannotRead("no room")) == RestoreError.cannotRead("no room").errorDescription)
     #expect(RestoreRefusal.wroteNothing(RestoreError.holdsWork("it holds work")) == nil)
+    // A 503 with Retry-After (`RestoreBusy`) wrote nothing: its words; a 503 with none stays the generation's (above).
+    let busy = Data(#"{"error": "the hub is busy; run the restore again in a minute"}"#.utf8)
+    #expect(RestoreRefusal.wroteNothing(RestoreBusy(refusal: .read(status: 503, body: busy), retryAfter: "60"))
+            == "the hub is busy; run the restore again in a minute")
+}
+
+/// **A busy hub's wait is read, and bounded, and the same send goes again only a few times** (`RestoreBusy`; the config
+/// ref work's round 11, 28 November 2026). The bugs that it catches: a Retry-After of an hour that leaves the restore
+/// sending for an hour, or one of 0 that sends again at once; a busy hub that gets the copy again for ever, or never
+/// again; another error that is sent again.
+@Test func aBusyHubsWaitIsReadAndTheSameSendGoesAgainAFewTimes() async throws {
+    let now = Date(timeIntervalSince1970: 1_795_000_000)
+    let date = DateFormatter()
+    date.locale = Locale(identifier: "en_US_POSIX")
+    date.timeZone = TimeZone(identifier: "GMT")
+    date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+    #expect(["60", " 7 ", "0", "86400", "soon", "", date.string(from: now.addingTimeInterval(30))]
+                .map { RestoreBusy.wait($0, now: now) } == [60, 7, 1, 120, 60, 60, 30])
+    final class Seen: @unchecked Sendable {
+        let lock = NSLock()
+        var sends = 0, pauses: [Double] = []
+        func sent() -> Int { lock.withLock { sends += 1; return sends } }
+        func paused(_ seconds: Double) { lock.withLock { pauses.append(seconds) } }
+    }
+    let busy = RestoreBusy(refusal: HubRefusal(status: 503, hubWords: "the hub is busy"), retryAfter: "5")
+    // Busy twice, then the receipt: two waits of the hub's seconds, three sends.
+    let twice = Seen()
+    let answer = try await RestoreBusy.again(pause: { twice.paused($0) }) { () throws -> Int in
+        let count = twice.sent()
+        if count <= 2 { throw busy }
+        return count
+    }
+    #expect(answer == 3 && twice.pauses == [5, 5])
+    // Busy each time: the first send and three more, then the last busy answer.
+    let always = Seen()
+    await #expect(throws: busy) {
+        try await RestoreBusy.again(pause: { always.paused($0) }) { () throws -> Int in _ = always.sent(); throw busy }
+    }
+    #expect(always.sends == 1 + RestoreBusy.resends && always.pauses.count == RestoreBusy.resends)
+    // Another error goes at once, with no wait.
+    let other = Seen()
+    await #expect(throws: HubError.self) {
+        try await RestoreBusy.again(pause: { other.paused($0) }) { () throws -> Int in
+            _ = other.sent()
+            throw HubError.refusal(HubRefusal(status: 503, hubWords: "no Retry-After"))
+        }
+    }
+    #expect(other.sends == 1 && other.pauses.isEmpty)
 }

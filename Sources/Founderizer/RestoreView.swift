@@ -212,10 +212,14 @@ final class RestoreModel {
         phase = .sending; failure = nil; hubSaid = nil
         sendDatabase = database
         do {
-            let id = sendID, client = store.installation, file = copy.file
+            // A hub that is busy writes nothing and says when to come back (`RestoreBusy`): the same send goes again
+            // then, by itself, a few times, while this stays .sending; a change of hub cancels that wait as the upload.
+            let id = sendID, client = store.installation, file = copy.file, named = database
             let sending = Task {
-                try await HubClient().restore(copy: file, hub: hub, database: database, client: client, requestID: id,
-                                              replace: asked)
+                try await RestoreBusy.again {
+                    try await HubClient().restore(copy: file, hub: hub, database: named, client: client, requestID: id,
+                                                  replace: asked)
+                }
             }
             upload = sending
             let answer = try await sending.value
@@ -249,7 +253,7 @@ final class RestoreModel {
         } catch let error where RestoreRefusal.wroteNothing(error) != nil {
             // The hub refused it from its head or in its check of the copy, before it wrote anything: its own words,
             // at once, and the copy stays chosen (`RestoreRefusal`), as a new command: a Replace that was refused asks
-            // again (the validator's list on R12-2).
+            // again (the validator's list on R12-2). So too a hub that stayed busy through each send again.
             newCommand()
             phase = .chosen
             failure = RestoreRefusal.wroteNothing(error)

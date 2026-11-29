@@ -106,6 +106,81 @@ struct RestoreRefusalTests {
                     stayed: (try? HubClient.address(hub.address)) == store.hub)
     }
 
+    // MARK: a busy hub: a 503 with Retry-After
+
+    /// The words of the restore route's busy answer (the config ref work's round 11, 28 November 2026).
+    private static let busy = Data(#"{"error": "the hub is busy; run the restore again in a minute"}"#.utf8)
+
+    /// A first send to a stand-in hub that gives `count` answers of 503 with `fields` (a Retry-After of one second, or
+    /// none), then `after`. Read once `sends` restores reached the hub and the phase is one of `end`, and a moment
+    /// later, for a send too many: the phase, the words, each send's request id, and the seconds from each send to the
+    /// next.
+    @MainActor private static func busyRestore(busy count: Int, fields: [String: String],
+                                               then after: [(status: Int, body: Data)] = [], sends: Int,
+                                               end: Set<RestoreModel.Phase>) throws
+        -> (phase: String, failure: String?, ids: [String], gaps: [Double]) {
+        let first = try reading("restore-\(UUID().uuidString)")
+        let hub = try LoopbackHub(state: first)
+        defer { hub.stop() }
+        _ = ViewHost.store(try HubState.decode(first))       // the test's own defaults and folder
+        AppDefaults.store.set(hub.address, forKey: "hubAddress")
+        let store = FleetStore()
+        store.state = try HubState.decode(first)
+        hub.give(restore: Array(repeating: (status: 503, body: Self.busy), count: count), fields: fields)
+        if !after.isEmpty { hub.give(restore: after) }
+        let model = RestoreModel()
+        model.patience = 0.5                    // the wait gives up at its second look
+        model.read(Self.fixture)
+        guard model.phase == .chosen else { throw ViewHost.Missing(description: "the fixture copy is no copy") }
+        let posts = { hub.requests.filter { $0.method == "POST" && $0.path == "/ui/restore" } }
+        Task { await model.send(store: store) }
+        ViewHost.turn(30) { posts().count == sends && end.contains(model.phase) }
+        ViewHost.turn(2.5)                      // a send too many would come within the hub's one second
+        let sent = posts()
+        return ("\(model.phase)", model.failure, sent.map(\.id),
+                zip(sent.dropFirst(), sent).map { $0.at.timeIntervalSince($1.at) })
+    }
+
+    /// **A hub that answers busy gets the same copy again by itself, after the wait that it asked for** (`RestoreBusy`;
+    /// the feedback coordinator's decision of 28 November 2026). The restore route's 503 with Retry-After writes
+    /// nothing. The bugs that it catches: four minutes of "restarting" and then "lost" for a copy that the busy hub
+    /// never wrote, so he must find out by himself that nothing was written; a send again with a new id, which is a new
+    /// command to the hub; a send again before the hub's wait is over.
+    @Test func aBusyHubGetsTheSameCopyAgainAfterItsWait() async throws {
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 60) {
+            try Self.busyRestore(busy: 2, fields: ["Retry-After": "1"], then: [(200, Self.took(restarting: false))],
+                                 sends: 3, end: [.staged])
+        }
+        #expect(seen.phase == "staged", "\(seen)")
+        #expect(seen.ids.count == 3 && !seen.ids[0].isEmpty && Set(seen.ids).count == 1, "\(seen.ids)")
+        #expect(seen.gaps.count == 2 && seen.gaps.allSatisfy { $0 >= 0.9 }, "\(seen.gaps)")
+        #expect(seen.failure == nil)
+    }
+
+    /// **A hub that stays busy gets the copy three more times, and then its words show, with the copy still chosen**.
+    /// The bugs that it catches: a busy hub that gets the copy again for ever; after the last busy answer, the watch of
+    /// four minutes and "lost" for a copy that was never written.
+    @Test func aHubThatStaysBusyGetsThreeMoreSendsAndThenItsWordsShow() async throws {
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 60) {
+            try Self.busyRestore(busy: 1 + RestoreBusy.resends, fields: ["Retry-After": "1"],
+                                 sends: 1 + RestoreBusy.resends, end: [.chosen])
+        }
+        #expect(seen.ids.count == 4 && RestoreBusy.resends == 3, "\(seen.ids)")
+        #expect(seen.phase == "chosen", "a busy hub wrote nothing: no wait for a restart")
+        #expect(seen.failure == "the hub is busy; run the restore again in a minute")
+    }
+
+    /// **A 503 with no Retry-After keeps the old reading**: it can come from a server in between after the hub took the
+    /// copy, so the generation decides, and nothing is sent again. The bug that it catches: every 503 read as a busy
+    /// hub, so a copy that may have landed is called "nothing written", or sent again.
+    @Test func aServiceUnavailableWithNoRetryAfterIsStillReadByTheGeneration() async throws {
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 60) {
+            try Self.busyRestore(busy: 1, fields: [:], sends: 1, end: [.lost])
+        }
+        #expect(seen.ids.count == 1, "\(seen.ids)")
+        #expect(seen.phase == "lost", "a 503 with no Retry-After may come after the copy landed")
+    }
+
     @Test func aFirstSendThatTheHubRefusesBeforeAnyWriteShowsItsWordsAtOnce() async throws {
         let (seen, _) = try await ViewHost.onMainLoop(limit: 60) { try Self.restore([(507, Self.noRoom)]) }
         #expect(seen.sends == 1)

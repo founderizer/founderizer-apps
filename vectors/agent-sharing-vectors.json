@@ -30,7 +30,7 @@
   "hello_sealed_base64": "AAECAwQFBgcICQoLZejbVEJyJbBqad6tzVD1eKNrzWTJULOe+sEW/kDs/ubA7qxWKoOw49bZVl7atHvDqJqu0TXjaVwgJucCyjVEd7tYkPfzkqG1N334W5niWErLXtbhFLl7kG41vnLD1QGAts+V2/v6zfSwcd/2CTbaODCrMK5cyo7DzP4m4TWGWiueTdXvMOTn/QExbjyZWk/PEDGHtF36LL46PGy2biFoNpvwyX58kRezIashgtqWbbY1Tr3ck8ngnurHIP4I84KGAOqth2V3AlfsCNLWJ4SkUDktBNyya3xy1y8k/W/S2sX/+ZRM7o83T8vlNUIAqaAGE1p9G+zc3AqrA8tGq1WoNy9D1Tw/4OtMJC34Lq7lttQ=",
   "list_json": "{\"id\":\"0f8fad5b-d9cb-469f-a165-70867728950e\",\"op\":\"list\"}",
   "list_sealed_base64": "AAECAwQFBgcICQoLbXiuIMDlSPHjUngX+9PtGlmEP5BGvYz6Ts2+qZ3ZS47/FbjrQCFI0frO/zuQMpB1rjrjGoMh/1FWqsMamkvyp4V0IV4JtD4fE+4opVZSjf1i2rWWf+GXRajC1HB9rgTr9NtT0lv4Kn5MhfowTzKWdgiUXaJI0PVZNgceCGNqN7f6tgdyCABbEyTZKI2GGfFy512wsz5DIEi6Wu6hWs5SbFr6boTLpcdsSI1C6xEim5wZNAoHRbzbp4Q/YUZHLDAaUerOxum9slz8ATvsQOD4z2VkPu4EizKl59AOYpugLTm8tAKjzbO+Lp8WMcY7S6SPbaGH9V+2gQStKBqSjTD6+ZmvM/YG32+vtMQtalTScDo=",
-  "messages_about": "One example of each message of the protocol after hello and the list request: name, box (where it goes; the accept's proof goes inside accept), key (a value of this file), nonce (hex, its own), json (the plain text, UTF-8 with no escape of non-ASCII), plain_length (its padded length), sealed_length and sealed_base64. Each end seals json, padded, with key and nonce and gets sealed_base64, and opens sealed_base64 and gets json, padded. Each end's test also WRITES each entry of write_and_compare from its parsed value with its own JSON writer and compares the bytes with json: Foundation and .NET escape '/', '+' and characters that are not ASCII unless they are told not to. A limit of a text counts Unicode code points (Python's len, the Mac's unicodeScalars, Windows' runes); the sealed size is a second limit. 'send 4000 at the edge' has a text of 4,000 code points whose sealed size is the most that fits; 'send 4000 over the edge' has 4,000 code points too, does not fit sealed, and has no nonce and no sealed bytes: each end refuses to seal it, with the code too_long (refused_with), which covers a text of more than 4,000 code points and a text that does not fit sealed. Each of the two texts also has a character above U+FFFF and a combining mark, so its 4,000 code points are 4,001 units of UTF-16 and 3,999 graphemes. 'send 4001' has 4,001 code points (4,001 units of UTF-16, 4,000 graphemes, as Swift's String.count counts them) and fits sealed: the hub opens it and refuses it with too_long (refused_with), so an end that counts graphemes takes a text that the hub refuses. 'list waiting company' is the answer to list of a device that waits for the owner's code while the fleet has the company's part: company holds the company's name (or null), its logo's value (the first 16 lower-case hex characters of the SHA-256 of the logo's PNG, or null) and logo128, the large logo's value (made the same way from the large logo's PNG of 128 x 128 pixels, or null), the same fields as a member's list, and nothing else of the fleet (decisions D146 and D149). 'device' is the request of a member's phone (B9): its push token, its build's environment and its seal key for this one link (b64u); its answers are 'device answer' and one 'device refused <code>' for each code. 'read with an act' is an answer to 'read' whose agent's message carries a question that waits for the member (P1's act: its key of 16 hex characters, its kind and state, and options and recommended, null for a question with no options); 'send answers' is a send whose words answer that question, by the act's key (answers): its answers are those of 'send', and a key that is not an act of this member with this agent is unknown. 'read with options' is such an answer whose act has the agent's options (2 to 6 labels of one line, at most 50 characters each) and recommended, the number of one of them, counted from 1; 'answer' is the member's press of one of them: the act's key and the option's number from 1, never words. Its answers are 'answer answer' (n is the press's row in the chat, which read serves as the member's own, with the label as its text) and one 'answer refused <code>' for each code; each code is final, slow too, so a press that was refused is pressed again as a new request.",
+  "messages_about": "One example of each message of the protocol after hello and the list request: name, box (where it goes; the accept's proof goes inside accept), key (a value of this file), nonce (hex, its own), json (the plain text, UTF-8 with no escape of non-ASCII), plain_length (its padded length), sealed_length and sealed_base64. Each end seals json, padded, with key and nonce and gets sealed_base64, and opens sealed_base64 and gets json, padded. Each end's test also WRITES each entry of write_and_compare from its parsed value with its own JSON writer and compares the bytes with json: Foundation and .NET escape '/', '+' and characters that are not ASCII unless they are told not to. A limit of a text counts Unicode code points (Python's len, the Mac's unicodeScalars, Windows' runes); the sealed size is a second limit. 'send 4000 at the edge' has a text of 4,000 code points whose sealed size is the most that fits; 'send 4000 over the edge' has 4,000 code points too, does not fit sealed, and has no nonce and no sealed bytes: each end refuses to seal it, with the code too_long (refused_with), which covers a text of more than 4,000 code points and a text that does not fit sealed. Each of the two texts also has a character above U+FFFF and a combining mark, so its 4,000 code points are 4,001 units of UTF-16 and 3,999 graphemes. 'send 4001' has 4,001 code points (4,001 units of UTF-16, 4,000 graphemes, as Swift's String.count counts them) and fits sealed: the hub opens it and refuses it with too_long (refused_with), so an end that counts graphemes takes a text that the hub refuses. 'list waiting company' is the answer to list of a device that waits for the owner's code while the fleet has the company's part: company holds the company's name (or null), its logo's value (the first 16 lower-case hex characters of the SHA-256 of the logo's PNG, or null) and logo128, the large logo's value (made the same way from the large logo's PNG of 128 x 128 pixels, or null), the same fields as a member's list, and nothing else of the fleet (decisions D146 and D149). 'list active' is the answer of an active link: fleet is the fleet's id of its licence, and check_left the whole seconds, from 0 to 604,800, that the check of the join (the 4 digits that the owner says) still lives for this link. 'device' is the request of a member's phone (B9): its push token, its build's environment and its seal key for this one link (b64u); its answers are 'device answer' and one 'device refused <code>' for each code. 'read with an act' is an answer to 'read' whose agent's message carries a question that waits for the member (P1's act: its key of 16 hex characters, its kind and state, and options and recommended, null for a question with no options); 'send answers' is a send whose words answer that question, by the act's key (answers): its answers are those of 'send', and a key that is not an act of this member with this agent is unknown. 'read with options' is such an answer whose act has the agent's options (2 to 6 labels of one line, at most 50 characters each) and recommended, the number of one of them, counted from 1; 'answer' is the member's press of one of them: the act's key and the option's number from 1, never words. Its answers are 'answer answer' (n is the press's row in the chat, which read serves as the member's own, with the label as its text) and one 'answer refused <code>' for each code; each code is final, slow too, so a press that was refused is pressed again as a new request.",
   "write_and_compare": [
     "accept",
     "not ascii"
@@ -111,10 +111,10 @@
       "box": "box_down",
       "key": "k_down",
       "nonce": "1520b36c0455d9705f849a72",
-      "json": "{\"id\":\"0f8fad5b-d9cb-469f-a165-70867728950e\",\"state\":\"active\",\"db\":\"0a1b2c3d4e5f\",\"person\":\"Ana\",\"agents\":[{\"agent\":\"atlas\",\"name\":\"Atlas\",\"role\":\"Customer Support\",\"label\":\"Atlas (Customer Support)\",\"newest\":2,\"ai\":{\"maker\":\"deepseek\",\"via\":\"openrouter\"}}],\"count\":0,\"fleet\":\"0123456789abcdef\"}",
+      "json": "{\"id\":\"0f8fad5b-d9cb-469f-a165-70867728950e\",\"state\":\"active\",\"db\":\"0a1b2c3d4e5f\",\"person\":\"Ana\",\"agents\":[{\"agent\":\"atlas\",\"name\":\"Atlas\",\"role\":\"Customer Support\",\"label\":\"Atlas (Customer Support)\",\"newest\":2,\"ai\":{\"maker\":\"deepseek\",\"via\":\"openrouter\"}}],\"count\":0,\"fleet\":\"0123456789abcdef\",\"check_left\":601200}",
       "plain_length": 512,
       "sealed_length": 540,
-      "sealed_base64": "FSCzbARV2XBfhJpyN/iLq3Dw+M2ld4dxL0uGh0tDgSIADZkxQXQ6QwgzLwOBeIPgwgllFVpGOxlKltVnH2l/p8KPnbZncJzql2rM/a8/xADQ6CaBvn7ZBwegiHFHWXtUejKaUElXXQCkHf7kJYgpoXj/Ye4ByD9oZExjPLowhG2Ssz4sLGaxkxGU3LBWrg3oHviKT1ZTklQ4k/PI87s3QBP/bnPkrrzTbj+WY1Idf4RAtghZKQ7IgRLWqvYkAgeQEIRQLjv+yjgjnYhqn/UqlLAqllVX20zmDmPkQuO20FnKAGq+APO3Pe5v2J1nrqVqFLP8RdpT2nu6l8k3ciVuOg8yODZcVG6ZinyIEhsUPoge7nW3KoOb0ZRxQO03jaBS4uhAgzJkJg926ZjNvQV0Cw2ovLZT+uleoql9eXoBEKSeVtZj7bvzr+2jnHMHmGNYgARYtozohRod2dBD9ffnbx3N1w5r0ag8Itp/ko4I+DKZX2db7G7h81/esemz03EURs6XhkckwfHX14tjPD6gK8Ssg3w2WZ2pCcTdvvHPVjgVRDnz/h6jVK0i2Kt5JgjugsGxpr72PoMzbcLdA1vm+aaVuT2iIjoSgEtUn05C/jHR8rJb1wUpVa7oO4ywltEbLMJv0/nR0wTTRDcTGohMmeVtM1E8rct5Mhc98fP/zHEjkDPYUkVrSXU+EcOxSQU/QjKcek42jHeL0owt"
+      "sealed_base64": "FSCzbARV2XBfhJpyN/iLq3Dw+M2ld4dxL0uGh0tDgSIADZkxQXQ6QwgzLwOBeIPgwgllFVpGOxlKltVnH2l/p8KPnbZncJzql2rM/a8/xADQ6CaBvn7ZBwegiHFHWXtUejKaUElXXQCkHf7kJYgpoXj/Ye4ByD9oZExjPLowhG2Ssz4sLGaxkxGU3LBWrg3oHviKT1ZTklQ4k/PI87s3QBP/bnPkrrzTbj+WY1Idf4RAtghZKQ7IgRLWqvYkAgeQEIRQLjv+yjgjnYhqn/UqlLAqllVX20zmDmPkQuO20FnKAGq+APO3Pe5v2J1nrqVqFLP8RdpT2nu6l8k3ciVuOg8yODZcVG6ZinyIEhsUPoge7nW3KoOb0ZRxQO03jaBS4uhAgzJkJg926ZjNvQV0Cw2o7bQQsqwd6dYxPDxVEr6IRsdx/auur+2jnHMHmGNYgARYtozohRod2dBD9ffnbx3N1w5r0ag8Itp/ko4I+DKZX2db7G7h81/esemz03EURs6XhkckwfHX14tjPD6gK8Ssg3w2WZ2pCcTdvvHPVjgVRDnz/h6jVK0i2Kt5JgjugsGxpr72PoMzbcLdA1vm+aaVuT2iIjoSgEtUn05C/jHR8rJb1wUpVa7oO4ywltEbLMJv0/nR0wTTRDcTGohMmeVtM1E8rct5Mhc98fP/zHEjkDPYUkVrSXU+EcNXSkBLJg6wJw0g7kGAnqcC"
     },
     {
       "name": "read",
@@ -691,6 +691,1015 @@
         "json": "{\"need\":12,\"db\":\"0a1b2c3d4e5f\",\"title\":\"Atlas\",\"body\":\"Approve the payment?\",\"options\":[\"Approve\",\"Refuse\"]}",
         "payload_json": "{\"need\":12,\"db\":\"0a1b2c3d4e5f\",\"aps\":{\"alert\":{\"title\":\"Needs you\"},\"sound\":\"default\",\"thread-id\":\"needs\",\"mutable-content\":1},\"sealed\":\"Sgd3lyED98AhOyB7J2mcMPJuS6o31xPPa6kiQCRON0z22m5QWSK0BPTiG99SbXTKFOkUob4Lrb6IfIGi6pfwHDmBQ/GK7OV1zDBVIZAJWop9oNp2/OEnQykePTPkim4ZBUUWSzkWaakn5JOQ3Evo9XRvkHu9vVwhgalWc8Zfdt4iVDVK0fKS5A==\"}"
       }
+    }
+  },
+  "join2": {
+    "about": "The join with a code (build design (a) of the Teams join wire, section 3; its vectors are section 13). Hex unless a name says b64u or base64. T2 starts each new label of HKDF and SHA-256. A code is 8 letters of alphabet: its last is the check letter, the letter at the place (sum of weights[i] * the place of letter i in alphabet) mod 20 of its first 7 letters; codes_right have a right check letter (GSNVHCTK and HCTKGSNV are each other's swap of the two groups: the hub makes no such code, and none whose 4th and 5th letters are equal; a device takes each code with a right check letter), and each of codes_with_a_fault has one kind of fault. Each end reads a text as Unicode code points (Swift: unicodeScalars, never Character). Step 1 removes the characters of invisible, spaces and dashes; a text that holds a character of direction is 'fault'. Each entry of typed is a text that a person types or pastes, with its result at each end: the code, 'fault' (the line of a typing fault, and no call goes out) or 'short' (the text is not whole yet); separators are the nine characters of which one may stand between the two groups of a code in a pasted message. Each entry of typed_numbers is a text that the owner types, with the number that each end reads from it (exactly digits ASCII digits, its zeros at the left typed too), or null for a text that has not the number's form; typed_checks are the same for the check's check_digits digits. The values of the code: cs, lookup (hex), k_code. p is the code's put secret (p_b64u on the wire), ph its hash (hex). For the fixed inputs: commit, the offer (offer_json, its plain bytes as sealed with the pad's spaces removed), oh, ts, dh, K = link_key(salt ts, ikm dh, info T1||link||ts||device_key), and k_up, k_down, k_end, box_up, box_down from ts and K as the link makes them. number_bytes are the 8 bytes of HKDF(ts, K, T2||number||r_d); number is them as an unsigned big-endian number mod 10 ** digits, with zeros at the left, and number_shown is how a person reads it. check_bytes are the 4 bytes of HKDF(ts, K, T2||confirm||r_d); check is them as an unsigned big-endian number mod 10 ** check_digits, with zeros at the left. messages are sealed as the entries of the file's messages, with keys of this group (box_code is an example: the hub makes it at random). zero_at_left has another r_d, and so another commit, offer, oh, ts, K and number, whose first digit is 0; the check of the fixed inputs is the one with a zero at its left. changed_offer is the offer with one changed byte (the fleet's last character): another oh, ts, K and number.",
+    "T2": "fz-link/2 ",
+    "alphabet": "BCDFGHJKLMNPQRSTVWXZ",
+    "weights": [
+      3,
+      1,
+      7,
+      9,
+      11,
+      17,
+      13
+    ],
+    "separators": " \u00a0-\u2010\u2011\u2012\u2013\u2014\u2212",
+    "invisible": [
+      173,
+      8203,
+      8204,
+      8205,
+      8288,
+      65279
+    ],
+    "spaces": [
+      10,
+      12,
+      13,
+      28,
+      29,
+      30,
+      32,
+      133,
+      160,
+      5760,
+      8192,
+      8193,
+      8194,
+      8195,
+      8196,
+      8197,
+      8198,
+      8199,
+      8200,
+      8201,
+      8202,
+      8232,
+      8233,
+      8239,
+      8287,
+      12288
+    ],
+    "dashes": [
+      45,
+      1418,
+      1470,
+      5120,
+      6150,
+      8208,
+      8209,
+      8210,
+      8211,
+      8212,
+      8213,
+      8722,
+      11799,
+      11802,
+      11834,
+      11835,
+      11840,
+      11869,
+      12316,
+      12336,
+      12448,
+      65073,
+      65074,
+      65112,
+      65123,
+      65293
+    ],
+    "direction": [
+      1564,
+      8206,
+      8207,
+      8234,
+      8235,
+      8236,
+      8237,
+      8238,
+      8294,
+      8295,
+      8296,
+      8297
+    ],
+    "digits": 10,
+    "code": "KTPDQXMJ",
+    "code_shown": "KTPD-QXMJ",
+    "codes_right": [
+      "KTPDQXMJ",
+      "MHRVDJZX",
+      "BBBBBBBB",
+      "ZZZZZZZZ",
+      "GSNVHCTK",
+      "HCTKGSNV",
+      "HGRQJPKD",
+      "FLBDZFFS",
+      "HVWJCTTH"
+    ],
+    "codes_with_a_fault": [
+      {
+        "fault": "the check letter is wrong",
+        "code": "KTPDQXMR"
+      },
+      {
+        "fault": "two letters side by side are swapped",
+        "code": "TKPDQXMJ"
+      },
+      {
+        "fault": "one letter is another letter of the alphabet",
+        "code": "KTPDQNMJ"
+      },
+      {
+        "fault": "a vowel",
+        "code": "KTPAQXMJ"
+      },
+      {
+        "fault": "a Y",
+        "code": "KTPDQXMY"
+      },
+      {
+        "fault": "a digit",
+        "code": "KTPDQXM1"
+      },
+      {
+        "fault": "7 letters",
+        "code": "KTPDQXM"
+      },
+      {
+        "fault": "9 letters",
+        "code": "KTPDQXMJB"
+      },
+      {
+        "fault": "the two groups swapped",
+        "code": "QXMJKTPD"
+      }
+    ],
+    "typed": [
+      {
+        "rule": "8 letters with no separator",
+        "text": "KTPDQXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "lower case with a hyphen",
+        "text": "ktpd-qxmj",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "letters with spaces, an en dash and U+2212 between them",
+        "text": "K T P D \u2013 Q X M \u2212 J",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "U+001C between the groups",
+        "text": "KTPD\u001cQXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "U+0009 between the groups: in no list",
+        "text": "KTPD\tQXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "U+000B between the groups: in no list",
+        "text": "KTPD\u000bQXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "U+001F between the groups: in no list",
+        "text": "KTPD\u001fQXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "U+FF0D between the groups",
+        "text": "KTPD\uff0dQXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "U+200B inside the code",
+        "text": "KT\u200bPD-QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a tab before the code",
+        "text": "\tKTPD-QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a combining mark after the code",
+        "text": "KTPDQXMJ\u0301",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "two spaces between the groups, typed alone",
+        "text": "KTPD  QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a line break between the groups, typed alone",
+        "text": "KTPD\nQXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a space, a hyphen and a space, typed alone",
+        "text": "KTPD - QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "each of the invisible characters between the groups",
+        "text": "KTPD\u00ad\u200b\u200c\u200d\u2060\ufeffQXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "each of the spaces characters between the groups",
+        "text": "KTPD\n\f\r\u001c\u001d\u001e \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "each of the dashes characters between the groups",
+        "text": "KTPD-\u058a\u05be\u1400\u1806\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u2e17\u2e1a\u2e3a\u2e3b\u2e40\u2e5d\u301c\u3030\u30a0\ufe31\ufe32\ufe58\ufe63\uff0dQXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "7 letters: not whole yet",
+        "text": "KTPD-QXM",
+        "result": "short"
+      },
+      {
+        "rule": "the empty text: not whole yet",
+        "text": "",
+        "result": "short"
+      },
+      {
+        "rule": "only an invisible character: not whole yet",
+        "text": "\u200b",
+        "result": "short"
+      },
+      {
+        "rule": "a wrong check letter",
+        "text": "KTPD-QXMR",
+        "result": "fault"
+      },
+      {
+        "rule": "a vowel in the eighth place",
+        "text": "KTPD-QXMA",
+        "result": "fault"
+      },
+      {
+        "rule": "a digit in the eighth place",
+        "text": "KTPD-QXM1",
+        "result": "fault"
+      },
+      {
+        "rule": "a vowel early: a fault at once",
+        "text": "KTPA",
+        "result": "fault"
+      },
+      {
+        "rule": "9 code letters",
+        "text": "KTPD-QXMJB",
+        "result": "fault"
+      },
+      {
+        "rule": "full-width letters",
+        "text": "\uff2b\uff34\uff30\uff24\uff0d\uff31\uff38\uff2d\uff2a",
+        "result": "fault"
+      },
+      {
+        "rule": "U+10EAD between the groups: in no list",
+        "text": "KTPD\ud803\udeadQXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "a Cyrillic letter that looks like K",
+        "text": "\u041aTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "a long s, whose upper case is S, is no code letter",
+        "text": "ktpd qx\u017fp",
+        "result": "fault"
+      },
+      {
+        "rule": "an underscore is in no list",
+        "text": "KTPD_QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+061C before the code",
+        "text": "\u061cKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+200E before the code",
+        "text": "\u200eKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+200F before the code",
+        "text": "\u200fKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+202A before the code",
+        "text": "\u202aKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+202B before the code",
+        "text": "\u202bKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+202C before the code",
+        "text": "\u202cKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+202D before the code",
+        "text": "\u202dKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+202E before the code",
+        "text": "\u202eKTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+2066 before the code",
+        "text": "\u2066KTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+2067 before the code",
+        "text": "\u2067KTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+2068 before the code",
+        "text": "\u2068KTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the direction control U+2069 before the code",
+        "text": "\u2069KTPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "only a direction control",
+        "text": "\u200e",
+        "result": "fault"
+      },
+      {
+        "rule": "3 letters and a direction control: step 0 before short",
+        "text": "KTP\u200f",
+        "result": "fault"
+      },
+      {
+        "rule": "U+200F on each side of the separator of the right code",
+        "text": "KTPD\u200f-\u200fQXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the swap with U+200F on each side of its separator",
+        "text": "QXMJ\u200f-\u200fKTPD",
+        "result": "fault"
+      },
+      {
+        "rule": "an override before the reversed letters",
+        "text": "\u202eJMXQ-DPTK",
+        "result": "fault"
+      },
+      {
+        "rule": "a mark after a right code",
+        "text": "KTPD-QXMJ\u200e",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 1 and 2 swapped",
+        "text": "TKPD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 1 and 3 swapped",
+        "text": "PTKD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 1 and 4 swapped",
+        "text": "DTPK-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 1 and 5 swapped",
+        "text": "QTPD-KXMJ",
+        "result": "QTPDKXMJ"
+      },
+      {
+        "rule": "the letters at places 1 and 6 swapped",
+        "text": "XTPD-QKMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 1 and 7 swapped",
+        "text": "MTPD-QXKJ",
+        "result": "MTPDQXKJ"
+      },
+      {
+        "rule": "the letters at places 1 and 8 swapped",
+        "text": "JTPD-QXMK",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 2 and 3 swapped",
+        "text": "KPTD-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 2 and 4 swapped",
+        "text": "KDPT-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 2 and 5 swapped",
+        "text": "KQPD-TXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 2 and 6 swapped",
+        "text": "KXPD-QTMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 2 and 7 swapped",
+        "text": "KMPD-QXTJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 2 and 8 swapped",
+        "text": "KJPD-QXMT",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 3 and 4 swapped",
+        "text": "KTDP-QXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 3 and 5 swapped",
+        "text": "KTQD-PXMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 3 and 6 swapped",
+        "text": "KTXD-QPMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 3 and 7 swapped",
+        "text": "KTMD-QXPJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 3 and 8 swapped",
+        "text": "KTJD-QXMP",
+        "result": "KTJDQXMP"
+      },
+      {
+        "rule": "the letters at places 4 and 5 swapped",
+        "text": "KTPQ-DXMJ",
+        "result": "KTPQDXMJ"
+      },
+      {
+        "rule": "the letters at places 4 and 6 swapped",
+        "text": "KTPX-QDMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 4 and 7 swapped",
+        "text": "KTPM-QXDJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 4 and 8 swapped",
+        "text": "KTPJ-QXMD",
+        "result": "KTPJQXMD"
+      },
+      {
+        "rule": "the letters at places 5 and 6 swapped",
+        "text": "KTPD-XQMJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 5 and 7 swapped",
+        "text": "KTPD-MXQJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 5 and 8 swapped",
+        "text": "KTPD-JXMQ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 6 and 7 swapped",
+        "text": "KTPD-QMXJ",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 6 and 8 swapped",
+        "text": "KTPD-QJMX",
+        "result": "fault"
+      },
+      {
+        "rule": "the letters at places 7 and 8 swapped",
+        "text": "KTPD-QXJM",
+        "result": "fault"
+      },
+      {
+        "rule": "two equal letters at the 4th and 5th place typed as two others: it passes",
+        "text": "KTPB-BXMV",
+        "result": "KTPBBXMV"
+      },
+      {
+        "rule": "the two groups swapped",
+        "text": "QXMJ-KTPD",
+        "result": "fault"
+      },
+      {
+        "rule": "a code whose swapped groups are a right code too (1 in 10)",
+        "text": "HCTK-GSNV",
+        "result": "HCTKGSNV"
+      },
+      {
+        "rule": "the invitation in English",
+        "text": "Sam Rivera invites you to Example Labs on Founderizer, as Sales. Get the app at founderizer.com/get and enter your code KTPD-QXMJ. The code works until 2 December.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the invitation in Spanish, with a letter of another script",
+        "text": "Sam Rivera te invita a Example Labs en Founderizer, como Ventas. Consigue la app en founderizer.com/get e introduce tu c\u00f3digo KTPD-QXMJ. El c\u00f3digo vale hasta el 2 de diciembre.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the code in lower case",
+        "text": "my code is ktpd-qxmj ok",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the code with no separator",
+        "text": "my code is KTPDQXMJ ok",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+0020",
+        "text": "code KTPD QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+00A0",
+        "text": "code KTPD\u00a0QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+002D",
+        "text": "code KTPD-QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+2010",
+        "text": "code KTPD\u2010QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+2011",
+        "text": "code KTPD\u2011QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+2012",
+        "text": "code KTPD\u2012QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+2013",
+        "text": "code KTPD\u2013QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+2014",
+        "text": "code KTPD\u2014QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the separator U+2212",
+        "text": "code KTPD\u2212QXMJ.",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "U+200B inside the code in a message",
+        "text": "your code KT\u200bPD-QXMJ here",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "U+202A before the code and U+202C after it: direction controls",
+        "text": "your code \u202aKTPD-QXMJ\u202c here",
+        "result": "fault"
+      },
+      {
+        "rule": "U+2067 in the message, far from the code",
+        "text": "\u2067Sam\u2069: your code KTPD-QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a combining mark after the code in a message",
+        "text": "your code KTPD-QXMJ\u0301 here",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a tab before the code in a message",
+        "text": "your code:\tKTPD-QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "two spaces between the groups in a message",
+        "text": "code KTPD  QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a tab between the groups in a message",
+        "text": "code KTPD\tQXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a line break between the groups in a message",
+        "text": "code KTPD\nQXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a space, a hyphen and a space in a message",
+        "text": "code KTPD - QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a letter before the run",
+        "text": "code XKTPD-QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a code letter right before the run",
+        "text": "code BKTPD-QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a vowel right before the run",
+        "text": "code aKTPD-QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a digit right before the run",
+        "text": "code 2KTPD-QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a letter of another script right before the run",
+        "text": "\u00e9KTPD-QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "Japanese right before and after the run",
+        "text": "\u30b3\u30fc\u30c9\u306fKTPD-QXMJ\u3067\u3059",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "the code at the start of the message",
+        "text": "KTPD-QXMJ is the code",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "U+202E before the run in a message",
+        "text": "your code \u202eKTPD-QXMJ here",
+        "result": "fault"
+      },
+      {
+        "rule": "a letter after the run",
+        "text": "code KTPD-QXMJK here",
+        "result": "fault"
+      },
+      {
+        "rule": "a digit after the run",
+        "text": "code KTPD-QXMJ2 here",
+        "result": "fault"
+      },
+      {
+        "rule": "a star before and after the run",
+        "text": "*KTPD-QXMJ*",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a parenthesis and a full stop",
+        "text": "(KTPD-QXMJ).",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a first candidate with a wrong check letter, then a right one",
+        "text": "old KTPD-QXMR new MHRV-DJZX",
+        "result": "MHRVDJZX"
+      },
+      {
+        "rule": "the same right code two times",
+        "text": "twice KTPD-QXMJ and KTPD QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "two different right codes",
+        "text": "first KTPD-QXMJ then MHRV-DJZX",
+        "result": "fault"
+      },
+      {
+        "rule": "the same code two times side by side: their overlap is a wrong code",
+        "text": "KTPD-QXMJ KTPD-QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "a code two times side by side whose overlap is another right code",
+        "text": "GSNV-HCTK GSNV-HCTK",
+        "result": "fault"
+      },
+      {
+        "rule": "two codes apart",
+        "text": "KTPD-QXMJ, KTPD-QXMJ",
+        "result": "KTPDQXMJ"
+      },
+      {
+        "rule": "one candidate, with a wrong check letter",
+        "text": "only KTPD-QXMR here",
+        "result": "fault"
+      },
+      {
+        "rule": "a message with no candidate",
+        "text": "hello there",
+        "result": "fault"
+      },
+      {
+        "rule": "the code in an address",
+        "text": "https://founderizer.com/get#KTPD-QXMJ",
+        "result": "KTPDQXMJ"
+      }
+    ],
+    "typed_numbers": [
+      {
+        "rule": "the number as it is shown",
+        "text": "97514 23689",
+        "number": "9751423689"
+      },
+      {
+        "rule": "with no space",
+        "text": "9751423689",
+        "number": "9751423689"
+      },
+      {
+        "rule": "a dash in place of the space",
+        "text": "97514-23689",
+        "number": "9751423689"
+      },
+      {
+        "rule": "spaces anywhere and a line feed",
+        "text": " 975 142 3689\n",
+        "number": "9751423689"
+      },
+      {
+        "rule": "an en dash (category Pd)",
+        "text": "97514\u201323689",
+        "number": "9751423689"
+      },
+      {
+        "rule": "the minus sign U+2212",
+        "text": "97514\u221223689",
+        "number": "9751423689"
+      },
+      {
+        "rule": "a no-break space",
+        "text": "97514\u00a023689",
+        "number": "9751423689"
+      },
+      {
+        "rule": "its zero at the left is typed",
+        "text": "05571 20194",
+        "number": "0557120194"
+      },
+      {
+        "rule": "without its zero at the left",
+        "text": "557120194",
+        "number": null
+      },
+      {
+        "rule": "8 digits",
+        "text": "97514236",
+        "number": null
+      },
+      {
+        "rule": "9 digits",
+        "text": "975142368",
+        "number": null
+      },
+      {
+        "rule": "11 digits",
+        "text": "97514236890",
+        "number": null
+      },
+      {
+        "rule": "Arabic-Indic digits",
+        "text": "\u0669\u0667\u0665\u0661\u0664\u0662\u0663\u0666\u0668\u0669",
+        "number": null
+      },
+      {
+        "rule": "full-width digits",
+        "text": "\uff19\uff17\uff15\uff11\uff14\uff12\uff13\uff16\uff18\uff19",
+        "number": null
+      },
+      {
+        "rule": "a superscript two is no ASCII digit",
+        "text": "975142368\u00b2",
+        "number": null
+      },
+      {
+        "rule": "a letter O for a zero",
+        "text": "O557120194",
+        "number": null
+      },
+      {
+        "rule": "a letter among the digits",
+        "text": "9751423a89",
+        "number": null
+      },
+      {
+        "rule": "a dot is no space",
+        "text": "97514.23689",
+        "number": null
+      },
+      {
+        "rule": "a plus sign",
+        "text": "+9751423689",
+        "number": null
+      },
+      {
+        "rule": "an invisible character between the groups",
+        "text": "97514\u200b23689",
+        "number": "9751423689"
+      },
+      {
+        "rule": "a direction control between the groups",
+        "text": "97514\u200e23689",
+        "number": null
+      },
+      {
+        "rule": "a tab between the groups: in no list",
+        "text": "97514\t23689",
+        "number": null
+      },
+      {
+        "rule": "nothing",
+        "text": "",
+        "number": null
+      }
+    ],
+    "typed_checks": [
+      {
+        "rule": "4 digits, a zero at the left",
+        "text": "0701",
+        "check": "0701"
+      },
+      {
+        "rule": "with a space",
+        "text": "07 01",
+        "check": "0701"
+      },
+      {
+        "rule": "4 digits with no zero at the left",
+        "text": "2857",
+        "check": "2857"
+      },
+      {
+        "rule": "without its zero at the left",
+        "text": "701",
+        "check": null
+      },
+      {
+        "rule": "3 digits",
+        "text": "285",
+        "check": null
+      },
+      {
+        "rule": "5 digits",
+        "text": "07010",
+        "check": null
+      },
+      {
+        "rule": "Arabic-Indic digits",
+        "text": "\u0660\u0667\u0660\u0661",
+        "check": null
+      },
+      {
+        "rule": "a direction control between the digits",
+        "text": "07\u200f01",
+        "check": null
+      }
+    ],
+    "inputs": {
+      "d_priv": "e6080f3b8f8527d7a980643f87faa26178432e554aa222d6795c0db08a339192",
+      "r_d": "9be49e4634f6e4b723a753a413fecba19c77e05bf275f8e7b2c78e37950a912a",
+      "h_priv": "823fadb1f49abaccc42cba8bd7087a4950378147d664a0712f130c83a25ff91b",
+      "r_h": "99f7dbbeeca231564974c72d3edc64544c5858f4a5a1c4d5fea6282652a6ef10",
+      "p": "a01704ef95ca5ba973553ef34a01629d5c9bddadc742e4e7e96120dbdb74eddd",
+      "box_code": "df0662140a2689f0139be605e6694073"
+    },
+    "device_key": "c864c03ba4e664bb97892567296bceb89186ecdf16d2336a081b38bc589c4049",
+    "hub_key": "a31c780ef1286d9aace83a1366d9ffed3ae466a3714db578b3809694ad553526",
+    "cs": "97b993e815c058bddb41b9389f3ea5d2910ecd33a8b890ab5ce698e2d2d3d0c2",
+    "lookup": "1d1977f44d29f7da73059425be7a8176",
+    "k_code": "d3a80eadeeb3a17522f28cbc6a3bb6c9e25e4bdd59f57513a66c477054c60d5c",
+    "p_b64u": "oBcE75XKW6lzVT7zSgFinVyb3a3HQuTn6WEg29t07d0",
+    "ph": "9646c494d4bf050cb0ebe87d4ade60987ee5b0b816158cb65a3e909622c492c5",
+    "commit": "c8858c1aff400857f458dc38932f0b5861a770e87ec8b79cc0c1fcf60faa84d9",
+    "offer_json": "{\"t\":\"offer\",\"to\":\"yGTAO6TmZLuXiSVnKWvOuJGG7N8W0jNqCBs4vFicQEk\",\"commit\":\"yIWMGv9ACFf0WNw4ky8LWGGncOh-yLecwMH89g-qhNk\",\"key\":\"oxx4DvEobZqs6DoTZtn_7TrkZqNxTbV4s4CWlK1VNSY\",\"value\":\"mffbvuyiMVZJdMctPtxkVExYWPSlocTV_qYoJlKm7xA\",\"for\":\"join\",\"from\":\"Sam Rivera\",\"company\":{\"name\":\"Example Labs\",\"logo\":\"e0706816cb55d6b6\",\"logo128\":\"2279ea4e8c34a9e4\"},\"role\":\"Sales\",\"person\":null,\"agents\":[{\"name\":\"Atlas\",\"role\":\"Customer Support\",\"label\":\"Atlas (Customer Support)\",\"ai\":{\"maker\":\"anthropic\"}},{\"name\":\"Iris\",\"role\":\"Sales\",\"label\":\"Iris (Sales)\",\"ai\":{\"maker\":\"deepseek\",\"via\":\"openrouter\"}}],\"fleet\":\"0123456789abcdef\",\"signin\":null,\"digits\":10}",
+    "oh": "a15f333c20f319cd4ea9c9c583a55ec7c9a80078af5041f51b9af7e1773ab48c",
+    "ts": "efbe6098c0e39c41aeaedbbe016736ad719566de1457e7b5610f5f25276562f6",
+    "dh": "085e4758c7a3dffdb80e4ba8abb19b190dcc1fc5bd06043fc915a8838e99f608",
+    "K": "c57fecb412f8c97941cc2f47c596e50ebf908f7f42ff59c52632e496ba2564d5",
+    "k_up": "4658905baeaa5f7fbb9eac726cff3f98afee69e476da7fe9b9af29f1138134a5",
+    "k_down": "f307a6cd35d9a260a77ac70bbcb67592da169e3da2e001794a41da37c69da885",
+    "k_end": "3ca9e85709444b8afe87146a1888fe6490b12cf2af6dc030ee1614bd7c83d386",
+    "box_up": "242c6660e90168ecf41bebf2657a2a9d",
+    "box_down": "30de9477d53a1e90dc4b503fbb662d0d",
+    "number_bytes": "5f9394a23f8cc6c9",
+    "number": "9751423689",
+    "number_shown": "97514 23689",
+    "check_digits": 4,
+    "check_bytes": "5fb0787d",
+    "check": "0701",
+    "messages": [
+      {
+        "name": "hello",
+        "box": "box_code",
+        "key": "k_code",
+        "nonce": "1b825a09a4a2f5ce5e77f7fb",
+        "json": "{\"t\":\"hello\",\"key\":\"yGTAO6TmZLuXiSVnKWvOuJGG7N8W0jNqCBs4vFicQEk\",\"commit\":\"yIWMGv9ACFf0WNw4ky8LWGGncOh-yLecwMH89g-qhNk\",\"kind\":\"mac\"}",
+        "plain_length": 256,
+        "sealed_length": 284,
+        "sealed_base64": "G4JaCaSi9c5ed/f740WuaHWtBIy/jh5mHd2bWRgels5jXL2X71nqe6dqrUaHsFVnkbsWb6ifnJ8Homqiz6YXaNMRxiEPKOTKfXzR9UXb2XM4H4fadrVzTN2GnOq2n/FFrg574wPO/znZ5yZcADU+J4EGevGCkc55WVBtA/Y+0McMxfhSlzsxxWh2mOM0RcUDb+LS2IGU5NK0u4d8c8pjBAZNzTitQvhbXxIbd9FKETD446f/iXz2XDdxsOj3wElY0dpbAV24yCFA/pkrUrURyvaTNmwsfnAsBZGus4cTdeuxWDugtLQxG0jUY5yTk2ezEZhAMrzC/6VAEUKi3CM4eqOz3HjQmvZhGMSYaKsPJBAKrXfCa1JcowsEfHM="
+      },
+      {
+        "name": "offer",
+        "box": "box_code",
+        "key": "k_code",
+        "nonce": "214b43163fe98b475e105f9c",
+        "json": "{\"t\":\"offer\",\"to\":\"yGTAO6TmZLuXiSVnKWvOuJGG7N8W0jNqCBs4vFicQEk\",\"commit\":\"yIWMGv9ACFf0WNw4ky8LWGGncOh-yLecwMH89g-qhNk\",\"key\":\"oxx4DvEobZqs6DoTZtn_7TrkZqNxTbV4s4CWlK1VNSY\",\"value\":\"mffbvuyiMVZJdMctPtxkVExYWPSlocTV_qYoJlKm7xA\",\"for\":\"join\",\"from\":\"Sam Rivera\",\"company\":{\"name\":\"Example Labs\",\"logo\":\"e0706816cb55d6b6\",\"logo128\":\"2279ea4e8c34a9e4\"},\"role\":\"Sales\",\"person\":null,\"agents\":[{\"name\":\"Atlas\",\"role\":\"Customer Support\",\"label\":\"Atlas (Customer Support)\",\"ai\":{\"maker\":\"anthropic\"}},{\"name\":\"Iris\",\"role\":\"Sales\",\"label\":\"Iris (Sales)\",\"ai\":{\"maker\":\"deepseek\",\"via\":\"openrouter\"}}],\"fleet\":\"0123456789abcdef\",\"signin\":null,\"digits\":10}",
+        "plain_length": 768,
+        "sealed_length": 796,
+        "sealed_base64": "IUtDFj/pi0deEF+ckw23Xo5oiwwC9eabIfK4SCpDRKJffZbINoZNTVlju0gWByUPRENK14ygwZhHYDd6mHFB8GOhKSQyQr6Fv6POoHbfqu0zEO7al671l97lAKmIkkJRwvOLLJfIyVNxqxtaPhVzREo2FLawSi6Mjn+03mOg/r7Q4WM1wdD3waQE1TUHz0yCriGCcIwkf6YW67riQA4Wnb1142pu9ePlXmfDbpdxxqY7USzOW3AQTnWDWV7YBeDoOMACYnUyuPNmurKffpKJHbW54eLLOty4wr5zuQjA80e04KB6004gW/cWCOXHZXE1M7SYaUYZRYyNP1WoeW8PbMZrhYEtyEI7S+O78Y4CWOCLDLqWWj1bgkeNGQpHgGhY74pmgI8IkOf6I/uNrBFohsijIy8orS9Dh47drKyifxgklQiCGBuHHgWF5KGzrhVJqtfUtnVosWhYiIyJ+vaAzyA6GZYgckDuJoHPOXjMWHWIp+sT/KzoMgsic5JA90vIZjvmURNIZXEkCWy0iciAPAAOL4bDdWkOeaPz0T5k2sf2subiVKhy077tIYRglE9+ziU4uwfelTh1IP+hHcqrHtpwQ3slNAPKzKfemylvkp18CMSdQXuNSfqFZsmFj8+AbNW9cTQToMjQ2praokdsOo8UPfXkmaIE7JFOQyh5IdfR9tWcpdj9FRkhG/aMunxdZfJzVAym/GFKf2E+86t4XcHvZI35KFkyi/VRq0QCaMakmbFEkr5XBll8znk2PgO0tjUTyqDoJcR67XIaWaFkmkNXykqRIstw+1+HS8/F2RguBI0BtLqCo3HS/uuB7Y+XWCUu1dGoJvxErIrBZkk39Rg7a3yhb0L0qg0/2x5ZqeCmx55Zbx4QsoR8EhxbKH4DPdFbOoGRRJLYZBER8NLzHsNfBk9AEKBXQ+33rkjSM9Oby3+ZbYpKOZlxYkQB+T7WXJ1vb2lMudOzxtq5nzyEfKo2t1L3njTpXUja3d2JsmRGc1eHnNWaT6UTthG6OLnjtdq+xSSx9oDn/dGyy2+8mH67EB9wxTsfcvmb6w=="
+      },
+      {
+        "name": "full",
+        "box": "box_code",
+        "key": "k_code",
+        "nonce": "f377f41facedf9e7d2f396cb",
+        "json": "{\"t\":\"full\",\"to\":\"yGTAO6TmZLuXiSVnKWvOuJGG7N8W0jNqCBs4vFicQEk\",\"why\":\"busy\"}",
+        "plain_length": 256,
+        "sealed_length": 284,
+        "sealed_base64": "83f0H6zt+efS85bLMqjhvAtu+d0zwM/1oDavb94cAcTgq2bsJp3j0TfhBQjqUezH0EWFRY2ACPbBIagpjU0S5RtDzwFc1X4lxpnkJxuK/9EBpbaMQZq0oGDM4ohl/+gmz7FKmomljJ00ZdnISFjRJOErwgAI9H9J+yfo/4tLB1RDofI5bnHzLdriWaDTNg73hSzvFCzeeT0tmT/fTgceiXz7gwRFApI82EfWnr/0zvlu1tA96md2WFa26MOvLnfd5LhNt1KNrzVyVhilPNDE1SbfERTe9aillbLGnrw6rX5JcltjliGi7vc5NCXjeMHaYdDW0FGI4/Cp56eJv86EyhDcqr3mB7CWFVIX6odjr2+dolcVhFwNIcabECk="
+      },
+      {
+        "name": "accept",
+        "box": "box_up",
+        "key": "k_up",
+        "nonce": "f8bc02a4596e654e62807984",
+        "json": "{\"id\":\"e79a6c58-b450-40bf-8aa9-b13903697033\",\"op\":\"accept\",\"value\":\"m-SeRjT25Lcjp1OkE_7LoZx34FvydfjnsseON5UKkSo\",\"name\":\"Ana Garc\u00eda\"}",
+        "plain_length": 256,
+        "sealed_length": 284,
+        "sealed_base64": "+LwCpFluZU5igHmEAWDiFzW1VIg44bwU6LdYtAH6hHCLtIv1TW4/acym7uNG4GzGuZFIqZCCfxZAHazbE6nhTwUpIVpTqOYYQx3gM1/e6q0ZYguWT1aQb4LxjKfkR5MMKsGQxYgHlBDb0siv0O2ftSTUL6KxTxNrar4BJP0k+mVaT9/jLAHx/UDPuJ8aQakYHrFI2DHX6OrZ5+uf5wx5jySeWC71B8FMRsIXDka3VHYqquD6YLrV4aQUZ3XakhqE3pEN17QU2jJoJE1bgsc9Hi2egHW5qPnclZo26lmoDcdTCh6aXHBZfD7PszQLWQLiWdNhyvXyl8wGLupq+XfUQJAwZm9d/WufzMbPJaPdJ4oF1s8CrCnV5fT8noQ="
+      }
+    ],
+    "zero_at_left": {
+      "r_d": "af97c18d607966bf66e937cbd3cc52e5cdc58d06edfa53025573439b6c5af25f",
+      "offer_json": "{\"t\":\"offer\",\"to\":\"yGTAO6TmZLuXiSVnKWvOuJGG7N8W0jNqCBs4vFicQEk\",\"commit\":\"Dv1kfKJhfef6IZRQeOyQm_7qG5nCPCd3NZCiinATRJk\",\"key\":\"oxx4DvEobZqs6DoTZtn_7TrkZqNxTbV4s4CWlK1VNSY\",\"value\":\"mffbvuyiMVZJdMctPtxkVExYWPSlocTV_qYoJlKm7xA\",\"for\":\"join\",\"from\":\"Sam Rivera\",\"company\":{\"name\":\"Example Labs\",\"logo\":\"e0706816cb55d6b6\",\"logo128\":\"2279ea4e8c34a9e4\"},\"role\":\"Sales\",\"person\":null,\"agents\":[{\"name\":\"Atlas\",\"role\":\"Customer Support\",\"label\":\"Atlas (Customer Support)\",\"ai\":{\"maker\":\"anthropic\"}},{\"name\":\"Iris\",\"role\":\"Sales\",\"label\":\"Iris (Sales)\",\"ai\":{\"maker\":\"deepseek\",\"via\":\"openrouter\"}}],\"fleet\":\"0123456789abcdef\",\"signin\":null,\"digits\":10}",
+      "commit": "0efd647ca2617de7fa21945078ec909bfeea1b99c23c27773590a28a70134499",
+      "oh": "62232c47e6ee07970b806c267f84d2ff33c97d87bd89706e7e186d8e64877f57",
+      "ts": "677c69630fc4987556174dc69bf0f3b434032b6bd4b92ac772397901c09a5e40",
+      "K": "e3a7f61192e16e2ec3b43bf7323d4a837ef6470781e736ecd2ed20f174ec0e8a",
+      "number": "0557120194",
+      "check": "2857",
+      "number_shown": "05571 20194"
+    },
+    "changed_offer": {
+      "offer_json": "{\"t\":\"offer\",\"to\":\"yGTAO6TmZLuXiSVnKWvOuJGG7N8W0jNqCBs4vFicQEk\",\"commit\":\"yIWMGv9ACFf0WNw4ky8LWGGncOh-yLecwMH89g-qhNk\",\"key\":\"oxx4DvEobZqs6DoTZtn_7TrkZqNxTbV4s4CWlK1VNSY\",\"value\":\"mffbvuyiMVZJdMctPtxkVExYWPSlocTV_qYoJlKm7xA\",\"for\":\"join\",\"from\":\"Sam Rivera\",\"company\":{\"name\":\"Example Labs\",\"logo\":\"e0706816cb55d6b6\",\"logo128\":\"2279ea4e8c34a9e4\"},\"role\":\"Sales\",\"person\":null,\"agents\":[{\"name\":\"Atlas\",\"role\":\"Customer Support\",\"label\":\"Atlas (Customer Support)\",\"ai\":{\"maker\":\"anthropic\"}},{\"name\":\"Iris\",\"role\":\"Sales\",\"label\":\"Iris (Sales)\",\"ai\":{\"maker\":\"deepseek\",\"via\":\"openrouter\"}}],\"fleet\":\"0123456789abcdee\",\"signin\":null,\"digits\":10}",
+      "oh": "fbab22f5fd215047261e94103de912789bb62b670d8834bb839f392dc94a0f6a",
+      "ts": "327a64feaa489095f5dfbb21f7f75e6281f66f97ee03d35e44e628a3c62de849",
+      "K": "84d577baeb09fd9976c5b0bfb2a0eb850164b478c29d0646646870b06cb544dc",
+      "number": "3316538657",
+      "check": "1794"
     }
   }
 }

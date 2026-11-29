@@ -12,9 +12,9 @@ import Foundation
 ///   (`give(restore:body:thenState:failing:)`).
 /// - Every other route gets its answer from one table, by "<method> <path>" (`answer(_:_:with:)`): the answer of each
 ///   later request of that route, made from the request when it arrives. Every other way to give an answer writes into
-///   that table: `give(_:at:)` a `GET`'s, `give(restore:)` and `give(restore:body:thenState:failing:)` the next answers
-///   of `POST /ui/restore`, one for each request in order and then a 404, and `give(copy:fields:between:)` the copy of
-///   `GET /ui/backup`. A route with no answer in the table gets a 404.
+///   that table: `give(_:at:)` a `GET`'s, `give(restore:fields:)` and `give(restore:body:thenState:failing:)` the next
+///   answers of `POST /ui/restore`, one for each request in order and then a 404, and `give(copy:fields:between:)` the
+///   copy of `GET /ui/backup`. A route with no answer in the table gets a 404.
 /// - Two things change how an answer goes, not what it is. `give(copy:fields:between:)` sends `GET /ui/backup`'s answer
 ///   with its header fields, in parts of 64 KiB, and runs `between` after the first part, until a later
 ///   `answer(_:_:with:)` of that route gives an answer that goes whole. A route that holds
@@ -43,7 +43,10 @@ final class LoopbackHub: @unchecked Sendable {
     private var answers: [String: @Sendable (Request) -> (status: Int, body: Data)] = [:]
     /// The answers of the next `POST /ui/restore`s, one for each, with the reading that each gives from its moment on
     /// and how many `GET /ui/state` fail right after it.
-    private var restores: [(status: Int, body: Data, state: Data?, failing: Int)] = []
+    private var restores: [(status: Int, body: Data, state: Data?, failing: Int, fields: [String: String])] = []
+    /// The header fields of the restore answer that the table made last, for that request alone (restores are answered
+    /// one at a time).
+    private var restoreFields: [String: String] = [:]
     /// How a route's answer goes when it is not sent whole: its header fields, and a moment after its first part.
     private var inParts: [String: (fields: [String: String], between: (@Sendable () -> Void)?)] = [:]
     /// How many more requests of a route get their answer; each later one is held.
@@ -139,9 +142,10 @@ final class LoopbackHub: @unchecked Sendable {
         }
     }
 
-    /// The answers of the next `POST /ui/restore`s, one for each, in order: a status and its JSON body.
-    func give(restore answers: [(status: Int, body: Data)]) {
-        lock.withLock { restores += answers.map { ($0.status, $0.body, nil, 0) } }
+    /// The answers of the next `POST /ui/restore`s, one for each, in order: a status and its JSON body, with these
+    /// header fields (a busy hub's Retry-After).
+    func give(restore answers: [(status: Int, body: Data)], fields: [String: String] = [:]) {
+        lock.withLock { restores += answers.map { ($0.status, $0.body, nil, 0, fields) } }
         answerRestores()
     }
 
@@ -149,7 +153,7 @@ final class LoopbackHub: @unchecked Sendable {
     /// from the moment of that answer on: a restore that lands while its send goes up. The `failing` reads of
     /// `GET /ui/state` right after that answer get a 503: a hub that just started and does not answer a read yet.
     func give(restore status: Int, body: Data, thenState state: Data, failing: Int = 0) {
-        lock.withLock { restores.append((status, body, state, failing)) }
+        lock.withLock { restores.append((status, body, state, failing, [:])) }
         answerRestores()
     }
 
@@ -158,8 +162,10 @@ final class LoopbackHub: @unchecked Sendable {
         answer("POST", "/ui/restore") { [weak self] _ in
             guard let self else { return (status: 404, body: LoopbackHub.notHere) }
             return lock.withLock {
+                restoreFields = [:]
                 guard !restores.isEmpty else { return (status: 404, body: LoopbackHub.notHere) }
                 let next = restores.removeFirst()
+                restoreFields = next.fields
                 if let state = next.state { reading = state }
                 stateFails += next.failing
                 return (status: next.status, body: next.body)
@@ -222,6 +228,8 @@ final class LoopbackHub: @unchecked Sendable {
                 return (read ? shown : nil, read ? nil : answers[route], held, inParts[route])
             }
         let given = make?(request)          // made when it arrives, also for a request that is held
+        let extra = route == Self.restore
+            ? lock.withLock { () -> [String: String] in defer { restoreFields = [:] }; return restoreFields } : [:]
         if held {
             var byte: UInt8 = 0
             while !lock.withLock({ stopped }) {
@@ -247,7 +255,8 @@ final class LoopbackHub: @unchecked Sendable {
         let fields = ["HTTP/1.1 \(answer.status) Answer",
                       "Content-Type: \(sending == nil ? "application/json" : "application/zip")",
                       "Content-Length: \(answer.body.count)", "Connection: close"]
-            + (sending?.fields ?? [:]).map { "\($0.key): \($0.value)" } + ["", ""]
+            + (sending?.fields ?? [:]).map { "\($0.key): \($0.value)" } + extra.map { "\($0.key): \($0.value)" }
+            + ["", ""]
         let start = Data(fields.joined(separator: "\r\n").utf8)
         guard let sending else {
             Self.sendAll(start + answer.body, to: peer)

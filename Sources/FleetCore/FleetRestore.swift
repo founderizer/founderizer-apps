@@ -362,7 +362,7 @@ public enum RestoreConflict: Sendable, Equatable {
 /// the copy: the hub checks the room at the head, before it replays the first answer, and the staged records take
 /// that room (the second reader's R5-1, 22 November 2026). So `RestoreModel` reads these as part of that wait there.
 /// A 409 is its own question (`RestoreConflict`), and every other answer (a 5xx, a lost connection) can come after
-/// the records were staged, so the generation decides those.
+/// the records were staged, so the generation decides those, but for a 503 with Retry-After (`RestoreBusy`).
 public enum RestoreRefusal {
     public static let beforeAnyWrite: Set<Int> = [400, 403, 404, 413, 422, 507]
 
@@ -374,8 +374,80 @@ public enum RestoreRefusal {
             if case .holdsWork = error { return nil }
             return error.errorDescription
         }
+        if let busy = error as? RestoreBusy { return busy.refusal.said ?? busy.errorDescription }
         guard case HubError.refusal(let refusal) = error, beforeAnyWrite.contains(refusal.status) else { return nil }
         return HubError.said(error) ?? HubError.refusal(refusal).errorDescription
+    }
+}
+
+/// **The hub was busy, and wrote nothing: a 503 of `POST /ui/restore` with Retry-After** (the config ref work's round
+/// 11, 28 November 2026; the feedback coordinator's decision). The restore route answers two refusals so: "the hub is
+/// busy; run the restore again in a minute" and "git gave no answer about the fleet's repository, so the copy was not
+/// put back: run the restore again in a minute", both before anything is written. The app read every 5xx as a copy that
+/// may have landed: it watched the generation for 240 seconds and then said "lost", and he had to find out by himself
+/// that nothing was written. Now the app sends the same copy again by itself after the hub's wait (`again`), at most
+/// `resends` times, and then shows the hub's words, as for every refusal before a write (`RestoreRefusal`). A 503 with
+/// no Retry-After keeps the old reading: the generation decides.
+///
+/// A resend is the same command, with the same request id, the same generation and the same `replace`: a hub whose
+/// generation moved meanwhile answers its 409, which the app reads as it reads every 409 of a restore.
+public struct RestoreBusy: LocalizedError, Sendable, Equatable {
+    /// What the hub said, with its status (503).
+    public let refusal: HubRefusal
+    /// How long the hub asked the app to wait, in seconds (`wait(_:now:)`).
+    public let wait: Double
+
+    /// How many times the app sends the same copy again after a busy answer, before it shows the hub's words.
+    public static let resends = 3
+    /// The shortest and the longest wait: a Retry-After of 0 sends no copy again at once, and one of an hour leaves
+    /// no restore sending for an hour.
+    public static let waits: ClosedRange<Double> = 1...120
+
+    public init(refusal: HubRefusal, retryAfter: String, now: Date = Date()) {
+        self.refusal = refusal
+        wait = Self.wait(retryAfter, now: now)
+    }
+
+    public var errorDescription: String? { HubError.refusal(refusal).errorDescription }
+
+    /// A Retry-After's wait in seconds, within `waits`: its whole seconds, or the time to its HTTP date; 60 for a
+    /// value that is neither (the hub's words say "in a minute").
+    public static func wait(_ header: String, now: Date = Date()) -> Double {
+        let text = header.trimmingCharacters(in: .whitespaces)
+        var seconds = 60.0
+        if !text.isEmpty, text.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+            seconds = Double(text.prefix(9)) ?? 60
+        } else {
+            let date = DateFormatter()
+            date.locale = Locale(identifier: "en_US_POSIX")
+            date.timeZone = TimeZone(identifier: "GMT")
+            date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let at = date.date(from: text) { seconds = at.timeIntervalSince(now) }
+        }
+        return min(max(seconds, waits.lowerBound), waits.upperBound)
+    }
+
+    /// `send`, and after each busy answer the same send again once the hub's wait is over, at most `resends` times; the
+    /// last busy answer, or any other error, is thrown. A cancel during a wait ends it with `CancellationError`.
+    public static func again<T: Sendable>(
+        resends: Int = RestoreBusy.resends,
+        pause: @Sendable (Double) async throws -> Void = { try await RestoreBusy.sleep($0) },
+        _ send: @Sendable () async throws -> T
+    ) async throws -> T {
+        var left = resends
+        while true {
+            do {
+                return try await send()
+            } catch let busy as RestoreBusy where left > 0 {
+                left -= 1
+                try await pause(busy.wait)
+            }
+        }
+    }
+
+    /// The app's own wait.
+    public static func sleep(_ seconds: Double) async throws {
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 }
 
@@ -836,7 +908,8 @@ extension HubClient {
     /// different `replace` is a different command to the hub**, so changing it needs a new id.
     ///
     /// The hub restarts about two seconds after it answers, so a send can also fail in transport with the restore
-    /// already accepted. That is why the caller watches the generation rather than believing this call's error.
+    /// already accepted. That is why the caller watches the generation rather than believing this call's error, but for
+    /// a refusal before any write (`RestoreRefusal`), and a 503 with Retry-After, which is thrown as `RestoreBusy`.
     ///
     /// The fleet's access key never goes up (`OwnerAccess.withoutKey`): a copy that this Mac kept carries it, and the
     /// hub writes the whole upload to its own disk before it reads the members that the manifest lists. Such a copy
@@ -867,7 +940,11 @@ extension HubClient {
         let (data, response) = try await transfer.upload(for: OwnerMacKey.authorized(request), fromFile: plain ?? file)
         guard let http = response as? HTTPURLResponse else { throw HubError.invalidResponse }
         guard http.statusCode == 200 else {
-            throw HubError.refusal(.read(status: http.statusCode, body: data))
+            let refusal = HubRefusal.read(status: http.statusCode, body: data)
+            if http.statusCode == 503, let after = http.value(forHTTPHeaderField: "Retry-After") {
+                throw RestoreBusy(refusal: refusal, retryAfter: after)      // the hub was busy and wrote nothing
+            }
+            throw HubError.refusal(refusal)
         }
         let receipt = try JSONDecoder().decode(RestoreReceipt.self, from: data)
         guard receipt.ok, receipt.records_bytes > 0 else { throw HubError.invalidResponse }
