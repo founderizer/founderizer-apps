@@ -1095,16 +1095,59 @@ public sealed partial class OwnerStore : IAsyncDisposable
             ? x : x with { KeysKept = x.KeysKept.Add(box) });
 
     /// <summary>Sends one file up for a composer ("agent:&lt;name&gt;" or "need:&lt;id&gt;"), before the message that
-    /// carries it. Null when it went; else the owner's words.</summary>
+    /// carries it. Null when it went; else the owner's words. On a hub with the feature `text_files` (owner API 1.361)
+    /// a file of any name goes up as <see cref="MessageAttachment.ToSend"/> says (a text file under its own name; a file
+    /// that the hub would refuse, as a ZIP of the app's own when the hub also names `zip_files`, owner API 1.399, and
+    /// else not at all), and the picker's <paramref name="mime"/> does not count; on a hub before it, the rule of before:
+    /// the picker's type, else the type of the name, and only a type of the table goes.</summary>
     public async Task<string?> AddFileAsync(string composer, string name, byte[] bytes, string? mime = null)
     {
         var s = State;
         if (s.StorageError is not null) return s.StorageError;
-        mime ??= MessageAttachment.MimeFor(name);
         string? refused = null;
-        if (mime is null || !MessageAttachment.Types.ContainsKey(mime)) refused = new AttachmentException(AttachmentException.Problem.Type).Message;
-        else if (bytes.Length == 0 || bytes.Length > MessageAttachment.SizeLimit) refused = new AttachmentException(AttachmentException.Problem.TooLarge).Message;
-        else if ((s.Staged.GetValueOrDefault(composer)?.Count ?? 0) >= MessageAttachment.PerMessage)
+        string sendName = "", sendMime = "";
+        var sendBytes = bytes;
+        var appZip = false;
+        if (s.Offers(MessageAttachment.TextFilesFeature))
+        {
+            // The limit is on the file itself (the rule of Chat and files, 28 November 2026): the app makes no ZIP of a
+            // file over it, and the hub reads each entry of a ZIP whole.
+            if (bytes.Length == 0 || bytes.Length > MessageAttachment.SizeLimit)
+                refused = new AttachmentException(AttachmentException.Problem.TooLarge).Message;
+            else
+            {
+                // Off the window's thread: the check of text and the ZIP of a large file take time. The ZIP of the
+                // app's own goes only to a hub that searches each file of a ZIP (zip_files, owner API 1.399).
+                var office = s.Offers(MessageAttachment.OfficeFeature);
+                var zipFiles = s.Offers(MessageAttachment.ZipFilesFeature);
+                try
+                {
+                    (sendName, sendMime, sendBytes, appZip) = await Task.Run(() => MessageAttachment.ToSend(name, bytes, office, zipFiles));
+                }
+                catch (AttachmentException e)
+                {
+                    refused = e.Message;
+                }
+                catch (Exception)
+                {
+                    refused = "Cannot keep this file on this PC. Nothing was sent.";
+                }
+                // The state of now, not of before the wait: he may have added files, or the store's folder may have
+                // gone, while this file packed.
+                s = State;
+                if (s.StorageError is not null) return s.StorageError;
+            }
+        }
+        else
+        {
+            mime ??= MessageAttachment.MimeFor(name);
+            if (mime is null || !MessageAttachment.Types.ContainsKey(mime)) refused = new AttachmentException(AttachmentException.Problem.Type).Message;
+            else (sendName, sendMime) = (MessageAttachment.SafeName(name, mime), mime);
+        }
+        // The limit is on what goes up too: a ZIP of the app's own that is over it does not go.
+        if (refused is null && (sendBytes.Length == 0 || sendBytes.Length > MessageAttachment.SizeLimit))
+            refused = new AttachmentException(AttachmentException.Problem.TooLarge).Message;
+        else if (refused is null && (s.Staged.GetValueOrDefault(composer)?.Count ?? 0) >= MessageAttachment.PerMessage)
             refused = $"A message carries at most {MessageAttachment.PerMessage} files.";
         if (refused is not null)
         {
@@ -1114,11 +1157,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
         // The bytes wait in the store's folder before anything goes, so a file that he picked stays between starts.
         var file = new StagedFile
         {
-            RequestId = Guid.NewGuid(), Name = MessageAttachment.SafeName(name, mime!), Mime = mime!, Size = bytes.Length,
+            RequestId = Guid.NewGuid(), Name = sendName, Mime = sendMime, Size = sendBytes.Length, AppZip = appZip,
         };
         try
         {
-            WriteStaged(file, bytes);
+            WriteStaged(file, sendBytes);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -1137,7 +1180,10 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     /// <summary>Sends one picked file up with its own number (the iPhone's upload): a file that is on the hub never goes
     /// again, and one that goes now does not go twice. Null when it went, or when the PC has no reading to send it
-    /// with (it waits); else the words of what failed, which the file also carries.</summary>
+    /// with (it waits); else the words of what failed, which the file also carries. **A ZIP of the app's own goes only
+    /// to a hub of now that names `zip_files`** (owner API 1.399): a staged file waits across a change of hub (Use, Start
+    /// again) and a release of its hub, and a hub without the feature does not search the ZIP's file, so there it fails
+    /// with the words of a type that the hub does not take, and nothing goes; the owner picks the file again.</summary>
     public async Task<string?> UploadAsync(string composer, Guid file)
     {
         var s = State;
@@ -1156,19 +1202,25 @@ public sealed partial class OwnerStore : IAsyncDisposable
         try
         {
             byte[]? bytes = null;
-            try
+            if (staged.AppZip && !s.Offers(MessageAttachment.ZipFilesFeature))
+                failure = new AttachmentException(AttachmentException.Problem.Type).Message;
+            else
             {
-                bytes = File.ReadAllBytes(StagedPath(file));
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                failure = "The bytes of this file are gone from this PC. Pick it again.";
+                try
+                {
+                    bytes = File.ReadAllBytes(StagedPath(file));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    failure = "The bytes of this file are gone from this PC. Pick it again.";
+                }
             }
             if (bytes is not null)
             {
                 try
                 {
-                    sent = await client.UploadAsync(hub, key, database, bytes, staged.Name, staged.Mime, file, settings.ClientLabel);
+                    sent = await client.UploadAsync(hub, key, database, bytes, staged.Name, staged.Mime, file, settings.ClientLabel,
+                                                    textFiles: s.Offers(MessageAttachment.TextFilesFeature));
                 }
                 catch (AttachmentException e) { failure = e.Message; }
                 catch (HubException e) { failure = e.NotSentWords; auth = e.Auth; }
@@ -1176,9 +1228,15 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         finally
         {
-            // One change: the upload ends and the file says how it went.
+            // One change: the upload ends and the file says how it went. The hub's answer names the file: its name and
+            // its type are the file's from now on (owner API 1.361: the hub's safe form of the name, cut to 80
+            // characters, and the type that it keeps).
             Update(x => Change(x with { Uploading = x.Uploading.Remove(file), AuthProblem = auth ?? x.AuthProblem }, composer, file,
-                               f => f with { File = sent ?? f.File, Failure = sent is null ? failure ?? f.Failure : null }));
+                               f => f with
+                               {
+                                   File = sent ?? f.File, Name = sent?.Name ?? f.Name, Mime = sent?.Mime ?? f.Mime,
+                                   Failure = sent is null ? failure ?? f.Failure : null,
+                               }));
             KeepStaged();
         }
         return failure;
@@ -1229,7 +1287,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
         if (s.Hub is not { } hub || s.Fleet?.Db is not { } database) throw HubException.NoAnswer();
-        return await client.AttachmentAsync(hub, key, database, file);
+        return await client.AttachmentAsync(hub, key, database, file, s.Offers(MessageAttachment.TextFilesFeature));
     }
 
     private static StoreState Change(StoreState s, string composer, Guid file, Func<StagedFile, StagedFile> edit) =>
@@ -1261,7 +1319,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var s = State;
         Keep("staged.json", JsonSerializer.SerializeToUtf8Bytes(
-            new KeptStaged(s.Staged.ToDictionary(p => p.Key, p => p.Value.Select(f => new KeptFile(f.RequestId, f.Name, f.Mime, f.Size, f.File, f.Failure)).ToList())),
+            new KeptStaged(s.Staged.ToDictionary(p => p.Key, p => p.Value.Select(f => new KeptFile(f.RequestId, f.Name, f.Mime, f.Size, f.File, f.Failure, f.AppZip)).ToList())),
             CoreJson.Default.KeptStaged));
     }
 
@@ -2297,7 +2355,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             initial = initial with
             {
                 Staged = staged.Composers.Where(p => p.Value.Count > 0).ToImmutableDictionary(p => p.Key, p => ValueList.Of(p.Value.Select(f =>
-                    new StagedFile { RequestId = f.RequestId, Name = f.Name, Mime = f.Mime, Size = f.Size, File = f.File, Failure = f.Failure }))),
+                    new StagedFile { RequestId = f.RequestId, Name = f.Name, Mime = f.Mime, Size = f.Size, File = f.File, Failure = f.Failure, AppZip = f.AppZip }))),
             };
         if (Read("notifications.json", CoreJson.Default.KeptLedger) is { } notified)
             ledger = new NotificationLedger { Seen = new Dictionary<string, long>(notified.Seen), Warnings = notified.Warnings is null ? null : new Dictionary<string, string>(notified.Warnings) };
@@ -2584,4 +2642,8 @@ internal sealed record KeptLedger(Dictionary<string, long> Seen, Dictionary<stri
 
 internal sealed record KeptStaged(Dictionary<string, List<KeptFile>> Composers);
 
-internal sealed record KeptFile(Guid RequestId, string Name, string Mime, long Size, MessageAttachment? File, string? Failure);
+/// <summary>One staged file in staged.json. AppZip: the app made this ZIP itself (<see cref="StagedFile.AppZip"/>). A kept
+/// file with no such field reads as no ZIP of the app's own: no app made one before this field came (the PC's first ZIP
+/// of its own came with it, owner API 1.399), so no older kept file can be one.</summary>
+internal sealed record KeptFile(Guid RequestId, string Name, string Mime, long Size, MessageAttachment? File, string? Failure,
+                                bool AppZip = false);

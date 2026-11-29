@@ -561,34 +561,40 @@ public sealed partial class HubClient : IDisposable
     // ---------------------------------------------------------------- files
 
     /// <summary>POST /ui/attachments: one file, before the message that carries it (MobileClient.upload). Its own number
-    /// makes it idempotent, so a repeat is one file on the hub. The answer must describe the bytes that went. The upload's
-    /// client must be the message's.</summary>
+    /// makes it idempotent, so a repeat is one file on the hub. The answer must describe the bytes that went (their size
+    /// and SHA-256). The upload's client must be the message's. With <paramref name="textFiles"/> (a hub with the
+    /// feature `text_files`, owner API 1.361) the name goes as the hub keeps a text file's name, and the answer's type
+    /// and name are the file's, which can differ from what went; before it, the answer's type must be the one that
+    /// went.</summary>
     public async Task<MessageAttachment> UploadAsync(Uri hub, string? key, string database, byte[] data, string name,
-                                                     string mime, Guid requestId, string client,
+                                                     string mime, Guid requestId, string client, bool textFiles = false,
                                                      CancellationToken cancel = default)
     {
-        if (!MessageAttachment.Types.ContainsKey(mime)) throw new AttachmentException(AttachmentException.Problem.Type);
+        // A hub with text_files also takes the Office types (the store sends one only with office_files).
+        if (!MessageAttachment.Types.ContainsKey(mime) && !(textFiles && MessageAttachment.OfficeTypes.ContainsKey(mime)))
+            throw new AttachmentException(AttachmentException.Problem.Type);
         if (data.Length == 0 || data.Length > MessageAttachment.SizeLimit)
             throw new AttachmentException(AttachmentException.Problem.TooLarge);
         using var request = Request(HttpMethod.Post, hub, "ui/attachments", key, [("db", database)]);
         request.Headers.TryAddWithoutValidation("X-Fleet-Client", client);
         request.Headers.TryAddWithoutValidation("X-Fleet-Request-Id", requestId.ToString("D"));
-        request.Headers.TryAddWithoutValidation("X-Fleet-Name", MessageAttachment.SafeName(name, mime));
+        request.Headers.TryAddWithoutValidation("X-Fleet-Name", MessageAttachment.SafeName(name, mime, textFiles));
         request.Content = new ByteArrayContent(data);
         request.Content.Headers.ContentType = new MediaTypeHeaderValue(mime);
         var answer = await SendAsync(request, HubDecode.ReceiptLimit, options.KnowledgeTimeout, cancel);
-        var file = HubDecode.Attachment(answer.Body);
-        if (file.Mime != mime || !file.Matches(data)) throw new AttachmentException(AttachmentException.Problem.Bytes);
+        var file = HubDecode.Attachment(answer.Body, textFiles);
+        if ((!textFiles && file.Mime != mime) || !file.Matches(data)) throw new AttachmentException(AttachmentException.Problem.Bytes);
         return file;
     }
 
     /// <summary>GET /ui/attachments/&lt;id&gt;: the bytes of a file that a message carries, with their count and their
     /// SHA-256 checked before anything shows them (MobileClient.attachment). A device gets 404 for an upload that no
-    /// message carries yet.</summary>
+    /// message carries yet. A file that is not one that the app may ask for on this hub (<see
+    /// cref="MessageAttachment.IsValidOn"/>, by <paramref name="textFiles"/>) is not read.</summary>
     public async Task<byte[]> AttachmentAsync(Uri hub, string? key, string database, MessageAttachment file,
-                                              CancellationToken cancel = default)
+                                              bool textFiles = false, CancellationToken cancel = default)
     {
-        if (!file.IsValid) throw new AttachmentException(AttachmentException.Problem.Metadata);
+        if (!file.IsValidOn(textFiles)) throw new AttachmentException(AttachmentException.Problem.Metadata);
         using var request = Request(HttpMethod.Get, hub, $"ui/attachments/{file.Id}", key, [("db", database)]);
         var answer = await SendAsync(request, (int)MessageAttachment.SizeLimit, options.KnowledgeTimeout, cancel);
         if (!file.Matches(answer.Body)) throw new AttachmentException(AttachmentException.Problem.Bytes);

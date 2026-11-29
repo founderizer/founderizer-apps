@@ -72,7 +72,12 @@ renamed or removed without a word to the screens lane.
   nothing put in the box; `AnswerBoxLoad` says what a box and its ticks take at a draw; the screens call it in
   their place, and `RequestCard.Holds`, `RequestStep.Holds`, `RequestCard.Pause` and `RequestCard.OpensTask` say what the
   folded card shows); `ControlAsync(task, action)`; `GuideAsync(task, text)`; `RetryAsync()`; `DiscardRefused()`;
-  `AddFileAsync(composer, name, bytes)`, `UploadAsync(composer, requestId)` (a file that did not go goes again) and
+  `AddFileAsync(composer, name, bytes)` (on a hub with `text_files`, owner API 1.361, a file of any name, as
+  `MessageAttachment.ToSend` gives it: a type of the table, else text under its own name, else, on a hub that also
+  names `zip_files` (owner API 1.399), a ZIP of the app's own in 1.399's canonical layout, and on a hub without it the
+  words of a type that the hub does not take; the hub's answer gives the file its name and type),
+  `UploadAsync(composer, requestId)` (a file that did not go goes again; a ZIP of the app's own only to a hub of now
+  that names `zip_files`, else it fails with the type's words) and
   `RemoveFile(composer, requestId)` (composers `agent:<name>` and `need:<id>`); `FileAsync(file)`; `EnrollAsync(code)`;
   `ConnectAsync(address)`; `ForgetKey()`; `ReadDeviceAsync()`; `Unlock()`; `FindHubAsync()`. A write that returns
   words returns the owner's words of what failed. **A press is never lost with no word**: `SendMessageAsync`, `AnswerAsync`,

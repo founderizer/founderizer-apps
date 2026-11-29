@@ -38,6 +38,7 @@ RESTART_DAEMON=/Library/LaunchDaemons/com.founderizer.restart-once.plist
 HOMEBREW_TEAM=927JGANW46        # who signs Homebrew's own package
 CHROME_TEAM=EQHXZ8M8AV          # who signs Google Chrome
 CHATGPT_TEAM=2DC432GLL2         # who signs the ChatGPT app
+CLAUDE_EXTENSION=fcoeoabgfenejglbffodgkkbkcdhcgfn       # lifecycle.CLAUDE_EXTENSION: Claude's extension in Chrome
 
 word() { printf '%s\n' "$1" > "$state/word"; }
 say() { printf '%s\n' "$*" >> "$log"; }
@@ -92,8 +93,9 @@ app() {         # $1: the word; $2: the cask; $3: the app in /Applications; $4: 
     fi
     word "$1"
     as_user brew fetch --cask "$2" >>"$log" 2>&1 || stop "$1 could not be downloaded."
-    image=$(as_user brew --cache --cask "$2")
-    xattr -c "$image"
+    # each line of this script stops with words: under set -e a bare failure ends it with none (28 November 2026)
+    image=$(as_user brew --cache --cask "$2") || stop "$1 could not be downloaded."
+    xattr -c "$image" || stop "$1 could not be installed."
     case "$image" in
         *.zip) as_user ditto -x -k "$image" /Applications || stop "$1 could not be installed." ;;
         *)  mount=$(mktemp -d /tmp/founderizer-image.XXXXXX)
@@ -106,17 +108,25 @@ app() {         # $1: the word; $2: the cask; $3: the app in /Applications; $4: 
 }
 
 chrome_first_start() { # Chrome shows its prompt for Claude's extension only to a profile that has started before the
-                       # extension's file arrived, and the join writes that file. The empty file spares its welcome.
+                       # extension's file arrived, and the join writes that file.
+    # macOS 27.2 keeps a user's own Chrome folder for Chrome alone (App Data): this script's root step may neither make
+    # it nor read it ("Operation not permitted", the owner's Mac mini of 28 November 2026). So Chrome makes its own
+    # folder at this first start, hidden, and its own "First Run" mark too, so that the next start, where the
+    # extension's prompt comes, is no first run (--no-first-run would write no such mark: Chromium's own words).
     chrome="$home/Library/Application Support/Google/Chrome"
-    [ -s "$chrome/Default/Preferences" ] && return 0
+    [ -s "$chrome/Default/Preferences" ] 2>/dev/null && return 0
     word "Chrome"
-    as_user mkdir -p "$chrome"
-    as_user touch "$chrome/First Run"
     # By its path: macOS's list of app names can take minutes to learn an app that has just arrived.
     launchctl asuser "$(id -u "$user")" sudo -u "$user" /usr/bin/open -g -j "/Applications/Google Chrome.app" ||
         stop "Chrome did not start."
     i=0
-    until [ -s "$chrome/Default/Preferences" ] || [ "$i" -ge 60 ]; do
+    until pgrep -x "Google Chrome" >/dev/null || [ "$i" -ge 60 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    pgrep -x "Google Chrome" >/dev/null || stop "Chrome did not start."
+    i=0             # its profile: seen where macOS lets this step look, else 30 seconds of Chrome's own start
+    until [ -s "$chrome/Default/Preferences" ] 2>/dev/null || [ "$i" -ge 30 ]; do
         sleep 1
         i=$((i + 1))
     done
@@ -126,7 +136,18 @@ chrome_first_start() { # Chrome shows its prompt for Claude's extension only to 
         sleep 1
         i=$((i + 1))
     done
-    [ -s "$chrome/Default/Preferences" ] || stop "Chrome did not start."
+}
+
+chrome_extension_for_all() {   # The join's mark (lifecycle.EXTENSION_WANTED): macOS refused it the user's own Chrome
+                               # folder, so the same file goes into Chrome's folder for all users, which root writes.
+    [ -f "$home/.fleet/chrome-extension-wanted" ] || return 0
+    folder="/Library/Application Support/Google/Chrome/External Extensions"
+    if mkdir -p "$folder" 2>>"$log" && printf '%s\n' '{"external_update_url": "https://clients2.google.com/service/update2/crx"}' \
+            > "$folder/$CLAUDE_EXTENSION.json" 2>>"$log"; then
+        rm -f "$home/.fleet/chrome-extension-wanted"
+    else
+        say "Claude's extension could not be offered in Chrome for all users of this Mac: add it from Chrome's Web Store."
+    fi
 }
 
 network() {     # The hub's join line needs the private network, so Tailscale comes before it. tailscaled needs no
@@ -217,5 +238,6 @@ app "ChatGPT" chatgpt "ChatGPT.app" "$CHATGPT_TEAM"
 network
 fdesetup status | grep -q "FileVault is On" || restart_daemon   # a Mac with FileVault on does not restart by itself
 join
+chrome_extension_for_all        # after the join, which leaves its mark when macOS refused it Chrome's own folder
 settings        # after the join: the firewall's start stops this Mac's network for some seconds
 word ""

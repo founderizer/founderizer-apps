@@ -19,6 +19,8 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="../../vectors/*.json" Link="vectors/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The apps' own ZIPs of one file (vectors/app-zips.json), which AppZipsTests holds Zipped equal to. -->
+    <None Include="../../vectors/app-zips/*.zip" Link="vectors/app-zips/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- The credit of FleetCore, which CreditTests holds the library's credit equal to. -->
     <None Include="../../Sources/FleetCore/Credit.swift" Link="sources/Credit.swift" CopyToOutputDirectory="PreserveNewest" />
     <!-- FleetCore's rule of a key in a text, whose patterns KeyHoldTests holds KeyInText.cs equal to. -->

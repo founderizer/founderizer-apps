@@ -578,13 +578,22 @@ public sealed record ControlReceipt(
 public sealed record MessageAttachment(long Id, string Name, string Mime, long Size, string Sha256, double Created,
                                        AttachmentKept? Kept = null)
 {
+    /// <summary>The pictures that the app draws from their bytes (FleetCore's drawnPictureTypes): the four types whose
+    /// first bytes the hub checks. A chat app's picture of another type (a HEIC, a TIFF) is a file row, which opens
+    /// through its marked copy: no decoder in the app's own process reads a stranger's bytes of a type that nobody
+    /// checked.</summary>
+    public static readonly IReadOnlySet<string> DrawnPictureTypes = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "image/png", "image/jpeg", "image/gif", "image/webp",
+    };
+
     /// <summary>A picture, which a message shows whole (MessageAttachment.isImage).</summary>
-    public bool IsImage => Mime.StartsWith("image/", System.StringComparison.Ordinal);
+    public bool IsImage => DrawnPictureTypes.Contains(Mime);
 
     /// <summary>The mark that stands for it where no picture shows (MessageAttachment.symbol).</summary>
     public FileSymbol Symbol => Mime switch
     {
-        _ when IsImage => FileSymbol.Picture,
+        _ when Mime.StartsWith("image/", StringComparison.Ordinal) => FileSymbol.Picture,
         "application/pdf" => FileSymbol.Pdf,
         "application/zip" => FileSymbol.Zip,
         _ => FileSymbol.Text,
@@ -600,32 +609,244 @@ public sealed record MessageAttachment(long Id, string Name, string Mime, long S
     public const long SizeLimit = 25L * 1024 * 1024;
     public const int PerMessage = 4;
 
-    /// <summary>What the hub said about this file is a file that an app may ask for (validate).</summary>
-    public bool IsValid
+    /// <summary>The owner feature of a hub that keeps a text file of any name as text under its own name (owner API
+    /// 1.361): with it the app sends a file of any name (<see cref="ToSend"/>) and reads a file of any type.</summary>
+    public const string TextFilesFeature = "text_files";
+
+    /// <summary>The owner feature of a hub that searches each file of a ZIP for a login (owner API 1.399): only to such a
+    /// hub does a file that passes no check go in a ZIP of the app's own (<see cref="ToSend"/>). A hub with
+    /// <see cref="TextFilesFeature"/> and without this one reads a ZIP only as its packed bytes, so a login in the file
+    /// of such a ZIP would reach an agent unsearched.</summary>
+    public const string ZipFilesFeature = "zip_files";
+
+    /// <summary>The owner feature of a hub that takes the owner's own Word, Excel and PowerPoint files (owner API 1.251,
+    /// the Mac's sendable(office:)).</summary>
+    public const string OfficeFeature = "office_files";
+
+    /// <summary>The Office types that a hub with <see cref="OfficeFeature"/> takes, and the extension that each keeps
+    /// (FleetCore's agentTypes, hub.py ATTACH_OFFICE).</summary>
+    public static readonly IReadOnlyDictionary<string, string> OfficeTypes = new Dictionary<string, string>
     {
-        get
+        ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"] = "xlsx",
+        ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"] = "docx",
+        ["application/vnd.openxmlformats-officedocument.presentationml.presentation"] = "pptx",
+    };
+
+    /// <summary>The text types, which keep their own name on a hub with <see cref="TextFilesFeature"/> (hub.py
+    /// ATTACH_TEXT_TYPES).</summary>
+    private static readonly HashSet<string> TextTypes = new(StringComparer.Ordinal)
+    {
+        "text/plain", "text/markdown", "text/csv", "application/json",
+    };
+
+    /// <summary>What the hub said about this file is a file that an app may ask for (validate), by the rule of a hub
+    /// before <see cref="TextFilesFeature"/>: a type of the table only.</summary>
+    public bool IsValid => IsValidOn(textFiles: false);
+
+    /// <summary>What the hub said about this file is a file that an app may ask for, on a hub with
+    /// <paramref name="textFiles"/> or without it. With it: a file of any type that the hub keeps (<see cref="IsTypeToken"/>,
+    /// the Mac's validate), which the hub serves under a name that runs nothing. Without it: a type of the table only, the
+    /// rule of before: a hub before owner API 1.361 keeps a stranger's Office file or page under its own name and type
+    /// (Budget.docx, invoice.html), and the PC opens no such file.</summary>
+    public bool IsValidOn(bool textFiles)
+    {
+        if (Id <= 0 || Name.Length == 0 || System.Text.Encoding.UTF8.GetByteCount(Name) > 200) return false;
+        if (!(textFiles ? IsTypeToken(Mime) : Types.ContainsKey(Mime)) || Size <= 0 || Size > SizeLimit || Created <= 0) return false;
+        if (Sha256.Length != 64) return false;
+        foreach (var c in Sha256) if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f')) return false;
+        return Kept is null || (Kept.At > 0 && Kept.Knowledge != "");
+    }
+
+    /// <summary>A type as the hub keeps one (FleetCore's isTypeToken, hub.py MIME_TOKEN): <c>type/subtype</c> in lower
+    /// case, each part 1 to 127 of the letters, digits and <c>!#$&amp;^_.+-</c> of a type token, with a letter or a
+    /// digit first. A chat app's file of any such type comes (CHAT-APPS.md 8.1), and the hub serves an unchecked type as
+    /// <c>application/octet-stream</c>; so each such file is one that the app reads, shows, saves and opens.</summary>
+    public static bool IsTypeToken(string mime)
+    {
+        static bool Token(char c) => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || "!#$&^_.+-".Contains(c);
+        var parts = mime.Split('/');
+        return parts.Length == 2 && parts.All(part => part.Length is >= 1 and <= 127 && part.All(Token)
+                                                      && (char.IsAsciiLetterLower(part[0]) || char.IsAsciiDigit(part[0])));
+    }
+
+    /// <summary>The bytes are text as the hub reads text (hub.py attachment_text_problem): valid UTF-8 with no NUL
+    /// byte.</summary>
+    public static bool IsText(ReadOnlySpan<byte> bytes) => System.Text.Unicode.Utf8.IsValid(bytes) && bytes.IndexOf((byte)0) < 0;
+
+    /// <summary>**What goes up for a picked file on a hub with <see cref="TextFilesFeature"/>** (the rule of Chat and
+    /// files, 28 November 2026; owner API 1.399, "For the apps"), decided before the upload: a name of the app's table
+    /// (with <paramref name="office"/>, a hub with <see cref="OfficeFeature"/>, also Word, Excel and PowerPoint) goes as
+    /// that type when its bytes pass the hub's own check of that type (<see cref="PassesCheck"/>); else a file whose
+    /// bytes are text (<see cref="IsText"/>: a <c>check.py</c>, a <c>Makefile</c>, a PNG's name on a text) goes as
+    /// <c>text/plain</c> under its own name; and each other file, which the hub refuses (415: a .csv in Latin-1, a .txt
+    /// in UTF-16, a .json with a NUL, JPEG bytes named x.png, a program), goes, with <paramref name="zipFiles"/> (a hub
+    /// with <see cref="ZipFilesFeature"/>, which searches each file of a ZIP), as a ZIP of the app's own
+    /// (<see cref="Zipped"/>), named the file's name and ".zip", as <c>application/zip</c>. Without
+    /// <paramref name="zipFiles"/> such a file throws an <see cref="AttachmentException"/> (its type), the rule of
+    /// before: that hub reads a ZIP only as its packed bytes, so a login in the ZIP's file would pass unsearched. The app
+    /// never changes the bytes: the size and the SHA-256 hold them. Never as <c>application/octet-stream</c>. The name
+    /// is the one that travels (<see cref="SafeName"/>). AppZip is true for the ZIP of the app's own, which the staged
+    /// file keeps, so that a later upload goes only to a hub with <see cref="ZipFilesFeature"/> too. The caller holds
+    /// the file to <see cref="SizeLimit"/> before this; a ZIP over it throws an <see cref="AttachmentException"/> (too
+    /// large): the hub takes no upload over it.</summary>
+    public static (string Name, string Mime, byte[] Bytes, bool AppZip) ToSend(string name, byte[] bytes, bool office, bool zipFiles)
+    {
+        // One check of text, the hub's own (utf8_bytes, no NUL), for the table's text types and for each other name.
+        var text = IsText(bytes);
+        if (MimeFor(name, office) is { } known && PassesCheck(known, bytes, text))
+            return (SafeName(name, known, textFiles: true), known, bytes, false);
+        if (text) return (SafeName(name, "text/plain", textFiles: true), "text/plain", bytes, false);
+        if (!zipFiles) throw new AttachmentException(AttachmentException.Problem.Type);
+        return (SafeName(name + ".zip", "application/zip", textFiles: true), "application/zip", Zipped(name, bytes), true);
+    }
+
+    /// <summary>The hub's check of the bytes of a type of the table (hub.py attachment_check): the first bytes of
+    /// ATTACH_TYPES for a PNG, a JPEG, a GIF, a WebP ("RIFF", and "WEBP" at byte 8), a PDF and a ZIP; for an Office
+    /// type, the ZIP's first bytes and its package (<see cref="IsOfficePackage"/>); a text type when its bytes are text
+    /// (<paramref name="text"/>, <see cref="IsText"/>).</summary>
+    public static bool PassesCheck(string mime, byte[] bytes, bool text)
+    {
+        ReadOnlySpan<byte> data = bytes;
+        return mime switch
         {
-            if (Id <= 0 || Name.Length == 0 || System.Text.Encoding.UTF8.GetByteCount(Name) > 200) return false;
-            if (!Types.ContainsKey(Mime) || Size <= 0 || Size > SizeLimit || Created <= 0) return false;
-            if (Sha256.Length != 64) return false;
-            foreach (var c in Sha256) if (!(c is >= '0' and <= '9' or >= 'a' and <= 'f')) return false;
-            return Kept is null || (Kept.At > 0 && Kept.Knowledge != "");
+            "image/png" => data.StartsWith(PngStart),
+            "image/jpeg" => data.StartsWith(JpegStart),
+            "image/gif" => data.StartsWith("GIF87a"u8) || data.StartsWith("GIF89a"u8),
+            "image/webp" => data.StartsWith("RIFF"u8) && data.Length >= 12 && data[8..12].SequenceEqual("WEBP"u8),
+            "application/pdf" => data.StartsWith("%PDF-"u8),
+            "application/zip" => data.StartsWith(ZipStart) || data.StartsWith(EmptyZipStart),
+            _ when OfficeTypes.ContainsKey(mime) => data.StartsWith(ZipStart) && IsOfficePackage(mime, bytes),
+            _ => TextTypes.Contains(mime) && text,
+        };
+    }
+
+    /// <summary>The main part of each Office type's package (hub.py OOXML_MAIN).</summary>
+    private static readonly IReadOnlyDictionary<string, string> OfficeMain = new Dictionary<string, string>
+    {
+        ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"] = "xl/workbook.xml",
+        ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"] = "word/document.xml",
+        ["application/vnd.openxmlformats-officedocument.presentationml.presentation"] = "ppt/presentation.xml",
+    };
+
+    /// <summary>The hub's check of an Office package (hub.py office_package): at most 5,000 signatures of an entry of the
+    /// central directory ("PK\x01\x02", zip_entries), a ZIP that opens, with at most 5,000 names, which hold
+    /// "[Content_Types].xml" and the type's main part. Nothing is unpacked. Each fault of the ZIP is no package: such a
+    /// file (a plain ZIP named .docx, an .xlsb named .xlsx, a cut download) goes in the app's ZIP, as the hub would
+    /// refuse it as its type.</summary>
+    public static bool IsOfficePackage(string mime, byte[] bytes)
+    {
+        ReadOnlySpan<byte> rest = bytes;
+        var entries = 0;
+        for (var at = rest.IndexOf(EntrySignature); at >= 0; at = rest.IndexOf(EntrySignature))
+        {
+            if (++entries > 5000) return false;
+            rest = rest[(at + EntrySignature.Length)..];
+        }
+        try
+        {
+            using var zip = new System.IO.Compression.ZipArchive(new System.IO.MemoryStream(bytes, writable: false),
+                                                                 System.IO.Compression.ZipArchiveMode.Read);
+            var names = zip.Entries.Select(e => e.FullName).ToList();
+            return names.Count <= 5000 && names.Contains("[Content_Types].xml") && names.Contains(OfficeMain[mime]);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The first bytes of a PNG, a JPEG, a ZIP and an empty ZIP (hub.py ATTACH_TYPES).</summary>
+    private static readonly byte[] PngStart = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        JpegStart = [0xFF, 0xD8, 0xFF], ZipStart = [0x50, 0x4B, 0x03, 0x04], EmptyZipStart = [0x50, 0x4B, 0x05, 0x06],
+        EntrySignature = [0x50, 0x4B, 0x01, 0x02];
+
+    /// <summary>The date of the ZIP's entry: 1 January 2026, 00:00:00, the date of every app's ZIP of one file (the
+    /// apps' vector group app/vectors/app-zips.json, "time"), so that one file gives one ZIP. A date of the clock is not
+    /// taken: it would give each ZIP other bytes. The date is the same in every time zone: .NET writes the entry's DOS
+    /// date and time from <c>LastWriteTime.DateTime</c>, the clock fields of the value in its own offset, and never
+    /// converts them to the PC's zone; this value has the offset zero, so its fields are 2026-01-01 00:00:00 on each PC.
+    /// A value converted to the local time (<c>ToLocalTime()</c>) would have the fields of the PC's zone.</summary>
+    private static readonly DateTimeOffset ZipDate = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    /// <summary>A ZIP with one entry, deflated: the file under its own name (no path part: a slash or a backslash
+    /// becomes "_", a control character goes, an empty name is "file"), dated 1 January 2026 (<see cref="ZipDate"/>),
+    /// laid out as owner API 1.399's canonical ZIP: the local header at the start, with the directory's method, flags,
+    /// CRC-32, sizes and name (the stream is seekable, so .NET writes the CRC-32 and the sizes back into the local header
+    /// and sets no data descriptor), the deflate stream up to the directory, one end record with no comment at the end,
+    /// and no Zip64 field under 4 GB. The ZIP stops at <see cref="SizeLimit"/>, the most that the hub takes in one
+    /// upload: past it, an <see cref="AttachmentException"/> (too large).</summary>
+    public static byte[] Zipped(string name, byte[] bytes)
+    {
+        var entryName = new string(name.Where(c => !char.IsControl(c)).Select(c => c is '/' or '\\' ? '_' : c).ToArray()).Trim();
+        using var output = new LimitedStream(SizeLimit);
+        try
+        {
+            using (var zip = new System.IO.Compression.ZipArchive(output, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var entry = zip.CreateEntry(entryName.Length == 0 ? "file" : entryName, System.IO.Compression.CompressionLevel.Optimal);
+                entry.LastWriteTime = ZipDate;
+                using var into = entry.Open();
+                into.Write(bytes);
+            }
+        }
+        catch (Exception) when (output.Over)
+        {
+            throw new AttachmentException(AttachmentException.Problem.TooLarge);
+        }
+        return output.ToArray();
+    }
+
+    /// <summary>A stream in memory that takes at most its limit, and throws an <see cref="System.IO.IOException"/> at a
+    /// write past it. Each write checks, then goes to MemoryStream's own write of its kind: MemoryStream's write of a
+    /// span gives a stream of another class to Stream's, which writes through the write of an array, so a write that
+    /// gave one kind to the other would never end.</summary>
+    private sealed class LimitedStream(long limit) : System.IO.MemoryStream
+    {
+        public bool Over { get; private set; }
+
+        private void Check(long count)
+        {
+            if (Position + count <= limit) return;
+            Over = true;
+            throw new System.IO.IOException("past the limit of a file");
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Check(count);
+            base.Write(buffer, offset, count);
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            Check(buffer.Length);
+            base.Write(buffer);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            Check(1);
+            base.WriteByte(value);
         }
     }
 
     /// <summary>The type that the hub takes for a file name, or null.</summary>
-    public static string? MimeFor(string name)
+    public static string? MimeFor(string name, bool office = false)
     {
         var ext = System.IO.Path.GetExtension(name).TrimStart('.').ToLowerInvariant();
         if (ext == "jpeg") return "image/jpeg";
         if (ext == "markdown") return "text/markdown";
         foreach (var (mime, known) in Types) if (known == ext) return mime;
+        if (office) foreach (var (mime, known) in OfficeTypes) if (known == ext) return mime;
         return null;
     }
 
     /// <summary>A name that travels in a header: ASCII letters, digits, . _ - and spaces, never a path, with the
-    /// extension of its type (the hub's own rule, step by step).</summary>
-    public static string SafeName(string name, string mime)
+    /// extension of its type (the hub's own rule, step by step). With <paramref name="textFiles"/> (a hub with
+    /// <see cref="TextFilesFeature"/>, hub.py attachment_name): a text file keeps its own name, of any ending or of none
+    /// (<c>check.py</c>, <c>Makefile</c>), and takes its type's extension only when it has no name; a name over 80
+    /// characters loses the end of its stem and keeps its extension (hub.py attachment_cut).</summary>
+    public static string SafeName(string name, string mime, bool textFiles = false)
     {
         var keep = new System.Text.StringBuilder();
         foreach (var c in name)
@@ -634,10 +855,29 @@ public sealed record MessageAttachment(long Id, string Name, string Mime, long S
         var lead = 0;
         while (lead < cleaned.Length && cleaned[lead] is '.' or '-') lead++;
         if (lead > 0) cleaned = "_" + cleaned[lead..];
-        if (cleaned.Length > 80) cleaned = cleaned[..80];
-        var ext = "." + (Types.TryGetValue(mime, out var known) ? known : "bin");
+        if (textFiles)
+        {
+            cleaned = Cut(cleaned);
+            if (TextTypes.Contains(mime)) return cleaned.Length == 0 ? "file." + Types[mime] : cleaned;
+        }
+        else if (cleaned.Length > 80) cleaned = cleaned[..80];
+        var ext = "." + (Types.TryGetValue(mime, out var known) || OfficeTypes.TryGetValue(mime, out known) ? known : "bin");
         return cleaned.ToLowerInvariant().EndsWith(ext, StringComparison.Ordinal) ? cleaned
             : (cleaned.Length == 0 ? "file" : cleaned) + ext;
+    }
+
+    /// <summary>A safe name of at most 80 characters, as the hub cuts one (hub.py attachment_cut): a longer one loses the
+    /// end of its stem and keeps its extension (1 to 20 letters, digits, _ or -); a name with no such extension is cut
+    /// at 80, without the spaces at its end.</summary>
+    private static string Cut(string safe)
+    {
+        if (safe.Length <= 80) return safe;
+        var dot = safe.LastIndexOf('.');
+        var ext = dot < 0 ? "" : safe[(dot + 1)..];
+        if (dot < 0 || safe[..dot].Trim().Length == 0 || ext.Length is 0 or > 20
+            || !ext.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+            return safe[..80].TrimEnd(' ');
+        return safe[..dot][..(80 - ext.Length - 1)].TrimEnd(' ') + "." + ext;
     }
 
     /// <summary>The size in the owner's words: "512 B", "40 KB", "2.5 MB".</summary>

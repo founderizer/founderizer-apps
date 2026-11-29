@@ -106,7 +106,9 @@ public sealed class ChatFileCopyTests
     /// <summary>Only an inert kind starts in its own app, by the extension of the name that Windows writes and never by
     /// the hub's mime; each other kind, a ZIP included, is shown selected in File Explorer and never started. The bugs
     /// that this catches: a kind judged by its mime (a <c>text/plain</c> file named <c>x.js</c> or <c>x.ps1</c> is a
-    /// script to Windows), a ZIP on the list, and the kind of the first extension (<c>x.pdf.exe</c>).</summary>
+    /// script to Windows), a ZIP on the list, the kind of the first extension (<c>x.pdf.exe</c>), and <c>.py</c> on the
+    /// list (the owner's own <c>check.py</c>, which a hub with <c>text_files</c> keeps under its name, runs where Python
+    /// is; an agent's <c>fix.bat.txt</c> opens as text).</summary>
     [TestMethod]
     public void OnlyAnInertKindStartsInItsApp()
     {
@@ -118,9 +120,12 @@ public sealed class ChatFileCopyTests
             ("x.zip", "application/zip"),
             ("x.hta", "text/plain"), ("x.csv", "text/csv"), ("x.md", "text/markdown"), ("x.svg", "image/svg+xml"),
             ("x", "text/plain"),
+            // A text file of the owner's own under its own name (owner API 1.361), which a hub serves as
+            // application/octet-stream or text/plain: his check.py runs where Python is, so it shows in Explorer.
+            ("check.py", "application/octet-stream"), ("check.py", "text/plain"),
         };
         var opens = new[] { ("x.pdf", "application/pdf"), ("x.png", "image/png"), ("x.txt", "text/plain"), ("X.JPG", "image/jpeg"),
-                            ("x.json", "application/json") };
+                            ("x.json", "application/json"), ("fix.bat.txt", "text/plain") };
         long id = 100;
         foreach (var (name, mime) in never.Concat(opens))
         {

@@ -164,6 +164,10 @@ public sealed record StagedFile
     public MessageAttachment? File { get; init; }
     /// <summary>Why its last upload did not work, in the owner's words.</summary>
     public string? Failure { get; init; }
+    /// <summary>The app made this ZIP itself (<see cref="MessageAttachment.ToSend"/>'s ZIP of a file that passes no check
+    /// of the hub's, owner API 1.399): it goes up only to a hub that names `zip_files`, at its first upload and at each
+    /// one after it (<see cref="OwnerStore.UploadAsync"/>), as the hub of the moment can change while it waits.</summary>
+    public bool AppZip { get; init; }
 
     /// <summary>The hub's id of it, or null while it waits on this PC.</summary>
     public long? Id => File?.Id;

@@ -115,12 +115,13 @@ public static class HubDecode
         return receipt;
     }
 
-    /// <summary>The answer of POST /ui/attachments: the file as the hub keeps it, which must be one an app may ask for.</summary>
-    public static MessageAttachment Attachment(ReadOnlySpan<byte> data)
+    /// <summary>The answer of POST /ui/attachments: the file as the hub keeps it, which must be one an app may ask for
+    /// on this hub (<see cref="MessageAttachment.IsValidOn"/>).</summary>
+    public static MessageAttachment Attachment(ReadOnlySpan<byte> data, bool textFiles = false)
     {
         const string read = "POST /ui/attachments";
         var file = Parse(data, ReceiptLimit, CoreJson.Default.MessageAttachment, read);
-        if (!file.IsValid) throw new AttachmentException(AttachmentException.Problem.Metadata);
+        if (!file.IsValidOn(textFiles)) throw new AttachmentException(AttachmentException.Problem.Metadata);
         return file;
     }
 

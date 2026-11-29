@@ -327,9 +327,20 @@ public sealed class StoreTests
     {
         await using var store = await Store();
         var bytes = "a note"u8.ToArray();
+        // A hub before the feature text_files (owner API 1.361) keeps the rule of before: a name of no type of the
+        // table does not go, also when its bytes are text.
         Assert.AreEqual("This hub takes images, PDF, ZIP, text, Markdown, CSV and JSON.",
                         await store.AddFileAsync("agent:manager", "tool.exe", bytes));
+        Assert.AreEqual("This hub takes images, PDF, ZIP, text, Markdown, CSV and JSON.",
+                        await store.AddFileAsync("agent:manager", "check.py", "print(1)\n"u8.ToArray(), "text/x-python"));
         Assert.IsNull(await store.AddFileAsync("agent:manager", "note.txt", bytes));
+        // And its answer must name the type that went (a hub with text_files names the file's own).
+        var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+        hub.Gate = seen => seen.Method == "POST" && seen.Target.StartsWith("/ui/attachments", StringComparison.Ordinal)
+            ? LoopbackHub.Json(200, $$"""{"id":8,"name":"other.txt","mime":"text/markdown","size":{{bytes.Length}},"sha256":"{{hash}}","created":1.0}""")
+            : null;
+        Assert.AreEqual("The file that came back is not the file that the hub named.", await store.AddFileAsync("need:2", "other.txt", bytes));
+        hub.Gate = null;
         var staged = store.State.Staged["agent:manager"].Single();
         Assert.AreEqual("note.txt", staged.File!.Name);
         CollectionAssert.AreEqual(bytes, await store.FileAsync(staged.File));
