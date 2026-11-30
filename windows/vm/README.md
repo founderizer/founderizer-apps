@@ -53,7 +53,7 @@ In this folder:
 | `tailnet/find-hub.cs` | the library's own search for the hub on the owner's private network, run in the VM |
 | `update_channel.py` | the test channel of the update on the Mac: manifests that a test key signed, and the builds' zips, over HTTPS on 127.0.0.1 |
 | `../release/build-release.ps1` | the build of a release: the zip and the setup of each kind of PC (`../release/README.md`) |
-| `release-proofs/` | the release's proofs in the VM: the install's state (`state.ps1`), and the zips whose file has another signer or none (`make-refusals.ps1`) |
+| `release-proofs/` | the release's proofs in the VM: the install's state (`state.ps1`), and the zips whose file has another signer or none (`make-refusals.ps1`); the cases of the tester setup on a Windows lane, with a key of their run (`tester-cases.py` and `tester-cases.ps1`; `../release/README.md`, "The two kinds") |
 | `cloud/` | the x64 build machines at Azure, one for each builder lane, with `vm.sh`'s verbs over SSH (`cloud/README.md`); `vm.sh` reaches one with `FZ_VM_HOST` |
 | `proof-a/` | the rig of step 2's proof A: the clean PC beside the build VM, the setup with the welcome page, the window watcher, the hidden prompt, the read of the hub's team and its reference, the servers of run 2 (see "Proof A: the rig") |
 
@@ -344,8 +344,11 @@ A proofs' build started on the manager's page with `-openPage agent.juno` and `F
 `FOUNDERIZER_SETUP_READINGS`) shows the sign-in of a manager that its provider signed out in place of its chat, with the
 pane, over the same four files: the states `signedout` (its provider's page, with its own provider's card),
 `signedout-claude` and `signedout-codex` (the two sign-ins), `signedout-signing` (the code on its way) and `signedin`
-(the end: the chat's place) of `setup_states.py`. The store has no hub there, so the pane has no agent's row. On a cloud
-lane (`cloud/README.md`), with the build of `cloud.sh <lane> build --proofs`:
+(the end: the chat's place) of `setup_states.py`. The states `iris-*` are the setup of an agent that is not active
+(piece U5c), with `-openPage agent.iris`: its install, its sign-in, "Setting up Iris", "Activate Iris" over a check that
+did not pass (`iris-check-a`, then `iris-check-b`'s `machines.json` in the same start), a deactivated Iris that is
+signed out, and Iris active. The store has no hub there, so the pane has no agent's row. On a cloud lane
+(`cloud/README.md`), with the build of `cloud.sh <lane> build --proofs`:
 
 ```
 app/windows/vm/cloud/cloud.sh 1 desktop '$env:FOUNDERIZER_SIGNIN_READINGS = "C:\fz\u6a\readings"; Start-Process explorer.exe -ArgumentList C:\fz\out\x64-proofs\Founderizer.App.exe'

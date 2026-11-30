@@ -879,6 +879,21 @@ struct OwnerSaveBotTokenTests {
                 == .result(.object(["account": .string("discord-example"), "set": .bool(true), "replaced": .bool(true)])))
     }
 
+    /// Owner API 1.395: the first token that a tool saves is unconfirmed, and the answer says in words that the owner
+    /// confirms it (the bot's card, Change token, the token, Save) before codes and invites use it. Bug: the session tells the owner that the bot
+    /// is ready for a link code, and the owner's code goes to a bot that a stranger may hold.
+    @Test func anUnconfirmedBotIsSaidInTheAnswer() async {
+        let app = StandInDesk()
+        app.receipt = .init(set: true, replaced: false, confirmed: false)
+        #expect(await app.answer(save, exampleToken)
+                == .result(.object(["account": .string("discord-example"), "set": .bool(true), "replaced": .bool(false),
+                                    "confirmed": .bool(false), "note": .string(SaveBotToken.unconfirmed)])))
+        app.receipt = .init(set: true, replaced: false, confirmed: true)
+        #expect(await app.answer(save, exampleToken)
+                == .result(.object(["account": .string("discord-example"), "set": .bool(true), "replaced": .bool(false),
+                                    "confirmed": .bool(true)])))
+    }
+
     /// A Telegram bot takes a token of Telegram's form, from a file and from the clipboard, and each app's token goes
     /// only to a bot of that app, as the hub's own check says (CHAT-APPS.md 19.1).
     @Test func aTelegramBotTakesATelegramTokenAndNoOther() async {

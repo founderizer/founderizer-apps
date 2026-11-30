@@ -96,6 +96,7 @@ public static partial class CrashReports
     /// a failure is one line of the log.</summary>
     public static void Exclude(string who, IWerExclusions wer, string? exe, InstallFolder folder)
     {
+        AddedByThisStart = null;
         var name = Path.GetFileName(exe ?? "");
         if (name.Length == 0)
         {
@@ -159,6 +160,7 @@ public static partial class CrashReports
             return;
         }
         if (before) return;
+        AddedByThisStart = name;
         try
         {
             var kept = Recorded(folder);
@@ -171,6 +173,47 @@ public static partial class CrashReports
             folder.Log(who, $"{name} is out of Windows Error Reporting's reports for this user, but the record of it for the " +
                             $"removal was not written ({e.GetType().Name}): the removal leaves its value");
         }
+    }
+
+    /// <summary>The name whose value this process's start set (it was not there before), or null: only a setup that
+    /// refuses gives it back (<see cref="TakeBack"/>).</summary>
+    public static string? AddedByThisStart { get; private set; }
+
+    /// <summary>**A setup that installs nothing takes back the value that its own start set** (T1, the Windows
+    /// coordinator's readers, 30 November 2026): no install, and so no removal, would ever take it away. Only that one
+    /// value goes, and its line of the record; a value that was there before the start stays, whoever set it. Nothing here
+    /// throws: a failure is one line of the log.</summary>
+    public static void TakeBack(string who, IWerExclusions wer, InstallFolder folder)
+    {
+        if (AddedByThisStart is not { } name) return;
+        AddedByThisStart = null;
+        try
+        {
+            var result = wer.Remove(name);
+            if (result != 0)
+            {
+                folder.Log(who, $"Windows Error Reporting did not take back {name} (0x{result.ToString("X8", CultureInfo.InvariantCulture)}): " +
+                                "its value of this user stays");
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            folder.Log(who, $"Windows Error Reporting did not take back {name} ({e.GetType().Name}): its value of this user stays");
+            return;
+        }
+        try
+        {
+            var path = Path.Combine(folder.Root, RecordName);
+            var kept = Recorded(folder).Where(n => !n.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (kept.Count > 0) InstallFolder.WriteBytes(path, Encoding.UTF8.GetBytes(string.Concat(kept.Select(n => n + "\n"))));
+            else if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+        folder.Log(who, $"this setup installed nothing, so {name} is in Windows Error Reporting's reports for this user again, as " +
+                        "before its start");
     }
 
     /// <summary>**The removal's part** (the launcher's <c>--uninstall</c>): the value of each name of the record (the

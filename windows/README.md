@@ -849,9 +849,8 @@ FleetCore's own code writes (`Tests/FleetCoreTests/SetupWordsVectorsTests.swift`
   elsewhere before the PC's first send, the PC sends the older spelling, at most 3 times.
 - **The setup of an agent that is not the manager of a new fleet** (piece L4b): `ManagerSetup.ForAgent(settings, hub, db,
   agent)`, with the same loop, presses and pages, for an agent that the hub shows in setup (a team card added it, and the
-  hub's job installs it on its server) or signed out. **No window makes it yet** for an agent in setup: the window of
-  piece U5c will, for an agent whose reading says so (`AgentSetupFlow.Shows(SetupAgent.Of(row, null, null), features)` is
-  true for one that is not active). The window draws `ManagerSetup.ForSignIn`, its form for an active agent that its
+  hub's job installs it on its server) or signed out. The window draws it in place of the chat of an agent that is not
+  active (piece U5c, below), and `ManagerSetup.ForSignIn`, its form without Activate, for an active agent that its
   provider signed out (piece U6a, below). `View.TakesChat` says
   that its pages take the place of its chat; it never fills the window (`Shows` is false), it has no steps on Back's line,
   it keeps no mark and leaves the manager's mark as it is, and `View.Ended` comes when its chat takes the place of its
@@ -1136,8 +1135,8 @@ How the window draws the library's first run, for the window pieces after it (U2
   <provider>" until a reading shows it signed in (the Mac's end: there is no page "Signed in"); then its chat. No machine
   check, no activation, no command that places the agent or changes its provider: a reading that shows it not active, or
   on no server, ends the sign-in, and a press then sends nothing. No sign-in starts before the owner's press on the card.
-  `MainWindow.SetupOf` gives the manager's first setup first, else `StoreSource.SignInOf`; the window fills only for the
-  first setup. What opens it:
+  `MainWindow.SetupOf` gives the manager's first setup first, else `StoreSource.AgentSetupOf`; the window fills only for
+  the first setup. What opens it:
   - **The manager**: `manager_warning` of kind `signed_out` in a current reading of the owner's store
     (`StoreState.IsFresh`: the reading that the store kept from an earlier start does not open it); each other kind keeps
     the chat. No read of its own. The sign-in's end keeps the warning's episode (its `since`): the hub ends the warning a
@@ -1162,11 +1161,33 @@ How the window draws the library's first run, for the window pieces after it (U2
     page loaded, and the store's wait keeps its reading current behind). Each visit of the page starts from its own read,
     as the Mac's `readingsCurrent`: nothing for a second, then "Setting up <Agent>", and a press on its card goes only
     after that read.
-  - Not here: the sign-in from an agent's Settings (the Mac's `SignInWizard`, `MachineSignInSection`, wave C), the setup
-    of an agent that is not active (U5c), and a band "The manager is not signed in" (the PC has none: its panel's line
-    `The manager needs attention: ...` is in the chat's panel, which the page replaces).
-- **A proofs' build** with `FOUNDERIZER_SIGNIN_READINGS=<folder>` shows the sign-in of U6a in place of the chat of the
-  manager `juno` over the files of that folder, as below (`SetupStandIn.CreateSignIn`), and no first setup.
+  - Not here: the sign-in from an agent's Settings (the Mac's `SignInWizard`, `MachineSignInSection`, wave C), and a band
+    "The manager is not signed in" (the PC has none: its panel's line `The manager needs attention: ...` is in the chat's
+    panel, which the page replaces).
+- **The setup of an agent that is not active (piece U5c, the same `AgentSignIn`)**: an agent whose current reading says
+  `active` false (a team card added it, or the owner deactivated it) shows L4b's whole setup in place of its chat, with
+  the pane (`ManagerSetup.ForAgent`): its install, its sign-in after the owner's press on its provider's card, then the
+  machine's check and the activation by themselves, under "Setting up <Agent>", or "Activate <Agent>" with one orange line
+  over Try again, which runs both again (`ManagerSetup.PressAsync`, by the button's id); then its chat. The Mac's rule,
+  which the Windows coordinator confirmed on 29 November 2026: "An agent that ran before, signed out or deactivated,
+  keeps its setup in its own page: active is false for a new agent and for a deactivated one alike"
+  (`AgentSetupFlow.swift`), so a deactivated agent whose machine is signed in is activated again by itself when its page
+  shows, as on the Mac. The daily reading of `GET /ui/mobile` says `active`, so this case makes no read of its own. The
+  same rules as U6a's: the owner's computer only, a current reading, the window in front, the four features, a provider
+  that signs in; each visit starts from its own read; once it shows, it stays until its own reading ends it, and an
+  ended setup does not open again. Its commands (the check, the activation, and the first setup's command that places the
+  manager) go by themselves only while the owner's store can send a write (`ManagerSetupSettings.CanWrite`, the Mac's
+  `guard store.canWrite` of `follow`), and Try again shows only then; the store reads the whole hub again at each turn
+  only for an agent that signs in again or gets its first server (the Mac's `signingInAgain || placing`). A gap:
+  `GET /ui/mobile` has no `chat_ready`, so after the activation the chat comes at once, where the Mac shows "Setting up
+  <Agent>" (`ChatSettingUp`) until the agent's chat window runs. Known, and left as it is (the readers of U5c): a new
+  visit resets the page's asks under the setup's lock and not under its turn of reads and presses, and a press of Try
+  again carries no mark of its visit, so a press that meets a new visit can send a second activation, which the hub
+  takes as the same (an active agent's activation changes nothing).
+- **A proofs' build** with `FOUNDERIZER_SIGNIN_READINGS=<folder>` shows the setup of U6a or U5c in place of the chat of
+  the stand-in's agent over the files of that folder, as below (`SetupStandIn.CreateSignIn`), and no first setup:
+  `fleet.json` names the agent (`agent`, `role`; the manager `juno` by default), and with `active` false its whole setup
+  shows, else its sign-in.
 - **A proofs' build** with `FOUNDERIZER_SETUP_READINGS=<folder>` gives the manager's setup the readings of that folder in
   place of the hub's owner routes, and with `FOUNDERIZER_SETUP_SAMPLE=checks|approve` the first run's page shows that state
   of the hub's install (`Fleet/SetupStandIn.cs`; `vm/README.md`, "The manager's setup against a stand-in").

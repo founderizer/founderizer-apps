@@ -565,6 +565,9 @@ public struct TokenReceipt: Decodable, Sendable {
     public let id: String?
     public let set: Bool?
     public let replaced: Bool?
+    /// Owner API 1.395: whether owner codes and invites may use the bot now (a token that the owner's own hand saved);
+    /// nil from an older hub.
+    public let confirmed: Bool?
 }
 
 /// `GET /ui/agent-messages`: one message between two agents (`message_agent`). The owner reads them; only agents
@@ -865,10 +868,14 @@ public final class ChatAppsClient: Sendable {
         return snapshot
     }
 
-    /// The link state of one WhatsApp number and its current QR text.
-    public func link(hub: URL, database: String, account: String) async throws -> ChatLinkReading {
+    /// The link state of one WhatsApp number and its current QR text. The QR links the phone that scans it to the
+    /// fleet's number, so the hub gives it only to the owner's own hand (owner API 1.395): this read sends the app's own
+    /// label (`client`), as its writes do. A hub from before that version reads it as before. Its own name, so that
+    /// no call of the link's write (`link(hub:database:client:account:unlink:)`, the same labels) can read as it.
+    public func linkState(hub: URL, database: String, client: String, account: String) async throws -> ChatLinkReading {
         guard ChatApps.isAccountID(account) else { throw HubError.invalidResponse }
-        return try JSONDecoder().decode(ChatLinkReading.self, from: await get("ui/chat-apps/\(account)/link", hub: hub, database: database))
+        return try JSONDecoder().decode(ChatLinkReading.self, from: await get("ui/chat-apps/\(account)/link", hub: hub,
+                                                                              database: database, client: client))
     }
 
     /// One account in team.json; nil removes it.
@@ -904,10 +911,15 @@ public final class ChatAppsClient: Sendable {
 
     /// Sends a Discord or Telegram bot's token to the hub, once and directly: the hub writes the bot's token file. nil
     /// removes the file. A send without an answer can have arrived; the caller asks the owner to paste the token again.
-    public func saveToken(hub: URL, database: String, client: String, account: String, token: BotToken?) async throws -> TokenReceipt {
+    /// `session`: the AI session whose save the app relays (owner API 1.395), sent as `X-Fleet-Session`; nil for the
+    /// owner's own Save. `fromCard`: the owner's own Save on the bot's token page, which alone confirms the token on
+    /// the hub (`X-Fleet-From-Card: 1`, owner API 1.395); never for a relayed save.
+    public func saveToken(hub: URL, database: String, client: String, account: String, token: BotToken?,
+                          session: String? = nil, fromCard: Bool = false) async throws -> TokenReceipt {
         let requestID = UUID().uuidString.lowercased()
         let receipt = try JSONDecoder().decode(TokenReceipt.self, from: await post(.token(account: account, token: token), requestID: requestID,
-                                                                                  hub: hub, database: database, client: client))
+                                                                                  hub: hub, database: database, client: client,
+                                                                                  session: session, fromCard: fromCard))
         guard receipt.ok, receipt.request_id.lowercased() == requestID, receipt.client == client, receipt.id.map({ $0 == account }) != false,
               receipt.set.map({ $0 == (token != nil) }) != false
         else { throw HubError.invalidResponse }
@@ -967,21 +979,27 @@ public final class ChatAppsClient: Sendable {
         return receipt
     }
 
-    private func post(_ command: Command, requestID: String, hub: URL, database: String, client: String) async throws -> Data {
+    private func post(_ command: Command, requestID: String, hub: URL, database: String, client: String,
+                      session: String? = nil, fromCard: Bool = false) async throws -> Data {
         guard let route = command.route else { throw HubError.invalidResponse }
         var request = URLRequest(url: hub.appendingPathComponent(route))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(client, forHTTPHeaderField: "X-Fleet-Client")
+        if let session { request.setValue(session, forHTTPHeaderField: "X-Fleet-Session") }
+        if fromCard { request.setValue("1", forHTTPHeaderField: "X-Fleet-From-Card") }
         request.httpBody = try command.body(requestID: requestID, database: database)
         return try await perform(request)
     }
 
-    private func get(_ route: String, hub: URL, database: String, query: [URLQueryItem] = []) async throws -> Data {
+    /// One read. `client`: the app's own label, for a read that the hub gives only to the owner's own hand (the QR).
+    private func get(_ route: String, hub: URL, database: String, query: [URLQueryItem] = [],
+                     client: String? = nil) async throws -> Data {
         var parts = URLComponents(url: hub.appendingPathComponent(route), resolvingAgainstBaseURL: false)!
         parts.queryItems = [.init(name: "db", value: database)] + query
         var request = URLRequest(url: parts.url!)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let client { request.setValue(client, forHTTPHeaderField: "X-Fleet-Client") }
         return try await perform(request)
     }
 

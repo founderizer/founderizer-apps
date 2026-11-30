@@ -45,24 +45,30 @@ struct RefusalWordsVectorsTests {
     /// Update press while a copy of the fleet is on its way, 22 November 2026) waits for its Spanish too.
     /// `knowledge_key` (a write of the owner's knowledge files that holds what looks like a key and that the owner did
     /// not keep, owner API 1.335) waits for its Spanish; the knowledge page reads the code (`KnowledgePage.reason`).
-    /// `owner_code_from_tool` (an owner link code that an AI session or a program asked for, owner API 1.400) waits
-    /// for its Spanish; the Mac app makes that code with the owner's own hand, so it does not meet the refusal.
+    /// The seven of a bind from a hand that is not the owner's own (`handle_from_tool`, `invite_from_tool`,
+    /// `role_from_tool`, `unblock_from_tool`, `chat_account_from_tool`, `token_from_tool`, `whatsapp_from_tool`: owner
+    /// API 1.395) wait for their Spanish; this app binds with the owner's own hand, so it does not meet them. So does
+    /// `bot_not_confirmed` (an owner code or an invite while no bot that the owner saved takes it, owner API 1.395),
+    /// `token_seen` (the owner's Save of a token that a tool saw, owner API 1.395), and `owner_code_from_tool` (an owner
+    /// link code that an AI session or a program asked for, owner API 1.400): the Mac app makes that code with the
+    /// owner's own hand, so it does not meet the refusal.
     /// `people_most`, `handle_owner` and `handle_taken` (a new person at the fleet's most people, and a handle that the
     /// owner or another person has: the English of before, with a code for the join wire's let-in, 28 November 2026)
     /// wait for their Spanish.
     /// `steps_newest_app` (the press of an app that shows no steps, of an option that goes on to the next question of
     /// a card with steps, owner API 1.404) waits for its Spanish; an app that draws steps sends the whole press.
-    private static let waiting: Set<String> = ["about_unreadable", "card_words_from_tool", "copy_no_room",
-                                               "copy_over_format", "handle_owner", "handle_taken", "join_file",
-                                               "join_no_code", "join_two",
-                                               "knowledge_key", "knowledge_unread", "link_active", "link_channel",
-                                               "link_file", "link_from_tool", "link_key", "link_most", "link_no_agent",
+    private static let waiting: Set<String> = ["about_unreadable", "bot_not_confirmed", "card_words_from_tool",
+                                               "chat_account_from_tool", "copy_no_room", "copy_over_format",
+                                               "handle_from_tool", "handle_owner", "handle_taken", "invite_from_tool",
+                                               "join_file", "join_no_code", "join_two", "knowledge_key",
+                                               "knowledge_unread", "link_active", "link_channel", "link_file",
+                                               "link_from_tool", "link_key", "link_most", "link_no_agent",
                                                "owner_code_from_tool", "people_most", "profile_unread",
-                                               "restore_no_room",
-                                               "role_no_set", "role_sets_contacts_off", "secret_app_setting",
-                                               "secret_value_asked",
+                                               "restore_no_room", "role_from_tool", "role_no_set",
+                                               "role_sets_contacts_off", "secret_app_setting", "secret_value_asked",
                                                "signature_unchecked", "steps_newest_app", "teams_off",
-                                               "teams_part_missing", "update_waits_for_copy"]
+                                               "teams_part_missing", "token_from_tool", "token_seen",
+                                               "unblock_from_tool", "update_waits_for_copy", "whatsapp_from_tool"]
 
     /// The codes that have a case: every code of the hub's table that is not waiting.
     private static func known(_ table: RefusalVectors.Table) -> [String] {

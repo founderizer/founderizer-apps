@@ -229,14 +229,22 @@ public enum SaveBotToken {
             copied the bot's token (in Discord's Developer Portal, or from Telegram's BotFather) and said so; never \
             read the clipboard yourself. When macOS asks whether Founderizer may access the \
             pasteboard, the owner presses Allow Paste. After a clipboard save the app clears the clipboard when \
-            nothing else changed it since the read, and the answer's clipboard says cleared or kept. replace true is \
-            needed only when the bot is connected now: then the hub holds a token that works, and \
-            a save replaces it. In every other state a save replaces what is there, and replaced says so; the state \
-            is the bridge's last report and can be late. delete true removes the bot's token from the hub and takes \
-            no from, no path and no replace. The app checks that the bytes have the form of a bot token of the \
-            account's app. It answers account, set (whether the hub holds a token for the bot now) and replaced \
-            (whether one was there \
-            before, or null when the hub does not say), and never the token, its length or a fingerprint of it.
+            nothing else changed it since the read, and the answer's clipboard says cleared or kept. The hub takes \
+            from this tool only the first token of a new account, one that never held a token and never took a \
+            message (owner API 1.395): a token that is there, connected or not, it keeps, and it answers 409 \
+            token_from_tool to a replace and to a delete, which are the owner's own, with Change token or Remove bot \
+            on the bot's card in the app. The same token again is no change. A bot is connected when the bridge's \
+            last report says so, and that can be late; replace true is for a connected bot, and the hub refuses it \
+            all the same. delete true removes the bot's token from the hub and takes no from, no path and no \
+            replace. The first token that this tool saves is unconfirmed: the bot carries the agent's messages, but \
+            no owner link code and no person's invite goes to it until the owner resets the token and saves the new \
+            one in the app (update Founderizer, then the bot's card, Change token, paste the new token, Save); the \
+            owner's Save of the token that you saved confirms nothing. confirmed says which, and note gives the \
+            owner's steps, which you tell the owner in the chat. The app checks that the bytes have the form \
+            of a bot token of the account's app. It answers account, set (whether the hub holds a token for the bot \
+            now), replaced (whether one was there before, or null when the hub does not say), confirmed (left out \
+            by an older hub) and, while the bot is unconfirmed, note, and never the token, its length or a fingerprint \
+            of it.
             """,
         inputSchema: .object([
             "type": .string("object"),
@@ -320,22 +328,24 @@ public enum SaveBotToken {
     static let accountsUnread = "The Founderizer app could not read the fleet's chat accounts from the hub. Call "
         + "save_bot_token again in a moment. Nothing was sent."
     static let connected = "The bot is connected now, so the hub holds a token that works: a save replaces it, and the "
-        + "old token is then nowhere. Call save_bot_token again with replace true when the owner wants the new token. "
-        + "Nothing was sent."
+        + "old token is then nowhere. Only the owner replaces it, with Change token on the bot's card in the "
+        + "Founderizer app: the hub refuses a replace from this tool. Nothing was sent."
     /// The app's words when the hub's outcome is not known: no answer, an answer that it could not read, or a fault of
     /// the hub (a status of 500 or more, after which the hub can have written the file).
     static let notKnown = "Whether the hub took this call is not known. Call save_bot_token again in the same way: the "
-        + "same save or delete again does no harm. If that call answers that the bot is connected, this one arrived; "
-        + "with from clipboard the token is then still in the clipboard, so tell the owner to copy something else."
+        + "same token again is no change and does no harm. If that call answers that the bot is connected, or the hub "
+        + "refuses it with token_from_tool, this one arrived; with from clipboard the token is then still in the "
+        + "clipboard, so tell the owner to copy something else."
     /// The program's words when its request went out and no answer came back (the app did not answer within the bound,
     /// the link ended, or the answer could not be read): the app may have sent the token.
     public static let notKnownHere = "The Founderizer app did not answer in time, or the link ended, so whether the hub "
         + "took this call is not known. With from clipboard, macOS may be asking the owner now whether Founderizer may "
         + "access the pasteboard: ask the owner to press Allow Paste there. Then call save_bot_token again in the same "
-        + "way: the same save or delete again does no harm. If that call answers that the bot is connected, this one "
-        + "arrived; with from clipboard the token can still be in the clipboard, so tell the owner to copy something "
-        + "else. If that call finds no token in the clipboard, this one may have saved it and cleared the clipboard: "
-        + "read the bot's state with fleet_read(page=\"chat_apps\") before you ask the owner to copy the token again."
+        + "way: the same token again is no change and does no harm. If that call answers that the bot is connected, "
+        + "or the hub refuses it with token_from_tool, this one arrived; with from clipboard the token can still be "
+        + "in the clipboard, so tell the owner to copy something else. If that call finds no token in the clipboard, "
+        + "this one may have saved it and cleared the clipboard: read the bot's state with "
+        + "fleet_read(page=\"chat_apps\") before you ask the owner to copy the token again."
     static let hubRefusedPlain = "The hub refused this call. Nothing was saved."
 
     // ------------------------------------------------------------ the fields, on both sides
@@ -446,15 +456,26 @@ public enum SaveBotToken {
         }
     }
 
-    /// The hub's receipt of a save or a delete. `replaced` is nil when the hub does not say.
+    /// The hub's receipt of a save or a delete. `replaced` is nil when the hub does not say, and so is `confirmed`
+    /// (owner API 1.395: whether owner codes and invites may use the bot now).
     public struct Receipt: Equatable, Sendable {
         public let set: Bool
         public let replaced: Bool?
-        public init(set: Bool, replaced: Bool?) {
+        public let confirmed: Bool?
+        public init(set: Bool, replaced: Bool?, confirmed: Bool? = nil) {
             self.set = set
             self.replaced = replaced
+            self.confirmed = confirmed
         }
     }
+
+    /// **The words of a bot that this tool's save left unconfirmed** (owner API 1.395), in the answer's `note`.
+    public static let unconfirmed = "The bot works for its agent now, but it is a target of no owner link code and no "
+        + "person's invite until the owner saves a new token in Founderizer: nothing is broken while that waits. Tell "
+        + "the owner in the chat: reset the token in your own account (Discord: Developer Portal, your app, Bot, Reset "
+        + "Token; Telegram: @BotFather, /revoke for the bot, then its new token); then update Founderizer, open the "
+        + "bot's card in it, press Change token, paste the new token and press Save. The same token again does not do "
+        + "it: this session's save saw that token, so the new one is the proof, and the old one stops working."
 
     /// How a read or a send of the hub failed, as the app's client says it.
     public enum HubFailure: Error, Equatable, Sendable {
@@ -667,6 +688,9 @@ public enum SaveBotToken {
             let receipt = try await desk.save(place, read.account, token)
             var answer: [String: JSONValue] = ["account": .string(read.account), "set": .bool(receipt.set),
                                                "replaced": receipt.replaced.map(JSONValue.bool) ?? .null]
+            // owner API 1.395: only a hub that says it; an older hub's answer stays as it was
+            if let confirmed = receipt.confirmed { answer["confirmed"] = .bool(confirmed) }
+            if receipt.set, receipt.confirmed == false { answer["note"] = .string(unconfirmed) }
             if let readCount {
                 // Only a save that the hub's receipt confirms clears; `kept` otherwise. A caller that went away during
                 // the send gets no answer and calls again in the same way: for it the clipboard stays as it is.

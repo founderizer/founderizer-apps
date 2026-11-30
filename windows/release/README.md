@@ -84,6 +84,18 @@ build with no mark only when each of its `.exe` and `.dll` files carries the sig
 (the move to the signed build, by `Publisher.Refusal`). `Publisher.cs`, `BuildFiles.cs` and the signed kind's methods
 do not change.
 
+**The cases of the tester setup** (`../vm/release-proofs/tester-cases.py --lane <n>`, on a lane that its caller holds
+and synced). It makes an Ed25519 key pair of its run in a temporary folder, which no commit holds, and builds a tester
+build with `-p:FounderizerTesterKeyFile` (the public half in place of `tester-key.pub`; only this check sets it, and a
+variable of that name stops the build). Both guards must refuse that build: this script's check of the built bytes
+(`-Tester -Proofs -Reuse` over its stage) and `app/release-windows-tester.py`'s `check_constants` and `check_zip`. Then
+five setups must refuse (a held manifest; another kind of PC; a move manifest with a build that has no mark; a build
+with no mark; a `build.json` that names another build), each with its line in `update.log` and no build in `builds\`;
+the good setup installs, and the removal takes it away; and WER's values of this user for the app's own names are as
+before the first setup: a setup that installs nothing takes back the value that its own start set
+(`CrashReports.TakeBack`), the removal takes the recorded ones, and a value that was there before stays. The user's
+install folder and WER values of another run are kept before and put back after. At its end the key's two halves go.
+
 **The tests of the tester code run only in a tester build.** The compiler leaves the `TESTER` code out of every other
 build, so `TesterManifestTests` (`Founderizer.Core.Tests`) and `TesterMarkTests` (`Founderizer.Windows.Tests`) compile
 only with `-p:FounderizerTester=true`, and no run of `ship.py` runs a C# test. So a change of a file that has `TESTER`

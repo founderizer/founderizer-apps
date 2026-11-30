@@ -63,13 +63,16 @@ internal sealed class SetupStandIn : OwnerReads.ICalls
                                     Text(row, "joined") is { Length: > 0 } j ? j : null);
     }
 
-    /// <summary>The hub's reading as the owner's store would hold it: the manager alone, with the setup's features.</summary>
+    /// <summary>The hub's reading as the owner's store would hold it: one agent, with the setup's features. It is the manager
+    /// Juno, or for the setup of another agent (pieces U6a and U5c) the <c>agent</c>, <c>role</c> and <c>active</c> of
+    /// <c>fleet.json</c>.</summary>
     public MobileSnapshot Fleet()
     {
         var row = Row();
+        var inactive = row.ValueKind == JsonValueKind.Object && row.TryGetProperty("active", out var on) && on.ValueKind == JsonValueKind.False;
         return new MobileSnapshot(1, "db-1", DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            [new MobileAgent("juno", "manager", Text(row, "runtime") ?? "claude", 0, [], Title: Text(row, "title") ?? "Fleet Manager", Active: true,
-                             Alive: Text(row, "alive") ?? "")],
+            [new MobileAgent(Text(row, "agent") ?? "juno", Text(row, "role") ?? "manager", Text(row, "runtime") ?? "claude", 0, [],
+                             Title: Text(row, "title") ?? "Fleet Manager", Active: !inactive, Alive: Text(row, "alive") ?? "")],
             [], [], [], [], [], UiFeatures: Features(row) ?? ["servers", "machines", "machine_signin", "agent_setup", "manager_server"]);
     }
 

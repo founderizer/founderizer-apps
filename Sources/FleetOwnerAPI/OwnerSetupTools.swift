@@ -592,7 +592,8 @@ public final class SetupBoard {
             return .refused("\(request.tool) needs a value part after its request line, which founderizer-cli reads "
                             + "on this Mac with from. The app did nothing.")
         default:
-            return await entry.run(request.fields, value)
+            // the session of the request, for a write that the app relays to the hub (owner API 1.395)
+            return await OwnerChannel.$callerSession.withValue(request.session) { await entry.run(request.fields, value) }
         }
     }
 
@@ -720,15 +721,19 @@ public struct AppLink: Sendable {
     /// R2): the app's own `NSApp.activate()` left Terminal in front 5 times of 5, and `/usr/bin/open` on the bundle from
     /// another process brought the app to the front 3 times of 3. The app's own activate stays as the second way.
     public var front: @Sendable () -> Void
+    /// **The AI session that runs this program** (`SessionLabel.current`), which a link write carries in its envelope
+    /// (`OwnerChannel.Request.session`), so that the app's relay to the hub keeps it (owner API 1.395). nil for none.
+    public var session: @Sendable () -> String?
 
     public init(exchange: @escaping @Sendable (OwnerChannel.Request, OwnerChannel.Value?) -> ChannelClient.Reach,
                 start: @escaping @Sendable () -> Bool, pause: @escaping @Sendable () -> Void, tries: Int,
-                front: @escaping @Sendable () -> Void = {}) {
+                front: @escaping @Sendable () -> Void = {}, session: @escaping @Sendable () -> String? = { nil }) {
         self.exchange = exchange
         self.start = start
         self.pause = pause
         self.tries = tries
         self.front = front
+        self.session = session
     }
 
     /// **The bound of the wait for a started app**: 40 tries, a quarter of a second apart, about 10 seconds.
@@ -761,7 +766,8 @@ public struct AppLink: Sendable {
     /// no answer's text and adds nothing to one.
     public func call(tool: String, fields: [String: JSONValue], value: OwnerChannel.Value? = nil,
                      notKnown: String? = nil) -> (text: String, isError: Bool) {
-        let request = OwnerChannel.Request(set: OwnerSetupTools.set, tool: tool, fields: fields)
+        let request = OwnerChannel.Request(set: OwnerSetupTools.set, tool: tool, fields: fields,
+                                           session: OwnerLinkTools.writes.contains(tool) ? session() : nil)
         var reach = exchange(request, value)
         if reach == .nothingListens {
             guard start() else { return (Self.notStarted, true) }
@@ -808,7 +814,8 @@ public struct AppLink: Sendable {
             let check: PeerCheck = SignatureCheck.of(identifier: OwnerChannel.appIdentifier, expected: expected)
                 ?? RefuseEveryPeer()
             return ChannelClient.exchange(path: path, request: request, value: value, check: check)
-        }, start: open, pause: { usleep(250_000) }, tries: startTries, front: { _ = open() })
+        }, start: open, pause: { usleep(250_000) }, tries: startTries, front: { _ = open() },
+           session: { SessionLabel.current() })
     }
 
     /// The word that a start of the app by this program carries in its arguments: the app then knows that it came to

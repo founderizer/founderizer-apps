@@ -28,22 +28,28 @@ public sealed class AgentSignInSettings
 /// piece U6a; the Mac's <c>AgentSetupFlow.shows</c> with <c>signed_in</c> false and <c>AgentSetupWizard</c> with
 /// <c>signingInAgain</c>, which the Mac draws in the agent's page with the sidebar, not over the window): the provider's
 /// page with the card of the provider that the agent has now, its sign-in, and "Signing in to &lt;provider&gt;" until a
-/// reading shows it signed in; then its chat. With no Activate (<see cref="ManagerSetup.ForSignIn"/>).
+/// reading shows it signed in; then its chat. With no Activate (<see cref="ManagerSetup.ForSignIn"/>). And **the setup of an
+/// agent that is not active**, in the same place (piece U5c).
 ///
 /// <list type="bullet">
 /// <item>**The manager**: the hub's own word in each reading of the owner's store, <c>manager_warning</c> of kind
 /// <c>signed_out</c> (its machine reports its own provider signed out), and only in a current reading (<see
 /// cref="StoreState.IsFresh"/>): the store keeps its last reading between two starts, and an old word must not open the
 /// page at a start with no hub. Each other kind keeps the chat. No read of its own.</item>
-/// <item>**Another agent**: GET /ui/servers and GET /ui/machines (<see cref="AgentSetupModel.ReadAsync"/>) once when its
-/// chat opens, and again every 30 seconds while the window is in front with that chat open; not behind, and not while
-/// another page is open (<see cref="Note"/>, from the store's own <see cref="StoreState.OpenChat"/> and <see
+/// <item>**An agent that is not active** (piece U5c: a team card added it, or the owner deactivated it): <c>active</c>
+/// false in a current reading, which the daily read gives, so no read of its own. Its page is L4b's whole setup (<see
+/// cref="ManagerSetup.ForAgent"/>): its install, its sign-in, then the machine's check and its activation by themselves,
+/// with no press but the sign-in (the Mac's <c>AgentSetupFlow.fillsWindow</c>: "An agent that ran before, signed out or
+/// deactivated, keeps its setup in its own page: active is false for a new agent and for a deactivated one alike").</item>
+/// <item>**Another agent that is active**: GET /ui/servers and GET /ui/machines (<see cref="AgentSetupModel.ReadAsync"/>)
+/// once when its chat opens, and again every 30 seconds while the window is in front with that chat open; not behind, and
+/// not while another page is open (<see cref="Note"/>, from the store's own <see cref="StoreState.OpenChat"/> and <see
 /// cref="StoreState.Front"/>). Its machine's sign-in is false: the page. A read that fails, or whose machine is stale or
 /// not listed, changes nothing.</item>
 /// </list>
 ///
 /// The page shows only on a PC that is the owner's computer of the hub (<see cref="HubRole.Owner"/>: the owner's reads need
-/// its key), on a hub that serves the setup's features (<see cref="AgentSetupFlow.Features"/>), for an active agent with a
+/// its key), on a hub that serves the setup's features (<see cref="AgentSetupFlow.Features"/>), for an agent with a
 /// provider that signs in. Once it shows, it stays until its own reading ends it (<see cref="ManagerSetupView.Ended"/>),
 /// also over a reading that is not current while its page shows (<see cref="ManagerSetup.Runs"/>). Its reads and presses go
 /// only while the window is in front (<see cref="ManagerSetupSettings.InFront"/>), and a new visit of its page starts from
@@ -75,7 +81,8 @@ public sealed class AgentSignIn(AgentSignInSettings settings)
     /// <summary>Called when a read of another agent changes whether its sign-in shows, on no thread in particular.</summary>
     public event EventHandler? Changed;
 
-    /// <summary>**The sign-in that shows in place of <paramref name="agent"/>'s chat now**, or null for its chat.</summary>
+    /// <summary>**The setup that shows in place of <paramref name="agent"/>'s chat now**: its sign-in, or for an agent that
+    /// is not active its whole setup; null for its chat.</summary>
     public ManagerSetup? Of(StoreState state, string agent, DateTimeOffset now)
     {
         if (state.Role != HubRole.Owner || state.Hub is not { } hub || state.Fleet is not { } fleet) return null;
@@ -98,7 +105,15 @@ public sealed class AgentSignIn(AgentSignInSettings settings)
                 }
             }
             if (!state.IsFresh(now) || !AgentSetupFlow.Features.All(fleet.Offers)) return null;
-            if (fleet.Agents.FirstOrDefault(a => a.Name == agent) is not { Active: true } row || !MachineLogin.CanSignIn(row.Runtime)) return null;
+            if (fleet.Agents.FirstOrDefault(a => a.Name == agent) is not { } row || !MachineLogin.CanSignIn(row.Runtime)) return null;
+            if (row.Active == false)
+            {
+                // Not active: its whole setup, with the check and the activation (piece U5c).
+                var setupOf = ManagerSetup.ForAgent(SetupSettings(), hub, fleet.Db, agent);
+                setups[agent] = (setupOf, null);
+                return setupOf;
+            }
+            if (row.Active != true) return null;
             string? opens = null;
             if (row.Role == "manager")
             {
@@ -107,20 +122,26 @@ public sealed class AgentSignIn(AgentSignInSettings settings)
                 if (endedEpisodes.Contains(opens)) return null;
             }
             else if (!read.TryGetValue(agent, out var last) || last != (Key(hub), fleet.Db, true)) return null;
-            var setup = ManagerSetup.ForSignIn(new ManagerSetupSettings
-            {
-                Calls = settings.Calls,
-                Fleet = () => settings.State().Fleet,
-                Hub = () => settings.State().Hub,
-                Choices = settings.Choices,
-                Refresh = settings.Refresh,
-                Fresh = ManagerSetupSettings.InFront(settings.State, settings.Now),
-                Pause = settings.Pause,
-            }, hub, fleet.Db, agent);
+            var setup = ManagerSetup.ForSignIn(SetupSettings(), hub, fleet.Db, agent);
             setups[agent] = (setup, opens);
             return setup;
         }
     }
+
+    /// <summary>The setup's own reads and presses: the owner's calls, while the owner's store holds a current reading and the
+    /// window is in front (<see cref="ManagerSetupSettings.InFront"/>).</summary>
+    private ManagerSetupSettings SetupSettings() => new()
+    {
+        Calls = settings.Calls,
+        Fleet = () => settings.State().Fleet,
+        Hub = () => settings.State().Hub,
+        Choices = settings.Choices,
+        Refresh = settings.Refresh,
+        Fresh = ManagerSetupSettings.InFront(settings.State, settings.Now),
+        // The check and the activation go only while the owner's store can send a write (the Mac's `store.canWrite`).
+        CanWrite = () => settings.State().CanWrite(settings.Now()),
+        Pause = settings.Pause,
+    };
 
     private static string Key(Uri hub) => hub.GetLeftPart(UriPartial.Authority);
 

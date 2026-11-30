@@ -163,14 +163,20 @@ public sealed class AgentSetupTests
         Assert.AreEqual(("settingUp", 3), (ManagerSetupScreens.Of(setup.View).Name, hub.PostsTo("ui/team/agents/iris").Count));
         Assert.IsFalse(setup.View.Ended, "until the hub's reading shows it active");
 
-        // While the owner's store cannot send a write, a stop has its line and no Try again (the Mac's store.canWrite).
-        var blocked = ManagerSetup.ForAgent(new ManagerSetupSettings { Calls = hub, Fleet = () => fleet, Choices = new MemoryChoices(), CanWrite = () => false },
+        // While the owner's store cannot send a write, a stop has its line and no Try again, and no command goes by itself
+        // (the Mac's store.canWrite): the check went while it could write, and its result came after.
+        var writes = true;
+        var blocked = ManagerSetup.ForAgent(new ManagerSetupSettings { Calls = hub, Fleet = () => fleet, Choices = new MemoryChoices(), CanWrite = () => writes },
                                             Hub, "db-1", "iris");
         hub.Machines = Machines(true);
+        var checks = hub.PostsTo("ui/machines/iris/check").Count;
         await blocked.StepAsync();
+        Assert.AreEqual(checks + 1, hub.PostsTo("ui/machines/iris/check").Count, "its check, while the store can write");
+        writes = false;
         hub.Machines = Machines(true, check: Check(8, "completed"), verify: Verify(8, passes: false));
         for (var read = 0; read < 2; read++) await blocked.StepAsync();
         Assert.AreEqual(("activate", 0), (ManagerSetupScreens.Of(blocked.View).Name, ManagerSetupScreens.Of(blocked.View).Controls.Count));
+        Assert.AreEqual(checks + 1, hub.PostsTo("ui/machines/iris/check").Count, "no command while the store cannot write");
     }
 
     /// <summary>**A server that another agent took meanwhile is not given** to a manager with no server: neither the one that

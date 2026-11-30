@@ -221,7 +221,9 @@ struct DiscordBotPage: View {
             let id = try await addBot()
             // The hub's time now: its last state's time and the time since that reading.
             let at = (store.state?.time ?? 0) + Date().timeIntervalSince(store.lastSuccess ?? Date())
-            _ = try await client.saveToken(hub: store.hub, database: db, client: store.installation, account: id, token: pasted)
+            // owner API 1.395: the owner's own Save on this page, which alone confirms the bot's token
+            _ = try await client.saveToken(hub: store.hub, database: db, client: store.installation, account: id, token: pasted,
+                                           fromCard: true)
             sentAt = at
             await refresh()
         } catch {

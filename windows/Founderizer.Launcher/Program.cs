@@ -366,6 +366,7 @@ internal static class Setup
             catch (ReleaseUntrusted e)
             {
                 folder.Log(Who, $"refused: {e.Message} This tester setup installs nothing, and nothing on this PC changed");
+                CrashReports.TakeBack(Who, CrashReports.Windows, folder);
                 return 2;
             }
 #else
@@ -373,6 +374,7 @@ internal static class Setup
             if (signer is null)
             {
                 folder.Log(Who, "this setup carries no signature that Windows finds valid, so it installs nothing");
+                CrashReports.TakeBack(Who, CrashReports.Windows, folder);
                 return 2;
             }
 #endif
@@ -432,6 +434,7 @@ internal static class Setup
             catch (Exception e) when (e is BuildRefused or IOException or UnauthorizedAccessException)
             {
                 folder.Log(Who, $"refused: {e.Message}; nothing on this PC changed");
+                CrashReports.TakeBack(Who, CrashReports.Windows, folder);
                 return 3;
             }
             finally

@@ -15360,12 +15360,12 @@
         }
       }
     },
-    "Open [API Keys](%@) in SpaceXSI Console" : {
+    "Open [API Keys](%@) in SpaceXAI Console" : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Abre [API Keys](%@) en SpaceXSI Console"
+            "value" : "Abre [API Keys](%@) en SpaceXAI Console"
           }
         }
       }

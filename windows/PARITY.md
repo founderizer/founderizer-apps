@@ -36,13 +36,13 @@ Mac, and a device route is all that the PC reaches.
 | `reporting_lines` | waits (2.2) | |
 | `leads` | waits (2.2) | |
 | `browser_desktop` | waits (step 2) | |
-| `machine_check` | waits (2.1) | the check of an agent's machine, by itself once it is signed in, is in the library (piece L4b: `OwnerReads.CheckAsync`, `AgentSetupModel`); its page waits (U3b, U5) |
+| `machine_check` | waits (2.1) | the check of an agent's machine, by itself once it is signed in, is in the library (piece L4b: `OwnerReads.CheckAsync`, `AgentSetupModel`) and on the setup's page of an agent that is not active ("Setting up <Agent>", or "Activate <Agent>" with the check's one line over Try again; piece U5c); the server's own page of checks waits (U7) |
 | `file_changes` | built | the latest completed report of each path from the task's record (`ActivityTimeline.ChangedFiles`, `ChangedFilesModel`); the panel's "Changed files" (`Pages/TasksPages.cs` `ChangedFiles`, fourth set, 2a) |
 | `subagents` | built | the child agents of the record (`ActivityTimeline.ChildAgents`, `ChildAgentsModel`, `Screens.ChildThread`); a step's child rows and "Open agent thread" (`Pages/TaskRows.cs`), the panel's "Child agents" (`Pages/TasksPages.cs` `ChildAgentsView`) and the child agent's thread with "Back" (`ChildHeadRowView`) |
 | `vault_isolation` | not planned | the Mac app's row "Vault token" stood only in the old details of a server, which no hub since October 2026 showed; it went with them on 19 November 2026 |
 | `triggers` | waits (2.4) | wake-up rules. For that phase: a rule's check can have the form `read` (UI-API.md 1.191), and a last run in the state `joined` is no trouble (`TriggerRun.goodStates`) |
 | `trigger_checks` | waits (2.4) | |
-| `agent_setup` | waits (2.2) | `active` of an agent is read (built); the setup of the manager of a new fleet, from its install to its first session, is built (piece U3: `ManagerSetup`, `Pages/Agents/Setup/`); the setup of any other agent, with its machine's check and its activation by themselves, is in the library (piece L4b: `ManagerSetup.ForAgent`, `OwnerReads.ActivateAsync`, `AddAgentAsync`); its window waits (U5) |
+| `agent_setup` | waits (2.2) | `active` of an agent is read (built); the setup of the manager of a new fleet, from its install to its first session, is built (piece U3: `ManagerSetup`, `Pages/Agents/Setup/`); the setup of any other agent, with its machine's check and its activation by themselves, is in the library (piece L4b: `ManagerSetup.ForAgent`, `OwnerReads.ActivateAsync`, `AddAgentAsync`) and in place of the chat of an agent that is not active, a team card's or a deactivated one, as on the Mac (piece U5c, `AgentSignIn`); the chat's "Setting up" after the activation waits for a `chat_ready` in `GET /ui/mobile` |
 | `wakeups` | waits (2.4) | |
 | `screen_model` | waits (2.2) | |
 | `agent_auth` | waits (2.2) | |
@@ -327,6 +327,13 @@ Mac, and a device route is all that the PC reaches.
   is built on the PC's first run (28 and 29 November 2026): "Step-by-step guide ↗" under each field of a provider's
   token, the hub's provider's on its page and the manager's own provider's on its page and on the build page
   (`SetupParts.Guide`, `CloudProviders.Guide`), in English, as the PC's words are. Contabo follows the same way.
+- **A known hole: the setup of an inactive agent on a key or a model server** (OpenCode, and Grok with a key; the
+  owner's rule of 30 November 2026 that every feature works for each runtime): the PC has no such setup, and the agent's
+  chat stays. The Mac has it: `AgentSetupFlow.shows` with `modelProvider` (`AgentSetupFlow.swift:54`), and in
+  `AgentSetupWizard` its install, "Setting up", the activation by itself and "Activate" with `accountPage`,
+  `installStopped` and `grantAgain`. The PC's reading has no `model_account` yet, and its gate
+  (`MachineLogin.CanSignIn`) takes Claude Code and Codex only. The fix: U5f, after U5d (U5d's builder, about 1 builder
+  day).
 - **The other provider's card on the provider page of a manager that has its server** (the Mac's `providers` in
   `AgentSetupWizard`, found by piece U3 of step 2, 22 November 2026): a gap of the PC's model. The Mac draws both cards,
   and a press on the other one starts its preparation and then the switch (`AgentSetupFlow.Start.prepare`,

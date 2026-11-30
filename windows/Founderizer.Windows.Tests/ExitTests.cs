@@ -451,6 +451,31 @@ public sealed class ExitTests
         Assert.IsFalse(File.Exists(Path.Combine(folder.Root, CrashReports.RecordName)));
     }
 
+    /// <summary>Bug: a setup that installs nothing (a refused build, a manifest of another key) leaves its value in
+    /// WER's excluded programs, and with no install there is no removal to take it away; or it takes away a value that
+    /// was there before its start (another program's, or a person's), or the record's other lines.</summary>
+    [TestMethod]
+    public void ASetupThatInstallsNothingTakesBackOnlyTheValueThatItsOwnStartSet()
+    {
+        var folder = new InstallFolder(Path.Combine(scratch, "install"));
+        var wer = new StandInWer();
+        CrashReports.First("launcher", () => 0, wer, Path.Combine(scratch, InstallFolder.LauncherName), folder);
+        var setup = Path.Combine(scratch, "Downloads", "Founderizer-Tester-Setup-x64.exe");
+        CrashReports.First("setup", () => 0, wer, setup, folder);
+        Assert.AreEqual("Founderizer-Tester-Setup-x64.exe", CrashReports.AddedByThisStart);
+        CrashReports.TakeBack("setup", wer, folder);
+        CollectionAssert.AreEquivalent(new[] { InstallFolder.LauncherName }, wer.Values.ToArray());
+        CollectionAssert.AreEqual(new[] { InstallFolder.LauncherName }, CrashReports.Recorded(folder).ToArray());
+        StringAssert.Contains(File.ReadAllText(folder.LogFile), "this setup installed nothing");
+
+        // A value that was there before the setup's start stays, whoever set it.
+        wer.Values.Add("Founderizer-Tester-Setup-arm64.exe");
+        CrashReports.First("setup", () => 0, wer, Path.Combine(scratch, "Founderizer-Tester-Setup-arm64.exe"), folder);
+        Assert.IsNull(CrashReports.AddedByThisStart);
+        CrashReports.TakeBack("setup", wer, folder);
+        CollectionAssert.AreEquivalent(new[] { InstallFolder.LauncherName, "Founderizer-Tester-Setup-arm64.exe" }, wer.Values.ToArray());
+    }
+
     // ------------------------------------------------------------------ an exception that nothing caught
 
     /// <summary>The line of an exception that nothing caught names its types and frames and none of its words (a

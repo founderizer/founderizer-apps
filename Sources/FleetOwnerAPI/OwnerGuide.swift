@@ -493,9 +493,16 @@ public enum OwnerGuide {
            way.
         4. When the owner keeps the token in a file, use `"from": "file"` with `"path"` and the file that the owner names.
 
-        Never echo a token into a pipe, and never write a token in a command line. When the answer says that the bot is
-        connected, the hub holds a token that works: send `"replace": true` only when the owner said that they want the
-        new token.
+        Never echo a token into a pipe, and never write a token in a command line. The hub takes from you only the
+        first token of a new account. When the answer says that the bot is connected, or the hub answers
+        token_from_tool, the token is the owner's to replace or remove: tell them to press Change token or Remove bot
+        on the bot's card in the app. A token that you saved leaves the bot unconfirmed (the answer's `confirmed`
+        false, with `note`): until the owner saves a new token in Founderizer, the bot works for its agent but is a
+        target of no code and no invite, so nothing is broken while they wait. Tell the owner in the chat, before a code
+        or an invite: reset the token in your own account (Discord: Developer Portal, your app, Bot, Reset Token;
+        Telegram: @BotFather, /revoke for the bot, then its new token); then update Founderizer, open the bot's card in
+        it, press Change token, paste the new token and press Save. Never ask them to paste the token that you saved:
+        you saw it, so its paste proves nothing and the hub confirms nothing for it.
 
         ## A new login or a new API key
 

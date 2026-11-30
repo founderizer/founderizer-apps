@@ -286,10 +286,11 @@ internal sealed class ManagerSetupPage : Grid
                     break;
                 case SetupControlKind.Button:
                     // Try again: of a failed install, the same install again with the provider it has; of the wait for the
-                    // hub's own server, the wait again.
+                    // hub's own server, the wait again; of a stopped activation, the check and the activation again (the
+                    // setup's own press by the button's id, ManagerSetup.PressAsync).
                     var again = StepControls.Primary(control.Words, control.Id);
-                    var provider = view.Marked ?? view.Reading?.Agent?.Runtime ?? "codex";
-                    onwards = control.Id == "agent-setup-share-again" ? setup.ShareAgain : () => _ = setup.ChooseAsync(provider);
+                    var id = control.Id;
+                    onwards = () => _ = setup.PressAsync(id);
                     again.Click += (_, _) => onwards?.Invoke();
                     column.Controls.Children.Add(again);
                     break;
@@ -298,7 +299,7 @@ internal sealed class ManagerSetupPage : Grid
         // The orange line stands under the cards and over Try again (the Mac's providers, and its words over Continue), else
         // last.
         var at = column.Controls.Children.IndexOf(column.Controls.Children.OfType<Button>()
-            .LastOrDefault(b => AutomationProperties.GetAutomationId(b) is "agent-setup-install-again" or "agent-setup-share-again"));
+            .LastOrDefault(b => AutomationProperties.GetAutomationId(b) is "agent-setup-install-again" or "agent-setup-share-again" or "agent-setup-again"));
         if (at >= 0) column.Controls.Children.Insert(at, warning);
         else column.Controls.Children.Add(warning);
     }

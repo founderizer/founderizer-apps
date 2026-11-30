@@ -11,11 +11,13 @@ import Foundation
 /// to the app's log.
 ///
 /// **`save_bot_token`** sends the token as the Discord page's Save does (`DiscordBotPage.save()`): only while the
-/// store's reading is current and has a database, with the store's hub, database and installation, through
-/// `ChatAppsClient.saveToken`. Unlike the page, it makes no account: the account must be a Discord account that the
-/// fleet's chat apps page lists (`ChatAppsClient.read`), whose bridge state also decides `replace`. It takes no command
-/// lock: the app does the write, as its form does. With `from` clipboard the app reads `NSPasteboard.general` itself,
-/// last, and clears it after a save that the hub confirmed (step C).
+/// store's reading is current and has a database, with the store's hub and database, through
+/// `ChatAppsClient.saveToken`, and with the label of the program that asked (`ClientLabel`), never the app's
+/// installation: the hub tells a tool's save from the owner's own by it (owner API 1.395). Unlike the page, it makes
+/// no account: the account must be a Discord account that the fleet's chat apps page lists (`ChatAppsClient.read`),
+/// whose bridge state also decides `replace`. It takes no command lock: the app does the write, as its form does.
+/// With `from` clipboard the app reads `NSPasteboard.general` itself, last, and clears it after a save that the hub
+/// confirmed (step C).
 ///
 /// **`save_secret`** saves a new login or API key as Add secret's form does for a new value with no grant
 /// (`SecretEntryView`): the item is sealed here to the central vault's key, only while that key is the one that this
@@ -76,6 +78,8 @@ enum LinkTools {
         let hub: URL
         let database: String
         let client: String
+        /// The AI session of the program's request (`OwnerChannel.callerSession`), which the relay sends to the hub.
+        var session: String? = nil
     }
 
     static func add(to board: SetupBoard, store: @escaping @MainActor () -> FleetStore?) {
@@ -86,7 +90,13 @@ enum LinkTools {
             isAccountID: { ChatApps.isAccountID($0) },
             ready: {
                 guard let store = store(), store.writesNow, let database = store.state?.db else { return nil }
-                return Place(hub: store.hub, database: database, client: store.installation)
+                // A save of this tool is the owner tools' own, never the owner's press on the bot's page: the hub reads
+                // the hand from the label (request_hand), so the app sends the owner tools' fixed label and the
+                // session of the program's request, never its own label and no label from a file (owner API 1.395).
+                // The hub's rule of a first save then decides (chat_token_first): it lives in the hub alone. The
+                // page's own Save sends the app's label.
+                return Place(hub: store.hub, database: database, client: ClientLabel.relay,
+                             session: OwnerChannel.callerSession)
             },
             accounts: { place in
                 do {
@@ -99,9 +109,12 @@ enum LinkTools {
             save: { place, account, token in
                 do {
                     let receipt = try await client.saveToken(hub: place.hub, database: place.database,
-                                                             client: place.client, account: account, token: token)
-                    // An older hub that gives no `replaced` is said as null, never as "not replaced".
-                    return SaveBotToken.Receipt(set: receipt.set ?? (token != nil), replaced: receipt.replaced)
+                                                             client: place.client, account: account, token: token,
+                                                             session: place.session)
+                    // An older hub that gives no `replaced` is said as null, never as "not replaced"; and no
+                    // `confirmed` as null too
+                    return SaveBotToken.Receipt(set: receipt.set ?? (token != nil), replaced: receipt.replaced,
+                                                confirmed: receipt.confirmed)
                 } catch {
                     throw failure(error)
                 }

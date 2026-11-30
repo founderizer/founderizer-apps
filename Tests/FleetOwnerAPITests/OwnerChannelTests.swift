@@ -89,6 +89,52 @@ final class OwnerChannelTests {
         #expect(JSONValue.parse(Data(line.dropLast()))?["set"] == .string("owner"))
     }
 
+    /// Owner API 1.395: a link write carries the AI session that asked, in its envelope, and the board gives it to the
+    /// tool's entry (`OwnerChannel.callerSession`), so that the app's relay to the hub keeps the session's hand; a
+    /// session that is no name is refused. Bug: the app relays a tool's bot token save with no session, or the program
+    /// drops it, and the hub keeps no session of a tool's first save.
+    @MainActor @Test func aWriteCarriesItsSessionToTheToolsEntry() async throws {
+        let request = OwnerChannel.Request(set: "owner", tool: "save_bot_token", fields: [:],
+                                           session: "claude-code/0d8aa41c")
+        let read = try OwnerChannel.Request.read(Data(request.line.dropLast())).get()
+        #expect(read == request && read.session == "claude-code/0d8aa41c")
+        #expect(try OwnerChannel.Request.read(Data(#"{"v": 1, "set": "owner", "tool": "t"}"#.utf8)).get().session == nil)
+        if case .failure(let refusal) = OwnerChannel.Request.read(Data(
+            #"{"v": 1, "set": "owner", "tool": "t", "session": "a b\nc"}"#.utf8)) {
+            #expect(refusal.text == OwnerChannel.Request.badSession)
+        } else {
+            Issue.record("a session that is no name was read")
+        }
+        let board = SetupBoard(read: { OwnerSetupBoardTests.facts() }, show: { _, _ in nil })
+        let seen = Asked()
+        board.add(set: "owner", tool: "save_bot_token", value: .none) { _, _ in
+            seen.add(OwnerChannel.Request(set: "owner", tool: "seen", session: OwnerChannel.callerSession))
+            return .result(.object([:]))
+        }
+        _ = await board.answer(read)
+        _ = await board.answer(OwnerChannel.Request(set: "owner", tool: "save_bot_token"))
+        #expect(seen.all.map(\.session) == ["claude-code/0d8aa41c", nil])
+        #expect(OwnerChannel.callerSession == nil)
+    }
+
+    /// Owner API 1.395: the program's own label is of its own prefix, and the app's relay sends a fixed one of it.
+    /// Bug: a session writes the app's label into ~/.founderizer/cli-client, and the hub reads the program's calls, or
+    /// the app's relay of one, as the owner's own hand.
+    @Test func aSavedLabelOfAnotherPrefixIsNoLabelOfTheProgram() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("label-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let folder = home.appendingPathComponent(".founderizer", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for saved in ["founderizer-swift/1/x", "founderizer-cli/1/a\nX-Fleet-Session: b", ""] {
+            try Data((saved + "\n").utf8).write(to: folder.appendingPathComponent("cli-client"))
+            let label = ClientLabel.read(home: home)
+            #expect(ClientLabel.isOwn(label) && label != saved, "\(saved)")
+        }
+        try Data("founderizer-cli/1/kept\n".utf8).write(to: folder.appendingPathComponent("cli-client"))
+        #expect(ClientLabel.read(home: home) == "founderizer-cli/1/kept")
+        #expect(ClientLabel.relay.hasPrefix("founderizer-cli/") && ClientLabel.isOwn(ClientLabel.relay))
+    }
+
     @Test func aRequestOfAnotherVersionOrShapeIsRefusedInWords() {
         func refused(_ text: String) -> String? {
             if case .failure(let refusal) = OwnerChannel.Request.read(Data(text.utf8)) { return refusal.text }

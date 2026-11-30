@@ -491,8 +491,8 @@ public sealed partial class MainWindow : Window
         }
         if (SetupOf(current) is { } managerSetup)
         {
-            // The manager's first setup fills the window; the sign-in of an agent that its provider signed out keeps the pane
-            // (piece U6a; the Mac draws it in the agent's page with the sidebar).
+            // The manager's first setup fills the window; the setup of another agent keeps the pane (pieces U6a and U5c: the
+            // Mac draws it in the agent's page with the sidebar).
             Fill(managerSetup.View.FirstSetup);
             source.OpenChat(null);
             source.OpenTask(null);
@@ -588,8 +588,9 @@ public sealed partial class MainWindow : Window
 
     /// <summary>**The manager's first setup, in place of its chat and filling the window** (piece U3; the Mac's
     /// <c>fillsWindow</c>): while this PC keeps its mark for the hub that it owns and the setup shows, until the manager
-    /// runs. Else **the sign-in of an active agent that its provider signed out, in place of its chat** (piece U6a,
-    /// <see cref="StoreSource.SignInOf"/>), until a reading shows it signed in. Null for the chat.</summary>
+    /// runs. Else **the setup of another agent in place of its chat** (<see cref="StoreSource.AgentSetupOf"/>): the sign-in of
+    /// an active agent that its provider signed out (piece U6a), or the whole setup of an agent that is not active (piece
+    /// U5c), until its reading ends it. Null for the chat.</summary>
     private ManagerSetup? SetupOf(Page page)
     {
         if (page.Kind != PageKind.Chat || source is not StoreSource store) return null;
@@ -599,7 +600,7 @@ public sealed partial class MainWindow : Window
             // take the window (the read of U3, fault 2): the manager's page shows with the pane.
             return ManagerSetupScreens.TakesWindow(setup.View) ? setup : null;
         }
-        return store.SignInOf(page.Agent!);
+        return store.AgentSetupOf(page.Agent!);
     }
 
     /// <summary>The setup's own change: once it ends or no longer shows, the manager's chat takes its page.</summary>

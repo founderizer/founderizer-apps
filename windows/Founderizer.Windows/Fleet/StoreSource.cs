@@ -126,6 +126,8 @@ public sealed class StoreSource : IFleetSource
             Refresh = store.RefreshAsync,
             // Its reads only while the window is in front (the readers of U6a: a minimized window read every 5 seconds).
             Fresh = ManagerSetupSettings.InFront(() => store.State, () => DateTimeOffset.UtcNow),
+            // Its command that places the manager goes only while the store can send a write (the Mac's store.canWrite).
+            CanWrite = () => store.State.CanWrite(DateTimeOffset.UtcNow),
         }, mark);
     }
 
@@ -133,27 +135,31 @@ public sealed class StoreSource : IFleetSource
     /// kept mark goes to the new name, and the window moves the manager's pages there. Null for none.</summary>
     internal (string Was, string Now)? TakeRename(StoreState next) => ManagerSetupMark.TakeRename(next, Choices());
 
-    // ---------------------------------------------------------------- piece U6a: the sign-in of a signed-out agent
+    // ---------------------------------------------------------------- pieces U6a and U5c: an agent's setup in its chat's place
 
     private AgentSignIn? signIns;
 #if PROOFS
     private ManagerSetup? signInStandIn;
 #endif
 
-    /// <summary>**The sign-in of an active agent that its provider signed out, in place of its chat** (piece U6a, <see
-    /// cref="AgentSignIn"/>), or null for its chat; never for a store that can be no owner's computer. Made at the window's
-    /// first ask, before the chat that it asks for opens: from then on it follows each state of the store (the chat that is
-    /// open while the window is in front), and a read of another agent that changes what its chat's place shows is a change
-    /// of this source, so that the window asks again. A build with the proofs' switch takes the stand-in of
-    /// FOUNDERIZER_SIGNIN_READINGS for the manager's chat in its place (<see cref="SetupStandIn.CreateSignIn"/>).</summary>
-    internal ManagerSetup? SignInOf(string agent)
+    /// <summary>**The setup that takes the place of an agent's chat** (<see cref="AgentSignIn"/>): the sign-in of an active
+    /// agent that its provider signed out (piece U6a), or the whole setup of an agent that is not active (piece U5c); null
+    /// for its chat, and always for a store that can be no owner's computer. Made at the window's first ask, before the chat
+    /// that it asks for opens: from then on it follows each state of the store (the chat that is open while the window is in
+    /// front), and a read of another agent that changes what its chat's place shows is a change of this source, so that the
+    /// window asks again. A build with the proofs' switch takes the stand-in of FOUNDERIZER_SIGNIN_READINGS for the chat of
+    /// the stand-in's agent in its place (<see cref="SetupStandIn.CreateSignIn"/>): its whole setup when its row is not
+    /// active, else its sign-in.</summary>
+    internal ManagerSetup? AgentSetupOf(string agent)
     {
 #if PROOFS
-        if (agent == "juno" && SetupStandIn.CreateSignIn() is { } standIn)
+        if (SetupStandIn.CreateSignIn() is { } standIn && standIn.Fleet().Agents is [{ } row] && row.Name == agent)
         {
             // The type by its whole name: in this class, ManagerSetup is the method of the manager's first setup.
-            signInStandIn ??= Founderizer.Setup.Agents.ManagerSetup.ForSignIn(
-                new ManagerSetupSettings { Calls = standIn, Fleet = standIn.Fleet, Choices = Choices() }, SetupStandIn.Hub, "db-1", agent);
+            var parts = new ManagerSetupSettings { Calls = standIn, Fleet = standIn.Fleet, Choices = Choices() };
+            signInStandIn ??= row.Active == false
+                ? Founderizer.Setup.Agents.ManagerSetup.ForAgent(parts, SetupStandIn.Hub, "db-1", agent)
+                : Founderizer.Setup.Agents.ManagerSetup.ForSignIn(parts, SetupStandIn.Hub, "db-1", agent);
             return signInStandIn.View.Ended ? null : signInStandIn;
         }
 #endif

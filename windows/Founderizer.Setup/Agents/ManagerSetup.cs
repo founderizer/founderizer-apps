@@ -251,8 +251,9 @@ public sealed class ManagerSetupSettings
     /// hub, and the server's page joins a server only while it is the hub of this setup, and its generation is this setup's
     /// (<see cref="OwnerReads.ICalls.Database"/>). Null: the generation alone says it.</summary>
     public Func<Uri?>? Hub { get; init; }
-    /// <summary>**The owner's store can send a write now** (the Mac's <c>store.canWrite</c>): Try again of a stopped
-    /// activation shows only then. Null: always.</summary>
+    /// <summary>**The owner's store can send a write now** (the Mac's <c>store.canWrite</c>): the command that places a manager,
+    /// the machine's check and the activation go by themselves only then, and Try again of a stopped activation shows only
+    /// then. Null: always.</summary>
     public Func<bool>? CanWrite { get; init; }
     /// <summary>What the server's page of a manager with no server needs to make one (piece L4b): null on a build that
     /// makes none, whose page only takes a server of the fleet.</summary>
@@ -492,9 +493,10 @@ public sealed class ManagerSetup
             nameRefusal = null;
             startFeatures = null;
             model.NewVisit();
-            // The sign-in's page comes from this visit's own read (the Mac's `readingsCurrent`): the agent can be signed in
-            // since, from another computer, and a press on the old page would ask for a sign-in that it does not need.
-            if (signInOnly) view = view with { Answered = false };
+            // The page of another agent's setup comes from this visit's own read (the Mac's `readingsCurrent`): the agent can
+            // be signed in since, from another computer, and a press on the old page would ask for a sign-in that it does
+            // not need. The manager's first setup keeps its page of before, as piece U3 drew it.
+            if (!firstSetup) view = view with { Answered = false };
         }
         Server?.NewVisit();
         Publish();
@@ -619,7 +621,11 @@ public sealed class ManagerSetup
             return;
         }
         lock (gate) unreadReads = 0;
-        if (reading.Agent is { Placed: false } && !placeAsked && !model.PlaceRefused && model.Provider is not null &&
+        // **The commands go only while the owner's store can send a write** (the Mac's `guard store.canWrite` of `follow`):
+        // with a request in the outbox, a write on its way or a store that cannot keep its files, the page waits under its
+        // moving title, and nothing is placed, checked or activated (the readers of U5c, 30 November 2026).
+        var canWrite = settings.CanWrite?.Invoke() != false;
+        if (canWrite && reading.Agent is { Placed: false } && !placeAsked && !model.PlaceRefused && model.Provider is not null &&
             model.PlaceOn(reading, start) is not null)
         {
             if (!Begin()) return;
@@ -639,7 +645,7 @@ public sealed class ManagerSetup
             await ReadAsync(cancel).ConfigureAwait(false);
             return;
         }
-        if (!signInOnly && View.Page is { } page && model.ActivationDue(reading, page))
+        if (canWrite && !signInOnly && View.Page is { } page && model.ActivationDue(reading, page))
         {
             // The machine's check, and the activation once it passed, by themselves (the Mac's `follow`).
             if (!Begin()) return;
@@ -656,7 +662,12 @@ public sealed class ManagerSetup
             serverOpened = true;
             if (Mark.Made is { } first) await step.OpenedAsync(first, Mark.Agent, list, NoteTried, cancel).ConfigureAwait(false);
         }
-        if (View.Page?.Kind == AgentSetupPage.Activate && settings.Refresh is { } refresh) await refresh().ConfigureAwait(false);
+        // The owner's store reads the hub again while the page waits for the session of an agent that signs in again or
+        // gets its first server (the Mac's `poll`: `signingInAgain || placing`); the check and the activation of an agent
+        // that is not active need no full read at each turn: their own read, and the read after the activation, show it.
+        if (View.Page?.Kind == AgentSetupPage.Activate && (model.SigningInAgain(reading) || model.Placing(reading)) &&
+            settings.Refresh is { } refresh)
+            await refresh().ConfigureAwait(false);
         if (Over(reading))
         {
             // The manager runs: the mark goes, and the window shows its chat (the Mac's `notePlacing`).
@@ -684,8 +695,9 @@ public sealed class ManagerSetup
     /// one on its server, the install again after a failed install, or its sign-in. A refusal is the page's orange line.</summary>
     public async Task ChooseAsync(string provider, CancellationToken cancel = default)
     {
-        // The sign-in takes a press only after this visit's read answered (Visit): never on the reading of an older visit.
-        if (signInOnly && !View.Answered || !Begin()) return;
+        // Another agent's setup takes a press only after this visit's read answered (Visit): never on the reading of an
+        // older visit.
+        if (!firstSetup && !View.Answered || !Begin()) return;
         try
         {
             await turn.WaitAsync(cancel).ConfigureAwait(false);
@@ -848,6 +860,26 @@ public sealed class ManagerSetup
             await StepAsync(cancel).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
+    }
+
+    /// <summary>**The press of a button of the setup's page, by its id** (<see cref="ManagerSetupScreens"/>): Try again of a
+    /// stopped activation runs the check and the activation again (<see cref="TryAgainAsync"/>; piece U5c: the window sent it
+    /// to the provider's card, where it did nothing for an agent that is signed in), Try again of the wait for the hub's own
+    /// server waits again (<see cref="ShareAgain"/>), and Try again of a failed install runs the same install again with the
+    /// provider that the page marks (<see cref="ChooseAsync"/>).</summary>
+    public Task PressAsync(string id, CancellationToken cancel = default)
+    {
+        switch (id)
+        {
+            case "agent-setup-again":
+                return TryAgainAsync(cancel);
+            case "agent-setup-share-again":
+                ShareAgain();
+                return Task.CompletedTask;
+            default:
+                var view = View;
+                return ChooseAsync(view.Marked ?? view.Reading?.Agent?.Runtime ?? "codex", cancel);
+        }
     }
 
     /// <summary>**A server of the fleet for a manager with no server** (the Mac's <c>placing.place</c>): one that is free

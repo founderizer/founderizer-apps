@@ -134,7 +134,7 @@ public enum ModelProvider: String, CaseIterable, Sendable, Identifiable {
         let page = keyPage?.absoluteString ?? ""
         switch self {
         case .gemini: return [String(l10n: "Open [Google AI Studio](\(page))"), String(l10n: "Create API key, then copy it")]
-        case .grok: return [String(l10n: "Open [API Keys](\(page)) in SpaceXSI Console"), String(l10n: "Create API key, then copy it")]
+        case .grok: return [String(l10n: "Open [API Keys](\(page)) in SpaceXAI Console"), String(l10n: "Create API key, then copy it")]
         case .openCodeGo: return [String(l10n: "Open [Personal API keys](\(page)) in OpenCode"), String(l10n: "Add API key, then copy it")]
         case .openRouter: return [String(l10n: "Open [API keys](\(page)) in OpenRouter"), String(l10n: "Create API Key, then copy it")]
         case .ollamaCloud: return [String(l10n: "Open [API keys](\(page)) in Ollama"), String(l10n: "Create a key, then copy it")]

@@ -789,6 +789,12 @@ public enum SessionLabel {
         current(environment, client: kept.label)
     }
 
+    /// True for the name of a session as the hub takes it (`hub.OWNER_SESSION`): 1 to 128 letters, digits and . _ : / -.
+    public static func isName(_ label: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/-")
+        return !label.isEmpty && label.count <= 128 && label.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
     /// The label from these variables, else `client`: the session that this process's MCP client named.
     static func current(_ environment: [String: String], client: String?) -> String? {
         for (variable, runtime) in variables {
@@ -838,11 +844,25 @@ final class KeptSession: @unchecked Sendable {
 /// UUID and `owner_mcp.py` keeps its own (`client_label`): `founderizer-cli/1/<uuid>` in `~/.founderizer/cli-client`. It
 /// is a record of the source, not authentication. A Mac that cannot keep the file gets a new label for this run.
 public enum ClientLabel {
+    /// **The label that the app sends with a write that it relays for this program** (`save_bot_token`, owner API
+    /// 1.395): fixed, and of the owner tools' own prefix, so that the hub reads it as an AI session's hand, whatever
+    /// a file of this Mac holds. The app reads no file for it.
+    public static let relay = "founderizer-cli/1/relay"
+
+    /// **Whether a saved label is this program's own**: its prefix and the letters of a header's value, at most 128.
+    /// Another (the app's own label, which the hub reads as the owner's hand, or a line end) is no label of this
+    /// program's, and `read` makes a new one in its place (owner API 1.395).
+    public static func isOwn(_ label: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/-")
+        return label.hasPrefix("founderizer-cli/") && label.count <= 128
+            && label.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
     public static func read(home: URL) -> String {
         let folder = home.appendingPathComponent(".founderizer", isDirectory: true)
         let file = folder.appendingPathComponent("cli-client")
         if let saved = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           !saved.isEmpty {
+           isOwn(saved) {
             return saved
         }
         let label = "founderizer-cli/1/\(UUID().uuidString.lowercased())"

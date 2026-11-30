@@ -167,7 +167,9 @@ struct WhatsAppSetupPage: View {
     /// One reading of the number's link. A reading that fails is read again in 2 seconds, and the window's own notice
     /// says an outage: the page says nothing of it.
     private func readLink(_ id: String) async {
-        guard let db = store.state?.db, let reading = try? await client.link(hub: store.hub, database: db, account: id),
+        guard let db = store.state?.db,
+              let reading = try? await client.linkState(hub: store.hub, database: db, client: store.installation,
+                                                        account: id),
               account == id else { return }
         link = reading
         if let at = asked, reading.state == "waiting" || reading.state == "linked" || Date().timeIntervalSince(at) > 30 {

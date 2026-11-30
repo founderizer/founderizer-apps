@@ -12,7 +12,8 @@ namespace Founderizer.Setup.Tests;
 
 /// <summary>**The sign-in of an active agent that its provider signed out, in place of its chat** (windows-app-plan-v2.md,
 /// piece U6a, with its checks 2 and 3; the Mac's <c>AgentSetupFlow.shows</c> and <c>AgentSetupWizard</c> with
-/// <c>signingInAgain</c>), over a stand-in of the hub's owner routes and the owner's store as a state.</summary>
+/// <c>signingInAgain</c>), and **the setup of an agent that is not active** in the same place (piece U5c: L4b's
+/// <c>ForAgent</c>), over a stand-in of the hub's owner routes and the owner's store as a state.</summary>
 [TestClass]
 public sealed class AgentSignInTests
 {
@@ -39,14 +40,34 @@ public sealed class AgentSignInTests
         "{\"name\": \"worker-2\", \"hub\": false, \"joined\": true, \"agents\": [\"juno\"], \"available\": false, \"why\": []}, " +
         "{\"name\": \"worker-3\", \"hub\": false, \"joined\": true, \"agents\": [\"iris\"], \"available\": false, \"why\": []}]}";
 
-    /// <summary>One machine of the list: its provider signed in or out, a stale report, and a sign-in that goes on.</summary>
-    private static string Machine(string agent, string machine, bool signedIn, bool stale = false, string? login = null) =>
+    /// <summary>One machine of the list: its provider signed in or out, a stale report, a sign-in that goes on, and its newest
+    /// check with its result.</summary>
+    private static string Machine(string agent, string machine, bool signedIn, bool stale = false, string? login = null,
+                                  string? check = null, string? verify = null) =>
         $"{{\"agent\": \"{agent}\", \"machine\": \"{machine}\", \"role\": \"{(agent == "juno" ? "manager" : "worker")}\", " +
         "\"update\": {\"state\": \"current\"}, \"security\": {}, \"os\": {}, \"reported_at\": 1763700090, " +
-        $"\"stale\": {(stale ? "true" : "false")}, \"settings_pending\": false, " +
-        $"\"runtime\": {{\"name\": \"claude\", \"signed_in\": {(signedIn ? "true" : "false")}}}" + (login is null ? "" : ", \"login\": " + login) + "}";
+        $"\"stale\": {(stale ? "true" : "false")}, \"settings_pending\": false, \"revision\": \"{new string('a', 40)}\", " +
+        $"\"runtime\": {{\"name\": \"claude\", \"signed_in\": {(signedIn ? "true" : "false")}}}" + (login is null ? "" : ", \"login\": " + login) +
+        (check is null ? "" : ", \"check\": " + check) + (verify is null ? "" : ", \"verify\": " + verify) + "}";
 
-    private static string Machines(params string[] machines) => "{\"db\": \"db-1\", \"machines\": [" + string.Join(", ", machines) + "]}";
+    private static string Machines(params string[] machines) =>
+        $"{{\"db\": \"db-1\", \"desired_revision\": \"{new string('a', 40)}\", \"machines\": [" + string.Join(", ", machines) + "]}";
+
+    /// <summary>A completed check of the machine, and its result that passes.</summary>
+    private static string Check(long id) =>
+        $"{{\"id\": {id}, \"state\": \"completed\", \"requested_at\": 1763700095, \"completed_at\": 1763700098}}";
+
+    private static string Passed(long check) =>
+        $"{{\"check\": {check}, \"checked_at\": 1763700098, \"revision\": \"{new string('a', 40)}\", \"holds\": true, \"items\": [" +
+        "{\"kind\": \"service\", \"ref\": \"fleet_service\", \"state\": \"ok\", \"detail\": \"\", \"required\": true}]}";
+
+    /// <summary>The result of a check that did not pass: a login that the vault does not have.</summary>
+    private static string Failed(long check) =>
+        $"{{\"check\": {check}, \"checked_at\": 1763700098, \"revision\": \"{new string('a', 40)}\", \"holds\": true, \"items\": [" +
+        "{\"kind\": \"login\", \"ref\": \"shop_login\", \"state\": \"missing\", \"detail\": \"The vault has no such login.\", \"required\": true}]}";
+
+    /// <summary>The servers, with the install of Iris on worker-3 as that server's newest job.</summary>
+    private static string ServersWithJob(string job) => Servers[..^3] + ", \"job\": " + job + "}]}";
 
     /// <summary>The sign-in's model over the stand-in hub, with the owner's store as a state that a test sets, and a pause of
     /// its reads that ends only when the test lets it (<see cref="Go"/>), or when the reads stop.</summary>
@@ -59,7 +80,8 @@ public sealed class AgentSignInTests
         private readonly List<TaskCompletionSource> waiting = [];
         private int changes;
 
-        public Rig(StoreState state)
+        /// <param name="refresh">The owner's store reads the hub again (the setup asks it after an activation).</param>
+        public Rig(StoreState state, Func<Rig, Task>? refresh = null)
         {
             State = state;
             SignIn = new AgentSignIn(new AgentSignInSettings
@@ -67,6 +89,7 @@ public sealed class AgentSignInTests
                 Calls = Calls,
                 State = () => State,
                 Choices = new MemoryChoices(),
+                Refresh = refresh is null ? null : () => refresh(this),
                 Now = () => Now,
                 Pause = (span, cancel) =>
                 {
@@ -453,5 +476,166 @@ public sealed class AgentSignInTests
         await rig.Paused(1);
         Assert.AreEqual((2, 0), (rig.Calls.Reads, rig.Changes), "its read answered, and the window is not called");
         Assert.IsNull(rig.SignIn.Of(State(Fleet(), open: "iris"), "iris", Now), "no reading of the closed chat");
+    }
+
+    // ---------------------------------------------------------------- piece U5c: an agent that is not active
+
+    /// <summary>**An agent that is not active shows its whole setup in place of its chat, from the daily reading alone**
+    /// (piece U5c; the Mac's <c>AgentSetupFlow.shows</c> with <c>active</c> false): a team card added it, and its install
+    /// on its server is its first page; nothing reads the machines for it before the page shows. The bugs: a team card's
+    /// agent whose chat stands empty while its server installs it, with no way to its sign-in (proof B's second agent);
+    /// a read of the machines every 30 seconds for an agent whose reading says it already.</summary>
+    [TestMethod]
+    public async Task An_agent_that_is_not_active_shows_its_whole_setup_from_the_daily_reading_alone()
+    {
+        var rig = new Rig(State(Fleet(irisActive: false), open: "iris"));
+        rig.Note(rig.State);
+        await rig.Paused(1);
+        Assert.AreEqual((0, 0), (rig.Calls.Reads, rig.Changes), "no read of its own");
+        var setup = rig.SignIn.Of(rig.State, "iris", Now);
+        Assert.IsNotNull(setup, "its setup in place of its chat");
+        rig.Calls.Servers = ServersWithJob("{\"id\": 9, \"kind\": \"install\", \"state\": \"running\", \"created\": 1763700000, " +
+                                           "\"updated\": 1763700090, \"agent\": \"iris\", \"runtime\": \"claude\", \"step\": \"checkout\"}");
+        await setup.StepAsync();
+        var screen = ManagerSetupScreens.Of(setup.View);
+        Assert.AreEqual(("installing", "Installing Claude Code on worker-3"), (screen.Name, screen.Title));
+        Assert.IsFalse(setup.View.Shows || setup.View.FirstSetup, "in place of its chat, with the pane: not the manager's first setup");
+    }
+
+    /// <summary>**An agent that a team card added is checked and activated by itself once its machine is signed in; then its
+    /// chat comes, and its setup does not open again** (L4b's <c>ForAgent</c> in the window; the owner, 26 October 2026: "it
+    /// should just activate it"). The bugs: the sign-in's form of U6a for an agent that is not active, which activates
+    /// nothing, so a team card's agent never runs; a setup that opens again after its end.</summary>
+    [TestMethod]
+    public async Task An_agent_that_is_not_active_is_activated_by_itself_then_its_chat_comes_and_its_setup_does_not_open_again()
+    {
+        var rig = new Rig(State(Fleet(irisActive: false), open: "iris"), refresh: r =>
+        {
+            r.State = State(Fleet(irisActive: r.Calls.PostsTo("ui/team/agents/iris").Count > 0), open: "iris");
+            return Task.CompletedTask;
+        });
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true));
+        var setup = rig.SignIn.Of(rig.State, "iris", Now)!;
+        await setup.StepAsync();
+        CollectionAssert.AreEqual(new[] { "{\"agent\":\"iris\",\"note\":\"\"}" }, rig.Calls.PostsTo("ui/machines/iris/check"), "its check, by itself");
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true, check: Check(4), verify: Passed(4)));
+        await setup.StepAsync();
+        Assert.AreEqual(1, rig.Calls.PostsTo("ui/team/agents/iris").Count, "its activation, by itself, once");
+        await setup.StepAsync();
+        Assert.IsTrue(setup.View.Ended, "active and signed in: its chat");
+        Assert.IsNull(rig.SignIn.Of(rig.State, "iris", Now), "its setup does not open again");
+        CollectionAssert.AreEqual(new[] { "ui/machines/iris/check", "ui/team/agents/iris" }, rig.Calls.Routes, "no other write");
+    }
+
+    /// <summary>**A deactivated agent whose machine is not signed in opens on its provider's page, and no sign-in code starts
+    /// before the owner's own press** (the Windows coordinator's test of 29 November 2026; the Mac's <c>provider</c> page: a
+    /// code dies in 15 minutes). The bug: a page that starts the sign-in of an agent that the owner deactivated as soon as
+    /// it opens, whose code is dead when he comes to it.</summary>
+    [TestMethod]
+    public async Task A_deactivated_agent_that_is_signed_out_opens_on_its_provider_page_and_no_code_starts_before_his_press()
+    {
+        var rig = new Rig(State(Fleet(irisActive: false)));
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: false));
+        var setup = rig.SignIn.Of(rig.State, "iris", Now)!;
+        setup.Visit();
+        await setup.StepAsync();
+        await setup.StepAsync();
+        var screen = ManagerSetupScreens.Of(setup.View);
+        Assert.AreEqual("provider", screen.Name);
+        CollectionAssert.AreEqual(new[] { "agent-setup-provider-claude" }, screen.Controls.Select(c => c.Id).ToArray(), "its own provider's card");
+        Assert.IsNull(setup.TakeOpening());
+        CollectionAssert.AreEqual(Array.Empty<string>(), rig.Calls.Routes, "nothing before his press");
+        await setup.ChooseAsync("claude");
+        CollectionAssert.AreEqual(new[] { "ui/machines/iris/signin" }, rig.Calls.Routes, "his press asks for the sign-in");
+        // A new visit, after another computer signed it in: no press on the page of the visit before.
+        setup.Visit();
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true));
+        await setup.ChooseAsync("claude");
+        CollectionAssert.AreEqual(new[] { "ui/machines/iris/signin" }, rig.Calls.Routes, "no second sign-in before this visit's read");
+    }
+
+    /// <summary>**An agent that is not active keeps its chat on a PC that is a device, on a reading that is not current, and on
+    /// a hub without the setup's features** (as the sign-in of U6a). The bugs: a page that a device cannot act on; the
+    /// setup of a reading of an earlier start, at a start with no hub.</summary>
+    [TestMethod]
+    public void An_agent_that_is_not_active_keeps_its_chat_on_a_device_an_old_reading_or_an_older_hub()
+    {
+        string[] old = ["servers", "machines", "agent_setup"];
+        Assert.IsNull(new Rig(State(Fleet())).SignIn.Of(State(Fleet(irisActive: false), role: HubRole.Device), "iris", Now), "a device");
+        Assert.IsNull(new Rig(State(Fleet())).SignIn.Of(State(Fleet(irisActive: false), fresh: false), "iris", Now), "a kept reading");
+        Assert.IsNull(new Rig(State(Fleet())).SignIn.Of(State(Fleet(irisActive: false, features: old)), "iris", Now), "an older hub");
+        Assert.IsNotNull(new Rig(State(Fleet())).SignIn.Of(State(Fleet(irisActive: false)), "iris", Now), "a current reading");
+    }
+
+    /// <summary>**Try again over a stopped activation runs the check and the activation again** (the Mac's "Activate
+    /// &lt;Agent&gt;" with one orange line over Try again; <see cref="ManagerSetup.PressAsync"/>, which the window's button
+    /// calls by its id). The bug, which the window had before piece U5c: Try again went to the provider's card, which asks
+    /// nothing of an agent that is signed in, so the button did nothing and the agent stayed inactive.</summary>
+    [TestMethod]
+    public async Task Try_again_over_a_stopped_activation_runs_the_check_again()
+    {
+        var rig = new Rig(State(Fleet(irisActive: false)));
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true, check: Check(4), verify: Failed(4)));
+        var setup = rig.SignIn.Of(rig.State, "iris", Now)!;
+        await setup.StepAsync();
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true, check: Check(5), verify: Failed(5)));
+        await setup.StepAsync();
+        var screen = ManagerSetupScreens.Of(setup.View);
+        Assert.AreEqual(("activate", "Shop Login: The vault has no such login."), (screen.Name, screen.Warning));
+        var again = screen.Controls.Single();
+        Assert.AreEqual("agent-setup-again", again.Id);
+        Assert.AreEqual(1, rig.Calls.PostsTo("ui/machines/iris/check").Count, "one check, and none again before his press");
+        await setup.PressAsync(again.Id);
+        Assert.AreEqual(2, rig.Calls.PostsTo("ui/machines/iris/check").Count, "his press: the check again");
+        Assert.AreEqual(0, rig.Calls.PostsTo("ui/machines/iris/signin").Count, "no sign-in");
+    }
+
+    /// <summary>**The check and the activation go by themselves only while the owner's store can send a write** (the Mac's
+    /// <c>guard store.canWrite</c> of <c>follow</c>; the readers of U5c, 30 November 2026): with a write on its way, a
+    /// request in the outbox or a store that cannot keep its files, the page waits under "Setting up", and they go once the
+    /// store can write. The bug: opening a deactivated agent that is signed in sends its check and its activation at once,
+    /// beside a write that waits, where the Mac waits.</summary>
+    [TestMethod]
+    public async Task The_check_and_the_activation_wait_while_the_store_cannot_write()
+    {
+        var rig = new Rig(State(Fleet(irisActive: false)) with { Sending = true });
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true));
+        var setup = rig.SignIn.Of(rig.State, "iris", Now)!;
+        await setup.StepAsync();
+        Assert.AreEqual(("settingUp", 0), (ManagerSetupScreens.Of(setup.View).Name, rig.Calls.Routes.Count), "a write on its way: no check");
+        rig.State = rig.State with { Sending = false };
+        await setup.StepAsync();
+        CollectionAssert.AreEqual(new[] { "ui/machines/iris/check" }, rig.Calls.Routes, "the store can write: its check");
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true, check: Check(4), verify: Passed(4)));
+        rig.State = rig.State with { StorageError = "The disk is full." };
+        await setup.StepAsync();
+        Assert.AreEqual(1, rig.Calls.Routes.Count, "a store that cannot keep its files: no activation");
+        rig.State = rig.State with { StorageError = null };
+        await setup.StepAsync();
+        CollectionAssert.AreEqual(new[] { "ui/machines/iris/check", "ui/team/agents/iris" }, rig.Calls.Routes, "then its activation");
+    }
+
+    /// <summary>**The owner's store reads the whole hub again only while the page waits for an agent that signs in again or
+    /// gets its first server** (the Mac's <c>poll</c>: <c>signingInAgain || placing</c>; the readers of U5c): an agent that
+    /// is not active waits for its check under "Setting up", and its own reads show it. The bug: a full GET /ui/mobile at
+    /// each turn of 2 seconds for as long as a check runs.</summary>
+    [TestMethod]
+    public async Task The_whole_hub_is_read_again_only_for_an_agent_that_signs_in_again()
+    {
+        var refreshes = 0;
+        var rig = new Rig(State(Fleet(irisActive: false)), refresh: _ => { Interlocked.Increment(ref refreshes); return Task.CompletedTask; });
+        rig.Calls.Machines = Machines(Machine("iris", "worker-3", signedIn: true,
+                                              check: "{\"id\": 4, \"state\": \"requested\", \"requested_at\": 1763700095}"));
+        var setup = rig.SignIn.Of(rig.State, "iris", Now)!;
+        for (var turn = 0; turn < 3; turn++) await setup.StepAsync();
+        Assert.AreEqual(("settingUp", 0), (ManagerSetupScreens.Of(setup.View).Name, refreshes), "its check runs: no full read");
+        var signIn = new Rig(State(Fleet(AgentSignIn.SignedOut)), refresh: _ => { Interlocked.Increment(ref refreshes); return Task.CompletedTask; });
+        signIn.Calls.Machines = Machines(Machine("juno", "worker-2", signedIn: false));
+        var again = signIn.SignIn.Of(signIn.State, "juno", Now)!;
+        await again.StepAsync();
+        signIn.Calls.Machines = Machines(Machine("juno", "worker-2", signedIn: true));
+        signIn.State = State(Fleet());
+        await again.StepAsync();
+        Assert.AreEqual(1, refreshes, "signed in again: the read that ends its page");
     }
 }

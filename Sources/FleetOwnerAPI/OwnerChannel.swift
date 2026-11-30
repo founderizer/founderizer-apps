@@ -44,6 +44,11 @@ public enum OwnerChannel {
     public static let answerMax = 1024 * 1024
     /// The connections that the app keeps open at one time. One more ends the oldest.
     public static let openMax = 8
+    /// **The AI session of the request that the app answers now** (`SetupBoard.answer` sets it around each tool's
+    /// entry): a write that the app relays to the hub sends it (`LinkTools`, owner API 1.395). nil outside a request,
+    /// and for a request that names none.
+    @TaskLocal public static var callerSession: String? = nil
+
     /// The longest path of the socket, in bytes: a Mac's local socket takes 104 with its end byte, and the link stays
     /// under 100.
     public static let pathMax = 99
@@ -83,12 +88,19 @@ public enum OwnerChannel {
         public var fields: [String: JSONValue]
         /// The bytes of the value part after the line, 1 to `valueMax`, or nil for none.
         public var valueBytes: Int?
+        /// **The AI session that asked**, as the program's `SessionLabel` names it, in the envelope beside `set` and
+        /// `tool`: the app sends it to the hub with a write that it relays (`X-Fleet-Session`, owner API 1.395), so
+        /// that the hub keeps the session's hand and name, as for the program's own calls. nil for none; an older app
+        /// reads no such key and drops it.
+        public var session: String?
 
-        public init(set: String, tool: String, fields: [String: JSONValue] = [:], valueBytes: Int? = nil) {
+        public init(set: String, tool: String, fields: [String: JSONValue] = [:], valueBytes: Int? = nil,
+                    session: String? = nil) {
             self.set = set
             self.tool = tool
             self.fields = fields
             self.valueBytes = valueBytes
+            self.session = session
         }
 
         /// The request as one line, with its line end.
@@ -96,8 +108,14 @@ public enum OwnerChannel {
             var message: [String: JSONValue] = ["v": .int(OwnerChannel.version), "set": .string(set),
                                                 "tool": .string(tool), "fields": .object(fields)]
             if let valueBytes { message["value_bytes"] = .int(Int64(valueBytes)) }
+            if let session { message["session"] = .string(session) }
             return Data((JSONValue.object(message).dumps() + "\n").utf8)
         }
+
+        /// The words for a `session` that is no name of a session (`SessionLabel.isName`): fixed, with nothing of the
+        /// request in them.
+        public static let badSession = "The app could not read this request: session must be an AI session's name of "
+            + "1 to 128 letters, digits and . _ : / -."
 
         /// The words for a `value_bytes` that is no whole number of 1 to `valueMax`: fixed, with nothing of the
         /// request in them.
@@ -128,7 +146,13 @@ public enum OwnerChannel {
             case .int(let number)? where number >= 1 && number <= Int64(OwnerChannel.valueMax): count = Int(number)
             default: return .failure(Refusal(badValueBytes))
             }
-            return .success(Request(set: set, tool: tool, fields: map, valueBytes: count))
+            var session: String?
+            switch message["session"] {
+            case nil: break
+            case .string(let name)? where SessionLabel.isName(name): session = name
+            default: return .failure(Refusal(badSession))
+            }
+            return .success(Request(set: set, tool: tool, fields: map, valueBytes: count, session: session))
         }
     }
 
