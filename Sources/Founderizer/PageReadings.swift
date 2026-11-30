@@ -73,8 +73,16 @@ private struct PageReply: Sendable {
     fileprivate var peopleCounted: [String: Set<UUID>] = [:]
     /// How many reads again of the People page's reading the store started, in all (`FleetStore.readPeopleAgain`).
     fileprivate var peopleReadsAgain = 0
-    /// The task threads that are read before they open, by their reading's context and name (`FleetStore.prefetchTask`).
-    fileprivate var taskReads: Set<String> = []
+    /// The first pages of the task threads that a hover read before they opened, by their reading's context and name
+    /// (`FleetStore.prefetchTask`): at most `heads` of them.
+    fileprivate var taskHeads: [String: TaskHead] = [:]
+    /// The most first pages of threads that the store keeps: each holds up to 500 events of a long task (about 0.5 MB)
+    /// that may never open (the resource review of 26 November 2026).
+    nonisolated static let heads = 8
+    /// The hovers so far, which order the heads from the one hovered last to the one hovered first.
+    private var hovers = 0
+    /// How many times a row asked for a thread's first pages (`FleetStore.prefetchTask`), for the tests.
+    fileprivate var prefetchAsks = 0
 
     fileprivate func value<Value>(_ name: String, in context: String) -> Value? {
         let slot = slot(name)
@@ -89,6 +97,12 @@ private struct PageReply: Sendable {
         slot.started = start?.at ?? slot.at
         slot.answeredWrites = start?.writes
         slot.quiet = (context, value)
+        // A thread that the store keeps needs the first pages that a hover read of it no more (`prefetchTask`), and
+        // a reading of another hub or generation ends those of the one before.
+        if value is TaskActivity { taskHeads[context + "\n" + name] = nil }
+        if taskHeads.keys.contains(where: { !$0.hasPrefix(context + "\n") }) {
+            taskHeads = taskHeads.filter { $0.key.hasPrefix(context + "\n") }
+        }
     }
 
     fileprivate func accepts(_ start: PageReadStart, for name: String, in context: String) -> Bool {
@@ -130,6 +144,34 @@ private struct PageReply: Sendable {
         let model = make()
         models[key] = model
         return model
+    }
+
+    /// The first pages of one task's thread under `key`, made empty the first time, at each hover. The ones of another
+    /// hub or generation go when the first one of this generation is made, as the models do; of the rest, the one that
+    /// was hovered longest ago goes to make room for a new one, unless a read of it is on its way: a count of hovers,
+    /// not a clock.
+    fileprivate func taskHead(_ key: String, in context: String) -> TaskHead {
+        hovers += 1
+        if let head = taskHeads[key] { head.hover = hovers; return head }
+        taskHeads = taskHeads.filter { $0.key.hasPrefix(context + "\n") }
+        trimTaskHeads(to: Self.heads - 1)
+        let head = TaskHead(hover: hovers)
+        taskHeads[key] = head
+        return head
+    }
+
+    /// The pointer is on no row that opens a task any more: every hover's read stops at the end of its page.
+    fileprivate func endHovers() { for head in taskHeads.values { head.hovered = false } }
+
+    /// Drops the heads hovered longest ago until `most` are left, but none whose read is on its way or whose thread's
+    /// first read waits for it (`FleetStore.threadHead`): those go later, when their read ends. A pass over a slow hub
+    /// can leave more than `heads` reads on their way, so each read that ends trims them again.
+    fileprivate func trimTaskHeads(to most: Int) {
+        while taskHeads.count > most,
+              let oldest = taskHeads.filter({ $0.value.paging == nil && !$0.value.taken })
+                .min(by: { $0.value.hover < $1.value.hover }) {
+            taskHeads[oldest.key] = nil
+        }
     }
 
     private func slot(_ name: String) -> Slot {
@@ -574,48 +616,138 @@ extension FleetStore {
     /// **A task's thread is read while the pointer is on the row that opens it** (`opensTask`; 10 November 2026). A
     /// thread that opened for the first time drew its column empty for the 250 ms of its read, and then whole
     /// (`TaskView.shows`); a task opened again was whole in its first frame. The pointer is on a row some tenths of a
-    /// second before the click, which is the time that the read takes, so most first visits now draw whole too. A click
-    /// that comes first shares the read that is on its way (`HubReads`). Nothing is read for a thread that the store
-    /// keeps, and a read that fails keeps nothing: the thread reads for itself as before.
+    /// second before the click, which is the time that the read takes, so most first visits now draw whole too.
+    ///
+    /// **It reads on only while the pointer stays** (the resource review of 26 November 2026): a pointer that left
+    /// stops it at the end of the page on its way (`leaveTask`), and its pages wait for the thread's own first read,
+    /// which goes on after them (`threadHead`). It read every page of every task that the pointer rested on, up to 500
+    /// events a page, and kept each whole thread, so a pass over a board of long tasks read and kept their histories with
+    /// no click. A pointer that comes back reads on from the last page. Only a hover's read that came to the thread's
+    /// end keeps the thread's reading: its first pages alone are not drawn. The thread's own first read keeps what it
+    /// read when one of its reads fails, as before (`TaskView.readActivity`), and that can now hold a hover's pages.
+    /// Nothing is read for a thread that the store keeps, or whose card shows (its thread reads for itself), and a
+    /// hover's read that fails keeps the pages before it. The store keeps the first pages of `PageReadings.heads`
+    /// threads at most.
     func prefetchTask(_ id: Int) {
+        readings.prefetchAsks += 1
         guard let state, isFresh, state.ui_features?.contains("thread_events") == true,
-              state.tasks.contains(where: { $0.id == id }) else { return }
-        let name = TaskActivity.name(id), key = readingContext + "\n" + name
-        guard reading(name) as TaskActivity? == nil, readings.taskReads.insert(key).inserted else { return }
+              state.tasks.contains(where: { $0.id == id }), detail?.shown.task != id else { return }
+        let name = TaskActivity.name(id), context = readingContext, key = context + "\n" + name
+        guard reading(name) as TaskActivity? == nil else { return }
+        let head = readings.taskHead(key, in: context)
+        head.hovered = true
+        guard head.paging == nil else { return }
         let hub = hub, database = state.db
-        Task { [weak self] in
-            var activity = TaskActivity()
-            var whole = false
-            // Every page of it, as the thread's own first read (`TaskView.readActivity`).
-            while let page = try? await HubClient().events(hub: hub, database: database, task: id, after: activity.cursor,
-                                                           limit: RuntimePage.most) {
-                activity.append(page)
-                if !page.more { whole = true; break }
+        head.paging = Task { [weak self] in
+            defer { head.paging = nil; self?.readings.trimTaskHeads(to: PageReadings.heads) }
+            while head.hovered {
+                guard let page = try? await HubClient().events(hub: hub, database: database, task: id,
+                                                               after: head.activity.cursor, limit: RuntimePage.most),
+                      let self, self.hub == hub, self.state?.db == database, self.readings.taskHeads[key] === head
+                else { return }
+                head.activity.append(page)
+                if page.more { continue }
+                self.readings.taskHeads[key] = nil
+                if self.reading(name) as TaskActivity? == nil { self.keep(head.activity, as: name) }
+                return
             }
-            guard let self else { return }
-            self.readings.taskReads.remove(key)
-            guard whole, self.hub == hub, self.state?.db == database, self.reading(name) as TaskActivity? == nil else { return }
-            self.keep(activity, as: name)
         }
     }
+
+    /// The pointer left a row that opens the task: a hover's read of its thread stops at the end of its page
+    /// (`prefetchTask`).
+    func leaveTask(_ id: Int) { readings.taskHeads[readingContext + "\n" + TaskActivity.name(id)]?.hovered = false }
+
+    /// **Where a thread's own first read starts** (`TaskView.readActivity`): after the pages that a hover read of it
+    /// (`prefetchTask`), so that the first click uses them at once and no page is read twice or left out. A hover's
+    /// read on its way stops at the end of its page, which this waits for. Nil when that read came to the thread's end:
+    /// the store keeps the whole thread then, and the thread reads on from it. Empty when no hover read a page. While
+    /// the thread waits, its head is taken, and the store's bound on heads leaves it (`PageReadings.trimTaskHeads`);
+    /// after that the thread reads on from its own copy, and the head stays until the store keeps the thread (`keep`),
+    /// another hub or generation is read, or that bound drops it: a card that closes before its read ends leaves the
+    /// pages to the next visit while they stay. The wait has the hub client's bounds: a page on its way over a
+    /// connection that a sleep of the Mac left dead keeps the card at its loading line until the client gives that
+    /// read up (10 s, 15 s in all).
+    func threadHead(_ id: Int) async -> TaskActivity? {
+        let name = TaskActivity.name(id), key = readingContext + "\n" + name
+        guard let head = readings.taskHeads[key] else {
+            return reading(name) as TaskActivity? == nil ? TaskActivity() : nil
+        }
+        head.taken = true
+        defer { head.taken = false }
+        head.hovered = false
+        while let paging = head.paging {
+            await paging.value
+        }
+        // a hover's read that came to the thread's end kept the whole thread
+        return reading(name) as TaskActivity? == nil ? head.activity : nil
+    }
+
+    /// The first pages that a hover read of the task's thread: whether the pointer is on a row of it and whether a read
+    /// of it is on its way, or nil without them (`prefetchTask`). The tests read it.
+    func taskPrefetch(_ id: Int) -> (pointer: Bool, reads: Bool)? {
+        readings.taskHeads[readingContext + "\n" + TaskActivity.name(id)].map { ($0.hovered, $0.paging != nil) }
+    }
+
+    /// **Every change of the card ends every hover** (`detail`). A closed card keeps its rows in its panel off the
+    /// screen (`ModalHolder.close`): they get no exit, and they do not go away. In the hover tests such a hover also
+    /// ended without this call. But the tests' windows are off the screen, the real pointer is never on them, and the
+    /// card's panel is never key there, so they cannot show that the app's own close ends it. Keep this call: it is the
+    /// rule that ends it. After a change of the card the pointer is on new content or on the dim, and a row that it is
+    /// on again starts its hover again.
+    func endTaskHovers() { readings.endHovers() }
+
+    /// How many times a row asked for a thread's first pages, read or not (`prefetchTask`). The tests read it.
+    var taskPrefetchAsks: Int { readings.prefetchAsks }
+}
+
+/// **The first pages of a task's thread, read while the pointer was on a row that opens it** (`FleetStore.prefetchTask`).
+@MainActor private final class TaskHead {
+    /// The store's count of hovers at its last one (`PageReadings.taskHead`).
+    var hover: Int
+    init(hover: Int) { self.hover = hover }
+    /// The pages read so far, from the thread's first event on, in their order: the next page comes after its cursor.
+    var activity = TaskActivity()
+    /// The pointer is on a row that opens the task: the read goes on to the next page. Once it left, the read stops at
+    /// the end of the page on its way.
+    var hovered = true
+    /// The read on its way, or nil.
+    var paging: Task<Void, Never>?
+    /// A thread's first read waits for its page on its way (`FleetStore.threadHead`).
+    var taken = false
 }
 
 /// A row or a link that opens a task's thread: the thread is read once the pointer has been on it for a moment, not
-/// for a pointer that only passes over a board of cards (`FleetStore.prefetchTask`).
+/// for a pointer that only passes over a board of cards, and only while it stays (`FleetStore.prefetchTask`). A row
+/// whose task changes in place while the pointer is on it counts as one that the pointer left; so does a row that goes
+/// away from its window, by SwiftUI's own end of its hover; and each change of the card ends every hover
+/// (`FleetStore.endTaskHovers`).
 private struct OpensTask: ViewModifier {
     let store: FleetStore
     let task: Int
     @State private var dwell: Task<Void, Never>?
+    /// The pointer is on this row: only then does a change of the row's task end the first task's hover.
+    @State private var pointerOn = false
 
     func body(content: Content) -> some View {
         content.onHover { inside in
+            pointerOn = inside
             dwell?.cancel(); dwell = nil
-            guard inside else { return }
+            guard inside else { store.leaveTask(task); return }
             dwell = Task {
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                // the pointer's exit came after the sleep ended and before this ran: its cancel is the only sign
+                guard !Task.isCancelled else { return }
                 store.prefetchTask(task)
             }
         }
+        // A row that keeps its place and opens another task (a job card's lead, when a task starts or waits): the
+        // pointer left the first one, though no exit comes.
+        .onChange(of: task) { old, _ in dwell?.cancel(); dwell = nil; if pointerOn { store.leaveTask(old) } }
+        // A row that goes away from its window under the pointer: SwiftUI ends its hover then, which ends the read (the
+        // tests show it; a leave here changed nothing in them). Each change of the card ends every hover
+        // (`FleetStore.endTaskHovers`).
+        .onDisappear { dwell?.cancel(); dwell = nil }
     }
 }
 

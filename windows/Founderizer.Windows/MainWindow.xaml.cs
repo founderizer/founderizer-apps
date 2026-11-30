@@ -342,6 +342,9 @@ public sealed partial class MainWindow : Window
     /// then the pane draws what changed.</summary>
     private void Apply(StoreState next, long arrived)
     {
+        // A change can come after a newer one (StoreSource's own change of an agent's setup comes from another thread,
+        // piece U6a): the window keeps the newer state, and still looks again at what the change is about.
+        if (next.Version < state.Version) next = state;
         var before = state;
         state = next;
         // The search ended: the first page now (the welcome page, or Add this PC for a hub on this PC's network).
@@ -488,7 +491,9 @@ public sealed partial class MainWindow : Window
         }
         if (SetupOf(current) is { } managerSetup)
         {
-            Fill(true);
+            // The manager's first setup fills the window; the sign-in of an agent that its provider signed out keeps the pane
+            // (piece U6a; the Mac draws it in the agent's page with the sidebar).
+            Fill(managerSetup.View.FirstSetup);
             source.OpenChat(null);
             source.OpenTask(null);
             page = null;
@@ -583,13 +588,18 @@ public sealed partial class MainWindow : Window
 
     /// <summary>**The manager's first setup, in place of its chat and filling the window** (piece U3; the Mac's
     /// <c>fillsWindow</c>): while this PC keeps its mark for the hub that it owns and the setup shows, until the manager
-    /// runs. Null for any other agent's page.</summary>
+    /// runs. Else **the sign-in of an active agent that its provider signed out, in place of its chat** (piece U6a,
+    /// <see cref="StoreSource.SignInOf"/>), until a reading shows it signed in. Null for the chat.</summary>
     private ManagerSetup? SetupOf(Page page)
     {
-        if (page.Kind != PageKind.Chat || (source as StoreSource)?.ManagerSetup() is not { } setup || setup.Mark.Agent != page.Agent) return null;
-        // A page that this build draws as its frame alone (the server's page and the fleet's servers of wave B) does not
-        // take the window (the read of U3, fault 2): the manager's page shows with the pane.
-        return ManagerSetupScreens.TakesWindow(setup.View) ? setup : null;
+        if (page.Kind != PageKind.Chat || source is not StoreSource store) return null;
+        if (store.ManagerSetup() is { } setup && setup.Mark.Agent == page.Agent)
+        {
+            // A page that this build draws as its frame alone (the server's page and the fleet's servers of wave B) does not
+            // take the window (the read of U3, fault 2): the manager's page shows with the pane.
+            return ManagerSetupScreens.TakesWindow(setup.View) ? setup : null;
+        }
+        return store.SignInOf(page.Agent!);
     }
 
     /// <summary>The setup's own change: once it ends or no longer shows, the manager's chat takes its page.</summary>

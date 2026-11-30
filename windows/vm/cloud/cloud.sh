@@ -28,10 +28,12 @@
 #                                 -Arch x64 publishes and signs it into C:\fz\out\x64 (C:\fz\out\x64-proofs with
 #                                 --proofs), and C:\fz\out\SOURCE.txt names the source of each of the two. build and test
 #                                 stop when the last sync did not end, and a sync stops while a build or test runs
-#   cloud.sh <lane> test [--filter <expression>] [--no-sync]
+#   cloud.sh <lane> test [--filter <expression>] [--tester] [--no-sync]
 #                                 sync of the current folder's worktree, then dotnet test of Founderizer.Windows.Tests
 #                                 (a test that hangs for 30 minutes ends the run), with FOUNDERIZER_TPM_TESTS from
-#                                 Azure's own fact of the machine (its vTPM, read at make and start): 1 or 0
+#                                 Azure's own fact of the machine (its vTPM, read at make and start): 1 or 0. --tester:
+#                                 Founderizer.Core.Tests and Founderizer.Windows.Tests with -p:FounderizerTester=true,
+#                                 which alone compiles the tester build's code and its tests (../../release/README.md)
 #   cloud.sh <lane> run <command>          as vm.sh run: one PowerShell command over SSH, after the read of
 #                                          ../no-reports.ps1 (sync, build, test, desktop, picture, keys and hold read too)
 #   cloud.sh <lane> fix <command>          the same with no read: only for the command of a failed read
@@ -551,12 +553,13 @@ command_of_lane() {
             return 0 ;;
         sync) check_no_error_reports; sync_sources "$@" ;;
         build|test)
-            local sync=yes proofs="" filter="" text
+            local sync=yes proofs="" filter="" tester="" text
             while [ $# -gt 0 ]; do
                 case "$1" in
                     --no-sync) sync=""; shift ;;
                     --proofs) [ "$verb" = build ] || die "--proofs is for build"; proofs=" -Proofs"; shift ;;
                     --filter) [ "$verb" = test ] || die "--filter is for test"; filter="$2"; shift 2 ;;
+                    --tester) [ "$verb" = test ] || die "--tester is for test"; tester=yes; shift ;;
                     *) die "unknown option $1" ;;
                 esac
             done
@@ -597,13 +600,28 @@ Set-Content -Path C:\\fz\\out\\SOURCE.txt -Value (\$others + \"\${folder}: \$sou
                 [[ "$tpm" =~ ^[01]$ ]] || die "Azure's fact of the machine's TPM is not here: cloud.sh $lane start reads it"
                 text="\$env:FOUNDERIZER_TPM_TESTS = '$tpm'; 'FOUNDERIZER_TPM_TESTS=$tpm (from Azure: the vTPM of the machine)'
 \$filter = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$(printf '%s' "$filter" | base64 | tr -d '\n')'))
+\$tester = '$tester'
 $(cat <<'PS'
 'source: ' + (Get-Content C:\fz\src\SOURCE.txt)
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'; $env:DOTNET_NOLOGO = '1'
 # A test that hangs for 30 minutes ends the run, with no dump of the test host (a dump would be a copy of its memory).
-$arguments = @('test', 'C:\fz\src\windows\Founderizer.Windows.Tests\Founderizer.Windows.Tests.csproj', '-nologo', '--blame-hang-timeout', '30m', '--blame-hang-dump-type', 'none')
-if ($filter) { $arguments += @('--filter', $filter) }
-& "$env:ProgramFiles\dotnet\dotnet.exe" @arguments
+if (-not $tester) {
+    $arguments = @('test', 'C:\fz\src\windows\Founderizer.Windows.Tests\Founderizer.Windows.Tests.csproj', '-nologo', '--blame-hang-timeout', '30m', '--blame-hang-dump-type', 'none')
+    if ($filter) { $arguments += @('--filter', $filter) }
+    & "$env:ProgramFiles\dotnet\dotnet.exe" @arguments
+} else {
+    # The code of a tester build and its tests compile only with the tester switch: both test projects, and the run
+    # fails when one of them fails.
+    $failed = @()
+    foreach ($project in 'Founderizer.Core.Tests', 'Founderizer.Windows.Tests') {
+        "tester tests: $project"
+        $arguments = @('test', "C:\fz\src\windows\$project\$project.csproj", '-nologo', '-p:FounderizerTester=true', '--blame-hang-timeout', '30m', '--blame-hang-dump-type', 'none')
+        if ($filter) { $arguments += @('--filter', $filter) }
+        & "$env:ProgramFiles\dotnet\dotnet.exe" @arguments
+        if ($LASTEXITCODE -ne 0) { $failed += $project }
+    }
+    if ($failed) { throw "the tester tests failed: $($failed -join ', ')" }
+}
 PS
 )"
             fi

@@ -22,12 +22,14 @@ and the kind of PC, signs every `.exe` and `.dll`, and writes:
 | File | What it is |
 | --- | --- |
 | `Founderizer-<version>-<arch>.zip` | the build, for the channel: the app's files, the launcher and `build.json` |
-| `Founderizer-Setup-<version>-<arch>.exe` | the setup: the launcher with that zip inside (`-p:BuildZip=`) |
+| `Founderizer-Setup-<version>-<arch>.exe` | the setup: the launcher with that zip inside (`-p:BuildZip=`); a tester build's, from pass 2, with the zip's signed manifest too |
 | `builds.json` | each file's name, size and SHA-256, for the Mac's release job |
 
 It signs with the build VM's test certificate (`vm/setup/build-window.ps1` makes it) or with `-Thumbprint`. Azure
 Artifact Signing (plan decision D2) takes that step's place, with a timestamp, once the owner's identity check is done.
-`-Proofs` makes the proofs' build; `-Reuse` packs the last publish again with a new version and build number.
+`-Proofs` makes the proofs' build; `-Reuse` packs the last publish again with a new version and build number (a tester
+build takes it only with `-Proofs`). Every build has the first run's welcome page: one variable of the script gives
+`FounderizerWelcome` its value, and the build stops when the built `Founderizer.App.dll` says another one.
 
 ## The two kinds: signed and tester
 
@@ -37,18 +39,56 @@ and says `-p:FounderizerTester=false`, in all three publishes. A tester build si
 `"tester": true`, its stages are `stage-tester-<arch>` and its files go to `<Out>\<version>-<build>-tester\`. Each
 of its projects compiles with `TESTER`, which only that switch gives (`../Directory.Build.props`: a variable
 `FounderizerTester` makes no tester build, and `TESTER` from anywhere else stops the build). Only a tester build has
-`Founderizer.Core.TesterManifest`: the first line of a tester manifest, `founderizer-windows-tester-1`, and the line of
-`tester-key.pub` as the constant `KeyLine` (`Founderizer.Core.csproj` makes it from the file when the build is made).
+`Founderizer.Core.TesterManifest`: the first line of a tester manifest, `founderizer-windows-tester-1`, the line of
+`tester-key.pub` as the constant `KeyLine` (`Founderizer.Core.csproj` makes it from the file when the build is made),
+and the tester channel's folder, `downloads/tester/`.
+
+**Two passes.** The tester signer signs the manifest of each zip between them (`app/release-windows-tester.py`, which
+runs both):
+
+```powershell
+build-release.ps1 -Source C:\fz\src\windows -Version 0.2.0 -Build 101 -Tester                              # pass 1
+build-release.ps1 -Source C:\fz\src\windows -Version 0.2.0 -Build 101 -Tester -Manifests C:\fz\manifests   # pass 2
+```
+
+- **Pass 1** makes the zips and `builds.json`, and no setup: a tester setup with no manifest installs nothing.
+- **Pass 2** has the same `-Source`, `-Version`, `-Build`, `-Arch` and `-Out`, and no `-Reuse`. It publishes, zips and
+  removes no build: it takes each zip of pass 1 as it is (the size and the SHA-256 that pass 1's `builds.json` names),
+  opens it again for the checks of its bytes, and stops when a zip is not there or changed. `<folder>\windows-<arch>.json`
+  is the channel's file as the web host serves it (one JSON object, with the nine fields and the signature); its
+  version, build, kind of PC, size and SHA-256 must be the zip's, and its `hold` false. The setup carries the zip
+  exactly once, as it is (an embedded resource, and no compression in the single file), and the channel's file beside
+  it (`-p:BuildManifest`, the resource `manifest.json`). Pass 2 writes `builds.json` again: each zip with the same size
+  and SHA-256, and the setups.
 
 The build checks the kind by the built bytes (T1's test 2). `read-constants.cs` (a .NET file-based program, which the
 release SDK runs) reads `BuildKind.Tester`, `FirstRunSwitch.Welcome` and `Proofs.On` from `Founderizer.App.dll`, and
 the build stops when one is not what its command line asked; `builds.json` says the three as the built file says them.
-No file of a signed build, and not its setup, holds the tester's first line or key, in UTF-8 or UTF-16, and its launcher
-holds no BouncyCastle. A tester build's `Founderizer.Core.dll` holds both, with the key of `tester-key.pub`, and none of
-our own files or its setup has a signature. No build starts while a variable whose name starts with `Founderizer` (with
-no regard to case, so the proofs' `FOUNDERIZER_UPDATE_*` too) or one named `DefineConstants` is set for the machine, the
-user or the build's process. What a tester setup and its update check (`Setup.Run` and `Updater` under `TESTER`) is the
-next part of T1, after U6a: until then a tester setup installs nothing, because its own file has no signature.
+The `Founderizer.App.dll` of a build with no proofs names no `GetEnvironmentVariable`. No file of a signed build, and
+not its setup, holds the tester's first line, its key or `downloads/tester/`, in UTF-8 or UTF-16, and its launcher
+holds no BouncyCastle and no type of `Founderizer.Core` (the launcher takes `Founderizer.Core` in both kinds, and the
+trimmer takes it out of a signed one; the script reads two of Core's type names, `$coreNames`, and a tester launcher
+must hold both, so the check cannot go stale). A tester build's `Founderizer.Core.dll` and its launcher hold the first line and the key of `tester-key.pub`, its
+setup holds them and its manifest's signature outside the zip, and none of our own files or its setup has a signature.
+No build starts while a variable whose name starts with `Founderizer` (with no regard to case, so the proofs'
+`FOUNDERIZER_UPDATE_*` too) or one named `DefineConstants` is set for the machine, the user or the build's process.
+
+**What a tester build checks** (T1, "What a tester build checks", points 2 and 3). Its setup has no signature to
+check, so `Setup.Run` under `TESTER` checks the tester manifest that it carries (`manifest.json`, from
+`-p:BuildManifest`): the signature of the tester key, this kind of PC and no hold, the zip's size and SHA-256, the
+unpack with the manifest's version, build and kind of PC, and `"tester": true` in the build
+(`Founderizer.Install/TesterMark.cs`). A tester setup with no manifest installs nothing. It installs nothing where a
+folder of `builds\` is no tester build, and asks that again just before it writes a pointer. Its update reads
+`downloads/tester/windows-<arch>.json` with the same key (`Updater` under `TESTER`), and takes a tester build, or a
+build with no mark only when each of its `.exe` and `.dll` files carries the signature of its own `Founderizer.App.exe`
+(the move to the signed build, by `Publisher.Refusal`). `Publisher.cs`, `BuildFiles.cs` and the signed kind's methods
+do not change.
+
+**The tests of the tester code run only in a tester build.** The compiler leaves the `TESTER` code out of every other
+build, so `TesterManifestTests` (`Founderizer.Core.Tests`) and `TesterMarkTests` (`Founderizer.Windows.Tests`) compile
+only with `-p:FounderizerTester=true`, and no run of `ship.py` runs a C# test. So a change of a file that has `TESTER`
+code, or of what that code calls, runs both test projects with the switch on a Windows lane before its push
+(`../README.md`, "Build and test"; `../vm/cloud/README.md`, `cloud.sh <lane> test --tester`).
 
 ## The SDK and the lock files
 

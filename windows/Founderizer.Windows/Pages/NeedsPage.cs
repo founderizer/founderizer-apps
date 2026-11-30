@@ -97,7 +97,7 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
             // The pictures of its options, as a message's: the request draws again when one came.
             step.Show(hand with { Options = reads.Mark(hand.Options) },
                       AnswerBoxModel.CanSend(next, at, hand.Answer.Draft, hand.Answer.Files.Count,
-                                            held: hand.Answer.KeyHold is not null));
+                                            held: hand.Answer.KeyHold is not null, wordsOnly: hand.Answer.WordsOnly));
         }
         else step.Visibility = Visibility.Collapsed;
         emptyWords.Text = model.EmptyWords;
@@ -128,6 +128,12 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
     public void Type(long need, string text) => source.SetAnswerDraft(need, text);
 
     public void Answer(long need) => source.Hold(need, CardAnswer.Typed);
+
+    // A card with steps (owner feature need_steps): a press that goes on shows the next question at hand and sends
+    // nothing, the last one waits 5 seconds with Undo (OwnerStore.PressQuestion), and a done mark goes back.
+    public void PressQuestion(long need, int question, int choice) => source.PressQuestion(need, question, choice);
+
+    public void BackTo(long need, int question) => source.BackTo(need, question);
 
     /// <summary>Undo: the answer goes nowhere, and the request is at hand again, opened as it was; the store's change
     /// draws it.</summary>

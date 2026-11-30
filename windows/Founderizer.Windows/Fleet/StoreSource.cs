@@ -124,13 +124,55 @@ public sealed class StoreSource : IFleetSource
             Hub = () => store.State.Hub,
             Choices = Choices(),
             Refresh = store.RefreshAsync,
-            Fresh = () => store.State.IsFresh(DateTimeOffset.UtcNow),
+            // Its reads only while the window is in front (the readers of U6a: a minimized window read every 5 seconds).
+            Fresh = ManagerSetupSettings.InFront(() => store.State, () => DateTimeOffset.UtcNow),
         }, mark);
     }
 
     /// <summary>**The manager's rename that this reading shows** (piece U3b, <see cref="ManagerSetupMark.TakeRename"/>): the
     /// kept mark goes to the new name, and the window moves the manager's pages there. Null for none.</summary>
     internal (string Was, string Now)? TakeRename(StoreState next) => ManagerSetupMark.TakeRename(next, Choices());
+
+    // ---------------------------------------------------------------- piece U6a: the sign-in of a signed-out agent
+
+    private AgentSignIn? signIns;
+#if PROOFS
+    private ManagerSetup? signInStandIn;
+#endif
+
+    /// <summary>**The sign-in of an active agent that its provider signed out, in place of its chat** (piece U6a, <see
+    /// cref="AgentSignIn"/>), or null for its chat; never for a store that can be no owner's computer. Made at the window's
+    /// first ask, before the chat that it asks for opens: from then on it follows each state of the store (the chat that is
+    /// open while the window is in front), and a read of another agent that changes what its chat's place shows is a change
+    /// of this source, so that the window asks again. A build with the proofs' switch takes the stand-in of
+    /// FOUNDERIZER_SIGNIN_READINGS for the manager's chat in its place (<see cref="SetupStandIn.CreateSignIn"/>).</summary>
+    internal ManagerSetup? SignInOf(string agent)
+    {
+#if PROOFS
+        if (agent == "juno" && SetupStandIn.CreateSignIn() is { } standIn)
+        {
+            // The type by its whole name: in this class, ManagerSetup is the method of the manager's first setup.
+            signInStandIn ??= Founderizer.Setup.Agents.ManagerSetup.ForSignIn(
+                new ManagerSetupSettings { Calls = standIn, Fleet = standIn.Fleet, Choices = Choices() }, SetupStandIn.Hub, "db-1", agent);
+            return signInStandIn.View.Ended ? null : signInStandIn;
+        }
+#endif
+        if (box is null) return null;
+        if (signIns is not { } signIn)
+        {
+            signIns = signIn = new AgentSignIn(new AgentSignInSettings
+            {
+                Calls = Founderizer.Owner.Reads.OwnerReads.Of(store),
+                State = () => store.State,
+                Choices = Choices(),
+                Refresh = store.RefreshAsync,
+            });
+            store.Changed += (_, change) => signIn.Note(change.After);
+            signIn.Changed += (_, _) => Changed?.Invoke(this, new FleetChange(store.State, Stopwatch.GetTimestamp()));
+            signIn.Note(store.State);
+        }
+        return signIn.Of(store.State, agent, DateTimeOffset.UtcNow);
+    }
 
     private Func<CloudProvider, ICloud>? clouds;
 
@@ -182,7 +224,13 @@ public sealed class StoreSource : IFleetSource
         return null;
     }
 
-    public void SetFront(bool front) => store.SetFront(front);
+    public void SetFront(bool front)
+    {
+        store.SetFront(front);
+        // The store raises no change for its place in front alone: the reads of an agent's sign-in (piece U6a) stop behind,
+        // and the read of a chat that is open goes at once when the window comes to the front, not after a turn of 30 s.
+        signIns?.Note(store.State);
+    }
 
     // A page that opens reads at once, as the iPhone's chat and task pages do (beginWait, then refresh).
     public void OpenChat(string? agent)
@@ -214,6 +262,10 @@ public sealed class StoreSource : IFleetSource
     public string? Hold(long need, CardAnswer answer) => store.Hold(need, answer);
 
     public void Undo(long need) => store.Undo(need);
+
+    public void PressQuestion(long need, int question, int choice) => store.PressQuestion(need, question, choice);
+
+    public void BackTo(long need, int question) => store.BackTo(need, question);
 
     public void TicksShown(long need, long number) => store.TicksShown(need, number);
 

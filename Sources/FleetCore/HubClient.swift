@@ -259,16 +259,28 @@ public final class HubClient: Sendable {
     /// places, and each one used to make a session of its own with a delegate. A session with a delegate lives until
     /// it is invalidated, and none of them ever was, so every client stayed in memory for as long as the app ran. The
     /// configuration and the delegate are the same for all of them, so one session serves them all.
-    private static let shared: URLSession = {
+    private static let shared = URLSession(configuration: hardened(idle: 10, whole: 15), delegate: NoRedirects(),
+                                           delegateQueue: nil)
+    /// **The one session of the two routes that move a file's bytes** (`upload`, `attachment`), with a file's limits
+    /// (`MessageAttachment.fileWhole`, `fileIdle`; an upload's own, `uploadIdle`): with the 10 s and 15 s of a read, a
+    /// file of some megabytes did not go on a slow link, and its Try again did not either. The words of a failure do
+    /// not change.
+    private static let files = URLSession(configuration: hardened(idle: MessageAttachment.fileIdle,
+                                                                  whole: MessageAttachment.fileWhole),
+                                          delegate: NoRedirects(), delegateQueue: nil)
+
+    /// A session's configuration: ephemeral, no cookie, no credential and no cache, and its two time limits (`idle`:
+    /// the seconds with no data after which a request ends; `whole`: the seconds that a request has in all).
+    private static func hardened(idle: TimeInterval, whole: TimeInterval) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 10
-        configuration.timeoutIntervalForResource = 15
-        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-    }()
+        configuration.timeoutIntervalForRequest = idle
+        configuration.timeoutIntervalForResource = whole
+        return configuration
+    }
     private let session: URLSession
     /// The reads it shares (`HubReads`): the app's one, or a test's own, so no other suite's write reaches the test.
     private let reads: HubReads
@@ -449,7 +461,8 @@ public final class HubClient: Sendable {
         request.setValue(requestID.uuidString.lowercased(), forHTTPHeaderField: "X-Fleet-Request-Id")
         request.setValue(MessageAttachment.safeName(name, mime: mime), forHTTPHeaderField: "X-Fleet-Name")
         request.httpBody = data
-        let file = try JSONDecoder().decode(MessageAttachment.self, from: await perform(request))
+        request.timeoutInterval = MessageAttachment.uploadIdle(data.count)     // a request's own limit wins
+        let file = try JSONDecoder().decode(MessageAttachment.self, from: await send(request, through: Self.files))
         try file.validate()
         guard file.mime == mime, file.matches(data) else { throw AttachmentError.bytes }
         return file
@@ -483,7 +496,8 @@ public final class HubClient: Sendable {
         var parts = URLComponents(url: hub.appendingPathComponent("ui/attachments/\(file.id)"),
                                   resolvingAgainstBaseURL: false)!
         parts.queryItems = [.init(name: "db", value: database)]
-        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: MessageAttachment.sizeLimit)
+        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: MessageAttachment.sizeLimit,
+                                                      file: true)
         guard file.matches(data) else { throw AttachmentError.bytes }
         return data
     }
@@ -1239,15 +1253,18 @@ public final class HubClient: Sendable {
     }
 
     /// A bounded read of the hub. **An identical read on its way shares its answer** (`HubReads`), unless the caller
-    /// checks the answer in a way of its own (`shared: false`: a checked output, a desktop frame).
+    /// checks the answer in a way of its own (`shared: false`: a checked output, a desktop frame). `file`: the read
+    /// takes a file's time limits (`files`).
     private func boundedArtifactRead(_ request: URLRequest, limit: Int, checkedOutputs: Bool = false, shared: Bool = true,
+                                     file: Bool = false,
                                      validate: @escaping @Sendable (HTTPURLResponse) throws -> Void = { _ in }) async throws -> (Data, HTTPURLResponse) {
-        guard shared, let key = HubReads.key(request, in: session.configuration), let url = request.url else {
-            return try await transferRead(request, limit: limit, checkedOutputs: checkedOutputs, validate: validate)
+        guard shared, let key = HubReads.key(request, in: limits(file: file)), let url = request.url else {
+            return try await transferRead(request, limit: limit, checkedOutputs: checkedOutputs, file: file,
+                                          validate: validate)
         }
         let answer = try await reads.share(key) { [self] in
             let (data, response) = try await transferRead(request, limit: limit, checkedOutputs: checkedOutputs,
-                                                          validate: validate)
+                                                          file: file, validate: validate)
             return HubReads.Answer(data: data, response: response)
         }
         // An answer that another client's read of the same address and limits brought keeps this read's own bound.
@@ -1258,10 +1275,15 @@ public final class HubClient: Sendable {
         return (answer.data, response)
     }
 
-    private func transferRead(_ request: URLRequest, limit: Int, checkedOutputs: Bool,
+    /// The time limits of a read (this client's session), or of a file's read (`files`).
+    private func limits(file: Bool) -> URLSessionConfiguration {
+        file ? Self.files.configuration : session.configuration
+    }
+
+    private func transferRead(_ request: URLRequest, limit: Int, checkedOutputs: Bool, file: Bool,
                               validate: @Sendable (HTTPURLResponse) throws -> Void) async throws -> (Data, HTTPURLResponse) {
         // A separate ephemeral session lets every failure/cancellation stop the transfer immediately.
-        let transfer = URLSession(configuration: session.configuration, delegate: NoRedirects(), delegateQueue: nil)
+        let transfer = URLSession(configuration: limits(file: file), delegate: NoRedirects(), delegateQueue: nil)
         defer { transfer.invalidateAndCancel() }
         // With this Mac's key, to the hub's number, and its answer under this request's own address (`hubBytes`).
         let (bytes, response) = try await transfer.hubBytes(for: request)
@@ -1290,8 +1312,9 @@ public final class HubClient: Sendable {
         }.data
     }
 
-    private func send(_ request: URLRequest) async throws -> Data {
-        let (data, response) = try await session.hubData(for: request)
+    /// `carrier`: the session that carries it (`files`), or nil for this client's own.
+    private func send(_ request: URLRequest, through carrier: URLSession? = nil) async throws -> Data {
+        let (data, response) = try await (carrier ?? session).hubData(for: request)
         HubWrites.note(request)
         guard let response = response as? HTTPURLResponse else { throw HubError.invalidResponse }
         guard response.statusCode == 200 else { throw HubError.refusal(.read(status: response.statusCode, body: data)) }

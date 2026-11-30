@@ -293,7 +293,11 @@ public enum FileSymbol { Picture, Pdf, Zip, Text }
 /// index.
 /// `clarify` and `talk` (owner API 1.272, feature `need_clarify`): the card takes his message under it now
 /// (<see cref="Clarifies"/>), and his talk with the manager there, oldest first (<see cref="NeedMessage"/>); a hub with
-/// `need_talk` alone sends `talk` empty, and one before it none.</summary>
+/// `need_talk` alone sends `talk` empty, and one before it none.
+/// `steps` and `steps_chosen` (owner API 1.404, feature `need_steps`): the two or three questions of a card with steps,
+/// and the indexes that he pressed, one for each question pressed; null on every other card and from a hub before that
+/// version. They are read leniently, as `secret` is: a value that does not read gives the card of before
+/// (<see cref="CardQuestions.Of"/>), never a failed read of the whole state.</summary>
 public sealed record OwnerNeed(
     long Id,
     string Title,
@@ -326,7 +330,9 @@ public sealed record OwnerNeed(
     IReadOnlyList<MessageAttachment>? Pictures = null,
     bool? Clarify = null,
     IReadOnlyList<NeedMessage>? Talk = null,
-    bool? Team = null)
+    bool? Team = null,
+    [property: JsonPropertyName("steps")] JsonElement? RawSteps = null,
+    [property: JsonPropertyName("steps_chosen")] JsonElement? RawStepsChosen = null)
 {
     [JsonIgnore] public bool IsOpen => Answered is null && Answer is null;
 
@@ -396,13 +402,48 @@ public sealed record OwnerNeed(
     [JsonIgnore] public bool Combines => Multi == true && Choices.Count >= 2;
 
     /// <summary>He answered it in his own words (OwnerNeed.answeredInWords): no option pressed or ticked, and no secure
-    /// form.</summary>
-    [JsonIgnore] public bool AnsweredInWords => !IsOpen && Chosen is null && (Chose ?? []).Count == 0 && !AsksForSecret;
+    /// form. **On a card with steps by the design's own rule** (steps-build-design.md, section 2): in words when the hub
+    /// keeps no presses, or fewer than the card's questions that are not the one press of an option of the first question
+    /// that ends the card (No); `chosen` is the first press of every answer there, also of words at a later question.</summary>
+    [JsonIgnore]
+    public bool AnsweredInWords
+    {
+        get
+        {
+            if (IsOpen || AsksForSecret) return false;
+            var questions = CardQuestions.Of(this);
+            if (questions.Count == 0) return Chosen is null && (Chose ?? []).Count == 0;
+            var pressed = StepsChosen;
+            if (pressed is null) return true;
+            return pressed.Count < questions.Count && !(pressed.Count == 1 && CardQuestions.Ends(questions, (int)pressed[0]));
+        }
+    }
+
+    /// <summary>The indexes that he pressed on a card with steps, one for each question pressed (`steps_chosen`), or null:
+    /// a card with none, an answer that has none, and a value that does not read as a list of whole numbers.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<long>? StepsChosen
+    {
+        get
+        {
+            if (RawStepsChosen is not { ValueKind: JsonValueKind.Array } raw) return null;
+            var pressed = new List<long>();
+            foreach (var item in raw.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Number || !item.TryGetInt64(out var index) || index < 0) return null;
+                pressed.Add(index);
+            }
+            return pressed;
+        }
+    }
 
     /// <summary><paramref name="words"/> are an option of this request, or its ticked options as the hub joins them
-    /// (OwnerNeed.offers): what a press writes as the answer.</summary>
+    /// (OwnerNeed.offers): what a press writes as the answer. On a card with steps, the hub's text of a press: a line for
+    /// each question with one of its options, or the one line of an option of the first question that ends the card
+    /// (<see cref="CardQuestions.IsPress"/>).</summary>
     public bool Offers(string words)
     {
+        if (CardQuestions.Of(this) is { Count: > 0 } questions) return CardQuestions.IsPress(questions, words);
         var choices = Choices;
         if (choices.Contains(words)) return true;
         var parts = words.Split("; ");

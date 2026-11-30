@@ -729,6 +729,12 @@ final class FleetStore {
     var detail: DetailCard? {
         didSet {
             guard detail != oldValue else { return }
+            // Every change of the card ends every hover. A closed card keeps its rows in its panel off the screen
+            // (ModalHolder.close): they get no exit, and they do not go away. In the hover tests such a hover also ended
+            // without this call. But the tests' windows are off the screen, the real pointer is never on them, and the
+            // card's panel is never key there, so they cannot show that the app's own close ends it. Keep this call: it
+            // is the rule that ends it (`endTaskHovers`).
+            endTaskHovers()
             childThreadRequest = nil
             detailHoldsEscape = false
             detailKeyForms = [:]
@@ -1088,7 +1094,16 @@ final class FleetStore {
         /// shows with the bolt in place of the ZIP's name. nil for every other file, and for one that a version before it
         /// kept.
         var skill: String?
-        enum CodingKeys: String, CodingKey { case requestID, name, mime, size, attachmentID, failure, hubCreated, skill }
+        /// **The hub and the database where he picked it** (`filesFleet`; the readers of 26 November 2026): a box keeps
+        /// its files when he connects to another hub, and a file goes up, and goes with a message, only on its own. nil
+        /// for a file that a version before it kept, until the first reading gives it the fleet of then.
+        var fleet: String?
+        /// The number of its next upload, when it is not `requestID`: an upload for its age takes a new one, because
+        /// the hub answers an upload number that it knows with the row of before, and sweeps that row at its hour.
+        var uploadID: UUID?
+        enum CodingKeys: String, CodingKey {
+            case requestID, name, mime, size, attachmentID, failure, hubCreated, skill, fleet, uploadID
+        }
         var id: UUID { requestID }
         var isOnHub: Bool { attachmentID != nil }
     }
@@ -1195,7 +1210,11 @@ final class FleetStore {
         composer.hasPrefix("task:") ? String(l10n: "Guidance carries at most \(MessageAttachment.perMessage) files.")
                                     : String(l10n: "A message carries at most \(MessageAttachment.perMessage) files.")
     }
-    func stagedFiles(for composer: String) -> [StagedFile] { staged[composer] ?? [] }
+    /// The files of this composer **on the hub and database that this store reads now**: the box shows them, and only
+    /// they go up and go with a message. A file of another fleet waits for it, kept.
+    func stagedFiles(for composer: String) -> [StagedFile] {
+        (staged[composer] ?? []).filter { $0.fleet == nil || $0.fleet == filesFleet }
+    }
     func readyFiles(for composer: String) -> [Int] { stagedFiles(for: composer).compactMap(\.attachmentID) }
     /// A file that is not on the hub, or a skill whose gift the hub refused (`skillRefused`): its chip says why, and
     /// Send waits until he takes it out.
@@ -1207,8 +1226,12 @@ final class FleetStore {
     }
 
     /// The owner picked a file. The bytes are written beside the Outbox **before** anything is sent, then the file
-    /// goes up with its own number; the message that carries it names only that number.
-    func stage(_ data: Data, name: String, mime: String, for composer: String, skill: String? = nil) async {
+    /// goes up with its own number; the message that carries it names only that number. **Several files that he picked
+    /// at once are staged first, each shown at once, and then go up** (`sending: false`, then `sendStaged`; the readers
+    /// of 26 November 2026): with minutes for each file on a slow link, the second and the third showed only after the
+    /// first was up, and the app lost them when it stopped meanwhile.
+    func stage(_ data: Data, name: String, mime: String, for composer: String, skill: String? = nil,
+               sending: Bool = true) async {
         guard storageError == nil else { return }
         guard stagedFiles(for: composer).count < MessageAttachment.perMessage else {
             fileErrors[composer] = atMostFiles(composer)
@@ -1232,8 +1255,9 @@ final class FleetStore {
             fileErrors[composer] = AttachmentError.tooLarge.errorDescription
             return
         }
-        let file = StagedFile(requestID: UUID(), name: MessageAttachment.safeName(name, mime: mime), mime: mime,
+        var file = StagedFile(requestID: UUID(), name: MessageAttachment.safeName(name, mime: mime), mime: mime,
                               size: data.count, skill: skill)
+        file.fleet = filesFleet
         do {
             try FileManager.default.createDirectory(at: stagedDirectory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
@@ -1244,18 +1268,47 @@ final class FleetStore {
         }
         staged[composer, default: []].append(file)
         keepStaged()
-        await upload(file, for: composer)
+        if sending { await sendStaged(in: composer) }
+    }
+
+    /// **Each file of this composer that waits goes up, one after the other**, in the order that he picked them: a
+    /// file that is not on the hub, has no failure (his Retry sends that one) and does not go up now. One run for each
+    /// composer at a time takes the files that he picks while it runs too.
+    func sendStaged(in composer: String) async {
+        guard stagedSenders.insert(composer).inserted else { return }
+        defer { stagedSenders.remove(composer) }
+        // each file once for each hub and database: a change of them (`forgetFilesOfAnotherFleet`) sends it again
+        var tried: Set<String> = []
+        func key(_ file: StagedFile) -> String { "\(file.requestID) \(filesGeneration)" }
+        while let next = stagedFiles(for: composer).first(where: { waitsToGoUp($0) && !tried.contains(key($0)) }) {
+            tried.insert(key(next))
+            await upload(next, for: composer)
+        }
+    }
+
+    /// The file is not on the hub, did not fail, and does not go up now.
+    private func waitsToGoUp(_ file: StagedFile) -> Bool {
+        !file.isOnHub && file.failure == nil && !uploading.contains(file.requestID)
+    }
+
+    /// **A file that waits goes up at the first reading of a hub and database** (`sendStaged`): one that the app left
+    /// when it stopped in the middle of its upload stood with no mark and no Retry, and never went (the readers of 26
+    /// November 2026); one whose upload a change of hub or database stopped goes up to the new one.
+    private func resumeStaged() {
+        for composer in staged.keys where stagedFiles(for: composer).contains(where: waitsToGoUp) {
+            Task { await sendStaged(in: composer) }
+        }
     }
 
     /// One file from a place on this Mac: a picture becomes the bytes that travel well, another file goes as it is. **A
     /// skill's folder or ZIP, in a box that takes skills, is a skill** (`takesSkills`, `SkillPackage`): the folder
     /// becomes one ZIP first; any other folder gets the words of a type that the hub does not take, as before.
-    func stage(contentsOf url: URL, for composer: String) async {
+    func stage(contentsOf url: URL, for composer: String, sending: Bool = true) async {
         if takesSkills(composer) {
             let opened = url.startAccessingSecurityScopedResource()
             defer { if opened { url.stopAccessingSecurityScopedResource() } }
             if SkillPackage.isSkillFolder(url) {
-                await stageSkill(folder: url, for: composer)
+                await stageSkill(folder: url, for: composer, sending: sending)
                 return
             }
         }
@@ -1271,7 +1324,7 @@ final class FleetStore {
         }
         let shown = filesTaken(by: composer) == .shown
         if mime.hasPrefix("image/"), let picture = try? MessageAttachment.imageForSending(data, shown: shown) {
-            await stage(picture.data, name: url.lastPathComponent, mime: picture.mime, for: composer)
+            await stage(picture.data, name: url.lastPathComponent, mime: picture.mime, for: composer, sending: sending)
         } else if mime.hasPrefix("image/"), shown {
             // A picture that could not be made small enough would not reach a session with no shell as it is.
             fileErrors[composer] = String(l10n: "That file did not open.")
@@ -1279,7 +1332,7 @@ final class FleetStore {
             // a ZIP whose SKILL.md stands at its root or under its one top folder is a skill (`SkillPackage.isSkill`)
             let skill = mime == "application/zip" && takesSkills(composer)
                 ? SkillPackage.name(inZip: data, fileName: url.lastPathComponent) : nil
-            await stage(data, name: url.lastPathComponent, mime: mime, for: composer, skill: skill)
+            await stage(data, name: url.lastPathComponent, mime: mime, for: composer, skill: skill, sending: sending)
         }
     }
 
@@ -1287,7 +1340,7 @@ final class FleetStore {
     /// the Mac's ZIP of it read the disk. Its name is its `SKILL.md`'s, else the folder's. Plain files of more than a
     /// file's limit get the words of a file too large, and a folder that the Mac does not read or zip the words of a
     /// file that did not open.
-    private func stageSkill(folder: URL, for composer: String) async {
+    private func stageSkill(folder: URL, for composer: String, sending: Bool = true) async {
         guard storageError == nil else { return }
         guard stagedFiles(for: composer).count < MessageAttachment.perMessage else {
             fileErrors[composer] = atMostFiles(composer)
@@ -1301,7 +1354,7 @@ final class FleetStore {
         switch made {
         case .success(let (data, name)):
             await stage(data, name: folder.resolvingSymlinksInPath().lastPathComponent + ".zip", mime: "application/zip",
-                        for: composer, skill: name)
+                        for: composer, skill: name, sending: sending)
         case .failure(.tooLarge): fileErrors[composer] = AttachmentError.tooLarge.errorDescription
         case .failure(.unreadable): fileErrors[composer] = String(l10n: "That file did not open.")
         }
@@ -1310,6 +1363,8 @@ final class FleetStore {
     /// Sends one staged file up, with its own number. A file that is already on the hub never goes again.
     func upload(_ file: StagedFile, for composer: String) async {
         guard let state, !file.isOnHub, !uploading.contains(file.requestID) else { return }
+        // only to the hub and database where he picked it (`StagedFile.fleet`)
+        guard file.fleet == nil || file.fleet == filesFleet else { return }
         // Only a regular file of a staged file's size is read, with no wait (`KeptFile`). A larger file there is not
         // one that this app staged: it gets the words that the upload gave it before, with no read of it.
         func readForUpload(_ failure: String?) {
@@ -1330,21 +1385,42 @@ final class FleetStore {
         uploading.insert(file.requestID)
         defer { uploading.remove(file.requestID) }
         readForUpload(nil)
+        let uploader = client, label = installation, address = hub, database = state.db
+        let name = file.name, mime = file.mime, id = file.uploadID ?? file.requestID
+        let sending = Task {
+            try await uploader.upload(data, name: name, mime: mime, requestID: id, client: label, hub: address,
+                                      database: database)
+        }
+        uploadSends[file.requestID] = sending
+        defer { uploadSends[file.requestID] = nil }
+        // He took the file out while it went up (`removeStaged`): its send stopped, and no row is left to mark. A
+        // change of hub or database stopped it too (`forgetFilesOfAnotherFleet`): it goes up to the new one, and its
+        // answer of before marks nothing.
+        let generation = filesGeneration
+        func stillStaged() -> Bool {
+            generation == filesGeneration && stagedFiles(for: composer).contains { $0.requestID == file.requestID }
+        }
+        // after this run ends (`uploading`), the files of the new hub or database go up (`sendStaged`)
+        func again() { if generation != filesGeneration { Task { await self.sendStaged(in: composer) } } }
         do {
-            let sent = try await client.upload(data, name: file.name, mime: file.mime, requestID: file.requestID,
-                                               client: installation, hub: hub, database: state.db)
+            let sent = try await withTaskCancellationHandler { try await sending.value } onCancel: { sending.cancel() }
+            guard stillStaged() else { return again() }
             change(file, in: composer) { $0.attachmentID = sent.id; $0.hubCreated = sent.created; $0.failure = nil }
         } catch {
+            guard stillStaged() else { return again() }
             change(file, in: composer) {
                 $0.failure = (error as? LocalizedError)?.errorDescription ?? String(l10n: "The file did not go up.")
             }
         }
     }
 
+    /// **A file that goes up leaves at once, and its upload stops**: the X did nothing while it went, which was 15 s
+    /// at most and is minutes now on a slow link (`MessageAttachment.fileWhole`). The hub keeps a file that it took
+    /// before the stop, but no message of this Mac names it.
     func removeStaged(_ file: StagedFile, for composer: String) {
-        guard !uploading.contains(file.requestID) else { return }
+        uploadSends[file.requestID]?.cancel()
         try? FileManager.default.removeItem(at: stagedURL(file))
-        staged[composer] = stagedFiles(for: composer).filter { $0.requestID != file.requestID }
+        staged[composer] = (staged[composer] ?? []).filter { $0.requestID != file.requestID }
         if staged[composer]?.isEmpty == true { staged[composer] = nil }
         keepStaged()
     }
@@ -1353,15 +1429,26 @@ final class FleetStore {
     /// up longer ago than `uploadStaysFor` goes up again first, under its own request number, so the hub makes a new
     /// row for it once its sweep took the old one. nil while a file is not on the hub, or did not go up again: its
     /// chip says why, and Send stays.
+    ///
+    /// **Each one under a new upload number** (`uploadID`): the hub answers a number that it knows with its row of
+    /// before, which it sweeps at that row's hour all the same. **nil when the hub or its database changed while a file
+    /// went up again, or a file of the composer went meanwhile** (the readers of 26 November 2026): the caller then
+    /// sends nothing, and reads his words after this, so the words of an old item 7 never answer the new item 7.
     func freshFiles(for composer: String) async -> [Int]? {
-        let now = state?.time ?? 0
+        guard let state else { return nil }
+        let generation = filesGeneration, files = Set(stagedFiles(for: composer).map(\.requestID))
+        func unchanged() -> Bool {
+            generation == filesGeneration && files.isSubset(of: Set(stagedFiles(for: composer).map(\.requestID)))
+        }
+        let now = state.time
         for file in stagedFiles(for: composer) where file.isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor {
-            change(file, in: composer) { $0.attachmentID = nil; $0.hubCreated = nil }
+            change(file, in: composer) { $0.attachmentID = nil; $0.hubCreated = nil; $0.uploadID = UUID() }
             if let again = stagedFiles(for: composer).first(where: { $0.requestID == file.requestID }) {
                 await upload(again, for: composer)
             }
+            guard unchanged() else { return nil }
         }
-        guard !filesAreWaiting(for: composer) else { return nil }
+        guard unchanged(), !filesAreWaiting(for: composer) else { return nil }
         return readyFiles(for: composer)
     }
 
@@ -1376,7 +1463,7 @@ final class FleetStore {
                 let task = state.tasks.first { $0.id == id }
                 guard task?.isTerminal == true || task?.from_conversation == true else { continue }
             }
-            for file in stagedFiles(for: composer) { removeStaged(file, for: composer) }
+            for file in staged[composer] ?? [] { removeStaged(file, for: composer) }
             fileErrors[composer] = nil
         }
     }
@@ -1385,12 +1472,12 @@ final class FleetStore {
     /// stays for the next message.
     private func clearStaged(_ composer: String, sent: [Int]) {
         guard !sent.isEmpty else { return }
-        for file in stagedFiles(for: composer) where file.attachmentID.map(sent.contains) == true {
+        // (the files of this fleet: another database numbers its own files with the same numbers)
+        let gone = Set(stagedFiles(for: composer).filter { $0.attachmentID.map(sent.contains) == true }.map(\.requestID))
+        for file in staged[composer] ?? [] where gone.contains(file.requestID) {
             try? FileManager.default.removeItem(at: stagedURL(file))
         }
-        staged[composer] = stagedFiles(for: composer).filter { file in
-            file.attachmentID.map { !sent.contains($0) } ?? true
-        }
+        staged[composer] = (staged[composer] ?? []).filter { !gone.contains($0.requestID) }
         if staged[composer]?.isEmpty == true { staged[composer] = nil }
         keepStaged()
     }
@@ -1789,6 +1876,11 @@ final class FleetStore {
     /// so nothing is lost and nothing is sent twice. The phone keeps them the same way (`MobileStore`).
     private(set) var staged: [String: [StagedFile]] = [:]
     private(set) var uploading: Set<UUID> = []
+    /// The send of each upload that runs now, by the file's own number: the X of a file that goes up stops it
+    /// (`removeStaged`).
+    @ObservationIgnored private var uploadSends: [UUID: Task<MessageAttachment, Error>] = [:]
+    /// The composers whose files go up now, one after the other (`sendStaged`).
+    @ObservationIgnored private var stagedSenders: Set<String> = []
     /// **What went wrong with a file he picked, in the composer he picked it for and in no other** (T-14). One line
     /// for the whole app said "This file did not come." in every chat's composer, Atlas's too, when one picture of
     /// one message in Manager's chat did not load while the hub was away.
@@ -1835,15 +1927,33 @@ final class FleetStore {
         guard fleet != filesFleet else { return }
         filesFleet = fleet
         filesGeneration += 1
-        picturePreviews = PicturePreviews()
-        // A chip that went up to the hub before names a file of that hub: it goes up again before its send
-        // (`freshFiles`). A chip of the same hub gets its own row back, under its own request number.
-        for (composer, files) in staged where files.contains(where: { $0.hubCreated != nil }) {
-            staged[composer] = files.map { var file = $0; file.hubCreated = nil; return file }
+        // An upload to the hub or database of before stops: its number would name a file of no fleet that this Mac
+        // reads now. The files of another hub wait for it, kept (`stagedFiles`); those of another database of this
+        // hub go, with their bytes, as that database went. A file that a version before kept takes this fleet.
+        for send in uploadSends.values { send.cancel() }
+        if let fleet {
+            let here = hub.absoluteString + "\n"
+            for composer in Array(staged.keys) {
+                var files: [StagedFile] = []
+                for var file in staged[composer] ?? [] {
+                    if let own = file.fleet, own.hasPrefix(here), own != fleet {
+                        try? FileManager.default.removeItem(at: stagedURL(file))
+                        continue
+                    }
+                    // a file that a version before kept: it takes this fleet, and goes up again before its send
+                    if file.fleet == nil { file.fleet = fleet; file.hubCreated = nil }
+                    files.append(file)
+                }
+                staged[composer] = files.isEmpty ? nil : files
+            }
         }
+        picturePreviews = PicturePreviews()
+        // (a file keeps the hub's time of its upload: it is of its own fleet, `StagedFile.fleet`, and `freshFiles`
+        // reads it there; at each start it went, and each file went up again before its next send)
         keepStaged()
         fileData = [:]; fileSums = [:]; fileOrder = []; fileReads = []
         unloadedFiles = []; fileProblems = [:]
+        if state != nil { resumeStaged() }
     }
     private let client = HubClient()
     private let knowledge = KnowledgeClient()
@@ -2623,6 +2733,16 @@ final class FleetStore {
         }
         BuildRecords.shared.remove { $0.hub == address }
         InstallRecords.shared.remove { $0.hub == address }
+        // The files that he picked on this hub, with their bytes: no chip and no X shows them again (`fleet`).
+        for composer in Array(staged.keys) {
+            let kept = (staged[composer] ?? []).filter { file in
+                guard file.fleet?.hasPrefix(address + "\n") == true else { return true }
+                try? FileManager.default.removeItem(at: stagedURL(file))
+                return false
+            }
+            staged[composer] = kept.isEmpty ? nil : kept
+        }
+        keepStaged()
         // In the app's settings: every value under this hub's address.
         StartAgain.forgetKept(hub: old, hubServerDeleted: hubServerDeleted)
         if hubServerDeleted { StartAgain.forgetMacKey(hub: old) } else { StartAgain.LeftHubs.note(old) }
@@ -2908,11 +3028,13 @@ final class FleetStore {
     /// given here leave his box's own words as they are. `steps`: on a card with steps, the indexes that he pressed
     /// before the question that his words answer (owner feature `need_steps`).
     func send(needID: Int? = nil, words: String? = nil, steps: [Int]? = nil) async {
-        let text = words ?? needID.map { answers[String($0)] ?? "" } ?? draft(for: chatAgent)
-        let recipient = needID.flatMap { id in state?.needs.first { $0.id == id }?.by } ?? chatAgent
-        let composer = needID.map { Self.stageKey(need: $0) } ?? Self.stageKey(agent: chatAgent)
-        // A file that went up an hour ago may be another file under its number by now: it goes up again first.
+        let agent = chatAgent
+        let composer = needID.map { Self.stageKey(need: $0) } ?? Self.stageKey(agent: agent)
+        // A file that went up an hour ago may be another file under its number by now: it goes up again first. A new
+        // database meanwhile stops the send (`freshFiles`); his words are read after it, with what he typed meanwhile.
         guard let ready = await freshFiles(for: composer) else { return }
+        let text = words ?? needID.map { answers[String($0)] ?? "" } ?? draft(for: agent)
+        let recipient = needID.flatMap { id in state?.needs.first { $0.id == id }?.by } ?? agent
         let (files, gifts) = outgoing(ready, of: composer)
         await sendText(text, needID: needID, recipient: recipient, files: files, gifts: gifts, steps: steps)
     }

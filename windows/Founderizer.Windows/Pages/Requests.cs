@@ -22,6 +22,12 @@ namespace Founderizer.Windows.Pages;
 internal interface IAnswers
 {
     void Press(long need, int choice);
+    /// <summary>A press of an option of question <paramref name="question"/> on a card with steps (owner feature
+    /// `need_steps`, OwnerStore.PressQuestion): one that goes on shows the next question and sends nothing. A page that
+    /// does not take it does nothing: an index of a later question's option is never the first question's press.</summary>
+    void PressQuestion(long need, int question, int choice) { }
+    /// <summary>A press of a done mark over a card with steps: back to that question (OwnerStore.BackTo).</summary>
+    void BackTo(long need, int question) { }
     /// <summary>A quick reply ("Done", "Not now", "Tell me more"): its words are his answer (OwnerStore.Hold). The words that
     /// the box shows now where the store put them into its draft (a reply that waits for nothing); else null.</summary>
     string? Reply(long need, string words);
@@ -108,9 +114,9 @@ internal sealed class AnswerParts
     private long clarifyNeed;
     /// <summary>Which words the field loads, which of its changes are his, and when it takes the cursor.</summary>
     private readonly ClarifyField clarifyField = new();
-    /// <summary>The pointer's press under the click that comes (its time in microseconds and its place), and the press
-    /// of the last click that answered, for <see cref="SecondClick"/>.</summary>
-    private (ulong At, global::Windows.Foundation.Point Place)? pressed, lastPress;
+    /// <summary>The pointer's presses on the controls that answer, and Windows' double click (Founderizer.Core's
+    /// SecondClick), for <see cref="SecondClick"/>.</summary>
+    private readonly Founderizer.Core.SecondClick clicks;
 
     [DllImport("user32.dll")]
     private static extern uint GetDoubleClickTime();
@@ -120,35 +126,27 @@ internal sealed class AnswerParts
 
     /// <summary>A click that answers (an option, a quick reply, "Send N", the box's Send) is the second click of a
     /// double-click on the request at hand: the next request comes to hand under the pointer as the first click answers,
-    /// and the second would answer that one too (the Mac's SecondClick, on the same four). A second click is Windows'
-    /// own, by the pointer's presses and not by when the window gets to the click: within its double-click time of the
-    /// press before it and within its double-click rectangle, so a quick press on another row goes. A press of the
-    /// keyboard or of an assistive app has no pointer press, and is never one. Each click of a run of quick clicks counts
-    /// as a second one.</summary>
-    private bool SecondClick()
-    {
-        var press = pressed;
-        pressed = null;
-        var previous = lastPress;
-        lastPress = press;
-        if (!step || press is not { } now || previous is not { } before || now.At < before.At) return false;
-        return now.At - before.At < GetDoubleClickTime() * 1000UL &&
-               Math.Abs(now.Place.X - before.Place.X) * 2 <= GetSystemMetricsForDpi(36, 96) &&    // SM_CXDOUBLECLK
-               Math.Abs(now.Place.Y - before.Place.Y) * 2 <= GetSystemMetricsForDpi(37, 96);      // SM_CYDOUBLECLK
-    }
+    /// and the second would answer that one too (the Mac's SecondClick, on the same four). **On a card with steps also in
+    /// a chat** (owner feature `need_steps`): the next question comes under the pointer as the first click goes on, so a
+    /// double click on Yes does not fall on the next question's first option. The rule is Founderizer.Core's
+    /// SecondClick: Windows' own double click, by the pointer's presses.</summary>
+    private bool SecondClick() => clicks.Is();
 
     /// <summary>The pointer's press on a control that answers, also when the button takes the press as its own.</summary>
     private void Watch(UIElement control) =>
         control.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
         {
             var point = e.GetCurrentPoint(null);
-            pressed = (point.Timestamp, point.Position);
+            clicks.Pressed(point.Timestamp, point.Position.X, point.Position.Y);
         }), handledEventsToo: true);
 
     public AnswerParts(IAnswers answers, bool step)
     {
         this.answers = answers;
         this.step = step;
+        clicks = new Founderizer.Core.SecondClick(step, () => GetDoubleClickTime() * 1000UL,
+                                                  () => GetSystemMetricsForDpi(36, 96),     // SM_CXDOUBLECLK
+                                                  () => GetSystemMetricsForDpi(37, 96));    // SM_CYDOUBLECLK
         options = new StackPanel { Spacing = step ? 8 : 7 };
         answerBox = new Field(step ? 44 : 40, step ? 15 : 14, 42);
         answerBox.Typed += text => answers.Type(need, text);
@@ -314,6 +312,7 @@ internal sealed class AnswerParts
             if (ticks.Count > 0) answers.TicksShown(id, box.Given);
         }
         need = id;
+        clicks.Questions = model.OfQuestions;
         filesWait = box.FilesWait;
         answerBox.Show(box.Placeholder, box.ShowsPlus, canSend);
         answerBox.ShowHold(box.KeyHold);
@@ -353,7 +352,9 @@ internal sealed class AnswerParts
                 {
                     case OptionClickKind.Press:
                         if (SecondClick()) break;
-                        answers.Press(need, click.Index);
+                        // on a card with steps the press names its question: one that goes on sends nothing
+                        if (shown.OfQuestions) answers.PressQuestion(need, shown.Question, click.Index);
+                        else answers.Press(need, click.Index);
                         break;
                     case OptionClickKind.Tick:
                         if (!ticked.Remove(click.Index)) ticked.Add(click.Index);
@@ -381,7 +382,8 @@ internal sealed class AnswerParts
             };
             if (grid is null)
             {
-                options.Children.Add(row);
+                // the Recommended badge on its row's top edge (a card with steps; the Mac's RecommendedBadge)
+                options.Children.Add(model.Recommended == i ? Recommended(row, model.RecommendedMark, model.RecommendedWords) : row);
                 continue;
             }
             // The picture over its option: a click opens it, as a file of a message opens, and sends nothing.
@@ -404,6 +406,47 @@ internal sealed class AnswerParts
             DrawSending(false);
             if (model.WaitingPress is not null) sendingTimer?.Start();
         }
+    }
+
+    /// <summary>**The Recommended badge** (the Mac's RecommendedBadge; the owner's "Yes, build it" of 28 November 2026 to
+    /// the PC's pictures of page P, which draw it on a card with steps): the asking agent's glyph at 14 and "Recommended"
+    /// in 12, in a capsule on its row's top edge, 12 in from the row's trailing side, with its middle on the edge, and
+    /// room over the row (8 in a chat's card, 10 at hand) so that its upper half stands clear of the row above. Its
+    /// colours are the Mac's: the words in the glyph's light colour half mixed with white, the fill the ground under it
+    /// with the agent's colour at 25 %, the edge the agent's colour at 80 %. It takes no press and no focus, and an
+    /// assistive app reads it in the row's name.</summary>
+    private FrameworkElement Recommended(Button row, MarkLook? mark, string words)
+    {
+        var (tint, _) = Look.Tint(mark);
+        var light = mark?.Light ?? new Rgb(1, 1, 1);
+        static byte Mix(double a, double b, double by) => (byte)Math.Round(Math.Clamp(a * (1 - by) + b * by, 0, 1) * 255);
+        var ground = step ? Look.Canvas : Look.Surface;
+        var fill = global::Windows.UI.Color.FromArgb(255, Mix(ground.R / 255.0, tint.R / 255.0, 0.25),
+                                                     Mix(ground.G / 255.0, tint.G / 255.0, 0.25), Mix(ground.B / 255.0, tint.B / 255.0, 0.25));
+        var ink = global::Windows.UI.Color.FromArgb(255, Mix(light.Red, 1, 0.5), Mix(light.Green, 1, 0.5), Mix(light.Blue, 1, 0.5));
+        var label = Look.Words(words, 12, 15, Look.Brush(ink), wrap: false);
+        label.FontWeight = Microsoft.UI.Text.FontWeights.Medium;
+        label.VerticalAlignment = VerticalAlignment.Center;
+        var glyph = Look.Glyph(mark, 14);
+        glyph.VerticalAlignment = VerticalAlignment.Center;
+        var badge = new Border
+        {
+            Background = Look.Brush(fill),
+            BorderBrush = Look.Brush(global::Windows.UI.Color.FromArgb(204, tint.R, tint.G, tint.B)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(3, 1, 8, 1),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            // its middle on the row's top edge (19 high), 12 in from the row's trailing side
+            Margin = new Thickness(0, -10, 12, 0),
+            IsHitTestVisible = false,
+            Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, Children = { glyph, label } },
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(badge, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row,
+            Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(row) + ", " + words);
+        return new Grid { Margin = new Thickness(0, step ? 10 : 8, 0, 0), Children = { row, badge } };
     }
 
     private void DrawTicks()
@@ -492,6 +535,136 @@ internal sealed class AnswerParts
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label);
         return button;
     }
+}
+
+/// <summary>**The marks over a card with steps** (owner feature `need_steps`; the owner's "Yes, build it" of 28 November
+/// 2026 to the PC's pictures of page P, part 4): one for each question, a dot and its label in a capsule, 6 apart; at
+/// the leading side over the title of a chat's card (12 on 18, 9 and 2 in), in the middle between who asks and the title
+/// on Needs you (13 on 20, 10 and 3 in). The mark at hand is outlined (white at 40 %) with its words in the text's
+/// colour; a done one has its dot green, and a press on it goes back to its question (OwnerStore.BackTo); a later one is
+/// dimmed and not enabled, as the one at hand takes no press either. For Narrator each mark is a button with its label,
+/// a done one has the value "Done", and the one at hand is selected (<see cref="QuestionMarkPeer"/>). The marks are no
+/// motion: the next question stands in one frame.</summary>
+internal sealed class QuestionMarks : StackPanel
+{
+    private readonly IAnswers answers;
+    private readonly bool step;
+    private long need;
+
+    public QuestionMarks(IAnswers answers, bool step)
+    {
+        this.answers = answers;
+        this.step = step;
+        Orientation = Orientation.Horizontal;
+        Spacing = 6;
+        HorizontalAlignment = step ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>The marks of card <paramref name="id"/>, or none. A mark keeps its button while the card keeps its
+    /// number of questions, so the keyboard's focus stays where it is.</summary>
+    public void Show(long id, ValueList<QuestionMark> marks)
+    {
+        need = id;
+        Visibility = marks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (Children.Count != marks.Count)
+        {
+            Children.Clear();
+            for (int k = 0; k < marks.Count; k++)
+            {
+                int question = k;
+                var mark = new QuestionMarkButton(step);
+                mark.Click += (_, _) => { if (mark.Model.Done) answers.BackTo(need, question); };
+                Children.Add(mark);
+            }
+        }
+        for (int k = 0; k < marks.Count; k++) ((QuestionMarkButton)Children[k]).Show(marks[k]);
+    }
+}
+
+/// <summary>One mark of <see cref="QuestionMarks"/>: a button whose automation peer reads its model.</summary>
+internal sealed partial class QuestionMarkButton : Button
+{
+    /// <summary>The green of a done mark's dot, as the pictures draw it.</summary>
+    private static readonly SolidColorBrush DoneGreen = Look.Brush(Look.Rgb(0x6C, 0xC2, 0x87));
+    private static readonly SolidColorBrush AtHandEdge = Look.Brush(Look.White(0.4));
+    private static readonly SolidColorBrush Edge = Look.Brush(Look.White(0.13));
+    private readonly Microsoft.UI.Xaml.Shapes.Ellipse dot = new() { Width = 8, Height = 8, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock words;
+    private readonly Border face;
+
+    public QuestionMark Model { get; private set; } = new("", false, false);
+
+    public QuestionMarkButton(bool step)
+    {
+        Style = (Style)Application.Current.Resources["QuietButtonStyle"];
+        CornerRadius = new CornerRadius(12);
+        HorizontalAlignment = HorizontalAlignment.Left;
+        VerticalAlignment = VerticalAlignment.Center;
+        words = Look.Words("", step ? 13 : 12, step ? 20 : 18, wrap: false);
+        words.VerticalAlignment = VerticalAlignment.Center;
+        face = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = step ? new Thickness(10, 3, 10, 3) : new Thickness(9, 2, 9, 2),
+            Child = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { dot, words } },
+        };
+        Content = face;
+    }
+
+    public void Show(QuestionMark model)
+    {
+        var before = Model;
+        Model = model;
+        words.Text = model.Label;
+        var ink = model.AtHand ? Look.Text : Look.Muted;
+        words.Foreground = ink;
+        dot.Fill = model.Done ? DoneGreen : null;
+        dot.Stroke = model.Done ? null : ink;
+        dot.StrokeThickness = model.Done ? 0 : 1.5;
+        face.BorderBrush = model.AtHand ? AtHandEdge : Edge;
+        IsEnabled = model.Enabled;
+        Opacity = model.Done || model.AtHand ? 1 : 0.55;
+        ProtectedCursor = Microsoft.UI.Input.InputSystemCursor.Create(model.Done ? Microsoft.UI.Input.InputSystemCursorShape.Hand
+                                                                                 : Microsoft.UI.Input.InputSystemCursorShape.Arrow);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(this, model.Label);
+        if (Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.FromElement(this) is QuestionMarkPeer peer)
+        {
+            if (before.AtHand != model.AtHand)
+                peer.RaisePropertyChangedEvent(Microsoft.UI.Xaml.Automation.SelectionItemPatternIdentifiers.IsSelectedProperty, before.AtHand, model.AtHand);
+            if (before.Value != model.Value)
+                peer.RaisePropertyChangedEvent(Microsoft.UI.Xaml.Automation.ValuePatternIdentifiers.ValueProperty, before.Value, model.Value);
+        }
+    }
+
+    protected override Microsoft.UI.Xaml.Automation.Peers.AutomationPeer OnCreateAutomationPeer() => new QuestionMarkPeer(this);
+}
+
+/// <summary>**What Narrator reads of a mark** (steps-build-design.md, section 5): a button with its label (the button's
+/// own peer, which is not enabled where the mark takes no press), the value "Done" of a done mark (UI Automation's Value,
+/// read only), and the mark at hand selected (SelectionItem). No count is added.</summary>
+internal sealed partial class QuestionMarkPeer
+    : Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer,
+      Microsoft.UI.Xaml.Automation.Provider.ISelectionItemProvider, Microsoft.UI.Xaml.Automation.Provider.IValueProvider
+{
+    private readonly QuestionMarkButton owner;
+
+    public QuestionMarkPeer(QuestionMarkButton owner) : base(owner) => this.owner = owner;
+
+    protected override object GetPatternCore(Microsoft.UI.Xaml.Automation.Peers.PatternInterface patternInterface) =>
+        patternInterface is Microsoft.UI.Xaml.Automation.Peers.PatternInterface.SelectionItem or Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Value
+            ? this : base.GetPatternCore(patternInterface);
+
+    public bool IsSelected => owner.Model.AtHand;
+    public Microsoft.UI.Xaml.Automation.Provider.IRawElementProviderSimple SelectionContainer => null!;
+    public void AddToSelection() { }
+    public void RemoveFromSelection() { }
+    public void Select() { }
+
+    public bool IsReadOnly => true;
+    public string Value => owner.Model.Value;
+    public void SetValue(string value) { }
 }
 
 /// <summary>The mark in the place of an answered card's check (owner API 1.280, <see cref="AnswerMark"/>; the owner's "Yes,
@@ -896,6 +1069,8 @@ internal sealed class RequestCardView : Grid
     private readonly Button undo;
     private readonly Button pause;
     private readonly AnswerParts parts;
+    /// <summary>The marks of a card with steps, over its title (owner feature `need_steps`).</summary>
+    private readonly QuestionMarks marks;
     private RequestCard? card;
     private bool canSend;
     private string shownWhy = "", shownTask = "", shownTodo = "", shownDetails = "";
@@ -905,6 +1080,7 @@ internal sealed class RequestCardView : Grid
     {
         this.answers = answers;
         parts = new AnswerParts(answers, step: false);
+        marks = new QuestionMarks(answers, step: false);
 
         moreButton = new Button
         {
@@ -944,6 +1120,7 @@ internal sealed class RequestCardView : Grid
         Grid.SetColumn(end, 2);
         answered.Children.Add(end);
 
+        stack.Children.Add(marks);
         stack.Children.Add(title);
         stack.Children.Add(answered);
         stack.Children.Add(why);
@@ -974,6 +1151,10 @@ internal sealed class RequestCardView : Grid
         canSend = sendable;
         title.Text = next.Title;
         bool folded = next.Folded;
+        // A card with steps (page P, part 4): its marks over the title; a later question shows its question, who asks,
+        // its options and the answer box only (the model gives no reason, task, details or talk there).
+        marks.Show(next.Id, folded ? ValueList<QuestionMark>.Empty : next.Questions);
+        bool later = next.QuestionAtHand > 0;
         // His answer in his own words is his message bubble (the Mac's rule of 14 November 2026): the card then folds to
         // its title, with no answer line and no check; a pressed option keeps both.
         answered.Visibility = folded && next.ShowsAnswerLine ? Visibility.Visible : Visibility.Collapsed;
@@ -1012,7 +1193,7 @@ internal sealed class RequestCardView : Grid
                 why.Content = block;
             }
         }
-        why.Visibility = folded ? Visibility.Collapsed : Visibility.Visible;
+        why.Visibility = folded || later ? Visibility.Collapsed : Visibility.Visible;
         bool taskShows = !folded && b.Task is not null;
         task.Visibility = taskShows ? Visibility.Visible : Visibility.Collapsed;
         if (taskShows && b.Task != shownTask) { shownTask = b.Task!; task.Content = Blocks.Of(b.TaskBlocks, b.Task!, card: true, copies: true, values: b.TaskValues); }
@@ -1135,6 +1316,8 @@ internal sealed class RequestStepView : StackPanel
     private readonly AnswerMarkView answeredMark = new();
     private readonly Button undo;
     private readonly AnswerParts parts;
+    /// <summary>The marks of a card with steps, between who asks and the title (owner feature `need_steps`).</summary>
+    private readonly QuestionMarks marks;
     private RequestStep? step;
     private bool canSend;
     private string shownWhy = "", shownTask = "";
@@ -1145,6 +1328,7 @@ internal sealed class RequestStepView : StackPanel
         Width = 540;
         HorizontalAlignment = HorizontalAlignment.Center;
         parts = new AnswerParts(answers, step: true);
+        marks = new QuestionMarks(answers, step: true) { Margin = new Thickness(0, 16, 0, 0) };
         title.FontFamily = Look.Display;
         title.TextAlignment = TextAlignment.Center;
         title.Margin = new Thickness(0, 14, 0, 0);
@@ -1180,6 +1364,7 @@ internal sealed class RequestStepView : StackPanel
         parts.Box.Margin = new Thickness(0, 8, 0, 0);
         Children.Add(mark);
         Children.Add(from);
+        Children.Add(marks);
         Children.Add(title);
         Children.Add(why);
         Children.Add(task);
@@ -1210,6 +1395,10 @@ internal sealed class RequestStepView : StackPanel
         ToolTipService.SetToolTip(hourglass, next.Waits ? next.WaitWords : null);
         hourglass.IsHitTestVisible = next.Waits;
         title.Text = next.Title;
+        // A card with steps (page P, part 4): its marks between who asks and the title; a later question shows its
+        // question, its options and the answer box only.
+        marks.Show(next.Id, next.Ended ? ValueList<QuestionMark>.Empty : next.Questions);
+        why.Visibility = next.QuestionAtHand > 0 ? Visibility.Collapsed : Visibility.Visible;
         // The Mac's request at hand of Founderizer 0.1.239 (NeedStep): the reason and the task as message text in the
         // step's one size, the task under the reason; both in the middle as a step's line, or from the leading edge when
         // the task is a list, a command or several paragraphs (CentredClosed, CentredOpen); a long reason opens in place.

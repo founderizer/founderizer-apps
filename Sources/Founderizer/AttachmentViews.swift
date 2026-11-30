@@ -48,7 +48,11 @@ struct AttachFilesButton: View {
             }
             // A pick is one batch: the words of a file that it refuses stay while the next file of it goes in.
             store.setFileError(nil, for: composer)
-            Task { for url in urls.prefix(room) { await store.stage(contentsOf: url, for: composer) } }
+            // each one shows at once; then they go up, one after the other (`FleetStore.stage`)
+            Task {
+                for url in urls.prefix(room) { await store.stage(contentsOf: url, for: composer, sending: false) }
+                await store.sendStaged(in: composer)
+            }
         }
     }
 
@@ -839,7 +843,10 @@ enum PastedFiles {
     store.setFileError(nil, for: composer)      // one batch, as a drop is
     switch pasted {
     case .files(let urls):
-        for url in urls.prefix(MessageAttachment.perMessage) { await store.stage(contentsOf: url, for: composer) }
+        for url in urls.prefix(MessageAttachment.perMessage) {
+            await store.stage(contentsOf: url, for: composer, sending: false)
+        }
+        await store.sendStaged(in: composer)
     case .picture(let data):
         guard let picture = try? MessageAttachment.imageForSending(data, shown: store.filesTaken(by: composer) == .shown)
         else {
@@ -941,9 +948,12 @@ struct StageDroppedFiles: ViewModifier {
                       !urls.contains(where: ChatFileDrag.isCopy) else { return false }
                 // A drop is one batch: the words of a file that it refuses stay while the next file of it goes in.
                 store.setFileError(nil, for: composer)
-                Task { for url in urls.prefix(MessageAttachment.perMessage) {
-                    await store.stage(contentsOf: url, for: composer)
-                } }
+                Task {
+                    for url in urls.prefix(MessageAttachment.perMessage) {
+                        await store.stage(contentsOf: url, for: composer, sending: false)
+                    }
+                    await store.sendStaged(in: composer)
+                }
                 return true
             } isTargeted: { over = $0 && mark && composer != nil && store.supportsAttachments && !ChatFileDrag.isOver }
             .overlay { if over { DropMark(guidance: composer?.hasPrefix("task:") == true) } }

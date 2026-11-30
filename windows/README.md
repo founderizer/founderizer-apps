@@ -342,6 +342,30 @@ renamed or removed without a word to the screens lane.
     pictures only while each app of the owner's says it.
   - The proofs' sample state `pictures` (`Fleet/SampleStates.cs`) adds Marketing's request of three banners, whose bytes
     come from the folder that `FOUNDERIZER_SAMPLE_PICTURES` names.
+- **The card with steps** (owner feature `need_steps`, owner API 1.404; the owner's "Yes, build it" of 28 November 2026
+  to the PC's pictures in `~/dev/founderizer-plans/team-card-words-2026-11-26/places/`, part 4; the build design
+  `steps-build-design.md` there, section 5): two or three questions of one job on one card.
+  - `CardQuestions.Drawn(state, need)`: the checked questions (`CardQuestion`: `Label`, `Options`, `Question`,
+    `Recommended`, `Ends`) of an open item on a hub that names the feature, else none and the card of before.
+  - `RequestCard` and `RequestStep`: `Questions` (one `QuestionMark` for each question: `Label`, `Done`, `AtHand`,
+    `Enabled`, `Value`) and `QuestionAtHand`; at a later question the `Title` is that question, and the reason, the
+    link, the details, the talk and Needs clarification are empty or null. `OptionsModel.Question` is the question whose
+    options these are (-1 on every other card), `Recommended` the option that wears the badge, `RecommendedMark` the
+    agent's mark that the badge wears.
+  - The writes: `PressQuestion(need, question, option)` (a press that goes on shows the next question, sends nothing and
+    empties the box in the same change; the last press goes through `Hold`: `steps`, or the `choice` of an option of the
+    first question that ends the card) and `BackTo(need, question)` (a done mark, which empties the box too); typed words
+    that are an option of the question at hand go as its press, other words at a later question go with the presses
+    before them (`Hold(need, CardAnswer.Typed)`). Files go only with words there: pass `AnswerBoxModel.WordsOnly` to
+    `AnswerBoxModel.CanSend`. A page that does not take `PressQuestion` does nothing for it.
+  - Draw the marks over the title of a chat's card and between who asks and the title on Needs you, each a button whose
+    automation peer gives Narrator its label, the value "Done" of a done mark and the mark at hand selected
+    (`QuestionMarkPeer`). `Founderizer.Core.SecondClick` says whether a click is the second of a double click: at hand,
+    and on a card with questions in a chat too.
+  - Each read of the state says `need_steps` in `X-Fleet-Draws` while each place of `CardQuestions.Places` draws the
+    questions: a new place that draws a request's options and not its questions takes the name out first.
+  - The proofs' sample states `steps` and `steps-2` (`Fleet/SampleStates.cs`) add the manager's card of page P, at its
+    first question and after Yes.
 - **Needs clarification on every card** (owner feature `need_clarify`, owner API 1.272; the same two drawings, which put
   the link under "Your answer"):
   - `RequestCard.Talk` and `RequestStep.Talk`: his talk with the agent (`TalkLine`: `Own`, `Text`, the agent's `Mark`),
@@ -825,9 +849,10 @@ FleetCore's own code writes (`Tests/FleetCoreTests/SetupWordsVectorsTests.swift`
   elsewhere before the PC's first send, the PC sends the older spelling, at most 3 times.
 - **The setup of an agent that is not the manager of a new fleet** (piece L4b): `ManagerSetup.ForAgent(settings, hub, db,
   agent)`, with the same loop, presses and pages, for an agent that the hub shows in setup (a team card added it, and the
-  hub's job installs it on its server) or signed out. **No window makes it yet**: the window of piece U5 (or wave C's
-  agent page) will, for an agent whose reading says so (`AgentSetupFlow.Shows(SetupAgent.Of(row, null, null), features)` is
-  true for one that is not active); today `StoreSource` makes the manager's setup alone. `View.TakesChat` says
+  hub's job installs it on its server) or signed out. **No window makes it yet** for an agent in setup: the window of
+  piece U5c will, for an agent whose reading says so (`AgentSetupFlow.Shows(SetupAgent.Of(row, null, null), features)` is
+  true for one that is not active). The window draws `ManagerSetup.ForSignIn`, its form for an active agent that its
+  provider signed out (piece U6a, below). `View.TakesChat` says
   that its pages take the place of its chat; it never fills the window (`Shows` is false), it has no steps on Back's line,
   it keeps no mark and leaves the manager's mark as it is, and `View.Ended` comes when its chat takes the place of its
   setup. **Once its machine reports it signed in, the machine's check and then the activation go by themselves**, each once
@@ -1039,9 +1064,10 @@ The sentences that a view file of the Mac holds (`VaultWords`) are held to the M
 How the window draws the library's first run, for the window pieces after it (U2, U3, U6 and on).
 
 - **The switch**: only a build with `-p:FounderizerWelcome=true` on its command line has the welcome page
-  (`Fleet/FirstRunSwitch.cs`, which `StoreSettings.Welcome` reads); an environment variable of that name turns it off,
-  and `release/build-release.ps1` passes `-p:FounderizerWelcome=false` to every build. No build that a person gets has
-  it before U3, U4 and U5 are in it (plan, section 13); without it a PC with no hub opens on Add this PC, as in step 1.
+  (`Fleet/FirstRunSwitch.cs`, which `StoreSettings.Welcome` reads); an environment variable of that name turns it off.
+  From T1 on, `release/build-release.ps1` gives it to every build, and reads `FirstRunSwitch.Welcome` back from the built
+  `Founderizer.App.dll` (plan, section 13: U3, U4 and U5 are in it); without it a PC with no hub opens on Add this PC,
+  as in step 1.
 - **The first page**: a window with the welcome page and no hub draws no page while the search of this PC's Tailscale
   looks, then opens the welcome page (no Tailscale, or no hub on it) or Add this PC (a hub on it). While the welcome page
   shows and no press was made, a hub that appears opens Add this PC. The first run fills the window: no pane, no Back,
@@ -1102,6 +1128,45 @@ How the window draws the library's first run, for the window pieces after it (U2
   clipboard, copies nothing, says no Copied, and does not end the app. The install's page has "Open Founderizer" under checks that did
   not pass, and Tailscale's link of a join with Open link; the checks' footer, which sends the owner to the server's own
   page, waits for that page (piece U7).
+- **The sign-in of an active agent that its provider signed out (piece U6a, `Founderizer.Setup/Agents/AgentSignIn.cs`)**:
+  in place of its chat, **with the pane** (the Mac draws `AgentSetupWizard` with `signingInAgain` in the agent's page, with
+  the sidebar), the same `ManagerSetupPage` over `ManagerSetup.ForSignIn`: the provider's page with the card of the
+  provider that the agent has now and no card of the other one (a switch of a running agent's provider is wave C's: the
+  one difference from the Mac's page, whose two cards stand there), its sign-in, and the moving "Signing in to
+  <provider>" until a reading shows it signed in (the Mac's end: there is no page "Signed in"); then its chat. No machine
+  check, no activation, no command that places the agent or changes its provider: a reading that shows it not active, or
+  on no server, ends the sign-in, and a press then sends nothing. No sign-in starts before the owner's press on the card.
+  `MainWindow.SetupOf` gives the manager's first setup first, else `StoreSource.SignInOf`; the window fills only for the
+  first setup. What opens it:
+  - **The manager**: `manager_warning` of kind `signed_out` in a current reading of the owner's store
+    (`StoreState.IsFresh`: the reading that the store kept from an earlier start does not open it); each other kind keeps
+    the chat. No read of its own. The sign-in's end keeps the warning's episode (its `since`): the hub ends the warning a
+    little after the machine's report, and the same episode does not open the page again; a new one does. For a
+    `signed_out` of an account that the provider refused while the machine reports it signed in, the page's frame
+    stands until its first read (its first second draws nothing), then the chat; the Mac keeps the chat there.
+  - **Another agent**: `GET /ui/servers` and `GET /ui/machines` once when its chat opens, then every 30 seconds while
+    that chat is open in front (`AgentSignIn.Note`, from the store's `OpenChat` and `Front` at each change of the store),
+    and no read behind, on another page, or while the store has no current reading. The store raises no change for its
+    place in front alone, so `StoreSource.SetFront` gives each change of it to `Note`: the reads stop at once behind, and
+    the read of the open chat goes at once when the window comes to the front. Its machine's sign-in false, on its server:
+    the page. A read that fails, or whose machine is stale or not listed, changes nothing; what the reads of a
+    chat said goes when that chat closes, so its next opening reads again. A read that changes what the chat's place
+    shows is a change of `StoreSource`, so the window asks again at once; the window keeps the newer state when such a
+    change comes after a newer one (`MainWindow.Apply`, by `StoreState.Version`).
+  - Only on the owner's computer (`HubRole.Owner`: a PC that is a device makes no owner read and keeps the chat), on a hub
+    that serves `servers`, `machines`, `machine_signin` and `agent_setup`, for an active agent on Claude Code or Codex.
+    Once the page shows, it stays until its own reading ends it, also over a reading that is not current while it shows
+    (`ManagerSetup.Runs`); a page that does not show now opens again only on a current reading. While it shows, its own
+    loop reads every 2 seconds while a sign-in goes on and every 5 otherwise, as U3's, and only while the window is in
+    front (`ManagerSetupSettings.InFront`, which the manager's first setup of U3 takes too: a minimized window keeps its
+    page loaded, and the store's wait keeps its reading current behind). Each visit of the page starts from its own read,
+    as the Mac's `readingsCurrent`: nothing for a second, then "Setting up <Agent>", and a press on its card goes only
+    after that read.
+  - Not here: the sign-in from an agent's Settings (the Mac's `SignInWizard`, `MachineSignInSection`, wave C), the setup
+    of an agent that is not active (U5c), and a band "The manager is not signed in" (the PC has none: its panel's line
+    `The manager needs attention: ...` is in the chat's panel, which the page replaces).
+- **A proofs' build** with `FOUNDERIZER_SIGNIN_READINGS=<folder>` shows the sign-in of U6a in place of the chat of the
+  manager `juno` over the files of that folder, as below (`SetupStandIn.CreateSignIn`), and no first setup.
 - **A proofs' build** with `FOUNDERIZER_SETUP_READINGS=<folder>` gives the manager's setup the readings of that folder in
   place of the hub's owner routes, and with `FOUNDERIZER_SETUP_SAMPLE=checks|approve` the first run's page shows that state
   of the hub's install (`Fleet/SetupStandIn.cs`; `vm/README.md`, "The manager's setup against a stand-in").
@@ -1114,6 +1179,16 @@ files").
 
 ```bash
 dotnet test app/windows/Founderizer.Core.Tests/Founderizer.Core.Tests.csproj
+```
+
+The tester build's code (`TESTER`, `release/README.md`, "The two kinds") compiles only with the tester switch, and so do
+its tests: `TesterManifestTests` here, and `TesterMarkTests` of `Founderizer.Windows.Tests`, which run on a PC (on a
+Windows lane: `vm/cloud/cloud.sh <lane> test --tester`). A change of a file with `TESTER` code runs both before its
+push:
+
+```bash
+dotnet test app/windows/Founderizer.Core.Tests/Founderizer.Core.Tests.csproj -p:FounderizerTester=true
+dotnet test app/windows/Founderizer.Windows.Tests/Founderizer.Windows.Tests.csproj -p:FounderizerTester=true   # on a PC
 ```
 
 The first run's library (step 2), which reaches no network and no provider: every request goes to a stand-in.

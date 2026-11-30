@@ -1,6 +1,6 @@
 """Writes the stand-in readings of each state of the manager's setup (piece U3, Fleet/SetupStandIn.cs of a proofs'
-build): a folder for each state, with servers.json, machines.json, fleet.json and team.json, in the shapes that the
-library's decoders of GET /ui/servers, /ui/machines and /ui/team take. Example data only (set 8's worker-2 and
+build) and of the sign-in of piece U6a: a folder for each state, with servers.json, machines.json, fleet.json and
+team.json, in the shapes that the library's decoders of GET /ui/servers, /ui/machines and /ui/team take. Example data only (set 8's worker-2 and
 KDRT-7QXP). README.md, "The manager's setup against a stand-in".
 
     python3 -I app/windows/vm/setup_states.py <folder>
@@ -63,6 +63,15 @@ states = {
     # no picture: Other VPS with "2 servers", the hub's own server alone and the provider chosen: the server's page, which
     # this build draws as its frame alone, so the window keeps its pane (the read of U3, fault 2)
     "server": ({"db": "db-1", "time": 1763700100, "servers": [hub_row]}, machines(), fleet(provider="claude")),
+    # piece U6a, FOUNDERIZER_SIGNIN_READINGS: a manager that ran on worker-2 and that its provider signed out, in place of
+    # its chat with the pane: its provider's page with its own provider's card, the two sign-ins, the code on its way, and
+    # signed in again, which ends the page
+    "signedout": (servers(["juno"], False), machines("claude", False), fleet(alive="manager")),
+    "signedout-claude": (servers(["juno"], False), machines("claude", False, claude_login), fleet(alive="manager")),
+    "signedout-codex": (servers(["juno"], False), machines("codex", False, codex_login), fleet("codex", alive="manager")),
+    "signedout-signing": (servers(["juno"], False), machines("claude", False, {**claude_login, "state": "signing_in"}),
+                          fleet(alive="manager")),
+    "signedin": (servers(["juno"], False), machines("claude", True), fleet(alive="manager")),
 }
 for name, (s, m, f) in states.items():
     folder = os.path.join(out, name)

@@ -1,0 +1,35 @@
+{
+  "about": "The Windows tester manifest: the channel's file of a tester build (release-windows-tester.py, channel_bytes), whose signature by the tester key covers the ten lines of tester_text under founderizer-windows-tester-1, as release_server/sign_tester.py takes them. A test key of a fixed label stands for the tester key.",
+  "made_by": "app/vectors/makers/tester_manifest.py",
+  "channel": "https://platform.founderizer.com",
+  "public_key": "2w6aN3zxiSV4CtX9G/byJE6UwOijW1htXlcKu4A0Duc=",
+  "manifest": "{\n \"arch\": \"x64\",\n \"build\": 101,\n \"hold\": false,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\",\n \"signature\": \"DBfG3bLegm6KqCVJdQJO9J+XDauv5NEtevXzTFaWGajfwFTWr6RGfQmIFKMa38S0hnFOudu1GByR2LTLDtejBQ==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\",\n \"version\": \"0.2.0\"\n}\n",
+  "signed_text": "founderizer-windows-tester-1\n0.2.0\n101\nx64\nhttps://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\n21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\n87654321\n10.0.22000\n\nfalse\n",
+  "move": "{\n \"arch\": \"x64\",\n \"build\": 102,\n \"hold\": false,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\",\n \"signature\": \"otzD68Br1pZBHR8q6+V5soS5mrwsqzkrTeEt/fYA1cpElYaZi3FqC0UDbgeEgaNXe3mOz7CWJK5zNA3PyjlMBQ==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.1-x64.zip\",\n \"version\": \"0.2.1\"\n}\n",
+  "refused": [
+    {
+      "name": "a later build under the same signature",
+      "manifest": "{\n \"arch\": \"x64\",\n \"build\": 102,\n \"hold\": false,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\",\n \"signature\": \"DBfG3bLegm6KqCVJdQJO9J+XDauv5NEtevXzTFaWGajfwFTWr6RGfQmIFKMa38S0hnFOudu1GByR2LTLDtejBQ==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\",\n \"version\": \"0.2.0\"\n}\n"
+    },
+    {
+      "name": "the other arch under the same signature",
+      "manifest": "{\n \"arch\": \"arm64\",\n \"build\": 101,\n \"hold\": false,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\",\n \"signature\": \"DBfG3bLegm6KqCVJdQJO9J+XDauv5NEtevXzTFaWGajfwFTWr6RGfQmIFKMa38S0hnFOudu1GByR2LTLDtejBQ==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\",\n \"version\": \"0.2.0\"\n}\n"
+    },
+    {
+      "name": "the hold taken out",
+      "manifest": "{\n \"arch\": \"x64\",\n \"build\": 101,\n \"hold\": true,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\",\n \"signature\": \"DBfG3bLegm6KqCVJdQJO9J+XDauv5NEtevXzTFaWGajfwFTWr6RGfQmIFKMa38S0hnFOudu1GByR2LTLDtejBQ==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\",\n \"version\": \"0.2.0\"\n}\n"
+    },
+    {
+      "name": "another download under the same signature",
+      "manifest": "{\n \"arch\": \"x64\",\n \"build\": 101,\n \"hold\": false,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\",\n \"signature\": \"DBfG3bLegm6KqCVJdQJO9J+XDauv5NEtevXzTFaWGajfwFTWr6RGfQmIFKMa38S0hnFOudu1GByR2LTLDtejBQ==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\",\n \"version\": \"0.2.0\"\n}\n"
+    },
+    {
+      "name": "a signature by a key that this build does not trust",
+      "manifest": "{\n \"arch\": \"x64\",\n \"build\": 101,\n \"hold\": false,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\",\n \"signature\": \"kevkiIPSnGz9Bm995an5Inbv6NwX5zp76clEeE0caRMPfauN6mNJIlq4/dO2PYqrwp4sOtigQu7WOiCcsw6wBw==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\",\n \"version\": \"0.2.0\"\n}\n"
+    },
+    {
+      "name": "the signed kind's signature of the same fields",
+      "manifest": "{\n \"arch\": \"x64\",\n \"build\": 101,\n \"hold\": false,\n \"minimum\": \"10.0.22000\",\n \"notes\": \"\",\n \"sha256\": \"21a011a840c50c3f36d756f661be31dbb7a5a89ab461e76965e0ba35aa50c634\",\n \"signature\": \"xfXHKsTXV+uRe5PG+uhRagVGBzrKfrcdvWfaiSQoH/18KdrYX+COcvr/+Sm2pLngiE/Vn5o6nZlz+CWqZwfMDg==\",\n \"size\": 87654321,\n \"url\": \"https://platform.founderizer.com/downloads/Founderizer-Windows-0.2.0-x64-tester.zip\",\n \"version\": \"0.2.0\"\n}\n"
+    }
+  ]
+}

@@ -1,7 +1,6 @@
 # The build of build-setup.sh, in the build VM's SSH session. The caller sets $version, $build and $arch ("arm64" or
-# "arm64,x64"). It runs C:\fz\proof-a\build-release-welcome.ps1 (the copy of release/build-release.ps1 with
-# -p:FounderizerWelcome=true, in no commit) on C:\fz\proof-a\src\windows, into C:\fz\proof-a\release, and checks what it
-# made.
+# "arm64,x64"). It runs the commit's own release\build-release.ps1 (every build with the welcome page) on
+# C:\fz\proof-a\src\windows, into C:\fz\proof-a\release, and checks what it made.
 $ErrorActionPreference = 'Stop'
 # No variable whose name starts with Founderizer, in any scope: MSBuild takes such a variable as the property of the
 # same name (FounderizerProofsOn=true turns the proofs' parts on; FounderizerWelcome turns the welcome page off).
@@ -14,7 +13,7 @@ if ($found) { throw ('the build VM has variables that change the build: ' + ($fo
 $env:MSBUILDDISABLENODEREUSE = '1'
 & "$env:ProgramFiles\dotnet\dotnet.exe" build-server shutdown | Out-Null
 $out = 'C:\fz\proof-a\release'
-$arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\fz\proof-a\build-release-welcome.ps1',
+$arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\fz\proof-a\src\windows\release\build-release.ps1',
                '-Source', 'C:\fz\proof-a\src\windows', '-Version', $version, '-Build', $build, '-Arch', $arch, '-Out', $out)
 & powershell.exe @arguments
 if ($LASTEXITCODE -ne 0) { throw "the build failed: exit $LASTEXITCODE" }

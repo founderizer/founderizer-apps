@@ -27,8 +27,15 @@ internal sealed class SetupStandIn : OwnerReads.ICalls
 
     private SetupStandIn(string folder) => this.folder = folder;
 
-    public static SetupStandIn? Create() =>
-        Proofs.Variable("FOUNDERIZER_SETUP_READINGS") is { Length: > 0 } folder && Directory.Exists(folder) ? new SetupStandIn(folder) : null;
+    public static SetupStandIn? Create() => Of("FOUNDERIZER_SETUP_READINGS");
+
+    /// <summary>**The sign-in of a manager that its provider signed out** (piece U6a): with FOUNDERIZER_SIGNIN_READINGS set to a
+    /// folder of the same files, the sign-in that takes the place of the manager's chat (with the pane) reads that folder,
+    /// and no first setup shows.</summary>
+    public static SetupStandIn? CreateSignIn() => Of("FOUNDERIZER_SIGNIN_READINGS");
+
+    private static SetupStandIn? Of(string variable) =>
+        Proofs.Variable(variable) is { Length: > 0 } folder && Directory.Exists(folder) ? new SetupStandIn(folder) : null;
 
     public string? Database => "db-1";
 

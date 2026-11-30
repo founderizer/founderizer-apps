@@ -73,6 +73,8 @@
 		AC00000000000000000072 /* ShareModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000071 /* ShareModel.swift */; };
 		AC00000000000000000073 /* SharePages.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000072 /* SharePages.swift */; };
 		AC000000000000000000D0 /* ShareModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000071 /* ShareModel.swift */; };
+		AC000000000000000000D7 /* SharePages.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000072 /* SharePages.swift */; };
+		AC000000000000000000D8 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000070 /* ShareViewController.swift */; };
 		AC00000000000000000074 /* SharedPlace.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000060 /* SharedPlace.swift */; };
 		AC00000000000000000075 /* MobileStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000003 /* MobileStyle.swift */; };
 		AC00000000000000000076 /* AgentMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000010 /* AgentMark.swift */; };
@@ -641,6 +643,8 @@
 				AC00000000000000000101 /* SiriWords.swift in Sources */,
 				AC00000000000000000102 /* SiriFleet.swift in Sources */,
 				AC00000000000000000103 /* SiriIntents.swift in Sources */,
+				AC000000000000000000D7 /* SharePages.swift in Sources */,
+				AC000000000000000000D8 /* ShareViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -700,6 +704,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.founderizer.mobile.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) SHARE_EXTENSION";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
@@ -725,6 +730,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = com.founderizer.mobile.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) SHARE_EXTENSION";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				TARGETED_DEVICE_FAMILY = 1;
 			};

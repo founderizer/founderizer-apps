@@ -1386,11 +1386,15 @@ extension SampleFleetTests {
 
 /// **A hub with the manager's chat** (owner features `corrections` and `attachments`): it takes a message and a
 /// correction with the hub's receipt, and a file with its number 61, and its chat's read has each message that it took,
-/// with the client that sent it. While `holdsReceipts` is set it holds each receipt until `letGo`. It keeps the words
-/// of each message and correction that came, in order. Its generation is `database`, which a check can change.
+/// with the client that sent it. While `holdsReceipts` is set it holds each receipt until `letGo`, and while
+/// `holdsFiles` is set its answer to each file. It keeps the words of each message and correction that came, in
+/// order. Its generation is `database`, which a check can change.
 private final class ChatHub: LoopbackHub, @unchecked Sendable {
     private var taken: [(id: String, text: String, client: String, replaces: String?)] = []
     private var holding = false
+    private var holdingFiles = false
+    private var filesTaken = 0
+    private var created = 1_800_000_200.0
     private var generation = "gen-chat"
     private var held: [(connection: NWConnection, reply: Data)] = []
 
@@ -1402,9 +1406,29 @@ private final class ChatHub: LoopbackHub, @unchecked Sendable {
         get { lock.withLock { holding } }
         set { lock.withLock { holding = newValue } }
     }
+    var holdsFiles: Bool {
+        get { lock.withLock { holdingFiles } }
+        set { lock.withLock { holdingFiles = newValue } }
+    }
+    /// The files that came up, whole.
+    var uploads: Int { lock.withLock { filesTaken } }
+    /// When its answer to a file says that it took the file, by the hub's clock (its read says 1_800_000_000).
+    var filesCreated: Double {
+        get { lock.withLock { created } }
+        set { lock.withLock { created = newValue } }
+    }
     var database: String {
         get { lock.withLock { generation } }
         set { lock.withLock { generation = newValue } }
+    }
+
+    /// The requests that it holds end with no answer, as a link that drops does.
+    func dropHeld() {
+        let left = lock.withLock { () -> [NWConnection] in
+            defer { held = [] }
+            return held.map(\.connection)
+        }
+        for connection in left { connection.cancel() }
     }
 
     /// The receipts that it holds go.
@@ -1433,9 +1457,16 @@ private final class ChatHub: LoopbackHub, @unchecked Sendable {
         case ("POST", "/ui/attachments"):
             let file: [String: Any] = ["id": 61, "name": request.headers["x-fleet-name"] ?? "file",
                                        "mime": request.headers["content-type"] ?? "", "size": request.body.count,
-                                       "sha256": MessageAttachment.digest(request.body), "created": 1_800_000_200,
+                                       "sha256": MessageAttachment.digest(request.body), "created": lock.withLock { created },
                                        "kept": NSNull()]
-            send(Self.reply(200, Self.text(file)), on: connection)
+            let reply = Self.reply(200, Self.text(file))
+            let now = lock.withLock { () -> Bool in
+                filesTaken += 1
+                guard holdingFiles else { return true }
+                held.append((connection, reply))
+                return false
+            }
+            if now { send(reply, on: connection) }
         case ("GET", "/ui/mobile/chat/manager"):
             let items = lock.withLock { taken }.enumerated().map { index, message -> [String: Any] in
                 var item: [String: Any] = ["kind": "message", "ts": 1_800_000_100 + index, "id": message.id,
@@ -1453,6 +1484,8 @@ private final class ChatHub: LoopbackHub, @unchecked Sendable {
             var receipt: [String: Any] = ["ok": true, "request_id": id, "client": client, "event_id": 201,
                                           "created": 1_800_000_100, "replayed": false]
             if let replaces { receipt["replaces_request_id"] = replaces }
+            // the files that the message carries, as the hub names them in its receipt (`SendReceipt.matches`)
+            if let files = fields["attachments"] as? [Int] { receipt["attachments"] = files }
             let reply = Self.reply(200, Self.text(receipt))
             let now = lock.withLock { () -> Bool in
                 taken.append((id, fields["text"] as? String ?? "", client, replaces))
@@ -1796,6 +1829,117 @@ extension SampleFleetTests {
         } } }
     }
 
+    /// **A read of another generation stops an upload of the old one** (`MobileStore.forgetComposers`; the readers of
+    /// 26 November 2026). The bug that this stops: the old upload went on for minutes, and its number named a file of
+    /// a hub that this phone no longer reads.
+    @MainActor @Test("a read of another generation stops an upload of the old one", .timeLimit(.minutes(1)))
+    func aNewGenerationStopsAnOldUpload() async throws {
+        try await Self.withoutHub { try await Self.keepingReadings { try await Self.keepingComposers {
+                UserDefaults.standard.removeObject(forKey: "composersPlace")
+                let hub = ChatHub()
+                defer { hub.stop() }
+                let address = try await hub.start()
+                let holder = DeviceKey(account: "device-key-generation-upload-check")
+                try holder.remove()
+                defer { try? holder.remove() }
+                let store = MobileStore(deviceKey: holder)
+                try #require(store.pending == nil, "the simulator holds a request of its own")
+                store.addressText = address
+                await store.connect()
+                try #require(store.canWrite && store.snapshot?.db == "gen-chat")
+                let chat = MobileStore.stageKey(agent: "manager")
+                defer { for file in store.stagedFiles(for: chat) { store.removeStaged(file, for: chat) } }
+                let picture = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
+                    UIColor.systemYellow.setFill()
+                    context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+                }
+                hub.holdsFiles = true
+                let staging = Task { await store.stage(picture, name: "old.png", mime: "image/png", for: chat) }
+                try await Self.until { hub.uploads == 1 }
+                hub.database = "gen-new"
+                await store.refresh()
+                try #require(store.snapshot?.db == "gen-new")
+                for _ in 0..<150 where !store.uploading.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+                #expect(store.uploading.isEmpty, "the upload of the old generation went on")
+                #expect(store.stagedFiles(for: chat).isEmpty && store.fileError == nil)
+                hub.letGo()
+                await staging.value
+        } } }
+    }
+
+    /// **A new generation while a file goes up again before a send sends nothing** (`MobileStore.freshFiles`; the
+    /// readers of 26 November 2026). The bug that this stops: the words of the old generation went into the new one
+    /// with no file, to the agent of the same name there.
+    @MainActor @Test("a new generation while a file goes up again before a send sends nothing", .timeLimit(.minutes(1)))
+    func aNewGenerationDuringAReuploadSendsNothing() async throws {
+        try await Self.withoutHub { try await Self.keepingReadings { try await Self.keepingComposers {
+                UserDefaults.standard.removeObject(forKey: "composersPlace")
+                let hub = ChatHub()
+                defer { hub.stop() }
+                let address = try await hub.start()
+                let holder = DeviceKey(account: "device-key-generation-send-check")
+                try holder.remove()
+                defer { try? holder.remove() }
+                let store = MobileStore(deviceKey: holder)
+                try #require(store.pending == nil, "the simulator holds a request of its own")
+                store.addressText = address
+                await store.connect()
+                try #require(store.canWrite && store.snapshot?.db == "gen-chat")
+                let chat = MobileStore.stageKey(agent: "manager")
+                defer { for file in store.stagedFiles(for: chat) { store.removeStaged(file, for: chat) } }
+                hub.filesCreated = 1_800_000_000 - 3 * 3600     // three hours before the hub's read
+                await store.stage(Data("A plan of the check.\n".utf8), name: "plan.txt", mime: "text/plain", for: chat)
+                try #require(store.readyFiles(for: chat) == [61])
+                store.setDraft("Ship it on Monday.", for: "manager")
+                hub.holdsFiles = true
+                let sending = Task { await store.send(to: "manager") }
+                try await Self.until { hub.uploads == 2 }
+                hub.database = "gen-new"
+                await store.refresh()
+                try #require(store.snapshot?.db == "gen-new")
+                hub.letGo()
+                await sending.value
+                #expect(hub.messages.isEmpty, "the old generation's words went into the new one")
+        } } }
+    }
+
+    /// **A move to another hub stops an upload to the hub of before** (`MobileStore.use`, as the Mac's `connect`; the
+    /// readers of 26 November 2026). The bug that this stops: the upload went on for minutes to a hub that the phone
+    /// no longer reads.
+    @MainActor @Test("a move to another hub stops an upload to the hub of before", .timeLimit(.minutes(1)))
+    func aMoveToAnotherHubStopsAnUpload() async throws {
+        try await Self.withoutHub { try await Self.keepingReadings { try await Self.keepingComposers {
+                UserDefaults.standard.removeObject(forKey: "composersPlace")
+                let first = ChatHub(), second = ChatHub()
+                defer { first.stop(); second.stop() }
+                let address = try await first.start()
+                let other = try await second.start()
+                let holder = DeviceKey(account: "device-key-hub-move-check")
+                try holder.remove()
+                defer { try? holder.remove() }
+                let store = MobileStore(deviceKey: holder)
+                try #require(store.pending == nil, "the simulator holds a request of its own")
+                store.addressText = address
+                await store.connect()
+                try #require(store.canWrite)
+                let chat = MobileStore.stageKey(agent: "manager")
+                defer { for file in store.stagedFiles(for: chat) { store.removeStaged(file, for: chat) } }
+                first.holdsFiles = true
+                let staging = Task {
+                    await store.stage(Data("A note for the first hub.\n".utf8), name: "note.txt", mime: "text/plain",
+                                      for: chat)
+                }
+                try await Self.until { first.uploads == 1 }
+                store.addressText = other
+                await store.connect()
+                for _ in 0..<150 where !store.uploading.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+                #expect(store.uploading.isEmpty, "the upload to the hub of before went on")
+                #expect(second.uploads == 0, "a file of the hub of before went up to the new one")
+                first.letGo()
+                await staging.value
+        } } }
+    }
+
     /// Runs `body` and puts back the chats' drafts, the staged files and their generation's record, as this phone had
     /// them.
     @MainActor private static func keepingComposers(_ body: () async throws -> Void) async throws {
@@ -1862,6 +2006,209 @@ extension SampleFleetTests {
         await plain.send(to: "manager")
         #expect(plain.keyHold == nil && closes.count == 2)
         #expect(hub.messages == [key + "\nfor the shop", "https://example.com/post\nRead this one."])
+    }
+
+    /// A share sheet of the check on `address`, with a key holder of its own that holds none, and the counts of its
+    /// two ends: the hub's answer (`finish`) and his Close (`cancel`).
+    @MainActor private static func shareSheet(_ address: String, holder: DeviceKey) throws
+        -> (sheet: ShareModel, finishes: SheetCloses, leaves: SheetCloses) {
+        let roster = SharedRoster(hub: try MobileClient.address(address), installation: "founderizer-ios/1/share-check",
+                                  snapshot: nil, features: [])
+        let finishes = SheetCloses(), leaves = SheetCloses()
+        let sheet = ShareModel(roster: roster, deviceKey: holder, finish: { finishes.count += 1 },
+                               cancel: { leaves.count += 1 })
+        return (sheet, finishes, leaves)
+    }
+
+    /// **Close stops the share sheet's files at once, and nothing more goes** (`ShareModel.cancel`; the readers of 26
+    /// November 2026). The bug that this stops: Close and Cancel stood disabled while a message went, and a file of it
+    /// has minutes on a slow link (`MessageAttachment.fileWhole`), so he could not leave the sheet. While it sends, the
+    /// sheet holds time to send (`SendTime`), so iOS does not stop it as soon as he leaves it.
+    @MainActor @Test("Close stops the share sheet's files at once, and nothing more goes", .timeLimit(.minutes(1)))
+    func closeStopsTheShareSheetsFiles() async throws {
+        let hub = ChatHub()
+        defer { hub.stop() }
+        let address = try await hub.start()
+        let holder = DeviceKey(account: "device-key-share-close-check")
+        try holder.remove()
+        defer { try? holder.remove() }
+        let (sheet, finishes, leaves) = try Self.shareSheet(address, holder: holder)
+        let pdf = FileManager.default.temporaryDirectory.appendingPathComponent("plan-\(UUID().uuidString).pdf")
+        try Data("%PDF-1.4 a plan of the check".utf8).write(to: pdf)
+        defer { try? FileManager.default.removeItem(at: pdf) }
+        let item = NSExtensionItem()
+        item.attachments = [try #require(NSItemProvider(contentsOf: pdf))]
+        await sheet.take([item])
+        try #require(sheet.files.count == 1, "the sheet took no file")
+        sheet.text = "Read this plan.\n"
+        hub.holdsFiles = true
+        let going = Task { await sheet.send(to: "manager") }
+        try await Self.until { hub.uploads == 1 && sheet.holdsSendTime }
+        #expect(sheet.sending && sheet.holdsSendTime, "the sheet holds no time to send")
+        sheet.cancel()
+        #expect(leaves.count == 1, "Close did not close the sheet while its file went up")
+        for _ in 0..<150 where sheet.sending { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!sheet.sending, "the send went on after Close")
+        try await Self.until { !sheet.holdsSendTime }
+        #expect(!sheet.holdsSendTime, "the sheet kept its time to send after the send ended")
+        hub.letGo()
+        await going.value
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(hub.messages.isEmpty && finishes.count == 0, "a message went after Close")
+    }
+
+    /// **Close while the message itself goes waits for the hub's answer, and the sheet ends with it** (the readers of
+    /// 26 November 2026). The bug that this stops: a stop of the message's own request said nothing while the hub
+    /// could have the message already, so he shared it again and the agent got two.
+    @MainActor @Test("Close while the message goes waits for the hub's answer, and the sheet ends with it",
+                     .timeLimit(.minutes(1)))
+    func closeWaitsForTheMessagesAnswer() async throws {
+        let hub = ChatHub()
+        defer { hub.stop() }
+        let address = try await hub.start()
+        let holder = DeviceKey(account: "device-key-share-close-check")
+        try holder.remove()
+        defer { try? holder.remove() }
+        let (sheet, finishes, leaves) = try Self.shareSheet(address, holder: holder)
+        await sheet.take([])
+        sheet.text = "Read this one.\n"
+        hub.holdsReceipts = true
+        let going = Task { await sheet.send(to: "manager") }
+        try await Self.until { hub.messages.count == 1 }
+        sheet.cancel()
+        #expect(leaves.count == 0 && sheet.sending, "Close stopped the message on its way, which the hub may have")
+        hub.letGo()
+        await going.value
+        #expect(finishes.count == 1 && leaves.count == 0, "the sheet did not end with the hub's answer")
+        #expect(hub.messages == ["Read this one."])
+    }
+
+    /// **Close while the message goes, and no confirmation: the sheet stays with its line, and his next Close ends it**
+    /// (`ShareModel.cancel`; the readers of 26 November 2026). The bug that this stops: the sheet closed with no word
+    /// when the message's answer did not come, so he shared it again and the agent got two.
+    @MainActor @Test("Close while the message goes and no confirmation keeps the sheet with its line",
+                     .timeLimit(.minutes(1)))
+    func closeWithNoConfirmationKeepsTheSheet() async throws {
+        let hub = ChatHub()
+        defer { hub.stop() }
+        let address = try await hub.start()
+        let holder = DeviceKey(account: "device-key-share-close-check")
+        try holder.remove()
+        defer { try? holder.remove() }
+        let (sheet, finishes, leaves) = try Self.shareSheet(address, holder: holder)
+        await sheet.take([])
+        sheet.text = "Read this one.\n"
+        hub.holdsReceipts = true
+        let going = Task { await sheet.send(to: "manager") }
+        try await Self.until { hub.messages.count == 1 }
+        sheet.cancel()
+        hub.dropHeld()
+        await going.value
+        #expect(leaves.count == 0 && finishes.count == 0, "the sheet closed with no word of its message")
+        #expect(sheet.note?.words == "Your hub did not confirm it. Sending it again does not send it twice.")
+        sheet.cancel()
+        #expect(leaves.count == 1, "his next Close did not end the sheet")
+    }
+
+    /// **The sheet's request ends once** (`ShareModel.end`): a Close after the hub's answer ends nothing more. The bug
+    /// that this stops: a sheet that iOS completed was also cancelled, or the other way round.
+    @MainActor @Test("a Close after the hub's answer ends the share sheet's request no second time", .timeLimit(.minutes(1)))
+    func aCloseAfterTheAnswerEndsNothing() async throws {
+        let hub = ChatHub()
+        defer { hub.stop() }
+        let address = try await hub.start()
+        let holder = DeviceKey(account: "device-key-share-close-check")
+        try holder.remove()
+        defer { try? holder.remove() }
+        let (sheet, finishes, leaves) = try Self.shareSheet(address, holder: holder)
+        await sheet.take([])
+        sheet.text = "Read this one.\n"
+        await sheet.send(to: "manager")
+        try #require(finishes.count == 1, "the hub did not confirm the message")
+        sheet.cancel()
+        #expect(leaves.count == 0 && finishes.count == 1, "a Close after the hub's answer ended the request again")
+    }
+
+    /// A file of the check for the share sheet: a PDF that `take` reads as a shared file. The caller removes `url`.
+    @MainActor private static func sharedPDF() throws -> (item: NSExtensionItem, url: URL) {
+        let pdf = FileManager.default.temporaryDirectory.appendingPathComponent("plan-\(UUID().uuidString).pdf")
+        try Data("%PDF-1.4 a plan of the check".utf8).write(to: pdf)
+        let item = NSExtensionItem()
+        item.attachments = [try #require(NSItemProvider(contentsOf: pdf))]
+        return (item, pdf)
+    }
+
+    /// **The share sheet's Close is on, and a swipe closes the sheet, while its files go up; the sheet holds a swipe
+    /// only while its message itself goes** (`ShareCloseButton`, `ShareViewController`; the readers of 26 November
+    /// 2026). The bugs that this stops: Close disabled and the sheet held (`isModalInPresentation`) while a file went,
+    /// which is minutes on a slow link; and a swipe while the message went, which took the sheet away with no line when
+    /// the hub did not confirm. The check draws the button alone, as the agents' page holds it in its bar.
+    @MainActor @Test("the share sheet holds a swipe only while its message goes, and its Close is on while files go",
+                     .timeLimit(.minutes(1)))
+    func theShareSheetHoldsASwipeOnlyWhileItsMessageGoes() async throws {
+        let hub = ChatHub()
+        defer { hub.stop() }
+        let address = try await hub.start()
+        let holder = DeviceKey(account: "device-key-share-close-check")
+        try holder.remove()
+        defer { try? holder.remove() }
+        let (sheet, finishes, _) = try Self.shareSheet(address, holder: holder)
+        let controller = ShareViewController(model: sheet)
+        controller.loadViewIfNeeded()
+        let window = CardWindow(ShareCloseButton(model: sheet))
+        defer { window.close() }
+        let (item, pdf) = try Self.sharedPDF()
+        defer { try? FileManager.default.removeItem(at: pdf) }
+        await sheet.take([item])
+        sheet.text = "Read this plan.\n"
+        hub.holdsFiles = true
+        hub.holdsReceipts = true
+        let going = Task { await sheet.send(to: "manager") }
+        try await Self.until { hub.uploads == 1 }
+        try await Self.until { window.parts["share-close"] != nil }
+        let close = try #require(window.parts["share-close"], "the sheet shows no Close")
+        #expect(sheet.sending)
+        #expect(!close.accessibilityTraits.contains(.notEnabled), "Close is off while a file goes up")
+        #expect(!controller.isModalInPresentation, "a swipe cannot close the sheet while a file goes up")
+        hub.letGo()
+        try await Self.until { hub.messages.count == 1 && controller.isModalInPresentation }
+        #expect(controller.isModalInPresentation, "a swipe can close the sheet while its message goes")
+        hub.letGo()
+        await going.value
+        try await Self.until { !controller.isModalInPresentation }
+        #expect(finishes.count == 1 && !controller.isModalInPresentation, "the sheet still holds after the hub's answer")
+    }
+
+    /// **A swipe while a file goes up stops the send, and nothing more goes** (`ShareViewController`'s
+    /// `presentationControllerDidDismiss`; the readers of 26 November 2026). The bug that this stops: the sheet went
+    /// away and its send went on, so a message went that he had closed.
+    @MainActor @Test("a swipe while a file goes up stops the share sheet's send", .timeLimit(.minutes(1)))
+    func aSwipeWhileAFileGoesUpStopsTheSend() async throws {
+        let hub = ChatHub()
+        defer { hub.stop() }
+        let address = try await hub.start()
+        let holder = DeviceKey(account: "device-key-share-swipe-check")
+        try holder.remove()
+        defer { try? holder.remove() }
+        let (sheet, finishes, leaves) = try Self.shareSheet(address, holder: holder)
+        let controller = ShareViewController(model: sheet)
+        controller.loadViewIfNeeded()
+        let (item, pdf) = try Self.sharedPDF()
+        defer { try? FileManager.default.removeItem(at: pdf) }
+        await sheet.take([item])
+        sheet.text = "Read this plan.\n"
+        hub.holdsFiles = true
+        let going = Task { await sheet.send(to: "manager") }
+        try await Self.until { hub.uploads == 1 }
+        controller.presentationControllerDidDismiss(UIPresentationController(presentedViewController: controller,
+                                                                             presenting: nil))
+        #expect(leaves.count == 1, "the swipe did not end the sheet")
+        for _ in 0..<150 where sheet.sending { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!sheet.sending, "the send went on after the swipe")
+        hub.letGo()
+        await going.value
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(hub.messages.isEmpty && finishes.count == 0, "a message went after the swipe")
     }
 }
 
@@ -2248,7 +2595,7 @@ extension SampleFleetTests {
     }
 
     /// **A card reads its pictures one after another, in the order of its options** (owner feature `need_pictures`):
-    /// each read has the client's limit of 15 seconds. The bug that this stops: six large pictures read at once on a slow
+    /// each read has the client's limit for a file. The bug that this stops: six large pictures read at once on a slow
     /// link, each ends "Not loaded", and he has no picture to choose by.
     @MainActor @Test("a card reads its pictures one after another, in the order of its options", .timeLimit(.minutes(1)))
     func aCardReadsItsPicturesInTurn() async throws {
@@ -2832,15 +3179,35 @@ extension SampleFleetTests {
 /// **A hub that gives this phone a key for a code, and asks for it on each read and each answer** (owner devices,
 /// MOBILE-APP.md 7): a request with no key gets the hub's refusal `device_key_required`, which is for good. Its read has
 /// three open requests of the manager's, each with three options. While `holdsAnswers` is set it holds the receipt of
-/// each answer until `letGo`. It keeps each answer's route and whether it came with the key, in order.
+/// each answer until `letGo`, and while `holdsFiles` is set its answer to each file. It keeps each answer's route and
+/// whether it came with the key, in order.
 private final class KeyHub: LoopbackHub, @unchecked Sendable {
     static let key = "a-key-of-the-leave-check"
     private var bodies: [(path: String, keyed: Bool)] = []
     private var files: [Bool] = []
     private var holding = false
+    private var holdingFiles = false
     private var held: [(connection: NWConnection, reply: Data)] = []
+    private var created = 1_800_000_200.0
+    private var tagging = false
+    private var numbers: [String] = []
 
     init() { super.init(label: "founderizer.check.key-hub") }
+
+    /// While it is set, its read carries a tag, and a read that names that tag gets 304 with no body and no time: a
+    /// quiet fleet, as the hub answers it.
+    var tags: Bool {
+        get { lock.withLock { tagging } }
+        set { lock.withLock { tagging = newValue } }
+    }
+    /// The upload number of each file that came up (`X-Fleet-Request-Id`), in order.
+    var uploadNumbers: [String] { lock.withLock { numbers } }
+
+    /// When its answer to a file says that it took the file, by the hub's clock (its read says 1_800_000_000).
+    var filesCreated: Double {
+        get { lock.withLock { created } }
+        set { lock.withLock { created = newValue } }
+    }
 
     /// The answers that came, by route, in order, with whether each had the key.
     var answers: [(path: String, keyed: Bool)] { lock.withLock { bodies } }
@@ -2851,6 +3218,10 @@ private final class KeyHub: LoopbackHub, @unchecked Sendable {
     var holdsAnswers: Bool {
         get { lock.withLock { holding } }
         set { lock.withLock { holding = newValue } }
+    }
+    var holdsFiles: Bool {
+        get { lock.withLock { holdingFiles } }
+        set { lock.withLock { holdingFiles = newValue } }
     }
 
     /// The receipts that it holds go; it holds the next ones while `holdsAnswers` is set.
@@ -2880,16 +3251,34 @@ private final class KeyHub: LoopbackHub, @unchecked Sendable {
         case ("POST", "/ui/owner/enroll"):
             send(Self.reply(200, #"{"device": "phone-check", "label": "iPhone", "key": "\#(Self.key)"}"#), on: connection)
         case ("GET", "/ui/mobile"):
-            send(keyed ? Self.reply(200, Self.fleet) : Self.reply(403, Self.refusal), on: connection)
+            guard keyed else { return send(Self.reply(403, Self.refusal), on: connection) }
+            guard lock.withLock({ tagging }) else { return send(Self.reply(200, Self.fleet), on: connection) }
+            let tag = "\"gen-key-1\"", bytes = Data(Self.fleet.utf8)
+            if request.headers["if-none-match"] == tag {
+                send(Data("HTTP/1.1 304 Not Modified\r\nETag: \(tag)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8),
+                     on: connection)
+            } else {
+                send(Data(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \(tag)\r\n"
+                           + "Content-Length: \(bytes.count)\r\nConnection: close\r\n\r\n").utf8) + bytes, on: connection)
+            }
         case ("POST", "/ui/attachments"):
-            lock.withLock { files.append(keyed) }
+            lock.withLock {
+                files.append(keyed)
+                numbers.append(request.headers["x-fleet-request-id"] ?? "")
+            }
             guard keyed else { return send(Self.reply(403, Self.refusal), on: connection) }
             let file: [String: Any] = ["id": 61, "name": request.headers["x-fleet-name"] ?? "file",
                                        "mime": request.headers["content-type"] ?? "", "size": request.body.count,
-                                       "sha256": MessageAttachment.digest(request.body), "created": 1_800_000_200,
+                                       "sha256": MessageAttachment.digest(request.body), "created": lock.withLock { created },
                                        "kept": NSNull()]
-            send(Self.reply(200, (try? JSONSerialization.data(withJSONObject: file))
-                .map { String(decoding: $0, as: UTF8.self) } ?? "{}"), on: connection)
+            let reply = Self.reply(200, (try? JSONSerialization.data(withJSONObject: file))
+                .map { String(decoding: $0, as: UTF8.self) } ?? "{}")
+            let now = lock.withLock { () -> Bool in
+                guard holdingFiles else { return true }
+                held.append((connection, reply))
+                return false
+            }
+            if now { send(reply, on: connection) }
         case ("POST", let path) where path.hasPrefix("/ui/needs/"):
             let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
             let holds = lock.withLock { () -> Bool in
@@ -2921,7 +3310,8 @@ private final class KeyHub: LoopbackHub, @unchecked Sendable {
              "options": ["Monday", "Tuesday", "Friday"]]
         }
         let fleet: [String: Any] = [
-            "schema_version": 1, "db": "gen-key", "time": 1_800_000_000, "ui_features": ["mobile", "need_options"],
+            "schema_version": 1, "db": "gen-key", "time": 1_800_000_000,
+            "ui_features": ["mobile", "need_options", "attachments"],
             "agents": [], "needs": [card(7), card(8), card(9)], "tasks": [], "recent": [], "holds": [], "outcomes": [],
         ]
         return (try? JSONSerialization.data(withJSONObject: fleet)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
@@ -3076,6 +3466,173 @@ extension SampleFleetTests {
             await staging.value
             #expect(hub.uploads == [true], "the file did not go up with the key")
             #expect(store.readyFiles(for: composer) == [61] && store.authProblem == nil)
+        }
+    }
+
+    /// **The X of a file that goes up takes it out at once, and its upload stops** (`MobileStore.removeStaged`; the
+    /// readers of 26 November 2026). The bug that this stops: the X did nothing while the file went, which is minutes
+    /// on a slow link now (`MessageAttachment.fileWhole`), and he could not take out a file that he picked by mistake.
+    /// While it goes, the app holds iOS's time in the background, so a locked phone does not stop it within seconds.
+    @MainActor @Test("the X of a file that goes up takes it out at once and stops its upload", .timeLimit(.minutes(1)))
+    func theXStopsAnUpload() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 7)
+            defer { for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) } }
+            let picture = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
+                UIColor.systemOrange.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+            }
+            hub.holdsFiles = true
+            let staging = Task { await store.stage(picture, name: "wrong.png", mime: "image/png", for: composer) }
+            try await Self.until { hub.uploads.count == 1 }
+            let file = try #require(store.stagedFiles(for: composer).first, "the file is not in the composer")
+            #expect(store.uploading == [file.requestID] && store.holdsFileTime, "the upload holds no background time")
+            store.removeStaged(file, for: composer)
+            #expect(store.stagedFiles(for: composer).isEmpty, "the X did nothing while the file went up")
+            for _ in 0..<150 where !store.uploading.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+            #expect(store.uploading.isEmpty && !store.holdsFileTime, "the upload went on after the X")
+            hub.letGo()
+            await staging.value
+            #expect(store.stagedFiles(for: composer).isEmpty && store.fileError == nil)
+        }
+    }
+
+    /// **A locked phone's file waits with no failure** (`MobileStore.upload`, `protectedData`; the readers of 26
+    /// November 2026). The bug that this stops: the staged files have complete protection, so a locked phone read none,
+    /// and each chip said "The bytes of this file are gone from the phone. Pick it again.", which was false.
+    @MainActor @Test("a locked phone's file waits with no failure", .timeLimit(.minutes(1)))
+    func aLockedPhonesFileWaitsWithNoFailure() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 7)
+            defer { for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) } }
+            store.protectedData = { false }
+            await store.stage(Data("A note of the check.\n".utf8), name: "note.txt", mime: "text/plain", for: composer)
+            let file = try #require(store.stagedFiles(for: composer).first)
+            #expect(file.failure == nil && !store.filesFailed(for: composer), "a locked phone marked its file as gone")
+            #expect(hub.uploads.isEmpty && !file.isOnHub, "a file went up from a locked phone")
+        }
+    }
+
+    /// **A file that waited for the unlock goes up then** (`MobileStore.resumeStaged` at
+    /// `protectedDataDidBecomeAvailableNotification`). The bug that this stops: it waited for good.
+    @MainActor @Test("a file that waited for the unlock goes up then", .timeLimit(.minutes(1)))
+    func aFileThatWaitedForTheUnlockGoesThen() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 8)
+            defer { for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) } }
+            store.protectedData = { false }
+            await store.stage(Data("A note of the check.\n".utf8), name: "note.txt", mime: "text/plain", for: composer)
+            store.protectedData = { true }
+            NotificationCenter.default.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+            try await Self.until { store.readyFiles(for: composer) == [61] }
+            #expect(store.readyFiles(for: composer) == [61], "a file that waited for the unlock did not go up")
+        }
+    }
+
+    /// **A file that went up long ago goes up again before his answer carries it, under a new upload number**
+    /// (`MobileStore.freshFiles`, the Mac's own; the readers of 26 November 2026). The bugs that this stops: the hub
+    /// lets a file that no message carries go an hour after its upload, and its number can then name another file, so
+    /// a message carried one file twice and lost the other; and an upload under the number of before got the row of
+    /// before back from the hub, which it swept at its hour all the same.
+    @MainActor @Test("a file that went up long ago goes up again before his answer carries it, under a new number",
+                     .timeLimit(.minutes(1)))
+    func aFileThatWentUpLongAgoGoesUpAgainUnderANewNumber() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 9)
+            defer { for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) } }
+            hub.filesCreated = 1_800_000_000 - 3 * 3600         // three hours before the hub's read
+            await store.stage(Data("A plan of the check.\n".utf8), name: "plan.txt", mime: "text/plain", for: composer)
+            try #require(store.readyFiles(for: composer) == [61] && hub.uploads.count == 1)
+            hub.filesCreated = 1_800_000_000
+            store.setAnswerDraft("Here is the plan.", for: 9)
+            await store.send(needID: 9)
+            #expect(hub.uploads.count == 2, "a file that went up long ago went with the answer as it was")
+            #expect(Set(hub.uploadNumbers).count == 2, "the file went up again under the number of before")
+            #expect(hub.answers.map(\.path) == ["/ui/needs/9"], "the answer did not go")
+        }
+    }
+
+    /// **A quiet fleet's hub clock still moves for the files** (`MobileStore.hubNow`; the readers of 26 November
+    /// 2026). The bug that this stops: an unchanged fleet answers 304, which brings no time, so the reading's time
+    /// stayed hours old and a file that went up long ago never went up again.
+    @MainActor @Test("on a quiet fleet a file that went up long ago goes up again", .timeLimit(.minutes(1)))
+    func aFileThatWentUpLongAgoOnAQuietFleetGoesUpAgain() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 8)
+            defer { for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) } }
+            hub.tags = true
+            await store.refresh()                               // the read's tag, which the next reads name
+            hub.filesCreated = 1_800_000_000 + 60               // a minute after the read's own time
+            await store.stage(Data("A plan of the check.\n".utf8), name: "plan.txt", mime: "text/plain", for: composer)
+            try #require(store.readyFiles(for: composer) == [61] && hub.uploads.count == 1)
+            store.backdateReading(by: 3 * 3600)                 // three hours of 304, as the hub answers a quiet fleet
+            await store.refresh()
+            store.setAnswerDraft("Here is the plan.", for: 8)
+            await store.send(needID: 8)
+            #expect(hub.uploads.count == 2, "a file that went up three hours ago went as it was")
+            #expect(hub.answers.map(\.path) == ["/ui/needs/8"], "the answer did not go")
+        }
+    }
+
+    /// **Files that he picks at once all show at once, and go up one after the other** (`MobileStore.stage` with
+    /// `sending: false`, then `sendStaged`; the readers of 26 November 2026). The bug that this stops: each pick waited
+    /// for the upload before it, minutes on a slow link, so the second and the third photo showed late, and the app
+    /// lost them when it stopped meanwhile.
+    @MainActor @Test("files that he picks at once all show at once, and go up one after the other", .timeLimit(.minutes(1)))
+    func pickedFilesShowAtOnceAndGoInTurn() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 8)
+            defer { for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) } }
+            hub.holdsFiles = true
+            let picking = Task {
+                for colour in [UIColor.systemRed, .systemGreen, .systemBlue] {
+                    let png = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
+                        colour.setFill()
+                        context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+                    }
+                    await store.stage(png, name: "photo.png", mime: "image/png", for: composer, sending: false)
+                }
+                await store.sendStaged(in: composer)
+            }
+            try await Self.until { hub.uploads.count == 1 }
+            #expect(store.stagedFiles(for: composer).count == 3, "a picked file showed only after the one before it was up")
+            for went in 1...3 {
+                try await Self.until { hub.uploads.count == went && hub.heldCount == 1 }
+                #expect(store.uploading.count == 1, "two files went up at once")
+                hub.letGo()
+            }
+            await picking.value
+            #expect(store.readyFiles(for: composer).count == 3 && hub.uploads.count == 3)
+        }
+    }
+
+    /// **A file that the app left in the middle of its upload goes up at the next start** (`MobileStore.resumeStaged`;
+    /// the readers of 26 November 2026). The bug that this stops: the start gave it back with no mark and no Try again,
+    /// and it never went, while Send waited for it.
+    @MainActor @Test("a file that the app left in the middle of its upload goes up at the next start",
+                     .timeLimit(.minutes(1)))
+    func aFileLeftByAStopGoesUpAtTheStart() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 9)
+            let picture = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
+                UIColor.systemPurple.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+            }
+            hub.holdsFiles = true
+            let staging = Task { await store.stage(picture, name: "left.png", mime: "image/png", for: composer) }
+            try await Self.until { hub.uploads.count == 1 }
+            // the app stops here: its next start finds the file, which is not on the hub
+            let again = Self.store(DeviceKey(account: "device-key-keyhub-check"), named: "device-key-keyhub-check")
+            defer { for file in again.stagedFiles(for: composer) { again.removeStaged(file, for: composer) } }
+            let left = try #require(again.stagedFiles(for: composer).first, "the start lost the file")
+            #expect(!left.isOnHub && left.failure == nil)
+            hub.holdsFiles = false
+            #expect(await again.enroll(code: "ABCD-2345") == nil)
+            try await Self.until { again.readyFiles(for: composer) == [61] }
+            #expect(again.readyFiles(for: composer) == [61], "a file left by a stop did not go up at the start")
+            hub.letGo()
+            await staging.value
+            for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) }
         }
     }
 }

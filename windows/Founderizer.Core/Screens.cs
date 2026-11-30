@@ -338,10 +338,16 @@ public static partial class Screens
         var inHub = s.Agent(need.By) is not null;
         var mark = AnsweredMark(s, need, inWords, now);
         var opens = onItsWay is null ? MarkOpens(need, mark) : null;
+        // a card with steps (owner feature need_steps): the question at hand; a later one shows its question, who asks,
+        // its options and the answer box only (steps-build-design.md, section 5)
+        var (questions, at) = Asked(s, need, ended);
+        var later = at > 0;
         return new RequestCard
         {
             Id = need.Id,
-            Title = need.Title,
+            Title = later ? questions[at].Question : need.Title,
+            Questions = CardQuestions.Marks(questions, at),
+            QuestionAtHand = at,
             Folded = ended,
             AnswerWords = answer.Length == 0 ? "Answered" : answer,
             AnsweredInWords = inWords,
@@ -353,29 +359,39 @@ public static partial class Screens
             PauseEnabled = s.CanWrite(now),
             Spoken = spoken,
             Answered = !need.IsOpen,
-            Why = need.Why,
-            Short = isShort,
-            MoreClosed = !hasMore ? null : need.Details is not null ? (need.DoorHost is not null ? "Script" : "Details") : "Show all",
-            MoreOpen = !hasMore ? null : need.Details is not null ? (need.DoorHost is not null ? "Script" : "Details") : "Show less",
-            MoreChevron = need.Details is not null,
-            Details = need.Details,
+            Why = later ? "" : need.Why,
+            Short = isShort || later,
+            MoreClosed = !hasMore || later ? null : need.Details is not null ? (need.DoorHost is not null ? "Script" : "Details") : "Show all",
+            MoreOpen = !hasMore || later ? null : need.Details is not null ? (need.DoorHost is not null ? "Script" : "Details") : "Show less",
+            MoreChevron = need.Details is not null && !later,
+            Details = later ? null : need.Details,
             DetailsIsCode = need.DoorScript is not null,
-            Todo = todo.Length > 0 ? todo : null,
+            Todo = todo.Length > 0 && !later ? todo : null,
             TodoLabel = "What it needs from you",
-            WhyBlocks = ValueList.Of(NeedBody.Blocks(need.Why)),
+            WhyBlocks = later ? ValueList<NeedBody.Block>.Empty : ValueList.Of(NeedBody.Blocks(need.Why)),
             From = $"From {s.Names.Label(need.By)} · {MessageTime(need.Raised, Unix(now), context)}",
             Agent = need.By,
             Mark = inHub ? MarkLook.Of(s.MarkOf(need.By), s.StatusOf(need.By, now).MarkState, moves: false) : null,
-            Options = Options(s, need, now, ended),
+            Options = Options(s, need, now, ended, questions, at),
             Answer = AnswerBox(s, need),
             AsksForSecret = need.AsksForSecret,
             AnswerFiles = ValueList.Of(items.LastOrDefault(i => i.AnswerTo == need.Id)?.Attachments ?? []),
-            Body = BodyOf(need, step: false),
+            Body = later ? new RequestBody { Short = true } : BodyOf(need, step: false),
             // owner feature need_clarify: the talk over the answers of an open card, and the link under them; a folded
-            // card in a chat shows neither (the Mac shows the talk only in an answered card that he opened)
-            Talk = ended ? ValueList<TalkLine>.Empty : Talk(s, need),
-            Clarify = ended ? null : Clarify(s, need, now),
+            // card in a chat shows neither (the Mac shows the talk only in an answered card that he opened), nor does a
+            // later question of a card with steps
+            Talk = ended || later ? ValueList<TalkLine>.Empty : Talk(s, need),
+            Clarify = ended || later ? null : Clarify(s, need, now),
         };
+    }
+
+    /// <summary>The questions of a card with steps and the one at hand (its presses before it, <see cref="StoreState.PressedOn"/>),
+    /// or none and 0: a card with no steps, and one whose answer waits, goes or went (<see cref="CardQuestions.Drawn"/>),
+    /// which is today's folded card with no marks.</summary>
+    private static (IReadOnlyList<CardQuestion> Questions, int At) Asked(StoreState s, OwnerNeed need, bool ended)
+    {
+        IReadOnlyList<CardQuestion> questions = ended ? [] : CardQuestions.Drawn(s, need);
+        return (questions, questions.Count == 0 ? 0 : Math.Min(s.PressedOn(need.Id).Count, questions.Count - 1));
     }
 
     /// <summary>**The talk under a card** (owner feature `need_clarify`, the Mac's NeedTalkLines): his messages at the
@@ -455,8 +471,25 @@ public static partial class Screens
     /// <summary>The options of a request; on a hub that names `need_pictures`, an open item with one picture for each
     /// option has them over its options (<see cref="NeedPictures.Drawn"/>), each as a file of a message is
     /// (<see cref="Tile"/>). An answered item, or one whose answer is on its way, draws as before.</summary>
-    private static OptionsModel Options(StoreState s, OwnerNeed need, DateTimeOffset now, bool ended)
+    private static OptionsModel Options(StoreState s, OwnerNeed need, DateTimeOffset now, bool ended,
+                                        IReadOnlyList<CardQuestion> questions, int at)
     {
+        if (questions.Count > 0)
+        {
+            // **A card with steps**: the options of the question at hand, one press each, with the Recommended badge on
+            // the one that the agent recommends (the PC's pictures of page P, as the Mac draws it); a press of No that
+            // waits for the store says so at its option
+            var question = questions[at];
+            return new OptionsModel
+            {
+                Kind = OptionsKind.Press,
+                Labels = question.Options,
+                Question = at,
+                Recommended = question.Recommended is { } recommended ? question.Options.ToList().IndexOf(recommended) : null,
+                RecommendedMark = MarkLook.Of(s.MarkOf(need.By), AgentState.Online, moves: false),
+                WaitingPress = at == 0 && s.WaitingPresses.TryGetValue(need.Id, out var waiting) ? waiting : null,
+            };
+        }
         var choices = need.Choices;
         var kind = choices.Count == 0 ? OptionsKind.QuickReplies : need.Combines ? OptionsKind.Ticks : OptionsKind.Press;
         return new OptionsModel
@@ -496,6 +529,7 @@ public static partial class Screens
             NoteIsWarning = note?.Warning ?? false,
             PlusHover = AttachWords.PlusHover(s.Staged.GetValueOrDefault(composer)?.Count ?? 0),
             SendHover = "Send this answer",
+            WordsOnly = CardQuestions.Drawn(s, need).Count > 0,
         };
     }
 
@@ -773,6 +807,8 @@ public static partial class Screens
         var blocks = MessageBlock.Parse(need.Why);
         var inWords = onItsWay?.AnswersInWords ?? need.AnsweredInWords;
         var answer = (onItsWay?.Text ?? need.Answer ?? "").Trim();
+        var (questions, at) = Asked(s, need, ended);
+        var later = at > 0;
         return new RequestStep
         {
             Id = need.Id,
@@ -780,17 +816,19 @@ public static partial class Screens
             From = $"{s.Names.Label(need.By)} · {TimeWords.Age(need.Raised, hubNow, context)}",
             Waits = waits.Count > 0,
             WaitWords = NeedsLane.WaitWords(waits, s.Names),
-            Title = need.Title,
-            Why = need.Why,
-            Short = isShort,
+            Title = later ? questions[at].Question : need.Title,
+            Questions = CardQuestions.Marks(questions, at),
+            QuestionAtHand = at,
+            Why = later ? "" : need.Why,
+            Short = isShort || later,
             Centred = Characters(need.Why) <= NeedTalkWhy && blocks.Count == 1 && blocks[0].Kind == MessageBlock.Kinds.Paragraph,
-            ShortWhy = string.Join(' ', need.Why.ReplaceLineEndings("\n").Split('\n')),
-            MoreClosed = !hasMore ? null : isShort ? (need.DoorHost is not null && need.Details is not null ? "Script" : "Details") : "Show all",
-            MoreOpen = !hasMore ? null : isShort ? (need.DoorHost is not null && need.Details is not null ? "Script" : "Details") : "Show less",
-            MoreChevron = hasMore && isShort,
-            Details = need.Details,
+            ShortWhy = later ? "" : string.Join(' ', need.Why.ReplaceLineEndings("\n").Split('\n')),
+            MoreClosed = !hasMore || later ? null : isShort ? (need.DoorHost is not null && need.Details is not null ? "Script" : "Details") : "Show all",
+            MoreOpen = !hasMore || later ? null : isShort ? (need.DoorHost is not null && need.Details is not null ? "Script" : "Details") : "Show less",
+            MoreChevron = hasMore && isShort && !later,
+            Details = later ? null : need.Details,
             DetailsIsCode = need.DoorScript is not null,
-            Todo = todo.Length > 0 ? todo : null,
+            Todo = todo.Length > 0 && !later ? todo : null,
             TodoLabel = "What it needs from you",
             Ended = ended,
             AnswerWords = answer.Length == 0 ? "Answered" : answer,
@@ -798,15 +836,16 @@ public static partial class Screens
             AnswerMark = AnsweredMark(s, need, inWords, now),
             MarkMoves = s.ShowsCurrent(now),
             Holds = held is { Leaving: false },
-            Options = Options(s, need, now, ended),
+            Options = Options(s, need, now, ended, questions, at),
             Answer = AnswerBox(s, need),
             AsksForSecret = need.AsksForSecret,
             AnswerFiles = ValueList.Of(s.Items(need.By).LastOrDefault(i => i.AnswerTo == need.Id)?.Attachments ?? []),
-            Body = BodyOf(need, step: true),
+            Body = later ? new RequestBody { Short = true } : BodyOf(need, step: true),
             // owner feature need_clarify: the talk over the answers, and over his answer once the request ended, read
-            // only (the Mac's NeedStep.answers); the link under the answers while it is open
-            Talk = Talk(s, need),
-            Clarify = ended ? null : Clarify(s, need, now),
+            // only (the Mac's NeedStep.answers); the link under the answers while it is open; neither at a later
+            // question of a card with steps
+            Talk = later ? ValueList<TalkLine>.Empty : Talk(s, need),
+            Clarify = ended || later ? null : Clarify(s, need, now),
         };
     }
 
@@ -1625,6 +1664,18 @@ public sealed record OptionsModel
     /// with its own words, grey and off, and a click on it does nothing.</summary>
     public ValueList<int> OnlyOnTheMac { get; init; } = ValueList<int>.Empty;
 
+    /// <summary>On a card with steps (owner feature `need_steps`), the question whose options these are, from 0; -1 on
+    /// every other card. A press then names it (OwnerStore.PressQuestion), so a press of a draw before the last one does
+    /// nothing.</summary>
+    public int Question { get; init; } = -1;
+    public bool OfQuestions => Question >= 0;
+    /// <summary>The option that the agent recommends, which wears the Recommended badge on its row's top edge at its
+    /// trailing side (the Mac's RecommendedBadge; the PC's pictures of page P): on a card with steps only, for now.</summary>
+    public int? Recommended { get; init; }
+    /// <summary>The asking agent's mark, whose glyph and colour the badge wears, as the Mac's does.</summary>
+    public MarkLook? RecommendedMark { get; init; }
+    public string RecommendedWords => "Recommended";
+
     /// <summary>What a click on option <paramref name="index"/> does, on its picture or on its words: the one command of
     /// the window's options. A click on a picture opens it (<see cref="OptionClickKind.Open"/>) and answers nothing; a
     /// click on the words answers with that option's index, ticks it, or sends a quick reply's words, as before.</summary>
@@ -1700,19 +1751,31 @@ public sealed record AnswerBoxModel
     /// or null.</summary>
     public KeyHoldModel? KeyHold { get; init; }
 
+    /// <summary>The box is a card's with steps (owner feature `need_steps`): files go only with words there
+    /// (steps-build-design.md, section 5, as the Mac's rule).</summary>
+    public bool WordsOnly { get; init; }
+
     /// <summary>Send shows while the store can write, no file of the box waits, no hold of a key stands over it
-    /// (<paramref name="held"/>), and the box holds words or files, within the limit. <paramref name="files"/>: the box's
-    /// files that the hub holds.</summary>
-    public static bool CanSend(StoreState s, DateTimeOffset now, string text, int files, bool filesWait = false, bool held = false) =>
+    /// (<paramref name="held"/>), and the box holds words or files, within the limit; words alone where
+    /// <paramref name="wordsOnly"/> (<see cref="WordsOnly"/>). <paramref name="files"/>: the box's files that the hub
+    /// holds.</summary>
+    public static bool CanSend(StoreState s, DateTimeOffset now, string text, int files, bool filesWait = false, bool held = false,
+                               bool wordsOnly = false) =>
         s.CanWrite(now) && !filesWait && !held && new StringInfo(text.Trim()).LengthInTextElements is var n && n <= StoreState.TextLimit &&
-        (n > 0 || files > 0);
+        (n > 0 || files > 0 && !wordsOnly);
 }
 
 /// <summary>A request card in a chat (NeedRequestCard).</summary>
 public sealed record RequestCard
 {
     public long Id { get; init; }
+    /// <summary>The card's title, or on a later question of a card with steps that question.</summary>
     public string Title { get; init; } = "";
+    /// <summary>**The marks of a card with steps**, over its title (owner feature `need_steps`; page P, part 4): one for
+    /// each question, empty on every other card and on a folded one.</summary>
+    public ValueList<QuestionMark> Questions { get; init; } = ValueList<QuestionMark>.Empty;
+    /// <summary>The question at hand, from 0: its options and its parts show (<see cref="Options"/>).</summary>
+    public int QuestionAtHand { get; init; }
     /// <summary>Answered (or its answer on its way): two lines, the title and the answer, until he opens it.</summary>
     public bool Folded { get; init; }
     public string AnswerWords { get; init; } = "";
@@ -1980,7 +2043,11 @@ public sealed record RequestStep
     public string From { get; init; } = "";
     public bool Waits { get; init; }
     public string WaitWords { get; init; } = "";
+    /// <summary>The title, or on a later question of a card with steps that question.</summary>
     public string Title { get; init; } = "";
+    /// <summary>The marks of a card with steps, between who asks and the title (<see cref="RequestCard.Questions"/>).</summary>
+    public ValueList<QuestionMark> Questions { get; init; } = ValueList<QuestionMark>.Empty;
+    public int QuestionAtHand { get; init; }
     public string Why { get; init; } = "";
     public bool Short { get; init; }
     public bool Centred { get; init; }

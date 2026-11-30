@@ -54,9 +54,10 @@ public sealed class NeedPicturesTests
         return (Screens.Card(state, need, [], Clock, Utc).Options, Screens.Step(state, need, [], Clock, Utc).Options);
     }
 
-    /// <summary>Bug: the build draws the pictures and the hub never learns it, so no item ever has them; or a device's
-    /// read says nothing, which takes its word back. The app's one read of the state, as a device (its key) and as the
-    /// owner's computer (no key), says exactly what this build draws.</summary>
+    /// <summary>Bug: the build draws the pictures (or the questions of a card with steps, `need_steps`) and the hub never
+    /// learns it, so no item ever has them; or a device's read says nothing, which takes its word back. The app's one
+    /// read of the state, as a device (its key) and as the owner's computer (no key), says exactly what this build
+    /// draws.</summary>
     [TestMethod]
     public async Task EachReadOfTheStateSaysThatThisBuildDrawsPictures()
     {
@@ -66,7 +67,7 @@ public sealed class NeedPicturesTests
         await client.SnapshotAsync(hub.Address, null, null, "\"tag0\"");
         var reads = hub.Received.ToArray();
         Assert.AreEqual(2, reads.Length);
-        foreach (var read in reads) Assert.AreEqual("need_pictures", read.Header("X-Fleet-Draws"), read.Target);
+        foreach (var read in reads) Assert.AreEqual("need_pictures,need_steps", read.Header("X-Fleet-Draws"), read.Target);
     }
 
     /// <summary>Bug: a picture over an option that is not its own. With three options and two pictures no picture can be

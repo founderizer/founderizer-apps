@@ -2,7 +2,8 @@ import Darwin
 import Foundation
 
 /// A stand-in for the hub on 127.0.0.1: it takes one HTTP request, keeps it, and sends the answer that `body` makes from
-/// it. Synthetic data only.
+/// it, after `wait` seconds (a slow link), and with `drip` the body one byte each `drip` seconds after its head (a link
+/// that is slow but never silent). Synthetic data only.
 final class OneAnswer: @unchecked Sendable {
     private final class Box: @unchecked Sendable {
         let lock = NSLock()
@@ -17,7 +18,8 @@ final class OneAnswer: @unchecked Sendable {
         message.range(of: Data("\r\n\r\n".utf8)).map { Data(message[$0.upperBound...]) } ?? Data()
     }
 
-    init(status: String, body: @escaping @Sendable (Data) -> String) throws {
+    init(status: String, wait: TimeInterval = 0, drip: TimeInterval = 0,
+         body: @escaping @Sendable (Data) -> String) throws {
         let listener = socket(AF_INET, SOCK_STREAM, 0)
         guard listener >= 0 else { throw POSIXError(.EIO) }
         var address = sockaddr_in()
@@ -56,9 +58,21 @@ final class OneAnswer: @unchecked Sendable {
                 data.append(contentsOf: buffer[..<count])
             }
             box.lock.withLock { box.message = data }
+            if wait > 0 { Thread.sleep(forTimeInterval: wait) }
             let text = body(data)
-            let answer = Data((["HTTP/1.1 \(status)", "Content-Type: application/json", "Content-Length: \(text.utf8.count)",
-                                "Connection: close", "", ""]).joined(separator: "\r\n").utf8) + Data(text.utf8)
+            let head = Data((["HTTP/1.1 \(status)", "Content-Type: application/json", "Content-Length: \(text.utf8.count)",
+                              "Connection: close", "", ""]).joined(separator: "\r\n").utf8)
+            if drip > 0 {
+                _ = head.withUnsafeBytes { send(peer, $0.baseAddress, $0.count, 0) }
+                for byte in Data(text.utf8) {
+                    Thread.sleep(forTimeInterval: drip)
+                    var one = byte
+                    if send(peer, &one, 1, 0) <= 0 { break }        // the app's side went
+                }
+                Darwin.close(peer)
+                return
+            }
+            let answer = head + Data(text.utf8)
             _ = answer.withUnsafeBytes { send(peer, $0.baseAddress, $0.count, 0) }
             Darwin.close(peer)
         }

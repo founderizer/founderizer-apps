@@ -47,6 +47,27 @@ public struct MessageAttachment: Decodable, Identifiable, Sendable, Equatable {
                                "text/markdown": "md", "text/csv": "csv", "application/json": "json"]
     public static let sizeLimit = 25 * 1024 * 1024
     public static let perMessage = 4
+
+    /// **The time limits of a request that moves a file's bytes** (an upload, a download), on the Mac and on the phone.
+    /// A read of either app ends after 10 s with no data and 15 s in all; that stopped each file that needed more: a
+    /// voice note of 3.6 MB on a link below about 2 Mbit/s (4G, a relayed tailnet path), and a file of 25 MiB below
+    /// about 14 Mbit/s. A file has 10 minutes in all, so the largest one goes at 0.35 Mbit/s. A connection with no data
+    /// ends after 30 s: three times a read's, because a phone that changes its cell or a relayed path can stop for some
+    /// seconds in a long transfer. An upload has more (`uploadIdle`). These are the numbers of every app: the
+    /// Windows app's client (`HubClient.cs`, 90 s in all now) is to take the same ones from here.
+    public static let fileWhole: TimeInterval = 600, fileIdle: TimeInterval = 30
+
+    /// **The seconds with no data after which an upload of `bytes` ends.** `URLSession` counts the data of an upload
+    /// when the socket takes it, and the socket holds megabytes that did not go out yet (2.75 MiB measured; a Mac's
+    /// own limit is 4 MiB). While they go out it counts no data: with 30 s, a voice note of 3.6 MB at 0.33 Mbit/s
+    /// ended after 37 s on a Mac and after 51 s in the iOS simulator, and it needs 88 s. So an upload has 30 s, and the
+    /// time that those bytes need at 0.2 Mbit/s (a file of 3 MB goes at that rate in 2 minutes): 174 s for that note,
+    /// 198 s at most, and never more than `fileWhole`.
+    public static func uploadIdle(_ bytes: Int) -> TimeInterval {
+        let held = Double(min(max(bytes, 0), 4 << 20)), floor = 0.2e6 / 8          // bytes, and bytes each second
+        return min(fileWhole, fileIdle + held / floor)
+    }
+
     /// The types that an agent's message can carry besides `types` (CHAT-APPS.md 20): an app reads and opens them.
     /// The owner sends them himself only to a hub with the feature `office_files` (`sendable`).
     public static let agentTypes = ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",

@@ -7,6 +7,9 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+#if TESTER
+using Founderizer.Core;
+#endif
 using Founderizer.Install;
 using Microsoft.Win32.SafeHandles;
 
@@ -333,7 +336,14 @@ internal static class Removal
 /// rules, one app, its build.json, and every .exe and .dll signed by the setup's own signer), puts it in place for this
 /// user, writes the launcher, the Start menu entry and the entry of Windows' list of installed apps, and starts the
 /// app (not with <c>--no-start</c>). A build that is not newer than the installed one changes nothing but the two
-/// entries. A refusal leaves the PC as it was, with its line in update.log.</summary>
+/// entries. A refusal leaves the PC as it was, with its line in update.log.
+///
+/// A tester setup (TESTER; windows-app-plan-v2.md, piece T1, "What a tester build checks", point 2) has no signature to
+/// check. It carries its build's signed tester manifest beside the zip (<c>manifest.json</c>, which build-release.ps1
+/// -Tester -Manifests puts in), and installs only that build: the manifest's signature is the tester key's, it names
+/// this kind of PC and no hold, the zip has its size and SHA-256, the unpack finds its version, build and kind of PC,
+/// and the build says <c>"tester": true</c>. A tester setup with no manifest installs nothing, and so does one beside a
+/// build that is no tester build (TesterMark.SetupRefusal).</summary>
 internal static class Setup
 {
     private const string Who = "setup";
@@ -347,12 +357,25 @@ internal static class Setup
         try
         {
             folder.Log(Who, $"starts: {Environment.ProcessPath}");
+#if TESTER
+            WindowsManifest manifest;
+            try
+            {
+                manifest = SignedManifest(zip);
+            }
+            catch (ReleaseUntrusted e)
+            {
+                folder.Log(Who, $"refused: {e.Message} This tester setup installs nothing, and nothing on this PC changed");
+                return 2;
+            }
+#else
             using var signer = Publisher.ValidSigner(Environment.ProcessPath!);
             if (signer is null)
             {
                 folder.Log(Who, "this setup carries no signature that Windows finds valid, so it installs nothing");
                 return 2;
             }
+#endif
             Directory.CreateDirectory(folder.Builds);
             Directory.CreateDirectory(folder.Updates);
             var work = Path.Combine(folder.Updates, "setup-" + Guid.NewGuid().ToString("N"));
@@ -360,12 +383,23 @@ internal static class Setup
             {
                 var unpacked = Path.Combine(work, "build");
                 Directory.CreateDirectory(work);
+#if TESTER
+                if (TesterMark.SetupRefusal(folder) is { } other) throw new BuildRefused(other);
+                var info = BuildUnpack.Unpack(zip, unpacked, new BuildInfo(manifest.Version, manifest.Build, manifest.Arch));
+                if (info.Arch != BuildInfo.ThisArch)
+                    throw new BuildRefused($"it is a build for {info.Arch}, and this setup runs as {BuildInfo.ThisArch}");
+                if (TesterMark.Read(unpacked) is not true)
+                    throw new BuildRefused($"its {BuildInfo.FileName} does not say \"tester\": true");
+                folder.Log(Who, $"build {info.Line}: unpacked; its size and SHA-256 are the ones of its manifest, which the " +
+                                "tester key signed, and its build.json names that build and says \"tester\": true");
+#else
                 var info = BuildUnpack.Unpack(zip, unpacked, expected: null);
                 if (info.Arch != BuildInfo.ThisArch)
                     throw new BuildRefused($"it is a build for {info.Arch}, and this setup runs as {BuildInfo.ThisArch}");
                 if (Publisher.Refusal(unpacked, signer, out var count) is { } why) throw new BuildRefused(why);
                 folder.Log(Who, $"build {info.Line}: unpacked, and its {count} .exe and .dll files carry the signature of " +
                                 $"this setup's signer (\"{signer.Subject}\", {signer.Thumbprint})");
+#endif
                 var current = folder.Current;
                 if (current is { } installed && installed >= info.Build && File.Exists(folder.AppOf(installed)))
                 {
@@ -374,6 +408,10 @@ internal static class Setup
                 }
                 else
                 {
+#if TESTER
+                    // Again just before a pointer is written: a build of another kind may have come in the meantime.
+                    if (TesterMark.SetupRefusal(folder) is { } came) throw new BuildRefused(came);
+#endif
                     var target = folder.BuildFolder(info.Build);
                     if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
                     Directory.Move(unpacked, target);
@@ -423,4 +461,27 @@ internal static class Setup
         }
         return 0;
     }
+#if TESTER
+
+    /// <summary>The name of the carried manifest (Founderizer.Launcher.csproj, BuildManifest).</summary>
+    private const string ManifestName = "manifest.json";
+
+    /// <summary>The tester manifest that this setup carries, checked with the tester key for this kind of PC, with no
+    /// hold, and with the size and the SHA-256 of the carried zip; else <see cref="ReleaseUntrusted"/>, with the words
+    /// for the log.</summary>
+    private static WindowsManifest SignedManifest(Stream zip)
+    {
+        using var carried = typeof(Program).Assembly.GetManifestResourceStream(ManifestName);
+        if (carried is null) throw new ReleaseUntrusted("This tester setup carries no signed manifest of its build.");
+        if (carried.Length > AppManifest.AnswerLimit) throw new ReleaseUntrusted("This tester setup's manifest is too long to be one.");
+        var data = new byte[carried.Length];
+        carried.ReadExactly(data);
+        var manifest = TesterManifest.Check(data, TesterManifest.Keys, WindowsUpdate.DefaultChannel, BuildInfo.ThisArch);
+        if (manifest.Hold)
+            throw new ReleaseUntrusted($"Its manifest says that build {manifest.Build} is held by us, and no PC takes a held build.");
+        if (TesterMark.ZipRefusal(zip, manifest.Size, manifest.Sha256) is { } why)
+            throw new ReleaseUntrusted($"Its build is not the one that its signed manifest names: {why}.");
+        return manifest;
+    }
+#endif
 }

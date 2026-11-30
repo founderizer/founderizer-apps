@@ -106,8 +106,11 @@ public sealed partial class HubClient : IDisposable
     public const string DrawsHeader = "X-Fleet-Draws";
 
     /// <summary>What this build draws, by the hub's names (hub.py APP_DRAWS): pictures as the options of a request
-    /// (<see cref="NeedPictures"/>). A name goes in only with the build that draws it.</summary>
-    public static readonly IReadOnlyList<string> Draws = [NeedPictures.Feature];
+    /// (<see cref="NeedPictures"/>), and the questions of a card with steps (<see cref="CardQuestions"/>), which each place
+    /// of <see cref="CardQuestions.Places"/> draws: the name goes in only while every place of the window that draws a
+    /// request's options draws them (steps-build-design.md, section 6). A name goes in only with the build that draws
+    /// it.</summary>
+    public static readonly IReadOnlyList<string> Draws = [NeedPictures.Feature, CardQuestions.Feature];
 
     /// <summary>GET /ui/mobile, with the generation that the device holds and the ETag of its last body. Null when the
     /// hub answers 304: the fleet did not change and the device keeps what it has. A hub without the route answers 404,

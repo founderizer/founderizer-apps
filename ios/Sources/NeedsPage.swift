@@ -1694,7 +1694,7 @@ struct NeedPictures: View {
             if !back.isEmpty { ticked = Set(back) }
         }
         // **The card reads its pictures one after another, in the order of its options**: each read has the client's
-        // limit of 15 seconds, and six large pictures read at once could each end "Not loaded" on a slow link. A read
+        // limits for a file, and six large pictures read at once share a slow link and could each end "Not loaded". A read
         // that a press of a picture started, or that a new hub or generation must make again, is part of the same
         // order: a picture whose bytes are here costs nothing.
         .task(id: "\(store.filesGeneration) \(pictures.map(\.sha256))") {
@@ -2528,7 +2528,8 @@ struct NeedFooter: View {
         } else if let pending = store.pending, pending.needID == need.id || store.talks(pending, under: need.id) {
             // (his message under the card is the card's own request too: its lines are an answer's)
             stoppedLine(pending)
-        } else if let note = note(count: count, most: most, files: store.filesAreWaiting(for: composer)) {
+        } else if let note = note(count: count, most: most, files: store.filesAreWaiting(for: composer),
+                                  failed: store.filesFailed(for: composer)) {
             ComposerNote(words: note.words, isWarning: note.isWarning,
                          detail: store.storageError != nil ? store.storageErrorDetail
                              : store.fileError != nil ? store.fileErrorDetail : nil)
@@ -2587,14 +2588,15 @@ struct NeedFooter: View {
     }
 
     /// At most one line under an answer: how near the hub's limit it is, or why nothing can go now.
-    private func note(count: Int, most: Int, files waiting: Bool) -> (words: String, isWarning: Bool)? {
+    private func note(count: Int, most: Int, files waiting: Bool, failed: Bool) -> (words: String, isWarning: Bool)? {
         if let words = store.storageError { return (words, true) }
         if let words = store.fileError { return (words, true) }
         // no words heard in a recording, or a permission that he refused (`VoiceNotes`)
         if let words = VoiceNotes.shared.note(for: MobileStore.stageKey(need: need.id)) { return (words, true) }
         if waiting {
-            return (store.uploading.isEmpty ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
-                    store.uploading.isEmpty)
+            // "did not go up" only for a file that failed: one that waits for its turn or for the unlock is on its way
+            return (failed ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
+                    failed)
         }
         // The Mac's words over the limit, and one number format near it, as the chat's composer says them.
         if count > most {

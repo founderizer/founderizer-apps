@@ -270,6 +270,59 @@ import Testing
         #expect(MessageAttachment.knowledgeTypes.isSubset(of: Set(MessageAttachment.types.keys)))
     }
 
+    /// **A file has the time that its bytes need, and a read still fails fast** (the voice session's readers, 25 and
+    /// 26 November 2026). The Mac's one session gave an upload and a download 10 s with no data and 15 s in all, as
+    /// the phone's did, so a file of some megabytes did not go on a slow link. Each hub of this check answers after
+    /// 16 s, as a slow link does: the upload and the download wait for it, and a read gives up after its 10 s. A file
+    /// route back on the reads' session fails here, and so do a file's limits of 10 s and 15 s.
+    @Test func aFileWaitsForASlowHubAndAReadDoesNot() async throws {
+        let bytes = Data("A note of the check.\n".utf8)
+        let fields: [String: Any] = ["id": 7, "name": "note.txt", "mime": "text/plain", "size": bytes.count,
+                                     "sha256": MessageAttachment.digest(bytes), "created": 1000.0]
+        let described = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
+        let file = try JSONDecoder().decode(MessageAttachment.self, from: Data(described.utf8))
+        let up = try OneAnswer(status: "200 OK", wait: 16) { _ in described }
+        let down = try OneAnswer(status: "200 OK", wait: 16) { _ in "A note of the check.\n" }
+        let read = try OneAnswer(status: "200 OK", wait: 16) { _ in "{}" }
+        let upHub = URL(string: "http://127.0.0.1:\(up.port)")!, downHub = URL(string: "http://127.0.0.1:\(down.port)")!
+        let readHub = URL(string: "http://127.0.0.1:\(read.port)")!
+        async let sent = HubClient().upload(bytes, name: "note.txt", mime: "text/plain", requestID: UUID(), client: "c",
+                                            hub: upHub, database: "db")
+        async let got = HubClient().attachment(file, hub: downHub, database: "db")
+        async let refused = Self.failure { _ = try await HubClient().health(hub: readHub, database: "db") }
+        let taken = try await sent, came = try await got
+        #expect(taken.id == 7 && came == bytes)
+        let error = await refused
+        #expect((error as? URLError)?.code == .timedOut, "a read waited for a slow hub: \(String(describing: error))")
+    }
+
+    /// What `call` threw, or nil.
+    private static func failure(_ call: @Sendable () async throws -> Void) async -> Error? {
+        do { try await call(); return nil } catch { return error }
+    }
+
+    /// **Every other route still ends after 15 s in all** (`HubClient.shared`; Hub core's condition, 26 November 2026):
+    /// a read and a write on a hub that answers one byte each second, which never stops long enough for the 10 s with
+    /// no data, both end at the 15 s of their session. The bug that this stops: a read or a write put on the file
+    /// session, which waits ten minutes for such a hub.
+    @Test func aReadAndAWriteOfASlowHubEndAfterFifteenSeconds() async throws {
+        let item = try file()
+        let slow = String(repeating: " ", count: 40) + "{}"           // 42 bytes, one each second
+        let read = try OneAnswer(status: "200 OK", drip: 1) { _ in slow }
+        let write = try OneAnswer(status: "200 OK", drip: 1) { _ in slow }
+        let readHub = URL(string: "http://127.0.0.1:\(read.port)")!, writeHub = URL(string: "http://127.0.0.1:\(write.port)")!
+        let start = Date()
+        async let readError = Self.failure { _ = try await HubClient().health(hub: readHub, database: "db") }
+        async let writeError = Self.failure {
+            _ = try await HubClient().keep(item, true, client: "c", hub: writeHub, database: "db")
+        }
+        let (readEnd, writeEnd) = await (readError, writeError)
+        let took = Date().timeIntervalSince(start)
+        #expect((readEnd as? URLError)?.code == .timedOut, "the read ended so: \(String(describing: readEnd))")
+        #expect((writeEnd as? URLError)?.code == .timedOut, "the write ended so: \(String(describing: writeEnd))")
+        #expect(took < 18, "a route waited \(took) s for a slow hub")
+    }
+
     @Test func thePressSendsOneCommandAndTakesOnlyItsOwnReceipt() async throws {
         let item = try file()
         let kept = try OneAnswer(status: "200 OK") { message in

@@ -350,7 +350,8 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     }
 
     public bool CanSendAnswer(RequestCard card) =>
-        AnswerBoxModel.CanSend(state, now, card.Answer.Draft, card.Answer.Files.Count, held: card.Answer.KeyHold is not null);
+        AnswerBoxModel.CanSend(state, now, card.Answer.Draft, card.Answer.Files.Count, held: card.Answer.KeyHold is not null,
+                               wordsOnly: card.Answer.WordsOnly);
 
     public bool HoldsKey(string box, string text) => source.State.HoldsKey(box, text);
 
@@ -368,6 +369,12 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     public void Answer(long need) => source.Hold(need, CardAnswer.Typed);
 
     public void Undo(long need) => source.Undo(need);
+
+    // A card with steps (owner feature need_steps): a press that goes on shows the next question and sends nothing, the
+    // last one waits 5 seconds with Undo (OwnerStore.PressQuestion), and a done mark goes back (OwnerStore.BackTo).
+    public void PressQuestion(long need, int question, int choice) => source.PressQuestion(need, question, choice);
+
+    public void BackTo(long need, int question) => source.BackTo(need, question);
 
     /// <summary>The mark of an answered card opens its task's page, as a task opens from the board.</summary>
     public void OpenTask(long task) => services.Go(Founderizer.Core.Page.OfTask(task));

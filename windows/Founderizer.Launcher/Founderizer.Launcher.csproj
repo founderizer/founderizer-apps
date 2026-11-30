@@ -20,6 +20,8 @@
     <RuntimeIdentifiers>win-arm64;win-x64</RuntimeIdentifiers>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
+    <!-- The setup's zip stays as it is inside the file (below), also when the build machine has a variable of that name. -->
+    <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
     <PublishTrimmed>true</PublishTrimmed>
     <InvariantGlobalization>true</InvariantGlobalization>
     <DebuggerSupport>false</DebuggerSupport>
@@ -30,12 +32,28 @@
        installed apps and the setup take the launcher's. -->
   <Import Project="../Founderizer.Windows/Brand.props" />
 
+  <!-- Founderizer.Core in both kinds (windows-app-plan-v2.md, piece T1: no reference depends on the switch, because a
+       lock file names each project and package, and a reference that only one kind has makes the locked restore of the
+       other fail). Only a tester build's setup uses it, for the Ed25519 check of its tester manifest; the trimmer takes
+       it out of a signed launcher, and release/build-release.ps1 reads that from the built bytes. -->
   <ItemGroup>
+    <ProjectReference Include="../Founderizer.Core/Founderizer.Core.csproj" />
     <ProjectReference Include="../Founderizer.Install/Founderizer.Install.csproj" />
   </ItemGroup>
 
-  <!-- The setup: this program with one build's zip inside. -->
+  <!-- The setup: this program with one build's zip inside, stored as it is (no compression of the single file), so that
+       the zip's bytes are in the setup exactly once. -->
   <ItemGroup Condition="'$(BuildZip)' != ''">
     <EmbeddedResource Include="$(BuildZip)" LogicalName="build.zip" />
   </ItemGroup>
+  <!-- A tester setup also carries its build's signed tester manifest (-p:BuildManifest=<windows-arch.json>, which
+       release/build-release.ps1 -Tester -Manifests gives): the channel's file as the web host serves it. -->
+  <ItemGroup Condition="'$(BuildManifest)' != ''">
+    <EmbeddedResource Include="$(BuildManifest)" LogicalName="manifest.json" />
+  </ItemGroup>
+  <Target Name="FounderizerSetupManifest" BeforeTargets="CoreCompile" Condition="'$(BuildManifest)' != ''">
+    <Error Condition="'$(FounderizerTesterOn)' != 'true'" Text="A manifest (BuildManifest) goes only into a tester setup (-p:FounderizerTester=true)." />
+    <Error Condition="'$(BuildZip)' == ''" Text="A manifest (BuildManifest) goes only into a setup: give its build with -p:BuildZip." />
+    <Error Condition="!Exists('$(BuildManifest)')" Text="The manifest $(BuildManifest) is not there." />
+  </Target>
 </Project>

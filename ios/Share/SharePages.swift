@@ -2,6 +2,10 @@ import FleetCore
 import FleetMark
 import SwiftUI
 
+// The share extension's own file. The app's target compiles it too in Debug only, so that the iPhone's
+// tests reach it (`SampleFleetTests`); the app that ships holds none of it.
+#if SHARE_EXTENSION || DEBUG
+
 /// The share sheet's two pages: the agents, then the chosen agent's composer with what was shared in it.
 struct ShareRoot: View {
     @Bindable var model: ShareModel
@@ -52,7 +56,7 @@ struct ShareAgentsPage: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { CloseButton(model: model) }
+            ToolbarItem(placement: .cancellationAction) { ShareCloseButton(model: model) }
         }
         .toolbarBackground(Brand.canvas, for: .navigationBar)
         .toolbarBackgroundVisibility(.visible, for: .navigationBar)
@@ -72,18 +76,18 @@ struct ShareAgentsPage: View {
     }
 }
 
-/// The sheet's way out: the system's own close button, or Cancel on a phone older than the glass.
-private struct CloseButton: View {
+/// The sheet's way out: the system's own close button, or Cancel on a phone older than the glass. It works while a
+/// message goes too: while its files go up it stops the send, and while the message itself goes the sheet waits for
+/// the hub's answer (`ShareModel.cancel`). (Not private: a check draws it, `SampleFleetTests.theShareSheetsCloseStaysOn`.)
+struct ShareCloseButton: View {
     let model: ShareModel
 
     var body: some View {
         if #available(iOS 26.0, *) {
             Button(role: .close) { model.cancel() }
-                .disabled(model.sending)
                 .accessibilityIdentifier("share-close")
         } else {
             Button("Cancel") { model.cancel() }
-                .disabled(model.sending)
                 .accessibilityIdentifier("share-close")
         }
     }
@@ -270,3 +274,5 @@ private struct ShareFileRow: View {
         .accessibilityIdentifier("shared-\(file.name)")
     }
 }
+
+#endif

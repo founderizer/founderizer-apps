@@ -91,6 +91,14 @@ public sealed record PendingRequest
     public long? Choice { get; init; }
     /// <summary>The options ticked on an item whose options combine, in order.</summary>
     public IReadOnlyList<long>? Choices { get; init; }
+    /// <summary>On a card with steps (owner API 1.404, owner feature `need_steps`), the index that he pressed at each
+    /// question, in order: one for each question of the card (<see cref="StepsWithWords"/> false, a whole press, whose
+    /// <see cref="Text"/> is the hub's lines and goes nowhere), or one for each question before his words, which go as
+    /// the answer (true). Null on every other answer, also on his words at the first question and on his press of an
+    /// option of the first question that ends the card (<see cref="Choice"/>).</summary>
+    public IReadOnlyList<long>? Steps { get; init; }
+    /// <summary>His words at the question after <see cref="Steps"/> go with them, as the answer.</summary>
+    public bool StepsWithWords { get; init; }
     public string? Recipient { get; init; }
     public OwnerCommand? Command { get; init; }
     public string? ReplacesRequestId { get; init; }
@@ -109,7 +117,7 @@ public sealed record PendingRequest
                                      long? choice = null, IEnumerable<long>? choices = null, string? recipient = null,
                                      string? replacesRequestId = null, OwnerCommand? command = null,
                                      IEnumerable<long>? attachments = null, string? statement = null,
-                                     string? signature = null) =>
+                                     string? signature = null, IEnumerable<long>? steps = null, bool stepsWithWords = false) =>
         new()
         {
             RequestId = Guid.NewGuid(),
@@ -120,6 +128,10 @@ public sealed record PendingRequest
             Choice = needId is null ? null : choice,
             Choices = needId is null || choice is not null || choices is null
                 ? null : choices.Distinct().Order().ToArray(),
+            // (no empty list, which the hub refuses: his words at the first question are a plain answer)
+            Steps = needId is null || choice is not null || choices is not null || steps?.ToArray() is not { Length: > 0 } pressed
+                ? null : pressed,
+            StepsWithWords = needId is not null && choice is null && choices is null && steps?.Any() == true && stepsWithWords,
             Recipient = recipient,
             Command = command,
             ReplacesRequestId = replacesRequestId,
@@ -133,8 +145,9 @@ public sealed record PendingRequest
     public string RequestIdText => RequestId.ToString("D");
 
     /// <summary>An answer to a request in his own words, or with files alone (PendingRequest.answersInWords): no option
-    /// that he pressed or ticked.</summary>
-    public bool AnswersInWords => NeedId is not null && Command is null && Choice is null && Choices is null;
+    /// that he pressed or ticked, and no whole press of a card with steps (steps-build-design.md, section 2).</summary>
+    public bool AnswersInWords => NeedId is not null && Command is null && Choice is null && Choices is null &&
+                                  (Steps is null || StepsWithWords);
 
     /// <summary>The item that this request is his message under (Needs clarification, <see cref="OwnerCommand.Talk"/>),
     /// or null for every other request (PendingRequest.talkNeed). It is no answer: its NeedId is null.</summary>
@@ -178,6 +191,12 @@ public sealed record PendingRequest
         }
         if (Choice is { } choice && NeedId is not null) fields["choice"] = choice;
         else if (Choices is { } choices && NeedId is not null) fields["choices"] = choices;
+        else if (Steps is { } steps && NeedId is not null)
+        {
+            // a card with steps (POST /ui/needs/<id>, owner API 1.404): the presses, and his words only after them
+            fields["steps"] = steps;
+            if (StepsWithWords) fields["answer"] = Text;
+        }
         else fields[NeedId is null ? "text" : "answer"] = Text;
         if (Recipient is not null) fields["recipient"] = Recipient;
         if (ReplacesRequestId is not null) fields["replaces_request_id"] = ReplacesRequestId;
@@ -230,7 +249,8 @@ public sealed record PendingRequest
     /// <summary>The same request, as the outbox compares two (Outbox.save): every field that goes.</summary>
     internal bool SameRequest(PendingRequest other) =>
         RequestId == other.RequestId && Hub == other.Hub && Database == other.Database && NeedId == other.NeedId &&
-        Choice == other.Choice && Command == other.Command && Recipient == other.Recipient &&
+        Choice == other.Choice && (Steps ?? []).SequenceEqual(other.Steps ?? []) && (Steps is null) == (other.Steps is null) &&
+        StepsWithWords == other.StepsWithWords && Command == other.Command && Recipient == other.Recipient &&
         ReplacesRequestId == other.ReplacesRequestId && Attachments.SequenceEqual(other.Attachments) &&
         Statement == other.Statement && Signature == other.Signature && Text == other.Text && Client == other.Client;
 
@@ -262,7 +282,8 @@ public sealed record PendingRequest
     internal PendingRequestRecord ToRecord() => new(
         RequestIdText, Hub.ToString(), Database, NeedId, Choice, Choices, Recipient, Command?.Kind, Command?.Target ?? 0,
         Command?.Attempt ?? 0, Command is { Kind: "control" } c ? c.ActionName : null, ReplacesRequestId, Attachments,
-        Statement, Signature, Text, CreatedAt.ToUnixTimeMilliseconds() / 1000.0, Client, Refusal);
+        Statement, Signature, Text, CreatedAt.ToUnixTimeMilliseconds() / 1000.0, Client, Refusal, Steps,
+        StepsWithWords ? true : null);
 
     internal static PendingRequest FromRecord(PendingRequestRecord r)
     {
@@ -286,6 +307,8 @@ public sealed record PendingRequest
             CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Round(r.CreatedAt * 1000)),
             Client = r.Client,
             Refusal = r.Refusal,
+            Steps = r.NeedId is null ? null : r.Steps,
+            StepsWithWords = r.NeedId is not null && r.Steps is not null && r.StepsWithWords == true,
         };
     }
 }
@@ -310,7 +333,9 @@ internal sealed record PendingRequestRecord(
     string Text,
     double CreatedAt,
     string Client,
-    string? Refusal = null);
+    string? Refusal = null,
+    IReadOnlyList<long>? Steps = null,
+    bool? StepsWithWords = null);
 
 /// <summary>Why the outbox refused (FleetCore's OutboxError).</summary>
 public sealed class OutboxException(OutboxException.Problem problem) : Exception(problem switch

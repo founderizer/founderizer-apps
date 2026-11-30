@@ -91,7 +91,9 @@ struct AttachmentButton: View {
                 let picture = try MessageAttachment.imageForSending(data)
                 let name = item.itemIdentifier.map { "photo-\(String($0.prefix(8))).\(picture.mime == "image/png" ? "png" : "jpg")" }
                     ?? "photo.\(picture.mime == "image/png" ? "png" : "jpg")"
-                await store.stage(picture.data, name: name, mime: picture.mime, for: composer)
+                await store.stage(picture.data, name: name, mime: picture.mime, for: composer, sending: false)
+                // each one shows at once and goes up while the next one loads; one run sends them in turn
+                Task { await store.sendStaged(in: composer) }
             } catch {
                 store.fileFailed((error as? LocalizedError)?.errorDescription ?? String(l10n: "That picture did not open."))
             }
@@ -119,10 +121,12 @@ struct AttachmentButton: View {
                 continue
             }
             if mime.hasPrefix("image/"), let picture = try? MessageAttachment.imageForSending(data) {
-                await store.stage(picture.data, name: url.lastPathComponent, mime: picture.mime, for: composer)
+                await store.stage(picture.data, name: url.lastPathComponent, mime: picture.mime, for: composer,
+                                  sending: false)
             } else {
-                await store.stage(data, name: url.lastPathComponent, mime: mime, for: composer)
+                await store.stage(data, name: url.lastPathComponent, mime: mime, for: composer, sending: false)
             }
+            Task { await store.sendStaged(in: composer) }
         }
     }
 }

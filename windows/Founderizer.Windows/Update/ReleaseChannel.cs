@@ -31,6 +31,12 @@ internal static class ReleaseChannel
 
     public static IReadOnlyList<byte[]> Keys(bool early) =>
         TestKey is { } test ? ReleaseKeys.Parse(test) : ReleaseKeys.Parse(early ? ShippedKeys + EarlyKeys : ShippedKeys);
+#if TESTER
+
+    /// <summary>The key of a tester build's channel (windows-app-plan-v2.md, piece T1): the line of tester-key.pub, or
+    /// the proofs' test key in a build with the proofs' switch too.</summary>
+    public static IReadOnlyList<byte[]> TesterKeys => TestKey is { } test ? ReleaseKeys.Parse(test) : TesterManifest.Keys;
+#endif
 
     public static HttpMessageInvoker NewClient() => TestPin is { } pin ? PinnedClient(pin) : BuildDownload.NewClient();
 

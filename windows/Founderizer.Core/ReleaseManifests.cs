@@ -191,8 +191,12 @@ public sealed record WindowsManifest(string Version, long Build, string Arch, st
     public static readonly IReadOnlyList<string> Arches = ["x64", "arm64"];
 
     /// <summary>The exact bytes that a build's signature covers.</summary>
-    public byte[] SignedText() => Encoding.UTF8.GetBytes(string.Join('\n', [
-        SignedPrefix, Version, Build.ToString(CultureInfo.InvariantCulture), Arch, Url, Sha256,
+    public byte[] SignedText() => SignedText(SignedPrefix);
+
+    /// <summary>The ten lines of these fields under the first line <paramref name="prefix"/>: this kind's, or the tester
+    /// kind's (<c>TesterManifest.SignedPrefix</c>, which only a tester build has).</summary>
+    internal byte[] SignedText(string prefix) => Encoding.UTF8.GetBytes(string.Join('\n', [
+        prefix, Version, Build.ToString(CultureInfo.InvariantCulture), Arch, Url, Sha256,
         Size.ToString(CultureInfo.InvariantCulture), MinimumSystem ?? "", Notes ?? "", Hold ? "true" : "false",
     ]) + "\n");
 

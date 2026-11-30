@@ -348,6 +348,19 @@ public sealed record StoreState
     /// there by mistake must not stay on this PC's disk; they go when the hub refuses registered login text, with the
     /// generation, and at each read for a card that is no longer open.</summary>
     public ImmutableDictionary<long, string> ClarifyDrafts { get; init; } = ImmutableDictionary<long, string>.Empty;
+    /// <summary>**The presses on each card with steps, in memory only** (owner feature `need_steps`; steps-build-design.md,
+    /// section 5, "State"), as <see cref="ClarifyDrafts"/>: the card in a chat and the request at hand on Needs you show
+    /// the same question. Each holds the hub and the database id (`db`) that it is of; never the hub's generation of its
+    /// configuration, so his answer to another card or a saved key keeps them. They go when the card is no longer open in
+    /// a reading, with the database id, and with the hub.</summary>
+    public ImmutableDictionary<long, QuestionPresses> Presses { get; init; } = ImmutableDictionary<long, QuestionPresses>.Empty;
+
+    /// <summary>The indexes that he pressed on card <paramref name="need"/> before the question at hand, on the hub and
+    /// database that the store reads; none for a card with no presses there, and for presses of another hub or
+    /// database.</summary>
+    public ValueList<int> PressedOn(long need) =>
+        Presses.TryGetValue(need, out var presses) && presses.Hub == Hub && Fleet is { } fleet && presses.Database == fleet.Db
+            ? presses.Pressed : ValueList<int>.Empty;
     /// <summary>**The boxes whose words hold what looks like a key that he chose to send** ("Keep it" of the hold,
     /// <see cref="KeyHold"/>), by their names (<see cref="KeyHold.Chat"/>, <see cref="KeyHold.Answer"/>,
     /// <see cref="KeyHold.Talk"/>), in memory only, while their words still hold a key.</summary>
@@ -754,8 +767,10 @@ public sealed record StoreChange
                      .Concat(after.ClarifyDrafts.Keys).Concat(before.ClarifyDrafts.Keys)
                      .Concat(after.TalkTaken.Keys).Concat(before.TalkTaken.Keys)
                      .Concat(after.HeldAnswers.Keys).Concat(before.HeldAnswers.Keys)
-                     .Concat(after.Undone.Keys).Concat(before.Undone.Keys))
+                     .Concat(after.Undone.Keys).Concat(before.Undone.Keys)
+                     .Concat(after.Presses.Keys).Concat(before.Presses.Keys))
             if (after.AnswerDrafts.GetValueOrDefault(id) != before.AnswerDrafts.GetValueOrDefault(id) ||
+                !Equals(after.Presses.GetValueOrDefault(id), before.Presses.GetValueOrDefault(id)) ||
                 !Equals(after.HeldAnswers.GetValueOrDefault(id), before.HeldAnswers.GetValueOrDefault(id)) ||
                 !Equals(after.Undone.GetValueOrDefault(id), before.Undone.GetValueOrDefault(id)) ||
                 !Equals(after.AnswersTaken.GetValueOrDefault(id), before.AnswersTaken.GetValueOrDefault(id)) ||

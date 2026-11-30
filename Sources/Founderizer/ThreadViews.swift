@@ -773,7 +773,8 @@ struct TaskView<After: View>: View {
         readError = nil; readFailedSince = nil
         guard isFresh, threadEvents else { return }
         let name = TaskActivity.name(task.id), database = state.db, client = HubClient(), start = ContinuousClock.now
-        var first: TaskActivity? = store.reading(name) as TaskActivity? == nil ? TaskActivity() : nil
+        // The first read goes on after the pages that a hover over a row of the task read (`FleetStore.threadHead`).
+        var first: TaskActivity? = store.reading(name) as TaskActivity? == nil ? await store.threadHead(task.id) : nil
         while !Task.isCancelled {
             do {
                 var activity = first ?? store.reading(name) ?? TaskActivity()

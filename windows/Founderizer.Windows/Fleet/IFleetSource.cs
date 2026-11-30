@@ -59,6 +59,14 @@ public interface IFleetSource : IAsyncDisposable
     /// <summary>Undo of the answer that waits on a card: it goes nowhere, and the card opens as it was.</summary>
     void Undo(long need);
 
+    /// <summary>A press of an option of a question of a card with steps (owner feature `need_steps`): one that goes on
+    /// shows the next question and sends nothing; the last one waits 5 seconds with Undo (OwnerStore.PressQuestion).</summary>
+    void PressQuestion(long need, int question, int choice);
+
+    /// <summary>A press of a done mark over a card with steps: back to that question, with the later presses gone
+    /// (OwnerStore.BackTo).</summary>
+    void BackTo(long need, int question);
+
     /// <summary>A view showed the ticks that an Undo gave back to a card: no other view ticks them again.</summary>
     void TicksShown(long need, long number);
 

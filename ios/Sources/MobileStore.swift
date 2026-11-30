@@ -325,6 +325,13 @@ final class MobileStore {
     @ObservationIgnored private var lastSampleSound = 0
     /// The uploads that run now, by their own number.
     private(set) var uploading: Set<UUID> = []
+    /// The send of each upload that runs now, by the file's own number: the X of a file that goes up stops it
+    /// (`removeStaged`).
+    @ObservationIgnored private var uploadSends: [UUID: Task<MessageAttachment, Error>] = [:]
+    /// iOS's time in the background for each upload that runs now, by the file's own number (`holdFileTime`).
+    @ObservationIgnored private var fileTime: [UUID: UIBackgroundTaskIdentifier] = [:]
+    /// The composers whose files go up now, one after the other (`sendStaged`).
+    @ObservationIgnored private var stagedSenders: Set<String> = []
     /// The bytes of the files that the pages show, by attachment number, newest last. A page reads them through
     /// `heldBytes(of:)`: a number can name another file.
     private var fileData: [Int: Data] = [:]
@@ -449,6 +456,18 @@ final class MobileStore {
         if drafts.values.contains(where: { KeyInText.contains($0) }) { Self.writeChatDrafts(drafts) }
         composersPlace = UserDefaults.standard.string(forKey: "composersPlace")
         shareRoster()
+        // a file that waited while the phone was locked goes up at the unlock (`upload`)
+        unlockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resumeStaged() }
+        }
+    }
+
+    /// The observer of the unlock (`resumeStaged`), which goes with the store.
+    @ObservationIgnored nonisolated(unsafe) private var unlockObserver: NSObjectProtocol?
+
+    deinit {
+        if let unlockObserver { NotificationCenter.default.removeObserver(unlockObserver) }
     }
 
     /// What the share extension last got from this app (`SharedPlace`), so that an unchanged roster is not written
@@ -1065,6 +1084,7 @@ final class MobileStore {
             replayTakenTalk()
             replayTakenPause()
             resendUnanswered()
+            resumeStaged()
             await preparePush()
         } catch is CancellationError {
             return
@@ -1483,6 +1503,9 @@ final class MobileStore {
 
     /// The phone moves to another hub, or to or from the sample fleet: nothing of one shows under another.
     private func use(_ next: URL) {
+        // an upload to the hub of before stops, as on the Mac (`FleetStore.connect`): its file is of that hub's
+        // generation, which the next read of the new one drops (`forgetComposers`)
+        for send in uploadSends.values { send.cancel() }
         hub = next
         Self.setIconCount(0)        // the next read of that hub sets its own count (showCountOnIcon)
         forgetGeneration()
@@ -2475,9 +2498,65 @@ final class MobileStore {
         var attachmentID: Int?
         /// Why the last upload did not work, in the hub's words.
         var failure: String?
+        /// When the hub took its upload, by the hub's own clock (`MessageAttachment.created`); nil for a file that is
+        /// not on the hub, or one that an older version of this app kept (`freshFiles`).
+        var hubCreated: Double?
+        /// The number of its next upload, when it is not `requestID`: an upload for its age takes a new one, because
+        /// the hub answers an upload number that it knows with the row of before, and sweeps that row at its hour.
+        var uploadID: UUID?
         var id: UUID { requestID }
         var isOnHub: Bool { attachmentID != nil }
     }
+
+    /// **How long an upload stays the file that its number names**, as on the Mac (`FleetStore.uploadStaysFor`): the
+    /// hub lets a file that no message carries go an hour after its upload (`hub.py` `ATTACH_WAIT`), and a later upload
+    /// can then get the same number. So a file that went up longer ago than this goes up again before it is sent.
+    static let uploadStaysFor: Double = 45 * 60
+
+    /// **The numbers of a composer's files, each one still the file that the hub holds under it** (the Mac's
+    /// `FleetStore.freshFiles`; the readers of 26 November 2026): a file that went up longer ago than `uploadStaysFor`
+    /// goes up again first, under its own request number, so the hub makes a new row for it once its sweep took the
+    /// old one. Without it, a file that a stop left could take a swept file's number again, and a message then carried
+    /// one file twice and lost the other. nil while a file is not on the hub: its chip says why, and nothing goes.
+    ///
+    /// **By the hub's clock of now** (`hubNow`; the readers of 26 November 2026): a quiet fleet answers 304, which
+    /// brings no time, so `snapshot.time` stayed hours old and no file went up again. **Each one under a new upload
+    /// number** (`uploadID`): the hub answers a number that it knows with its row of before, which it sweeps at that
+    /// row's hour all the same. **nil when the hub or its generation changed while a file went up again, or a file of
+    /// the composer went meanwhile**: the caller then sends nothing, and reads his words after this, so a message of
+    /// the old generation never goes into the new one with no file.
+    func freshFiles(for composer: String) async -> [Int]? {
+        guard snapshot != nil else { return nil }
+        // (the sample's files are its voice notes' sounds, in this phone's memory under numbers of their own, with no
+        // hub time (`stageInSample`): none went up, so none goes up again, and the sample refuses the message as it is)
+        guard !sample else { return readyFiles(for: composer) }
+        let place = composersPlace, started = hub, files = Set(stagedFiles(for: composer).map(\.requestID))
+        func unchanged() -> Bool {
+            composersPlace == place && hub == started
+                && files.isSubset(of: Set(stagedFiles(for: composer).map(\.requestID)))
+        }
+        let now = hubNow
+        for file in stagedFiles(for: composer) where file.isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor {
+            change(file, in: composer) { $0.attachmentID = nil; $0.hubCreated = nil; $0.uploadID = UUID() }
+            if let again = stagedFiles(for: composer).first(where: { $0.requestID == file.requestID }) {
+                await upload(again, for: composer)
+            }
+            guard unchanged() else { return nil }
+        }
+        guard unchanged(), !filesAreWaiting(for: composer) else { return nil }
+        return readyFiles(for: composer)
+    }
+
+    /// For a check: the reading came `seconds` earlier, as on a phone whose hub answered 304 for that long.
+    func backdateReading(by seconds: TimeInterval) { snapshotAt = snapshotAt?.addingTimeInterval(-seconds) }
+
+    /// A file of this composer did not go up, and its chip says why (not one that waits for its turn or for the
+    /// unlock).
+    func filesFailed(for composer: String) -> Bool { stagedFiles(for: composer).contains { $0.failure != nil } }
+
+    /// **Whether this phone can read its own protected files now** (`isProtectedDataAvailable`): the staged files have
+    /// complete protection, so a locked phone reads none. A check gives its own.
+    @ObservationIgnored var protectedData: @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
 
     /// The composer of one chat, or of one open item of Needs you.
     static func stageKey(agent: String) -> String { "agent:\(agent)" }
@@ -2490,8 +2569,11 @@ final class MobileStore {
     func filesAreWaiting(for composer: String) -> Bool { stagedFiles(for: composer).contains { !$0.isOnHub } }
 
     /// The owner picked a file. The bytes are written beside the Outbox **before** anything is sent, then the file
-    /// goes up with its own number; the message that carries it names only that number.
-    func stage(_ data: Data, name: String, mime: String, for composer: String) async {
+    /// goes up with its own number; the message that carries it names only that number. **Several files that he picked
+    /// at once are staged first, each shown at once, and then go up** (`sending: false`, then `sendStaged`; the readers
+    /// of 26 November 2026): with minutes for each file on a slow link, the second and the third showed only after the
+    /// first was up, and the app lost them when it stopped meanwhile.
+    func stage(_ data: Data, name: String, mime: String, for composer: String, sending: Bool = true) async {
         guard storageError == nil else { return }
         // The sample fleet takes no file, as it takes no write: the hub's refusal, at once, where a file's words go. Only
         // the sound of a voice note that he records there stays, on this phone (`stageInSample`).
@@ -2524,7 +2606,34 @@ final class MobileStore {
         fileFailed(nil)
         staged[composer, default: []].append(file)
         keepStaged()
-        await upload(file, for: composer)
+        if sending { await sendStaged(in: composer) }
+    }
+
+    /// **Each file of this composer that waits goes up, one after the other**, in the order that he picked them: a
+    /// file that is not on the hub, has no failure (his Try again sends that one) and does not go up now. One run for
+    /// each composer at a time takes the files that he picks while it runs too.
+    func sendStaged(in composer: String) async {
+        guard stagedSenders.insert(composer).inserted else { return }
+        defer { stagedSenders.remove(composer) }
+        var tried: Set<UUID> = []
+        while let next = stagedFiles(for: composer).first(where: { waitsToGoUp($0) && !tried.contains($0.requestID) }) {
+            tried.insert(next.requestID)
+            await upload(next, for: composer)
+        }
+    }
+
+    /// The file is not on the hub, did not fail, and does not go up now.
+    private func waitsToGoUp(_ file: StagedFile) -> Bool {
+        !file.isOnHub && file.failure == nil && !uploading.contains(file.requestID)
+    }
+
+    /// **A file that waits goes up after a read** (`sendStaged`): one that the app left when it stopped in the middle
+    /// of its upload stood with no mark and no Try again, and never went (the readers of 26 November 2026).
+    private func resumeStaged() {
+        guard !sample else { return }
+        for composer in staged.keys where stagedFiles(for: composer).contains(where: waitsToGoUp) {
+            Task { await sendStaged(in: composer) }
+        }
     }
 
     /// **A voice note in the sample fleet**: he records it and hears it there, and its sound never leaves this phone.
@@ -2571,7 +2680,11 @@ final class MobileStore {
     /// Sends one staged file up, with its own number. A file that is already on the hub never goes again, and nothing
     /// goes up from the sample fleet.
     func upload(_ file: StagedFile, for composer: String) async {
+        // (the sample fleet takes no file: a run of `sendStaged` that a move to the sample overtook sends it nothing)
         guard snapshot != nil, !sample, !file.isOnHub, !uploading.contains(file.requestID) else { return }
+        // **A locked phone reads no staged file** (complete protection; the readers of 26 November 2026): the file
+        // waits with no failure, and goes at the unlock (`resumeStaged`). Its chip said that its bytes were gone.
+        guard protectedData() else { return }
         guard let data = try? Data(contentsOf: stagedURL(file)) else {
             change(file, in: composer) { $0.failure = String(l10n: "The bytes of this file are gone from the phone. Pick it again.") }
             return
@@ -2588,11 +2701,24 @@ final class MobileStore {
             guard hub == requested, stagedFiles(for: composer).contains(where: { $0.requestID == file.requestID }) else { return }
         }
         guard let snapshot else { return }
+        let uploader = client, label = installation, address = hub, phoneKey = key, database = snapshot.db
+        let name = file.name, mime = file.mime, id = file.uploadID ?? file.requestID
+        let sending = Task {
+            try await uploader.upload(data, name: name, mime: mime, requestID: id, client: label, hub: address,
+                                      key: phoneKey, database: database)
+        }
+        uploadSends[file.requestID] = sending
+        holdFileTime(file.requestID)
+        defer {
+            uploadSends[file.requestID] = nil
+            releaseFileTime(file.requestID)
+        }
         do {
-            let sent = try await client.upload(data, name: file.name, mime: file.mime, requestID: file.requestID,
-                                               client: installation, hub: hub, key: key, database: snapshot.db)
-            change(file, in: composer) { $0.attachmentID = sent.id; $0.failure = nil }
+            let sent = try await withTaskCancellationHandler { try await sending.value } onCancel: { sending.cancel() }
+            change(file, in: composer) { $0.attachmentID = sent.id; $0.hubCreated = sent.created; $0.failure = nil }
         } catch {
+            // He took the file out while it went up (`removeStaged`): its send stopped, and no row is left to mark.
+            guard stagedFiles(for: composer).contains(where: { $0.requestID == file.requestID }) else { return }
             if let error = error as? MobileError { authProblem = error.auth }
             change(file, in: composer) {
                 $0.failure = (error as? LocalizedError)?.errorDescription ?? String(l10n: "The file did not go up.")
@@ -2600,10 +2726,30 @@ final class MobileStore {
         }
     }
 
+    /// **iOS's time in the background while a file goes up**, as for the answers of a leave (`lockKeyAtTheLeave`): a
+    /// phone that he locks does not stop a voice note's upload within seconds. iOS decides how long that time is; at
+    /// its end the time goes, and the upload goes on only while iOS lets the app run.
+    private func holdFileTime(_ id: UUID) {
+        let time = UIApplication.shared.beginBackgroundTask(withName: "Founderizer file") { [weak self] in
+            MainActor.assumeIsolated { self?.releaseFileTime(id) }
+        }
+        if time != .invalid { fileTime[id] = time }
+    }
+
+    private func releaseFileTime(_ id: UUID) {
+        guard let time = fileTime.removeValue(forKey: id) else { return }
+        UIApplication.shared.endBackgroundTask(time)
+    }
+
+    /// The app holds iOS's time in the background for an upload, for a check.
+    var holdsFileTime: Bool { !fileTime.isEmpty }
+
     /// The owner takes a file out of a composer. Its bytes leave the phone; a file that is already on the hub stays
-    /// there until the hub itself drops it, but no message of this phone names it.
+    /// there until the hub itself drops it, but no message of this phone names it. **A file that goes up leaves at
+    /// once, and its upload stops**: the X did nothing while it went, which was 15 s at most and is minutes now on a
+    /// slow link (`MessageAttachment.fileWhole`).
     func removeStaged(_ file: StagedFile, for composer: String) {
-        guard !uploading.contains(file.requestID) else { return }
+        uploadSends[file.requestID]?.cancel()
         try? FileManager.default.removeItem(at: stagedURL(file))
         if let sound = file.attachmentID.flatMap({ sampleSounds.removeValue(forKey: $0) }) {     // the sample's own
             fileData[sound.id] = nil
@@ -2644,6 +2790,8 @@ final class MobileStore {
             drafts = [:]
             keepChatDrafts()
         }
+        // An upload of the old generation stops: its number would name a file of no hub that this phone reads now.
+        for send in uploadSends.values { send.cancel() }
         guard !staged.isEmpty else { return }
         for file in staged.values.joined() { try? FileManager.default.removeItem(at: stagedURL(file)) }
         staged = [:]
@@ -2815,9 +2963,12 @@ final class MobileStore {
     /// once and decides on them before anything is saved (`sendChat`), and it gives back the hold that the composer
     /// shows, or nil. `kept` is his Keep it of a hold: those exact words of this chat go, once.
     @discardableResult func send(to name: String, keeping kept: ChatKeyHold? = nil) async -> ChatKeyHold? {
+        // a file that went up long ago goes up again first (`freshFiles`); one that did not go up, or a new hub or
+        // generation meanwhile, stops the send. His words are read after it: what he typed meanwhile goes too.
+        guard let files = await freshFiles(for: Self.stageKey(agent: name)) else { return nil }
         let hold = ChatKeyHold(agent: name, replaces: nil, words: draft(for: name))
         return await sendChat(hold, kept: kept) {
-            save(hold.words, recipient: name, files: readyFiles(for: Self.stageKey(agent: name)))
+            save(hold.words, recipient: name, files: files)
         }
     }
 
@@ -2838,10 +2989,11 @@ final class MobileStore {
     /// One answer to one open item of Needs you. It goes to the agent that raised the item. **Words that look like a
     /// key never go** (`KeyInText`), as his message under a card does not: the answer's box holds them back first.
     func send(needID: Int) async {
-        guard let need = snapshot?.needs.first(where: { $0.id == needID }), !KeyInText.contains(answerDraft(for: needID))
+        guard snapshot?.needs.contains(where: { $0.id == needID }) == true,
+              let files = await freshFiles(for: Self.stageKey(need: needID)),
+              let need = snapshot?.needs.first(where: { $0.id == needID }), !KeyInText.contains(answerDraft(for: needID))
         else { return }
-        await write(answerDraft(for: needID), needID: needID, recipient: need.by,
-                    files: readyFiles(for: Self.stageKey(need: needID)))
+        await write(answerDraft(for: needID), needID: needID, recipient: need.by, files: files)
     }
 
     /// **The presses on an item's answers that wait until the hub can take them**, by item: the newest press of an
@@ -3158,6 +3310,13 @@ final class MobileStore {
     }
 
     private func send(needID: Int, _ press: WaitingPress) async {
+        // his words go with their files, each one still the file that the hub holds (`freshFiles`)
+        if case .words(let words, _) = press {
+            let composer = Self.stageKey(need: needID)
+            guard await freshFiles(for: composer) != nil else { return }
+            // another write began while a file went up again: the press waits for it, with the files of now (`wait`)
+            guard canWrite else { return wait(needID: needID, .words(words, files: readyFiles(for: composer))) }
+        }
         guard let request = saved(needID: needID, press) else { return }
         await transmit(request)
     }

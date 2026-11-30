@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Globalization;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -37,6 +38,8 @@ public sealed partial class SampleSource : IFleetSource
     private ImmutableDictionary<string, string> drafts = ImmutableDictionary<string, string>.Empty;
     private ImmutableDictionary<long, string> answerDrafts = ImmutableDictionary<long, string>.Empty;
     private ImmutableDictionary<long, string> clarifyDrafts = ImmutableDictionary<long, string>.Empty;
+    /// <summary>The presses on a card with steps, as the store keeps them (StoreState.Presses).</summary>
+    private ImmutableDictionary<long, QuestionPresses> presses = ImmutableDictionary<long, QuestionPresses>.Empty;
     private ImmutableHashSet<string> keysKept = ImmutableHashSet<string>.Empty;
     private MobileSnapshot fleet;
     private StoreState state;
@@ -56,6 +59,7 @@ public sealed partial class SampleSource : IFleetSource
         fleet = HubDecode.Snapshot(MobileJson());
         chats = Chats();
         tasks = Tasks();
+        presses = PicturePresses();
         state = Read(DateTimeOffset.UtcNow);
         NotifyLater();
         // A reading of rule 6 (app/windows/vm/README.md, "Readings"): the sample changes one line every 3 seconds, and
@@ -126,6 +130,38 @@ public sealed partial class SampleSource : IFleetSource
     public string? Hold(long need, CardAnswer answer) => null;
 
     public void Undo(long need) { }
+
+    /// <summary>A press that goes on to the next question of a card with steps, as the store's: the next question shows,
+    /// and his words leave the card's box. The sample sends nothing, so a last press does nothing here.</summary>
+    public void PressQuestion(long need, int question, int choice)
+    {
+        lock (gate)
+        {
+            var s = state;
+            if (s.Hub is not { } hub || s.Fleet is not { } read || read.Needs.FirstOrDefault(n => n.Id == need) is not { } item) return;
+            var questions = CardQuestions.Drawn(s, item);
+            var pressed = s.PressedOn(need);
+            if (question != pressed.Count || question >= questions.Count - 1 || choice < 0 || choice >= questions[question].Options.Count ||
+                CardQuestions.Ends(questions, choice))
+                return;
+            presses = presses.SetItem(need, new QuestionPresses(hub, read.Db, ValueList.Of(pressed.Append(choice))));
+            answerDrafts = answerDrafts.Remove(need);
+        }
+        Renew();
+    }
+
+    /// <summary>A press of a done mark goes back to its question and empties the card's box, as the store's.</summary>
+    public void BackTo(long need, int question)
+    {
+        lock (gate)
+        {
+            var pressed = state.PressedOn(need);
+            if (question < 0 || question >= pressed.Count) return;
+            presses = presses.SetItem(need, presses[need] with { Pressed = ValueList.Of(pressed.Take(question)) });
+            answerDrafts = answerDrafts.Remove(need);
+        }
+        Renew();
+    }
 
     public void TicksShown(long need, long number) { }
 
@@ -260,6 +296,7 @@ public sealed partial class SampleSource : IFleetSource
         AnswerDrafts = answerDrafts,
         ClarifyDrafts = clarifyDrafts,
         KeysKept = keysKept,
+        Presses = presses,
     }, at);
 
     private void Renew()

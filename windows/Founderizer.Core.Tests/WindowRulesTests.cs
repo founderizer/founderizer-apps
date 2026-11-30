@@ -353,4 +353,49 @@ public sealed class WindowRulesTests
             before = at;
         }
     }
+
+    /// <summary>**Each setup that the window's store makes reads only while the window is in front** (the readers of piece
+    /// U6a, 29 November 2026): the manager's first setup and an agent's setup in its chat's place take
+    /// <c>ManagerSetupSettings.InFront</c>, never the freshness of the reading alone. A minimized window keeps its page
+    /// loaded, and the store's wait keeps its reading current behind. The bug: a setup's page that reads the hub's servers
+    /// and machines every 2 or 5 seconds for days behind.</summary>
+    [TestMethod]
+    public void EachSetupOfTheWindowsStoreReadsOnlyInFront()
+    {
+        var store = Source("Fleet/StoreSource.cs");
+        var fresh = System.Text.RegularExpressions.Regex.Matches(store, @"\bFresh = [^\n]*").Select(m => m.Value.Trim()).ToList();
+        Assert.AreEqual(1, fresh.Count, "the manager's first setup (U3)");
+        foreach (var line in fresh)
+            StringAssert.StartsWith(line, "Fresh = ManagerSetupSettings.InFront(() => store.State, () => DateTimeOffset.UtcNow)", line);
+        // The setup of another agent (U6a, U5c) takes the library's own rule, which AgentSignInTests holds.
+        StringAssert.Contains(Source("Fleet/StoreSource.cs"), "new AgentSignIn(");
+    }
+
+    /// <summary>**The window's place in front goes to the reads of an agent's sign-in at once** (piece U6a; the Windows
+    /// coordinator's yes of 29 November 2026): the store raises no change for its place in front alone, so the window's
+    /// store gives each change of it to <c>AgentSignIn.Note</c> itself, after the store took it. <c>AgentSignInTests</c>
+    /// holds what Note does with it: the reads stop behind, and the read of the open chat goes at once in front. The bug:
+    /// the first read after the window comes to the front waits for a turn of 30 seconds, and a chat's reads run their
+    /// turns behind.</summary>
+    [TestMethod]
+    public void TheWindowsPlaceInFrontGoesToTheSignInsReadsAtOnce()
+    {
+        var front = Method(Source("Fleet/StoreSource.cs"), "public void SetFront(bool front)");
+        var took = front.IndexOf("store.SetFront(front);", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, took, "the store takes it first");
+        Assert.IsGreaterThan(took, front.IndexOf("signIns?.Note(store.State);", StringComparison.Ordinal), "then the sign-in's reads");
+    }
+
+    /// <summary>**The window keeps the newer state of two changes** (piece U6a; the readers' rule of 29 November 2026):
+    /// StoreSource's own change of an agent's setup comes from another thread, so it can come after a newer change of the
+    /// store. <c>Apply</c> keeps the state with the higher <c>StoreState.Version</c> before it takes it, and still looks
+    /// again at what the change is about. The bug: the window draws an older state of the fleet until the next change.</summary>
+    [TestMethod]
+    public void TheWindowKeepsTheNewerStateOfTwoChanges()
+    {
+        var apply = Method(Source("MainWindow.xaml.cs"), "private void Apply(StoreState next, long arrived)");
+        var keeps = apply.IndexOf("if (next.Version < state.Version) next = state;", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, keeps, "the version's compare");
+        Assert.IsGreaterThan(keeps, apply.IndexOf("state = next;", StringComparison.Ordinal), "before the window takes the state");
+    }
 }

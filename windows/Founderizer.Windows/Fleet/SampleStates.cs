@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -83,6 +84,14 @@ public sealed partial class SampleSource
                 return s;
         }
     }
+
+    /// <summary>The card with steps of the states "steps" and "steps-2".</summary>
+    private const long StepsCard = 9;
+
+    /// <summary>The presses at the start: in "steps-2" he pressed Yes on the card with steps.</summary>
+    private ImmutableDictionary<long, QuestionPresses> PicturePresses() => pictureState == "steps-2"
+        ? ImmutableDictionary<long, QuestionPresses>.Empty.Add(StepsCard, new QuestionPresses(new Uri("http://100.84.1.2:8765/"), fleet.Db, ValueList.Of(new[] { 0 })))
+        : ImmutableDictionary<long, QuestionPresses>.Empty;
 
     /// <summary>The certificate that the DevOps task's result names (fourth set, 1b and 1d): 149 bytes.</summary>
     private const string Certificate = "subject=CN = shop.example.com\nissuer=C = US, O = Example CA, CN = Example CA R3\n" +
@@ -232,6 +241,42 @@ public sealed partial class SampleSource
                     ["why"] = "The example supplier offers the spring stock at **12% off** if we order 400 units before Friday. Last spring we sold 310 units, and the `stock-check` report at https://reports.example.com/spring says 120 are left. The offer ends on Friday at 17:00, and the supplier asks for one answer for all three sizes.",
                     ["todo"] = "Write your answer, or press one.",
                     ["raised"] = now - 60, ["options"] = new JsonArray("Accept the offer", "Ask for a lower price"), ["multi"] = false, ["talk"] = new JsonArray(),
+                });
+                break;
+            }
+            case "steps" or "steps-2":
+            {
+                // A card with steps (owner feature need_steps; the PC's pictures of page P, part 4): the manager asks to
+                // add an Android developer, with "Add" and "Name" as its two questions, on a hub that names the feature
+                // and takes a message under a card. "steps-2": he pressed Yes, so "Name" is at hand.
+                mobile["ui_features"]!.AsArray().Add((JsonNode)CardQuestions.Feature);
+                mobile["ui_features"]!.AsArray().Add((JsonNode)NeedClarify.Feature);
+                var needs = mobile["needs"]!.AsArray();
+                needs.Clear();
+                const string title = "Add an Android developer to the Founderizer team?";
+                const string yes = "Yes: add it on worker-1; also change the team policy";
+                needs.Add(new JsonObject
+                {
+                    ["id"] = StepsCard, ["by"] = "manager", ["title"] = title,
+                    ["why"] = "The Android app is now in the Teams launch, about 35 builder-days. The apps lane has no developer, and Ada and Sam hold other lanes. worker-1 has room for its reading and small tests.",
+                    ["todo"] = "",
+                    ["details"] = "Add a Founderizer Android Developer on worker-1\n- Server: worker-1, with 3 agents now and 1.6 GB of memory free.\n- It reports to Felix. AI: Claude Code.\n- Its whole profile.\n\nChange the Founderizer team policy\n- It adds the Android lane: the new agent works in app/android/ of the apps repository, and each screen waits for your yes to its picture.",
+                    ["raised"] = now - 120, ["options"] = new JsonArray(yes, "No"), ["multi"] = false, ["clarify"] = true,
+                    ["talk"] = new JsonArray(),
+                    ["steps"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["label"] = "Add", ["question"] = title, ["options"] = new JsonArray(yes, "No"), ["recommended"] = yes,
+                            ["ends"] = new JsonArray("No"),
+                        },
+                        new JsonObject
+                        {
+                            ["label"] = "Name", ["question"] = "Which name?", ["options"] = new JsonArray("Nico", "Tess", "Bruno"),
+                            ["recommended"] = "Nico", ["ends"] = new JsonArray(),
+                        },
+                    },
+                    ["steps_chosen"] = null,
                 });
                 break;
             }

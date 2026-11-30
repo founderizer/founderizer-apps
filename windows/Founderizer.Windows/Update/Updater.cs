@@ -162,6 +162,113 @@ internal sealed class Updater
         }
     }
 
+#if TESTER
+    // A tester build (TESTER; windows-app-plan-v2.md, piece T1, "What a tester build checks", point 3) carries no
+    // signature: it reads the tester channel, whose manifests the tester key signs, and takes a build that says
+    // "tester": true, or the move to the signed build (TesterMark.UpdateRefusal). Publisher.cs is the same in both kinds.
+    private async Task RunAsync()
+    {
+        var failures = 0;
+        while (true)
+        {
+            var answered = await ReadOnceAsync();
+            failures = answered ? 0 : failures + 1;
+            await Task.Delay(failures == 0 ? ReleaseChannel.Every : ReleaseChannel.Retry(failures));
+        }
+    }
+
+    /// <summary>One read of the tester channel, and the download and the checks of a build that it offers. False when
+    /// the read or the download failed, so the next read comes sooner.</summary>
+    private async Task<bool> ReadOnceAsync()
+    {
+        UpdateReading reading;
+        try
+        {
+            reading = await TesterManifest.ReadAsync(http, ReleaseChannel.Channel, running.Arch, ReleaseChannel.TesterKeys,
+                                                     new InstalledBuild(running.Version, running.Build), Environment.OSVersion.Version);
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException)
+        {
+            folder.Log(Who, $"read: {e.Message}");
+            return false;
+        }
+        var offered = reading.Manifest;
+        folder.Log(Who, $"read of the tester channel ({reading.Status}): {reading.Says}" +
+                        (offered is { } m ? $" The channel offers {m.Version} (build {m.Build}, {m.Arch}); this PC runs build {running.Build}." : ""));
+        if (reading.Unreachable) return false;
+        if (!reading.Offered || offered is null) return true;
+        if (folder.Failed.Contains(offered.Build))
+        {
+            folder.Log(Who, $"build {offered.Build} ended before its first good start on this PC, so it is not taken again");
+            return true;
+        }
+        if (waiting == offered.Build) return true;
+        try
+        {
+            await TakeAsync(offered);
+            return true;
+        }
+        catch (UpdateFailure e)
+        {
+            folder.Log(Who, $"build {offered.Build} is not taken: {e.Message} Its download folder is gone.");
+            return false;
+        }
+        catch (BuildRefused e)
+        {
+            folder.Log(Who, $"build {offered.Build} is refused: {e.Message}. Its download folder is gone, and nothing on this PC changed.");
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            folder.Log(Who, $"build {offered.Build} is not taken: {e.Message}. Its download folder is gone.");
+            return false;
+        }
+    }
+
+    private async Task TakeAsync(WindowsManifest manifest)
+    {
+        folder.Log(Who, $"the download of {manifest.Version} (build {manifest.Build}, {manifest.Size} bytes) starts");
+        var zip = await BuildDownload.FetchAsync(http, manifest, folder.Updates);
+        var work = Path.GetDirectoryName(zip)!;
+        try
+        {
+            var count = 0;
+            var tester = false;
+            await Task.Run(() =>
+            {
+                var unpacked = Path.Combine(work, "build");
+                using (var file = File.OpenRead(zip))
+                    BuildUnpack.Unpack(file, unpacked, new BuildInfo(manifest.Version, manifest.Build, manifest.Arch));
+                File.Delete(zip);
+                tester = TesterMark.Read(unpacked) is true;
+                if (TesterMark.UpdateRefusal(unpacked, out count) is { } why) throw new BuildRefused(why);
+                var target = folder.BuildFolder(manifest.Build);
+                if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
+                Directory.Move(unpacked, target);
+                folder.SetNext(manifest.Build);
+            });
+            folder.Log(Who, $"build {manifest.Build}: its size and SHA-256 are the ones that the tester key signed, its entries " +
+                            "stay in their folder, its build.json names it, and " +
+                            (tester ? "it says \"tester\": true"
+                                    : $"its {count} .exe and .dll files carry the signature of its own app's signer (the move to " +
+                                      "the signed build)") +
+                            $"; it waits in builds\\{manifest.Build} until the owner has been away for " +
+                            $"{ReleaseChannel.Away.TotalSeconds:F0} s and no write is on its way");
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(work)) Directory.Delete(work, recursive: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+        waiting = manifest.Build;
+        ui.Enqueue(CheckSwap);
+    }
+#else
     private async Task RunAsync()
     {
         using var signer = Publisher.ValidSigner(Environment.ProcessPath!);
@@ -266,6 +373,7 @@ internal sealed class Updater
         waiting = manifest.Build;
         ui.Enqueue(CheckSwap);
     }
+#endif
 
     /// <summary>On the window's thread: ends the app for the waiting build once the owner has been away for
     /// <see cref="ReleaseChannel.Away"/> and no write is on its way (the Mac's shouldInstall). A write on its way

@@ -8,8 +8,9 @@ using System.Threading.Tasks;
 namespace Founderizer.Core;
 
 /// <summary>An answer that a request's card sends (the presses that the Mac's AnswerHolds holds): an option, the ticked
-/// options, one of the app's quick replies, or his words in the answer box with its files.</summary>
-public enum CardAnswerKind { Option, Ticks, Reply, Words }
+/// options, one of the app's quick replies, his words in the answer box with its files, or the last press of a card with
+/// steps, an option of its last question (<see cref="CardAnswer.Pressed"/>).</summary>
+public enum CardAnswerKind { Option, Ticks, Reply, Words, Questions }
 
 /// <summary>One answer that a card sends (<see cref="OwnerStore.Hold"/>). <see cref="Words"/> of a typed answer
 /// (<see cref="Typed"/>) are the box's draft at the press, which the store reads itself.</summary>
@@ -22,6 +23,10 @@ public sealed record CardAnswer
     public ValueList<int> Ticks { get; private init; } = ValueList<int>.Empty;
     /// <summary>A quick reply's words, or his typed words once the store read them from the box.</summary>
     public string Words { get; init; } = "";
+    /// <summary>On a card with steps (owner feature `need_steps`): the index that he pressed at each question, of every
+    /// question for its last press (<see cref="CardAnswerKind.Questions"/>), or of the questions before his words
+    /// (<see cref="CardAnswerKind.Words"/>, as the store read them at his Send); else none.</summary>
+    public ValueList<int> Pressed { get; init; } = ValueList<int>.Empty;
 
     public static CardAnswer Option(int choice) => new() { Kind = CardAnswerKind.Option, Choice = choice };
     public static CardAnswer Ticked(IEnumerable<int> choices) =>
@@ -29,6 +34,8 @@ public sealed record CardAnswer
     public static CardAnswer Reply(string words) => new() { Kind = CardAnswerKind.Reply, Words = words.Trim() };
     /// <summary>His words in the box, with the box's files.</summary>
     public static readonly CardAnswer Typed = new() { Kind = CardAnswerKind.Words };
+    /// <summary>The last press of a card with steps: an option of its last question, after his presses of the others.</summary>
+    public static CardAnswer Questions(IEnumerable<int> pressed) => new() { Kind = CardAnswerKind.Questions, Pressed = ValueList.Of(pressed) };
 }
 
 /// <summary>**His answer on a card, which waits 5 seconds with Undo before it goes** (<see cref="OwnerStore.Hold"/>):
@@ -56,14 +63,18 @@ public sealed class AnswerBoxLoad
 {
     private long? need;
     private long given;
+    /// <summary>The question of a card with steps that the box showed (-1 for a card with none): a press that goes on
+    /// took his words out of the store's draft, and another question loads the draft again, as another card does.</summary>
+    private int question = -1;
 
     /// <summary>A draw of card <paramref name="id"/>: the words to put in its box (null: leave it as it is), and the ticks
     /// to show in place of the view's (null: keep them).</summary>
     public (string? Load, IReadOnlyList<int>? Ticks) Show(long id, OptionsModel options, AnswerBoxModel box)
     {
-        if (need != id)
+        if (need != id || question != options.Question)
         {
             need = id;
+            question = options.Question;
             given = box.Given;
             return (box.Draft, options.Ticked);
         }
@@ -101,7 +112,10 @@ public sealed partial class OwnerStore
     /// **His typed words stay in the store's draft, and in its file, while they wait** (<see cref="SetAnswerDraft"/>): the
     /// box that empties at his Send is the view's change, so a crash, a kill or the app's end in the 5 seconds loses
     /// nothing, except words with a key that he kept, which the drafts' file never holds, by design
-    /// (<see cref="KeepDrafts"/>); the outbox's receipt takes them out of the draft, as before (Finish).</summary>
+    /// (<see cref="KeepDrafts"/>); the outbox's receipt takes them out of the draft, as before (Finish). One more
+    /// exception: his words at a later question of a card with steps, which the drafts' file no longer keeps, because its
+    /// presses are in memory only: a crash or a kill in the 5 seconds loses them, and the app's normal end still sends
+    /// them (<see cref="ReleaseHeld"/>).</summary>
     /// <returns>The words that the card's box shows now, where the store put them into its draft at once: a quick reply
     /// that waits for nothing (a key request, a card whose own request waits unsent, a file of its box that goes up), whose
     /// words stand in the box as before. Null where the box keeps what it shows.</returns>
@@ -115,9 +129,27 @@ public sealed partial class OwnerStore
         if (answer.Kind == CardAnswerKind.Option && item.OnlyOnTheMac(answer.Choice) ||
             answer.Kind == CardAnswerKind.Ticks && answer.Ticks.Any(c => item.OnlyOnTheMac(c)))
             return null;
+        // on a card with steps an option's press is the first question's (No) only while it is at hand: an index of a
+        // later question's option is no No (the readers' round 1; PressQuestion names its question)
+        if (answer.Kind == CardAnswerKind.Option && CardQuestions.Drawn(s, item).Count > 0 && s.PressedOn(need).Count > 0)
+            return null;
         if (answer.Kind == CardAnswerKind.Words) answer = answer with { Words = s.AnswerDrafts.GetValueOrDefault(need, "").Trim() };
         // typed words that look like a key wait for his choice in the box, and do not fold the card (KeyHold)
         if (answer.Kind == CardAnswerKind.Words && s.HoldsKey(KeyHold.Answer(need), answer.Words)) return null;
+        if (answer.Kind == CardAnswerKind.Words && CardQuestions.Drawn(s, item) is { Count: > 0 } questions)
+        {
+            // **On a card with steps, typed words that are an option of the question at hand go as its press**
+            // (steps-build-design.md, section 2: his own apps never show the hub's refusal of them), and leave the box;
+            // other words go at the question at hand, after his presses before it
+            var at = s.PressedOn(need).Count;
+            if (CardQuestions.Typed(questions, at, answer.Words) is { } typed)
+            {
+                WriteDraft(need, "");
+                PressQuestion(need, at, typed);
+                return null;
+            }
+            answer = answer with { Pressed = s.PressedOn(need) };
+        }
         // a press behind this card's own request that waits unsent is dropped at once, as before (Press)
         if (item.AsksForSecret || s.WaitsUnsent(need) || answer.Kind == CardAnswerKind.Reply && s.FilesWait("need:" + need))
         {
@@ -191,23 +223,44 @@ public sealed partial class OwnerStore
     /// than the limit).</summary>
     private PendingRequest? Shown(StoreState s, Uri hub, string database, OwnerNeed item, CardAnswer answer)
     {
+        var questions = CardQuestions.Drawn(s, item);
         switch (answer.Kind)
         {
             case CardAnswerKind.Option when answer.Choice >= 0 && answer.Choice < item.Choices.Count:
-                return PendingRequest.New(hub, database, settings.ClientLabel, item.Choices[answer.Choice], needId: item.Id,
-                                          choice: answer.Choice);
+                // on a card with steps only an option of the first question that ends it, with the hub's line
+                if (questions.Count > 0 && !CardQuestions.Ends(questions, answer.Choice)) return null;
+                return PendingRequest.New(hub, database, settings.ClientLabel,
+                                          questions.Count > 0 ? CardQuestions.Lines(questions, [answer.Choice]) : item.Choices[answer.Choice],
+                                          needId: item.Id, choice: answer.Choice);
+            case CardAnswerKind.Questions when Whole(questions, answer.Pressed):
+                return PendingRequest.New(hub, database, settings.ClientLabel, CardQuestions.Lines(questions, answer.Pressed),
+                                          needId: item.Id, steps: answer.Pressed.Select(i => (long)i));
+            case CardAnswerKind.Words when answer.Pressed.Count > 0:
+                // his words at a later question go with his presses before it, and only with words: files go with words
+                if (questions.Count == 0 || answer.Pressed.Count >= questions.Count || answer.Words.Length == 0 ||
+                    new StringInfo(answer.Words).LengthInTextElements > StoreState.TextLimit)
+                    return null;
+                return PendingRequest.New(hub, database, settings.ClientLabel, answer.Words, needId: item.Id,
+                                          steps: answer.Pressed.Select(i => (long)i), stepsWithWords: true);
             case CardAnswerKind.Ticks when item.Combines && answer.Ticks.Count > 0 && answer.Ticks.All(c => c >= 0 && c < item.Choices.Count):
                 // The Mac's words of ticked options (FleetStore.answer(choices:)), as TickAsync writes them.
                 return PendingRequest.New(hub, database, settings.ClientLabel, string.Join("; ", answer.Ticks.Select(c => item.Choices[c])),
                                           needId: item.Id, choices: answer.Ticks.Select(c => (long)c));
-            case CardAnswerKind.Reply when answer.Words.Length > 0:
-            case CardAnswerKind.Words when (answer.Words.Length > 0 || s.ReadyFiles("need:" + item.Id).Count > 0) &&
+            case CardAnswerKind.Reply when answer.Words.Length > 0 && questions.Count == 0:
+            // (on a card with steps files go only with words, as the Mac's rule: steps-build-design.md, section 5)
+            case CardAnswerKind.Words when (answer.Words.Length > 0 || questions.Count == 0 && s.ReadyFiles("need:" + item.Id).Count > 0) &&
                                            new StringInfo(answer.Words).LengthInTextElements <= StoreState.TextLimit:
                 return PendingRequest.New(hub, database, settings.ClientLabel, answer.Words, needId: item.Id);
             default:
                 return null;
         }
     }
+
+    /// <summary>A whole press of a card with steps: an index of each question's options, for each question, and a first
+    /// that goes on (the press of an option that ends the card is the item's `choice`).</summary>
+    private static bool Whole(IReadOnlyList<CardQuestion> questions, IReadOnlyList<int> pressed) =>
+        questions.Count > 0 && pressed.Count == questions.Count && !CardQuestions.Ends(questions, pressed[0]) &&
+        pressed.Select((index, k) => index >= 0 && index < questions[k].Options.Count).All(ok => ok);
 
     private async Task WaitAsync(long need, long number, CancellationToken cancel)
     {
@@ -264,7 +317,7 @@ public sealed partial class OwnerStore
             {
                 if (!x.HeldAnswers.TryGetValue(held.Need, out var now) || now.Number != held.Number) return x;
                 x = x with { HeldAnswers = x.HeldAnswers.Remove(held.Need) };
-                var stays = !disposed && held.Answer.Kind != CardAnswerKind.Option && x.Hub == held.Hub &&
+                var stays = !disposed && held.Answer.Kind is not (CardAnswerKind.Option or CardAnswerKind.Questions) && x.Hub == held.Hub &&
                             x.Fleet is { } fleet && fleet.Db == held.Database && fleet.Needs.Any(n => n.Id == held.Need && n.IsOpen) &&
                             x.Pending?.NeedId != held.Need && !x.AnswersTaken.ContainsKey(held.Need);
                 return stays ? x with { Undone = x.Undone.SetItem(held.Need, new UndoneAnswer(number, held.Answer.Ticks)) } : x;
@@ -317,7 +370,8 @@ public sealed partial class OwnerStore
         CardAnswerKind.Option => PressAsync(need, answer.Choice),
         CardAnswerKind.Ticks => WritableAsync(need, hub, database, () => TickAsync(need, answer.Ticks)),
         CardAnswerKind.Reply => ReplyGoes(need, answer.Words),
-        _ => WritableAsync(need, hub, database, () => Answer(need, answer.Words, still: null)),
+        CardAnswerKind.Questions => WritableAsync(need, hub, database, () => SendQuestionsAsync(need, answer.Pressed)),
+        _ => WritableAsync(need, hub, database, () => Answer(need, answer.Words, still: null, pressed: answer.Pressed)),
     };
 
     /// <summary>**Held ticks and typed words wait until the store can write, as an option's press does** (PressAsync; the

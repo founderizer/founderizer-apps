@@ -1187,8 +1187,10 @@ struct ChatPage: View {
         if let words = voice.note(for: composerKey) { return (words, true) }
         if let words = store.fileError { return (words, true) }
         if store.filesAreWaiting(for: composerKey) {
-            return (store.uploading.isEmpty ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
-                    store.uploading.isEmpty)
+            // "did not go up" only for a file that failed: one that waits for its turn or for the unlock is on its way
+            let failed = store.filesFailed(for: composerKey)
+            return (failed ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
+                    failed)
         }
         let count = trimmed.count
         // The Mac's words over the limit, and one number format in both lines (T-33): it read "16.127 of 16,000

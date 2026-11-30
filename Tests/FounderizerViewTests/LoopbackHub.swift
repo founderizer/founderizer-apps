@@ -18,9 +18,9 @@ import Foundation
 /// - Two things change how an answer goes, not what it is. `give(copy:fields:between:)` sends `GET /ui/backup`'s answer
 ///   with its header fields, in parts of 64 KiB, and runs `between` after the first part, until a later
 ///   `answer(_:_:with:)` of that route gives an answer that goes whole. A route that holds
-///   (`holdRestores`, and the reads after `give(last:)`) gives a request no answer until the app's side gives it up
-///   (`restoresCut`) or this hub stops; its answer is made all the same when it arrives, so a restore's answer moves
-///   the reading then.
+///   (`holdRestores`, `holdUploads`, and the reads after `give(last:)`) gives a request no answer until the app's side
+///   gives it up (`restoresCut`, `cut(_:_:)`), a test lets it go (`letOneGo(_:_:)`) or this hub stops; its answer is
+///   made all the same when it arrives, so a restore's answer moves the reading then.
 final class LoopbackHub: @unchecked Sendable {
     struct Request: Sendable {
         let method: String
@@ -55,6 +55,8 @@ final class LoopbackHub: @unchecked Sendable {
     private var apart = false
     /// How many held requests of a route the app's side gave up.
     private var cuts: [String: Int] = [:]
+    /// How many held requests of a route a test let go, which did not get their answer yet.
+    private var freed: [String: Int] = [:]
     private var stateWait: Double = 0
     private var stateFails = 0
     private var stopped = false
@@ -126,12 +128,21 @@ final class LoopbackHub: @unchecked Sendable {
     /// Each `POST /ui/restore` is held from now on: a send that is on its way for as long as a test needs.
     func holdRestores() { lock.withLock { answering[Self.restore] = 0 } }
 
-    /// Each later request of this method to this path is held, on a thread of its own, until the app gives it up or
-    /// the hub stops: a read that hangs while the hub answers every other request.
+    /// Each later request of this method to this path is held, on a thread of its own, until the app gives it up, a
+    /// test lets it go (`letOneGo`) or the hub stops: a read that hangs while the hub answers every other request.
     func hold(_ method: String, _ path: String) { lock.withLock { answering["\(method) \(path)"] = 0 } }
 
     /// Each later request is answered on a thread of its own: an answer that waits for the test holds no other.
     func answerApart() { lock.withLock { apart = true } }
+
+    /// Each `POST /ui/attachments` is held from now on: a file that goes up for as long as a test needs.
+    func holdUploads() { hold("POST", "/ui/attachments") }
+
+    /// One held request of this route, the first that looks, gets its answer now.
+    func letOneGo(_ method: String, _ path: String) { lock.withLock { freed["\(method) \(path)", default: 0] += 1 } }
+
+    /// How many held requests of this route the app's side gave up.
+    func cut(_ method: String, _ path: String) -> Int { lock.withLock { cuts["\(method) \(path)"] ?? 0 } }
 
     /// What each later `GET /ui/backup` gives: a 200 with `body`, sent in parts with these header fields; `between`
     /// runs after the first part, before the rest (a test's moment while a copy arrives).
@@ -234,7 +245,14 @@ final class LoopbackHub: @unchecked Sendable {
             ? lock.withLock { () -> [String: String] in defer { restoreFields = [:] }; return restoreFields } : [:]
         if held {
             var byte: UInt8 = 0
+            var going = false
             while !lock.withLock({ stopped }) {
+                going = lock.withLock { () -> Bool in
+                    guard let free = freed[route], free > 0 else { return false }
+                    freed[route] = free - 1
+                    return true
+                }
+                if going { break }
                 let there = recv(peer, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
                 if there == 0 || (there < 0 && errno != EAGAIN) {          // the app's side went: no answer
                     lock.withLock { cuts[route, default: 0] += 1 }
@@ -242,7 +260,7 @@ final class LoopbackHub: @unchecked Sendable {
                 }
                 Thread.sleep(forTimeInterval: 0.02)
             }
-            return
+            guard going else { return }
         }
         var answer = given ?? state.map { (status: 200, body: $0) } ?? (status: 404, body: Self.notHere)
         if state != nil {

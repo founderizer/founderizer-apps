@@ -437,6 +437,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
             // talk of a card goes once the reading has as many lines, or the card is no longer open (an item that
             // another took the place of keeps no talk, which went to the new one)
             ClarifyDrafts = x.ClarifyDrafts.RemoveRange(x.ClarifyDrafts.Keys.Where(id => !reading.Snapshot.Needs.Any(n => n.Id == id && n.IsOpen))),
+            // owner feature need_steps: the presses on a card that is no longer open go (a card never changes in place:
+            // a new version of it is a new id)
+            Presses = x.Presses.RemoveRange(x.Presses.Keys.Where(id => !reading.Snapshot.Needs.Any(n => n.Id == id && n.IsOpen))),
             TalkTaken = x.TalkTaken.RemoveRange(x.TalkTaken.Where(t => reading.Snapshot.Needs.FirstOrDefault(n => n.Id == t.Key && n.IsOpen)
                 is not { } open || (open.Talk ?? []).Count >= t.Value.Count).Select(t => t.Key)),
         });
@@ -479,6 +482,10 @@ public sealed partial class OwnerStore : IAsyncDisposable
             TalkTaken = ImmutableDictionary<long, ValueList<NeedMessage>>.Empty,
             // what an Undo gave back belongs to that generation's card too
             Undone = ImmutableDictionary<long, UndoneAnswer>.Empty,
+            // and the presses on a card with steps, which another database numbers anew, with the words of such a card
+            // at a later question, which must not stand at its first question (the readers' round 1)
+            Presses = ImmutableDictionary<long, QuestionPresses>.Empty,
+            AnswerDrafts = x.AnswerDrafts.RemoveRange(x.Presses.Where(p => p.Value.Pressed.Count > 0).Select(p => p.Key)),
         });
     }
 
@@ -1350,10 +1357,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         // the hold is decided at his press, as a message's (SendMessageAsync); a held answer's is decided in Hold
         var words = text ?? State.AnswerDrafts.GetValueOrDefault(need, "");
-        return State.HoldsKey(KeyHold.Answer(need), words) ? NoWrite : Answer(need, words, still: null);
+        // on a card with steps his words go at the question at hand, after his presses before it
+        return State.HoldsKey(KeyHold.Answer(need), words) ? NoWrite : Answer(need, words, still: null, pressed: State.PressedOn(need));
     }
 
-    private async Task<string?> Answer(long need, string? text, Func<StoreState, bool>? still)
+    /// <summary>His words as the answer, with the box's files; on a card with steps after <paramref name="pressed"/>, his
+    /// presses of the questions before the one at hand (owner feature `need_steps`: `steps` with `answer`).</summary>
+    private async Task<string?> Answer(long need, string? text, Func<StoreState, bool>? still, IReadOnlyList<int>? pressed = null)
     {
         var item = State.Fleet?.Needs.FirstOrDefault(n => n.Id == need);
         if (item is null) return null;
@@ -1361,7 +1371,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
         if (await FreshFilesAsync(composer) is { } waits) return waits;
         var (files, places) = FilesWithPlaces(State, composer);
         return await WriteAsync(text ?? State.AnswerDrafts.GetValueOrDefault(need, ""), needId: need, recipient: item.By,
-                                files: files, places: places, still: still);
+                                files: files, places: places, still: still,
+                                steps: pressed is { Count: > 0 } ? pressed.Select(i => (long)i).ToList() : null);
     }
 
     /// <summary>**A file whose number may name another file goes up again before its message** (the Mac's freshFiles
@@ -1548,6 +1559,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var item = State.Fleet?.Needs.FirstOrDefault(n => n.Id == need);
         if (item is null || choice < 0 || choice >= item.Choices.Count || item.OnlyOnTheMac(choice)) return NoWrite;
+        // **On a card with steps the item's `choice` is only an option of the first question that ends the card** (No),
+        // while the first question is at hand, with the hub's line as its words: a press that goes on sends nothing
+        // (PressQuestion), and an index of a later question's option is no No (the readers' round 1)
+        if (CardQuestions.Drawn(State, item) is { Count: > 0 } questions)
+            return CardQuestions.Ends(questions, choice) && State.PressedOn(need).Count == 0
+                ? WriteAsync(CardQuestions.Lines(questions, [choice]), needId: need, recipient: item.By, choice: choice)
+                : NoWrite;
         return WriteAsync(item.Choices[choice], needId: need, recipient: item.By, choice: choice);
     }
 
@@ -1641,7 +1659,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private async Task<string?> WriteAsync(string value, long? needId = null, string? recipient = null, int? choice = null,
                                            IReadOnlyList<long>? choices = null, IReadOnlyList<long>? files = null,
                                            OwnerCommand? command = null, string? feature = null,
-                                           Func<StoreState, bool>? still = null, IReadOnlyList<string?>? places = null)
+                                           Func<StoreState, bool>? still = null, IReadOnlyList<string?>? places = null,
+                                           IReadOnlyList<long>? steps = null)
     {
         var ticket = Interlocked.Increment(ref writeTickets);
         lock (waitingWrites) waitingWrites.Add(ticket);
@@ -1667,7 +1686,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 if (hold is { Waits: false } refused) return refused.Words;
                 if (hold is null)
                 {
-                    if (Request(s, value, needId, recipient, choice, choices, files ?? [], command, feature) is not { } request)
+                    if (Request(s, value, needId, recipient, choice, choices, files ?? [], command, feature, steps) is not { } request)
                         return null;
                     if (TryClaim(ticket, now)) return await GoAsync(request, needId, recipient, command);
                 }
@@ -1690,7 +1709,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// <summary>The request of one write, from the state that may take it; null when it is no write that the screens
     /// offer now (the same rules as their models: the feature, the chat, the text, an open request).</summary>
     private PendingRequest? Request(StoreState s, string value, long? needId, string? recipient, int? choice,
-                                    IReadOnlyList<long>? choices, IReadOnlyList<long> files, OwnerCommand? command, string? feature)
+                                    IReadOnlyList<long>? choices, IReadOnlyList<long> files, OwnerCommand? command, string? feature,
+                                    IReadOnlyList<long>? steps = null)
     {
         if (s.Fleet is not { } fleet || s.Hub is not { } hub) return null;
         if (feature is not null && !s.Offers(feature)) return null;
@@ -1703,6 +1723,10 @@ public sealed partial class OwnerStore : IAsyncDisposable
         if (command is { Kind: "control" }) text = "";
         else if ((text.Length == 0 && files.Count == 0) || new StringInfo(text).LengthInTextElements > StoreState.TextLimit) return null;
         if (needId is { } n && !fleet.Needs.Any(x => x.Id == n && x.IsOpen)) return null;
+        // on a card with steps files go only with words (steps-build-design.md, section 5)
+        if (needId is { } worded && text.Length == 0 && command is null &&
+            fleet.Needs.FirstOrDefault(x => x.Id == worded) is { } asked && CardQuestions.Drawn(s, asked).Count > 0)
+            return null;
         // (Words that look like a key: their hold was decided at his press, SendMessageAsync, AnswerAsync, TalkAsync and
         // Hold, and is not asked again here with a later state.)
         // the last wall of an option that only the Mac's press starts (OwnerNeed.FirstOptionOnTheMac), on every route
@@ -1714,9 +1738,23 @@ public sealed partial class OwnerStore : IAsyncDisposable
             (fleet.Needs.FirstOrDefault(x => x.Id == talk.Target)?.Clarifies(fleet) != true ||
              s.AnswersTaken.ContainsKey(talk.Target) || NeedClarify.Length(text) > NeedClarify.Most))
             return null;
+        // **a card with steps** (owner feature `need_steps`): the presses go only to a card that draws its questions, each
+        // within its question's options and the first one going on; a whole press carries no words and no file, and the
+        // presses before his words carry his words (the hub refuses each other body, 400, and nothing is written)
+        var withWords = false;
+        if (steps is { Count: > 0 })
+        {
+            if (needId is not { } stepped || fleet.Needs.FirstOrDefault(x => x.Id == stepped) is not { } card ||
+                CardQuestions.Drawn(s, card) is not { Count: > 0 } questions || choice is not null || choices is not null ||
+                steps.Count > questions.Count || CardQuestions.Ends(questions, (int)steps[0]) ||
+                steps.Select((index, k) => index < 0 || index >= questions[k].Options.Count).Any(bad => bad))
+                return null;
+            withWords = steps.Count < questions.Count;
+            if (withWords ? text.Length == 0 : files.Count > 0) return null;
+        }
         return PendingRequest.New(hub, fleet.Db, settings.ClientLabel, text, needId: needId, choice: choice,
                                   choices: choices, recipient: needId is null && command is null && s.Offers("direct_chat") ? recipient : null,
-                                  command: command, attachments: files);
+                                  command: command, attachments: files, steps: steps, stepsWithWords: withWords);
     }
 
     /// <summary>The write whose turn it is takes the store, in one step with the check: nothing else can write until it
@@ -2487,7 +2525,10 @@ public sealed partial class OwnerStore : IAsyncDisposable
         Keep("drafts.json", JsonSerializer.SerializeToUtf8Bytes(
             new KeptDrafts(s.Drafts.Where(p => !s.KeyDrafts.Contains(KeyHold.Chat(p.Key)) && !KeyInText.Contains(p.Value))
                                .ToDictionary(p => p.Key, p => p.Value),
-                           s.AnswerDrafts.Where(p => !s.KeyDrafts.Contains(KeyHold.Answer(p.Key)) && !KeyInText.Contains(p.Value))
+                           // (and no words of a card with steps at a later question: its presses are in memory only, so
+                           // after a start the words would stand at the first question and go as its answer)
+                           s.AnswerDrafts.Where(p => !s.KeyDrafts.Contains(KeyHold.Answer(p.Key)) && !KeyInText.Contains(p.Value) &&
+                                                     !(s.Presses.TryGetValue(p.Key, out var presses) && presses.Pressed.Count > 0))
                                .ToDictionary(p => p.Key.ToString(CultureInfo.InvariantCulture), p => p.Value)),
             CoreJson.Default.KeptDrafts));
     }

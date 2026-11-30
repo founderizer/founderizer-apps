@@ -61,7 +61,18 @@ public static class WindowsUpdate
                 Says = "This build of Founderizer carries no release key, so it refuses every update. That is the safe " +
                        "state: an app that cannot check an update takes none.",
             };
-        using var request = new HttpRequestMessage(HttpMethod.Get, Address(channel, arch, early));
+        return await ReadAtAsync(http, Address(channel, arch, early), body => WindowsManifest.Check(body, keys, channel, arch),
+                                 installed, system, fleet, cancel);
+    }
+
+    /// <summary>One read of the channel at <paramref name="address"/> (an https address of a checked channel), the check
+    /// of its answer by <paramref name="check"/>, and what it means for this PC: the read of the signed kind (above) and
+    /// of the tester kind (<c>TesterManifest.ReadAsync</c>, which only a tester build has).</summary>
+    internal static async Task<UpdateReading> ReadAtAsync(HttpMessageInvoker http, Uri address, Func<byte[], WindowsManifest> check,
+                                                          InstalledBuild? installed, Version system, string? fleet,
+                                                          CancellationToken cancel)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, address);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (fleet is not null) request.Headers.TryAddWithoutValidation(FleetHeader, fleet);
         int status;
@@ -97,7 +108,7 @@ public static class WindowsUpdate
         WindowsManifest manifest;
         try
         {
-            manifest = WindowsManifest.Check(body, keys, channel, arch);
+            manifest = check(body);
         }
         catch (ReleaseUntrusted refused)
         {

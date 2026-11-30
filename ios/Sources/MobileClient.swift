@@ -160,25 +160,50 @@ extension PendingRequest {
 }
 
 /// Everything that Fleet Mobile sends to the hub. The Mac app's `HubClient` stays as it is: the phone has its own
-/// routes, its own refusals and its own bearer token, and nothing here may change what the Mac sends. The session is
-/// hardened in the same way: ephemeral, no cookie, no credential, no redirect, and no cache.
+/// routes, its own refusals and its own bearer token, and nothing here may change what the Mac sends. The two sessions
+/// are hardened in the same way: ephemeral, no cookie, no credential, no redirect, and no cache.
 final class MobileClient: Sendable {
+    /// Every call that moves no file: the reads, the writes, the enrolment. Each one fails fast (10 s with no data, 15 s
+    /// in all), so that a hub that does not answer is said soon.
     private let session: URLSession
+    /// **The two routes that move the bytes of a file** (`upload` and `attachment`), with a file's limits
+    /// (`MessageAttachment.fileWhole`, `fileIdle`; an upload's own: `uploadIdle`): with the 15 s of a read, a voice
+    /// note on 4G did not go up, and its Try again did not either. The words of a failure do not change.
+    private let fileSession: URLSession
     /// The one host whose requests never leave this phone, because `protocolClass` answers them inside the app: the
     /// sample fleet's (`SampleHub`). Nil for a client of a hub.
     private let localHost: String?
 
     init(answering host: String? = nil, with protocolClass: AnyClass? = nil) {
+        session = Self.session(idle: 10, whole: 15, answering: protocolClass)
+        fileSession = Self.session(idle: MessageAttachment.fileIdle, whole: MessageAttachment.fileWhole,
+                                   answering: protocolClass)
+        localHost = protocolClass == nil ? nil : host?.lowercased()
+    }
+
+    /// **A session with a delegate lives until it is invalidated**, and so does its delegate: each client that went
+    /// (a press on a ping makes one) left its two sessions in memory. The requests on their way still end.
+    deinit {
+        session.finishTasksAndInvalidate()
+        fileSession.finishTasksAndInvalidate()
+    }
+
+    /// The two sessions, for a check that looks at which one carries a request (`MobileAttachmentTests.fileSession`).
+    var sessions: (reads: URLSession, files: URLSession) { (session, fileSession) }
+
+    /// One hardened session. `idle`: the seconds with no data after which a request ends; `whole`: the seconds that
+    /// one request has in all. `protocolClass` goes into each session, so that the sample fleet and a check answer a
+    /// file inside the app too.
+    private static func session(idle: TimeInterval, whole: TimeInterval, answering protocolClass: AnyClass?) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 10
-        configuration.timeoutIntervalForResource = 15
+        configuration.timeoutIntervalForRequest = idle
+        configuration.timeoutIntervalForResource = whole
         if let protocolClass { configuration.protocolClasses = [protocolClass] + (configuration.protocolClasses ?? []) }
-        session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-        localHost = protocolClass == nil ? nil : host?.lowercased()
+        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }
 
     static func address(_ text: String) throws -> URL {
@@ -230,9 +255,11 @@ final class MobileClient: Sendable {
     /// **A phone in the simulator is a program of the owner's Mac** (`OwnerMacKey.home`): it has no device key and the
     /// Mac's address, and the hub asks each call from that address for the Mac's key. So `hubData` adds that key to a
     /// request that carries none. On a real phone there is no such key, and the request goes as it is.
-    private func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+    ///
+    /// `movesAFile`: the request sends the bytes of a file (`upload`), so it goes through `fileSession`.
+    private func data(for request: URLRequest, movesAFile: Bool = false) async throws -> (Data, URLResponse) {
         if Self.hostsTests, !Self.isLoopback(request.url), !answersHere(request.url) { throw OffThisMac() }
-        return try await session.hubData(for: request)
+        return try await (movesAFile ? fileSession : session).hubData(for: request)
     }
 
     /// The request goes to the host that this app answers itself (`localHost`), so it never leaves the phone.
@@ -254,9 +281,9 @@ final class MobileClient: Sendable {
         return host == "localhost" || host == "::1" || host.hasPrefix("127.")
     }
 
-    private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func perform(_ request: URLRequest, movesAFile: Bool = false) async throws -> (Data, HTTPURLResponse) {
         let data: Data, response: URLResponse
-        do { (data, response) = try await self.data(for: request) }
+        do { (data, response) = try await self.data(for: request, movesAFile: movesAFile) }
         catch is CancellationError { throw CancellationError() }
         catch { throw error is URLError ? MobileError.noAnswer : error }
         guard let response = response as? HTTPURLResponse else { throw MobileError.invalidResponse }
@@ -454,7 +481,8 @@ final class MobileClient: Sendable {
         request.setValue(requestID.uuidString.lowercased(), forHTTPHeaderField: "X-Fleet-Request-Id")
         request.setValue(MessageAttachment.safeName(name, mime: mime), forHTTPHeaderField: "X-Fleet-Name")
         request.httpBody = data
-        let (answer, _) = try await perform(request)
+        request.timeoutInterval = MessageAttachment.uploadIdle(data.count)     // a request's own limit wins
+        let (answer, _) = try await perform(request, movesAFile: true)
         let file = try JSONDecoder().decode(MessageAttachment.self, from: answer)
         try file.validate()
         guard file.mime == mime, file.matches(data) else { throw AttachmentError.bytes }
@@ -462,11 +490,33 @@ final class MobileClient: Sendable {
     }
 
     /// `GET /ui/attachments/<id>`: the bytes of one file, with their count and their SHA-256 checked before anything
-    /// is shown.
+    /// is shown. **At most the size that the hub named for it**, as the Mac reads a file (`HubClient.attachment`): an
+    /// answer that is longer, or says that it will be, is refused before this phone holds all of it.
     func attachment(_ file: MessageAttachment, hub: URL, key: String?, database: String) async throws -> Data {
         try file.validate()
-        let (data, _) = try await perform(Self.request("ui/attachments/\(file.id)", hub: hub, key: key,
-                                                       query: [URLQueryItem(name: "db", value: database)]))
+        let request = Self.request("ui/attachments/\(file.id)", hub: hub, key: key,
+                                   query: [URLQueryItem(name: "db", value: database)])
+        if Self.hostsTests, !Self.isLoopback(request.url), !answersHere(request.url) { throw OffThisMac() }
+        var data = Data()
+        let response: HTTPURLResponse
+        do {
+            let (bytes, got) = try await fileSession.hubBytes(for: request)
+            guard let answer = got as? HTTPURLResponse else { throw MobileError.invalidResponse }
+            response = answer
+            // a file is at most what the hub named; a refusal is one line of the hub's
+            let most = answer.statusCode == 200 ? file.size : 16_384
+            if answer.statusCode == 200, answer.expectedContentLength > most { throw AttachmentError.bytes }
+            data.reserveCapacity(min(most, 1 << 20))
+            for try await byte in bytes {
+                guard data.count < most else {
+                    if answer.statusCode == 200 { throw AttachmentError.bytes }
+                    break
+                }
+                data.append(byte)
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw error is URLError ? MobileError.noAnswer : error }
+        _ = try Self.check(response, data: data)
         guard file.matches(data) else { throw AttachmentError.bytes }
         return data
     }

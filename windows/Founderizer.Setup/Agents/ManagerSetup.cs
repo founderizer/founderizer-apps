@@ -238,6 +238,14 @@ public sealed class ManagerSetupSettings
     /// <summary>**The owner's store holds a current reading of the hub** (the Mac's <c>store.isFresh</c>): the setup reads
     /// nothing, and counts no read, while it does not (a window that is behind, a hub that does not answer). Null: always.</summary>
     public Func<bool>? Fresh { get; init; }
+
+    /// <summary>**<see cref="Fresh"/> of the window: a current reading, and the window in front** (the Mac's view reads only
+    /// while it shows). A minimized window keeps its page loaded, and the store's wait keeps its reading current behind, so
+    /// with the reading alone a setup's page read the hub every 5 seconds (2 during a sign-in) for days behind (the readers
+    /// of U6a, 29 November 2026).</summary>
+    public static Func<bool> InFront(Func<StoreState> state, Func<DateTimeOffset> now) =>
+        () => state() is { Front: true } s && s.IsFresh(now());
+
     public Func<TimeSpan, CancellationToken, Task> Pause { get; init; } = Task.Delay;
     /// <summary>The hub that the owner's store is on now (its <c>State.Hub</c>): a press of the setup goes only to its mark's
     /// hub, and the server's page joins a server only while it is the hub of this setup, and its generation is this setup's
@@ -348,6 +356,10 @@ public sealed class ManagerSetup
     private readonly AgentSetupModel model;
     /// <summary>The first setup of the manager of a new fleet: the mark is kept, and only it is written or taken away.</summary>
     private readonly bool firstSetup;
+    /// <summary>**The sign-in of an agent that its provider signed out, and nothing else** (piece U6a, <see cref="ForSignIn"/>):
+    /// no machine check, no activation, no command that places the agent, and an end as soon as a reading shows it no more
+    /// as an active agent on its server that is signed out.</summary>
+    private readonly bool signInOnly;
     private readonly object gate = new();
     /// <summary>One read or press of the model at a time, as the Mac's view runs them on one actor: a press that comes
     /// while a read runs goes after it.</summary>
@@ -427,10 +439,19 @@ public sealed class ManagerSetup
     public static ManagerSetup ForAgent(ManagerSetupSettings settings, Uri hub, string db, string agent) =>
         new(settings, new ManagerSetupMark(hub, db, agent), firstSetup: false);
 
-    private ManagerSetup(ManagerSetupSettings settings, ManagerSetupMark mark, bool firstSetup)
+    /// <summary>**The sign-in of an active agent that its provider signed out** (piece U6a; the Mac's <c>AgentSetupWizard</c>
+    /// with <c>signingInAgain</c>): the pages of <see cref="ForAgent"/> without Activate. Its provider's page has the card of
+    /// the provider that the agent has now (<see cref="AgentSetupModel.Cards"/>), and a press there asks for the sign-in only:
+    /// nothing here checks or activates the agent, gives it a server, or changes its provider. It ends on a reading that
+    /// shows the agent not active, not on its server, or not signed out by its machine (<see cref="Over"/>).</summary>
+    public static ManagerSetup ForSignIn(ManagerSetupSettings settings, Uri hub, string db, string agent) =>
+        new(settings, new ManagerSetupMark(hub, db, agent), firstSetup: false, signInOnly: true);
+
+    private ManagerSetup(ManagerSetupSettings settings, ManagerSetupMark mark, bool firstSetup, bool signInOnly = false)
     {
         this.settings = settings;
         this.firstSetup = firstSetup;
+        this.signInOnly = signInOnly;
         Mark = mark;
         model = new AgentSetupModel(settings.Calls, mark.Agent, placing: firstSetup) { Provider = mark.Provider, Joined = mark.Joined };
         // The name's field opens on the manager's own name with capitals, never on its role, which is no name; and on the
@@ -471,6 +492,9 @@ public sealed class ManagerSetup
             nameRefusal = null;
             startFeatures = null;
             model.NewVisit();
+            // The sign-in's page comes from this visit's own read (the Mac's `readingsCurrent`): the agent can be signed in
+            // since, from another computer, and a press on the old page would ask for a sign-in that it does not need.
+            if (signInOnly) view = view with { Answered = false };
         }
         Server?.NewVisit();
         Publish();
@@ -501,6 +525,18 @@ public sealed class ManagerSetup
     /// or a step that fails is tried again at the next turn, as the Mac's <c>try?</c> does: only the window's leave ends
     /// the reads (the read of U3: one error ended them for good, and the page stood still).</summary>
     public async Task RunAsync(CancellationToken cancel)
+    {
+        Interlocked.Increment(ref running);
+        try { await LoopAsync(cancel).ConfigureAwait(false); }
+        finally { Interlocked.Decrement(ref running); }
+    }
+
+    /// <summary>**The page of this setup shows now**: its loop (<see cref="RunAsync"/>) runs, which the window's page starts
+    /// when it opens and ends when it leaves.</summary>
+    public bool Runs => Volatile.Read(ref running) > 0;
+    private int running;
+
+    private async Task LoopAsync(CancellationToken cancel)
     {
         while (!cancel.IsCancellationRequested && !View.Ended)
         {
@@ -603,7 +639,7 @@ public sealed class ManagerSetup
             await ReadAsync(cancel).ConfigureAwait(false);
             return;
         }
-        if (View.Page is { } page && model.ActivationDue(reading, page))
+        if (!signInOnly && View.Page is { } page && model.ActivationDue(reading, page))
         {
             // The machine's check, and the activation once it passed, by themselves (the Mac's `follow`).
             if (!Begin()) return;
@@ -633,11 +669,13 @@ public sealed class ManagerSetup
     /// <summary>**The end of this setup**, on a reading that answered: the manager of a new fleet runs; any other agent is
     /// active and its machine does not report it signed out, so that its chat takes its setup's place (the Mac's
     /// <c>addingEnds</c>), or the hub lists it no more. With no reading of the machines yet, nothing says that it is
-    /// signed in.</summary>
+    /// signed in. The sign-in of an agent that its provider signed out (<see cref="ForSignIn"/>) ends also when the agent is
+    /// not active or not on its server: those pages are not its own.</summary>
     private bool Over(AgentReading reading) =>
         firstSetup ? reading.Agent is { } manager && AgentSetupFlow.Runs(manager)
-                   : reading.Agent is null || (reading.Machines is not null || !reading.Features.Contains("machines")) &&
-                     AgentSetupFlow.AddingEnds(reading.Agent, reading.Features);
+        : signInOnly && reading.Agent is not { Active: true, Placed: true } ||
+          reading.Agent is null || (reading.Machines is not null || !reading.Features.Contains("machines")) &&
+          AgentSetupFlow.AddingEnds(reading.Agent, reading.Features);
 
     // ---------------------------------------------------------------- the presses
 
@@ -646,13 +684,16 @@ public sealed class ManagerSetup
     /// one on its server, the install again after a failed install, or its sign-in. A refusal is the page's orange line.</summary>
     public async Task ChooseAsync(string provider, CancellationToken cancel = default)
     {
-        if (!Begin()) return;
+        // The sign-in takes a press only after this visit's read answered (Visit): never on the reading of an older visit.
+        if (signInOnly && !View.Answered || !Begin()) return;
         try
         {
             await turn.WaitAsync(cancel).ConfigureAwait(false);
             try
             {
                 if (model.Reading is not { } reading || !model.Cards(reading).Contains(provider)) return;
+                // The sign-in alone: a press on an agent that is not active on its server places nothing.
+                if (signInOnly && reading.Agent is not { Active: true, Placed: true }) return;
                 if (firstSetup && reading.Agent?.Placed == false)
                 {
                     Mark = Mark with { Provider = provider };

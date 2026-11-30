@@ -46,6 +46,7 @@ export FZ_AZURE_TENANT=<the tenantId that `az account list --all` gives for the 
 app/windows/vm/cloud/cloud.sh 1 start              # start lane 1's machine; wait for SSH and builder's desktop; read back that no crash report leaves it
 app/windows/vm/cloud/cloud.sh 1 build              # from your worktree: send its app/ sources, then the x64 build, signed with the machine's test key
 app/windows/vm/cloud/cloud.sh 1 test               # send the sources again, then Founderizer.Windows.Tests
+app/windows/vm/cloud/cloud.sh 1 test --tester      # Core.Tests and Windows.Tests with -p:FounderizerTester=true: the tester code's tests
 app/windows/vm/cloud/cloud.sh 1 build --proofs     # the proofs' build into C:\fz\out\x64-proofs
 app/windows/vm/cloud/cloud.sh 1 desktop 'Start-Process explorer.exe -ArgumentList C:\fz\out\x64-proofs\Founderizer.App.exe'
 app/windows/vm/cloud/cloud.sh 1 picture /tmp/window.png

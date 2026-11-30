@@ -43,6 +43,19 @@ final class ShareModel {
     private(set) var taking = true
 
     private(set) var sending = false
+    /// The send that runs now (`send(to:keeping:)`): Close and Cancel stop it while its files go up (`cancel`).
+    @ObservationIgnored private var sendTask: Task<Void, Never>?
+    /// The message's own request is on its way (`transmit`), 15 s at most: Close then waits for its answer
+    /// (`closesAtAnswer`), and the sheet holds a swipe (`ShareViewController` observes it).
+    private(set) var messageGoes = false
+    /// He closed the sheet while the message went: the sheet ends with the hub's confirmation.
+    @ObservationIgnored private var closesAtAnswer = false
+    /// The sheet's request ended, once: by the hub's answer (`finish`) or by his Close (`leave`).
+    @ObservationIgnored private var ended = false
+    /// The time to send of the last send (`SendTime`), which it gives back when it ends.
+    @ObservationIgnored private var sendTime: SendTime?
+    /// The extension holds time to send now, for a check.
+    var holdsSendTime: Bool { sendTime?.holds == true }
     /// The hub confirmed the message and the sheet closes: nothing more goes from it.
     private(set) var finished = false
 
@@ -96,8 +109,30 @@ final class ShareModel {
         }
     }
 
-    /// The owner closed the sheet: nothing goes.
-    func cancel() { leave() }
+    /// **The owner closed the sheet.** While the files go up, the send stops at once and nothing more goes: Close and
+    /// Cancel stood disabled while it went, and a file has minutes on a slow link (`MessageAttachment.fileWhole`).
+    /// **While the message itself goes, the sheet waits for the hub's answer** (15 s at most, a write's limit) (the
+    /// readers of 26 November 2026): a stop then said nothing while the hub could have the message already, so he
+    /// shared it again and the agent got two. The hub's confirmation ends the sheet; with no confirmation the sheet
+    /// stays, with its line "did not confirm", and his next Close ends it. A swipe is a Close
+    /// (`ShareViewController`), and the sheet holds a swipe while the message goes, so it never goes with no line.
+    func cancel() {
+        if messageGoes {
+            closesAtAnswer = true
+            return
+        }
+        sendTask?.cancel()
+        for file in files { file.forget() }     // its copies in tmp/share: nothing else removes them
+        end(finishing: false)
+    }
+
+    /// The sheet's request ends **once**: with the hub's answer (`finish`), or with his Close (`leave`). A Close after
+    /// the hub's answer, or an answer after his Close, ends nothing more.
+    private func end(finishing: Bool) {
+        guard !ended else { return }
+        ended = true
+        if finishing { finish() } else { leave() }
+    }
 
     // MARK: The agents
 
@@ -228,7 +263,23 @@ final class ShareModel {
         keyHold = nil
         sending = true
         sendNote = nil
-        defer { sending = false }
+        let time = SendTime(reason: "Founderizer sends a message")
+        sendTime = time
+        defer {
+            sending = false
+            sendTask = nil
+            time.end()
+        }
+        let work = Task { await transmit(to: agent, words: words) }
+        sendTask = work
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        // He closed the sheet while the message went, and the hub did not confirm it: the sheet stays with its line
+        // "did not confirm", and his next Close ends it.
+        if closesAtAnswer, !finished { closesAtAnswer = false }
+    }
+
+    /// The send itself (`send(to:keeping:)`): the hub's generation, each file up, then the message.
+    private func transmit(to agent: String, words: String) async {
         var messageWent = false
         do {
             let key = try await phoneKey()
@@ -266,13 +317,17 @@ final class ShareModel {
                 pendingAgent = agent
             }
             guard let request = pending else { return }
+            // a Close that came while the last file went up stops the send here: the message never goes
+            try Task.checkCancellation()
             messageWent = true
+            messageGoes = true
+            defer { messageGoes = false }
             _ = try await client.send(request, key: key)
             pending = nil
             pendingAgent = nil
             for file in files { file.forget() }
             finished = true
-            finish()
+            end(finishing: true)
         } catch {
             if case MobileError.refusal(let refusal, _) = error, refusal.status == 422 {
                 // The hub does not say which words are a login: the words go from this phone, as the app's do.
@@ -321,7 +376,9 @@ struct ShareFile: Identifiable, Sendable {
     /// What the hub called it, once it went up.
     var attachmentID: Int?
 
-    func bytes() throws -> Data { try Data(contentsOf: place, options: [.mappedIfSafe]) }
+    /// Read whole, never mapped (the readers of 26 November 2026): a mapped file of a phone that locks during the send
+    /// ended the extension at its next page (a file has at most 25 MiB, which the extension holds).
+    func bytes() throws -> Data { try Data(contentsOf: place) }
 
     func forget() { try? FileManager.default.removeItem(at: place) }
 
@@ -445,9 +502,43 @@ enum SharedItem {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("share", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let place = folder.appendingPathComponent(id.uuidString.lowercased())
-        try data.write(to: place, options: [.atomic, .completeFileProtection])
+        // readable while the phone is locked after its first unlock: a send that goes on behind the lock reads its next
+        // file (the copy goes when the send ends, `forget`)
+        try data.write(to: place, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         let thumbnail = mime.hasPrefix("image/") ? MessageAttachment.thumbnail(data, maxPixels: 160) : nil
         return ShareFile(id: id, name: MessageAttachment.safeName(name, mime: mime), mime: mime, size: data.count,
                          thumbnail: thumbnail, place: place)
+    }
+}
+
+/// **Time to send while the share sheet is behind another app** (`ProcessInfo.performExpiringActivity`; the readers of
+/// 26 November 2026): the extension asks iOS for it at each send and gives it back when the send ends, or when iOS
+/// takes it back. Without it, iOS could stop the extension in the middle of a file's upload as soon as he left it.
+final class SendTime: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var held = false
+    private var given = false
+
+    init(reason: String) {
+        ProcessInfo.processInfo.performExpiringActivity(withReason: reason) { [self] expired in
+            // iOS takes the time back (or gives none): the wait below ends, and the send goes on while iOS lets it
+            if expired { return end() }
+            lock.withLock { held = true }
+            done.wait()
+            lock.withLock { held = false }
+        }
+    }
+
+    /// iOS gives time to send now.
+    var holds: Bool { lock.withLock { held } }
+
+    /// The send ended: the time goes back to iOS. A second call does nothing.
+    func end() {
+        let first = lock.withLock { () -> Bool in
+            defer { given = true }
+            return !given
+        }
+        if first { done.signal() }
     }
 }
