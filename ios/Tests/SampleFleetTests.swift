@@ -3113,6 +3113,7 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
     private var readsToFail = 0
     private var commandRoutes: [String] = []
     private var sentWords: [String] = []
+    private var badRows: Set<Int> = []
 
     init() { super.init(label: "founderizer.check.answer-hub") }
 
@@ -3163,6 +3164,12 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
     var words: [String] { lock.withLock { sentWords } }
     /// Another hand answers the item: the Mac, the owner tools, the manager.
     func answerElsewhere(_ item: Int) { lock.withLock { elsewhere.append(item) } }
+    /// The items whose row the compact read sends with a field of a wrong type, in its open or its answered list: the
+    /// phone's reading leaves them out (`SoftList`).
+    var breaks: Set<Int> {
+        get { lock.withLock { badRows } }
+        set { lock.withLock { badRows = newValue } }
+    }
 
     override func answer(_ request: Request, on connection: NWConnection) {
         let route = "\(request.method) \(request.path)"
@@ -3251,8 +3258,8 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
     /// The hub's compact read: the requests open in it, and answered the ones whose answer it took or another hand
     /// gave.
     private func fleet() -> String {
-        let (database, answered, words, manager) = lock.withLock {
-            (generation, Set(took.map(\.item) + elsewhere), wordsOnEight, managerListed)
+        let (database, answered, words, manager, bad) = lock.withLock {
+            (generation, Set(took.map(\.item) + elsewhere), wordsOnEight, managerListed, badRows)
         }
         func card(_ id: Int) -> [String: Any] {
             let options = id == 7 ? ["Refund it", "Offer a 20% voucher", "Say no, politely"]
@@ -3272,7 +3279,13 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
              "answer": answered.contains(9) ? "Answered" : NSNull(),
              "answered": answered.contains(9) ? 1_800_000_100 : NSNull()]
         }
-        let open = [7, 8].filter { !answered.contains($0) }.map(card) + (answered.contains(9) ? [] : [keyCard()])
+        func sent(_ row: [String: Any]) -> [String: Any] {
+            guard let id = row["id"] as? Int, bad.contains(id) else { return row }
+            var row = row
+            row["raised"] = "soon"
+            return row
+        }
+        let open = ([7, 8].filter { !answered.contains($0) }.map(card) + (answered.contains(9) ? [] : [keyCard()])).map(sent)
         return Self.json([
             "schema_version": 1, "db": database, "time": 1_800_000_000,
             "ui_features": ["mobile", "need_options", "need_clarify", "task_controls", "secret_clarify_phone"]
@@ -3280,7 +3293,7 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
             "agents": manager ? [["name": "manager", "role": "manager", "runtime": "claude", "open_tasks": 0,
                                   "usage": []] as [String: Any]] : [],
             "needs": open,
-            "answered_needs": [7, 8].filter(answered.contains).map(card) + (answered.contains(9) ? [keyCard()] : []),
+            "answered_needs": ([7, 8].filter(answered.contains).map(card) + (answered.contains(9) ? [keyCard()] : [])).map(sent),
             "tasks": [], "recent": [], "holds": [], "outcomes": [],
         ] as [String: Any])
     }
@@ -3369,7 +3382,11 @@ extension SampleFleetTests {
     /// end of card 7's send no longer lists 7 as open, so the answer does not go again before the next read confirms
     /// it. The bugs that this stops: an answer whose receipt was lost, or one that the Mac or a notification
     /// overtook, stayed in the Outbox, and every later answer waited behind it under "Sending…"; an answer whose item
-    /// closed went again by itself.
+    /// closed went again by itself. **With a reading that leaves out a row that does not decode** (`SoftList`): card 7's
+    /// read leaves key card 9 out and still ends the request, because it shows 7 answered; card 8's first read after its
+    /// cut leaves 8 itself out, shows it in neither list, and keeps the request. The bugs that this stops: such a reading
+    /// cleared his answer to the item that it left out as one that another hand gave, and he lost it with no word; or it
+    /// kept every answer, also one whose item it shows answered, and every later write waited behind the bad row.
     @MainActor @Test("a read finds an answer whose receipt was lost, and clears one that another hand overtook",
                      .timeLimit(.minutes(1)))
     func aReadFindsAnAnswerWhoseReceiptWasLost() async throws {
@@ -3379,10 +3396,13 @@ extension SampleFleetTests {
             // (the read at the end of the send comes while it still holds `sending`: the next read is the one)
             try await Self.until { !hub.tries.isEmpty && !store.sending }
             try #require(store.pending?.needID == 7 && store.pending?.refusal == nil, "the cut answer is not kept")
+            hub.breaks = [9]
             await store.refresh()
+            try #require(store.snapshot?.leavesNeedsOut == true && store.readError == nil)
             #expect(store.pending == nil, "the answer whose receipt was lost stays in the Outbox")
             #expect(hub.tries == ["/ui/needs/7"] && hub.taken == [7])
             #expect(!store.openNeeds.contains { $0.id == 7 })
+            hub.breaks = []
 
             // (the read at the end of card 8's send fails, so nothing goes again before another hand answers it)
             hub.mode = .cutsBefore
@@ -3390,6 +3410,12 @@ extension SampleFleetTests {
             store.press(needID: 8, choice: 0)
             try await Self.until { hub.tries.count == 2 && !store.sending }
             try #require(store.pending?.needID == 8 && store.pending?.refusal == nil, "the cut answer is not kept")
+            // card 8's row does not decode: the reading shows 8 in neither list, and the request stays
+            hub.breaks = [8]
+            await store.refresh()
+            try #require(store.snapshot?.leavesNeedsOut == true && store.readError == nil)
+            #expect(store.pending?.needID == 8, "the answer of the item that the reading left out left the Outbox")
+            hub.breaks = []
             hub.answerElsewhere(8)
             hub.mode = .takes
             await store.refresh()

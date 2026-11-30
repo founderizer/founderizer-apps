@@ -88,6 +88,8 @@ public struct OlderRowsBlock: Decodable, Sendable {
     public let list: String
     public let from: Int
     public let mark: String
+    /// Strict, not `SoftList`: a block holds only answered items (`decode`), so a block that does not decode hides answered
+    /// history and never a question, and a soft read would hide a row inside a block that this Mac keeps.
     public let needs: [OwnerNeed]?
     public let reports: [ManagerReport]?
     public let messages: [OwnerMessage]?

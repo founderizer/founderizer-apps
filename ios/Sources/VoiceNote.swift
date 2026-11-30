@@ -209,4 +209,9 @@ extension MobileStore: VoiceComposer {
     }
 
     func takes(_ target: VoiceTarget) -> Bool { target.isOpen(in: self) }
+
+    func mayBeLeftOut(_ target: VoiceTarget) -> Bool {
+        guard case .answer(let need) = target, let read = snapshot, read.leavesNeedsOut else { return false }
+        return !read.needs.contains { $0.id == need } && read.answered_needs?.contains { $0.id == need } != true
+    }
 }

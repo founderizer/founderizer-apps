@@ -380,10 +380,15 @@ struct SecretEntryView: View {
         var login = Self.blank(preset)
         if let key = preset.key { login.password = key }
         _ownLogin = State(initialValue: login)
-        // The words of requests of this hub that are no longer open go: nothing shows them again.
+        // The words of requests of this hub that are no longer open go: nothing shows them again. While the reading left
+        // out an item that does not decode, a request that it does not show at all keeps them: it can be that one
+        // (`leavesNeedsOut`).
         let open = Set((store.state?.needs ?? []).filter(\.isOpen).map { Self.draftKey(hub: store.hub, database: store.state?.db, need: $0.id) })
-        let here = "\(store.hub.absoluteString) \(store.state?.db ?? "") "
-        Self.clarifyDrafts = Self.clarifyDrafts.filter { !$0.key.hasPrefix(here) || open.contains($0.key) }
+        let shown = Set((store.state?.needs ?? []).map { Self.draftKey(hub: store.hub, database: store.state?.db, need: $0.id) })
+        let here = "\(store.hub.absoluteString) \(store.state?.db ?? "") ", leftOut = store.state?.leavesNeedsOut == true
+        Self.clarifyDrafts = Self.clarifyDrafts.filter {
+            !$0.key.hasPrefix(here) || open.contains($0.key) || leftOut && !shown.contains($0.key)
+        }
         let words = preset.need.flatMap { Self.clarifyDrafts[Self.draftKey(hub: store.hub, database: store.state?.db, need: $0)] } ?? ""
         _ownDraft = State(initialValue: SecretFormDraft(access: preset.give, proposed: Set(preset.give.keys),
                                                         secretNote: NeedSecret.oneLine(preset.note, most: NeedSecret.noteMost),

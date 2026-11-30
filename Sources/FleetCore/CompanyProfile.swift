@@ -8,9 +8,14 @@ import ImageIO
 /// (FleetOwnerAPI), the one rule of the owner's Mac; this file holds the page, the name's field and the route.
 public enum CompanyProfile {
     public static let feature = "company"
+    /// The hub's feature for the logo's large picture (owner API 1.398, decision D149): its `POST /ui/company` takes
+    /// `png128`, which a hub of before refuses as an unknown field. The name of `CompanyLogo.feature` (FleetOwnerAPI,
+    /// which FleetCore does not import).
+    public static let largeFeature = "company_large"
     /// The longest name that the hub keeps, in Unicode code points (`teams_links`' rule of a name).
     public static let nameMost = 60
     /// The most bytes and pixels of a logo that a member's app shows (decision D87 f): the owner's app shows no other.
+    /// These are the small picture's: the owner's app never shows the large one.
     public static let logoMost = 12_288
     public static let logoSideMost = 128
 
@@ -194,10 +199,24 @@ public final class CompanyProfileClient: Sendable {
         try await send(["name": name], hub: hub, database: database, client: client)
     }
 
-    /// The logo's PNG, which `CompanyLogo` made, or nil to remove the logo. The name stays as it is.
-    public func save(png: Data?, hub: URL, database: String, client: String) async throws -> CompanyReceipt {
-        try await send(["png": png.map { $0.base64EncodedString() as Any } ?? NSNull()], hub: hub, database: database,
+    /// The logo's PNG, which `CompanyLogo` made, or nil to remove the logo; and its large PNG, which goes as
+    /// `logoFields` says, by the hub's `features` of this send. The name stays as it is.
+    public func save(png: Data?, png128: Data? = nil, features: [String] = [], hub: URL, database: String,
+                     client: String) async throws -> CompanyReceipt {
+        try await send(Self.logoFields(png: png, png128: png128, features: features), hub: hub, database: database,
                        client: client)
+    }
+
+    /// **The fields of a write of the logo**: `png`, the small picture or null to remove the logo, and `png128`, the
+    /// large picture (owner API 1.398), only beside a small picture and only to a hub whose features of this send name
+    /// `CompanyProfile.largeFeature`: a hub of before refuses the unknown field, and the hub refuses `png128` null (a
+    /// removal takes both pictures away). The receipt does not change: a 200 means that the hub kept each picture that
+    /// went.
+    public static func logoFields(png: Data?, png128: Data?, features: [String]) -> [String: Any] {
+        guard let png else { return ["png": NSNull()] }
+        var fields: [String: Any] = ["png": png.base64EncodedString()]
+        if let png128, features.contains(CompanyProfile.largeFeature) { fields["png128"] = png128.base64EncodedString() }
+        return fields
     }
 
     private func send(_ fields: [String: Any], hub: URL, database: String, client: String) async throws -> CompanyReceipt {

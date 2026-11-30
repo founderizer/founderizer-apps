@@ -47,6 +47,34 @@ private func receiptRow(_ request: PendingRequest) -> [String: Any] {
     #expect(stateless.mark(holds: []).words == "" && !stateless.mark(holds: []).inWork)
 }
 
+/// 29 November 2026: one Needs-you item with one field of a wrong type made the whole state throw, and the Mac app and
+/// the iPhone app showed no state at all. That item is left out wherever it stands (first, between, last, or a row that
+/// is not an object), the other items read in their order, and so does the rest of the state. The reading counts what
+/// it left out (`leavesNeedsOut`), because then an item that it does not show is no proof that the item is gone. Two
+/// items with one id, and a `needs` that is not there or is not a list, still refuse the reading. The time limit: a bad
+/// row that does not move the decode on would hang the batch.
+@Test(.timeLimit(.minutes(1))) func aNeedsYouItemThatDoesNotReadIsLeftOutAndTheStateStillReads() throws {
+    func item(_ id: Int, raised: Any = 990.0) -> [String: Any] {
+        ["id": id, "title": "Example question", "why": "Example reason", "todo": "Example step", "raised": raised,
+         "by": "worker", "answer": NSNull(), "answered": NSNull()]
+    }
+    let object = try JSONSerialization.jsonObject(with: stateData()) as! [String: Any]
+    func reading(_ needs: Any?) throws -> HubState {
+        var fields = object
+        if let needs { fields["needs"] = needs } else { fields.removeValue(forKey: "needs") }
+        return try HubState.decode(JSONSerialization.data(withJSONObject: fields))
+    }
+    let rows: [Any] = [item(3, raised: "soon"), item(4), item(5, raised: "soon"), "text", NSNull(), item(6),
+                       item(7, raised: "soon")]
+    let state = try reading(rows)
+    #expect(state.needs.map(\.id) == [4, 6] && state.leavesNeedsOut)
+    #expect(state.tasks.map(\.id) == [1] && state.reports.map(\.text) == ["Actual report field"])
+    #expect(try !reading([item(4), item(6)]).leavesNeedsOut)
+    #expect(throws: (any Error).self) { try reading([item(4), item(5, raised: "soon"), item(4)]) }
+    #expect(throws: (any Error).self) { try reading(nil) }
+    #expect(throws: (any Error).self) { try reading("text") }
+}
+
 @Test func resultIsNotAcceptedJustBecauseItIsCompleted() throws {
     let state = try HubState.decode(stateData())
     #expect(state.tasks[0].state == "completed")

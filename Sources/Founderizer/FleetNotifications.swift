@@ -65,7 +65,14 @@ final class FleetNotifications: NSObject, UNUserNotificationCenterDelegate {
         NSApplication.shared.dockTile.badgeLabel = open.isEmpty ? nil : String(open.count)
         guard let center else { return }
         let delivered = await center.deliveredNotifications()
-        let answered = delivered.map(\.request.identifier).filter { $0.hasPrefix(context + "/") && !open.contains($0) }
+        // While the reading left out an item that does not decode (`leavesNeedsOut`), the notification of an item that it
+        // does not show at all stays: it can be that item, and then it is the only sign of the question. An item that
+        // it shows answered, and a warning, go as before.
+        let shown = Set(state.needs.map { "\(context)/\($0.id)" })
+        let answered = delivered.map(\.request.identifier).filter {
+            $0.hasPrefix(context + "/") && !open.contains($0)
+                && (!state.leavesNeedsOut || shown.contains($0) || $0.hasPrefix(context + "/warning/"))
+        }
         center.removeDeliveredNotifications(withIdentifiers: answered)
         guard enabled else { return }
         for id in new {

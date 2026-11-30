@@ -39,10 +39,14 @@ extension EnvironmentValues {
 extension FleetStore {
     /// **The form of a key request in the job level of the detail card**, by the request (`SecretValueKept`): `fleetModal`
     /// builds that card two times, as it is and in a scroll, and both builds draw from this one. It goes when the card
-    /// closes or shows another level (`detail`), and when the request is open no more.
+    /// closes or shows another level (`detail`), and when the request is open no more. While the reading left out an
+    /// item that does not decode, a request that it does not show at all keeps its form: it can be that one
+    /// (`leavesNeedsOut`).
     func keptKeyForm(for need: Int) -> SecretValueKept {
-        let open = Set(openNeeds.map(\.id))
-        if detailKeyForms.keys.contains(where: { !open.contains($0) }) { detailKeyForms = detailKeyForms.filter { open.contains($0.key) } }
+        let open = Set(openNeeds.map(\.id)), shown = Set((state?.needs ?? []).map(\.id))
+        let leftOut = state?.leavesNeedsOut == true
+        func stays(_ id: Int) -> Bool { open.contains(id) || leftOut && !shown.contains(id) }
+        if detailKeyForms.keys.contains(where: { !stays($0) }) { detailKeyForms = detailKeyForms.filter { stays($0.key) } }
         if let kept = detailKeyForms[need] { return kept }
         let kept = SecretValueKept()
         detailKeyForms[need] = kept

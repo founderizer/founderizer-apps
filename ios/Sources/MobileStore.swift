@@ -1110,9 +1110,12 @@ final class MobileStore {
         if (snapshot?.db ?? keptDatabase) != answer.snapshot.db { forgetGeneration(keepSnapshot: true) }
         snapshot = answer.snapshot
         // The words about a key request that is no longer open go: nothing shows them again. So do the words of his
-        // message under a card that closed.
-        let open = Set(answer.snapshot.needs.map(\.id))
-        if clarifyDrafts.keys.contains(where: { !open.contains($0) }) { clarifyDrafts = clarifyDrafts.filter { open.contains($0.key) } }
+        // message under a card that closed. While the reading left out an item that does not decode, a card that it shows
+        // in neither list keeps them: it can be that card (`leavesNeedsOut`).
+        let open = Set(answer.snapshot.needs.map(\.id)), leftOut = answer.snapshot.leavesNeedsOut
+        let shown = open.union((answer.snapshot.answered_needs ?? []).map(\.id))
+        func stays(_ id: Int) -> Bool { open.contains(id) || leftOut && !shown.contains(id) }
+        if clarifyDrafts.keys.contains(where: { !stays($0) }) { clarifyDrafts = clarifyDrafts.filter { stays($0.key) } }
         // **The drafts of an answer belong to their generation**: at the first read of another one they go, from memory
         // and from the disk, or item 7's words of the old generation stood in the new item 7's box, and a plain Send
         // sent them there. Not by `forgetGeneration`, which also runs when he leaves the sample fleet, whose end gives
@@ -1127,8 +1130,8 @@ final class MobileStore {
             UserDefaults.standard.set(place, forKey: "answerDraftsPlace")
         }
         // So do the drafts of an answer to a request that is no longer open, from memory and from the disk.
-        if answers.keys.contains(where: { !open.contains(Int($0) ?? -1) }) {
-            answers = answers.filter { open.contains(Int($0.key) ?? -1) }
+        if answers.keys.contains(where: { Int($0).map(stays) != true }) {
+            answers = answers.filter { Int($0.key).map(stays) == true }
             keepAnswerDrafts()
         }
         // **A request of another hub or generation leaves at the first read of this one** (F10, A2): it can never go
@@ -1144,9 +1147,10 @@ final class MobileStore {
         // A refused answer, or a refused message under a card, whose item is no longer open leaves: no card shows its
         // line and its Discard any more (F10, A1). **Also in the read that the refused send makes as it ends**, while
         // `sending` still holds: no other send carries a request then. Later reads of an unchanged fleet answer 304
-        // and come not here, so the request stood in Settings as "Refused" until the next write.
+        // and come not here, so the request stood in Settings as "Refused" until the next write. Not for an item that
+        // the reading left out (`stays`): its words would go with it, and the next write clears it all the same.
         if let refused = pending, refused.refusal != nil, let item = refused.needID ?? refused.talkNeed,
-           refused.hub == hub, refused.database == answer.snapshot.db, !open.contains(item) {
+           refused.hub == hub, refused.database == answer.snapshot.db, !stays(item) {
             clear(refused: refused)
         }
         // The receipt's talk of a card goes once the reading has as many lines, or the card is no longer open: an item
@@ -1387,9 +1391,13 @@ final class MobileStore {
     /// is still open keeps its "Not sent" with Try again. An answer of his older than the chat's page or than the
     /// reading's 50 answered items leaves as one that another hand gave: the hub has the item answered all the same.
     /// A chat that does not read leaves the request for the next read, and the read itself counts as one that worked.
+    /// A reading that left out an item that does not decode, and that shows this item in neither list, decides nothing
+    /// (`leavesNeedsOut`): the item can be the one left out, still open, and the request keeps its "Not sent" with Try
+    /// again. An item that it shows answered is known, and its answer ends as before.
     private func confirmAnswer(_ request: PendingRequest, to needID: Int, hub requested: URL, database: String) async {
         guard let reading = snapshot, reading.db == database, !reading.needs.contains(where: { $0.id == needID })
         else { return }
+        if reading.leavesNeedsOut, reading.answered_needs?.contains(where: { $0.id == needID }) != true { return }
         var found = false
         if let answered = reading.answered_needs?.first(where: { $0.id == needID }) {
             guard let page = try? await client.chat(at: requested, key: key, database: database, agent: answered.by,

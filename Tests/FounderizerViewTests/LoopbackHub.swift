@@ -151,9 +151,11 @@ final class LoopbackHub: @unchecked Sendable {
 
     /// The answer of the next `POST /ui/restore` but those given already, and the reading that `GET /ui/state` gives
     /// from the moment of that answer on: a restore that lands while its send goes up. The `failing` reads of
-    /// `GET /ui/state` right after that answer get a 503: a hub that just started and does not answer a read yet.
-    func give(restore status: Int, body: Data, thenState state: Data, failing: Int = 0) {
-        lock.withLock { restores.append((status, body, state, failing, [:])) }
+    /// `GET /ui/state` right after that answer get a 503: a hub that just started and does not answer a read yet. The
+    /// answer has these header fields (a busy hub's Retry-After).
+    func give(restore status: Int, body: Data, thenState state: Data, failing: Int = 0,
+              fields: [String: String] = [:]) {
+        lock.withLock { restores.append((status, body, state, failing, fields)) }
         answerRestores()
     }
 

@@ -175,7 +175,8 @@ struct SavedTextRow: View {
 }
 
 /// **The row Logo** (D88): the logo's tile while there is a logo (`LogoTile`), Choose…, which opens the Mac's file
-/// panel for one picture, and the trash, which removes the logo at once. The picture goes as `picked` makes it.
+/// panel for one picture, and the trash, which removes the logo at once. The picture goes as `picked` makes it: the
+/// small one, which the tile shows, and the large one beside it to a hub that takes it (owner API 1.398).
 ///
 /// **The tile shows the hub's truth**: the hub keeps only a picture's own chunks, so the row never shows the bytes that
 /// went. While a save is on its way, after one that failed, and after one that the hub took until the read that follows
@@ -190,11 +191,12 @@ struct CompanyLogoRow: View {
     let writes: CompanyWrites
     let reloaded: (CompanyPage) -> Void
 
-    /// His choice, until a reading of the hub shows it: a picture, or no logo.
+    /// His choice, until a reading of the hub shows it: a picture (both of its sizes), or no logo.
     private enum Choice: Equatable {
-        case picture(Data)
+        case picture(CompanyLogo.Pair)
         case removed
-        var png: Data? { if case .picture(let png) = self { png } else { nil } }
+        var png: Data? { if case .picture(let pair) = self { pair.small } else { nil } }
+        var png128: Data? { if case .picture(let pair) = self { pair.large } else { nil } }
     }
 
     /// The `logo` of the receipt of his last write that the hub took, until a reading has it.
@@ -214,12 +216,15 @@ struct CompanyLogoRow: View {
         return panel.runModal() == .OK ? panel.url : nil
     }
     /// The logo of the file that he picked, made away from the main thread (`picked`); a test puts a gate before it.
-    static var make: @Sendable (URL) throws -> Data = { try picked($0) }
+    static var make: @Sendable (URL) throws -> CompanyLogo.Pair = { try picked($0) }
 
     /// **The logo of a picture file**, as `CompanyLogo` makes it, always drawn again (`remake`): a PNG of 64 x 64 pixels
-    /// in sRGB with no colour profile, so that no profile's name or text leaves the owner's Mac (decision D115).
-    nonisolated static func picked(_ file: URL) throws -> Data {
-        try CompanyLogo.png(from: file, remake: true)
+    /// and one of 128 x 128, each scaled from the file, in sRGB with no colour profile, so that no profile's name or text
+    /// leaves the owner's Mac (decisions D115 and D149). Both, whatever the hub: each send gives the hub's features of
+    /// that moment to the client, which sends the large one only to a hub that takes it (`logoFields`), so Try again
+    /// after a change of the hub's release sends what that hub takes.
+    nonisolated static func picked(_ file: URL) throws -> CompanyLogo.Pair {
+        try CompanyLogo.pngs(from: file, remake: true, large: true)
     }
 
     private var canWrite: Bool { store.writesNow && store.state?.db != nil }
@@ -261,7 +266,7 @@ struct CompanyLogoRow: View {
             let made = await Task.detached(priority: .userInitiated) { try make(url) }.result
             busy = false
             switch made {
-            case .success(let png): send(.picture(png))
+            case .success(let pair): send(.picture(pair))
             case .failure:
                 // a new choice of his that did not open takes the place of an earlier one that did not save
                 choice = nil
@@ -281,14 +286,17 @@ struct CompanyLogoRow: View {
             saving = .failed(String(l10n: "This reading of your fleet is old. Refresh it before you send."))
             return
         }
-        let hub = store.hub, client = store.installation
+        // the hub's features of this send (a state that the hub gave within `FleetStore.writesWithin`): Try again reads
+        // them again, so a hub that took or lost `company_large` meanwhile gets what it takes now
+        let hub = store.hub, client = store.installation, features = store.state?.ui_features ?? []
         busy = true
         saving = .saving
         Task {
             let companies = CompanyProfileClient()
             writes.begin()
             do {
-                let receipt = try await companies.save(png: chosen.png, hub: hub, database: db, client: client)
+                let receipt = try await companies.save(png: chosen.png, png128: chosen.png128, features: features, hub: hub,
+                                                       database: db, client: client)
                 writes.end()
                 awaited = Awaited(logo: receipt.logo)
                 let mark = writes.mark

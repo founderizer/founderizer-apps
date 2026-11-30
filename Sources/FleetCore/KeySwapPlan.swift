@@ -584,6 +584,15 @@ public enum KeySwapRemote {
     /// configuration was never written. Root's `--egress off` keeps that file, so a gate that root took away stays away
     /// (the validator's R3-S4), and a gate that is on needs no step.
     public static let gate = "test -e /etc/founderizer-egress/egress.json || python3 -I \(program) configure --egress on"
+
+    /// The vault program's source (`vault.py configure --source`; the keyed configuration ref, Door's decision of 28
+    /// November 2026), after a keys step that reached the server: `local` on the hub's own machine, which this Mac
+    /// reaches only by `hubTarget` (its own record of the hub's machine, which it checks), else `keyed`. A fixed
+    /// command: the step takes each value from the machine's own files and writes nothing when the form is there, so a
+    /// second round changes nothing, and a vault.py from before the step refuses the word and changes nothing either.
+    public static func source(local: Bool) -> String {
+        "python3 -I \(program) configure --source \(local ? "local" : "keyed")"
+    }
 }
 
 /// **What one root step answered**: the checksum of the installed program when the step printed it, and the step's

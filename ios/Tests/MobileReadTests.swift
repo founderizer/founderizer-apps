@@ -331,6 +331,24 @@ struct MobileReadTests {
         #expect(need.id == 3 && need.answer == "Correos" && !need.isOpen)
         // A hub from before the field: the chats show the open requests only.
         #expect(try snapshot(agents: [agentFields()]).answered_needs == nil)
+        // An item with a field of a wrong type is left out, in each list, and the reading with its other items stays:
+        // before `SoftList`, that one item made the whole reading throw, and the phone showed no fleet.
+        let good: [String: Any] = ["id": 5, "by": "iris", "title": "Send the invoice?", "why": "", "todo": "",
+                                   "raised": 30.0]
+        var badOpen = good
+        badOpen["id"] = 6
+        badOpen["raised"] = "soon"
+        var badAnswered = answered
+        badAnswered["id"] = 4
+        badAnswered["answered"] = "later"
+        let soft = try snapshot(agents: [agentFields()], ["needs": [badOpen, good],
+                                                          "answered_needs": [answered, badAnswered]])
+        #expect(soft.needs.map(\.id) == [5] && soft.answered_needs?.map(\.id) == [3] && soft.leavesNeedsOut)
+        // the reading says what it left out, also when only its answered list did; a whole reading says nothing
+        let answeredOnly = try snapshot(agents: [agentFields()], ["needs": [good],
+                                                                  "answered_needs": [answered, badAnswered]])
+        #expect(answeredOnly.$needs == 0 && answeredOnly.$answered_needs == 1 && answeredOnly.leavesNeedsOut)
+        #expect(!read.leavesNeedsOut)
         // Two items with one number are no answer of the hub's.
         #expect(throws: MobileError.self) {
             try snapshot(agents: [agentFields()], ["answered_needs": [answered, answered]])

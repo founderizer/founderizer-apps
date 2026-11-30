@@ -27,12 +27,16 @@ struct MobileSnapshot: Decodable, Sendable {
     /// The hub's own feature names, the same list that `/ui/state` gives, so the phone never reads that snapshot.
     let ui_features: [String]?
     let agents: [MobileAgent]
-    /// The open items, in full: they are short and they are the point of the app.
-    let needs: [OwnerNeed]
+    /// The open items, in full: they are short and they are the point of the app. An item that does not decode is left
+    /// out with a log line, and the rest of the reading stays, as on the Mac (`SoftList`, which says the risk).
+    @SoftList private(set) var needs: [OwnerNeed]
     /// **The newest answered items, at most 50, oldest first** (fix round 2, item 103): a chat folds the ones its agent
     /// raised to two lines where they stood, as the Mac's chat does. A hub from before them sends none, and a chat then
-    /// shows the open ones only.
-    let answered_needs: [OwnerNeed]?
+    /// shows the open ones only. An item that does not decode is left out, as in `needs`.
+    @SoftListIfPresent private(set) var answered_needs: [OwnerNeed]?
+    /// **This reading left out an item that does not decode**, open or answered: an item that it does not show can then be
+    /// that one, so no place takes such an item as answered or gone (`SoftList`, `HubState.leavesNeedsOut`).
+    var leavesNeedsOut: Bool { $needs > 0 || $answered_needs > 0 }
     /// The heads of the open tasks, and `recent` the heads of the last 20 that ended.
     let tasks: [MobileTaskHead]
     let recent: [MobileTaskHead]

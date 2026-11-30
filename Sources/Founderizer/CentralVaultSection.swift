@@ -584,10 +584,33 @@ final class CentralVaultModel {
         resigned.remove(step.server)
         let keys = await keySwapStep(row, KeySwapRemote.keys(step.keys, fleet: step.fleet), keys: step.keys, fleet: step.fleet,
                                      store: store, database: database, fleetID: fleet)
+        if keys != nil { await keySwapSource(row, database: database) }
         if step.gate, keys != nil { await keySwapGate(row, database: database) }
         guard let to = step.then, let keys, KeySwapPlan.switchMayFollow(keys, central: central) else { return }
         _ = await keySwapStep(row, KeySwapRemote.turn(to), keys: step.keys, fleet: step.fleet, store: store,
                               database: database, fleetID: fleet)
+    }
+
+    /// **The vault program's source** (`KeySwapRemote.source`), after a keys step that reached the server: `local` on
+    /// the hub's own machine, by `hubTarget` alone, and `keyed` on a joined server, by its own connection, which this
+    /// Mac's Tailscale names. Its answer keeps no record of the key swap's: a step that does not land leaves the vault
+    /// program and its key as they were, and a machine whose program keeps the git:// source holds the hub's last step
+    /// of the keyed
+    /// configuration ref, which the hub's own doctor reading names (Door's condition 3 of 28 November 2026).
+    private func keySwapSource(_ row: KeySwapServer, database: String) async {
+        let target: InstallTarget
+        do {
+            if row.hub {
+                target = try await hubTarget(row.name, database: database, record: reading?.hub?.reach)
+            } else {
+                target = try await self.target(row.name, database: database)
+                guard await MacNetwork.device(of: target.host) == row.name else { return }
+            }
+        } catch {
+            return
+        }
+        _ = try? await SSHRun.run(CentralVaultRemote.arguments(target: target, program: KeySwapRemote.source(local: row.hub)),
+                                  to: target, timeout: 600)
     }
 
     /// **The outgoing gate on the hub's own server** (`KeySwapStep.gate`), after a keys step that reached it: its own

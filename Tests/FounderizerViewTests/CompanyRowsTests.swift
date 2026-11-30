@@ -1,5 +1,6 @@
 import AppKit
 import FleetCore
+import FleetOwnerAPI
 import ImageIO
 import Testing
 import Vision
@@ -731,17 +732,22 @@ struct CompanyRowsTests {
 
     /// A picture that he chose goes once, as the logo that the row's own `make` makes of it, and while a picture is made
     /// Try again, Choose… and the trash are dimmed and do nothing: no two writes go out in no order. The making waits
-    /// for a gate that the test opens, so the three are pressed while the second picture is made. The bugs that it
-    /// catches: after a failed save he chooses another picture and presses Try again, Choose… or the trash while it is
-    /// made, and the old picture, a third one or a removal goes too, so the hub can end with the wrong logo beside
-    /// "Saved"; and a `make` that sends no logo of the picture.
+    /// for a gate that the test opens, so the three are pressed while the second picture is made. To a hub that takes
+    /// the large logo (`company_large`), each write, Try again's after the second one failed too, carries both pictures,
+    /// each drawn from the file (owner API 1.398). The bugs that it catches: after a failed save he chooses another
+    /// picture and presses Try again, Choose… or the trash while it is made, and the old picture, a third one or a
+    /// removal goes too, so the hub can end with the wrong logo beside "Saved"; a `make` that sends no logo of the
+    /// picture; and a large picture that does not go, that Try again leaves out, or that is drawn from the small one.
     @Test func aChosenPictureGoesOnceAndNothingElseGoesWhileItIsMade() async throws {
         struct Seen: Sendable {
-            let firstFailed: Bool, pressedWhileMade: Bool, started: Int, posts: Int, sent: [String?]
+            let firstFailed: Bool, pressedWhileMade: Bool, started: Int, posts: Int, retried: Bool, sent: [String?],
+                sent128: [String?]
         }
         let file = try Self.file(Self.picture(width: 200, height: 100))
         defer { try? FileManager.default.removeItem(at: file) }
-        let made = try CompanyLogoRow.picked(file)
+        // both pictures of the file, as the owner's Mac draws them, apart from the row's own `picked`
+        let made = try CompanyLogo.pngs(from: file, remake: true, large: true)
+        let large = try #require(made.large, "a large picture of the file")
         let making = Making()
         let (seen, screen) = try await ViewHost.onMainLoop(limit: 30) { () -> Seen in
             let held = Held("aChosenPictureGoesOnceAndNothingElseGoesWhileItIsMade")
@@ -758,9 +764,14 @@ struct CompanyRowsTests {
             let room = try Self.open(teams: true, company: ["name": "Example Labs"])
             defer { room.close() }
             let window = room.window, client = room.store.installation, company = room.company
+            // the hub takes the large logo: it names `company_large`, its own word
+            var state = (try JSONSerialization.jsonObject(with: Self.reading(db: room.db, teams: true))) as? [String: Any] ?? [:]
+            state["ui_features"] = [OwnerProfile.feature, CompanyProfile.feature, "company_large"]
+            room.hub.give(try JSONSerialization.data(withJSONObject: state))
             let writes = Counter()
             room.hub.answer("POST", "/ui/company") { request in
-                if writes.next() == 1 {
+                // the first two writes are refused: the first picture's, and the second picture's, which Try again sends again
+                if writes.next() <= 2 {
                     return (status: 409, body: Data(#"{"error": "Another write is on its way.", "code": "busy"}"#.utf8))
                 }
                 let body = (try? JSONSerialization.jsonObject(with: Data(request.body.utf8))) as? [String: Any]
@@ -792,21 +803,32 @@ struct CompanyRowsTests {
             choose()
             try Self.press("company-logo-remove", in: window)
             making.open()
-            // the write of the second picture, after its making ended, then the read after it: no write is on its way
+            // the write of the second picture, after its making ended, which the hub refuses too
             ViewHost.turn(5) {
                 making.finished >= 2 && room.requests("POST", "/ui/company").contains { $0.at > making.lastEnd }
+            }
+            // Try again, once the row has that refusal: his kept picture goes again; then the read after it
+            var retried = false
+            if let again = try ViewHost.middle(of: "Try again", in: window, seconds: 2) {
+                let pressed = Date()
+                ViewHost.atOnce(ViewHost.click(again, in: window))
+                retried = ViewHost.turn(5) { room.requests("POST", "/ui/company").contains { $0.at > pressed } }
             }
             let wrote = room.requests("POST", "/ui/company").last?.at ?? .distantFuture
             ViewHost.turn(5) { room.requests("GET", "/ui/company").contains { $0.at > wrote } }
             let posts = room.posts("/ui/company")
             return Seen(firstFailed: firstFailed, pressedWhileMade: pressedWhileMade, started: making.started,
-                        posts: posts.count, sent: posts.map { $0["png"] as? String })
+                        posts: posts.count, retried: retried, sent: posts.map { $0["png"] as? String },
+                        sent128: posts.map { $0["png128"] as? String })
         }
         #expect(seen.firstFailed, "the first write failed, with Try again")
         #expect(seen.pressedWhileMade, "Try again, Choose… and the trash were pressed while the second picture was made")
         #expect(seen.started == 2, "Choose… made no third picture")
-        #expect(seen.posts == 2, "one write for each picture, and none for Try again or the trash")
-        #expect(seen.sent.allSatisfy { $0 == made.base64EncodedString() }, "each the logo of the picture")
+        #expect(seen.retried, "Try again after the second refusal sends his kept picture again")
+        #expect(seen.posts == 3, "one write for each picture and one for Try again, and none while a picture was made")
+        #expect(seen.sent.allSatisfy { $0 == made.small.base64EncodedString() }, "each the logo of the picture")
+        #expect(seen.sent128.allSatisfy { $0 == large.base64EncodedString() },
+                "each with the large logo of the picture, Try again's too")
         #expect(screen.stayedHis)
     }
 
@@ -834,8 +856,9 @@ struct CompanyRowsTests {
     }
 
     /// A picked picture goes as the owner's Mac writes a logo: drawn again in sRGB with no colour profile, also when it is
-    /// a PNG of 64 x 64 already (decision D115). The bug that it catches: `remake` lost, so a ready PNG goes as it is, and
-    /// its profile, with the profile's own name and words, leaves the owner's Mac.
+    /// a PNG of 64 x 64 already (decision D115), and its large picture of 128 x 128 the same way (D149). The bug that it
+    /// catches: `remake` lost, so a ready PNG goes as it is, and its profile, with the profile's own name and words,
+    /// leaves the owner's Mac.
     @Test func aPickedPictureGoesInSRGBWithNoColourProfile() throws {
         let ready = try Self.picture(width: 64, height: 64, space: CGColorSpace.displayP3)
         try #require(Self.chunks(ready).contains("iCCP") && ready.count <= CompanyProfile.logoMost,
@@ -843,13 +866,18 @@ struct CompanyRowsTests {
         let file = try Self.file(ready)
         defer { try? FileManager.default.removeItem(at: file) }
         let made = try CompanyLogoRow.picked(file)
-        #expect(Self.chunks(made) == ["IHDR", "sRGB", "IDAT", "IEND"])
-        #expect(CompanyProfile.logoImage(made)?.width == 64)
+        #expect(Self.chunks(made.small) == ["IHDR", "sRGB", "IDAT", "IEND"])
+        #expect(CompanyProfile.logoImage(made.small)?.width == 64)
+        let large = try #require(made.large, "the large picture too")
+        #expect(Self.chunks(large) == ["IHDR", "sRGB", "IDAT", "IEND"])
+        #expect(CGImageSourceCreateWithData(large as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }?
+                    .width == 128)
     }
 
     /// The client sends the logo's PNG as standard base64 with its padding and no line end, and null to remove it,
-    /// each with no name. The bugs that it catches: bytes in the body that are no JSON (the app stops), base64 cut into
-    /// lines or in the URL alphabet, which the hub's strict read refuses, and a write of the logo that takes the name.
+    /// each with no name; and a write of the name carries no picture. The bugs that it catches: bytes in the body that
+    /// are no JSON (the app stops), base64 cut into lines or in the URL alphabet, which the hub's strict read refuses, a
+    /// write of the logo that takes the name, and a write of the name that takes the logo or its large picture.
     @Test func theClientSendsThePNGAsStandardBase64AndNullRemovesIt() async throws {
         let hub = try LoopbackHub(state: Self.reading(db: "g-1", teams: true))
         defer { hub.stop() }
@@ -860,8 +888,9 @@ struct CompanyRowsTests {
         let address = try #require(URL(string: hub.address))
         _ = try await CompanyProfileClient().save(png: bytes, hub: address, database: "g-1", client: "example-mac")
         _ = try await CompanyProfileClient().save(png: nil, hub: address, database: "g-1", client: "example-mac")
+        _ = try await CompanyProfileClient().save(name: "Example Labs", hub: address, database: "g-1", client: "example-mac")
         let raw = hub.requests.filter { $0.method == "POST" && $0.path == "/ui/company" }.map(\.body)
-        try #require(raw.count == 2)
+        try #require(raw.count == 3)
         let bodies = raw.map { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? [:] }
         let sent = bodies[0]["png"] as? String
         #expect(sent == bytes.base64EncodedString())
@@ -869,5 +898,7 @@ struct CompanyRowsTests {
         #expect(!raw[0].contains("\\n") && !raw[0].contains("\\r") && !raw[0].contains("\n"), "no line end")
         #expect(bodies[1]["png"] is NSNull, "null removes the logo")
         #expect(bodies[0]["name"] == nil && bodies[1]["name"] == nil, "and no name goes with it")
+        #expect(bodies[2]["name"] as? String == "Example Labs" && bodies[2]["png"] == nil && bodies[2]["png128"] == nil,
+                "the name alone carries neither picture")
     }
 }

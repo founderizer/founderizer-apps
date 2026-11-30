@@ -214,9 +214,15 @@ final class RestoreModel {
         do {
             // A hub that is busy writes nothing and says when to come back (`RestoreBusy`): the same send goes again
             // then, by itself, a few times, while this stays .sending; a change of hub cancels that wait as the upload.
+            // Before each send again, one read of the hub: a generation that moved meanwhile ends it (`Moved`), as the
+            // look of Send it again above does, and no copy goes up for the hub's 409.
             let id = sendID, client = store.installation, file = copy.file, named = database
             let sending = Task {
-                try await RestoreBusy.again {
+                try await RestoreBusy.again(before: {
+                    if let now = try? await HubClient().state(at: hub), !now.db.isEmpty, now.db != named {
+                        throw RestoreBusy.Moved(now: now)
+                    }
+                }) {
                     try await HubClient().restore(copy: file, hub: hub, database: named, client: client, requestID: id,
                                                   replace: asked)
                 }
@@ -229,6 +235,14 @@ final class RestoreModel {
             await waitForIt(store: store, hub: hub, before: database, restarts: answer.restarting)
         } catch where attempt != mine {
             return                  // the hub changed during the upload: this send is no longer this screen's
+        } catch let moved as RestoreBusy.Moved {
+            // The generation moved while the app waited to send a busy hub the copy again. After a send that may have
+            // landed, that is its landing, or the watch's to decide; else the hub moved on and nothing was written.
+            if outcomeUnknown {
+                await keepWatching(store: store)
+            } else {
+                await readTheConflict(store: store, hub: hub, database: database, said: nil, now: moved.now)
+            }
         } catch let error as HubError where error.conflict && outcomeUnknown {
             // A resend of a send that may have landed. One read of the hub decides. Only a generation that is there and
             // did not move is a hub that has no answer for this id: its 409 ("it holds work") is read as on a first

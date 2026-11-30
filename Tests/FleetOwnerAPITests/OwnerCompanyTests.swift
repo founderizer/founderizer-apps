@@ -42,14 +42,14 @@ final class OwnerCompanyTests {
         return out as Data
     }
 
-    /// The RGBA samples of a PNG of 64 x 64 from the top left, as the system reads it, and its chunks' names.
-    static func read(_ png: Data) throws -> (pixels: [UInt8], chunks: [String]) {
+    /// The RGBA samples of a PNG of `side` x `side` from the top left, as the system reads it, and its chunks' names.
+    static func read(_ png: Data, side: Int = 64) throws -> (pixels: [UInt8], chunks: [String]) {
         let source = try #require(CGImageSourceCreateWithData(png as CFData, nil))
         let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        #expect(image.width == 64 && image.height == 64)
-        let context = Self.context(64, 64)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: 64, height: 64))
-        let pixels = [UInt8](UnsafeRawBufferPointer(start: context.data, count: 64 * 64 * 4))
+        #expect(image.width == side && image.height == side)
+        let context = Self.context(side, side)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+        let pixels = [UInt8](UnsafeRawBufferPointer(start: context.data, count: side * side * 4))
         var chunks: [String] = [], at = 8
         let bytes = [UInt8](png)
         while at + 8 <= bytes.count {
@@ -60,13 +60,13 @@ final class OwnerCompanyTests {
         return (pixels, chunks)
     }
 
-    static func pixel(_ pixels: [UInt8], _ x: Int, _ y: Int) -> [UInt8] {
-        Array(pixels[((y * 64 + x) * 4)..<((y * 64 + x) * 4 + 4)])
+    static func pixel(_ pixels: [UInt8], _ x: Int, _ y: Int, side: Int = 64) -> [UInt8] {
+        Array(pixels[((y * side + x) * 4)..<((y * side + x) * 4 + 4)])
     }
 
     /// Each sample within 8 of the colour's: a resampler may move a sample a little.
-    static func near(_ pixels: [UInt8], _ x: Int, _ y: Int, _ colour: [UInt8]) -> Bool {
-        zip(pixel(pixels, x, y), colour).allSatisfy { abs(Int($0) - Int($1)) <= 8 }
+    static func near(_ pixels: [UInt8], _ x: Int, _ y: Int, _ colour: [UInt8], side: Int = 64) -> Bool {
+        zip(pixel(pixels, x, y, side: side), colour).allSatisfy { abs(Int($0) - Int($1)) <= 8 }
     }
 
     static let red: [UInt8] = [255, 0, 0, 255], blue: [UInt8] = [0, 0, 255, 255], clear: [UInt8] = [0, 0, 0, 0]
@@ -101,6 +101,44 @@ final class OwnerCompanyTests {
         #expect(Self.near(pixels, 0, 0, [0, 255, 0, 255]) && Self.near(pixels, 63, 63, [0, 255, 0, 255]))
     }
 
+    /// **The large logo takes the same rule at 128** (D149; owner API 1.398): drawn from the picture itself, beside a
+    /// small one that is the one `png(from:)` makes, fitted whole and centred on a clear square of 128, with the
+    /// chunks of `madeChunks` alone, within 14,336 bytes, and the words say that it went; with `large` false no large
+    /// one is drawn. Bugs: the large logo is the small one scaled up, or drawn at 64, and the hub refuses it; the small
+    /// one changes when the large one goes; a large one is drawn for a hub that does not take it; the large one is
+    /// scaled up from the small one, and a logo's fine lines are blurred.
+    @Test func theLargeLogoTakesTheSameRuleAt128() throws {
+        let source = Self.file(Self.picture(200, 50) { x, _ in x < 10 || x >= 190 ? Self.red : Self.blue })
+        let made = try CompanyLogo.made(from: source, large: { true })
+        #expect(made.said == "The picture went as a PNG of 64 x 64 px, fitted whole on a clear ground. A PNG of 128 x "
+                + "128 px went beside it.")
+        #expect(try CompanyLogo.png(from: source) == made.png)
+        let large = try #require(made.png128)
+        #expect(large.count <= CompanyLogo.largeMost)
+        let (pixels, chunks) = try Self.read(large, side: 128)
+        #expect(chunks == Self.madeChunks)
+        #expect([(0, 0), (64, 47), (64, 80)].allSatisfy { Self.pixel(pixels, $0.0, $0.1, side: 128) == Self.clear })
+        #expect(Self.near(pixels, 64, 48, Self.blue, side: 128) && Self.near(pixels, 64, 79, Self.blue, side: 128))
+        #expect(Self.near(pixels, 0, 64, Self.red, side: 128) && Self.near(pixels, 127, 64, Self.red, side: 128))
+        #expect(try CompanyLogo.pngs(from: source, large: true) == CompanyLogo.Pair(small: made.png, large: large))
+        #expect(try CompanyLogo.pngs(from: source, large: false) == CompanyLogo.Pair(small: made.png, large: nil))
+        // a detail of one pixel at 128, which the small one cannot hold, stays: the large one is drawn from the source
+        let fine = Self.file(Self.picture(128, 128) { x, _ in x % 2 == 0 ? Self.red : Self.blue })
+        let fineLarge = try #require(try CompanyLogo.made(from: fine, large: { true }).png128)
+        let finePixels = try Self.read(fineLarge, side: 128).pixels
+        #expect(Self.near(finePixels, 0, 64, Self.red, side: 128) && Self.near(finePixels, 1, 64, Self.blue, side: 128))
+
+        var seed: UInt64 = 0x2545_F491_4F6C_DD1D                // opaque noise, the busiest picture: it always fits
+        let noise = Self.picture(128, 128) { _, _ in
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return [UInt8(seed >> 56), UInt8(seed >> 48 & 255), UInt8(seed >> 40 & 255), 255]
+        }
+        let busy = try CompanyLogo.made(from: Self.file(noise), large: { true })
+        #expect(busy.said.hasSuffix(". A PNG of 128 x 128 px went beside it, with fewer colours."))
+        let busyLarge = try #require(busy.png128)
+        #expect(busyLarge.count <= CompanyLogo.largeMost)
+    }
+
     /// A picture of noise does not fit at 8 bits a sample: it takes fewer colour bits until it fits, and says so.
     /// Bug: a busy picture is refused, or goes larger than the hub takes.
     @Test func aBusyPictureTakesFewerColoursUntilItFits() throws {
@@ -117,8 +155,10 @@ final class OwnerCompanyTests {
 
     /// **A ready PNG of 64 x 64 goes as it is, with its colour profile** (the tool's route; the hub keeps the profile,
     /// decision D115), and with `remake`, as the app's Settings rows call it, it is drawn again: sRGB, with the chunks
-    /// of `madeChunks` alone. Bugs: the owner's Mac sends a profile, with its name and text, to every member; the
-    /// tool changes a ready logo that the person made with care.
+    /// of `madeChunks` alone. Beside it, the large one is drawn from it; a ready PNG of which none can be drawn goes
+    /// alone (owner API 1.398). Bugs: the owner's Mac sends a profile, with its name and text, to every member; the
+    /// tool changes a ready logo that the person made with care; a ready logo is refused, or goes with no word, where
+    /// no large one can be drawn.
     @Test func aReadyPNGGoesAsItIsAndRemakeTakesItsProfileOut() throws {
         let context = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256,
                                 space: CGColorSpace(name: CGColorSpace.displayP3)!,
@@ -139,6 +179,23 @@ final class OwnerCompanyTests {
         try ready.write(to: place)
         let fromFile = try CompanyLogo.png(from: place, remake: true)
         #expect(fromFile == remade.png)
+        // the large one is drawn from the ready PNG, and the small one goes as it is beside it
+        let both = try CompanyLogo.made(from: ready, large: { true })
+        #expect(both.png == ready && both.said == "The picture went as it was: a PNG of 64 x 64 px. A PNG of 128 x 128 "
+                + "px went beside it.")
+        let bothLarge = try #require(both.png128)
+        #expect(try Self.read(bothLarge, side: 128).chunks == Self.madeChunks)
+        #expect(try CompanyLogo.pngs(from: place, large: true) == CompanyLogo.Pair(small: ready, large: bothLarge))
+        // a ready PNG that the system cannot draw (a colour type of nobody) goes alone, with words that say so
+        var undrawable = Data(CompanyLogo.signature)
+        let size = CompanyLogo.bigEndian(64) + CompanyLogo.bigEndian(64)
+        undrawable.append(CompanyLogo.chunk("IHDR", size + [8, 7, 0, 0, 0]))
+        undrawable.append(CompanyLogo.chunk("IDAT", [0x78, 0x9C, 0x03, 0, 0, 0, 0, 1]))
+        undrawable.append(CompanyLogo.chunk("IEND", []))
+        #expect(CompanyLogo.asIs(undrawable))
+        let alone = try CompanyLogo.made(from: undrawable, large: { true })
+        #expect(alone.png == undrawable && alone.png128 == nil)
+        #expect(alone.said == CompanyLogo.asIsWords + " " + CompanyLogo.smallAlone)
     }
 
     /// A photo whose EXIF turns it is drawn turned, as every viewer shows it. Bug: the logo of a phone's photo lies on
@@ -161,7 +218,7 @@ final class OwnerCompanyTests {
     /// request, and the hub gets nothing. Bug: `logo_file` names a wrong file (a contract) and its bytes, or a
     /// picture of its first page, go to the hub.
     @Test func aFileThatIsNoPictureNeverLeavesThisMac() throws {
-        let hub = StandInHub(features: Fixture.everyFeature)
+        let hub = StandInHub(features: Fixture.everyFeature + [CompanyLogo.feature])        // and no read of the hub
         let tools = Fixture.tools(hub, home: home)
         let header = CompanyLogo.signature + [0, 0, 0, 13] + Array("IHDR".utf8)
             + [0, 0, 0, 32, 0, 0, 0, 32, 8, 6, 0, 0, 0]
@@ -189,38 +246,60 @@ final class OwnerCompanyTests {
     }
 
     /// The tool sends the logo that the rule made, as standard base64 in `png`, with the name, and answers the hub's
-    /// two values and what went. Bug: the file's own bytes go, or the answer names a path of this Mac.
+    /// values and what went. **To a hub that lists `company_large`, the large logo goes beside it in the same POST**
+    /// (`png128`, owner API 1.398), and to any other hub `png` alone; the tool reads the hub's head again before each
+    /// file, also when it holds the generation, so a hub that went back to a release of before gets no `png128`.
+    /// `logo128` is null when the hub's answer has none. Bugs: the file's own bytes go, or the answer names a path of
+    /// this Mac; the large logo goes in a second command, or to a hub that refuses the whole logo for it with a 400;
+    /// the features of the first read stay for the whole session.
     @Test func theToolSendsTheMadeLogoAndSaysWhatWent() throws {
-        let hub = StandInHub(features: Fixture.everyFeature)
+        let hub = StandInHub(features: Fixture.everyFeature + [CompanyLogo.feature])
         hub.answer = { seen in
-            seen.method == "POST" ? (200, .object(["ok": .bool(true), "name": .string("Example Labs"),
-                                                   "logo": .string("0123456789abcdef")])) : nil
+            guard seen.method == "POST" else { return nil }
+            var answer: [String: JSONValue] = ["ok": .bool(true), "name": .string("Example Labs"),
+                                               "logo": .string("0123456789abcdef")]
+            if seen.body?["png128"] != nil { answer["logo128"] = .string("fedcba9876543210") }
+            return (200, .object(answer))
         }
         let tools = Fixture.tools(hub, home: home)
         let place = home.appendingPathComponent("wide logo.png")
         let source = Self.file(Self.picture(200, 50) { x, _ in x < 10 ? Self.red : Self.blue })
         try source.write(to: place)
+        let fitted = "The picture went as a PNG of 64 x 64 px, fitted whole on a clear ground."
         let answer = try tools.json("save_company", ["name": .string("Example Labs"), "logo_file": .string(place.path)])
         #expect(answer == .object(["name": .string("Example Labs"), "logo": .string("0123456789abcdef"),
-                                   "picture": .string("The picture went as a PNG of 64 x 64 px, fitted whole on a "
-                                                      + "clear ground.")]))
+                                   "logo128": .string("fedcba9876543210"),
+                                   "picture": .string(fitted + " A PNG of 128 x 128 px went beside it.")]))
+        #expect(hub.seen.map { "\($0.method) \($0.path)" } == ["GET /ui/state", "POST /ui/company"])
         let sent = try #require(hub.seen.last { $0.method == "POST" })
         #expect(sent.path == "/ui/company" && sent.body?["name"] == .string("Example Labs"))
-        let text = try #require(sent.body?["png"]?.string)
-        let png = try #require(Data(base64Encoded: text))
-        let expected = try CompanyLogo.png(from: source)
-        #expect(png == expected && png != source)
+        let pair = try CompanyLogo.pngs(from: source, large: true)
+        let text = try #require(sent.body?["png"]?.string), text128 = try #require(sent.body?["png128"]?.string)
+        let png = try #require(Data(base64Encoded: text)), png128 = try #require(Data(base64Encoded: text128))
+        #expect(png == pair.small && png != source && png128 == pair.large)
+
+        hub.features = Fixture.everyFeature                     // the hub went back to a release of before
+        let older = try tools.json("save_company", ["logo_file": .string(place.path)])
+        #expect(older == .object(["name": .string("Example Labs"), "logo": .string("0123456789abcdef"),
+                                  "logo128": .null, "picture": .string(fitted)]))
+        #expect(hub.seen.map { "\($0.method) \($0.path)" }
+                == ["GET /ui/state", "POST /ui/company", "GET /ui/state", "POST /ui/company"])
+        let alone = try #require(hub.seen.last { $0.method == "POST" })
+        #expect(alone.body?["png"] == .string(pair.small.base64EncodedString()) && alone.body?["png128"] == nil)
     }
 
-    /// The numbers and the words of a refusal are the ones of `owner_mcp.py`'s table, which test_teams_company holds
-    /// to the hub's own numbers. Bugs: the hub takes a smaller logo than the one that the app makes, and refuses every
-    /// logo; the two copies say different words for the same file.
+    /// The numbers, the feature's name and the words of a refusal are the ones of `owner_mcp.py`'s table, which
+    /// test_teams_company holds to the hub's own numbers and list of features. Bugs: the hub takes a smaller logo than
+    /// the one that the app makes, and refuses every logo; the two copies say different words for the same file; a
+    /// typo in `CompanyLogo.feature`, and the Mac's tool never sends the large logo.
     @Test func theNumbersAndTheWordsAreTheTables() throws {
         let url = try #require(Bundle.module.url(forResource: "owner-tools", withExtension: "json",
                                                  subdirectory: "Fixtures"))
         let root = try #require(JSONValue.parse(try Data(contentsOf: url)))
         #expect(root["COMPANY_LOGO"] == .object([
             "side": .int(Int64(CompanyLogo.side)), "most": .int(Int64(CompanyLogo.most)),
+            "large_side": .int(Int64(CompanyLogo.largeSide)), "large_most": .int(Int64(CompanyLogo.largeMost)),
+            "feature": .string(CompanyLogo.feature),
             "pixels_most": .int(Int64(CompanyLogo.pixelsMost)), "not_a_picture": .string(CompanyLogo.notAPictureWords),
             "too_many_pixels": .string(CompanyLogo.tooManyPixelsWords), "too_large": .string(CompanyLogo.tooLargeWords),
             "older_hub": .string(OwnerHub.olderHub)]))
@@ -239,15 +318,15 @@ final class OwnerCompanyTests {
         return out as Data
     }
 
-    /// The pixels of `test_teams_company.pattern()`: clear in the first 8 columns, half clear in the next 8, and
+    /// The pixels of `test_teams_company.pattern(side)`: clear in the first 8 columns, half clear in the next 8, and
     /// colours of x and y.
-    static func pattern() -> [UInt8] {
-        var out = [UInt8](repeating: 0, count: 64 * 64 * 4)
-        for y in 0..<64 {
-            for x in 0..<64 {
+    static func pattern(side: Int = 64) -> [UInt8] {
+        var out = [UInt8](repeating: 0, count: side * side * 4)
+        for y in 0..<side {
+            for x in 0..<side {
                 let alpha: UInt8 = x < 8 ? 0 : x < 16 ? 128 : 255
                 guard alpha > 0 else { continue }
-                let at = (y * 64 + x) * 4
+                let at = (y * side + x) * 4
                 let colour = [UInt8((x * 4) % 256), UInt8((y * 4) % 256), UInt8(((x + y) * 2) % 256), alpha]
                 out.replaceSubrange(at..<(at + 4), with: colour)
             }
@@ -255,15 +334,18 @@ final class OwnerCompanyTests {
         return out
     }
 
-    /// **The writer gives, for the same pixels, the bytes of Python's** (`Fixtures/company-logo.png`, which
-    /// test_teams_company holds to `owner_mcp.png_of` and to the hub's own check of a PNG): the same filters, the same
-    /// deflate at level 9 and the same checksums, by the system's libz. Bugs: a checksum of this writer is wrong and
-    /// the hub refuses each logo of the app's Settings rows; the two copies send different bytes, so a different
-    /// `logo`.
+    /// **The writer gives, for the same pixels, the bytes of Python's** (`Fixtures/company-logo.png`, and at 128
+    /// `Fixtures/company-logo-128.png`, which test_teams_company holds to `owner_mcp.png_of` and to the hub's own check
+    /// of a PNG): the same filters, the same deflate at level 9 and the same checksums, by the system's libz. Bugs: a
+    /// checksum of this writer is wrong and the hub refuses each logo of the app's Settings rows; the two copies send
+    /// different bytes, so a different `logo` or `logo128`.
     @Test func theWriterGivesTheBytesOfPython() throws {
         let url = try #require(Bundle.module.url(forResource: "company-logo", withExtension: "png",
                                                  subdirectory: "Fixtures"))
         #expect(try CompanyLogo.pngOf(Self.pattern()) == Data(contentsOf: url))
+        let large = try #require(Bundle.module.url(forResource: "company-logo-128", withExtension: "png",
+                                                   subdirectory: "Fixtures"))
+        #expect(try CompanyLogo.pngOf(Self.pattern(side: 128), side: 128) == Data(contentsOf: large))
     }
 
     /// The frame of a picture in the square: the numbers of `test_teams_company.FRAMES`, which `owner_mcp.py` gives.
@@ -275,6 +357,15 @@ final class OwnerCompanyTests {
         for ((width, height), (fittedWidth, fittedHeight)) in frames {
             let fitted = CompanyLogo.fittedSize(width, height)
             #expect(fitted.width == fittedWidth && fitted.height == fittedHeight, "\(width) x \(height)")
+        }
+        // test_teams_company.FRAMES128: the same pictures in the large logo's square
+        let frames128: [((Int, Int), (Int, Int))] = [
+            ((300, 200), (128, 85)), ((200, 300), (85, 128)), ((128, 1), (128, 1)), ((1000, 10), (128, 1)),
+            ((10, 1000), (1, 128)), ((99, 100), (127, 128)), ((16, 16), (128, 128)), ((200, 50), (128, 32)),
+            ((3, 2), (128, 85))]
+        for ((width, height), (fittedWidth, fittedHeight)) in frames128 {
+            let fitted = CompanyLogo.fittedSize(width, height, side: CompanyLogo.largeSide)
+            #expect(fitted.width == fittedWidth && fitted.height == fittedHeight, "\(width) x \(height) at 128")
         }
         let line = Self.picture(128, 1) { _, _ in Self.red }
         let (pixels, _) = try Self.read(try CompanyLogo.png(from: Self.file(line)))
@@ -349,10 +440,10 @@ final class OwnerCompanyTests {
         #expect(throws: CompanyLogo.Failure.tooManyPixels) { try CompanyLogo.png(from: huge) }
         let place = home.appendingPathComponent("huge.png")
         try huge.write(to: place)
-        let hub = StandInHub(features: Fixture.everyFeature)
+        let hub = StandInHub(features: Fixture.everyFeature + [CompanyLogo.feature])
         #expect(Fixture.tools(hub, home: home).refused("save_company", ["logo_file": .string(place.path)])
                 == CompanyLogo.tooManyPixelsWords)
-        #expect(hub.seen.isEmpty)
+        #expect(hub.seen.isEmpty)                          // the hub is not read for its features either
     }
 
     /// The Settings rows' file that is larger than `fileMost` is refused before it is read, also through a link to it.

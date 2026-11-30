@@ -410,28 +410,37 @@ public struct RestoreBusy: LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? { HubError.refusal(refusal).errorDescription }
 
-    /// A Retry-After's wait in seconds, within `waits`: its whole seconds, or the time to its HTTP date; 60 for a
-    /// value that is neither (the hub's words say "in a minute").
+    /// A Retry-After's wait in seconds, within `waits`: its whole seconds, all of its digits ("0000000060" is 60, and a
+    /// number too large to read is the longest wait); or the time to its HTTP date; 60 for a value that is neither (the
+    /// hub's words say "in a minute"). Of several Retry-After fields, which the system joins as "5, 7", the first one
+    /// counts: the seconds before the first comma, or the first 29 characters, the length of an HTTP date.
     public static func wait(_ header: String, now: Date = Date()) -> Double {
-        let text = header.trimmingCharacters(in: .whitespaces)
+        let joined = header.trimmingCharacters(in: .whitespaces)
         var seconds = 60.0
-        if !text.isEmpty, text.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
-            seconds = Double(text.prefix(9)) ?? 60
+        if joined.first?.isASCII == true, joined.first?.isNumber == true {
+            let text = joined.prefix { $0 != "," }.trimmingCharacters(in: .whitespaces)
+            if text.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+                seconds = (text as NSString).doubleValue        // every digit; a run too long for a number is infinity
+            }
         } else {
             let date = DateFormatter()
             date.locale = Locale(identifier: "en_US_POSIX")
             date.timeZone = TimeZone(identifier: "GMT")
             date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-            if let at = date.date(from: text) { seconds = at.timeIntervalSince(now) }
+            if let at = date.date(from: String(joined.prefix(29))) { seconds = at.timeIntervalSince(now) }
         }
         return min(max(seconds, waits.lowerBound), waits.upperBound)
     }
 
     /// `send`, and after each busy answer the same send again once the hub's wait is over, at most `resends` times; the
-    /// last busy answer, or any other error, is thrown. A cancel during a wait ends it with `CancellationError`.
+    /// last busy answer, or any other error, is thrown. `before` runs after each wait, before the send again, and an
+    /// error that it throws ends it (`Moved`). A cancel during a wait or during `before` ends it with
+    /// `CancellationError`, also when `before` itself takes no notice of it (a read of the hub with `try?`): no copy
+    /// goes again to a hub that the app no longer reads.
     public static func again<T: Sendable>(
         resends: Int = RestoreBusy.resends,
         pause: @Sendable (Double) async throws -> Void = { try await RestoreBusy.sleep($0) },
+        before: @Sendable () async throws -> Void = {},
         _ send: @Sendable () async throws -> T
     ) async throws -> T {
         var left = resends
@@ -441,8 +450,18 @@ public struct RestoreBusy: LocalizedError, Sendable, Equatable {
             } catch let busy as RestoreBusy where left > 0 {
                 left -= 1
                 try await pause(busy.wait)
+                try await before()
+                try Task.checkCancellation()
             }
         }
+    }
+
+    /// **The hub's generation moved while the app waited to send the copy again** (the coordinator's reader, NIT 4 of
+    /// 29 November 2026): the send again would upload the whole copy for the hub's 409 at its head. `now` is the
+    /// reading that showed it.
+    public struct Moved: Error, Sendable {
+        public let now: HubState
+        public init(now: HubState) { self.now = now }
     }
 
     /// The app's own wait.

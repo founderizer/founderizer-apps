@@ -112,10 +112,10 @@ struct RestoreRefusalTests {
     private static let busy = Data(#"{"error": "the hub is busy; run the restore again in a minute"}"#.utf8)
 
     /// A first send to a stand-in hub that gives `count` answers of 503 with `fields` (a Retry-After of one second, or
-    /// none), then `after`. Read once `sends` restores reached the hub and the phase is one of `end`, and a moment
-    /// later, for a send too many: the phase, the words, each send's request id, and the seconds from each send to the
-    /// next.
-    @MainActor private static func busyRestore(busy count: Int, fields: [String: String],
+    /// none), then `after`; with `moved`, the hub's reading is that one from its first busy answer on. Read once
+    /// `sends` restores reached the hub and the phase is one of `end`, and a moment later, for a send too many: the
+    /// phase, the words, each send's request id, and the seconds from each send to the next.
+    @MainActor private static func busyRestore(busy count: Int, fields: [String: String], moved: Data? = nil,
                                                then after: [(status: Int, body: Data)] = [], sends: Int,
                                                end: Set<RestoreModel.Phase>) throws
         -> (phase: String, failure: String?, ids: [String], gaps: [Double]) {
@@ -126,7 +126,9 @@ struct RestoreRefusalTests {
         AppDefaults.store.set(hub.address, forKey: "hubAddress")
         let store = FleetStore()
         store.state = try HubState.decode(first)
-        hub.give(restore: Array(repeating: (status: 503, body: Self.busy), count: count), fields: fields)
+        if let moved { hub.give(restore: 503, body: Self.busy, thenState: moved, fields: fields) }
+        hub.give(restore: Array(repeating: (status: 503, body: Self.busy), count: count - (moved == nil ? 0 : 1)),
+                 fields: fields)
         if !after.isEmpty { hub.give(restore: after) }
         let model = RestoreModel()
         model.patience = 0.5                    // the wait gives up at its second look
@@ -168,6 +170,39 @@ struct RestoreRefusalTests {
         #expect(seen.ids.count == 4 && RestoreBusy.resends == 3, "\(seen.ids)")
         #expect(seen.phase == "chosen", "a busy hub wrote nothing: no wait for a restart")
         #expect(seen.failure == "the hub is busy; run the restore again in a minute")
+    }
+
+    /// **A busy hub that moved on during the wait gets no copy again** (the reader's NIT 4 of 29 November 2026): the
+    /// app reads the hub once before each send again, and a generation that moved ends the send with the words of a
+    /// hub that moved on, and nothing written. The bug that it catches: the whole copy uploaded again, only for the
+    /// hub's 409 at its head.
+    @Test func aBusyHubThatMovedOnDuringTheWaitGetsNoCopyAgain() async throws {
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 60) {
+            try Self.busyRestore(busy: 1, fields: ["Retry-After": "1"],
+                                 moved: try Self.reading("moved-\(UUID().uuidString)"), sends: 1, end: [.chosen])
+        }
+        #expect(seen.ids.count == 1, "\(seen.ids)")
+        #expect(seen.phase == "chosen")
+        #expect(seen.failure
+                == "Your hub moved on while that was being sent. Nothing was written. Press Restore this copy again.")
+    }
+
+    /// **After a send that may have landed, a busy hub that moved on during the wait has landed it** (the reader's
+    /// SHOULD on 39328da92, 29 November 2026): the first send gets a 503 with no Retry-After, which may come after the
+    /// copy landed, so the wait gives up (.lost); Send it again meets a busy hub, and before it sends the copy again
+    /// the hub's generation has moved, which is that first send's landing. The bug that it catches: "Your hub moved
+    /// on ... Nothing was written" over a restore that landed.
+    @Test func aSendItAgainWhoseBusyHubMovedOnHasLanded() async throws {
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 60) {
+            try Self.restore([(503, Self.busy)], then: { hub, _ in
+                hub.give(restore: 503, body: Self.busy, thenState: try Self.reading("restored-\(UUID().uuidString)"),
+                         fields: ["Retry-After": "1"])
+            })
+        }
+        #expect(seen.sends == 2, "\(seen)")
+        #expect(seen.phases == ["lost", "landed"], "the generation moved after a send that may have landed")
+        #expect(seen.failure
+                != "Your hub moved on while that was being sent. Nothing was written. Press Restore this copy again.")
     }
 
     /// **A 503 with no Retry-After keeps the old reading**: it can come from a server in between after the hub took the

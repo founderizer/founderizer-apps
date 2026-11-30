@@ -22,7 +22,6 @@ extension HubState {
         self.agents = agents
         self.tasks = tasks
         notes = []
-        self.needs = needs
         permissions = []
         self.messages = messages
         reports = []
@@ -31,6 +30,9 @@ extension HubState {
         self.outcomes = outcomes
         chat_apps = nil
         token = nil
+        // `needs` is a wrapped property (`SoftList`) whose storage this file cannot reach: its setter runs once `self`
+        // is whole.
+        self.needs = needs
     }
 }
 

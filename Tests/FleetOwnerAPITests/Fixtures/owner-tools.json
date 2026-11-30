@@ -1,5 +1,8 @@
 {
  "COMPANY_LOGO": {
+  "feature": "company_large",
+  "large_most": 14336,
+  "large_side": 128,
   "most": 12288,
   "not_a_picture": "logo_file is not a picture that this Mac can read: give a PNG, a JPEG or another picture file. Nothing was sent.",
   "older_hub": "This hub can be older than the Founderizer app on this Mac: a route or a field that it does not know yet comes with its next update.",
@@ -4130,7 +4133,7 @@
    "annotations": {
     "readOnlyHint": false
    },
-   "description": "Team: The company's name and logo, for Founderizer for Teams, which a member's app shows over the company's agents from a later release. name: one line of at most 60 characters, or null to remove it. logo_file: the path of a picture file on this Mac, or null to remove the logo. A whole PNG of 64 x 64 px in at most 12,288 bytes, as the hub takes it, goes as it is, with its colour profile; any other picture goes as such a PNG in sRGB, fitted whole on a clear ground, and the answer's picture says which. A field left out stays as it is.",
+   "description": "Team: The company's name and logo, for Founderizer for Teams, which a member's app shows over the company's agents from a later release. name: one line of at most 60 characters, or null to remove it. logo_file: the path of a picture file on this Mac, or null to remove the logo. A whole PNG of 64 x 64 px in at most 12,288 bytes, as the hub takes it, goes as it is, with its colour profile; any other picture goes as such a PNG in sRGB, fitted whole on a clear ground, and the answer's picture says which. The hub also keeps a 128 px logo for the join page: a picture of 128 px or more gives a sharp one. A field left out stays as it is.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -6255,5 +6258,5 @@
    "whole": []
   }
  ],
- "version": "f9fa3b32b154ea42874494b1053c5ae6e1cf6ab164b4c69ea223373c74c76f25"
+ "version": "2de3f9a1041e75bd4cf4404561a49acc84af3126e6050078a8b77e5bd251d97f"
 }

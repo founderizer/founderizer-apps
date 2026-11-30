@@ -85,6 +85,16 @@ struct KeySwapPlanTests {
                 + "python3 -I /usr/local/lib/fleet-vault/vault.py configure --egress on")
     }
 
+    /// **The vault program's source is one fixed command of each form** (the keyed configuration ref, Door's decision of
+    /// 28 November 2026): no value from the hub's rows goes into it, and the local form is for the hub's own machine
+    /// alone, which the round reaches only by `hubTarget`. A bug that put a value of the hub's into the command would
+    /// let a hub choose what root runs; one that ran the local form on a joined server would fetch from a folder that
+    /// is not there.
+    @Test func theVaultProgramsSourceIsAFixedCommandOfEachForm() {
+        #expect(KeySwapRemote.source(local: true) == "python3 -I /usr/local/lib/fleet-vault/vault.py configure --source local")
+        #expect(KeySwapRemote.source(local: false) == "python3 -I /usr/local/lib/fleet-vault/vault.py configure --source keyed")
+    }
+
     // MARK: the order and the events
 
     @Test func theRollOutBeginsWithNoAgentThenFewestThenByName() {

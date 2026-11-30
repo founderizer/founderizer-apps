@@ -29176,6 +29176,7 @@
    "outcome": {
     "result": {
      "logo": null,
+     "logo128": null,
      "name": "Example Labs"
     }
    },
@@ -29258,6 +29259,7 @@
    "outcome": {
     "result": {
      "logo": null,
+     "logo128": null,
      "name": null
     }
    },
@@ -29342,6 +29344,7 @@
    "outcome": {
     "result": {
      "logo": "0ee47062d33686c6",
+     "logo128": null,
      "name": null,
      "picture": "The picture went as it was: a PNG of 64 x 64 px."
     }
@@ -29433,6 +29436,7 @@
    "outcome": {
     "result": {
      "logo": "0ee47062d33686c6",
+     "logo128": null,
      "name": " Example Labs ",
      "picture": "The picture went as it was: a PNG of 64 x 64 px."
     }
@@ -29522,6 +29526,7 @@
    "outcome": {
     "result": {
      "logo": null,
+     "logo128": null,
      "name": "Example Labs"
     }
    },
@@ -29970,6 +29975,7 @@
    "outcome": {
     "result": {
      "logo": "0ee47062d33686c6",
+     "logo128": null,
      "name": null,
      "picture": "The picture went as it was: a PNG of 64 x 64 px."
     }

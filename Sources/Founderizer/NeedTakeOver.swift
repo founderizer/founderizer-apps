@@ -214,15 +214,20 @@ extension FleetStore {
     /// that a tunnel he opened again from the machine's page stays; and a tunnel that another open take-over of the
     /// same machine still uses stays until that one is answered too.
     func closeAnsweredTakeOvers() {
+        // An item that the reading does not show is gone only when the reading left out no item that does not decode
+        // (`leavesNeedsOut`): else it can be that one, still open.
+        func ended(_ id: Int) -> Bool {
+            guard let need = state?.needs.first(where: { $0.id == id }) else { return state?.leavesNeedsOut != true }
+            return !need.isOpen
+        }
         // answered in a card, on the iPhone or in a chat app; or the app reads another hub or fleet now
-        if let card = takeOverCard, card.hub != hub || card.database != state?.db
-            || state?.needs.first(where: { $0.id == card.id })?.isOpen != true {
+        if let card = takeOverCard, card.hub != hub || card.database != state?.db || ended(card.id) {
             takeOverCard = nil
         }
-        guard !takeOvers.isEmpty, let needs = state?.needs else { return }
+        guard !takeOvers.isEmpty, state != nil else { return }
         let screen = ScreenSharingSession.shared
         takeOvers = takeOvers.filter { screen.opened.contains($0.value) }
-        let answered = takeOvers.filter { record in needs.first(where: { $0.id == record.key })?.isOpen != true }
+        let answered = takeOvers.filter { record in ended(record.key) }
         for id in answered.keys { takeOvers[id] = nil }
         for way in Set(answered.values) where !takeOvers.values.contains(way) {
             Task { await screen.close(way) }

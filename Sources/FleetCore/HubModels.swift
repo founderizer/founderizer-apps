@@ -23,8 +23,11 @@ public struct HubState: Decodable, Sendable {
     public internal(set) var tasks: [FleetTask]
     public internal(set) var notes: [ProgressNote]
     /// The Needs-you items, the messages and the reports: the hub's own rows of one read, or those rows with the blocks
-    /// of older rows that this Mac holds (`OlderRows.join`, owner API 1.258), which only FleetCore sets.
-    public internal(set) var needs: [OwnerNeed]
+    /// of older rows that this Mac holds (`OlderRows.join`, owner API 1.258), which only FleetCore sets. An item that
+    /// does not decode is left out with a log line, and the rest of the reading stays (`SoftList`, which says the risk).
+    /// The empty default is only for `init(phoneTime:)` in another file, which cannot reach the wrapper's private storage
+    /// and sets the items at its end: a decode still needs the key.
+    @SoftList public internal(set) var needs: [OwnerNeed] = []
     public internal(set) var permissions: [FleetPermission]
     public internal(set) var messages: [OwnerMessage] {
         didSet { keptAskFirsts = Self.askFirsts(of: messages, asks: owner_asks) }    // a join of older rows, or a test's change
@@ -51,6 +54,9 @@ public struct HubState: Decodable, Sendable {
     /// (owner API 1.258). An item that a new item replaced is one question with that item, as he sees it (`drawn`,
     /// owner API 1.274), so its own items count it once; the hub's count of the older rows is the hub's.
     public var needCount: Int { needs.drawn().count + (older_rows?.needs?.rows ?? 0) }
+    /// **This reading left out a Needs-you item that does not decode** (`$needs`): an item that it does not show can then
+    /// be that one, still open in the hub, so no place takes such an item as answered or gone (`SoftList`).
+    public var leavesNeedsOut: Bool { $needs > 0 }
     public var reportCount: Int { reports.count + (older_rows?.reports?.rows ?? 0) }
     /// Owner feature `chat_apps`: Pause all, and the accounts that are not connected or not linked.
     public let chat_apps: ChatAppsSummary?

@@ -321,23 +321,58 @@ private func task(_ id: Int) -> [String: Any] {
     date.locale = Locale(identifier: "en_US_POSIX")
     date.timeZone = TimeZone(identifier: "GMT")
     date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
-    #expect(["60", " 7 ", "0", "86400", "soon", "", date.string(from: now.addingTimeInterval(30))]
-                .map { RestoreBusy.wait($0, now: now) } == [60, 7, 1, 120, 60, 60, 30])
+    let soon = date.string(from: now.addingTimeInterval(30))
+    // Of several fields, which the system joins with ", ", the first one counts.
+    #expect(["60", " 7 ", "0", "86400", "soon", "", soon, "0000000060", String(repeating: "9", count: 400), "5, 7",
+             "5,7", soon + ", " + date.string(from: now.addingTimeInterval(90))]
+                .map { RestoreBusy.wait($0, now: now) } == [60, 7, 1, 120, 60, 60, 30, 60, 120, 5, 5, 30])
     final class Seen: @unchecked Sendable {
         let lock = NSLock()
-        var sends = 0, pauses: [Double] = []
+        var sends = 0, pauses: [Double] = [], looks = 0
         func sent() -> Int { lock.withLock { sends += 1; return sends } }
         func paused(_ seconds: Double) { lock.withLock { pauses.append(seconds) } }
+        func looked() { lock.withLock { looks += 1 } }
     }
+    struct Moved: Error, Equatable {}
     let busy = RestoreBusy(refusal: HubRefusal(status: 503, hubWords: "the hub is busy"), retryAfter: "5")
     // Busy twice, then the receipt: two waits of the hub's seconds, three sends.
     let twice = Seen()
-    let answer = try await RestoreBusy.again(pause: { twice.paused($0) }) { () throws -> Int in
+    let answer = try await RestoreBusy.again(pause: { twice.paused($0) }, before: { twice.looked() }) {
+        () throws -> Int in
         let count = twice.sent()
         if count <= 2 { throw busy }
         return count
     }
-    #expect(answer == 3 && twice.pauses == [5, 5])
+    #expect(answer == 3 && twice.pauses == [5, 5] && twice.looks == 2)
+    // A look after the wait that throws (the hub moved on): no send again.
+    let moved = Seen()
+    await #expect(throws: Moved()) {
+        try await RestoreBusy.again(pause: { moved.paused($0) }, before: { throw Moved() }) { () throws -> Int in
+            _ = moved.sent()
+            throw busy
+        }
+    }
+    #expect(moved.sends == 1 && moved.pauses == [5])
+    // A cancel during the look (a change of hub while it reads the hub), by a look that takes no notice of it, as a
+    // read with `try?` does: no send again, and the cancel ends it.
+    let cancelled = Seen()
+    let looking = Task {
+        try await RestoreBusy.again(pause: { _ in }, before: {
+            cancelled.looked()
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+        }) { () throws -> Int in
+            _ = cancelled.sent()
+            throw busy
+        }
+    }
+    var waited = 0
+    while cancelled.lock.withLock({ cancelled.looks }) == 0, waited < 400 {
+        try await Task.sleep(nanoseconds: 50_000_000)
+        waited += 1
+    }
+    looking.cancel()
+    await #expect(throws: CancellationError.self) { try await looking.value }
+    #expect(cancelled.sends == 1 && cancelled.looks == 1)
     // Busy each time: the first send and three more, then the last busy answer.
     let always = Seen()
     await #expect(throws: busy) {

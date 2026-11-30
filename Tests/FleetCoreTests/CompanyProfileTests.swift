@@ -188,6 +188,27 @@ struct CompanyProfileTests {
         #expect(CompanyProfile.sentName("") == "")
     }
 
+    /// **The large logo goes only beside a small one, and only to a hub that takes it** (owner API 1.398): `png128` with
+    /// `png` data and a large picture, to a hub whose features of that send name `company_large`; to any other hub the
+    /// small one alone, as before; and a removal (`png` null) never carries `png128`, which the hub refuses. The bugs
+    /// that it catches: a hub of before refuses the whole write for an unknown field, so his logo never saves there; and
+    /// the hub refuses the trash's write, so the trash does nothing.
+    @Test func theLargeLogoGoesOnlyBesideASmallOneToAHubThatTakesIt() {
+        let small = Data([0x89, 0x50, 0x4E, 0x47, 0x01]), large = Data([0x89, 0x50, 0x4E, 0x47, 0x02])
+        let takes = [CompanyProfile.feature, "company_large"], before = [CompanyProfile.feature]
+        let both = CompanyProfileClient.logoFields(png: small, png128: large, features: takes)
+        #expect(Set(both.keys) == ["png", "png128"])
+        #expect(both["png"] as? String == small.base64EncodedString())
+        #expect(both["png128"] as? String == large.base64EncodedString())
+        let older = CompanyProfileClient.logoFields(png: small, png128: large, features: before)
+        #expect(Set(older.keys) == ["png"] && older["png"] as? String == small.base64EncodedString(),
+                "a hub that does not name company_large: the small one alone")
+        #expect(Set(CompanyProfileClient.logoFields(png: small, png128: nil, features: takes).keys) == ["png"],
+                "no large picture: the small one alone")
+        let removal = CompanyProfileClient.logoFields(png: nil, png128: large, features: takes)
+        #expect(Set(removal.keys) == ["png"] && removal["png"] is NSNull, "a removal: png null, and nothing else")
+    }
+
     /// A PNG of `side` x `side` pixels, opaque noise when `busy`, else one colour.
     private static func png(side: Int, busy: Bool = false) throws -> Data {
         let context = try #require(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,

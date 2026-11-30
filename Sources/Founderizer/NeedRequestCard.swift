@@ -1064,11 +1064,16 @@ extension NeedAnswerBox {
     }
 
     /// His unsent message of this card comes back with the card (`clarifyDrafts`), and the words of cards that closed
-    /// on this hub go.
+    /// on this hub go. While the reading left out an item that does not decode, a card that it does not show at all
+    /// keeps them: it can be that card (`leavesNeedsOut`).
     private func restoreClarifyDraft() {
         let here = "\(store.hub.absoluteString) \(store.state?.db ?? "") "
         let open = Set(store.openNeeds.map { here + String($0.id) })
-        Self.clarifyDrafts = Self.clarifyDrafts.filter { !$0.key.hasPrefix(here) || open.contains($0.key) }
+        let shown = Set((store.state?.needs ?? []).map { here + String($0.id) })
+        let leftOut = store.state?.leavesNeedsOut == true
+        Self.clarifyDrafts = Self.clarifyDrafts.filter {
+            !$0.key.hasPrefix(here) || open.contains($0.key) || leftOut && !shown.contains($0.key)
+        }
         if clarifies, !clarifying, let draft = Self.clarifyDrafts[clarifyDraftKey] {
             clarifyText = draft
             clarifying = true

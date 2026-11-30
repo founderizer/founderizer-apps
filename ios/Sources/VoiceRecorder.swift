@@ -165,12 +165,17 @@ final class VoiceTap: @unchecked Sendable {
     func stage(_ sound: Data, into target: VoiceTarget) async
     /// The target still takes words: its chat takes messages, or its card is open.
     func takes(_ target: VoiceTarget) -> Bool
+    /// The target is a card that the reading may have left out, because a row did not decode and the reading shows the
+    /// card in neither list (`MobileSnapshot.leavesNeedsOut`): its recording ends as a stop, and its words go into the
+    /// card's draft, which stays.
+    func mayBeLeftOut(_ target: VoiceTarget) -> Bool
     /// The composers are the sample fleet's (`MobileStore.sample`), whose words and sounds end with it.
     var sample: Bool { get }
 }
 
 extension VoiceComposer {
     var sample: Bool { false }
+    func mayBeLeftOut(_ target: VoiceTarget) -> Bool { false }
 }
 
 /// **The recording of a voice note** (elements 2 and 3): one at a time on the phone, for one composer. A tap on the
@@ -380,7 +385,7 @@ extension VoiceComposer {
             recording?.seconds = seconds
             recording?.levels = Array((now.levels + [capture.level]).suffix(VoiceNote.bars))
             if seconds >= longest { return stop() }
-            if let composer, !composer.takes(now.target) { return discard() }
+            if let composer, !composer.takes(now.target) { return composer.mayBeLeftOut(now.target) ? stop() : discard() }
             try? await Task.sleep(for: tick)
         }
     }
