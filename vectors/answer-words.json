@@ -148,6 +148,20 @@
       "typed_words": "strasse",
       "option_words": "strasse",
       "same": true
+    },
+    {
+      "typed": "\ufb01le",
+      "option": "file",
+      "typed_words": "file",
+      "option_words": "file",
+      "same": true
+    },
+    {
+      "typed": "\u00b5s",
+      "option": "\u03bcs",
+      "typed_words": "\u03bcs",
+      "option_words": "\u03bcs",
+      "same": true
     }
   ]
 }

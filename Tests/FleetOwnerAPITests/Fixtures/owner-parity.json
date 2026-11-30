@@ -9538,6 +9538,95 @@
       "Content-Type": "application/json"
      },
      "status": 200,
+     "text": "{\"ok\": true, \"route\": \"/ui/needs/6\"}"
+    }
+   ],
+   "arguments": {
+    "need": 6,
+    "steps": [
+     0,
+     2
+    ]
+   },
+   "name": "answer_needs_you: steps",
+   "older_hub": 0,
+   "outcome": {
+    "result": {
+     "ok": true,
+     "route": "/ui/needs/6"
+    }
+   },
+   "requests": [
+    {
+     "body": null,
+     "headers": {
+      "authorization": false,
+      "content-type": null,
+      "origin": false,
+      "x-fleet-client": false,
+      "x-fleet-name": null,
+      "x-fleet-request-id": null
+     },
+     "method": "GET",
+     "path": "/ui/state",
+     "query": {
+      "head": [
+       "1"
+      ],
+      "tasks": [
+       "window"
+      ]
+     }
+    },
+    {
+     "body": {
+      "db": "g1",
+      "request_id": "<rid1>",
+      "steps": [
+       0,
+       2
+      ]
+     },
+     "headers": {
+      "authorization": false,
+      "content-type": "application/json",
+      "origin": false,
+      "x-fleet-client": true,
+      "x-fleet-name": null,
+      "x-fleet-request-id": null
+     },
+     "method": "POST",
+     "path": "/ui/needs/6",
+     "query": {}
+    }
+   ],
+   "setup": {
+    "files": {},
+    "folders": [],
+    "links": {}
+   },
+   "tool": "answer_needs_you"
+  },
+  {
+   "after": {
+    "files": {},
+    "folders": [
+     "<home>/.founderizer"
+    ]
+   },
+   "answers": [
+    {
+     "headers": {
+      "Content-Type": "application/json"
+     },
+     "status": 200,
+     "text": "{\"db\": \"g1\", \"time\": 1763078400, \"ui_features\": [\"agent_auth\", \"agent_move\", \"agent_remove\", \"agent_rename\", \"agent_spelling\", \"attachments\", \"chat_apps\", \"conversations\", \"goals\", \"google\", \"login_create\", \"machine_access\", \"machine_check\", \"machine_signin\", \"machines\", \"manager_start\", \"mcp\", \"mcp_check\", \"memory_undo\", \"mobile\", \"need_clarify\", \"owner_knowledge\", \"people\", \"releases\", \"reporting_lines\", \"resource_grants\", \"responsibilities\", \"runtime_switch\", \"secrets\", \"server_prepare\", \"servers\", \"settings\", \"standing\", \"task_controls\", \"task_steering\", \"teams_claim\", \"triggers\", \"vault_access\"], \"head\": true}"
+    },
+    {
+     "headers": {
+      "Content-Type": "application/json"
+     },
+     "status": 200,
      "text": "{\"ok\": true, \"route\": \"/ui/needs/5\"}"
     }
    ],

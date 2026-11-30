@@ -58,7 +58,8 @@ extension OwnerTools {
     /// alone (`OwnerTools.filesWithAChoice` refused them beside a choice before any request).
     func answerNeed(_ args: [String: JSONValue], on hub: OwnerHub) throws -> JSONValue? {
         var body: [String: JSONValue] = [:]
-        for key in ["answer", "choice", "choices", "attachments"] {
+        // steps: the whole press of a card with steps (owner API 1.404), as `owner_mcp.py`'s `answer_need` sends it
+        for key in ["answer", "choice", "choices", "steps", "attachments"] {
             if let value = args[key], !value.isNull { body[key] = value }
         }
         let need = try Self.wholeNumber(args, "need")

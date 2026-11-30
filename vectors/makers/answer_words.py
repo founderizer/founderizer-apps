@@ -22,7 +22,10 @@ PAIRS = [("Yes", "Yes"), ("yes", "Yes"), ("  yes. ", "Yes"), ("YES!", "Yes"), ("
          # lowercased() and C#'s ToLowerInvariant() keep. (A decomposed "i\u0301" is not here: Python's compare drops
          # its mark, Swift's == does not, and an app that says "same" where the hub does not only sends a press,
          # which the hub takes.)
-         ("STRASSE", "Stra\u00dfe")]
+         ("STRASSE", "Stra\u00dfe"),
+         # Swift's lowercased() keeps the ligature "\ufb01" and the micro sign "\u00b5"; Python's casefold gives "fi" and
+         # the Greek mu "\u03bc", so an app's own compare must fold by casefold's table too (App shell, 29 November 2026)
+         ("\ufb01le", "file"), ("\u00b5s", "\u03bcs")]
 
 
 def python(hub, vault, releases, autopublish):

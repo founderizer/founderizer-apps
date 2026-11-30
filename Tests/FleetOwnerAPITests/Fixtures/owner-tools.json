@@ -3065,7 +3065,7 @@
    "annotations": {
     "readOnlyHint": false
    },
-   "description": "Needs you: Answer one Needs-you item: words only for an item with no options (the hub refuses an AI session's words to an item that has them), or choice, the index of one option the item offers, or choices, the indexes of the options it lets the owner tick together (its multi). Not for a secret's value, which never goes through a tool. When the item has pictures, see each one with read_attachment before you choose. Words that ask something back are an answer too: the item closes, and the manager replies with a new item. A yes of a team card (the manager's plan) changes the team: it adds or removes an agent, or changes a profile, the reporting lines or an owner file. attachments: at most four ids from attach_file. They go with an answer in words, or alone, as in the Founderizer app. A choice or choices carries no file. An item whose answer goes into a conversation takes none. Read the reply on the page owner_chat of the agent that asked; a question back comes as a new Needs-you item. The reply to an item of a conversation goes to the person, on the page conversation.",
+   "description": "Needs you: Answer one Needs-you item: words only for an item with no options (the hub refuses an AI session's words to an item that has them), or choice, the index of one option the item offers, or choices, the indexes of the options it lets the owner tick together (its multi), or steps on an item with steps, one index for each of its questions in one press (an ends option of question 1 goes as choice). Not for a secret's value, which never goes through a tool. When the item has pictures, see each one with read_attachment before you choose. Words that ask something back are an answer too: the item closes, and the manager replies with a new item. A yes of a team card (the manager's plan) changes the team: it adds or removes an agent, or changes a profile, the reporting lines or an owner file. attachments: at most four ids from attach_file. They go with an answer in words, or alone, as in the Founderizer app. A choice or choices carries no file. An item whose answer goes into a conversation takes none. Read the reply on the page owner_chat of the agent that asked; a question back comes as a new Needs-you item. The reply to an item of a conversation goes to the person, on the page conversation.",
    "inputSchema": {
     "additionalProperties": false,
     "properties": {
@@ -3093,6 +3093,12 @@
      "request_id": {
       "description": "A UUID. Give the same one again only to send a command once more after an answer was lost; otherwise leave it out.",
       "type": "string"
+     },
+     "steps": {
+      "items": {
+       "type": "integer"
+      },
+      "type": "array"
      }
     },
     "required": [
@@ -6258,5 +6264,5 @@
    "whole": []
   }
  ],
- "version": "2de3f9a1041e75bd4cf4404561a49acc84af3126e6050078a8b77e5bd251d97f"
+ "version": "419c47bac61ad592703d5a7831d1154f90671b0a55933626cc2fd78f45e8b16e"
 }

@@ -310,7 +310,8 @@ final class OwnerWriteTests {
     /// The media types come from the table's own facts (`owner_mcp.py` MEDIA_TYPES), by the ending in lower case.
     @Test func theMediaTypesAreTheTablesOwn() {
         let types = Fixture.table.mediaTypes
-        #expect(types.count >= 13 && Set(types.values).count == 13)        // the hub's ten, and Word, Excel, PowerPoint
+        // the hub's ten, Word, Excel, PowerPoint, and the iPhone's voice note (.m4a, audio/mp4: 41669a83a)
+        #expect(types.count >= 14 && Set(types.values).count == 14)
         for (ending, type) in types {
             #expect(MediaType.guess("a.\(ending)", types) == type, "\(ending)")
             #expect(MediaType.guess("a.\(ending.uppercased())", types) == type, "\(ending)")
