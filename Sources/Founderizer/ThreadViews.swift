@@ -75,10 +75,9 @@ struct ManagerView: View {
     /// Done "did not respond at all"): the chat's end takes the height that the card gave up, so the rows over it stay
     /// where they stand, until the chat's next move to its newest row (`toLatest`). The measures of the cards stand
     /// where no change draws the chat again (`FoldBox`): a card's height changes at each line of his answer and at each
-    /// frame of a window that he resizes, and the chat's whole body takes tens of milliseconds.
+    /// frame of a window that he resizes, and the chat's whole body takes tens of milliseconds. Only its `draw` draws the
+    /// chat again: when the room changes, and when a press inside a card makes it shorter (`FoldBox.shrinks`).
     @State private var foldBox = FoldBox()
-    /// One more when the room changes (`FoldRoom.measured`, a clear): the body reads the room again.
-    @State private var foldDraw = 0
     /// That room closes in a motion now (`toLatest`): a second move to the chat's end in the same update goes with it.
     @State private var roomCloses = false
     /// A move to the chat's end that waited while an answer of his waited (`toLatest`): it comes once none waits, also
@@ -221,9 +220,9 @@ struct ManagerView: View {
         // What it waits for, read once for its line and the two changes that follow it.
         let waiting = self.waiting
         // The chat's room under its last row, with the room that folded cards gave it (`FoldRoom`), read once for the
-        // room itself and for the measures of its end; `foldDraw` draws it again when it changes.
-        let _ = foldDraw
-        let room = Self.endRoom + foldBox.room.room(folded: foldedNow)
+        // room itself and for the measures of its end; `FoldBox.draw` draws it again when it changes.
+        let _ = foldBox.draw
+        let room = Self.endRoom + foldRoom
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Self.entrySpacing - Self.footer) {
@@ -327,11 +326,14 @@ struct ManagerView: View {
             .knowsFarEnd($farFromEnd, room: room)
             // **Room of folded cards that stands wholly under the view goes at once** (`FoldRoom`): nothing that
             // shows moves then. He scrolled up, or the card folded far over the chat's end (his answer from his
-            // phone): a room kept there stood blank at the chat's end until its next move to its newest row.
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                room > Self.endRoom && geometry.contentSize.height - geometry.visibleRect.maxY >= room - Self.endRoom
+            // phone): a room kept there stood blank at the chat's end until its next move to its newest row. Not in
+            // the frame of a fold or a shrink, whose room is the card's whole height until its new height comes
+            // (`FoldRoom.waitsForHeight`): that room stands under the view then, and its going moved every row over
+            // the card down. The room under the view is told with its height, so that its next height asks again.
+            .onScrollGeometryChange(for: Double.self) { geometry in
+                room > Self.endRoom && geometry.contentSize.height - geometry.visibleRect.maxY >= room - Self.endRoom ? room : 0
             } action: { _, under in
-                if under { clearFoldRoom() }
+                if under > 0, !foldBox.room.waitsForHeight(folded: foldedNow) { clearFoldRoom() }
             }
             // No row gets or loses its selectable words while the chat moves (`ChatWordsSelection`).
             .scrollsAsAChat(selection, store: store)
@@ -376,6 +378,8 @@ struct ManagerView: View {
                     toLatest(proxy)
                 }
             }
+            // a card that folded and brings no new height stands at its height after a moment (`FoldBox.sawFolded`)
+            .onChange(of: foldedNow, initial: true) { _, now in foldBox.sawFolded(now) }
             // A match of the search card: the chat draws back to it and shows it in its middle.
             .onChange(of: store.chatFocus, initial: true) { _, focus in reveal(focus, proxy) }
             .onChange(of: requests.map(\.id)) { _, _ in
@@ -520,13 +524,16 @@ struct ManagerView: View {
     /// The requests of this chat whose card stands folded now (`standsFolded`).
     private var foldedNow: Set<Int> { Set(mine.lazy.filter(standsFolded).map(\.id)) }
 
+    /// The room that folded and shrunk cards of this chat give its end now (`FoldRoom.room`); a card that left the
+    /// chat takes its room with it.
+    private var foldRoom: Double { foldBox.room.room(folded: foldedNow, in: Set(mine.map(\.id))) }
+
     /// An answer of his to a request of this chat waits its 5 seconds now (`AnswerHolds`).
     private var answerWaitsHere: Bool { mine.contains { AnswerHolds.shared.held($0, in: store) != nil } }
 
     /// The room of the folded cards goes (`FoldRoom.clear`), and the chat draws its end again.
     private func clearFoldRoom() {
-        foldBox.room.clear(folded: foldedNow)
-        foldDraw &+= 1
+        foldBox.clear(folded: foldedNow)
     }
 
     /// **The chat goes to its newest row**, and the room that folded cards gave its end goes with that move
@@ -543,7 +550,7 @@ struct ManagerView: View {
             return
         }
         latestWaits = false
-        let closes = roomCloses || foldBox.room.room(folded: foldedNow) > 0
+        let closes = roomCloses || foldRoom > 0
         guard closes, !reduceMotion, !farFromEnd else {
             clearFoldRoom()
             proxy.scrollTo("latest", anchor: .bottom)
@@ -571,10 +578,12 @@ struct ManagerView: View {
             // the card stands on the chat's page: an answer held here keeps its wait on every page, and the badge's
             // Undo brings him back to this chat (`AnswerHolds.Place`)
             .environment(\.cardOnPage, true)
+            // a press inside it that makes it shorter keeps its top too (`FoldBox.shrinks`)
+            .environment(\.chatFolds, foldBox)
             .padding(.bottom, Self.footer - (together ? Self.entrySpacing - 8 : 0))
             // its height, open or folded, for the room that its fold gives the chat's end (`FoldRoom`)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                if foldBox.room.measured(need.id, height: Double(height), folded: standsFolded(need)) { foldDraw &+= 1 }
+                foldBox.measured(need.id, height: Double(height), folded: standsFolded(need))
             }
             // its top in the chat's view or not: only a card whose top shows keeps it there as it folds (`FoldRoom`)
             .onGeometryChange(for: Bool.self) { proxy in
@@ -610,10 +619,93 @@ struct ManagerView: View {
     }
 }
 
-/// The measures of a chat's folding cards (`FoldRoom`), in a box that SwiftUI does not observe: a change draws nothing,
-/// and the chat reads it when it draws (`ManagerView.foldDraw`).
-@MainActor final class FoldBox {
-    var room = FoldRoom()
+/// The measures of a chat's folding cards (`FoldRoom`), in a box whose measures SwiftUI does not observe: a change of
+/// them draws nothing, and the chat reads them when it draws. `draw` draws the chat again.
+@MainActor @Observable final class FoldBox {
+    @ObservationIgnored var room = FoldRoom()
+    /// One more when the room changes (`FoldRoom.measured`, a clear, a shrink): the chat reads the room again.
+    var draw = 0
+
+    /// The motion of each card's shrink or growth (`shrinks`, `opens`), until its new height comes (`measured`).
+    @ObservationIgnored private var motions: [Int: Animation] = [:]
+    /// How many presses each card had: a press's moment after (`settle`) acts only while no later press came.
+    @ObservationIgnored private var presses: [Int: Int] = [:]
+    /// The chat's folded cards as its last update had them (`sawFolded`), and whether it had one.
+    @ObservationIgnored private var folded: Set<Int> = []
+    @ObservationIgnored private var sawFirst = false
+
+    /// **A press inside the card of request `id` makes it shorter in this update** (`FoldRoom.shrinks`, with
+    /// `pressedOver`): the chat draws its room in the same update, before the scroll view lays the shorter card out, and
+    /// in the card's own `motion` (nil: none), which the room's next change takes too (`measured`).
+    func shrinks(_ id: Int, pressedOver: Bool, motion: Animation?) {
+        room.shrinks(id, pressedOver: pressedOver)
+        motions[id] = motion
+        draw &+= 1
+        settle(id)
+    }
+
+    /// **A press inside the card of request `id` makes it taller in this update** (Details opened, the folded card
+    /// opened, a key's form open again over a failed step): the room that it holds takes up its growth once its new
+    /// height comes, in the card's own `motion`, which the caller's `withAnimation` gives the card, and the chat takes no
+    /// room away until then (`FoldRoom.opens`).
+    func opens(_ id: Int, motion: Animation?) {
+        guard room.holdsRoom(id) else { return }
+        room.opens(id)
+        motions[id] = motion
+        settle(id)
+    }
+
+    /// The chat's folded cards now (`ManagerView.foldedNow`): a card that folded and brings no new height stands at its
+    /// height after a moment (`settle`). None at the chat's first frame, whose folded cards hold no room.
+    func sawFolded(_ now: Set<Int>) {
+        let came = sawFirst ? now.subtracting(folded) : []
+        folded = now
+        sawFirst = true
+        for id in came { settle(id) }
+    }
+
+    /// **A shrink or a fold that brought no new height** (a press that changed nothing that shows; a key's card whose
+    /// check gives its place to the folded card with no change on the screen) stands at its height after the frame
+    /// (`FoldRoom.stood`): its room counted the card's whole height, blank under the chat's end, and kept the chat from
+    /// taking away a room that stands wholly under the view (`FoldRoom.waitsForHeight`).
+    private func settle(_ id: Int) {
+        let press = (presses[id] ?? 0) &+ 1
+        presses[id] = press
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, self.presses[id] == press else { return }
+            // a motion that no height took goes too: a later height outside it would change the room in it
+            self.motions[id] = nil
+            if self.room.stood(id, folded: self.folded.contains(id)) { self.draw &+= 1 }
+        }
+    }
+
+    /// The chat goes to its newest row, or its room stands wholly under the view (`FoldRoom.clear`): the room goes,
+    /// with the motions that waited for a height, and the chat draws its end again.
+    func clear(folded foldedNow: Set<Int>) {
+        room.clear(folded: foldedNow)
+        motions = [:]
+        draw &+= 1
+    }
+
+    /// The card of request `id` had `height` points in its last layout (`FoldRoom.measured`): the chat draws its room
+    /// again where it changed. **The new height of a card that shrank or grew in a motion changes the room in that
+    /// motion**: a room that changed at once while the card still moved took the chat's view with it, by as much (in a
+    /// copy of the app, 1 December 2026: Details closed in its 0.12 s, the room's second change outside it, and the rows
+    /// over the card went down 768 points).
+    func measured(_ id: Int, height: Double, folded: Bool) {
+        guard room.measured(id, height: height, folded: folded) else { return }
+        if let motion = motions.removeValue(forKey: id) {
+            withAnimation(motion) { draw &+= 1 }
+        } else {
+            draw &+= 1
+        }
+    }
+}
+
+extension EnvironmentValues {
+    /// The folds of the chat that a request's card stands in (`FoldBox.shrinks`), or nil outside a chat.
+    @Entry var chatFolds: FoldBox? = nil
 }
 
 /// **His words on their way** (`WordsOnTheirWay`; fix round 3, item 11): what the chat, its field and a request's card

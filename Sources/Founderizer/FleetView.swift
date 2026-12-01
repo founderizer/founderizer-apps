@@ -207,9 +207,10 @@ struct FleetView: View {
         }
         // **A task and a job open as one card over the window** (`FleetStore.detail`, `DetailCardView`): the job level
         // as high as its content, the task level and an ask's card at their own size, built once (`sized`). Esc goes one
-        // level back; Done and a click on the dimmed window close it.
+        // level back; Done and a click on the dimmed window close it. The job level keeps its top as it gets shorter, a
+        // press on the request's card in it too (`CardTop`).
         .fleetModal(item: $store.detail, sized: { DetailCardView.size(of: $0.shown) }, escape: { store.detailEscape() },
-                    name: SetupChannel.detailWindow) { card in
+                    keepsTop: { String(describing: $0.shown) }, name: SetupChannel.detailWindow) { card in
             DetailCardView(store: store, card: card)
                 .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
                 .environment(\.glyphPresence, glyphPresences)

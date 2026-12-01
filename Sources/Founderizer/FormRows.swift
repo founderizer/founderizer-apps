@@ -1,4 +1,5 @@
 import AppKit
+import FleetCore
 import SwiftUI
 
 // The owner's page and form pattern, after the Codex Settings references: a large page title, a page sidebar with
@@ -945,12 +946,17 @@ extension View {
     /// run the reads and the layout of a task's thread two times. When an item takes the other form, the card keeps
     /// its window and changes its size over `FleetMotion.cardGrows`. `escape`: what Esc does, where it is not the
     /// close of the card (the detail card's one level back); a click on the dimmed window still closes it. `name`: the
-    /// identifier of the card's window, for what reads the app's windows (`SetupChannel.over`).
+    /// identifier of the card's window, for what reads the app's windows (`SetupChannel.over`). `keepsTop`: for an item
+    /// whose card is as high as its content, what it shows; while that stays the same, the card keeps its top edge where
+    /// it stands as it gets shorter (`CardTop`), and nil centres it at each layout.
     func fleetModal<Item: Identifiable, Card: View>(item: Binding<Item?>, sized: @escaping (Item) -> CGSize?,
-                                                    escape: (() -> Void)?, name: String? = nil,
+                                                    escape: (() -> Void)?, keepsTop: ((Item) -> String?)? = nil,
+                                                    name: String? = nil,
                                                     @ViewBuilder card: @escaping (Item) -> Card) -> some View {
         background(FleetModalAnchor(card: item.wrappedValue.map { shown in
-            AnyView(FleetModalCard(dismiss: { item.wrappedValue = nil }, size: sized(shown)) { card(shown) })
+            let size = sized(shown)
+            return AnyView(FleetModalCard(dismiss: { item.wrappedValue = nil }, size: size,
+                                          keeps: size == nil ? keepsTop?(shown) : nil) { card(shown) })
         }, dismiss: escape ?? { item.wrappedValue = nil }, name: name))
     }
 }
@@ -960,12 +966,16 @@ private struct FleetModalCard<Card: View>: View {
     let dismiss: () -> Void
     /// The card's own size (`fleetModal(item:sized:escape:card:)`), or nil for a card as high as its content.
     let size: CGSize?
+    /// What a card as high as its content shows, while it keeps its top (`fleetModal`'s `keepsTop`), or nil.
+    let keeps: String?
     @ViewBuilder let card: () -> Card
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// **The card comes from 97% of its size over 0.18 s, while its window fades in** (`ModalHolder`; the owner's yes of
     /// 17 November 2026): it stood there in one frame. Each showing makes this view again, so each showing grows.
     @State private var arrived = false
+    /// The top that the card keeps while it gets shorter (`CardTop`).
+    @State private var tops = ModalTops()
 
     var body: some View {
         ZStack {
@@ -998,10 +1008,67 @@ private struct FleetModalCard<Card: View>: View {
             .accessibilityAddTraits(.isModal)
             .padding(32)
             .scaleEffect(arrived || reduceMotion ? 1 : 0.97)
+            // **The job's card keeps its top as it gets shorter** (`CardTop`; the owner, 1 December 2026: "ALL cards
+            // need to be super responsive and smooth"): his press folds the request's card in it, and the card stood
+            // in the middle again, so the folded card went down about 240 points from under the pointer, and again
+            // when his answer went. A card of its own size, and a change of what the card shows, stand in the middle,
+            // and the card's place goes there in the motion of its new size.
+            .modifier(ModalPlace(tops: tops, showing: keeps))
+            .animation(reduceMotion ? nil : FleetMotion.cardGrows, value: size)
         }.ignoresSafeArea()
         // The card is a window of its own over the app's window, so it takes the zoom he chose itself (View › Bigger).
         .viewZoomed()
         .onAppear { withAnimation(reduceMotion ? nil : FleetMotion.cardGrows) { arrived = true } }
+    }
+}
+
+/// The top that a modal's card keeps (`CardTop`), for what it shows, in a box that SwiftUI does not observe: its layout
+/// reads and writes it (`ModalPlace`), and a change draws nothing.
+private final class ModalTops {
+    private var top = CardTop()
+    private var showing: String?
+
+    /// The top of a card `height` points high in a room `room` points high, while it shows `showing`: what it shows
+    /// changed, the card stands in the middle again, and a card that keeps no top (nil) stands there at each layout.
+    func place(height: Double, room: Double, showing: String?) -> Double {
+        if showing != self.showing || showing == nil {
+            top = CardTop()
+            self.showing = showing
+        }
+        return top.place(height: height, room: room)
+    }
+}
+
+/// **The modal's card in the window's room**: in the middle, or, for a card that keeps its top (`showing`), at the top
+/// that it stood at while it gets shorter (`CardTop`). The room is the whole window, as the backdrop's.
+private struct ModalPlace: ViewModifier {
+    let tops: ModalTops
+    let showing: String?
+
+    func body(content: Content) -> some View {
+        Place(tops: tops, showing: showing) { content }
+    }
+
+    private struct Place: Layout {
+        let tops: ModalTops
+        let showing: String?
+
+        /// The window's room, and the card's own size on a side that the proposal leaves open, as a stack's.
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let card = subviews.first?.sizeThatFits(proposal) ?? .zero
+            return CGSize(width: proposal.width ?? card.width, height: proposal.height ?? card.height)
+        }
+
+        /// A layout with no height proposed only measures the card at its own size, and keeps no top (`CardTop`).
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            let room = ProposedViewSize(bounds.size)
+            for card in subviews {
+                let height = card.sizeThatFits(room).height
+                let top = proposal.height == nil ? max(0, (bounds.height - height) / 2)
+                    : CGFloat(tops.place(height: Double(height), room: Double(bounds.height), showing: showing))
+                card.place(at: CGPoint(x: bounds.midX, y: bounds.minY + top), anchor: .top, proposal: room)
+            }
+        }
     }
 }
 

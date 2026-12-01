@@ -151,6 +151,9 @@ struct NeedAnswerBox: View {
     /// a held answer is the page that shows (`AnswerHolds.Place`); in the card's own window, that window, which becomes
     /// the badge of it (`NeedWindows`); else a card that is on neither (the job's detail card).
     @Environment(\.cardOnPage) private var cardOnPage
+    /// The folds of the chat that the card stands in (`FoldBox.shrinks`): his clarification field going keeps the
+    /// card's top where it shows. Nil outside a chat.
+    @Environment(\.chatFolds) private var chatFolds
     private var holdPlace: AnswerHolds.Place {
         onStep || cardOnPage ? .page(store.destination.page) : cardWindow != nil ? .window : .card
     }
@@ -1055,6 +1058,8 @@ extension NeedAnswerBox {
             // the hub refused stay here, with the request line's reason.
             if sent || (store.pending?.command == command && store.pending?.refusal == nil) {
                 clarifyText = ""
+                // the field at the card's foot goes: in a chat, the card keeps its top where it shows (`FoldBox.shrinks`)
+                if clarifying { chatFolds?.shrinks(need.id, pressedOver: false, motion: nil) }
                 clarifying = false
                 leaveClarify()
                 Self.clarifyDrafts[clarifyDraftKey] = nil
@@ -1256,6 +1261,23 @@ struct NeedRequestCard: View {
         get { opened ?? (cardWindow != nil) }
         nonmutating set { opened = newValue }
     }
+    /// **In a chat, a press inside the card that makes it shorter keeps what stands over it where it stands**
+    /// (`FoldRoom.shrinks`; the review of 1 December 2026): the card says it to the chat in the update of the press,
+    /// and the chat's end takes the height that it gave up, as for a fold. Said one update later, by the card's new
+    /// height, it came after the scroll view had moved every row over the card down. Nil outside a chat.
+    @Environment(\.chatFolds) private var chatFolds
+    /// His press on the card's title or on Details opens or closes its long part, in the card's own motion, which the
+    /// chat's room takes too (`FoldBox.shrinks`, `opens`). **A close keeps the press under the pointer** where all that
+    /// goes stands under what he pressed (`pressedOver`: the title; Details on an open card whose reason stands whole),
+    /// also with the card's top over the view (he scrolled down to read Details). Where words over the link go too (an
+    /// older card's long reason, an answered card that folds whole), the card's top in the view decides, as for a fold.
+    private func toggleLongPart(pressedOver: Bool) {
+        let motion: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.12)
+        withAnimation(motion) {
+            if expanded { chatFolds?.shrinks(need.id, pressedOver: pressedOver, motion: motion) } else { chatFolds?.opens(need.id, motion: motion) }
+            expanded.toggle()
+        }
+    }
     /// His answer as the outbox saved it, kept from the frame it went until the reading says the request is answered
     /// (`WordsOnTheirWay`): the store lets the request go with its receipt, a round trip before that reading.
     @State private var sent: PendingRequest?
@@ -1380,7 +1402,15 @@ struct NeedRequestCard: View {
                 let names = need.answeredWithKey || ranAnswer != nil ? nil : store.cardNames(for: need)
                 let files = store.answerFiles(of: need)
                 VStack(alignment: .leading, spacing: 0) {
-                    Button { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { expanded = true } } label: {
+                    Button {
+                        // the chat's room takes up its growth in its motion (`FoldBox.opens`); while his answer waits
+                        // the card stays folded, and a second press of his changes nothing
+                        let motion: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.12)
+                        withAnimation(motion) {
+                            if !answerWaits, !foldedByWait { chatFolds?.opens(need.id, motion: motion) }
+                            expanded = true
+                        }
+                    } label: {
                         folded(names: names).padding(FormMetrics.rowInset)
                             .padding(.bottom, files.isEmpty ? 0 : 8 - FormMetrics.rowInset)
                             .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -1672,7 +1702,13 @@ struct NeedRequestCard: View {
     private func took(_ look: KeySaveLook?) {
         var next = keySave
         guard next.take(look) else { return }
-        withAnimation(reduceMotion ? nil : FleetMotion.keySave) {
+        // the card closes to its title and the ring, as a card folds: its top stays where it shows (`chatFolds`), in
+        // the card's own motion
+        let collapses = next.collapsed(expanded: look == .goes ? false : expanded)
+        let motion: Animation? = reduceMotion ? nil : FleetMotion.keySave
+        withAnimation(motion) {
+            if collapses, !keyCollapsed { chatFolds?.shrinks(need.id, pressedOver: false, motion: motion) }
+            if !collapses, keyCollapsed { chatFolds?.opens(need.id, motion: motion) }
             if look == .goes { expanded = false }
             keySave = next
         }
@@ -1701,7 +1737,14 @@ struct NeedRequestCard: View {
                                     .padding(.bottom, 2)
                             }
                             SecretRequestForm(store: store, need: need, onLook: { took($0) }) {
-                                withAnimation(reduceMotion ? nil : FleetMotion.keySave) { keySave.end() }
+                                // Done after a failed step (or a step's words): a request that has its answer folds
+                                // now, as a card folds, in the card's own motion (`FoldBox.shrinks`). Every other end
+                                // of the form (a save, a decline, his words) finds the card folded already.
+                                let motion: Animation? = reduceMotion ? nil : FleetMotion.keySave
+                                withAnimation(motion) {
+                                    if keySave.look == .failed { chatFolds?.shrinks(need.id, pressedOver: false, motion: motion) }
+                                    keySave.end()
+                                }
                             }
                         }
                         .onPreferenceChange(SecretFormWidth.self) { width in if let width { formWidth = width } }
@@ -1734,7 +1777,7 @@ struct NeedRequestCard: View {
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Button { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { expanded.toggle() } } label: {
+                Button { toggleLongPart(pressedOver: true) } label: {
                     HStack(alignment: .firstTextBaseline) {
                         titleWords(badges: true).multilineTextAlignment(.leading)
                         Spacer(minLength: 8)
@@ -1808,9 +1851,7 @@ struct NeedRequestCard: View {
             // the details came in over it, and the link went down under them.
             if first, hasMore {
                 HStack(spacing: 10) {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) { expanded.toggle() }
-                    } label: {
+                    Button { toggleLongPart(pressedOver: need.isOpen && short) } label: {
                         HStack(spacing: 3) {
                             // the door's card shows its script there, as the owner approved it ("Yes, as shown")
                             Text(need.details != nil ? (need.door_host != nil ? "Script" : "Details")

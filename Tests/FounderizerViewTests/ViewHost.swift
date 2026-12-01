@@ -66,21 +66,36 @@ import Vision
         // waited for a thread for ever: the run stood until its silence ended it. The registration domain is this
         // process's own, so nothing is written.
         TestDefaults.registerForThisProcess(["NSAutomaticWindowAnimationsEnabled": false])
-        _ = NSApplication.shared
-        LostKeys.install()              // before the first window: a key that goes nowhere plays no sound
-        NSApp.setActivationPolicy(.prohibited)
-        // the queue of the app's events runs, so that a key that a view posts again comes back through it
-        NSApp.finishLaunching()
+        // AppKit starts in the keeper's timer (`startAppKit`), not here: a stop that its start leaves would end the
+        // executor's run in this pass, before the keeper holds it
         keepTheMainLoop()
         precondition(Set(Localized.bundle.localizations).isSubset(of: ["en", "Base"]),
                      "the views of a test draw English: the bundle of the app's words holds another language")
     }()
     private static var kept: TestDefaults?
 
+    /// **AppKit's start**, in the keeper's timer before it holds the main run loop (`keepTheMainLoop`), never in `ready`
+    /// (the second reader of 94569ebbf): `ready` runs in a job of the main queue, in the executor's own run, and a stop
+    /// that AppKit's start leaves behind ended that run in the same pass. In the timer, such a stop meets only the
+    /// executor's run, whose stop is never read again, or one of the keeper's turns.
+    private static func startAppKit() {
+        _ = NSApplication.shared
+        LostKeys.install()              // before the first window: a key that goes nowhere plays no sound
+        NSApp.setActivationPolicy(.prohibited)
+        // the queue of the app's events runs, so that a key that a view posts again comes back through it
+        NSApp.finishLaunching()
+    }
+
     /// The waits of the bodies (`turn`) that run now, one inside the other.
     private static var turning = 0
     /// Whether the keeper of the main run loop runs (`keepTheMainLoop`).
     private(set) static var keeping = false
+    /// The same, for a read from any thread with no wait for the main actor (`keeperRuns`).
+    nonisolated static let started = OSAllocatedUnfairLock(initialState: false)
+    /// Whether a test touched `ready` already from `keeperRuns`, and the one end of the wait for the keeper in this
+    /// process (`keeperRuns`).
+    nonisolated private static let touched = OSAllocatedUnfairLock(initialState: false)
+    nonisolated private static let keeperDeadline = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
 
     /// **A stop of the main run loop ends no test process** (`MainLoopKeeperTests`). AppKit stops the main run loop
     /// (CFRunLoopStop) after the window server's events and after a posted event, to end its own wait for the next
@@ -96,15 +111,18 @@ import Vision
     /// It starts from a timer, and never from a block performed on the run loop: the run loop takes the blocks of one
     /// pass as one list, so a block that never ends holds the blocks that came with it for ever, and a body among
     /// them never runs (two of three runs of the group of 28 November 2026 lost a body so, and each test after it
-    /// failed). It starts outside every wait of a body: inside one, it would never let that wait end. Nothing that the
-    /// tests run as a job of the main queue runs the main run loop outside `turn`, so it never starts inside such a
-    /// job, where the main queue's later jobs would wait for it.
+    /// failed). It starts outside every wait of a body: inside one, it would never let that wait end. No body runs
+    /// before it (`keeperRuns`), so no body's wait puts its start off. Nothing that the tests run as a job of the main
+    /// queue runs the main run loop outside `turn`, so it never starts inside such a job, where the main queue's later
+    /// jobs would wait for it.
     private static func keepTheMainLoop(after seconds: Double = 0) {
         let at = CFAbsoluteTimeGetCurrent() + seconds
         let start = CFRunLoopTimerCreateWithHandler(kCFAllocatorDefault, at, 0, 0, 0) { _ in
             MainActor.assumeIsolated {
                 guard turning == 0 else { return keepTheMainLoop(after: 0.05) }   // inside a wait: after it
+                startAppKit()
                 keeping = true
+                started.withLock { $0 = true }
                 while true {
                     // a mode with nothing to run returns at once: a short rest, and not a loop that takes a core
                     if CFRunLoopRunInMode(.defaultMode, 1e10, false) == .finished {
@@ -153,7 +171,7 @@ import Vision
     /// defaults hold only the hub's address: no draft or choice of an earlier test.
     static func store(_ state: HubState, pageWrites: NotificationCenter = .default) -> FleetStore {
         _ = ready
-        if let kept {
+        if keeperHolds("store"), let kept {
             for key in kept.dictionaryRepresentation().keys { kept.removeObject(forKey: key) }
             kept.set("http://127.0.0.1:9", forKey: "hubAddress")
         }
@@ -166,6 +184,7 @@ import Vision
     /// (`FounderizerApp`), whatever the Mac's look.
     static func window(_ store: FleetStore, size: NSSize = NSSize(width: 1180, height: 900)) -> NSWindow {
         _ = ready
+        guard keeperHolds("window") else { return unshown(size) }
         let host = NSHostingView(rootView: FleetView(store: store)
             .preferredColorScheme(.dark)
             .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
@@ -177,6 +196,7 @@ import Vision
     /// The same window, for any view, laid out.
     static func window(showing view: NSView, size: NSSize) -> NSWindow {
         _ = ready
+        guard keeperHolds("window") else { return unshown(size) }
         let window = KeyWindow(contentRect: NSRect(origin: NSPoint(x: -40000, y: -40000), size: size),
                                styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -187,6 +207,27 @@ import Vision
         window.orderFront(nil)
         window.makeKey()
         turn(0.2)                       // its first draw; a test then waits for what it reads (`middle`)
+        return window
+    }
+
+    /// **A window or a store of the views comes only once the keeper runs** (Hub core's read of c1014c684). AppKit
+    /// starts in the keeper's timer (`startAppKit`), so before it a window would come with no NSApp and no
+    /// `.prohibited` policy: a Dock icon, or the owner's focus taken. Every body runs after it (`keeperRuns`); a test
+    /// that makes one outside a body before the keeper runs fails with these words, which name it, and gets a window
+    /// that is never shown (`unshown`), or a store that leaves what all the tests share as it was.
+    static func keeperHolds(_ step: String, running: Bool = keeping) -> Bool {
+        if running { return true }
+        let test = Test.current?.name ?? "a test"
+        Issue.record(Comment(rawValue: "ViewHost.\(step) ran before the keeper of the main run loop, in \(test): AppKit "
+            + "has not started, so a window would have no .prohibited policy. Make it inside ViewHost.onMainLoop."))
+        return false
+    }
+
+    /// A window that is never shown and holds nothing: what a step that `keeperHolds` refused gives back.
+    private static func unshown(_ size: NSSize) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false     // a test's `close` must not release it one more time
         return window
     }
 
@@ -226,6 +267,7 @@ import Vision
     nonisolated static func onMainLoop<Seen: Sendable>(limit: Double = 50,
                                                        _ body: @escaping @MainActor () throws -> Seen) async throws
         -> (seen: Seen, screen: Screen) {
+        try await keeperRuns(within: limit)
         let turn = try await Turnstile.shared.enter()
         // the turn ends when the body itself has ended on the main loop, not when the test stops waiting for it: a
         // body that outlived its limit still runs, and the next one must not run inside it (review of 21 November
@@ -233,6 +275,36 @@ import Vision
         return try await alone(limit: limit, body,
                                overran: { words in Task { await Turnstile.shared.overran(turn, words) } },
                                ended: { Task { await Turnstile.shared.leave() } })
+    }
+
+    /// **No body runs before the keeper of the main run loop** (`keepTheMainLoop`, `MainLoopKeeperTests`). The keeper
+    /// starts from its timer only while no body waits in `turn`, so bodies that came one after the other put its start
+    /// off again and again: the timer fired inside a body's wait each time. In each short gap between two bodies the
+    /// only run of the main run loop was then Swift's main executor's, and one of AppKit's stops there ended the
+    /// process (three view shards of the ship batch of 30 November 2026, 00:24 UTC, after 2 to 50 s). So each test
+    /// waits here, before its turn, until the keeper runs: no body waits when the timer fires, and the keeper starts at
+    /// its first fire. It still starts only from its timer, never from a block performed on the run loop or a job of
+    /// the main queue (`keepTheMainLoop`). Bounded by the body's own limit (`onMainLoop`'s `limit`, 50 s by default),
+    /// counted once for the process from the first test that waits: a test of the main actor that does not go through
+    /// ViewHost can hold the main thread, and the timer's fire with it, on a busy Mac (Hub core's read of 30 November
+    /// 2026), so a shorter bound would be a new early end. It never waits for the main actor: `started` is read under a
+    /// lock.
+    nonisolated static func keeperRuns(within seconds: Double) async throws {
+        // Once the keeper runs, no wait at all, and never for the main actor (the second reader of 94569ebbf): a body
+        // that holds the main thread outside `turn` past its limit must not hold the next test here, before
+        // `Turnstile.enter`, where it fails at once (`overran`).
+        if started.withLock({ $0 }) { return }
+        // The first touch of `ready` makes the keeper's timer; it goes to the main actor with no wait for it.
+        if touched.withLock({ was in defer { was = true }; return !was }) { Task { @MainActor in _ = ready } }
+        // One end for the whole process, from the first test that waits: a keeper that never starts fails each later
+        // test at once, not after its own limit each time.
+        let end = keeperDeadline.withLock { $0 = $0 ?? .now + .milliseconds(Int(seconds * 1000)); return $0! }
+        while ContinuousClock.now < end {
+            if started.withLock({ $0 }) { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if started.withLock({ $0 }) { return }
+        throw Missing(description: "the keeper of the main run loop did not start before this process's deadline")
     }
 
     /// The wait of the test bodies for their turn, in the order in which they came. Each turn has its number, so a
@@ -287,6 +359,14 @@ import Vision
             CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
                 MainActor.assumeIsolated {
                     _ = ready
+                    // every body runs inside the keeper's run (`keeperRuns`), where AppKit has started: a body before
+                    // it would leave the gap after it to the executor's own run, which one of AppKit's stops ends with
+                    // the process, and `Screen.now` would read an NSApp that AppKit has not made yet
+                    guard keeping else {
+                        ended()
+                        done.resume(throwing: Missing(description: "a body ran before the keeper of the main run loop"))
+                        return
+                    }
                     let before = Screen.now
                     var cameActive = false
                     let watch = NotificationCenter.default.addObserver(

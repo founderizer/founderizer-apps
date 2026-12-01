@@ -99,7 +99,14 @@ him, and Needs you has them all in its lane; one he answered stays in the chat, 
 folds the card at once, also with Details open, and a card whose top shows keeps that top where it stands** (`FoldRoom`,
 `NeedRequestCard.answerWaits`; the owner, 1 December 2026: "ALL cards need to be super responsive and smooth"): nothing
 over it moves, the rows under it come up, and the chat's end keeps the height that it gave up until the chat's next move to
-its newest row, which closes that room in the motion of Latest. While an answer of his to the chat waits its 5 seconds,
+its newest row, which closes that room in the motion of Latest. **A press inside a card that makes it shorter keeps the
+rows over the card the same way** (`FoldRoom.shrinks`), in the card's own motion: Details or Show less closed and an
+answered card that he folds again by its title keep the press under the pointer where all that goes stands under it; an
+older card's long reason that folds over the link, a key's form that closes over his save and his clarification field
+that goes follow the rule of a fold. While a card holds such a room, the room takes up each change of the card's
+height, in the card's own motion: a line that he types in it, a reply in its talk, or the card opened again moves
+nothing over it. **The job's card over the window keeps its top as it gets shorter** (`CardTop`), with the request's
+card in it. While an answer of his to the chat waits its 5 seconds,
 the chat moves to its end by itself only once that answer goes. Each is a card because it is a form, and not
 because it stands in a conversation. The plan of a task that runs is no card either: it stands open under the thread's
 latest activity in the box of an open fold, with no fold over it, and goes when the task ends (`LivePlan`; the owner's
