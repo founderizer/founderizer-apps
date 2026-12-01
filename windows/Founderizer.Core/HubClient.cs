@@ -305,17 +305,9 @@ public sealed partial class HubClient : IDisposable
 
     /// <summary>The eight characters of a code from what the owner typed, or null: what the hub takes. The alphabet
     /// leaves out the letters and digits that look alike, so a code holds no I, O, 0 or 1. A code of 13 characters, which
-    /// carries its hub, is read by <see cref="PairingCode"/>, which gives its last 8 to this.</summary>
-    public static string? NormalizedCode(string typed)
-    {
-        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-        var code = new StringBuilder();
-        foreach (var c in typed.ToUpperInvariant())
-            if (!char.IsWhiteSpace(c) && c != '-') code.Append(c);
-        if (code.Length != 8) return null;
-        foreach (var c in code.ToString()) if (!alphabet.Contains(c)) return null;
-        return code.ToString();
-    }
+    /// carries its hub, is read by <see cref="PairingCode"/>, which gives its last 8 to this. One rule reads a code's
+    /// letters (<see cref="PairingCode.Letters"/>): only a to z become capitals.</summary>
+    public static string? NormalizedCode(string typed) => PairingCode.Letters(typed) is { Length: 8 } letters ? letters : null;
 
     /// <summary>The kind of app that this library is, which an enrollment names (owner API 1.149): the hub calls a new
     /// device of this kind "PC", and its messages say via=Windows. The iPhone sends no kind, which is "iphone".</summary>

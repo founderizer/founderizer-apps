@@ -35,6 +35,24 @@ public sealed record MobileSnapshot(
     /// <summary>The hub's change token as one that the wait can ask from, or null.</summary>
     public LiveToken? LiveToken => Core.LiveToken.Parse(Token);
 
+    /// <summary>**The Needs-you items that this reading left out** (FleetCore's <c>SoftList</c>, its <c>$needs</c>): the rows of
+    /// <c>needs</c> and <c>answered_needs</c> that did not decode, which <see cref="HubDecode.Snapshot"/> left out so that the
+    /// rest of the reading stays (Founderizer 0.1.527 on the Mac and the iPhone). 0 for a reading that read whole.</summary>
+    [JsonIgnore] public int NeedsLeftOut { get; init; }
+
+    /// <summary>One log line for each item left out: its list, its place, its id when the id reads and the field that did
+    /// not decode, never a value of it.</summary>
+    [JsonIgnore] public IReadOnlyList<string> LeftOutLines { get; init; } = [];
+
+    /// <summary>The reading left out an item that did not decode (the Mac's <c>leavesNeedsOut</c>).</summary>
+    [JsonIgnore] public bool LeavesNeedsOut => NeedsLeftOut > 0;
+
+    /// <summary>**This item can be one that the reading left out** (the Mac's rule of 8a3ad1a0c): the reading left one out,
+    /// and it shows this one in neither list. An item that it shows, open or answered, is known; while it can be left
+    /// out, its absence proves nothing, and no place takes it for answered or gone.</summary>
+    public bool MayBeLeftOut(long need) =>
+        LeavesNeedsOut && !Needs.Any(n => n.Id == need) && AnsweredNeeds?.Any(n => n.Id == need) != true;
+
     /// <summary>The hub serves this owner feature.</summary>
     public bool Offers(string feature) => UiFeatures is not null && UiFeatures.Contains(feature);
 

@@ -141,6 +141,63 @@ public sealed class NeedClarifyTests
         }
     }
 
+    /// <summary>**A card that a reading can have left out keeps his words in its field; a card that the reading shows
+    /// answered, or that a whole reading does not show, loses them** (the PC's soft decode, part 2; the iPhone's
+    /// <c>stays</c> of 8a3ad1a0c). The bugs: one row that does not decode for a moment takes away the words that he typed
+    /// under its card; the Discard of his refused message under such a card loses its words, as the reading cannot say
+    /// that the card takes a message (the readers of 79962390d); or the words of a card that another device answered stay
+    /// while another row is left out.</summary>
+    [TestMethod]
+    public async Task AFieldStaysForACardThatAReadingLeftOutAndGoesForOneThatEnded()
+    {
+        var folder = Directory.CreateTempSubdirectory("founderizer-clarify-").FullName;
+        using var hub = new FakeHub { Snapshot = Fleet() };
+        try
+        {
+            await using var store = new OwnerStore(new StoreSettings { Folder = folder, Keys = new MemoryKeyStore("device-key-1") });
+            await store.ConnectAsync(hub.Address.ToString());
+            store.Unlock();
+            await store.RefreshAsync();
+            Assert.IsTrue(store.OpenClarify(1) && store.OpenClarify(2));
+            store.SetClarifyDraft(1, "Which customer is it?");
+            hub.Refuse = (409, """{"error":"an item of a conversation is that person's question"}""");
+            await store.TalkAsync(1);
+            hub.Refuse = null;
+            Assert.IsTrue(store.State.Pending?.Refusal is not null && !store.State.ClarifyDrafts.ContainsKey(1), "refused: the outbox has his words");
+            store.SetClarifyDraft(2, "Can it wait a week?");
+
+            // card 1's row does not decode in the next reading: it can be the card left out, and the Discard of the refused
+            // message gives his words back to its field
+            hub.Snapshot["needs"]![0]!["raised"] = "soon";
+            await store.RefreshAsync();
+            Assert.IsTrue(store.State.Fleet!.MayBeLeftOut(1));
+            store.DiscardRefused();
+            Assert.AreEqual(("Which customer is it?", "Can it wait a week?"),
+                            (store.State.ClarifyDrafts.GetValueOrDefault(1), store.State.ClarifyDrafts.GetValueOrDefault(2)));
+
+            // card 1 shows answered while card 2's row does not decode: card 1 is known, and its words go
+            var answered = SampleFleet.Need(1, "Refund an order from 45 days ago?", "w", "manager", Now - 2400, "Refund it");
+            answered["answer"] = "Refund it";
+            answered["answered"] = Now - 10;
+            var two = (JsonObject)hub.Snapshot["needs"]![1]!.DeepClone();
+            two["raised"] = "soon";
+            hub.Snapshot["needs"] = new JsonArray(two);
+            hub.Snapshot["answered_needs"] = new JsonArray(answered);
+            await store.RefreshAsync();
+            Assert.IsFalse(store.State.ClarifyDrafts.ContainsKey(1), "shown answered: its words go");
+            Assert.AreEqual("Can it wait a week?", store.State.ClarifyDrafts.GetValueOrDefault(2), "card 2 can be the one left out");
+
+            // a whole reading that shows neither: both are gone
+            hub.Snapshot["needs"] = new JsonArray();
+            await store.RefreshAsync();
+            Assert.AreEqual(0, store.State.ClarifyDrafts.Count);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     /// <summary>Bugs of the review of 21 November 2026, in a view's field: the field's own empty text, when the card
     /// folded under his answer, went to the store as his words and wrote over the words that it keeps for the card, so
     /// the card that opened again after a refused answer had an empty field; a draw from a state older than his last key

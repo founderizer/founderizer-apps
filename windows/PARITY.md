@@ -154,6 +154,12 @@ Mac, and a device route is all that the PC reaches.
 
 ## What no feature name carries
 
+- **Each Needs-you item reads on its own** (the Mac's and the iPhone's `SoftList` of Founderizer 0.1.527): built in the
+  PC's decode (`HubDecode.Snapshot`: a row that does not decode is left out, with one line of update.log, and the rest of
+  the reading stays; `MobileSnapshot.MayBeLeftOut` for an item in neither list), and in the store (part 2): for an item
+  that can be left out, a card's field of Needs clarification, its notification and the presses of its steps stay, and a
+  press or an answer that waits for it goes nowhere, as for an item that closed, with his typed words kept in the card's
+  draft (README.md, "Each Needs-you item of GET /ui/mobile reads on its own").
 - **Where the window opens** (`Fleet/WindowPlace.cs`, `MainWindow.OpenPlace`; the owner's answer of 29 November 2026 to
   point 4 of the PC's branding list, "1440 x 900, centred"):
   - **The first window** is 1440 x 900 in the middle of the work area (the screen less the taskbar) of the screen that

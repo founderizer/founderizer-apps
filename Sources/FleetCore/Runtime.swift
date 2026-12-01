@@ -379,7 +379,7 @@ public enum OwnerCommand: Codable, Equatable, Sendable {
             guard text.isEmpty else { throw HubError.invalidResponse }
             return [:]
         case .machineSignin(_, let runtime, let replace):
-            // Grok has no sign-in path, here or in the hub: xAI's terms do not let a third party run it this way.
+            // Grok has no sign-in path, here or in the hub: it needs none, as it runs on the owner's xAI key.
             guard MachineLogin.canSignIn(runtime), text.isEmpty else { throw HubError.invalidResponse }
             // `replace` is part of the body, so a repeat of one request_id is the same request and a change of
             // mind is a new one.

@@ -101,6 +101,11 @@ public sealed class HubException : Exception
         _ => $"The hub refused this phone ({auth}).",
     };
 
+    /// <summary>The owner's words of a code that does not work (the Mac's <c>codeDidNotWork</c>): the hub refused it, or
+    /// this PC sent it nowhere (<c>OwnerStore.EnrollAsync</c>: a code of 13 whose address is no machine of this PC's
+    /// network).</summary>
+    public const string CodeDidNotWork = "This code did not work. Make a new one on your Mac.";
+
     /// <summary>What a refusal of the enrollment means. The hub answers 403 for two things here (the address is not one
     /// of its devices, or the code did not work), and they ask for different steps.</summary>
     public static string EnrollWords(HubException error) => error switch
@@ -108,7 +113,7 @@ public sealed class HubException : Exception
         { Kind: HubErrorKind.Refusal, Status: 429 } => "Too many wrong codes. Wait an hour, or make a new code.",
         { Kind: HubErrorKind.Refusal, Status: 403 } when (error.HubWords ?? "").Contains("owner device", StringComparison.OrdinalIgnoreCase)
             => "Your hub does not know this phone. Add it on your Mac.",
-        { Kind: HubErrorKind.Refusal, Status: 403 } => "This code did not work. Make a new one on your Mac.",
+        { Kind: HubErrorKind.Refusal, Status: 403 } => CodeDidNotWork,
         _ => error.Message,
     };
 }

@@ -44,6 +44,32 @@ public sealed class StoreTests
         return store;
     }
 
+    /// <summary>**A Needs-you item that a reading left out is one line of update.log, once in a run of the app**
+    /// (<see cref="StoreSettings.LeftOut"/>; FleetCore's SoftList logs each row that it leaves out): the bad row stands in
+    /// each reading while it lasts, and the other items show. The bugs: a line at each read, every 10 seconds, for as long
+    /// as the hub keeps the row; or no trace at all of a question that the owner does not see.</summary>
+    [TestMethod]
+    public async Task ALeftOutItemIsOneLineOfTheLogOnceInARun()
+    {
+        var lines = new ConcurrentQueue<string>();
+        var bad = SampleFleet.Need(7, "Pay the invoice?", "w", "manager", SampleFleet.Now, "Yes");
+        bad["raised"] = "soon";
+        hub.Snapshot["needs"]!.AsArray().Add(bad);
+        await using var store = new OwnerStore(new StoreSettings
+        {
+            Folder = folder, Keys = new MemoryKeyStore("device-key-1"), LeftOut = lines.Enqueue,
+        });
+        await store.ConnectAsync(hub.Address.ToString());
+        store.Unlock();
+        await store.RefreshAsync();
+        CollectionAssert.AreEqual(new long[] { 1, 2 }, store.State.Fleet!.Needs.Select(n => n.Id).ToArray(), "the other items show");
+        hub.Snapshot["token"] = "boot.1.2";
+        await store.RefreshAsync();
+        Assert.AreEqual("boot.1.2", store.State.Fleet!.Token, "a second reading, with the same bad row");
+        CollectionAssert.AreEqual(new[] { "Left out row 2 of needs (id 7): its field raised does not decode. The hub keeps the row." },
+                                  lines.ToArray());
+    }
+
     [TestMethod]
     public async Task AReadKeepsTheFleetAndAnUnchangedFleetIsA304()
     {

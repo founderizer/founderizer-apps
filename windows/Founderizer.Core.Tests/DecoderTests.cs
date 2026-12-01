@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -109,12 +110,106 @@ public sealed class DecoderTests
         var recent = Snapshot();
         recent["recent"]!.AsArray().Add(Head(2));
         Refused(() => HubDecode.Snapshot(Bytes(recent)), "two recent");
-        var secret = Snapshot();
-        secret["needs"]![0]!["secret"] = "a key";
-        Refused(() => HubDecode.Snapshot(Bytes(secret)), "a secret that is no object");
         Refused(() => HubDecode.Snapshot(new byte[HubDecode.SnapshotLimit + 1]), "too large");
         Refused(() => HubDecode.Snapshot("[]"u8), "not an object");
         Refused(() => HubDecode.Snapshot("null"u8), "null");
+    }
+
+    /// <summary>**One Needs-you item that does not decode is left out, and the rest of the reading stays** (FleetCore's
+    /// <c>SoftList</c>, 3d2c7fda4; the PC's soft decode of the needs): a row with a field of a wrong type, a row with no
+    /// required field, a null row, and a row whose secret is no object, in <c>needs</c> and in <c>answered_needs</c>. The
+    /// other rows read in their order. The bug: one bad item refused the whole reading, and the PC showed no state at
+    /// all.</summary>
+    [TestMethod]
+    public void ANeedsYouItemThatDoesNotDecodeIsLeftOutAndTheRestReads()
+    {
+        var s = Snapshot();
+        var title = Need(3);
+        title["title"] = 5;
+        var noTodo = Need(4);
+        noTodo.Remove("todo");
+        var secret = Need(5);
+        secret["secret"] = "a key";
+        s["needs"] = new JsonArray(Need(1), title, null, Need(6), noTodo, secret);
+        var answered = Need(8);
+        answered["raised"] = "yesterday";
+        s["answered_needs"] = new JsonArray(Need(2), answered);
+        var read = HubDecode.Snapshot(Bytes(s));
+        CollectionAssert.AreEqual(new long[] { 1, 6 }, read.Needs.Select(n => n.Id).ToArray(), "the other rows, in their order");
+        CollectionAssert.AreEqual(new long[] { 2 }, read.AnsweredNeeds!.Select(n => n.Id).ToArray());
+        Assert.AreEqual(5, read.NeedsLeftOut);
+        Assert.AreEqual("gen", read.Db, "the rest of the reading");
+        CollectionAssert.AreEqual(new[]
+        {
+            "Left out row 1 of needs (id 3): its field title does not decode. The hub keeps the row.",
+            "Left out row 2 of needs (no id that decodes): the row does not decode. The hub keeps the row.",
+            // A missing field: .NET's error has no path below the row, so the line names the row (the Mac names the field).
+            "Left out row 4 of needs (id 4): the row does not decode. The hub keeps the row.",
+            "Left out row 5 of needs (id 5): its field secret does not decode. The hub keeps the row.",
+            "Left out row 1 of answered_needs (id 8): its field raised does not decode. The hub keeps the row.",
+        }, read.LeftOutLines.ToArray());
+        var whole = HubDecode.Snapshot(Bytes(Snapshot()));
+        Assert.IsTrue(whole is { NeedsLeftOut: 0, LeftOutLines.Count: 0, LeavesNeedsOut: false }, "a reading that read whole");
+    }
+
+    /// <summary>**A left-out item's line holds no text and no value of it** (SoftList's log: the list, the place, the id and
+    /// the field's name). The bug: words of a request, or a key that a field held by mistake, in update.log.</summary>
+    [TestMethod]
+    public void ALeftOutItemsLineHoldsNoValueOfIt()
+    {
+        var s = Snapshot();
+        var bad = Need(9);
+        bad["title"] = new JsonObject { ["words"] = "sk-test-0123456789 Refund Ana's order" };
+        bad["why"] = 7;
+        s["needs"] = new JsonArray(bad);
+        var line = HubDecode.Snapshot(Bytes(s)).LeftOutLines.Single();
+        foreach (var value in new[] { "sk-test", "Refund", "Ana", "words", "Pick one", " 7" }) Assert.IsFalse(line.Contains(value, StringComparison.Ordinal), value);
+        StringAssert.StartsWith(line, "Left out row 0 of needs (id 9): its field ");
+    }
+
+    /// <summary>**The rest of the reading stays whole** (SoftList keeps the key strict, and the guards check the rows that it
+    /// keeps): a list that is not a list, a bad field elsewhere, and two kept rows with one id refuse the reading; a left-out
+    /// row with the id of a kept one does not. The bugs: a reading with no needs taken for a reading with none; a
+    /// duplicate that slips through because the decode went row by row.</summary>
+    [TestMethod]
+    public void TheRestOfTheReadingStaysWhole()
+    {
+        var notAList = Snapshot();
+        notAList["needs"] = "none";
+        Refused(() => HubDecode.Snapshot(Bytes(notAList)), "needs is no list");
+        var nullList = Snapshot();
+        nullList["needs"] = null;
+        Refused(() => HubDecode.Snapshot(Bytes(nullList)), "needs is null");
+        var badTask = Snapshot();
+        badTask["tasks"]![0]!["attempt"] = "one";
+        Refused(() => HubDecode.Snapshot(Bytes(badTask)), "a task's field");
+        var twice = Snapshot();
+        twice["needs"] = new JsonArray(Need(1), Need(1));
+        Refused(() => HubDecode.Snapshot(Bytes(twice)), "two kept rows with one id");
+        var leftTwice = Snapshot();
+        var bad = Need(1);
+        bad["by"] = 3;
+        leftTwice["needs"] = new JsonArray(Need(1), bad);
+        Assert.AreEqual(1, HubDecode.Snapshot(Bytes(leftTwice)).Needs.Count, "a left-out row is no second row");
+    }
+
+    /// <summary>**An item that the reading shows in neither list can be one that it left out; an item that it shows is
+    /// known** (the Mac's rule of 8a3ad1a0c, <see cref="MobileSnapshot.MayBeLeftOut"/>). The bug: an answer that waits for an
+    /// item that a reading left out is taken for the answer of an item that is gone; or every later write waits behind one
+    /// bad row, also for an item that the reading shows answered.</summary>
+    [TestMethod]
+    public void OnlyAnItemInNeitherListCanBeLeftOut()
+    {
+        var s = Snapshot();
+        var bad = Need(7);
+        bad["options"] = "A";
+        s["needs"] = new JsonArray(Need(1), bad);
+        var read = HubDecode.Snapshot(Bytes(s));
+        Assert.IsTrue(read.MayBeLeftOut(7), "in neither list");
+        Assert.IsTrue(read.MayBeLeftOut(99), "any other id in neither list: it can be the left-out one");
+        Assert.IsFalse(read.MayBeLeftOut(1), "open");
+        Assert.IsFalse(read.MayBeLeftOut(2), "answered");
+        Assert.IsFalse(HubDecode.Snapshot(Bytes(Snapshot())).MayBeLeftOut(7), "a whole reading: an item it does not show is gone");
     }
 
     [TestMethod]

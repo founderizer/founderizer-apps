@@ -208,16 +208,17 @@ public sealed partial class OwnerStore : IAsyncDisposable
         return found;
     }
 
-    /// <summary>The status of a Tailscale that runs: a status with no state, or "Running" (a stopped Tailscale lists its
-    /// devices too, and reaches none of them).</summary>
+    /// <summary>The status of a Tailscale that runs: its <c>BackendState</c> is the text "Running", which every status of
+    /// <c>tailscale status --json</c> has. A status with no state, or a state of another kind, is no running Tailscale's (a
+    /// stopped Tailscale lists its devices too, and reaches none of them).</summary>
     private static bool Runs(string status)
     {
         try
         {
             using var document = JsonDocument.Parse(status);
             return document.RootElement.ValueKind == JsonValueKind.Object &&
-                   (!document.RootElement.TryGetProperty("BackendState", out var backend) ||
-                    backend.ValueKind != JsonValueKind.String || backend.GetString() == "Running");
+                   document.RootElement.TryGetProperty("BackendState", out var backend) &&
+                   backend.ValueKind == JsonValueKind.String && backend.GetString() == "Running";
         }
         catch (JsonException)
         {
@@ -435,20 +436,48 @@ public sealed partial class OwnerStore : IAsyncDisposable
             SnapshotAt = now,
             // owner feature need_clarify: the field of a card that is no longer open goes with its words; the receipt's
             // talk of a card goes once the reading has as many lines, or the card is no longer open (an item that
-            // another took the place of keeps no talk, which went to the new one)
-            ClarifyDrafts = x.ClarifyDrafts.RemoveRange(x.ClarifyDrafts.Keys.Where(id => !reading.Snapshot.Needs.Any(n => n.Id == id && n.IsOpen))),
+            // another took the place of keeps no talk, which went to the new one). A card that the reading left out and
+            // shows in neither list keeps its field (the iPhone's `stays`, 8a3ad1a0c): it can be that card, still open.
+            ClarifyDrafts = x.ClarifyDrafts.RemoveRange(x.ClarifyDrafts.Keys.Where(id => !Stays(reading.Snapshot, id))),
             // owner feature need_steps: the presses on a card that is no longer open go (a card never changes in place:
-            // a new version of it is a new id)
-            Presses = x.Presses.RemoveRange(x.Presses.Keys.Where(id => !reading.Snapshot.Needs.Any(n => n.Id == id && n.IsOpen))),
+            // a new version of it is a new id). A card that the reading left out keeps them, as it keeps his words at a
+            // later question (AnswerDrafts), which the reading does not touch: the card opens again at the question where
+            // he stood, and his words never stand at its first question (the Mac never splits the two: QuestionMarks.set
+            // removes both together for a card that is not open)
+            Presses = x.Presses.RemoveRange(x.Presses.Keys.Where(id => !Stays(reading.Snapshot, id))),
             TalkTaken = x.TalkTaken.RemoveRange(x.TalkTaken.Where(t => reading.Snapshot.Needs.FirstOrDefault(n => n.Id == t.Key && n.IsOpen)
                 is not { } open || (open.Talk ?? []).Count >= t.Value.Count).Select(t => t.Key)),
         });
         Notify(requested, reading.Snapshot);
+        LogLeftOut(reading.Snapshot);
         Keep("snapshot.json", JsonSerializer.SerializeToUtf8Bytes(
             new KeptSnapshot(requested.ToString(), reading.ETag, now.ToUnixTimeMilliseconds() / 1000.0,
                              Convert.ToBase64String(reading.Body)), CoreJson.Default.KeptSnapshot));
         MarkRepliesSeen();
     }
+
+    /// <summary>**What the store keeps of a card at a reading** (the iPhone's <c>stays</c> of 8a3ad1a0c): a card that the
+    /// reading shows open, and one that it can have left out (<see cref="MobileSnapshot.MayBeLeftOut"/>: it left a row out,
+    /// and it shows this card in neither list). A card that it shows answered, or that a whole reading does not show, is
+    /// gone.</summary>
+    private static bool Stays(MobileSnapshot reading, long card) =>
+        reading.Needs.Any(n => n.Id == card && n.IsOpen) || reading.MayBeLeftOut(card);
+
+    /// <summary>The lines of the Needs-you items that a reading left out, each once in this run of the app
+    /// (<see cref="StoreSettings.LeftOut"/>): a bad row stands in each reading while it lasts, and its line would come at
+    /// each read.</summary>
+    private void LogLeftOut(MobileSnapshot snapshot)
+    {
+        if (settings.LeftOut is not { } log || snapshot.LeftOutLines.Count == 0) return;
+        foreach (var line in snapshot.LeftOutLines)
+        {
+            bool first;
+            lock (leftOutLogged) first = leftOutLogged.Add(line);
+            if (first) log(line);
+        }
+    }
+
+    private readonly HashSet<string> leftOutLogged = [];
 
     /// <summary>A new generation (or a new hub): the chats, the task pages, the wait and the delivered write go; the
     /// waiting write stays, because it names its own hub and generation.</summary>
@@ -1638,9 +1667,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
             // His message under a card goes back to that card's field, never to a chat's: while the card takes a
             // message on this hub and generation, and its field holds no words of his since (after a start of the app it
             // holds none); the field stands again with them (the iPhone's giveBack), and the window loads them also into
-            // a field that stood empty (ClarifyGiven).
+            // a field that stood empty (ClarifyGiven). A card that the reading can have left out takes them too, as its
+            // field stays (Stays): the reading cannot say that it takes no message.
             Update(x => pending.Text.Length == 0 || pending.Hub != x.Hub || pending.Database != x.Fleet?.Db ||
-                        x.Fleet?.Needs.FirstOrDefault(n => n.Id == card)?.Clarifies(x.Fleet) != true ||
+                        (x.Fleet?.Needs.FirstOrDefault(n => n.Id == card)?.Clarifies(x.Fleet) != true &&
+                         x.Fleet?.MayBeLeftOut(card) != true) ||
                         x.ClarifyDrafts.GetValueOrDefault(card, "").Length > 0
                 ? x : x with
                 {
@@ -2043,6 +2074,24 @@ public sealed partial class OwnerStore : IAsyncDisposable
         var known = State.Hub;
         var (target, join, refusal) = PairingCode.Target(reading, known);
         if (refusal is not null || target is null) return refusal ?? PairingCode.NoHubWords;
+        // **A code of 13 goes to a Tailscale address only where that address is a machine of this PC's own Tailscale
+        // network**: the address that it carries (no hub on this PC), and also a hub that this PC knows at such an address
+        // (hub.json kept after a lost key, an address typed in Settings). Its 3 check bits let about one typing fault in ten
+        // through, almost always to another address of 100.64.0.0/10, which is also the carriers' shared address space:
+        // with Tailscale off, a hostile network or such an ISP, the open code would go over plain HTTP to whoever answers
+        // there, and this PC would keep that answer's key. So the address must be a peer in this PC's own `tailscale
+        // status`, read now, of a Tailscale that runs, as the other checks of a Tailscale name do. No reading of it (no
+        // Tailscale, stopped, a read that failed or gave no status) sends nothing and says that this PC is not on the
+        // network; a reading with no peer at that address sends nothing and says that the code did not work. A code of 8,
+        // and a hub known by a name, keep their ways.
+        if (reading.Hub is not null && PairingCode.Place(target.AbsoluteUri) is not null)
+        {
+            switch (await PeerOfAsync(target))
+            {
+                case PeerReading.NoNetwork: return PairingCode.NotOnNetworkWords;
+                case PeerReading.Other: return HubException.CodeDidNotWork;
+            }
+        }
         try
         {
             // **A code of 13 on a PC with no hub** goes to the hub that it carries, and this PC takes that hub only with
@@ -2080,8 +2129,34 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         catch (HubException e)
         {
+            // A code of 13 that reached no answer at its address: a typing fault can name another machine of the network.
+            if (join && e.Kind == HubErrorKind.NoAnswer) return PairingCode.NotReachedWords;
             return StoreState.PcWords(HubException.EnrollWords(e));
         }
+    }
+
+    /// <summary>What this PC's own Tailscale says of one address now.</summary>
+    private enum PeerReading { Peer, Other, NoNetwork }
+
+    /// <summary>**Whether an address that a code of 13 names is a machine of this PC's own network now**: a peer, at that
+    /// very address, of this PC's <c>tailscale status</c>, read now, of a Tailscale that runs (<see cref="PeerReading.Peer"/>).
+    /// <see cref="PeerReading.NoNetwork"/> for no reading (no Tailscale on this PC, a store with none, a read that failed or
+    /// gave nothing, a status that is no running Tailscale's); <see cref="PeerReading.Other"/> for a reading in which no
+    /// peer has that address (this PC's own address is no peer).</summary>
+    private async Task<PeerReading> PeerOfAsync(Uri address)
+    {
+        if (settings.Tailscale is not { } tailscale) return PeerReading.NoNetwork;
+        string? status;
+        try
+        {
+            status = await tailscale.ReadAsync(CancellationToken.None);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return PeerReading.NoNetwork;
+        }
+        if (status is null || !Runs(status)) return PeerReading.NoNetwork;
+        return Tailnet.Devices(status).Any(d => d.Address == address.Host) ? PeerReading.Peer : PeerReading.Other;
     }
 
     /// <summary>The hub's address, as the owner typed it (the iPhone's connect): HTTP or HTTPS, a host, and no login,

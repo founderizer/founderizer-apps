@@ -252,6 +252,24 @@ public sealed class SecondSetTests
         Assert.IsNull(Screens.NoticeTarget(next with { Hub = new Uri("http://192.0.2.11:8765/") }, notice));
         Assert.IsTrue(Notifications.Open(Hub, next.Fleet!).Contains(notice.Tag));
         Assert.IsFalse(Notifications.Open(Hub, s.Fleet!).Contains(notice.Tag), "an answered request's notice goes");
+        // A reading that left out a row that does not decode, and that shows request 3 in neither list, can have left it
+        // out: its notice stays, as the Mac's (the soft decode, part 2); a reading that shows it answered takes it away.
+        Assert.IsTrue(Notifications.Stays(Hub, next.Fleet!, notice));
+        Assert.IsFalse(Notifications.Stays(Hub, s.Fleet!, notice), "a whole reading without it: it is gone");
+        JsonObject Bad(long id)
+        {
+            var row = SampleFleet.Need(id, "Raise the ad budget?", "x", "manager", 5);
+            row["raised"] = "soon";
+            return row;
+        }
+        var leftOut = Fleet(snapshot => ((JsonArray)snapshot["needs"]!).Add(Bad(3)));
+        Assert.IsTrue(leftOut.Fleet!.MayBeLeftOut(3) && Notifications.Stays(Hub, leftOut.Fleet, notice), "left out: it stays");
+        var answered = Fleet(snapshot =>
+        {
+            ((JsonArray)snapshot["needs"]!).Add(Bad(4));
+            ((JsonArray)snapshot["answered_needs"]!).Add(SampleFleet.Need(3, "Raise the ad budget?", "x", "manager", 5));
+        });
+        Assert.IsFalse(Notifications.Stays(Hub, answered.Fleet!, notice), "shown answered, while another row is left out: it goes");
         var warned = Fleet(snapshot => snapshot["manager_warning"] = new JsonObject { ["kind"] = "stalled", ["since"] = Now - 600 });
         var warning = Notifications.Due(ledger, Hub, warned.Fleet!, warned.Names).Single();
         Assert.AreEqual(("Check the Founderizer manager", "The manager needs your attention.", (long?)null), (warning.Title, warning.Body, warning.Need));

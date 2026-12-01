@@ -10,7 +10,7 @@ import Foundation
 ///   - never asks a provider for a lasting token (`claude setup-token` and anything like it is out of the question),
 ///   - opens the link in the owner's own browser and nowhere else,
 ///   - keeps the code in the one request body that carries it: not in a command label, a note or anything saved,
-///   - offers no sign-in for Grok, because xAI's terms do not let a third party run it this way.
+///   - offers no sign-in for Grok, because it needs none: it runs on the owner's xAI key.
 ///
 /// The link comes from the machine, so it is checked here as well as in the hub: only the provider's own host, only
 /// over HTTPS, and with no user part. A machine must not be able to put a page of its own in front of the owner.

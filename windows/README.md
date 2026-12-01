@@ -202,7 +202,12 @@ renamed or removed without a word to the screens lane.
   B6, held against `app/vectors/join-code.json`): the Mac shows 13 characters (`AAAAA-CCCC-CCCC`) for a hub at a
   Tailscale address at port 8765; a PC with no hub sends the last 8 to the hub that they carry and takes that hub only
   with the key that it gave (a refusal leaves it with no hub); a PC with a Tailscale hub checks the 5 against it
-  (another one: `PairingCode.OtherHubWords`); every hub gets the last 8 only. It still reads an older Mac's 8.
+  (another one: `PairingCode.OtherHubWords`); every hub gets the last 8 only. A code of 13 for a Tailscale address (the
+  carried one, or a known hub at one) goes only while this PC's Tailscale, read for that code, runs (`BackendState`
+  "Running") and has a peer at that very address: with no such reading nothing goes, and the owner reads
+  `PairingCode.NotOnNetworkWords` (the Mac's first-run line, with "PC"); with a reading and no such peer,
+  `HubException.CodeDidNotWork`; a carried address that gives no answer, `PairingCode.NotReachedWords`. A code of 8,
+  and a hub known by a name, go as before. It still reads an older Mac's 8.
   `EnrollForm.Typed(code, hub)` sends 13, or 8 of an older Mac (`PairingCode.Whole`): 8 wait after a first group of
   5, where their first 5 carry the Tailscale hub that the PC knows, and, with no hub or a hub that the rule cannot
   compare, in any form but `XXXX-XXXX`; and
@@ -1334,6 +1339,34 @@ process at a time.
   null, a number is never read from text, and an unknown field is skipped. Each answer is read with the size cap of
   the Swift client before it is parsed, and then checked as the Swift decoder checks it: the schema, the generation,
   the agent or task asked for, unique ids.
+- **Each Needs-you item of `GET /ui/mobile` reads on its own** (FleetCore's `SoftList`, on the Mac and the iPhone since
+  Founderizer 0.1.527: 3d2c7fda4, 9b4883c1d, 8a3ad1a0c): a row of `needs` or `answered_needs` that does not decode, or
+  whose secret is no object, is left out (`HubDecode.Snapshot`), and the rest of the reading stays. Before it, one such
+  item refused the whole reading, and the PC showed no state at all. The lists themselves stay strict: a list that is
+  not there or not a list, any other field, and two rows that it keeps with one id refuse the reading as before. Each
+  left-out row is one line of update.log, once in a run of the app (`StoreSettings.LeftOut`): its list, its place, its
+  id when the id reads, and the field where the decode stopped, never a value of it (a missing field names the row:
+  .NET's error has no path below the row there). The reading keeps the count (`MobileSnapshot.NeedsLeftOut`), and
+  `MayBeLeftOut(id)` is true only for an item that it shows in neither list, as the Mac's rule: an item that it shows,
+  open or answered, is known. **The store's places, for an item that can be left out** (part 2), each as the Mac's
+  `SoftList.swift` and the iPhone's `stays` say:
+  - His words in a card's field of Needs clarification (`ClarifyDrafts`) stay; they go for a card that the reading shows
+    answered, or that a whole reading does not show (`OwnerStore.Stays`). The Discard of his refused message under such
+    a card gives its words back to the field, as for an open card that takes a message.
+  - The presses of a card with steps (`Presses`) stay by the same rule, together with his words at a later question
+    (`AnswerDrafts`, which no reading takes away): the card that comes back opens at the question where he stood, and
+    his words never stand at its first question. The Mac does not keep the presses while a card is left out, but it
+    never splits the two either: at his next press on another card, `QuestionMarks.set` removes the presses and the
+    words of each card that is not open, both together.
+  - The card's notification stays (`Notifications.Stays`, which `WindowsNotices.Prune` asks).
+  - What ends, as for an item that closed, because a send needs the item that he pressed on: a press, a tick or a quick
+    reply that waits for the store, and an answer that waits its 5 seconds with Undo (`AnswerHolds`); his typed words
+    stay in the card's draft (`AnswerDrafts`, which no reading takes away). The receipt's talk of a card goes, as on the
+    iPhone.
+  - With no change, because a left-out item shows nowhere and counts nowhere, as on the Mac: the taskbar's count, Needs
+    you's list with its answered requests, the first page, and Activity's counts. The outbox keeps an answer that waits
+    for its receipt as before: the PC drops no unsent answer at a reading (only a message's receipt is confirmed by a
+    read, `ConfirmPendingAsync`), and a refused one stays until his Discard or the next write.
 - **The client** is the iPhone's `MobileClient` with the Mac's hardening: no redirect, no cookie, no stored
   credential, the device's key as a bearer token on every call, the Mac's timeouts (15 seconds a call, 40 for the
   wait, 90 for a knowledge file). It takes gzip and no other encoding. It uses no proxy, so the key goes to the hub

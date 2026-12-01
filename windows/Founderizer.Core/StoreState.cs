@@ -130,6 +130,10 @@ public sealed record StoreSettings
     /// <summary>The window has the welcome page of the first run (piece U1): a PC with no Tailscale, or with no hub on
     /// it, opens there (<see cref="Screens.FirstPage"/>). Without it such a PC opens on Add this PC, as in step 1.</summary>
     public bool Welcome { get; init; }
+    /// <summary>**The log of a Needs-you item that a reading left out** (<see cref="MobileSnapshot.LeftOutLines"/>): each
+    /// line once in a run of the app, with no text or value of the item; the window writes it to update.log. Null writes
+    /// none.</summary>
+    public Action<string>? LeftOut { get; init; }
 }
 
 /// <summary>What this PC is to a hub (the plan's rule 9: one role for each hub), kept with the hub's address: a device

@@ -145,7 +145,11 @@ public sealed class TailnetTests
             (null, HubSearch.NoNetwork),
             ("""{"BackendState": "Stopped", "Peer": {"b": {"DNSName": "worker-2.tail1234.ts.net.", "TailscaleIPs": ["100.96.10.20"], "Online": true}}}""", HubSearch.NoNetwork),
             ("""{"BackendState": "Running", "Peer": {"a": {"DNSName": "worker-1.tail1234.ts.net.", "TailscaleIPs": ["100.96.100.130"], "Online": true}}}""", HubSearch.NoHub),
-            ("{}", HubSearch.NoHub),
+            // A status with no state, or a state that is no text, is no running Tailscale's, also when it lists the hub.
+            ("""{"Peer": {"b": {"DNSName": "worker-2.tail1234.ts.net.", "TailscaleIPs": ["100.96.10.20"], "Online": true}}}""", HubSearch.NoNetwork),
+            ("""{"BackendState": 1, "Peer": {"b": {"DNSName": "worker-2.tail1234.ts.net.", "TailscaleIPs": ["100.96.10.20"], "Online": true}}}""", HubSearch.NoNetwork),
+            ("{}", HubSearch.NoNetwork),
+            ("""{"BackendState": "Running"}""", HubSearch.NoHub),
         };
         foreach (var (status, search) in cases)
         {

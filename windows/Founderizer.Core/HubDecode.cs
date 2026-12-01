@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 
 namespace Founderizer.Core;
@@ -19,11 +20,45 @@ public static class HubDecode
     public const int KnowledgeLimit = 8 * 1024 * 1024;
     public const int ReceiptLimit = 262_144;
 
-    /// <summary>GET /ui/mobile (MobileSnapshot.decode).</summary>
+    /// <summary>GET /ui/mobile (MobileSnapshot.decode). **Each Needs-you item reads on its own** (FleetCore's <c>SoftList</c>,
+    /// on the Mac and the iPhone since Founderizer 0.1.527): a row of <c>needs</c> or <c>answered_needs</c> that does not
+    /// decode, or whose secret is no object, is left out, with one line of <see cref="MobileSnapshot.LeftOutLines"/>, and the
+    /// rest of the reading stays. Before it, one such item refused the whole reading, and the PC showed no state at all. The
+    /// rest stays whole: a list that is not there or is not a list, any other field, and two rows that it keeps with one id
+    /// refuse the reading as before.</summary>
     public static MobileSnapshot Snapshot(ReadOnlySpan<byte> data)
     {
         const string read = "GET /ui/mobile";
-        var s = Parse(data, SnapshotLimit, CoreJson.Default.MobileSnapshot, read);
+        Require(data.Length <= SnapshotLimit, read, $"the answer is larger than {SnapshotLimit} bytes");
+        MobileSnapshot? read0;
+        var needs = (Kept: (List<OwnerNeed>?)null, Lines: new List<string>());
+        var answered = (Kept: (List<OwnerNeed>?)null, Lines: new List<string>());
+        try
+        {
+            var root = JsonNode.Parse(data);
+            if (root is JsonObject top)
+            {
+                needs = SoftNeeds(top, "needs");
+                answered = SoftNeeds(top, "answered_needs");
+            }
+            read0 = root.Deserialize(CoreJson.Default.MobileSnapshot);
+        }
+        // An object with one key twice, which the parsed node refuses as it opens it, is no reading either.
+        catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException)
+        {
+            throw HubException.InvalidResponse(read, e.Message, e);
+        }
+        var s = read0 ?? throw HubException.InvalidResponse(read, "the answer is null");
+        if (needs.Kept is not null || answered.Kept is not null)
+        {
+            s = s with
+            {
+                Needs = needs.Kept ?? s.Needs,
+                AnsweredNeeds = answered.Kept ?? s.AnsweredNeeds,
+                NeedsLeftOut = needs.Lines.Count + answered.Lines.Count,
+                LeftOutLines = [.. needs.Lines, .. answered.Lines],
+            };
+        }
         Require(s.SchemaVersion == 1, read, "schema_version is not 1");
         Require(s.Db.Length > 0, read, "db is empty");
         Require(double.IsFinite(s.Time), read, "time is not finite");
@@ -32,10 +67,86 @@ public static class HubDecode
         Require(Unique(s.AnsweredNeeds ?? [], n => n.Id), read, "two answered needs have one id");
         Require(Unique(s.Tasks, t => t.Id), read, "two tasks have one id");
         Require(Unique(s.Recent, t => t.Id), read, "two recent tasks have one id");
-        foreach (var need in s.Needs) CheckSecret(need, read);
-        foreach (var need in s.AnsweredNeeds ?? []) CheckSecret(need, read);
         return s;
     }
+
+    /// <summary>**The rows of one Needs-you list, each on its own** (FleetCore's <c>SoftList</c>): the rows that decode and
+    /// whose secret is an object, in their order, and one line for each other row; the list in <paramref name="top"/> is
+    /// then empty, so that the rest of the reading decodes with no row of it. Null rows for a list that is not there, null
+    /// or not a list: the whole decode reads it as before (a list that must be there and is not refuses the reading).</summary>
+    private static (List<OwnerNeed>? Kept, List<string> Lines) SoftNeeds(JsonObject top, string list)
+    {
+        if (!top.TryGetPropertyValue(list, out var value) || value is not JsonArray rows) return (null, []);
+        var kept = new List<OwnerNeed>(rows.Count);
+        var lines = new List<string>();
+        for (var place = 0; place < rows.Count; place++)
+        {
+            var row = rows[place];
+            string? field = null;
+            OwnerNeed? need = null;
+            try
+            {
+                need = row?.Deserialize(CoreJson.Default.OwnerNeed);
+                if (need is not null && !SecretIsObject(need))
+                {
+                    need = null;
+                    field = "secret";
+                }
+            }
+            catch (JsonException e)
+            {
+                field = FieldOf(e.Path);
+            }
+            catch (Exception e) when (e is ArgumentException or InvalidOperationException)
+            {
+                // A row with one key twice: the row, with no field to name.
+            }
+            if (need is not null)
+            {
+                kept.Add(need);
+                continue;
+            }
+            var id = IdOf(row) is { } known ? "id " + known.ToString(CultureInfo.InvariantCulture) : "no id that decodes";
+            lines.Add($"Left out row {place} of {list} ({id}): {(field is null ? "the row" : "its field " + field)} does not decode. " +
+                      "The hub keeps the row.");
+        }
+        top[list] = new JsonArray();
+        return (kept, lines);
+    }
+
+    /// <summary>The id of a row that did not decode, when it reads as a whole number; null else, also for a row with one key
+    /// twice, which the parsed node refuses as it opens it.</summary>
+    private static long? IdOf(JsonNode? row)
+    {
+        try
+        {
+            return row is JsonObject fields && fields["id"] is JsonValue number && number.TryGetValue<long>(out var id) ? id : null;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The row's own field where the decode stopped, from the error's path (<c>$.title</c>, <c>$.options[0]</c>,
+    /// <c>$['a key']</c>): a name of the hub's fields, never a value; null for the row itself.</summary>
+    private static string? FieldOf(string? path)
+    {
+        if (path is null || !path.StartsWith('$') || path.Length < 2) return null;
+        var rest = path[1..];
+        if (rest.StartsWith('.'))
+        {
+            var name = rest[1..];
+            var end = name.IndexOfAny(['.', '[']);
+            return end < 0 ? name : end == 0 ? null : name[..end];
+        }
+        if (rest.StartsWith("['", StringComparison.Ordinal) && rest.IndexOf("']", StringComparison.Ordinal) is var close and > 2)
+            return rest[2..close];
+        return null;
+    }
+
+    private static bool SecretIsObject(OwnerNeed need) =>
+        need.RawSecret is null || need.RawSecret.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Null;
 
     /// <summary>GET /ui/mobile/chat/&lt;agent&gt; (MobileClient.chat): the page of the generation and agent asked for.</summary>
     public static MobileChatPage ChatPage(ReadOnlySpan<byte> data, string database, string agent)
@@ -165,10 +276,6 @@ public static class HubDecode
         if (id.ValueKind == JsonValueKind.String) return id.GetString()!;
         throw HubException.InvalidResponse(read, "an item's id is neither a number nor a text");
     }
-
-    private static void CheckSecret(OwnerNeed need, string read) =>
-        Require(need.RawSecret is null || need.RawSecret.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Null,
-                read, "a need's secret is not an object");
 
     private static bool Unique<T, TKey>(IReadOnlyList<T> items, Func<T, TKey> key) where TKey : notnull
     {

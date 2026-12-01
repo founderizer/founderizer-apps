@@ -35,11 +35,13 @@ public static class PairingCode
     }
 
     /// <summary>The letters of what a person typed, with the case and the spaces and hyphens taken out, or null for a
-    /// character outside the hub's alphabet (the code holds no I, O, 0 or 1).</summary>
+    /// character outside the hub's alphabet (the code holds no I, O, 0 or 1). **Only a to z become capitals**: the alphabet
+    /// holds no other letter, and a wider rule reads other letters as some of its own (.NET's upper case of the long s "ſ"
+    /// is S; Swift's of "ß" is SS), which the Mac's reader, with the same rule, does not read.</summary>
     public static string? Letters(string typed)
     {
         var letters = new StringBuilder();
-        foreach (var c in typed.ToUpperInvariant())
+        foreach (var c in typed.Select(c => c is >= 'a' and <= 'z' ? (char)(c - 'a' + 'A') : c))
         {
             if (Gap(c)) continue;
             if (Alphabet.IndexOf(c) < 0) return null;
@@ -111,6 +113,14 @@ public static class PairingCode
     public const string OtherHubWords = CodeWords;
     /// <summary>The owner's words of a code of 8 with no hub on this PC.</summary>
     public const string NoHubWords = "Give your hub's address in Settings first.";
+    /// <summary>The owner's words of a code of 13 that reached no answer at the address that it carries: a typing fault
+    /// that the check bits did not see can name another machine of this PC's network, so the owner enters the code again.
+    /// The words are the Mac's line of a code that did not reach the hub (its sign-in's), not new words.</summary>
+    public const string NotReachedWords = "The code did not reach the hub. Paste it again.";
+    /// <summary>The owner's words of a code of 13 for a Tailscale address while this PC's Tailscale gives no reading of a
+    /// network that runs (none on this PC, stopped, a read that failed): the Mac's line of its first run for a Mac that is
+    /// not on the network, with "PC" (rule 14), not new words.</summary>
+    public const string NotOnNetworkWords = "This PC is not on your private network. Open Tailscale, then press again.";
 
     /// <summary>The place of a hub's address in 100.64.0.0/10 (22 bits), or null for a hub that the rule does not take:
     /// only `http`, a dotted IPv4 address in that network in its own form (no zero in front of a number), the port 8765,

@@ -149,8 +149,8 @@ internal sealed class WindowsNotices
             Pressed(press);
         }
         if (shown.Count == 0 || s.Hub is not { } hub || s.Fleet is not { } fleet) return;
-        var open = Notifications.Open(hub, fleet);
-        foreach (var gone in shown.Keys.Where(tag => !open.Contains(tag)).ToList())
+        // A request that the reading can have left out keeps its notification (Notifications.Stays).
+        foreach (var gone in shown.Keys.Where(tag => !Notifications.Stays(hub, fleet, shown[tag])).ToList())
         {
             var (tag, group) = Ids(shown[gone]);
             shown.Remove(gone);

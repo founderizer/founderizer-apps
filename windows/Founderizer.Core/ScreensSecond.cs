@@ -274,6 +274,14 @@ public static partial class Notifications
         return notices;
     }
 
+    /// <summary>**A shown notification stays** while its request is open in this reading, or while the reading can have
+    /// left it out (<see cref="MobileSnapshot.MayBeLeftOut"/>: the Mac keeps the item's notification then, FleetNotifications
+    /// of 8a3ad1a0c); the warning's while it stands. A request that the reading shows answered, or that a whole reading
+    /// does not show, takes its notification away.</summary>
+    public static bool Stays(Uri hub, MobileSnapshot fleet, Notice shown) =>
+        Open(hub, fleet).Contains(shown.Tag) ||
+        shown.Need is { } need && shown.Context == Context(hub, fleet.Db) && fleet.MayBeLeftOut(need);
+
     /// <summary>The tags of the notifications that may stay: the open requests, and the warning while it stands.</summary>
     public static IReadOnlySet<string> Open(Uri hub, MobileSnapshot fleet)
     {

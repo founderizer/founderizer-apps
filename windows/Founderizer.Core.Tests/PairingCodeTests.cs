@@ -132,17 +132,46 @@ public sealed class PairingCodeTests
         Assert.AreEqual("YD92-MYTA", PairingCode.Shown("http://100.84.1.\uFF12\uFF10:8765", "YD92-MYTA"), "full-width digits");
     }
 
-    /// <summary>The carried hub's address, which the test's hub on this machine answers; any other address goes as it is.</summary>
+    /// <summary>The carried hub's address, which the test's hub on this machine answers; any other address goes as it is.
+    /// It counts the codes that go to the carried address, and gives them no answer while <see cref="Silent"/>.</summary>
     private sealed class CarriedHub(Uri carried, Uri local) : DelegatingHandler(HubClient.NewHandler(new HubClientOptions()))
     {
+        public int Codes;
+        public bool Silent;
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
         {
             var to = request.RequestUri!;
+            if (to.Host == carried.Host && to.AbsolutePath.StartsWith("/ui/owner/enroll", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref Codes);
+                if (Silent) throw new HttpRequestException("connection refused");
+            }
             if (to.Host == carried.Host && to.Port == carried.Port)
                 request.RequestUri = new UriBuilder(to) { Host = local.Host, Port = local.Port }.Uri;
             return base.SendAsync(request, cancel);
         }
     }
+
+    /// <summary>This PC's Tailscale as the test gives it: what each read gives (a status, null, or a throw), and how many
+    /// reads came.</summary>
+    private sealed class Tailscale(Func<string?> read) : ITailscaleStatus
+    {
+        public int Reads;
+        public Task<string?> ReadAsync(CancellationToken cancel)
+        {
+            Interlocked.Increment(ref Reads);
+            return Task.FromResult(read());
+        }
+    }
+
+    /// <summary>The status of this PC's Tailscale: the state of its backend, this PC's own address, and its peers.</summary>
+    private static string Status(string backend, string self, params string[] peers) =>
+        "{\"BackendState\": \"" + backend + "\", \"Self\": {\"DNSName\": \"pc.tail1234.ts.net.\", \"TailscaleIPs\": [\"" + self + "\"]}, \"Peer\": {" +
+        string.Join(", ", peers.Select((address, i) => $"\"p{i}\": {{\"DNSName\": \"peer-{i}.tail1234.ts.net.\", \"TailscaleIPs\": [\"{address}\"], \"Online\": true}}")) +
+        "}}";
+
+    /// <summary>A Tailscale that runs, with the carried hub (100.84.1.20) as one of its peers.</summary>
+    private static Tailscale WithTheHub() => new(() => Status("Running", "100.64.0.1", "100.84.4.148", "100.84.1.20"));
 
     /// <summary>A store of the device key whose write fails, as a full disk or a refused file does.</summary>
     private sealed class KeysThatCannotBeWritten : IDeviceKeyStore
@@ -157,7 +186,7 @@ public sealed class PairingCodeTests
     /// no hub; or it takes that hub before the hub answered, so a code that the hub refused, or a typing fault that the
     /// check bits did not see, keeps a wrong hub on this PC. So the code goes to the hub that it carries; a refusal leaves
     /// this PC with no hub and no hub.json; and the key that came makes that hub this PC's, read with the key, also at the
-    /// next start.</summary>
+    /// next start. (The carried hub is a peer of this PC's running Tailscale here, so the code goes.)</summary>
     [TestMethod]
     public async Task APcWithNoHubTakesTheHubThatItsCodeCarriesOnlyWithTheKey()
     {
@@ -165,7 +194,8 @@ public sealed class PairingCodeTests
         using var hub = new FakeHub();
         var carried = new Uri("http://100.84.1.20:8765/");
         var keys = new MemoryKeyStore();
-        OwnerStore Launch() => new(new StoreSettings { Folder = folder, Keys = keys }, new HubClient(new CarriedHub(carried, hub.Address)));
+        OwnerStore Launch() => new(new StoreSettings { Folder = folder, Keys = keys, Tailscale = WithTheHub() },
+                                   new HubClient(new CarriedHub(carried, hub.Address)));
         try
         {
             await using (var store = Launch())
@@ -207,7 +237,7 @@ public sealed class PairingCodeTests
             using var hub = new FakeHub();
             try
             {
-                await using var store = new OwnerStore(new StoreSettings { Folder = folder, Keys = keys },
+                await using var store = new OwnerStore(new StoreSettings { Folder = folder, Keys = keys, Tailscale = WithTheHub() },
                                                        new HubClient(new CarriedHub(carried, hub.Address)));
                 hub.HoldEnroll = new ManualResetEventSlim(false);
                 var joining = store.EnrollAsync("LACFB-YD92-MYTA");
@@ -235,6 +265,165 @@ public sealed class PairingCodeTests
         await Join(new KeysThatCannotBeWritten(), _ => Task.CompletedTask,
                    (words, state, kept) => Assert.AreEqual((Spent, (Uri?)null, false), (words, state.Hub, kept),
                                                            "a key that this PC cannot keep: no hub"));
+    }
+
+    /// <summary>One join of a code of 13 on a PC with no hub, with this PC's Tailscale as <paramref name="tailscale"/>: the
+    /// owner's words, whether a code reached the hub at the carried address, and whether this PC has a hub after it. The
+    /// code carries 100.84.1.20, or the hub at <paramref name="carried"/>.</summary>
+    private static async Task<(string? Words, bool Sent, bool Took)> JoinWith(ITailscaleStatus? tailscale, string carried = "http://100.84.1.20:8765/")
+    {
+        var folder = Directory.CreateTempSubdirectory("founderizer-pairing-").FullName;
+        using var hub = new FakeHub();
+        try
+        {
+            await using var store = new OwnerStore(new StoreSettings { Folder = folder, Keys = new MemoryKeyStore(), Tailscale = tailscale },
+                                                   new HubClient(new CarriedHub(new Uri(carried), hub.Address)));
+            var words = await store.EnrollAsync(PairingCode.Shown(carried, "YD92-MYTA"));
+            return (words, hub.Server.Received.Any(r => r.Target.StartsWith("/ui/owner/enroll", StringComparison.Ordinal)),
+                    store.State.Hub is not null || File.Exists(Path.Combine(folder, "hub.json")));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>Bug that this catches: a typing fault that the 3 check bits do not see (about one in ten) gives another
+    /// address of 100.64.0.0/10, which is also the carriers' shared address space, and the open code goes over plain HTTP to
+    /// whoever answers there, and this PC takes that answer for its hub. So a code of 13 goes only where this PC's own
+    /// running Tailscale has a peer at the carried address, that very address: with this PC's own address there, or with
+    /// peers whose addresses start the carried one or start with it, nothing is sent, this PC takes no hub, and the owner
+    /// reads the words of a code that did not work; with the carried address among its peers, the code goes and this PC
+    /// takes the hub.</summary>
+    [TestMethod]
+    public async Task A_code_of_13_goes_only_to_a_peer_of_this_PCs_running_Tailscale()
+    {
+        var elsewhere = new Tailscale(() => Status("Running", "100.84.1.20", "100.84.4.148", "100.84.1.2"));
+        Assert.AreEqual(((string?)HubException.CodeDidNotWork, false, false), await JoinWith(elsewhere),
+                        "this PC's own address, and a peer whose address starts the carried one");
+        Assert.AreEqual(1, elsewhere.Reads, "this PC's Tailscale was read for the code");
+        Assert.AreEqual(((string?)HubException.CodeDidNotWork, false, false),
+                        await JoinWith(new Tailscale(() => Status("Running", "100.64.0.1", "100.84.1.20", "100.84.1.21")), "http://100.84.1.2:8765/"),
+                        "peers whose addresses start with the carried one");
+        Assert.AreEqual(((string?)null, true, true), await JoinWith(WithTheHub()), "a peer at the carried address");
+    }
+
+    /// <summary>Bug that this catches: a PC whose Tailscale gives no reading of a network that runs (none on this PC, a
+    /// stopped one, a status with no state or a state that is no text, a read that failed or gave no status) sends the code
+    /// all the same, so a typing fault reaches whoever answers at that address on the carriers' network; or the owner reads
+    /// that his code did not work and makes new codes, which go nowhere either. No reading is no peer: nothing is sent,
+    /// this PC takes no hub, and the owner reads that this PC is not on his network, with Try again for after he opens
+    /// Tailscale.</summary>
+    [TestMethod]
+    public async Task With_no_reading_of_this_PCs_Tailscale_a_code_of_13_sends_nothing()
+    {
+        var lists = Status("Running", "100.64.0.1", "100.84.1.20");
+        var cases = new (string Name, ITailscaleStatus? Tailscale)[]
+        {
+            ("no Tailscale on this PC", null),
+            ("a read that gave nothing", new Tailscale(() => null)),
+            ("a read that failed", new Tailscale(() => throw new IOException("tailscale.exe did not answer"))),
+            ("a stopped Tailscale that still lists the hub", new Tailscale(() => Status("Stopped", "100.64.0.1", "100.84.1.20"))),
+            ("a status with no state", new Tailscale(() => lists.Replace("\"BackendState\": \"Running\", ", ""))),
+            ("a state that is no text", new Tailscale(() => lists.Replace("\"Running\"", "1"))),
+            ("a reading that is no status", new Tailscale(() => "not json")),
+        };
+        foreach (var (name, tailscale) in cases)
+            Assert.AreEqual(((string?)PairingCode.NotOnNetworkWords, false, false), await JoinWith(tailscale), name);
+        Assert.IsFalse(EnrollForm.RefusedCode(PairingCode.NotOnNetworkWords), "the code can go again: Try again stays");
+    }
+
+    /// <summary>Bug that this catches: a hub that this PC knows at a Tailscale address (found by the search, kept in
+    /// hub.json after a lost key, typed in Settings) gets a code of 13 with no check, so after Tailscale stopped, or on
+    /// another network, the open code goes over plain HTTP to whoever answers at that address; or the check uses a reading
+    /// of an earlier time (the search's), not one of now; or a code of 8 is held too, which no hub with a name or an older
+    /// Mac's code can pass; or a code of 8 that reached no answer at a known hub says to paste it again, so the owner never
+    /// looks at his server. So a code of 13 for the known hub goes only while this PC's Tailscale, read again for it, runs
+    /// and has a peer at that address; a code of 8 goes as before and keeps the words of a hub that did not answer.</summary>
+    [TestMethod]
+    public async Task A_known_hub_at_a_Tailscale_address_gets_a_code_of_13_only_while_it_is_a_peer_now()
+    {
+        var folder = Directory.CreateTempSubdirectory("founderizer-pairing-").FullName;
+        using var hub = new FakeHub();
+        var carried = new Uri("http://100.84.1.20:8765/");
+        var status = Status("Running", "100.64.0.1", "100.84.1.20");
+        var tailscale = new Tailscale(() => status);
+        var handler = new CarriedHub(carried, hub.Address);
+        try
+        {
+            await using var store = new OwnerStore(new StoreSettings
+            {
+                Folder = folder, Keys = new MemoryKeyStore(), Tailscale = tailscale,
+                AnswersHealth = (address, _) => Task.FromResult(address.Host == carried.Host),
+            }, new HubClient(handler));
+            Assert.AreEqual(carried, await store.FindHubAsync(), "the search of a running Tailscale found the hub");
+            status = Status("Stopped", "100.64.0.1", "100.84.1.20");
+            Assert.AreEqual(PairingCode.NotOnNetworkWords, await store.EnrollAsync("LACFB-YD92-MYTA"), "Tailscale stopped after the search");
+            Assert.AreEqual(2, tailscale.Reads, "the code read this PC's Tailscale again");
+            status = Status("Running", "100.84.1.20", "100.84.4.148", "100.84.1.2");
+            Assert.AreEqual(HubException.CodeDidNotWork, await store.EnrollAsync("LACFB-YD92-MYTA"), "no peer at the known hub's address");
+            Assert.AreEqual(0, handler.Codes, "no code of 13 went to the known hub");
+            status = Status("Stopped", "100.64.0.1", "100.84.1.20");
+            handler.Silent = true;
+            Assert.AreEqual("Your hub did not answer. Check that its server is on.", await store.EnrollAsync("YD92-MYTA"),
+                            "a code of 8 goes to the known hub as before, which gave no answer");
+            Assert.AreEqual(1, handler.Codes, "the code of 8 went");
+            handler.Silent = false;
+            status = Status("Running", "100.64.0.1", "100.84.1.20");
+            Assert.IsNull(await store.EnrollAsync("LACFB-YD92-MYTA"), "a peer at the known hub's address: the code of 13 goes");
+            Assert.AreEqual((2, carried, KeyState.InHand), (handler.Codes, store.State.Hub, store.State.Key));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>Bug that this catches: a character that is no letter of the alphabet reads as one of its letters, so the
+    /// PC and the Mac read one text as two codes, or as a code and none: .NET's upper case of the long s "ſ" is S, and
+    /// Swift's of "ß" is SS. Only a to z become capitals; each other character outside the alphabet makes the text no code.</summary>
+    [TestMethod]
+    public void A_code_takes_only_a_to_z_as_its_capitals()
+    {
+        Assert.AreEqual("ABCDEFGS", PairingCode.Letters("abcd-efgs"), "small letters of the alphabet are its letters");
+        Assert.IsNull(PairingCode.Letters("ABCD-EFG\u017F"), "the long s is no S");
+        Assert.IsNull(PairingCode.Read("ABCD-EFG\u017F"));
+        Assert.IsNull(PairingCode.Letters("ABCD-EF\u00DF"), "ß is no SS");
+        Assert.IsNull(PairingCode.Read("ABCD-EF\u00DF"));
+        Assert.IsNull(PairingCode.Letters("\u0131BCD-EFGH"), "the dotless i is no letter of the alphabet");
+        Assert.IsNull(PairingCode.Letters("ABCD-E\uFB01GH"), "a ligature is no two letters");
+        Assert.IsNull(PairingCode.Letters("ABCD-EFG\u212A"), "the Kelvin sign is no K");
+        Assert.IsNull(PairingCode.Letters("A\u0301BCD-EFGH"), "a combining mark is no part of a letter");
+        Assert.IsNull(HubClient.NormalizedCode("ABCD-EFG\u017F"), "the code that goes to the hub has the same letters");
+    }
+
+    /// <summary>The carried hub's address answers nothing (a machine of the network with no hub on it).</summary>
+    private sealed class NoAnswerAt(Uri carried) : DelegatingHandler(HubClient.NewHandler(new HubClientOptions()))
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel) =>
+            request.RequestUri!.Host == carried.Host ? throw new HttpRequestException("connection refused") : base.SendAsync(request, cancel);
+    }
+
+    /// <summary>Bug that this catches: a code of 13 with a typing fault that names another machine of this PC's network gets
+    /// the words of a hub that is down ("check that its server is on"), so the owner looks at his server and never at the
+    /// code. A code of 13 that reaches no answer at its peer says that the code did not reach the hub, to enter it again;
+    /// and this PC takes no hub.</summary>
+    [TestMethod]
+    public async Task A_code_of_13_that_reaches_no_answer_says_to_enter_the_code_again()
+    {
+        var folder = Directory.CreateTempSubdirectory("founderizer-pairing-").FullName;
+        try
+        {
+            var carried = new Uri("http://100.84.1.20:8765/");
+            await using var store = new OwnerStore(new StoreSettings { Folder = folder, Keys = new MemoryKeyStore(), Tailscale = WithTheHub() },
+                                                   new HubClient(new NoAnswerAt(carried)));
+            Assert.AreEqual(PairingCode.NotReachedWords, await store.EnrollAsync("LACFB-YD92-MYTA"));
+            Assert.AreEqual(((Uri?)null, false), (store.State.Hub, File.Exists(Path.Combine(folder, "hub.json"))));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 
     /// <summary>Bug that this catches: the hub gets the 13 characters, which it does not take, or none. So the store sends

@@ -1,0 +1,2252 @@
+{
+  "made_by": "app/vectors/makers/own_work.py",
+  "about": "W1's own work (UI-API.md 1.414): the plain JSON of each message, which the link seals as agent-sharing-vectors.json shows for P1's press. 'list' is the app's `list` with `features`: the hub keeps the names that it knows on the link, at each `list`, and offers own_work only to a person whose app named own_work in its last `list`; the answer of `list` does not change. An own_work act stands on the agent's message that offers it, as a question act does (UI-API.md 1.407), with the same keys and four more: 'work' (the fixed fields: duty, null for a start offer and the duty's number for a stop offer; what, the agent's words; when, the time in 24 hours and the days, null for every day; zone, the fleet's time zone), 'hash' (the SHA-256 in hex of the canonical JSON of id, kind, options and work's four fields: 'hash_input' shows the text of one), 'chosen' and 'at' (the option that answered it and the time, or null), and 'stop' on an own_work act: null, or after a Start the hub's own Stop of the new duty, an own_work_stop act with the duty's number. The options are the hub's keys, never words: the app draws start, not_now, stop and keep_going in its own language. A press is `answer` with the act's id, the option's number from 1 and the hash that the app received with the act; it never comes from a chat app. Its answer is {id, ok:true, act} with the act of the card as `read` gives it now (for a Stop of the Started card: the own_work act, with its stop answered), and the codes answered and changed carry that act too. A Start press writes no row of the chat. States: open (buttons), answered (by a press: chosen and at), ended (a newer offer, the end of its duty by another way, the person's removal: no buttons, and for a stop, the time it ended in at). 'refused' has one case for each code of a Start press that is not taken, 'refused_other' one for each code of Not now (Keep going has the same), and 'refused_stop' one for each code of a Stop (here the Started card's; a stop offer's has the same): the link's rate and hold never keep back a Stop. Each case has the state before the press, the press, its whole answer, the line that the app shows under the press (null: none, the answer's act is drawn), and the act after it. Every code is final: the same request again, also after a restart, gets the same body as its first answer, whatever the card is by then, and the next press is a new request. 'spanish' is an offer whose `what` is in Spanish, with the canonical text of its hash: each letter in UTF-8, never a \\u escape. Each act's id and each duty's number are the hub's, each `at` a time.",
+  "limits": {
+    "what_least": 3,
+    "what_most": 120,
+    "person_most": 3,
+    "agent_most": 50,
+    "days": [
+      "mon",
+      "tue",
+      "wed",
+      "thu",
+      "fri",
+      "sat",
+      "sun"
+    ],
+    "numbers_from": 1
+  },
+  "options": {
+    "start": [
+      "start",
+      "not_now"
+    ],
+    "stop_offer": [
+      "stop",
+      "keep_going"
+    ],
+    "own_work_stop": [
+      "stop"
+    ]
+  },
+  "hash_input": "{\"duty\":null,\"id\":\"7a2d3504f4618d55\",\"kind\":\"own_work\",\"options\":[\"start\",\"not_now\"],\"what\":\"Answer new client emails in soporte@costa.example\",\"when\":{\"days\":[\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"],\"time\":\"08:00\"},\"zone\":\"Europe/Madrid\"}",
+  "list": {
+    "id": "6b8af0bb-40f4-4b2e-937a-0e57d8de3ea8",
+    "op": "list",
+    "features": [
+      "own_work"
+    ]
+  },
+  "offer": {
+    "request": {
+      "id": "6c4d29fe-f2bf-4a8f-b222-582a52d8944c",
+      "op": "read",
+      "agent": "iris",
+      "after": 0
+    },
+    "answer": {
+      "id": "6c4d29fe-f2bf-4a8f-b222-582a52d8944c",
+      "ok": true,
+      "messages": [
+        {
+          "n": 1,
+          "who": "you",
+          "text": "Can you answer my client emails each morning?",
+          "at": 1764000000
+        },
+        {
+          "n": 2,
+          "who": "agent",
+          "text": "Yes. I can do it by myself each weekday at 08:00, for your client mail in soporte@costa.example. I show you each reply before it goes, as you chose. To start it, press Start in the Founderizer app.",
+          "at": 1764000060,
+          "act": {
+            "id": "7a2d3504f4618d55",
+            "kind": "own_work",
+            "state": "open",
+            "options": [
+              "start",
+              "not_now"
+            ],
+            "recommended": null,
+            "work": {
+              "duty": null,
+              "what": "Answer new client emails in soporte@costa.example",
+              "when": {
+                "time": "08:00",
+                "days": [
+                  "mon",
+                  "tue",
+                  "wed",
+                  "thu",
+                  "fri"
+                ]
+              },
+              "zone": "Europe/Madrid"
+            },
+            "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+            "chosen": null,
+            "at": null,
+            "stop": null
+          }
+        }
+      ],
+      "more": false,
+      "replying": false
+    }
+  },
+  "start": {
+    "press": {
+      "id": "7cc52ee6-1a3c-4e62-bb8d-bf877037aa8f",
+      "op": "answer",
+      "act": "7a2d3504f4618d55",
+      "option": 1,
+      "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+    },
+    "answer": {
+      "id": "7cc52ee6-1a3c-4e62-bb8d-bf877037aa8f",
+      "ok": true,
+      "act": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "open",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": null,
+          "at": null
+        }
+      }
+    },
+    "read_after": {
+      "request": {
+        "id": "990e20c3-d69d-4cdc-ba32-04d3b8791b4d",
+        "op": "read",
+        "agent": "iris",
+        "after": 0
+      },
+      "answer": {
+        "id": "990e20c3-d69d-4cdc-ba32-04d3b8791b4d",
+        "ok": true,
+        "messages": [
+          {
+            "n": 1,
+            "who": "you",
+            "text": "Can you answer my client emails each morning?",
+            "at": 1764000000
+          },
+          {
+            "n": 2,
+            "who": "agent",
+            "text": "Yes. I can do it by myself each weekday at 08:00, for your client mail in soporte@costa.example. I show you each reply before it goes, as you chose. To start it, press Start in the Founderizer app.",
+            "at": 1764000060,
+            "act": {
+              "id": "7a2d3504f4618d55",
+              "kind": "own_work",
+              "state": "answered",
+              "options": [
+                "start",
+                "not_now"
+              ],
+              "recommended": null,
+              "work": {
+                "duty": null,
+                "what": "Answer new client emails in soporte@costa.example",
+                "when": {
+                  "time": "08:00",
+                  "days": [
+                    "mon",
+                    "tue",
+                    "wed",
+                    "thu",
+                    "fri"
+                  ]
+                },
+                "zone": "Europe/Madrid"
+              },
+              "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+              "chosen": 1,
+              "at": 1764000120,
+              "stop": {
+                "id": "be13b5ae89f360b8",
+                "kind": "own_work_stop",
+                "state": "open",
+                "options": [
+                  "stop"
+                ],
+                "recommended": null,
+                "work": {
+                  "duty": 31,
+                  "what": "Answer new client emails in soporte@costa.example",
+                  "when": {
+                    "time": "08:00",
+                    "days": [
+                      "mon",
+                      "tue",
+                      "wed",
+                      "thu",
+                      "fri"
+                    ]
+                  },
+                  "zone": "Europe/Madrid"
+                },
+                "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+                "chosen": null,
+                "at": null
+              }
+            }
+          }
+        ],
+        "more": false,
+        "replying": false
+      }
+    }
+  },
+  "stop": {
+    "before": "started",
+    "press": {
+      "id": "622fa854-84b5-439e-8de5-4ddbb1cf3f8e",
+      "op": "answer",
+      "act": "be13b5ae89f360b8",
+      "option": 1,
+      "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a"
+    },
+    "answer": {
+      "id": "622fa854-84b5-439e-8de5-4ddbb1cf3f8e",
+      "ok": true,
+      "act": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "answered",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": 1,
+          "at": 1764000180
+        }
+      }
+    }
+  },
+  "not_now": {
+    "before": "offered",
+    "press": {
+      "id": "0f4e6d36-1c19-47e2-a18f-919c92b509ad",
+      "op": "answer",
+      "act": "7a2d3504f4618d55",
+      "option": 2,
+      "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+    },
+    "answer": {
+      "id": "0f4e6d36-1c19-47e2-a18f-919c92b509ad",
+      "ok": true,
+      "act": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 2,
+        "at": 1764000120,
+        "stop": null
+      }
+    }
+  },
+  "stop_offer": {
+    "before": "started",
+    "offer": {
+      "request": {
+        "id": "7907fdc6-53ac-4f04-86a9-e2433bc0be70",
+        "op": "read",
+        "agent": "iris",
+        "after": 0
+      },
+      "answer": {
+        "id": "7907fdc6-53ac-4f04-86a9-e2433bc0be70",
+        "ok": true,
+        "messages": [
+          {
+            "n": 1,
+            "who": "you",
+            "text": "Can you answer my client emails each morning?",
+            "at": 1764000000
+          },
+          {
+            "n": 2,
+            "who": "agent",
+            "text": "Yes. I can do it by myself each weekday at 08:00, for your client mail in soporte@costa.example. I show you each reply before it goes, as you chose. To start it, press Start in the Founderizer app.",
+            "at": 1764000060,
+            "act": {
+              "id": "7a2d3504f4618d55",
+              "kind": "own_work",
+              "state": "answered",
+              "options": [
+                "start",
+                "not_now"
+              ],
+              "recommended": null,
+              "work": {
+                "duty": null,
+                "what": "Answer new client emails in soporte@costa.example",
+                "when": {
+                  "time": "08:00",
+                  "days": [
+                    "mon",
+                    "tue",
+                    "wed",
+                    "thu",
+                    "fri"
+                  ]
+                },
+                "zone": "Europe/Madrid"
+              },
+              "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+              "chosen": 1,
+              "at": 1764000120,
+              "stop": {
+                "id": "be13b5ae89f360b8",
+                "kind": "own_work_stop",
+                "state": "open",
+                "options": [
+                  "stop"
+                ],
+                "recommended": null,
+                "work": {
+                  "duty": 31,
+                  "what": "Answer new client emails in soporte@costa.example",
+                  "when": {
+                    "time": "08:00",
+                    "days": [
+                      "mon",
+                      "tue",
+                      "wed",
+                      "thu",
+                      "fri"
+                    ]
+                  },
+                  "zone": "Europe/Madrid"
+                },
+                "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+                "chosen": null,
+                "at": null
+              }
+            }
+          },
+          {
+            "n": 3,
+            "who": "you",
+            "text": "Stop answering my emails, I am on holiday.",
+            "at": 1764000240
+          },
+          {
+            "n": 4,
+            "who": "agent",
+            "text": "I stop it when you press Stop.",
+            "at": 1764000300,
+            "act": {
+              "id": "7ab6fe79077a612a",
+              "kind": "own_work",
+              "state": "open",
+              "options": [
+                "stop",
+                "keep_going"
+              ],
+              "recommended": null,
+              "work": {
+                "duty": 31,
+                "what": "Answer new client emails in soporte@costa.example",
+                "when": {
+                  "time": "08:00",
+                  "days": [
+                    "mon",
+                    "tue",
+                    "wed",
+                    "thu",
+                    "fri"
+                  ]
+                },
+                "zone": "Europe/Madrid"
+              },
+              "hash": "cf22aa9c7d4857deb751753c6dfa3fe060ae0c271b965c95699dffab60721b6e",
+              "chosen": null,
+              "at": null,
+              "stop": null
+            }
+          }
+        ],
+        "more": false,
+        "replying": false
+      }
+    },
+    "stop": {
+      "press": {
+        "id": "6c0fd219-82dd-48df-b4d6-69608c9b6f5c",
+        "op": "answer",
+        "act": "7ab6fe79077a612a",
+        "option": 1,
+        "hash": "cf22aa9c7d4857deb751753c6dfa3fe060ae0c271b965c95699dffab60721b6e"
+      },
+      "answer": {
+        "id": "6c0fd219-82dd-48df-b4d6-69608c9b6f5c",
+        "ok": true,
+        "act": {
+          "id": "7ab6fe79077a612a",
+          "kind": "own_work",
+          "state": "answered",
+          "options": [
+            "stop",
+            "keep_going"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "cf22aa9c7d4857deb751753c6dfa3fe060ae0c271b965c95699dffab60721b6e",
+          "chosen": 1,
+          "at": 1764000180,
+          "stop": null
+        }
+      },
+      "read_after": {
+        "request": {
+          "id": "33deaa4b-3962-41a4-b1b9-fb6eaff7b605",
+          "op": "read",
+          "agent": "iris",
+          "after": 0
+        },
+        "answer": {
+          "id": "33deaa4b-3962-41a4-b1b9-fb6eaff7b605",
+          "ok": true,
+          "messages": [
+            {
+              "n": 1,
+              "who": "you",
+              "text": "Can you answer my client emails each morning?",
+              "at": 1764000000
+            },
+            {
+              "n": 2,
+              "who": "agent",
+              "text": "Yes. I can do it by myself each weekday at 08:00, for your client mail in soporte@costa.example. I show you each reply before it goes, as you chose. To start it, press Start in the Founderizer app.",
+              "at": 1764000060,
+              "act": {
+                "id": "7a2d3504f4618d55",
+                "kind": "own_work",
+                "state": "answered",
+                "options": [
+                  "start",
+                  "not_now"
+                ],
+                "recommended": null,
+                "work": {
+                  "duty": null,
+                  "what": "Answer new client emails in soporte@costa.example",
+                  "when": {
+                    "time": "08:00",
+                    "days": [
+                      "mon",
+                      "tue",
+                      "wed",
+                      "thu",
+                      "fri"
+                    ]
+                  },
+                  "zone": "Europe/Madrid"
+                },
+                "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+                "chosen": 1,
+                "at": 1764000120,
+                "stop": {
+                  "id": "be13b5ae89f360b8",
+                  "kind": "own_work_stop",
+                  "state": "ended",
+                  "options": [
+                    "stop"
+                  ],
+                  "recommended": null,
+                  "work": {
+                    "duty": 31,
+                    "what": "Answer new client emails in soporte@costa.example",
+                    "when": {
+                      "time": "08:00",
+                      "days": [
+                        "mon",
+                        "tue",
+                        "wed",
+                        "thu",
+                        "fri"
+                      ]
+                    },
+                    "zone": "Europe/Madrid"
+                  },
+                  "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+                  "chosen": null,
+                  "at": 1764000180
+                }
+              }
+            },
+            {
+              "n": 3,
+              "who": "you",
+              "text": "Stop answering my emails, I am on holiday.",
+              "at": 1764000240
+            },
+            {
+              "n": 4,
+              "who": "agent",
+              "text": "I stop it when you press Stop.",
+              "at": 1764000300,
+              "act": {
+                "id": "7ab6fe79077a612a",
+                "kind": "own_work",
+                "state": "answered",
+                "options": [
+                  "stop",
+                  "keep_going"
+                ],
+                "recommended": null,
+                "work": {
+                  "duty": 31,
+                  "what": "Answer new client emails in soporte@costa.example",
+                  "when": {
+                    "time": "08:00",
+                    "days": [
+                      "mon",
+                      "tue",
+                      "wed",
+                      "thu",
+                      "fri"
+                    ]
+                  },
+                  "zone": "Europe/Madrid"
+                },
+                "hash": "cf22aa9c7d4857deb751753c6dfa3fe060ae0c271b965c95699dffab60721b6e",
+                "chosen": 1,
+                "at": 1764000180,
+                "stop": null
+              }
+            }
+          ],
+          "more": false,
+          "replying": false
+        }
+      }
+    },
+    "keep_going": {
+      "press": {
+        "id": "eb3ef952-b794-4954-8e01-24513f286780",
+        "op": "answer",
+        "act": "7ab6fe79077a612a",
+        "option": 2,
+        "hash": "cf22aa9c7d4857deb751753c6dfa3fe060ae0c271b965c95699dffab60721b6e"
+      },
+      "answer": {
+        "id": "eb3ef952-b794-4954-8e01-24513f286780",
+        "ok": true,
+        "act": {
+          "id": "7ab6fe79077a612a",
+          "kind": "own_work",
+          "state": "answered",
+          "options": [
+            "stop",
+            "keep_going"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "cf22aa9c7d4857deb751753c6dfa3fe060ae0c271b965c95699dffab60721b6e",
+          "chosen": 2,
+          "at": 1764000180,
+          "stop": null
+        }
+      },
+      "read_after": {
+        "request": {
+          "id": "29c2d4c3-2bb7-450e-bd56-d94628c16dd2",
+          "op": "read",
+          "agent": "iris",
+          "after": 0
+        },
+        "answer": {
+          "id": "29c2d4c3-2bb7-450e-bd56-d94628c16dd2",
+          "ok": true,
+          "messages": [
+            {
+              "n": 1,
+              "who": "you",
+              "text": "Can you answer my client emails each morning?",
+              "at": 1764000000
+            },
+            {
+              "n": 2,
+              "who": "agent",
+              "text": "Yes. I can do it by myself each weekday at 08:00, for your client mail in soporte@costa.example. I show you each reply before it goes, as you chose. To start it, press Start in the Founderizer app.",
+              "at": 1764000060,
+              "act": {
+                "id": "7a2d3504f4618d55",
+                "kind": "own_work",
+                "state": "answered",
+                "options": [
+                  "start",
+                  "not_now"
+                ],
+                "recommended": null,
+                "work": {
+                  "duty": null,
+                  "what": "Answer new client emails in soporte@costa.example",
+                  "when": {
+                    "time": "08:00",
+                    "days": [
+                      "mon",
+                      "tue",
+                      "wed",
+                      "thu",
+                      "fri"
+                    ]
+                  },
+                  "zone": "Europe/Madrid"
+                },
+                "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+                "chosen": 1,
+                "at": 1764000120,
+                "stop": {
+                  "id": "be13b5ae89f360b8",
+                  "kind": "own_work_stop",
+                  "state": "open",
+                  "options": [
+                    "stop"
+                  ],
+                  "recommended": null,
+                  "work": {
+                    "duty": 31,
+                    "what": "Answer new client emails in soporte@costa.example",
+                    "when": {
+                      "time": "08:00",
+                      "days": [
+                        "mon",
+                        "tue",
+                        "wed",
+                        "thu",
+                        "fri"
+                      ]
+                    },
+                    "zone": "Europe/Madrid"
+                  },
+                  "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+                  "chosen": null,
+                  "at": null
+                }
+              }
+            },
+            {
+              "n": 3,
+              "who": "you",
+              "text": "Stop answering my emails, I am on holiday.",
+              "at": 1764000240
+            },
+            {
+              "n": 4,
+              "who": "agent",
+              "text": "I stop it when you press Stop.",
+              "at": 1764000300,
+              "act": {
+                "id": "7ab6fe79077a612a",
+                "kind": "own_work",
+                "state": "answered",
+                "options": [
+                  "stop",
+                  "keep_going"
+                ],
+                "recommended": null,
+                "work": {
+                  "duty": 31,
+                  "what": "Answer new client emails in soporte@costa.example",
+                  "when": {
+                    "time": "08:00",
+                    "days": [
+                      "mon",
+                      "tue",
+                      "wed",
+                      "thu",
+                      "fri"
+                    ]
+                  },
+                  "zone": "Europe/Madrid"
+                },
+                "hash": "cf22aa9c7d4857deb751753c6dfa3fe060ae0c271b965c95699dffab60721b6e",
+                "chosen": 2,
+                "at": 1764000180,
+                "stop": null
+              }
+            }
+          ],
+          "more": false,
+          "replying": false
+        }
+      }
+    }
+  },
+  "refused": [
+    {
+      "code": "unknown",
+      "when": "the press names an option that the act does not have; also a key that is no act of this person, an act that ended, a press from a link whose app did not name own_work in its last `list`, and a press that comes from no app link (a chat app or the owner's device)",
+      "final": true,
+      "line": "Not started.",
+      "before": "offered",
+      "press": {
+        "id": "c27dcc55-5f34-4c39-8e27-6dadc011b2b8",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 3,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "c27dcc55-5f34-4c39-8e27-6dadc011b2b8",
+        "ok": false,
+        "code": "unknown"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "answered",
+      "when": "the act has its answer already, on this device or another one",
+      "final": true,
+      "line": null,
+      "before": "started",
+      "press": {
+        "id": "1ee9d7d3-725c-4f8a-acf0-52e0dd293c65",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "1ee9d7d3-725c-4f8a-acf0-52e0dd293c65",
+        "ok": false,
+        "code": "answered",
+        "act": {
+          "id": "7a2d3504f4618d55",
+          "kind": "own_work",
+          "state": "answered",
+          "options": [
+            "start",
+            "not_now"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": null,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+          "chosen": 1,
+          "at": 1764000120,
+          "stop": {
+            "id": "be13b5ae89f360b8",
+            "kind": "own_work_stop",
+            "state": "open",
+            "options": [
+              "stop"
+            ],
+            "recommended": null,
+            "work": {
+              "duty": 31,
+              "what": "Answer new client emails in soporte@costa.example",
+              "when": {
+                "time": "08:00",
+                "days": [
+                  "mon",
+                  "tue",
+                  "wed",
+                  "thu",
+                  "fri"
+                ]
+              },
+              "zone": "Europe/Madrid"
+            },
+            "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+            "chosen": null,
+            "at": null
+          }
+        }
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "open",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": null,
+          "at": null
+        }
+      }
+    },
+    {
+      "code": "changed",
+      "when": "the press's hash is not the act's, or for a Start a login that the owner registered after the offer would now mask its words: nothing is written, and the app draws the card again from the answer's act",
+      "final": true,
+      "line": null,
+      "before": "offered",
+      "press": {
+        "id": "fb2b33ba-68e3-4456-a8a6-b760281d669f",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "answer": {
+        "id": "fb2b33ba-68e3-4456-a8a6-b760281d669f",
+        "ok": false,
+        "code": "changed",
+        "act": {
+          "id": "7a2d3504f4618d55",
+          "kind": "own_work",
+          "state": "open",
+          "options": [
+            "start",
+            "not_now"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": null,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+          "chosen": null,
+          "at": null,
+          "stop": null
+        }
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "paused",
+      "when": "the owner turned Pause all on",
+      "final": true,
+      "line": "Not started. <label> cannot chat now.",
+      "before": "offered",
+      "press": {
+        "id": "284cd261-802b-4935-b39f-b1acd02c03c8",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "284cd261-802b-4935-b39f-b1acd02c03c8",
+        "ok": false,
+        "code": "paused"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "slow",
+      "when": "the link sent more than 20 messages and presses in the last minute",
+      "final": true,
+      "line": "Not started.",
+      "before": "offered",
+      "press": {
+        "id": "f07466f5-7e3d-4b85-a71b-f22e2b258fbb",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "f07466f5-7e3d-4b85-a71b-f22e2b258fbb",
+        "ok": false,
+        "code": "slow"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "held",
+      "when": "the link is held until the day ends, because a saved secret was sent",
+      "final": true,
+      "line": "Not started.",
+      "before": "offered",
+      "press": {
+        "id": "5a8657e4-7627-40dd-9954-3026f983ddbf",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "5a8657e4-7627-40dd-9954-3026f983ddbf",
+        "ok": false,
+        "code": "held"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "busy",
+      "when": "the day's count of all links is full",
+      "final": true,
+      "line": "Not started.",
+      "before": "offered",
+      "press": {
+        "id": "8e52f664-b560-45bc-8f85-24c0975cbc69",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "8e52f664-b560-45bc-8f85-24c0975cbc69",
+        "ok": false,
+        "code": "busy"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "cannot_chat",
+      "when": "the owner paused the conversation; also each other gate of the offer that fails at the press: the agent cannot chat now or cannot do such work now, the person's role has tools off, the pair has a list, or the agent does such work for 50 people's duties already",
+      "final": true,
+      "line": "Not started. <label> cannot chat now.",
+      "before": "offered",
+      "press": {
+        "id": "466e9431-18e5-4688-8bbf-e9f93cf29399",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "466e9431-18e5-4688-8bbf-e9f93cf29399",
+        "ok": false,
+        "code": "cannot_chat"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "limit",
+      "when": "the person's own daily limit is reached",
+      "final": true,
+      "line": "Not started.",
+      "before": "offered",
+      "press": {
+        "id": "24185bf6-f861-4e8b-9047-8a5f2a0d39b3",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "24185bf6-f861-4e8b-9047-8a5f2a0d39b3",
+        "ok": false,
+        "code": "limit"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "full",
+      "when": "the person has 3 such duties with this agent that are not stopped",
+      "final": true,
+      "line": "Not started: you already have 3 with <label>. Stop one first.",
+      "before": "offered",
+      "press": {
+        "id": "4a0035de-c4d4-4c00-bd9f-4100f56a9578",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 1,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "4a0035de-c4d4-4c00-bd9f-4100f56a9578",
+        "ok": false,
+        "code": "full"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    }
+  ],
+  "refused_other": [
+    {
+      "code": "unknown",
+      "when": "the press names an option that the act does not have; also a key that is no act of this person, an act that ended, a press from a link whose app did not name own_work in its last `list`, and a press that comes from no app link (a chat app or the owner's device)",
+      "final": true,
+      "line": "Not sent.",
+      "before": "offered",
+      "press": {
+        "id": "e32c5c90-fe98-4402-af6a-e451a2358a1a",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 3,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "e32c5c90-fe98-4402-af6a-e451a2358a1a",
+        "ok": false,
+        "code": "unknown"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "answered",
+      "when": "the act has its answer already, on this device or another one",
+      "final": true,
+      "line": null,
+      "before": "started",
+      "press": {
+        "id": "cd7e3022-3a12-4e80-aa1b-b869e3567aa1",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 2,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "cd7e3022-3a12-4e80-aa1b-b869e3567aa1",
+        "ok": false,
+        "code": "answered",
+        "act": {
+          "id": "7a2d3504f4618d55",
+          "kind": "own_work",
+          "state": "answered",
+          "options": [
+            "start",
+            "not_now"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": null,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+          "chosen": 1,
+          "at": 1764000120,
+          "stop": {
+            "id": "be13b5ae89f360b8",
+            "kind": "own_work_stop",
+            "state": "open",
+            "options": [
+              "stop"
+            ],
+            "recommended": null,
+            "work": {
+              "duty": 31,
+              "what": "Answer new client emails in soporte@costa.example",
+              "when": {
+                "time": "08:00",
+                "days": [
+                  "mon",
+                  "tue",
+                  "wed",
+                  "thu",
+                  "fri"
+                ]
+              },
+              "zone": "Europe/Madrid"
+            },
+            "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+            "chosen": null,
+            "at": null
+          }
+        }
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "open",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": null,
+          "at": null
+        }
+      }
+    },
+    {
+      "code": "changed",
+      "when": "the press's hash is not the act's, or for a Start a login that the owner registered after the offer would now mask its words: nothing is written, and the app draws the card again from the answer's act",
+      "final": true,
+      "line": null,
+      "before": "offered",
+      "press": {
+        "id": "4676df39-a310-4cd2-a9fe-b28212a98c23",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 2,
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "answer": {
+        "id": "4676df39-a310-4cd2-a9fe-b28212a98c23",
+        "ok": false,
+        "code": "changed",
+        "act": {
+          "id": "7a2d3504f4618d55",
+          "kind": "own_work",
+          "state": "open",
+          "options": [
+            "start",
+            "not_now"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": null,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+          "chosen": null,
+          "at": null,
+          "stop": null
+        }
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "paused",
+      "when": "the owner turned Pause all on",
+      "final": true,
+      "line": "Not sent. <label> cannot chat now.",
+      "before": "offered",
+      "press": {
+        "id": "38b3fd72-b15e-4d03-b8f2-2be90effdd9d",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 2,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "38b3fd72-b15e-4d03-b8f2-2be90effdd9d",
+        "ok": false,
+        "code": "paused"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "slow",
+      "when": "the link sent more than 20 messages and presses in the last minute",
+      "final": true,
+      "line": "Not sent.",
+      "before": "offered",
+      "press": {
+        "id": "939bb7f9-5d7e-482a-b157-bbb21bb5ecd3",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 2,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "939bb7f9-5d7e-482a-b157-bbb21bb5ecd3",
+        "ok": false,
+        "code": "slow"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    },
+    {
+      "code": "held",
+      "when": "the link is held until the day ends, because a saved secret was sent",
+      "final": true,
+      "line": "Not sent.",
+      "before": "offered",
+      "press": {
+        "id": "e92a8088-8072-4c0e-9fa4-e1f00660ae76",
+        "op": "answer",
+        "act": "7a2d3504f4618d55",
+        "option": 2,
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216"
+      },
+      "answer": {
+        "id": "e92a8088-8072-4c0e-9fa4-e1f00660ae76",
+        "ok": false,
+        "code": "held"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "open",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": null,
+        "at": null,
+        "stop": null
+      }
+    }
+  ],
+  "refused_stop": [
+    {
+      "code": "unknown",
+      "when": "the press names an option that the act does not have; also a key that is no act of this person, an act that ended, a press from a link whose app did not name own_work in its last `list`, and a press that comes from no app link (a chat app or the owner's device)",
+      "final": true,
+      "line": "Not sent.",
+      "before": "started",
+      "press": {
+        "id": "0924f805-54b0-4caf-832b-7f0451d88ce2",
+        "op": "answer",
+        "act": "be13b5ae89f360b8",
+        "option": 2,
+        "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a"
+      },
+      "answer": {
+        "id": "0924f805-54b0-4caf-832b-7f0451d88ce2",
+        "ok": false,
+        "code": "unknown"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "open",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": null,
+          "at": null
+        }
+      }
+    },
+    {
+      "code": "answered",
+      "when": "the act has its answer already, on this device or another one",
+      "final": true,
+      "line": null,
+      "before": "stopped",
+      "press": {
+        "id": "1f1682e1-b16b-401c-b111-32a482b92694",
+        "op": "answer",
+        "act": "be13b5ae89f360b8",
+        "option": 1,
+        "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a"
+      },
+      "answer": {
+        "id": "1f1682e1-b16b-401c-b111-32a482b92694",
+        "ok": false,
+        "code": "answered",
+        "act": {
+          "id": "7a2d3504f4618d55",
+          "kind": "own_work",
+          "state": "answered",
+          "options": [
+            "start",
+            "not_now"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": null,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+          "chosen": 1,
+          "at": 1764000120,
+          "stop": {
+            "id": "be13b5ae89f360b8",
+            "kind": "own_work_stop",
+            "state": "answered",
+            "options": [
+              "stop"
+            ],
+            "recommended": null,
+            "work": {
+              "duty": 31,
+              "what": "Answer new client emails in soporte@costa.example",
+              "when": {
+                "time": "08:00",
+                "days": [
+                  "mon",
+                  "tue",
+                  "wed",
+                  "thu",
+                  "fri"
+                ]
+              },
+              "zone": "Europe/Madrid"
+            },
+            "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+            "chosen": 1,
+            "at": 1764000180
+          }
+        }
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "answered",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": 1,
+          "at": 1764000180
+        }
+      }
+    },
+    {
+      "code": "changed",
+      "when": "the press's hash is not the act's, or for a Start a login that the owner registered after the offer would now mask its words: nothing is written, and the app draws the card again from the answer's act",
+      "final": true,
+      "line": null,
+      "before": "started",
+      "press": {
+        "id": "68479b08-355b-4883-b178-c552108a624b",
+        "op": "answer",
+        "act": "be13b5ae89f360b8",
+        "option": 1,
+        "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "answer": {
+        "id": "68479b08-355b-4883-b178-c552108a624b",
+        "ok": false,
+        "code": "changed",
+        "act": {
+          "id": "7a2d3504f4618d55",
+          "kind": "own_work",
+          "state": "answered",
+          "options": [
+            "start",
+            "not_now"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": null,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+          "chosen": 1,
+          "at": 1764000120,
+          "stop": {
+            "id": "be13b5ae89f360b8",
+            "kind": "own_work_stop",
+            "state": "open",
+            "options": [
+              "stop"
+            ],
+            "recommended": null,
+            "work": {
+              "duty": 31,
+              "what": "Answer new client emails in soporte@costa.example",
+              "when": {
+                "time": "08:00",
+                "days": [
+                  "mon",
+                  "tue",
+                  "wed",
+                  "thu",
+                  "fri"
+                ]
+              },
+              "zone": "Europe/Madrid"
+            },
+            "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+            "chosen": null,
+            "at": null
+          }
+        }
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "open",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": null,
+          "at": null
+        }
+      }
+    },
+    {
+      "code": "paused",
+      "when": "the owner turned Pause all on",
+      "final": true,
+      "line": "Not sent. <label> cannot chat now.",
+      "before": "started",
+      "press": {
+        "id": "b85d967b-249a-42b0-bbc6-72f0c19f4cde",
+        "op": "answer",
+        "act": "be13b5ae89f360b8",
+        "option": 1,
+        "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a"
+      },
+      "answer": {
+        "id": "b85d967b-249a-42b0-bbc6-72f0c19f4cde",
+        "ok": false,
+        "code": "paused"
+      },
+      "act_after": {
+        "id": "7a2d3504f4618d55",
+        "kind": "own_work",
+        "state": "answered",
+        "options": [
+          "start",
+          "not_now"
+        ],
+        "recommended": null,
+        "work": {
+          "duty": null,
+          "what": "Answer new client emails in soporte@costa.example",
+          "when": {
+            "time": "08:00",
+            "days": [
+              "mon",
+              "tue",
+              "wed",
+              "thu",
+              "fri"
+            ]
+          },
+          "zone": "Europe/Madrid"
+        },
+        "hash": "75096e48d7b78b58de1bbfe12c218b2f7fe052f37f0b5ea93987c210b8861216",
+        "chosen": 1,
+        "at": 1764000120,
+        "stop": {
+          "id": "be13b5ae89f360b8",
+          "kind": "own_work_stop",
+          "state": "open",
+          "options": [
+            "stop"
+          ],
+          "recommended": null,
+          "work": {
+            "duty": 31,
+            "what": "Answer new client emails in soporte@costa.example",
+            "when": {
+              "time": "08:00",
+              "days": [
+                "mon",
+                "tue",
+                "wed",
+                "thu",
+                "fri"
+              ]
+            },
+            "zone": "Europe/Madrid"
+          },
+          "hash": "6c9987c4ff3ab7d58c077c8d98cfc62ff3cdd811a56c6064282be30e002b890a",
+          "chosen": null,
+          "at": null
+        }
+      }
+    }
+  ],
+  "spanish": {
+    "act": {
+      "id": "b8f004f66489efc9",
+      "kind": "own_work",
+      "state": "open",
+      "options": [
+        "start",
+        "not_now"
+      ],
+      "recommended": null,
+      "work": {
+        "duty": null,
+        "what": "Contestar cada ma\u00f1ana los correos de clientes en soporte@costa.example",
+        "when": {
+          "time": "08:00",
+          "days": [
+            "mon",
+            "tue",
+            "wed",
+            "thu",
+            "fri"
+          ]
+        },
+        "zone": "Europe/Madrid"
+      },
+      "hash": "076c74e1f52a373d12666d0849c3a032f1c58ee6446fec5b8f370a895ba3d9fe",
+      "chosen": null,
+      "at": null,
+      "stop": null
+    },
+    "hash_input": "{\"duty\":null,\"id\":\"b8f004f66489efc9\",\"kind\":\"own_work\",\"options\":[\"start\",\"not_now\"],\"what\":\"Contestar cada ma\u00f1ana los correos de clientes en soporte@costa.example\",\"when\":{\"days\":[\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"],\"time\":\"08:00\"},\"zone\":\"Europe/Madrid\"}"
+  }
+}

@@ -354,9 +354,12 @@ public sealed class CardQuestionsTests
 
     /// <summary>Bugs that this catches: words typed at a later question stand at an earlier one and go as its answer: a
     /// done mark goes back and keeps them in the box; the drafts' file keeps them for a start of the app, where the
-    /// presses, which are in memory only, are gone; a new database drops the presses and keeps the words. So: his words at
-    /// the second question stand in the box and never in the drafts' file, the mark Add takes them out of the box, and a
-    /// new database takes them out with the presses.</summary>
+    /// presses, which are in memory only, are gone; a new database drops the presses and keeps the words; a reading that
+    /// leaves the card's row out (the PC's soft decode) drops the presses and keeps the words, so the card that the next
+    /// reading shows again has them at its first question (the readers of 79962390d). So: his words at the second question
+    /// stand in the box and never in the drafts' file, the mark Add takes them out of the box, a reading that left the card
+    /// out keeps the presses with the words and the next whole reading shows them at the second question, and a new
+    /// database takes them out with the presses.</summary>
     [TestMethod]
     public async Task WordsAtALaterQuestionNeverStandAtAnEarlierOne()
     {
@@ -372,6 +375,16 @@ public sealed class CardQuestionsTests
         Assert.AreEqual((0, ""), (CardOf(store.State).QuestionAtHand, CardOf(store.State).Answer.Draft), "the mark Add empties the box");
         store.PressQuestion(Card, 0, 0);
         store.SetAnswerDraft(Card, words);
+        var raised = hub.Snapshot["needs"]![0]!["raised"]!.DeepClone();
+        hub.Snapshot["needs"]![0]!["raised"] = "soon";    // the card's row does not decode: the reading leaves it out
+        await store.RefreshAsync();
+        Assert.IsTrue(store.State.Fleet!.MayBeLeftOut(Card));
+        Assert.AreEqual(("[0]", words), (store.State.PressedOn(Card).ToString(), store.State.AnswerDrafts.GetValueOrDefault(Card, "")),
+                        "a reading that left the card out keeps its presses with its words");
+        hub.Snapshot["needs"]![0]!["raised"] = raised;
+        await store.RefreshAsync();
+        Assert.AreEqual((1, words), (CardOf(store.State).QuestionAtHand, CardOf(store.State).Answer.Draft),
+                        "the card opens again at the question where he stood, with his words there");
         hub.Snapshot["db"] = "gen2";
         await store.RefreshAsync();
         Assert.AreEqual("", store.State.AnswerDrafts.GetValueOrDefault(Card, ""), "a new database takes them out with the presses");

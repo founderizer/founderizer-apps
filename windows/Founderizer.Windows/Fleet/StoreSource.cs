@@ -61,6 +61,8 @@ public sealed class StoreSource : IFleetSource
             Box = box,
             Can = Navigation.Routes.Can,
             Welcome = FirstRunSwitch.Welcome,
+            // A Needs-you item that a reading left out: its line, with no text of it, once in each run.
+            LeftOut = line => Founderizer.Install.InstallFolder.ForUser().Log("app", line),
         }), box, tailscale);
     }
 
