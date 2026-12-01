@@ -342,8 +342,12 @@ internal sealed class AnswerParts
         {
             int choice = i;
             string label = model.Labels[i];
-            // an option that only the Mac's press starts stands with its words, grey and off (OptionsModel.OnlyOnTheMac)
-            var row = Row(label, model.Kind == OptionsKind.Ticks, model.SendingWords, drawsPictures, off: model.OnlyOnTheMac.Contains(i));
+            // the first option of an item that carries its grant: white, with the key (OptionsModel.Gives)
+            var row = Row(label, model.Kind == OptionsKind.Ticks, model.SendingWords, drawsPictures, gives: model.Gives && i == 0);
+            // an option whose action this PC does not have yet shows its words in its place as plain words: no button, no
+            // focus and no hover (OptionsModel.Absent, U5's rule; App shell's decision of 30 November 2026, the iPhone's
+            // unavailable row); its row is made and not drawn, so the rows keep their indexes
+            bool absent = model.Absent.Contains(i);
             Watch(row);
             row.Click += (_, _) =>
             {
@@ -380,23 +384,27 @@ internal sealed class AnswerParts
                         break;
                 }
             };
+            // the Recommended badge on its row's top edge (the Mac's RecommendedBadge: a card with steps, and every card on a
+            // hub with need_recommended)
+            FrameworkElement placed = absent ? OptionWords(label)
+                : model.Recommended == i ? Recommended(row, model.RecommendedMark, model.RecommendedWords) : row;
             if (grid is null)
             {
-                // the Recommended badge on its row's top edge (a card with steps; the Mac's RecommendedBadge)
-                options.Children.Add(model.Recommended == i ? Recommended(row, model.RecommendedMark, model.RecommendedWords) : row);
+                options.Children.Add(placed);
                 continue;
             }
             // The picture over its option: a click opens it, as a file of a message opens, and sends nothing.
             var picture = new OptionPictureView(() => shown.Click(choice, onPicture: true).Picture, answers.OpenFile, answers.ReadAgain);
             picture.Show(model.Pictures[i], answers.Picture(model.Pictures[i]));
+            if (absent) picture.Visibility = Visibility.Collapsed;
             pictures.Add(picture);
             int line = i / NeedPictures.Columns, column = i % NeedPictures.Columns;
             Grid.SetRow(picture, line * 2);
             Grid.SetColumn(picture, column);
             grid.Children.Add(picture);
-            Grid.SetRow(row, line * 2 + 1);
-            Grid.SetColumn(row, column);
-            grid.Children.Add(row);
+            Grid.SetRow(placed, line * 2 + 1);
+            Grid.SetColumn(placed, column);
+            grid.Children.Add(placed);
         }
         if (grid is not null) options.Children.Add(grid);
         if (model.Kind == OptionsKind.Ticks) options.Children.Add(sendTicks);
@@ -483,9 +491,31 @@ internal sealed class AnswerParts
         return grid;
     }
 
-    private Button Row(string label, bool tick, string sendingWords, bool underPicture = false, bool off = false)
+    /// <summary>Give's white row (the Mac's NeedOptionButtonStyle.gives): white at 94 %, 100 % under the pointer, 78 % at
+    /// the press, with dark words (black at 92 %) and its "Sending…" darker still (black at 60 %, 5.7:1 on its white).</summary>
+    private static readonly SolidColorBrush GiveRest = Look.Brush(Look.White(0.94)), GiveLit = Look.Brush(Look.White(1)),
+        GivePressed = Look.Brush(Look.White(0.78)), OnWhite = Look.Brush(global::Windows.UI.Color.FromArgb(235, 0, 0, 0)),
+        OnWhiteMuted = Look.Brush(global::Windows.UI.Color.FromArgb(153, 0, 0, 0));
+
+    /// <summary>**The words of an option that has no action on this PC** (OptionsModel.Absent): in the place of its row,
+    /// at the row's words' place and size, in the muted colour, as plain words: no button, no focus, no hover and no
+    /// press (the area's decision of 30 November 2026: the iPhone's unavailable row; "a grey control is a control that
+    /// does nothing").</summary>
+    private FrameworkElement OptionWords(string label)
     {
-        var words = Look.Words(label, step ? 15 : 14, 20, off ? Look.Muted : null);
+        var words = Look.Words(label, step ? 15 : 14, 20, Look.Muted);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(words, label);
+        return new Border
+        {
+            BorderThickness = new Thickness(1),
+            Padding = step ? new Thickness(14, 11, 14, 11) : new Thickness(12, 10, 12, 10),
+            Child = words,
+        };
+    }
+
+    private Button Row(string label, bool tick, string sendingWords, bool underPicture = false, bool gives = false)
+    {
+        var words = Look.Words(label, step ? 15 : 14, 20, gives ? OnWhite : null);
         var square = new Border
         {
             Width = 16,
@@ -498,7 +528,7 @@ internal sealed class AnswerParts
         check.HorizontalAlignment = HorizontalAlignment.Center;
         check.VerticalAlignment = VerticalAlignment.Center;
         square.Child = check;
-        var sending = Look.Words(sendingWords, 12, 16, Look.Muted, wrap: false);
+        var sending = Look.Words(sendingWords, 12, 16, gives ? OnWhiteMuted : Look.Muted, wrap: false);
         sending.VerticalAlignment = VerticalAlignment.Center;
         sending.Visibility = Visibility.Collapsed;
         var line = new Grid { ColumnSpacing = 10 };
@@ -506,6 +536,16 @@ internal sealed class AnswerParts
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         if (tick) line.Children.Add(square);
+        else if (gives)
+        {
+            // the key before its words (the Mac's key.fill, 11 in a chat's card and 13 at hand; Segoe's key glyph, as the
+            // hold of a key draws it, Field.cs)
+            line.Children.Add(new FontIcon
+            {
+                Glyph = "\uE8D7", FontSize = step ? 14 : 12, Foreground = OnWhite, VerticalAlignment = VerticalAlignment.Center,
+            });
+            line.ColumnSpacing = 8;
+        }
         else line.ColumnSpacing = 0;
         Grid.SetColumn(words, 1);
         line.Children.Add(words);
@@ -521,7 +561,7 @@ internal sealed class AnswerParts
             VerticalAlignment = underPicture ? VerticalAlignment.Stretch : VerticalAlignment.Top,
             Content = new Border
             {
-                Background = Look.Brush(Look.White(0.05)),
+                Background = gives ? GiveRest : Look.Brush(Look.White(0.05)),
                 BorderBrush = Look.Brush(Look.White(0.10)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(4),
@@ -529,9 +569,17 @@ internal sealed class AnswerParts
                 MinHeight = step ? 44 : 0,
                 Child = line,
             },
-            // not enabled, also for an assistive app: a press would answer the card and start nothing
-            IsEnabled = !off,
         };
+        if (gives)
+        {
+            var face = (Border)button.Content;
+            button.PointerEntered += (_, _) => face.Background = GiveLit;
+            button.PointerExited += (_, _) => face.Background = GiveRest;
+            button.PointerCanceled += (_, _) => face.Background = GiveRest;
+            button.PointerCaptureLost += (_, _) => face.Background = GiveRest;
+            button.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => face.Background = GivePressed), true);
+            button.AddHandler(UIElement.PointerReleasedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => face.Background = GiveLit), true);
+        }
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label);
         return button;
     }
@@ -1071,6 +1119,8 @@ internal sealed class RequestCardView : Grid
     private readonly AnswerParts parts;
     /// <summary>The marks of a card with steps, over its title (owner feature `need_steps`).</summary>
     private readonly QuestionMarks marks;
+    /// <summary>The place of a key request's form (RequestAnswers.KeyForm; piece U5d).</summary>
+    private readonly KeyFormPlace keyForm = new();
     private RequestCard? card;
     private bool canSend;
     private string shownWhy = "", shownTask = "", shownTodo = "", shownDetails = "";
@@ -1133,6 +1183,7 @@ internal sealed class RequestCardView : Grid
         stack.Children.Add(parts.Talk);
         stack.Children.Add(parts.Options);
         stack.Children.Add(parts.Box);
+        stack.Children.Add(keyForm);
         stack.Children.Add(parts.Clarify);
         Children.Add(new Border
         {
@@ -1220,8 +1271,12 @@ internal sealed class RequestCardView : Grid
         fromMark.Mark = next.Mark;
         fromMark.Visibility = next.Mark is null ? Visibility.Collapsed : Visibility.Visible;
         fromWords.Text = next.From;
-        parts.Options.Visibility = parts.Box.Visibility = folded ? Visibility.Collapsed : Visibility.Visible;
-        if (!folded) parts.Show(next.Id, next.Options, next.Answer, sendable);
+        // the card's dispatch (RequestAnswers): its options and box, or a key's form, which stays empty until U5d, so a key
+        // card shows its words and no action
+        bool options = !folded && next.Answers == RequestAnswers.Options;
+        parts.Options.Visibility = parts.Box.Visibility = options ? Visibility.Visible : Visibility.Collapsed;
+        if (options) parts.Show(next.Id, next.Options, next.Answer, sendable);
+        keyForm.Show(next.Id, !folded && next.Answers == RequestAnswers.KeyForm);
         // a folded card's model has no talk and no link
         parts.ShowClarify(next.Id, next.Talk, next.Clarify);
     }
@@ -1260,6 +1315,25 @@ internal sealed class RequestCardView : Grid
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, words);
         return button;
     }
+}
+
+/// <summary>**The place of a key request's form** (U5b's card dispatch: <see cref="RequestAnswers.KeyForm"/>; the Mac's
+/// SecretRequestForm in NeedRequestCard.whole and NeedStep): the chat's card and the request at hand draw it where every
+/// other request has its options and box, and piece U5d puts the key card's form here (its fields, its saved state, its
+/// paste guard, over L5's SecretForm). Until then it stays empty and a key card shows its words and no action
+/// (windows-app-plan-v2.md, U5's rule): the hub refuses every other answer to a key request, so a quick reply or a box
+/// there would do nothing.</summary>
+internal sealed class KeyFormPlace : ContentControl
+{
+    public KeyFormPlace()
+    {
+        IsTabStop = false;
+        HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        Visibility = Visibility.Collapsed;
+    }
+
+    /// <summary>The form of key request <paramref name="need"/>, where <paramref name="shows"/>: none on this PC yet (U5d).</summary>
+    public void Show(long need, bool shows) => Visibility = Visibility.Collapsed;
 }
 
 /// <summary>A button with the hand under the pointer.</summary>
@@ -1314,10 +1388,11 @@ internal sealed class RequestStepView : StackPanel
     private readonly StackPanel answered = new() { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 18, 0, 0) };
     private readonly TextBlock answeredWords = Look.Words("", 15, 20, Look.Muted, wrap: false);
     private readonly AnswerMarkView answeredMark = new();
-    private readonly Button undo;
     private readonly AnswerParts parts;
     /// <summary>The marks of a card with steps, between who asks and the title (owner feature `need_steps`).</summary>
     private readonly QuestionMarks marks;
+    /// <summary>The place of a key request's form (RequestAnswers.KeyForm; piece U5d).</summary>
+    private readonly KeyFormPlace keyForm = new() { Margin = new Thickness(0, 24, 0, 0) };
     private RequestStep? step;
     private bool canSend;
     private string shownWhy = "", shownTask = "";
@@ -1374,14 +1449,12 @@ internal sealed class RequestStepView : StackPanel
         Children.Add(parts.Talk);
         answered.Children.Add(answeredMark);
         answered.Children.Add(answeredWords);
-        // His answer waits 5 seconds with Undo at the end of its line (his "Yes, Undo there too"; RequestStep.Holds).
-        undo = RequestCardView.LinkPress("Undo", 15, 20);
-        undo.Margin = new Thickness(4, 0, 0, 0);
-        undo.Click += (_, _) => { if (step is { Holds: true } s) answers.Undo(s.Id); };
-        answered.Children.Add(undo);
+        // No Undo here: his answer at hand leaves at once, and the badge under the next request has its Undo (the Mac's F12;
+        // NeedsPage's badge).
         Children.Add(answered);
         Children.Add(parts.Options);
         Children.Add(parts.Box);
+        Children.Add(keyForm);
         Children.Add(parts.Clarify);
     }
 
@@ -1451,9 +1524,11 @@ internal sealed class RequestStepView : StackPanel
         answeredMark.Visibility = next.ShowsCheck ? Visibility.Visible : Visibility.Collapsed;
         answeredMark.Show(next.AnswerMark, next.MarkMoves);
         answeredWords.Text = next.AnswerWords;
-        undo.Visibility = next.Holds ? Visibility.Visible : Visibility.Collapsed;
-        parts.Options.Visibility = parts.Box.Visibility = next.Ended ? Visibility.Collapsed : Visibility.Visible;
-        if (!next.Ended) parts.Show(next.Id, next.Options, next.Answer, sendable);
+        // the request's dispatch (RequestAnswers), as on the chat's card
+        bool options = !next.Ended && next.Answers == RequestAnswers.Options;
+        parts.Options.Visibility = parts.Box.Visibility = options ? Visibility.Visible : Visibility.Collapsed;
+        if (options) parts.Show(next.Id, next.Options, next.Answer, sendable);
+        keyForm.Show(next.Id, !next.Ended && next.Answers == RequestAnswers.KeyForm);
         // His talk keeps its place over the answers, and over his answer once it ended (the Mac's NeedStep.answers): what
         // stands under it comes 10 under it, as the Mac's answers do.
         parts.ShowClarify(next.Id, next.Talk, next.Clarify);

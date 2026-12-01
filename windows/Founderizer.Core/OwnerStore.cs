@@ -1426,8 +1426,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// <see cref="Hold"/>).</summary>
     private Task PressAsync(long need, int choice)
     {
-        // an option that only the Mac's press starts is no answer of this app (OwnerNeed.FirstOptionOnTheMac): dropped
-        if (State.Fleet?.Needs.FirstOrDefault(n => n.Id == need)?.OnlyOnTheMac(choice) == true) return Task.CompletedTask;
+        // an option that has no action on this PC is no answer of this app (OwnerNeed.NoAction): dropped
+        if (State.Fleet?.Needs.FirstOrDefault(n => n.Id == need)?.NoAction(choice) == true) return Task.CompletedTask;
         if (State.CanWrite(clock.Now))
         {
             Update(x => x with { WaitingPresses = x.WaitingPresses.Remove(need) });
@@ -1558,7 +1558,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private Task<string?> SendChoiceAsync(long need, int choice)
     {
         var item = State.Fleet?.Needs.FirstOrDefault(n => n.Id == need);
-        if (item is null || choice < 0 || choice >= item.Choices.Count || item.OnlyOnTheMac(choice)) return NoWrite;
+        if (item is null || choice < 0 || choice >= item.Choices.Count || item.NoAction(choice)) return NoWrite;
         // **On a card with steps the item's `choice` is only an option of the first question that ends the card** (No),
         // while the first question is at hand, with the hub's line as its words: a press that goes on sends nothing
         // (PressQuestion), and an index of a later question's option is no No (the readers' round 1)
@@ -1574,7 +1574,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var item = State.Fleet?.Needs.FirstOrDefault(n => n.Id == need);
         if (item is null || !item.Combines || choices.Count == 0 || choices.Any(c => c < 0 || c >= item.Choices.Count) ||
-            choices.Any(c => item.OnlyOnTheMac(c)))
+            choices.Any(c => item.NoAction(c)))
             return NoWrite;
         // The Mac's words of ticked options (FleetStore.answer(choices:)): their own words in order, joined by "; ".
         var words = string.Join("; ", choices.Order().Select(c => item.Choices[c]));
@@ -1729,9 +1729,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
             return null;
         // (Words that look like a key: their hold was decided at his press, SendMessageAsync, AnswerAsync, TalkAsync and
         // Hold, and is not asked again here with a later state.)
-        // the last wall of an option that only the Mac's press starts (OwnerNeed.FirstOptionOnTheMac), on every route
+        // the last wall of an option that has no action on this PC (OwnerNeed.NoAction), on every route
         if (needId is { } item && fleet.Needs.FirstOrDefault(x => x.Id == item) is { } need &&
-            (choice is { } one && need.OnlyOnTheMac(one) || choices?.Any(c => need.OnlyOnTheMac(c)) == true))
+            (choice is { } one && need.NoAction(one) || choices?.Any(c => need.NoAction(c)) == true))
             return null;
         // his message under a card: a card that takes one now, whose answer is not on its way, within the hub's most
         if (command is { Kind: OwnerCommand.TalkKind } talk &&

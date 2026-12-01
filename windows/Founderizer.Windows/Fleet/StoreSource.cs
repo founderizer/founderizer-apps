@@ -265,11 +265,13 @@ public sealed class StoreSource : IFleetSource
 
     public void Reply(long need, string words) => store.Reply(need, words);
 
-    public string? Hold(long need, CardAnswer answer) => store.Hold(need, answer);
+    public string? Hold(long need, CardAnswer answer, Page place) => store.Hold(need, answer, place);
 
     public void Undo(long need) => store.Undo(need);
 
-    public void PressQuestion(long need, int question, int choice) => store.PressQuestion(need, question, choice);
+    public HeldAnswer? UndoOnAPage() => store.UndoOnAPage();
+
+    public void PressQuestion(long need, int question, int choice, Page place) => store.PressQuestion(need, question, choice, place);
 
     public void BackTo(long need, int question) => store.BackTo(need, question);
 

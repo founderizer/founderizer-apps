@@ -462,6 +462,28 @@ public sealed record StoreState
         HeldAnswers.TryGetValue(need, out var held) && held.Hub == Hub && Fleet is { } fleet && held.Database == fleet.Db &&
         fleet.Needs.Any(n => n.Id == need && n.IsOpen) ? held : null;
 
+    /// <summary>**The one answer that waits with Undo on a page of the window** (the Mac's AnswerHolds.onAnyPage; one held
+    /// answer for the whole app, F12): its wait has not ended, it has a page, and <see cref="HeldOn"/> shows it; null where
+    /// none does.</summary>
+    public HeldAnswer? HeldOnAPage()
+    {
+        foreach (var need in HeldAnswers.Keys.Order())
+            if (HeldOn(need) is { Leaving: false, Place: not null } held) return held;
+        return null;
+    }
+
+    /// <summary>**The requests whose answer of his is on its way** (the Mac's onItsWay of NeedsBoard): held with Undo or
+    /// leaving its hold, in the outbox with no refusal, or taken by the hub until the reading folds it. Each left Needs
+    /// you at his answer (F12), and the pane's count is one less for it.</summary>
+    public IReadOnlySet<long> AnswersOnTheirWay()
+    {
+        var sent = new HashSet<long>();
+        if (Pending is { NeedId: { } pending, Refusal: null }) sent.Add(pending);
+        foreach (var id in AnswersTaken.Keys) sent.Add(id);
+        foreach (var id in HeldAnswers.Keys) if (HeldOn(id) is not null) sent.Add(id);
+        return sent;
+    }
+
     /// <summary>**The talk under a card, as the card shows it** (the iPhone's talk(of:)): his messages and the agent's
     /// replies, oldest first, open or answered, on a hub that names `need_clarify`; the receipt's while the reading does
     /// not have his last message yet (<see cref="TalkTaken"/>).</summary>

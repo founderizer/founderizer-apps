@@ -2,11 +2,12 @@ using System;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml.Media.Animation;
 
 namespace Founderizer.Windows.Fleet;
 
-/// <summary>The app's only ways to give WinUI's queue a callback, a timer a tick, the AppWindow a change handler and a
-/// composition batch an end (PC piece E1): each one runs inside <see cref="QueueGuard"/>, so that a callback that throws
+/// <summary>The app's only ways to give WinUI's queue a callback, a timer a tick, the AppWindow a change handler, and a
+/// composition batch or a storyboard an end (PC piece E1): each one runs inside <see cref="QueueGuard"/>, so that a callback that throws
 /// ends the app by its own end and not by WinUI's stowed exception. <c>WindowRulesTests</c> holds that no other file of
 /// the window adds one.</summary>
 internal static class UiQueue
@@ -28,4 +29,7 @@ internal static class UiQueue
 
     /// <summary>The end of a composition batch runs <paramref name="work"/> inside the wrapper.</summary>
     public static void OnCompleted(this CompositionScopedBatch batch, Action work) => batch.Completed += (_, _) => QueueGuard.Run(work);
+
+    /// <summary>The end of a storyboard runs <paramref name="work"/> inside the wrapper.</summary>
+    public static void OnCompleted(this Storyboard board, Action work) => board.Completed += (_, _) => QueueGuard.Run(work);
 }

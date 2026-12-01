@@ -25,6 +25,63 @@ public sealed class WindowRulesTests
         return source[at..end];
     }
 
+    /// <summary>**Each answer of a page names that page** (the Mac's AnswerHolds.Place, F12): its one Undo stands where he
+    /// gave it, on the card's line in that chat or under the request at hand on Needs you, and the pane's badge on every
+    /// other page. The bugs that this catches: an answer path of a page (a tick, a quick reply, his words, a card with
+    /// steps) that names no page or another one, so its Undo stands in the pane on the page where he answered, or nowhere
+    /// near his press.</summary>
+    [TestMethod]
+    public void EachAnswerOfAPageNamesThatPage()
+    {
+        foreach (var (file, here) in new[] { ("Pages/ChatPage.cs", "Here"), ("Pages/NeedsPage.cs", "Page.Needs") })
+        {
+            var source = Source(file);
+            var holds = System.Text.RegularExpressions.Regex.Matches(source, @"source\.(Hold|PressQuestion)\(([^;]*)\);").ToList();
+            Assert.AreEqual(5, holds.Count, $"{file}: a press, a quick reply, his words, ticks and a card with steps");
+            foreach (var hold in holds)
+                Assert.IsTrue(hold.Groups[2].Value.EndsWith(", " + here + ")", StringComparison.Ordinal) ||
+                              hold.Groups[2].Value.EndsWith(", " + here, StringComparison.Ordinal), $"{file}: {hold.Value}");
+        }
+        Assert.Contains("private Founderizer.Core.Page Here => Founderizer.Core.Page.Chat(agent);", Source("Pages/ChatPage.cs"));
+    }
+
+    /// <summary>**The badge under the request at hand reads the request's own height** (the Mac's NeedsBoard.answerBadge:
+    /// 20 under its end). The bug that this catches (lane run 1 of U5a): the request at hand and "Nothing needs you"
+    /// stretch to the height of their column, which a scroll gives to what stretches in it, so the badge stands at the
+    /// column's foot, far from where he answered.</summary>
+    [TestMethod]
+    public void TheBadgeUnderTheRequestAtHandReadsItsOwnHeight()
+    {
+        var page = Source("Pages/NeedsPage.cs");
+        Assert.Contains("step = new RequestStepView(this) { Margin = new Thickness(0, 66, 0, 24), VerticalAlignment = VerticalAlignment.Top };", page);
+        Assert.Contains("HorizontalAlignment = HorizontalAlignment.Center,\n        VerticalAlignment = VerticalAlignment.Top,\n    };", page);
+        Assert.Contains("double end = step.Visibility == Visibility.Visible ? top + step.ActualHeight + gap", Method(page, "private void PlaceBadge("));
+    }
+
+    /// <summary>**Ctrl+Z takes his held answer back only where the focus is in no text box** (the Mac's Edit › Undo of the
+    /// badge): a text box keeps its own Undo of what he typed. The bugs that this catches: Ctrl+Z in the answer box or the
+    /// composer takes the held answer back while he edits his words, or the window takes every Ctrl+Z and the box's own
+    /// Undo is lost; a Ctrl+Z that undoes in another way than the pane's badge, so its page does not come back; and the
+    /// pane's badge that still shows an answer that went (his next answer sent it) takes back the newer answer, which it
+    /// does not show; and the page that the Undo opens after the window closed.</summary>
+    [TestMethod]
+    public void CtrlZTakesTheHeldAnswerBackOnlyOutsideATextBox()
+    {
+        var window = Source("MainWindow.xaml.cs");
+        var start = window.IndexOf("var undoHeld = new KeyboardAccelerator { Key = VirtualKey.Z, Modifiers = VirtualKeyModifiers.Control };", StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, start, "the accelerator");
+        var handler = window[start..window.IndexOf("Root.KeyboardAccelerators.Add(undoHeld);", start, StringComparison.Ordinal)];
+        Assert.Contains("FocusManager.GetFocusedElement(root) is TextBox or RichEditBox or PasswordBox) return;", handler);
+        Assert.Contains("e.Handled = UndoHeld();", handler);
+        Assert.Contains("paneBadge.Undone += badge => UndoHeld(badge.Need);", window, "the pane's badge takes the same path, for its own answer");
+        var undo = Method(window, "private bool UndoHeld(long? need = null)");
+        Assert.IsGreaterThan(undo.IndexOf("if (need is { } shown && source.State.HeldOnAPage()?.Need != shown) return false;", StringComparison.Ordinal),
+                             undo.IndexOf("if (source.UndoOnAPage() is not { Place: { } place } held) return false;", StringComparison.Ordinal),
+                             "only the answer that the badge names");
+        Assert.IsGreaterThanOrEqualTo(0, undo.IndexOf("if (need is { } shown && source.State.HeldOnAPage()?.Need != shown) return false;", StringComparison.Ordinal));
+        Assert.Contains("if (closed) return;", undo, "and no page opens after the close");
+    }
+
     /// <summary>An icon button has no grey ground at rest, as on the Mac (the owner, 23 November 2026: "dont add the grey
     /// backgroundto the icon buttons unless on hover"); Windows' subtle fill comes under the pointer. The bug that this
     /// catches: the button's face, its fill and its edge, comes back.</summary>
@@ -251,19 +308,20 @@ public sealed class WindowRulesTests
             .Where(s => s.Count > 0).OrderBy(s => s.Name, StringComparer.Ordinal).Select(s => $"{s.Name} {s.Count}"));
         Assert.AreEqual("App.xaml.cs 1, Fleet/UiQueue.cs 2", Counts(@"\.TryEnqueue\s*\("));
         Assert.AreEqual("Fleet/UiQueue.cs 1", Counts(@"\.Tick\s*\+="));
-        Assert.AreEqual("Fleet/UiQueue.cs 1", Counts(@"\.Completed\s*\+="));
+        Assert.AreEqual("Fleet/UiQueue.cs 2", Counts(@"\.Completed\s*\+="));
         Assert.AreEqual("", Counts(@"\bAppWindow\.Changed\s*\+="));
         Assert.Contains("context = new ExitSafeContext(work => queue.TryEnqueue(() => work()), Note, end, dropped);",
                         sources.Single(s => s.Name == "App.xaml.cs").Text);
         Assert.Contains("QueueGuard.Fault = end;", sources.Single(s => s.Name == "App.xaml.cs").Text);
-        // The wrapper's own wrap: each of the five ways runs its work inside QueueGuard, and the one-argument run takes the
+        // The wrapper's own wrap: each of the six ways runs its work inside QueueGuard, and the one-argument run takes the
         // app's end, its exit and its note.
         var ways = sources.Single(s => s.Name == "Fleet/UiQueue.cs").Text;
         foreach (var head in new[] { "public static bool Enqueue(this DispatcherQueue queue, Action work)",
                                      "public static bool Enqueue(this DispatcherQueue queue, DispatcherQueuePriority priority, Action work)",
                                      "public static void OnTick(this DispatcherQueueTimer timer, Action work)",
                                      "public static void OnChanged(this AppWindow window, Action<AppWindowChangedEventArgs> work)",
-                                     "public static void OnCompleted(this CompositionScopedBatch batch, Action work)" })
+                                     "public static void OnCompleted(this CompositionScopedBatch batch, Action work)",
+                                     "public static void OnCompleted(this Storyboard board, Action work)" })
         {
             var at = ways.IndexOf(head, StringComparison.Ordinal);
             Assert.IsGreaterThanOrEqualTo(0, at, head);

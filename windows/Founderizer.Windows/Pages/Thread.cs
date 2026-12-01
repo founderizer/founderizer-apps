@@ -247,6 +247,24 @@ internal sealed class ThreadList
         if (follow && Count > 0) settle = opening ? 6 : 2;
     }
 
+    /// <summary>**The row <paramref name="key"/> in view** (the Mac's FleetStore.chatFocus, as Undo of the pane's badge
+    /// brings a chat's card back, 23 November 2026): the repeater makes its view, and the scroll brings it into the middle
+    /// of the view, with no motion. A row at the end needs no scroll: the view stands at its end and follows it. A view
+    /// that this move takes from its end no longer follows it, as after his own scroll.</summary>
+    public void Reveal(string key)
+    {
+        int at = -1;
+        for (int i = 0; i < items.Items.Count; i++)
+            if (items.Items[i].Item.Key == key) { at = i; break; }
+        if (at < 0 || at == items.Items.Count - 1 && End.FollowsLatest) return;
+        var row = repeater.GetOrCreateElement(at);
+        repeater.UpdateLayout();
+        // the opening's own jumps to the end stop here (Show's settle), and the view no longer follows its end
+        settle = 0;
+        Taken();
+        row.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.5, AnimationDesired = false });
+    }
+
     /// <summary>"Latest": the view goes to its end, with motion, and follows it again.</summary>
     public void Latest()
     {

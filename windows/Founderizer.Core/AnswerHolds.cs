@@ -45,6 +45,11 @@ public sealed record CardAnswer
 public sealed record HeldAnswer(long Need, Uri Hub, string Database, CardAnswer Answer, PendingRequest Shown, long Number)
 {
     public bool Leaving { get; init; }
+    /// <summary>**Where he gave it** (the Mac's AnswerHolds.Place, F12 and the owner's words of 26 November 2026): the page
+    /// of the window, Needs you or an agent's chat, or null for a card on no page. Its one Undo stands there: under the
+    /// request at hand on Needs you, at the end of the folded card's line in that chat; on every other page the pane's
+    /// badge has it (<see cref="AnswerBadgeModel"/>).</summary>
+    public Page? Place { get; init; }
 }
 
 /// <summary>What his last Undo of a card gave back (<see cref="OwnerStore.Undo"/>): its number, which no other Undo has,
@@ -99,8 +104,8 @@ public sealed partial class OwnerStore
     /// "Sometimes I can make a mistake replying to a card... we need a way to be able to UNDO very easily", and his "Yes,
     /// 5 seconds (Recommended)": "Nothing goes to the hub until the 5 seconds end. A click on Undo opens the card again as
     /// it was."; the Mac's AnswerHolds). Each answer that a card sends waits here, whole, in the store's state
-    /// (<see cref="StoreState.HeldAnswers"/>), so the card in a chat and the request at hand in Needs you show the same
-    /// Undo; nothing of it reaches the outbox or the hub meanwhile, and the hub has no part in it. Then it goes on the
+    /// (<see cref="StoreState.HeldAnswers"/>), so every page reads the same hold, and its card completes at once (F12):
+    /// nothing of it reaches the outbox or the hub meanwhile, and the hub has no part in it. Then it goes on the
     /// path that it took before: <see cref="Press"/>, <see cref="TickAsync"/>, <see cref="Reply"/>, or his typed words
     /// with the box's files (<see cref="AnswerAsync"/>'s path, with the words that he sent). A newer answer of the same
     /// request takes the place of one that waits, also of a press or a quick reply that waits for the store.
@@ -108,6 +113,12 @@ public sealed partial class OwnerStore
     /// Not held, as before: the card of a key or a login (a held secret would stay in memory), a card whose own request
     /// waits unsent (its press is dropped), and a quick reply while a file of its box still goes up (its words stand in
     /// the box for Enter or Send). A message under a card (Needs clarification) is no answer.
+    ///
+    /// **One held answer for the whole app** (the Mac's F12, Founderizer 0.1.482: AnswerHolds.hold; the owner, 22 November
+    /// 2026: "complete it immediately ... and include a button link to undo"): his answer on any card sends the answer that
+    /// waits on another card at once (<see cref="SendOthers"/>), so Undo is for his last answer only, and the app's end
+    /// has at most one answer to send. <paramref name="place"/>: the page where he gave it (<see cref="HeldAnswer.Place"/>),
+    /// which decides where its one Undo stands; the hold keeps its 5 seconds when he opens another page.
     ///
     /// **His typed words stay in the store's draft, and in its file, while they wait** (<see cref="SetAnswerDraft"/>): the
     /// box that empties at his Send is the view's change, so a crash, a kill or the app's end in the 5 seconds loses
@@ -119,15 +130,16 @@ public sealed partial class OwnerStore
     /// <returns>The words that the card's box shows now, where the store put them into its draft at once: a quick reply
     /// that waits for nothing (a key request, a card whose own request waits unsent, a file of its box that goes up), whose
     /// words stand in the box as before. Null where the box keeps what it shows.</returns>
-    public string? Hold(long need, CardAnswer answer)
+    public string? Hold(long need, CardAnswer answer, Page? place = null)
     {
         var s = State;
         if (s.Hub is not { } hub || s.Fleet is not { } fleet || fleet.Needs.FirstOrDefault(n => n.Id == need && n.IsOpen) is not { } item)
             return null;
         if (s.HeldOn(need) is { Leaving: true }) return null;
-        // an option that only the Mac's press starts is no answer of this app: nothing waits, and the card stays open
-        if (answer.Kind == CardAnswerKind.Option && item.OnlyOnTheMac(answer.Choice) ||
-            answer.Kind == CardAnswerKind.Ticks && answer.Ticks.Any(c => item.OnlyOnTheMac(c)))
+        // an option that has no action on this PC (OwnerNeed.NoAction) is no answer of this app: nothing waits, and the
+        // card stays open
+        if (answer.Kind == CardAnswerKind.Option && item.NoAction(answer.Choice) ||
+            answer.Kind == CardAnswerKind.Ticks && answer.Ticks.Any(c => item.NoAction(c)))
             return null;
         // on a card with steps an option's press is the first question's (No) only while it is at hand: an index of a
         // later question's option is no No (the readers' round 1; PressQuestion names its question)
@@ -145,7 +157,7 @@ public sealed partial class OwnerStore
             if (CardQuestions.Typed(questions, at, answer.Words) is { } typed)
             {
                 WriteDraft(need, "");
-                PressQuestion(need, at, typed);
+                PressQuestion(need, at, typed, place);
                 return null;
             }
             answer = answer with { Pressed = s.PressedOn(need) };
@@ -153,12 +165,16 @@ public sealed partial class OwnerStore
         // a press behind this card's own request that waits unsent is dropped at once, as before (Press)
         if (item.AsksForSecret || s.WaitsUnsent(need) || answer.Kind == CardAnswerKind.Reply && s.FilesWait("need:" + need))
         {
+            // an answer that goes at once is his next answer too (the Mac's 1bf823237); a press that is dropped is none,
+            // and neither is a reply whose words wait in the box for its files
+            if (!s.WaitsUnsent(need) && !(answer.Kind == CardAnswerKind.Reply && s.FilesWait("need:" + need))) SendOthers(need);
             _ = Go(need, answer, hub, fleet.Db);
             return answer.Kind == CardAnswerKind.Reply ? answer.Words : null;
         }
         if (Shown(s, hub, fleet.Db, item, answer) is not { } shown) return null;
+        SendOthers(need);
         var number = Interlocked.Increment(ref holdNumbers);
-        var held = new HeldAnswer(need, hub, fleet.Db, answer, shown, number);
+        var held = new HeldAnswer(need, hub, fleet.Db, answer, shown, number) { Place = place };
         lock (pressWaits)
         {
             if (pressWaits.Remove(need, out var press)) press.Cancel.Cancel();
@@ -173,6 +189,23 @@ public sealed partial class OwnerStore
         Update(x => x with { HeldAnswers = x.HeldAnswers.SetItem(need, held), WaitingPresses = x.WaitingPresses.Remove(need) });
         _ = WaitAsync(need, number, wait.Token);
         return null;
+    }
+
+    /// <summary>**His answer on one card sends the answer that waits on any other card now** (the Mac's AnswerHolds.hold:
+    /// one held answer for the whole app): each goes on its path at once, as at the end of its wait.</summary>
+    private void SendOthers(long need)
+    {
+        foreach (var (other, held) in State.HeldAnswers)
+            if (other != need && !held.Leaving) Release(other, held.Number);
+    }
+
+    /// <summary>**Undo of the one answer that waits on a page** (the pane's badge, and Ctrl+Z outside a text box; the Mac's
+    /// AnswerBadge.undo and Edit › Undo): the answer goes nowhere, as at <see cref="Undo"/>, and the page where he gave it
+    /// comes back, with the card (the window opens it). Null where none waits.</summary>
+    public HeldAnswer? UndoOnAPage()
+    {
+        if (State.HeldOnAPage() is not { } held) return null;
+        return Undo(held.Need) ? held : null;
     }
 
     /// <summary>A view showed the ticks that Undo <paramref name="number"/> gave back to card <paramref name="need"/>

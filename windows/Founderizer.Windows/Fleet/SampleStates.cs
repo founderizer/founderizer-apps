@@ -73,12 +73,15 @@ public sealed partial class SampleSource
                     },
                     Sending = false,
                 };
-            case "undo":
+            case "undo" or "undo-needs":
             {
-                // His press "Send it on Monday" on the request about the email waits with Undo (OwnerStore.Hold): the card
-                // in the manager's chat stands folded with Undo at the end of its answer line, for as long as the picture.
+                // His press "Send it on Monday" on the request about the email waits with Undo (OwnerStore.Hold), for as
+                // long as the picture. "undo": pressed in the manager's chat, whose card stands folded with Undo at the end
+                // of its answer line, and on any other page the pane's badge has it. "undo-needs": pressed on Needs you,
+                // where the request left and the badge stands under the next one (the Mac's F12).
                 var held = PendingRequest.New(s.Hub!, s.Fleet!.Db, "PC", "Send it on Monday", needId: 2, choice: 0);
-                return s with { HeldAnswers = s.HeldAnswers.SetItem(2, new HeldAnswer(2, s.Hub!, s.Fleet.Db, CardAnswer.Option(0), held, 1)) };
+                var place = pictureState == "undo" ? Page.Chat("manager") : Page.Needs;
+                return s with { HeldAnswers = s.HeldAnswers.SetItem(2, new HeldAnswer(2, s.Hub!, s.Fleet.Db, CardAnswer.Option(0), held, 1) { Place = place }) };
             }
             default:
                 return s;
@@ -241,6 +244,40 @@ public sealed partial class SampleSource
                     ["why"] = "The example supplier offers the spring stock at **12% off** if we order 400 units before Friday. Last spring we sold 310 units, and the `stock-check` report at https://reports.example.com/spring says 120 are left. The offer ends on Friday at 17:00, and the supplier asks for one answer for all three sizes.",
                     ["todo"] = "Write your answer, or press one.",
                     ["raised"] = now - 60, ["options"] = new JsonArray("Accept the offer", "Ask for a lower price"), ["multi"] = false, ["talk"] = new JsonArray(),
+                });
+                break;
+            }
+            case "other-cards":
+            {
+                // U5b, the other cards: a key request (its words and no action until its form, U5d), a team card with its
+                // Details, and the newest, a Give card whose white row the agent recommends; on a hub that names
+                // need_recommended, where the request about the email recommends "Show me the email first".
+                mobile["ui_features"]!.AsArray().Add((JsonNode)NeedRecommended.Feature);
+                var needs = mobile["needs"]!.AsArray();
+                foreach (var n in needs) if ((long?)n!["id"] == 2) n["recommended"] = "Show me the email first";
+                needs.Add(new JsonObject
+                {
+                    ["id"] = 4, ["by"] = "manager", ["title"] = "The API key of the example shop",
+                    ["why"] = "The price import reads the shop's prices each night with it.", ["todo"] = "",
+                    ["raised"] = now - 240, ["kind"] = "secret", ["options"] = new JsonArray(), ["multi"] = false, ["talk"] = new JsonArray(),
+                    ["secret"] = new JsonObject { ["kind"] = "api_key", ["env"] = "EXAMPLE_SHOP_KEY", ["site"] = "https://shop.example.com/settings/api" },
+                });
+                needs.Add(new JsonObject
+                {
+                    ["id"] = 5, ["by"] = "manager", ["title"] = "Add a designer to the team?",
+                    ["why"] = "Marketing needs new pictures for the shop each week, and nobody makes them now.", ["todo"] = "",
+                    ["raised"] = now - 150, ["team"] = true, ["multi"] = false, ["talk"] = new JsonArray(),
+                    ["options"] = new JsonArray("Yes: add Nova, Designer, on worker-1", "No"),
+                    ["details"] = "**Access this change gives**\n\n- None.\n\n**A new agent: Nova, Designer, on worker-1**\n\n*Expertise*\n\n> Pictures and banners for the example shop.",
+                });
+                needs.Add(new JsonObject
+                {
+                    ["id"] = 6, ["by"] = "manager", ["title"] = "Give Developer write on example-org/shop?",
+                    ["why"] = "The checkout fix is ready, and Developer cannot push it.",
+                    ["todo"] = "Press Give, and the hub gives Developer write on example-org/shop.",
+                    ["raised"] = now - 60, ["multi"] = false, ["talk"] = new JsonArray(),
+                    ["options"] = new JsonArray("Give Developer write", "No"), ["recommended"] = "Give Developer write",
+                    ["give"] = new JsonObject { ["agent"] = "theo", ["level"] = "write", ["repos"] = new JsonArray("example-org/shop") },
                 });
                 break;
             }

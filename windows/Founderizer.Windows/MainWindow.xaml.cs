@@ -55,6 +55,11 @@ public sealed partial class MainWindow : Window
     private bool waitingPage;
     /// <summary>The search card over the whole window (Ctrl+K and the magnifier).</summary>
     private readonly SearchCard search;
+    /// <summary>**The badge of his held answer at the foot of the pane** (the Mac's AnswerBadge in the sidebar; his F22-1
+    /// (a) of 23 November 2026): on every page but the one where he gave it (PaneModel.Badge), 12 in from the pane's
+    /// edges, as wide as its words; its room under the line grows with it over 0.18 s and goes with it over 0.12 s.</summary>
+    private readonly AnswerBadgeView paneBadge = new() { HorizontalAlignment = HorizontalAlignment.Left };
+    private Microsoft.UI.Xaml.Media.Animation.Storyboard? paneBadgeMove;
     private readonly WindowsNotices notices;
     private TaskbarCount? taskbar;
     /// <summary>The request that Needs you brings to hand when it opens from a task's orange line.</summary>
@@ -97,6 +102,13 @@ public sealed partial class MainWindow : Window
         };
         services = new PageServices(source, Go, OpenNeed, () => WinRT.Interop.WindowNative.GetWindowHandle(this));
         InitializeComponent();
+        PaneBadgeRoom.Child = paneBadge;
+        paneBadge.Undone += badge => UndoHeld(badge.Need);
+        // nothing of the badge draws over the line or Settings while its room grows or goes
+        PaneBadgeRoom.SizeChanged += (_, e) => PaneBadgeRoom.Clip = new Microsoft.UI.Xaml.Media.RectangleGeometry
+        {
+            Rect = new global::Windows.Foundation.Rect(0, 0, e.NewSize.Width, e.NewSize.Height),
+        };
         NeedsIcon.Content = Icons.Of(Icons.NeedsYou);
         TasksIcon.Content = Icons.Of(Icons.Tasks);
         AgentRows.ItemsSource = rows;
@@ -195,6 +207,15 @@ public sealed partial class MainWindow : Window
         SearchButton.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Auto;
         ToolTipService.SetToolTip(SearchButton, new SearchModel().Placeholder);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(SearchButton, new SearchModel().Placeholder);
+        // **Ctrl+Z takes his held answer back** (the Mac's Edit › Undo of AnswerBadge, on every page): only where the focus
+        // is in no text box, which keeps its own Undo of what he typed there. No element shows it.
+        var undoHeld = new KeyboardAccelerator { Key = VirtualKey.Z, Modifiers = VirtualKeyModifiers.Control };
+        undoHeld.Invoked += (_, e) =>
+        {
+            if (Content?.XamlRoot is not { } root || FocusManager.GetFocusedElement(root) is TextBox or RichEditBox or PasswordBox) return;
+            e.Handled = UndoHeld();
+        };
+        Root.KeyboardAccelerators.Add(undoHeld);
         Root.KeyboardAccelerators.Add(Accelerator(VirtualKey.Left, (_, e) => { GoBack(); e.Handled = true; }));
         Root.KeyboardAccelerators.Add(Accelerator(VirtualKey.Right, (_, e) => { GoForward(); e.Handled = true; }));
         Root.PointerPressed += (_, e) =>
@@ -436,7 +457,64 @@ public sealed partial class MainWindow : Window
         }
         pane = next;
         ShowReading(next.Reading);
+        ShowPaneBadge(next.Badge);
         Passthrough();
+    }
+
+    /// <summary>The pane's badge comes, changes its words or goes, and its room under the line with it (the Mac's
+    /// sidebar line moves with the badge: FleetMotion.sent, cardOut).</summary>
+    private void ShowPaneBadge(AnswerBadgeModel? badge)
+    {
+        bool reduce = !settings.AnimationsEnabled;
+        bool was = paneBadge.Shows;
+        paneBadge.MaxWidth = Math.Max(Widths.Pane - 24, 0);
+        paneBadge.Show(badge, reduce);
+        if (was == (badge is not null)) return;
+        // the room: 8 under the line and the capsule's 28; Settings keeps its own 6 over it
+        double to = badge is null ? 0 : 8 + AnswerBadgeView.CapsuleHeight;
+        double from = PaneBadgeRoom.Height;
+        paneBadgeMove?.Stop();
+        PaneBadgeRoom.Height = to;
+        if (reduce || from == to) return;
+        var part = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+        {
+            From = from,
+            To = to,
+            Duration = TimeSpan.FromSeconds(badge is null ? 0.12 : 0.18),
+            EasingFunction = new Microsoft.UI.Xaml.Media.Animation.CubicEase { EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut },
+            EnableDependentAnimation = true,
+        };
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(part, PaneBadgeRoom);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(part, "Height");
+        paneBadgeMove = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+        paneBadgeMove.Children.Add(part);
+        paneBadgeMove.Begin();
+    }
+
+    /// <summary>**Undo of his held answer from the pane's badge or Ctrl+Z** (the Mac's AnswerBadge.undo): it goes nowhere,
+    /// and the card comes back where he gave it, from any page: Needs you with the request at hand, or the agent's chat
+    /// with its card in view. The page opens after the store's change of the Undo is drawn, so that it draws the card
+    /// open. False where no answer waits. From the badge (<paramref name="need"/>): only the answer that the badge names,
+    /// not one that came after it while the badge still shows the one before.</summary>
+    private bool UndoHeld(long? need = null)
+    {
+        if (need is { } shown && source.State.HeldOnAPage()?.Need != shown) return false;
+        if (source.UndoOnAPage() is not { Place: { } place } held) return false;
+        DispatcherQueue.Enqueue(() =>
+        {
+            if (closed) return;
+            if (place.Kind == PageKind.Needs)
+            {
+                if (history.Current.Kind == PageKind.Needs && page is NeedsPage needs) needs.OpenNeed(held.Need);
+                else OpenNeed(held.Need);
+            }
+            else if (place.Kind == PageKind.Chat)
+            {
+                Go(place);
+                if (history.Current == place && page is ChatPage chat) chat.Reveal(held.Need);
+            }
+        });
+        return true;
     }
 
     /// <summary>"Reading the hub…" in the pane, one second after the first read began, while it runs.</summary>

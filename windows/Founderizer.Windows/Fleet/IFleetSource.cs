@@ -53,15 +53,20 @@ public interface IFleetSource : IAsyncDisposable
 
     /// <summary>An answer that a card sends: it waits 5 seconds with Undo on the card, then goes as the press, the ticks,
     /// the quick reply or the typed answer above (OwnerStore.Hold). The words that the card's box shows now, where the
-    /// store put a quick reply that waits for nothing into its draft; else null.</summary>
-    string? Hold(long need, CardAnswer answer);
+    /// store put a quick reply that waits for nothing into its draft; else null. <paramref name="place"/>: the page where
+    /// he gave it, where its one Undo stands (HeldAnswer.Place).</summary>
+    string? Hold(long need, CardAnswer answer, Page place);
 
     /// <summary>Undo of the answer that waits on a card: it goes nowhere, and the card opens as it was.</summary>
     void Undo(long need);
 
+    /// <summary>Undo of the one answer that waits on a page (the pane's badge, Ctrl+Z outside a text box): its hold, so
+    /// that the window opens the page where he gave it; null where none waits (OwnerStore.UndoOnAPage).</summary>
+    HeldAnswer? UndoOnAPage();
+
     /// <summary>A press of an option of a question of a card with steps (owner feature `need_steps`): one that goes on
     /// shows the next question and sends nothing; the last one waits 5 seconds with Undo (OwnerStore.PressQuestion).</summary>
-    void PressQuestion(long need, int question, int choice);
+    void PressQuestion(long need, int question, int choice, Page place);
 
     /// <summary>A press of a done mark over a card with steps: back to that question, with the later presses gone
     /// (OwnerStore.BackTo).</summary>

@@ -223,7 +223,8 @@ public sealed class CardQuestionsTests
         Assert.AreEqual((true, false, 0), (store.State.HeldAnswers.IsEmpty, CardOf(store.State).Folded, Answers().Length),
                         "at the second question, index 1 is Tess, never No");
         store.BackTo(Card, 0);
-        store.PressQuestion(Card, 0, 1);
+        // pressed in the manager's chat: its Undo stands on this card's line (HeldAnswer.Place)
+        store.PressQuestion(Card, 0, 1, Page.Chat("manager"));
         var held = CardOf(store.State);
         Assert.AreEqual((true, true, "Add: No"), (held.Folded, held.Holds, held.AnswerWords), "folded with Undo and the hub's line");
         clock.Advance(TimeSpan.FromSeconds(5.1));
@@ -259,7 +260,7 @@ public sealed class CardQuestionsTests
         var next = CardOf(store.State);
         Assert.AreEqual((false, 1, true, ""), (next.Folded, next.QuestionAtHand, store.State.HeldAnswers.IsEmpty, next.Answer.Draft),
                         "Yes goes on at once, holds nothing, and empties the box");
-        store.PressQuestion(Card, 1, 1);
+        store.PressQuestion(Card, 1, 1, Page.Chat("manager"));
         var held = CardOf(store.State);
         Assert.AreEqual((true, true, "Add: " + Yes + "\nName: Tess"), (held.Folded, held.Holds, held.AnswerWords));
         Assert.IsTrue(store.Undo(Card));

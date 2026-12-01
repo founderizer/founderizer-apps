@@ -357,22 +357,31 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
 
     public void KeepKey(string box) => source.KeepKey(box);
 
-    // Each answer of a card waits 5 seconds with Undo, then goes (OwnerStore.Hold).
-    public void Press(long need, int choice) => source.Hold(need, CardAnswer.Option(choice));
+    /// <summary>This chat as the page of an answer given here (HeldAnswer.Place): its Undo stands on the card's line here,
+    /// and the pane's badge has it on every other page.</summary>
+    private Founderizer.Core.Page Here => Founderizer.Core.Page.Chat(agent);
 
-    public string? Reply(long need, string words) => source.Hold(need, CardAnswer.Reply(words));
+    /// <summary>**The card of <paramref name="need"/> in view** (the Mac's chatFocus): the pane's Undo of an answer given in
+    /// this chat opens it with its card open again, after the rows of this opening have their places.</summary>
+    public void Reveal(long need) =>
+        DispatcherQueue.Enqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => thread.Reveal("request-" + need));
+
+    // Each answer of a card waits 5 seconds with Undo, then goes (OwnerStore.Hold).
+    public void Press(long need, int choice) => source.Hold(need, CardAnswer.Option(choice), Here);
+
+    public string? Reply(long need, string words) => source.Hold(need, CardAnswer.Reply(words), Here);
 
     public void TicksShown(long need, long number) => source.TicksShown(need, number);
 
     public void Type(long need, string text) => source.SetAnswerDraft(need, text);
 
-    public void Answer(long need) => source.Hold(need, CardAnswer.Typed);
+    public void Answer(long need) => source.Hold(need, CardAnswer.Typed, Here);
 
     public void Undo(long need) => source.Undo(need);
 
     // A card with steps (owner feature need_steps): a press that goes on shows the next question and sends nothing, the
     // last one waits 5 seconds with Undo (OwnerStore.PressQuestion), and a done mark goes back (OwnerStore.BackTo).
-    public void PressQuestion(long need, int question, int choice) => source.PressQuestion(need, question, choice);
+    public void PressQuestion(long need, int question, int choice) => source.PressQuestion(need, question, choice, Here);
 
     public void BackTo(long need, int question) => source.BackTo(need, question);
 
@@ -389,7 +398,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
 
     private readonly HashSet<(long, string)> openParts = new();
 
-    public void Tick(long need, IReadOnlyCollection<int> choices) => source.Hold(need, CardAnswer.Ticked(choices));
+    public void Tick(long need, IReadOnlyCollection<int> choices) => source.Hold(need, CardAnswer.Ticked(choices), Here);
 
 
 

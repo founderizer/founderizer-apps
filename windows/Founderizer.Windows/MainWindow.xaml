@@ -144,9 +144,12 @@
                 </ItemsRepeater>
             </ScrollViewer>
 
-            <Grid Grid.Row="2" Height="49">
-                <Rectangle Height="1" Margin="16,0" VerticalAlignment="Top" Fill="{StaticResource LineBrush}" />
-                <Button x:Name="SettingsButton" Height="36" Margin="4,7,4,6" VerticalAlignment="Top" Style="{StaticResource QuietButtonStyle}"
+            <!-- The pane's foot: the line, the badge of his held answer on a page other than the one where he gave it (the
+                 Mac's AnswerBadge at the foot of the sidebar; its room grows as it comes and goes with it), and Settings. -->
+            <StackPanel Grid.Row="2">
+                <Rectangle Height="1" Margin="16,0" Fill="{StaticResource LineBrush}" />
+                <Border x:Name="PaneBadgeRoom" Height="0" Padding="12,8,12,0" />
+                <Button x:Name="SettingsButton" Height="36" Margin="4,6,4,6" VerticalAlignment="Top" Style="{StaticResource QuietButtonStyle}"
                         Click="Settings_Click" AutomationProperties.Name="Settings">
                     <Grid>
                         <Border x:Name="SettingsFill" Background="{StaticResource SelectedFillBrush}" CornerRadius="4" Visibility="Collapsed" />
@@ -156,7 +159,7 @@
                         <TextBlock Text="Settings" Margin="48,0,0,0" VerticalAlignment="Center" FontSize="14" Foreground="{StaticResource TextBrush}" />
                     </Grid>
                 </Button>
-            </Grid>
+            </StackPanel>
         </Grid>
 
         <!-- The content area, where the page of the history opens; the pages of a later slice leave it empty, and only

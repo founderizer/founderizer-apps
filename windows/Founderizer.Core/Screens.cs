@@ -73,7 +73,12 @@ public static partial class Screens
     public static PaneModel Pane(StoreState s, Page page, DateTimeOffset now, ScreenContext context, bool reduceMotion = false)
     {
         var fleet = s.Fleet;
-        var count = fleet is null ? 0 : Activity.NeedsYouCount(fleet, s.EndedTasks);
+        // **What needs him, less the requests whose answer he gave and the app holds or sends now** (the Mac's
+        // FleetView.needsWaiting, F12): the request left Needs you at his answer, so the count is one less from then, and
+        // back after Undo; the hub's own count goes down once its reading has the answer.
+        var sent = s.AnswersOnTheirWay();
+        var answering = fleet is null ? 0 : fleet.Needs.Count(n => n.IsOpen && sent.Contains(n.Id));
+        var count = fleet is null ? 0 : Math.Max(0, Activity.NeedsYouCount(fleet, s.EndedTasks) - answering);
         var hubNow = fleet?.Time ?? s.HubNow(now);
         var rows = new List<AgentRow>();
         foreach (var agent in fleet?.Agents ?? [])
@@ -116,6 +121,8 @@ public static partial class Screens
             ShowsSearch = fleet is not null && !s.HasNoHub,
             Reading = s.ReadsTheHub,
             Agents = ValueList.Of(rows),
+            // the badge of his held answer on every page but the one where he gave it (the Mac's AnswerBadge.inSidebar)
+            Badge = s.HeldOnAPage() is { } held && held.Place != page ? AnswerBadgeModel.Of(s, held) : null,
         };
     }
 
@@ -331,7 +338,7 @@ public static partial class Screens
         var onItsWay = held?.Shown ?? (s.Pending is { NeedId: { } id } p && id == need.Id && p.Refusal is null ? p : taken);
         var inWords = onItsWay?.AnswersInWords ?? need.AnsweredInWords;
         var ended = !need.IsOpen || onItsWay is not null;
-        var todo = need.AsksForSecret ? "" : need.Todo;
+        var todo = need.AsksForSecret || need.Gives ? "" : need.Todo;
         var isShort = need.Details is not null || Characters(need.Why) <= NeedTalkWhy;
         var hasMore = need.Details is not null || !isShort || todo.Length > 0;
         var answer = (onItsWay?.Text ?? need.Answer ?? "").Trim();
@@ -353,7 +360,10 @@ public static partial class Screens
             AnsweredInWords = inWords,
             AnswerMark = mark,
             MarkMoves = s.ShowsCurrent(now),
-            Holds = held is { Leaving: false },
+            // **One Undo for one answer, where he gave it** (the Mac's NeedRequestCard.undoOnLine, 821835521 and d8c21972a):
+            // Undo at the end of the line only for an answer given in this chat; one given elsewhere stands folded here
+            // with its check, and its Undo is the badge of that page or of the pane
+            Holds = held is { Leaving: false, Place: { Kind: PageKind.Chat } place } && place.Agent == need.By,
             OpensTask = opens,
             Pause = Pausable(s, mark, opens),
             PauseEnabled = s.CanWrite(now),
@@ -375,6 +385,7 @@ public static partial class Screens
             Options = Options(s, need, now, ended, questions, at),
             Answer = AnswerBox(s, need),
             AsksForSecret = need.AsksForSecret,
+            Answers = need.AsksForSecret ? RequestAnswers.KeyForm : RequestAnswers.Options,
             AnswerFiles = ValueList.Of(items.LastOrDefault(i => i.AnswerTo == need.Id)?.Attachments ?? []),
             Body = later ? new RequestBody { Short = true } : BodyOf(need, step: false),
             // owner feature need_clarify: the talk over the answers of an open card, and the link under them; a folded
@@ -492,14 +503,26 @@ public static partial class Screens
         }
         var choices = need.Choices;
         var kind = choices.Count == 0 ? OptionsKind.QuickReplies : need.Combines ? OptionsKind.Ticks : OptionsKind.Press;
+        // the options whose action this PC does not have yet: not drawn (OwnerNeed.NoAction)
+        var absent = kind == OptionsKind.QuickReplies ? ValueList<int>.Empty
+            : ValueList.Of(Enumerable.Range(0, choices.Count).Where(i => need.NoAction(i)));
+        IReadOnlyList<string> labels = kind == OptionsKind.QuickReplies ? OptionsModel.QuickReplies : choices;
+        // owner feature need_recommended: the answer that the agent recommends, with its badge; on an item with no
+        // options a row of the agent's own words stands over the app's three replies (the Mac's NeedAnswerBox)
+        var badge = NeedRecommended.Of(s, need, absent, OptionsModel.QuickReplies);
+        if (badge is { Words: { } own }) labels = [own, .. labels];
         return new OptionsModel
         {
             Kind = kind,
-            Labels = ValueList.Of(kind == OptionsKind.QuickReplies ? ["Done", "Not now", "Tell me more"] : choices),
+            Labels = ValueList.Of(labels),
             WaitingPress = s.WaitingPresses.TryGetValue(need.Id, out var press) ? press : null,
             Pictures = ended ? ValueList<FileTile>.Empty : ValueList.Of(NeedPictures.Drawn(s, need).Select(p => Tile(s, p, now))),
             Ticked = s.Undone.GetValueOrDefault(need.Id)?.Ticks ?? ValueList<int>.Empty,
-            OnlyOnTheMac = kind != OptionsKind.QuickReplies && need.FirstOptionOnTheMac ? ValueList.Of([0]) : ValueList<int>.Empty,
+            Absent = absent,
+            // the lane "Give on a card": the first option of an item that carries its grant gives it, white, with the key
+            Gives = kind == OptionsKind.Press && need.Gives && !absent.Contains(0),
+            Recommended = badge?.Index,
+            RecommendedMark = badge is null ? null : MarkLook.Of(s.MarkOf(need.By), AgentState.Online, moves: false),
         };
     }
 
@@ -723,12 +746,10 @@ public static partial class Screens
     {
         var fleet = s.Fleet;
         var hubNow = fleet?.Time ?? s.HubNow(now);
-        var sent = new HashSet<long>();
-        if (s.Pending is { NeedId: { } p, Refusal: null }) sent.Add(p);
-        foreach (var id in s.AnswersTaken.Keys) sent.Add(id);
-        // His answer that waits with Undo keeps its request open and at hand for its 5 seconds (his "Yes, Undo there
-        // too"); once its wait ended it leaves as an answer on its way does.
-        foreach (var id in s.HeldAnswers.Keys) if (s.HeldOn(id) is { Leaving: true }) sent.Add(id);
+        // **His answer completes its request at once** (the Mac's F12, Founderizer 0.1.482: NeedsBoard's onItsWay): one
+        // that waits with Undo leaves the lane as an answer on its way does, and the next request comes to hand; the
+        // badge under it holds the Undo (AnswerBadgeModel). The Mac of 0.1.435 kept it at hand for its 5 seconds.
+        var sent = s.AnswersOnTheirWay();
         var all = (fleet?.Needs ?? []).Concat((fleet?.AnsweredNeeds ?? []).Where(a => fleet!.Needs.All(n => n.Id != a.Id))).ToList();
         var lane = new NeedsLane(all, hubNow, context, sent);
         var openIds = lane.Open.Select(n => n.Id).ToList();
@@ -776,12 +797,20 @@ public static partial class Screens
             ValueList.Of(day.Needs.Select(n => new EndedRowModel("need-" + n.Id, n.Id, n.Title, n.By, s.Names.Label(n.By),
                                                                   MarkLook.Of(s.MarkOf(n.By), s.StatusOf(n.By, now).MarkState, false), null)))))
             .ToList();
-        // A request that he chose and that ended (he answered it, here or elsewhere, or opened it from the answered ones)
-        // stays at hand with the check of its answer until he chooses another (NeedStep.answers).
-        var endedChoice = chosen is { } c && !openIds.Contains(c) ? all.FirstOrDefault(n => n.Id == c) : null;
+        // A request that he chose and that ended in another way (the agent took it back, he answered it on his phone, or he
+        // opened it from the answered ones) stays at hand with the check of its answer until he chooses another
+        // (NeedStep.answers). **One that his answer here sent away is no such request** (the Mac's NeedsBoard.settle): the
+        // one that stood under it comes to hand, and the page keeps that one as its choice (NeedsModel.Choice).
+        var sentAway = chosen is { } gone && sent.Contains(gone) && !openIds.Contains(gone);
+        var endedChoice = chosen is { } c && !openIds.Contains(c) && !sentAway ? all.FirstOrDefault(n => n.Id == c) : null;
         var atHand = endedChoice ?? (hand is { } h ? lane.Open.FirstOrDefault(n => n.Id == h) : null);
+        // the badge of his held answer under the request at hand, where he gave it on this page (the owner, 26 November
+        // 2026: "it should be somewhere in the same area where I just clicked the card")
+        var badge = s.HeldOnAPage() is { Place.Kind: PageKind.Needs } held ? AnswerBadgeModel.Of(s, held) : null;
         return new NeedsModel
         {
+            Choice = sentAway ? hand : chosen,
+            Badge = badge,
             OpenCount = lane.Open.Count + ownerTasks.Count,
             Cards = ValueList.Of(cards),
             Order = ValueList.Of(openIds),
@@ -801,7 +830,7 @@ public static partial class Screens
         var held = s.HeldOn(need.Id);
         var onItsWay = held?.Shown ?? (s.Pending is { NeedId: { } id } p && id == need.Id && p.Refusal is null ? p : taken);
         var ended = !need.IsOpen || onItsWay is not null;
-        var todo = need.AsksForSecret ? "" : need.Todo;
+        var todo = need.AsksForSecret || need.Gives ? "" : need.Todo;
         var isShort = need.Details is not null || Characters(need.Why) <= NeedTalkWhy;
         var hasMore = need.Details is not null || !isShort || todo.Length > 0;
         var blocks = MessageBlock.Parse(need.Why);
@@ -835,10 +864,10 @@ public static partial class Screens
             AnsweredInWords = inWords,
             AnswerMark = AnsweredMark(s, need, inWords, now),
             MarkMoves = s.ShowsCurrent(now),
-            Holds = held is { Leaving: false },
             Options = Options(s, need, now, ended, questions, at),
             Answer = AnswerBox(s, need),
             AsksForSecret = need.AsksForSecret,
+            Answers = need.AsksForSecret ? RequestAnswers.KeyForm : RequestAnswers.Options,
             AnswerFiles = ValueList.Of(s.Items(need.By).LastOrDefault(i => i.AnswerTo == need.Id)?.Attachments ?? []),
             Body = later ? new RequestBody { Short = true } : BodyOf(need, step: true),
             // owner feature need_clarify: the talk over the answers, and over his answer once the request ended, read
@@ -855,7 +884,7 @@ public static partial class Screens
     /// (NeedRequestCard): their links have their own words.</summary>
     public static RequestBody BodyOf(OwnerNeed need, bool step)
     {
-        var todo = need.AsksForSecret ? "" : need.Todo;
+        var todo = need.AsksForSecret || need.Gives ? "" : need.Todo;
         var task = need.TaskInFront ? todo : "";
         var behind = task.Length == 0 ? todo : "";
         var isShort = need.Details is not null || Characters(need.Why) <= NeedTalkWhy;
@@ -1464,6 +1493,10 @@ public sealed record PaneModel
     public bool Reading { get; init; }
     public string ReadingWords => "Reading the hub\u2026";
     public ValueList<AgentRow> Agents { get; init; } = ValueList<AgentRow>.Empty;
+    /// <summary>**The badge of his held answer at the foot of the pane**, under the line that ends the agents' rows and
+    /// over Settings (the Mac's AnswerBadge at the foot of the sidebar, his F22-1 (a) of 23 November 2026): only on a page
+    /// other than the one where he gave the answer, where the badge stands at its card. Null for none.</summary>
+    public AnswerBadgeModel? Badge { get; init; }
 }
 
 /// <summary>One agent's row of the pane.</summary>
@@ -1660,9 +1693,17 @@ public sealed record OptionsModel
     /// the card ticks them again, once for each Undo (<see cref="AnswerBoxModel.Given"/>).</summary>
     public ValueList<int> Ticked { get; init; } = ValueList<int>.Empty;
 
-    /// <summary>The options that only the Mac's press starts (<see cref="OwnerNeed.FirstOptionOnTheMac"/>): each stands
-    /// with its own words, grey and off, and a click on it does nothing.</summary>
-    public ValueList<int> OnlyOnTheMac { get; init; } = ValueList<int>.Empty;
+    /// <summary>**The options whose action this PC does not have yet** (<see cref="OwnerNeed.NoAction"/>: the first option
+    /// of a GitHub App's or an Add device card, and the door's yes and Full access, which the owner's key signs): the card
+    /// draws none of them, and a click on one does nothing (U5's rule: its words and no action; until U5b they stood grey
+    /// and off). The labels keep every option, so each other option keeps its index.</summary>
+    public ValueList<int> Absent { get; init; } = ValueList<int>.Empty;
+    /// <summary>**The first option gives the item's grant** (<see cref="OwnerNeed.Gives"/>; the owner's "Give + No" and "Yes,
+    /// chat too" of 19 November 2026; the Mac's NeedOptionButtonStyle.gives): the card's one main action, white, with the
+    /// key before its dark words.</summary>
+    public bool Gives { get; init; }
+    /// <summary>The app's own three replies of a request with no options (the Mac's NeedAnswerBox.quickReplies).</summary>
+    public static readonly ValueList<string> QuickReplies = ValueList.Of(new[] { "Done", "Not now", "Tell me more" });
 
     /// <summary>On a card with steps (owner feature `need_steps`), the question whose options these are, from 0; -1 on
     /// every other card. A press then names it (OwnerStore.PressQuestion), so a press of a draw before the last one does
@@ -1670,7 +1711,10 @@ public sealed record OptionsModel
     public int Question { get; init; } = -1;
     public bool OfQuestions => Question >= 0;
     /// <summary>The option that the agent recommends, which wears the Recommended badge on its row's top edge at its
-    /// trailing side (the Mac's RecommendedBadge; the PC's pictures of page P): on a card with steps only, for now.</summary>
+    /// trailing side (the Mac's RecommendedBadge): on a card with steps (the PC's pictures of page P), and on every other
+    /// card on a hub with `need_recommended` (<see cref="NeedRecommended"/>): an option, ticks, Give's white row, a quick
+    /// reply, or the row of the agent's own words over the three replies. None on a key card, and none on an option that
+    /// the card does not draw.</summary>
     public int? Recommended { get; init; }
     /// <summary>The asking agent's mark, whose glyph and colour the badge wears, as the Mac's does.</summary>
     public MarkLook? RecommendedMark { get; init; }
@@ -1682,7 +1726,7 @@ public sealed record OptionsModel
     public OptionClick Click(int index, bool onPicture)
     {
         if (index < 0 || index >= Labels.Count) return OptionClick.Nothing;
-        if (!onPicture && OnlyOnTheMac.Contains(index)) return OptionClick.Nothing;
+        if (Absent.Contains(index)) return OptionClick.Nothing;
         if (onPicture) return index < Pictures.Count ? new(OptionClickKind.Open, index, Picture: Pictures[index]) : OptionClick.Nothing;
         return Kind switch
         {
@@ -1799,7 +1843,9 @@ public sealed record RequestCard
     public bool MarkMoves { get; init; }
     /// <summary>**His answer waits 5 seconds, with Undo** (<see cref="StoreState.HeldAnswers"/>; the owner's "Yes, 5
     /// seconds (Recommended)", 21 November 2026): the card stands folded with his answer, no mark, and
-    /// <see cref="UndoWords"/> at the end of the answer line, with no words beside it and no count.</summary>
+    /// <see cref="UndoWords"/> at the end of the answer line, with no words beside it and no count. Only for an answer
+    /// that he gave in this chat (the Mac's undoOnLine since 821835521): one given on another page stands folded here
+    /// with its check, and its one Undo is where he gave it.</summary>
     public bool Holds { get; init; }
     public string UndoWords => "Undo";
     /// <summary>The task that a click on the mark opens, with the hand and a hover fill, and Enter or Space (the turning
@@ -1839,6 +1885,8 @@ public sealed record RequestCard
     public OptionsModel Options { get; init; } = new();
     public AnswerBoxModel Answer { get; init; } = new();
     public bool AsksForSecret { get; init; }
+    /// <summary>What answers it on this PC (<see cref="RequestAnswers"/>): its options and box, or a key's form.</summary>
+    public RequestAnswers Answers { get; init; }
     public ValueList<MessageAttachment> AnswerFiles { get; init; } = ValueList<MessageAttachment>.Empty;
     /// <summary>The body as the Mac's card of Founderizer 0.1.239 draws it (<see cref="RequestBody"/>), beside the
     /// fields above, which keep the look of the approved pictures until the window draws this one.</summary>
@@ -2033,6 +2081,56 @@ public sealed record NeedsModel
     /// <summary>"Nothing needs you", with its mark (drawn by itself after his last answer); never before the first reading.</summary>
     public bool Empty { get; init; }
     public string EmptyWords => "Nothing needs you";
+    /// <summary>**The request that the page keeps as its choice from now on** (the Mac's NeedsBoard.choose(next)): the one
+    /// that it chose, or, where his answer sent that one away, the request at hand now, so that the request that he
+    /// answered does not come back to hand when the reading folds it. Null: the lane's first request.</summary>
+    public long? Choice { get; init; }
+    /// <summary>**The badge of his answer that waits with Undo**, under the request at hand, or under "Nothing needs you"
+    /// after the last one (the Mac's NeedsBoard.answerBadge; the owner's words of 26 November 2026): only for an answer
+    /// that he gave on this page. Null for none.</summary>
+    public AnswerBadgeModel? Badge { get; init; }
+}
+
+/// <summary>**The badge of his held answer** (the Mac's AnswerBadge and AnswerBadgeCapsule, F12, F22 and the owner's words
+/// of 26 November 2026): one line, a check for an option that he pressed or ticked (none for his words), the answer as
+/// the folded card says it, cut with "…" where its room ends, and "Undo" in the link's colour, never cut. On Needs you it
+/// stands under the request at hand (<see cref="NeedsModel.Badge"/>); in a chat its Undo is the folded card's
+/// (<see cref="RequestCard.Holds"/>); on every other page the pane has it (<see cref="PaneModel.Badge"/>). Its Undo
+/// brings the card back where he gave it. An assistive app reads "&lt;title&gt;, answered: &lt;words&gt;", with the
+/// action Undo, and hears "Answered: &lt;words&gt;" as the request leaves Needs you.</summary>
+public sealed record AnswerBadgeModel
+{
+    public long Need { get; init; }
+    /// <summary>The page where he gave the answer, which its Undo brings back.</summary>
+    public Page Place { get; init; } = Page.Needs;
+    public string Title { get; init; } = "";
+    /// <summary>An option that he pressed or ticked: a check before the words. His own words have none.</summary>
+    public bool Check { get; init; }
+    /// <summary>The words of the folded card's answer line, or "Answered" for files alone.</summary>
+    public string Words { get; init; } = "";
+    public bool FilesAlone { get; init; }
+    public string UndoWords => "Undo";
+    /// <summary>What an assistive app reads of the badge (the Mac's accessibility label).</summary>
+    public string Spoken => $"{Title}, answered: {Words}";
+    /// <summary>What an assistive app hears as the request leaves Needs you (the Mac's Look.announced): "Answered" alone
+    /// only for files alone, also where his own words are "Answered".</summary>
+    public string Announced => FilesAlone ? Words : $"Answered: {Words}";
+
+    /// <summary>The badge of <paramref name="held"/>, or null where its request is not in the reading.</summary>
+    public static AnswerBadgeModel? Of(StoreState s, HeldAnswer held)
+    {
+        if (held.Place is not { } place || s.Fleet?.Needs.FirstOrDefault(n => n.Id == held.Need) is not { } need) return null;
+        var words = held.Shown.Text.Trim();
+        return new AnswerBadgeModel
+        {
+            Need = held.Need,
+            Place = place,
+            Title = need.Title,
+            Check = !held.Shown.AnswersInWords,
+            Words = words.Length == 0 ? "Answered" : words,
+            FilesAlone = words.Length == 0,
+        };
+    }
 }
 
 /// <summary>The request at hand (NeedStep).</summary>
@@ -2064,21 +2162,20 @@ public sealed record RequestStep
     public string AnswerWords { get; init; } = "";
     /// <summary>He answered in his own words: the answer under it has no check (NeedAnswered), as a press has.</summary>
     public bool AnsweredInWords { get; init; }
-    public bool ShowsCheck => !AnsweredInWords && !Holds;
+    /// <summary>The check before his answer: a press, not his words. **No request at hand holds his answer with Undo**
+    /// (the Mac's F12: NeedAnswered has no `waits` since Founderizer 0.1.482): his answer here takes it out of the lane at
+    /// once, and the badge under the next request has its Undo (<see cref="NeedsModel.Badge"/>).</summary>
+    public bool ShowsCheck => !AnsweredInWords;
     /// <summary>What stands in the check's place, as on the card in a chat (<see cref="RequestCard.AnswerMark"/>; the
     /// owner's "Yes, same marks there", 21 November 2026).</summary>
     public AnswerMark AnswerMark { get; init; } = AnswerMark.Plain;
-    /// <summary>**His answer waits 5 seconds, with Undo at the end of its line and no check** (the owner's "Yes, Undo
-    /// there too", 21 November 2026; the Mac's NeedAnswered.waits of Founderizer 0.1.435, which F12 of 0.1.482 replaced on the
-    /// Mac, and which the PC takes in U5): the request stays at hand meanwhile, then leaves as
-    /// before (<see cref="RequestCard.Holds"/>).</summary>
-    public bool Holds { get; init; }
-    public string UndoWords => "Undo";
     /// <summary>The work mark turns: the reading is current (<see cref="RequestCard.MarkMoves"/>).</summary>
     public bool MarkMoves { get; init; }
     public OptionsModel Options { get; init; } = new();
     public AnswerBoxModel Answer { get; init; } = new();
     public bool AsksForSecret { get; init; }
+    /// <summary>What answers it on this PC (<see cref="RequestAnswers"/>): its options and box, or a key's form.</summary>
+    public RequestAnswers Answers { get; init; }
     /// <summary>The files of his answer, under the check of an ended request at hand.</summary>
     public ValueList<MessageAttachment> AnswerFiles { get; init; } = ValueList<MessageAttachment>.Empty;
     /// <summary>The body as the Mac's request at hand of Founderizer 0.1.239 draws it (<see cref="RequestBody"/>),
@@ -2092,6 +2189,48 @@ public sealed record RequestStep
 }
 
 public sealed record Choice<T>(T Value, string Words);
+
+/// <summary>**What answers a request on this PC** (U5b's card dispatch; the Mac's NeedRequestCard.whole): the options and
+/// the box of every request (<see cref="RequestAnswers.Options"/>), or the form of a key request
+/// (<see cref="RequestAnswers.KeyForm"/>, the window's
+/// KeyFormPlace), which the hub answers by no other route: it refuses every answer in words or by an option (409,
+/// SECRET_NO_WORDS). Until piece U5d puts the key card's form there, that place is empty, and a key card shows its
+/// words and no action (windows-app-plan-v2.md, U5's rule).</summary>
+public enum RequestAnswers { Options, KeyForm }
+
+/// <summary>**The answer that the agent recommends, marked on its card** (owner feature `need_recommended`, owner API
+/// 1.269; FleetCore's NeedRecommended and OwnerNeed.recommendedRow; the owner's pick "B: badge on the edge" of 20 November
+/// 2026): the row of that answer has the Recommended badge (<see cref="OptionsModel.Recommended"/>).</summary>
+public static class NeedRecommended
+{
+    /// <summary>`ui_features` of a hub whose items carry `recommended`.</summary>
+    public const string Feature = "need_recommended";
+
+    /// <summary>The row with the badge: its index in the labels that the card draws, and the agent's own words where they
+    /// are a row of their own, which stands first, over the app's replies (null for an option or a reply).</summary>
+    public sealed record Mark(int Index, string? Words);
+
+    /// <summary>The row of the answer that the item's agent recommends (the Mac's recommendedRow): among its options by
+    /// their own words, else among <paramref name="replies"/>, else a row of the agent's own words, one line; null on a
+    /// hub without the feature, on an item with none, on a key request (its form has no answers), and on an item with
+    /// options of which the card draws none with those words (<paramref name="absent"/>).</summary>
+    public static Mark? Of(StoreState s, OwnerNeed need, IReadOnlyList<int> absent, IReadOnlyList<string> replies)
+    {
+        if (!s.Offers(Feature) || need.AsksForSecret || need.Recommended?.Trim() is not { Length: > 0 } words) return null;
+        // An item with options: the hub keeps one of them in that option's own words, and no other row takes its badge.
+        if ((need.Options ?? []).Count > 0)
+        {
+            var at = need.Choices.ToList().IndexOf(words);
+            return at < 0 || absent.Contains(at) ? null : new Mark(at, null);
+        }
+        // Exactly the words of one of the app's replies: that reply has the badge, so one answer stands on one row.
+        var reply = replies.ToList().IndexOf(words);
+        if (reply >= 0) return new Mark(reply, null);
+        // One line of words, as an option is: the hub refuses any other.
+        foreach (var c in words) if (c < 32 || c == 127) return null;
+        return new Mark(0, words);
+    }
+}
 
 public sealed record AgentChoice(string? Agent, string Words, MarkLook? Mark);
 

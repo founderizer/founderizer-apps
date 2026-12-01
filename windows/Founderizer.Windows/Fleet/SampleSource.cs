@@ -127,13 +127,15 @@ public sealed partial class SampleSource : IFleetSource
 
     public void Reply(long need, string words) { }
 
-    public string? Hold(long need, CardAnswer answer) => null;
+    public string? Hold(long need, CardAnswer answer, Page place) => null;
 
     public void Undo(long need) { }
 
+    public HeldAnswer? UndoOnAPage() => null;
+
     /// <summary>A press that goes on to the next question of a card with steps, as the store's: the next question shows,
     /// and his words leave the card's box. The sample sends nothing, so a last press does nothing here.</summary>
-    public void PressQuestion(long need, int question, int choice)
+    public void PressQuestion(long need, int question, int choice, Page place)
     {
         lock (gate)
         {

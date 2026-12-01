@@ -39,7 +39,22 @@ public sealed class SwiftWordsTests
         var card = new RequestCard();
         Assert.AreEqual((Literal("NeedRequestCard.swift", "Undo"), Literal("NeedRequestCard.swift", "Pause"),
                          Literal("NeedRequestCard.swift", "Open the task")), (card.UndoWords, card.PauseWords, card.OpenWords));
-        Assert.AreEqual(card.UndoWords, new RequestStep().UndoWords, "the same word on Needs you");
+    }
+
+    /// <summary>The badge of a held answer says the Mac's words (AnswerBadge.swift, F12): "Undo", an assistive app's
+    /// "&lt;title&gt;, answered: &lt;words&gt;", and "Answered: &lt;words&gt;" as the request leaves Needs you, "Answered" alone
+    /// only for files alone. A Windows word of its own would be a word that the owner did not approve.</summary>
+    [TestMethod]
+    public void TheBadgeOfAHeldAnswerSaysTheMacsWords()
+    {
+        var badge = new AnswerBadgeModel { Title = "Send the spring sale email on Monday?", Words = "Send it on Monday" };
+        Assert.AreEqual(Literal("AnswerBadge.swift", "Undo"), badge.UndoWords);
+        Assert.AreEqual(With(With(Literal("AnswerBadge.swift", "\\(title), answered: \\(look.words)"), "\\(title)", badge.Title),
+                             "\\(look.words)", badge.Words), badge.Spoken);
+        Assert.AreEqual(With(Literal("AnswerBadge.swift", "Answered: \\(words)"), "\\(words)", badge.Words), badge.Announced);
+        Assert.AreEqual(Literal("AnswerBadge.swift", "Answered"), (badge with { Words = "Answered", FilesAlone = true }).Announced,
+                        "files alone: Answered alone");
+        Assert.AreEqual("Answered: Answered", (badge with { Words = "Answered" }).Announced, "his own word Answered is his words");
     }
 
     /// <summary>The hold of words that look like a key says the Mac's words (KeyHoldBanner): its first line, the start of

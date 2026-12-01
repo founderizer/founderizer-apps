@@ -67,12 +67,15 @@ renamed or removed without a word to the screens lane.
 - **The writes**: `SetDraft` and `SendMessageAsync(agent)`; `SetAnswerDraft` and `AnswerAsync(need)`; `Press(need,
   option)` (never refused: it waits while the store cannot write); `Reply(need, words)` (a quick reply: its words are
   the answer with the box's files, sent at once by `AnswerAsync`'s path, or as `Press` waits); `TickAsync(need, options)`;
-  `Hold(need, answer)`, `Undo(need)` and `TicksShown(need, number)` (each answer that a card sends, `CardAnswer.Option`,
-  `Ticked`, `Reply` or `Typed`, waits 5 seconds with Undo in `StoreState.HeldAnswers` and then takes the path of the four
-  above, the ticks and the typed words when the store can write; `Hold` gives the words that a quick reply that waits for
-  nothing put in the box; `AnswerBoxLoad` says what a box and its ticks take at a draw; the screens call it in
-  their place, and `RequestCard.Holds`, `RequestStep.Holds`, `RequestCard.Pause` and `RequestCard.OpensTask` say what the
-  folded card shows); `ControlAsync(task, action)`; `GuideAsync(task, text)`; `RetryAsync()`; `DiscardRefused()`;
+  `Hold(need, answer, place)`, `Undo(need)`, `UndoOnAPage()` and `TicksShown(need, number)` (each answer that a card
+  sends, `CardAnswer.Option`, `Ticked`, `Reply` or `Typed`, waits 5 seconds with Undo in `StoreState.HeldAnswers` and
+  then takes the path of the four above, the ticks and the typed words when the store can write; one answer waits for the
+  whole app, so the next answer sends it at once, and `place` is the page where he gave it (`HeldAnswer.Place`, the Mac's
+  F12); `Hold` gives the words that a quick reply that waits for nothing put in the box; `AnswerBoxLoad` says what a box
+  and its ticks take at a draw; the screens call it in their place, and `RequestCard.Holds`, `RequestStep.Holds`,
+  `RequestCard.Pause`, `RequestCard.OpensTask`, `NeedsModel.Badge`, `NeedsModel.Choice` and `PaneModel.Badge` say what
+  the folded card, Needs you and the pane show); `ControlAsync(task, action)`; `GuideAsync(task, text)`; `RetryAsync()`;
+  `DiscardRefused()`;
   `AddFileAsync(composer, name, bytes)` (on a hub with `text_files`, owner API 1.361, a file of any name, as
   `MessageAttachment.ToSend` gives it: a type of the table, else text under its own name, else, on a hub that also
   names `zip_files` (owner API 1.399), a ZIP of the app's own in 1.399's canonical layout, and on a hub without it the
@@ -342,6 +345,13 @@ renamed or removed without a word to the screens lane.
     pictures only while each app of the owner's says it.
   - The proofs' sample state `pictures` (`Fleet/SampleStates.cs`) adds Marketing's request of three banners, whose bytes
     come from the folder that `FOUNDERIZER_SAMPLE_PICTURES` names.
+- **The other cards** (piece U5b of `windows-app-plan-v2.md`): `RequestCard.Answers` and `RequestStep.Answers`
+  (`RequestAnswers`: `Options`, or `KeyForm` for a key request, whose place `KeyFormPlace` in `Pages/Requests.cs` stays
+  empty until piece U5d puts the key card's form there); `OptionsModel.Absent`, the options that a card does not draw
+  (`OwnerNeed.NoAction`: a first option that only the Mac's press starts, and a yes that the owner's key signs; the labels
+  keep every option, so each keeps its index); `OptionsModel.Gives`, Give's white row; and `Recommended` on every card of
+  a hub with `need_recommended` (`NeedRecommended.Of`; on an item with no options the agent's own words can be the first
+  label, over `OptionsModel.QuickReplies`).
 - **The card with steps** (owner feature `need_steps`, owner API 1.404; the owner's "Yes, build it" of 28 November 2026
   to the PC's pictures in `~/dev/founderizer-plans/team-card-words-2026-11-26/places/`, part 4; the build design
   `steps-build-design.md` there, section 5): two or three questions of one job on one card.

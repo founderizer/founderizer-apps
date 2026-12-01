@@ -297,7 +297,10 @@ public enum FileSymbol { Picture, Pdf, Zip, Text }
 /// `steps` and `steps_chosen` (owner API 1.404, feature `need_steps`): the two or three questions of a card with steps,
 /// and the indexes that he pressed, one for each question pressed; null on every other card and from a hub before that
 /// version. They are read leniently, as `secret` is: a value that does not read gives the card of before
-/// (<see cref="CardQuestions.Of"/>), never a failed read of the whole state.</summary>
+/// (<see cref="CardQuestions.Of"/>), never a failed read of the whole state.
+/// `recommended` (owner API 1.269, feature `need_recommended`): the answer that the agent that raised the item
+/// recommends, one of `options` word for word or, on an item with no options, a line of its own words; null on an item
+/// with none (<see cref="NeedRecommended"/>). No check of a pressed card compares it.</summary>
 public sealed record OwnerNeed(
     long Id,
     string Title,
@@ -332,7 +335,8 @@ public sealed record OwnerNeed(
     IReadOnlyList<NeedMessage>? Talk = null,
     bool? Team = null,
     [property: JsonPropertyName("steps")] JsonElement? RawSteps = null,
-    [property: JsonPropertyName("steps_chosen")] JsonElement? RawStepsChosen = null)
+    [property: JsonPropertyName("steps_chosen")] JsonElement? RawStepsChosen = null,
+    string? Recommended = null)
 {
     [JsonIgnore] public bool IsOpen => Answered is null && Answer is null;
 
@@ -368,13 +372,41 @@ public sealed record OwnerNeed(
 
     /// <summary>Option <paramref name="choice"/> is one that only the Mac's press starts (<see cref="FirstOptionOnTheMac"/>).</summary>
     public bool OnlyOnTheMac(long choice) => choice == 0 && FirstOptionOnTheMac;
+
+    /// <summary>**Option <paramref name="choice"/> is a yes that the owner's key signs** (FleetCore's onlyOnAComputer
+    /// .fullAccess and .giveKey, and the door call's yes, which the Mac signs, DoorCallSigning and GrantSigning.cardGive):
+    /// Run it once, the first option of an item with a door call (`door_call`); Full access on the door's server, the
+    /// second option of an item with `door_host`; and Give of a key that stays the owner's, the first option of an item
+    /// whose grant's first resource is a key (<see cref="GivesKey"/>). This PC signs none of them yet (piece U5e), and the
+    /// hub refuses each with no signature (Give of a key: 409 NEED_GIVE_KEY_UNSIGNED).</summary>
+    public bool SignedYes(long choice) =>
+        choice == 0 && DoorCall is { Length: > 0 } && Choices.Count >= 2 ||
+        choice == 1 && DoorHost is { Length: > 0 } && Choices.Count >= 2 ||
+        choice == 0 && GivesKey;
+
+    /// <summary>**Its Give gives a key that stays the owner's** (FleetCore's `onlyOnAComputer` `.giveKey`): an item of two
+    /// options or more, no team card and no door card, whose grant's first resource is a key (`secret:`).</summary>
+    [JsonIgnore] public bool GivesKey =>
+        Choices.Count >= 2 && Team != true && DoorHost is not { Length: > 0 } && RawGive is { ValueKind: JsonValueKind.Object } give &&
+        give.TryGetProperty("resources", out var resources) && resources.ValueKind == JsonValueKind.Array &&
+        resources.GetArrayLength() > 0 && resources[0].ValueKind == JsonValueKind.String &&
+        resources[0].GetString()!.StartsWith("secret:", StringComparison.Ordinal);
+
+    /// <summary>**Option <paramref name="choice"/> has no action on this PC yet** (windows-app-plan-v2.md, U5's rule: "a
+    /// card whose action the PC does not have yet shows its words and no action"; App shell's word of 29 November 2026: "a
+    /// grey control is a control that does nothing"): a first option that only the Mac's press starts
+    /// (<see cref="OnlyOnTheMac"/>), and a yes that the owner's key signs (<see cref="SignedYes"/>). The card draws no
+    /// such option, and no route of the store sends it; its other options and his words still go.</summary>
+    public bool NoAction(long choice) => OnlyOnTheMac(choice) || SignedYes(choice);
     [JsonIgnore] public bool TakesFiles => Conversation is null && !AsksForSecret;
 
     /// <summary>The task of the item stands on the front of its card, under the reason (OwnerNeed.taskInFront, Founderizer
     /// 0.1.239; the owner, 15 November 2026: "the task itself need to be very clear"): the words that an agent wrote as
     /// what he does. Not the hub's own sentence of a secret request or of a conversation's item (both have a kind), and
-    /// not an item with a door call, whose yes signs a call by its hash: those keep their task behind Details.</summary>
-    [JsonIgnore] public bool TaskInFront => Kind is null && DoorCall is null;
+    /// not an item with a door call, whose yes signs a call by its hash: those keep their task behind Details. **Nor an
+    /// item that carries its grant** (`give`; the Mac's taskInFront and NeedRequestCard.todo): Give is its step, and the
+    /// hub's sentence about that press, which the card does not show at all, says nothing that the button does not.</summary>
+    [JsonIgnore] public bool TaskInFront => Kind is null && DoorCall is null && !Gives;
 
     /// <summary>The options as one answer each, or none (OwnerNeed.choices): fewer than two, an empty label, a control
     /// character, or two that say the same thing make it no choice. One option is a choice on an item with one picture

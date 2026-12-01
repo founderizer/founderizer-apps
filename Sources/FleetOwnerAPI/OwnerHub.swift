@@ -769,20 +769,23 @@ public final class OwnerHub: @unchecked Sendable {
 }
 
 /// **The AI session that sends a command**, for `X-Fleet-Session`, as `owner_mcp.py`'s `session_label`: the first of
-/// `variables` that the environment gives names it, with that session's own id (Claude Code gives its variable to this
-/// program's MCP form and its shell form alike; Codex 0.171.0 gives its own to a shell command only); else, in the MCP
-/// form, the client of its initialize (`noteClient`; Codex names itself `codex-mcp-client` there and gives no
-/// variable). Each sign was proven on 26 November 2026; Grok and OpenCode gave none, so their sessions carry no mark.
-/// A known limit: a Codex that a Claude Code session starts has both variables, and the outer session names the
-/// command. The MCP form's session is one for its process, not one for each Codex thread, and a job that an AI session's
-/// shell left running keeps that session's id.
+/// `variables` that the environment gives names it, with that session's own id (Claude Code and Grok Build 1.0.77 give
+/// their variables to this program's MCP form and its shell form alike; Codex 0.171.0 and OpenCode 2.2.5 give theirs to
+/// a shell command only); else, in the MCP form, the client of its initialize (`noteClient`; Codex names itself
+/// `codex-mcp-client` there and OpenCode `opencode`, and neither gives a variable; Grok's client is named for the
+/// server, so it has no fixed name). Claude Code's and Codex's signs were proven on 26 November 2026, Grok's and
+/// OpenCode's at their pins on 30 November 2026; never a guessed sign. A known limit: a program that another program's
+/// session starts has both variables, and the first of `variables` names the command. The MCP form's session is one for
+/// its process, not one for each Codex or OpenCode session, and a job that an AI session's shell left running keeps
+/// that session's id.
 /// The hub keeps it with the request and marks the request as an AI session's (`request_hand`; the review of 20
 /// November 2026, issue 4: the hub could not tell an AI session's answer to the owner's card from the owner's own).
 /// Nil outside such a session, or for an id that is no name.
 public enum SessionLabel {
     /// `owner_mcp.py`'s SESSION_VARIABLES and SESSION_CLIENTS: the runtimes' own names of hub.MESSAGE_RUNTIMES.
-    static let variables = [("CLAUDE_CODE_SESSION_ID", "claude-code"), ("CODEX_THREAD_ID", "codex")]
-    static let clients = ["codex-mcp-client": "codex"]
+    static let variables = [("CLAUDE_CODE_SESSION_ID", "claude-code"), ("CODEX_THREAD_ID", "codex"),
+                            ("GROK_SESSION_ID", "grok"), ("OPENCODE_SESSION_ID", "opencode")]
+    static let clients = ["codex-mcp-client": "codex", "opencode": "opencode"]
     private static let kept = KeptSession()
 
     public static func current(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {

@@ -10,14 +10,18 @@ using static Founderizer.Core.Tests.SampleFleet;
 
 namespace Founderizer.Core.Tests;
 
-/// <summary>His answer on a card waits 5 seconds with Undo before it goes (the owner's "Yes, 5 seconds (Recommended)" and
-/// "Yes, Undo there too" of 21 November 2026; the Mac's AnswerHolds): nothing reaches the hub during the wait, it goes
-/// once when the wait ends or at the app's end, and Undo opens the card as it was. Example names only.</summary>
+/// <summary>His answer on a card waits 5 seconds with Undo before it goes (the owner's "Yes, 5 seconds (Recommended)" of
+/// 21 November 2026; the Mac's AnswerHolds): nothing reaches the hub during the wait, it goes once when the wait ends or
+/// at the app's end, and Undo opens the card as it was. **The Mac's F12 since Founderizer 0.1.482, as main has it**
+/// (602a5ae22, 4eab9ccd7, dc201e335, 5725e49dd, 821835521, d8c21972a): one held answer for the whole app, the card
+/// completes at once, and its one Undo stands where he gave it. Example names only.</summary>
 [TestClass]
 public sealed class AnswerHoldTests
 {
     private string folder = "";
     private FakeHub hub = null!;
+    /// <summary>The manager's chat, where the sample's two requests stand.</summary>
+    private static readonly Page InChat = Page.Chat("manager");
 
     [TestInitialize]
     public void Make()
@@ -89,7 +93,7 @@ public sealed class AnswerHoldTests
         var store = await Store(clock);
         try
         {
-            store.Hold(1, CardAnswer.Option(1));
+            store.Hold(1, CardAnswer.Option(1), InChat);
             var held = Card(store, 1);
             Assert.AreEqual((true, true, false, "Offer a 20% voucher", "Undo"), (held.Folded, held.Holds, held.ShowsCheck, held.AnswerWords, held.UndoWords),
                             "folded, with his answer and Undo, and no mark");
@@ -120,10 +124,12 @@ public sealed class AnswerHoldTests
     }
 
     /// <summary>Bugs that this catches: Undo leaves the card folded, or opens it with his ticks or his typed words lost, or
-    /// puts the words of a quick reply in the place of his own; the request at hand in Needs you leaves at the press, or
-    /// stays after its answer went; the answer still goes after Undo. So, for an option, ticks, his typed words and a
-    /// quick reply: the card opens again with what he had, Needs you keeps the request at hand during the wait and moves
-    /// on after it, and the hub gets only the answers that he did not take back, each in its own words.</summary>
+    /// puts the words of a quick reply in the place of his own; the request at hand in Needs you stays at hand while his
+    /// answer waits (the Mac's rule of 0.1.435, which F12 replaced), or comes back to hand when the reading folds it; the
+    /// answer still goes after Undo. So, for an option, ticks, his typed words and a quick reply: the card opens again with
+    /// what he had; on Needs you his answer takes the request away at once and the next one comes to hand, which the page
+    /// keeps (NeedsModel.Choice), and Undo brings it back at hand; the hub gets only the answers that he did not take
+    /// back, each in its own words.</summary>
     [TestMethod]
     public async Task UndoOpensTheCardAsItWasAndSendsNothing()
     {
@@ -132,20 +138,24 @@ public sealed class AnswerHoldTests
         needs.Add(Need(3, "Is the deploy done?", "The release waits on it.", "manager", Now - 600));
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         await using var store = await Store(clock);
-        RequestStep? AtHand() => Screens.Needs(store.State, null, null, clock.Now, Utc).AtHand;
+        NeedsModel Board(long? chosen) => Screens.Needs(store.State, chosen, null, clock.Now, Utc);
 
-        // an option, on the request at hand in Needs you
-        Assert.AreEqual(3L, AtHand()?.Id);
-        store.Hold(2, CardAnswer.Option(0));
-        Assert.AreEqual(3L, AtHand()?.Id, "the newest request is at hand");
-        var step = Screens.Needs(store.State, 2, null, clock.Now, Utc).AtHand!;
-        Assert.AreEqual((2L, true, true, "Send it on Monday"), (step.Id, step.Ended, step.Holds, step.AnswerWords));
+        // an option, on the request at hand in Needs you, which he chose
+        Assert.AreEqual(3L, Board(null).AtHand?.Id, "the newest request is at hand");
+        Assert.AreEqual(2L, Board(2).AtHand?.Id);
+        store.Hold(2, CardAnswer.Option(0), Page.Needs);
+        var left = Board(2);
+        Assert.AreEqual(3L, left.AtHand?.Id, "his answer took it away at once, and the next one is at hand");
+        Assert.AreEqual(3L, left.Choice, "which the page keeps as its choice");
+        Assert.IsFalse(left.Cards.Any(c => c.Id == 2), "and it left the lane");
         Assert.IsTrue(store.Undo(2));
+        Assert.AreEqual(2L, Board(2).AtHand?.Id, "Undo brings it back at hand");
+        Assert.IsFalse(Board(2).AtHand!.Ended, "open");
         var open = Card(store, 2);
         Assert.AreEqual((false, false), (open.Folded, open.Holds), "the card is open again, with its options");
 
         // ticks: they come back as he had them
-        store.Hold(1, CardAnswer.Ticked([2, 0]));
+        store.Hold(1, CardAnswer.Ticked([2, 0]), InChat);
         Assert.AreEqual("Refund it; Say no, politely", Card(store, 1).AnswerWords);
         Assert.IsTrue(store.Undo(1));
         var ticks = Card(store, 1);
@@ -155,7 +165,7 @@ public sealed class AnswerHoldTests
 
         // his typed words: the box emptied at Send, and Undo gives them back
         store.SetAnswerDraft(2, "Ask Marketing for the subject line first");
-        store.Hold(2, CardAnswer.Typed);
+        store.Hold(2, CardAnswer.Typed, InChat);
         store.SetAnswerDraft(2, "");
         var words = Card(store, 2);
         Assert.AreEqual((true, true, false, "Ask Marketing for the subject line first"),
@@ -168,10 +178,10 @@ public sealed class AnswerHoldTests
 
         // a quick reply: his own words stay in the box
         store.SetAnswerDraft(3, "It looks");
-        store.Hold(3, CardAnswer.Reply("Done"));
+        store.Hold(3, CardAnswer.Reply("Done"), InChat);
         var reply = Card(store, 3);
         Assert.AreEqual((true, "Done"), (reply.Holds, reply.AnswerWords));
-        Assert.AreEqual(3L, AtHand()?.Id, "the request stays at hand for its wait");
+        Assert.AreEqual(2L, Board(null).AtHand?.Id, "an answer in a chat takes its request out of Needs you too");
         Assert.IsTrue(store.Undo(3));
         Assert.AreEqual(("It looks", false), (Card(store, 3).Answer.Draft, Card(store, 3).Folded));
 
@@ -179,52 +189,159 @@ public sealed class AnswerHoldTests
         await Task.Delay(400);
         Assert.AreEqual(0, hub.Writes.Count, "nothing that he took back went");
 
-        // the answers that he did not take back go, each on its path, and the request at hand moves on
-        store.Hold(3, CardAnswer.Reply("Done"));
-        Assert.AreEqual(3L, AtHand()?.Id);
+        // the answers that he did not take back go, each on its path; the request that left stays away when the reading
+        // folds it, at the choice that the page kept
+        store.Hold(3, CardAnswer.Reply("Done"), Page.Needs);
+        var kept = Board(3).Choice;
+        Assert.AreEqual(2L, kept, "the request under it is the page's choice now");
         hub.Hold = new ManualResetEventSlim(false);
         clock.Advance(TimeSpan.FromSeconds(5.1));
         await Until(() => Answers(3).Length == 1, "the quick reply is at the hub");
-        Assert.AreEqual(2L, AtHand()?.Id, "the next request comes to hand once its wait ended");
         Assert.AreEqual("Done", Answers(3).Single().GetProperty("answer").GetString());
         Answered(3, "Done");
         hub.Hold.Set();
         await Until(() => store.State is { Pending: null, Sending: false, HeldAnswers.IsEmpty: true }, "its receipt came");
-        Assert.AreEqual(2L, AtHand()?.Id, "and it stays there");
-        store.Hold(1, CardAnswer.Ticked([2, 0]));
+        await store.RefreshAsync();
+        Assert.AreEqual(2L, Board(kept).AtHand?.Id, "and it stays there once the reading has the answer");
+        store.Hold(1, CardAnswer.Ticked([2, 0]), InChat);
         clock.Advance(TimeSpan.FromSeconds(5.1));
         await Until(() => Answers(1).Length == 1 && store.State.HeldAnswers.IsEmpty, "the ticks went");
         CollectionAssert.AreEqual(new[] { 0, 2 }, Answers(1).Single().GetProperty("choices").EnumerateArray().Select(e => e.GetInt32()).ToArray());
     }
 
+    /// <summary>Bug that this catches: each request kept a hold of its own (the Mac's rule of 0.1.435), so a second answer
+    /// left the first one waiting with an Undo of its own, and two answers waited at the app's end. So (the Mac's F12, one
+    /// held answer for the whole app): his answer on another card sends the one before it at once, before its 5 seconds,
+    /// only the newest waits, and Undo is for that one only.</summary>
+    [TestMethod]
+    public async Task ASecondAnswerSendsTheFirstAtOnce()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
+        store.Hold(1, CardAnswer.Option(1), InChat);
+        Assert.AreEqual(0, hub.Writes.Count, "the first waits");
+        store.Hold(2, CardAnswer.Option(0), Page.Needs);
+        await Until(() => Answers(1).Length == 1, "the second answer sends the first at once, with no time gone by");
+        Assert.AreEqual(1, Answers(1).Single().GetProperty("choice").GetInt32());
+        Assert.AreEqual(0, Answers(2).Length, "the second waits its 5 seconds");
+        Assert.IsFalse(store.Undo(1), "the first has no Undo any more");
+        Assert.AreEqual(2L, store.State.HeldOnAPage()?.Need, "one answer waits, the newest");
+        Assert.IsFalse(Card(store, 1).Holds);
+        // the first answer's receipt, before the clock moves: a press whose wait ends while the store cannot write waits
+        // for it on this test's clock, which then moves no more
+        await Until(() => store.State is { Pending: null, Sending: false }, "the first answer's receipt came");
+        clock.Advance(TimeSpan.FromSeconds(5.1));
+        await Until(() => Answers(2).Length == 1 && store.State.HeldAnswers.IsEmpty, "the second goes after its wait");
+    }
+
+    /// <summary>Bug that this catches: his quick reply on a card whose box still sends a file is no answer yet (its words
+    /// wait in the box for the file, with the caret), yet it sent the answer that waits on another card at once, so that
+    /// answer lost its Undo for nothing. So: such a reply leaves the other answer waiting, with its Undo.</summary>
+    [TestMethod]
+    public async Task AReplyThatWaitsForAFileLeavesTheOtherAnswerWaiting()
+    {
+        using var upload = new ManualResetEventSlim();
+        hub.Gate = seen =>
+        {
+            if (seen.Method == "POST" && seen.Target.StartsWith("/ui/attachments", StringComparison.Ordinal)) upload.Wait(TimeSpan.FromSeconds(20));
+            return null;
+        };
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
+        store.Hold(1, CardAnswer.Option(1), InChat);
+        byte[] png = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
+        var adding = store.AddFileAsync("need:2", "example.png", png);
+        await Until(() => store.State.FilesWait("need:2"), "the file goes up");
+        Assert.AreEqual("Send it on Monday", store.Hold(2, CardAnswer.Reply("Send it on Monday"), Page.Needs), "the words stay in the box");
+        upload.Set();
+        Assert.IsNull(await adding);
+        // a send that the reply started would go now that the file went up (a write waits for the one before it)
+        await Task.Delay(500);
+        Assert.AreEqual(0, Answers(1).Length, "the answer that waits was not sent");
+        Assert.AreEqual(1L, store.State.HeldOnAPage()?.Need, "and it keeps its Undo");
+    }
+
+    /// <summary>Bugs that this catches (the Mac's 5725e49dd, 821835521 and d8c21972a, the owner's words of 26 November
+    /// 2026: Undo "should be somewhere in the same area where I just clicked the card"): a chat's card shows Undo for an
+    /// answer given on Needs you, so one answer has two Undos; the badge stands under the request at hand for an answer
+    /// given in a chat, or in the pane on the page where he gave it; the pane's count stays while the request is away, or
+    /// does not come back after Undo. So: an answer on Needs you has its badge under the request at hand and in the pane
+    /// on every other page, and the chat's card stands folded with its check; an answer in the chat has Undo on its card's
+    /// line and the pane's badge on Needs you; the count is one less while it waits, and Undo of the pane's badge (or
+    /// Ctrl+Z) gives the hold back for the window to open its page.</summary>
+    [TestMethod]
+    public async Task TheOneUndoStandsWhereHeAnswered()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
+        PaneModel Pane(Page page) => Screens.Pane(store.State, page, clock.Now, Utc);
+        Assert.AreEqual(2, Pane(Page.Tasks).NeedsCount);
+
+        store.Hold(2, CardAnswer.Option(0), Page.Needs);
+        var board = Screens.Needs(store.State, null, null, clock.Now, Utc);
+        Assert.IsNotNull(board.Badge, "on Needs you the badge stands under the request at hand");
+        Assert.AreEqual((2L, true, "Send it on Monday", Page.Needs), (board.Badge!.Need, board.Badge.Check, board.Badge.Words, board.Badge.Place),
+                        "with the check of a press and his answer's words");
+        Assert.AreEqual(1L, board.AtHand?.Id);
+        var chat = Card(store, 2);
+        Assert.AreEqual((true, false, true), (chat.Folded, chat.Holds, chat.ShowsCheck), "the chat's card: folded with its check, no Undo");
+        Assert.IsNull(Pane(Page.Needs).Badge, "no second badge on the page where he answered");
+        Assert.AreEqual(2L, Pane(InChat).Badge?.Need, "the pane has it on every other page");
+        Assert.AreEqual(2L, Pane(Page.Tasks).Badge?.Need);
+        Assert.AreEqual(1, Pane(Page.Tasks).NeedsCount, "the count is one less while it waits");
+
+        var undone = store.UndoOnAPage();
+        Assert.AreEqual(2L, undone?.Need, "Undo of the pane's badge takes it back");
+        Assert.AreEqual(Page.Needs, undone?.Place, "and gives its page");
+        Assert.AreEqual(2, Pane(Page.Tasks).NeedsCount, "the count is back");
+        Assert.IsNull(Pane(Page.Tasks).Badge, "and no badge stands");
+        Assert.IsFalse(Card(store, 2).Folded);
+
+        store.Hold(1, CardAnswer.Option(1), InChat);
+        Assert.IsTrue(Card(store, 1).Holds, "an answer in the chat has Undo on its card's line");
+        Assert.IsNull(Screens.Needs(store.State, null, null, clock.Now, Utc).Badge, "and none under the request at hand");
+        Assert.IsNull(Pane(InChat).Badge, "nor in the pane of that chat");
+        Assert.AreEqual(1L, Pane(Page.Needs).Badge?.Need, "the pane has it on Needs you");
+        Assert.AreEqual(InChat, store.UndoOnAPage()?.Place);
+        Assert.IsNull(store.UndoOnAPage(), "nothing more to take back");
+        clock.Advance(TimeSpan.FromSeconds(10));
+        await Task.Delay(300);
+        Assert.AreEqual(0, hub.Writes.Count, "nothing that he took back went");
+    }
+
     /// <summary>Bug that this catches (the review of round 1, as the Mac's round 1): held ticks and typed words whose wait
     /// ends while the store cannot write for a cause that a write takes as lasting (here a reading that is no longer
-    /// current) went nowhere, and their cards opened with no ticks and an empty box. So they stay folded on their way and
-    /// go once the store can write, as an option's press does; the receipt takes the words out of the draft.</summary>
+    /// current) went nowhere, and their cards opened with no ticks and an empty box. So each stays folded on its way and
+    /// goes once the store can write, as an option's press does; the receipt takes the words out of the draft. One after
+    /// the other: a second answer would send the first at once (one held answer for the whole app).</summary>
     [TestMethod]
     public async Task HeldTicksAndWordsWaitUntilTheStoreCanWrite()
     {
         hub.Snapshot["needs"]![0]!["multi"] = true;
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         await using var store = await Store(clock);
-        store.Hold(1, CardAnswer.Ticked([2, 0]));
-        store.SetAnswerDraft(2, "Send it on Tuesday instead");
-        store.Hold(2, CardAnswer.Typed);
-        store.SetAnswerDraft(2, "");
-        clock.Advance(TimeSpan.FromSeconds(50));        // the waits end, on a reading older than 45 seconds
-        await Task.Delay(400);
-        Assert.IsFalse(store.State.CanWrite(clock.Now));
-        Assert.AreEqual(0, hub.Writes.Count, "nothing goes on an old reading");
-        Assert.AreEqual((true, false, true, false), (Card(store, 1).Folded, Card(store, 1).Holds, Card(store, 2).Folded, Card(store, 2).Holds),
-                        "both stay folded, on their way, with no Undo");
-        await store.RefreshAsync();
-        for (var i = 0; i < 100 && !(Answers(1).Length == 1 && Answers(2).Length == 1 && store.State is { HeldAnswers.IsEmpty: true, Sending: false }); i++)
+        async Task WaitsForTheStore(long need, string what)
         {
-            clock.Advance(TimeSpan.FromMilliseconds(300));
-            await Task.Delay(30);
+            clock.Advance(TimeSpan.FromSeconds(50));        // the wait ends, on a reading older than 45 seconds
+            await Task.Delay(400);
+            Assert.IsFalse(store.State.CanWrite(clock.Now));
+            Assert.AreEqual(0, Answers(need).Length, $"{what}: nothing goes on an old reading");
+            Assert.AreEqual((true, false), (Card(store, need).Folded, Card(store, need).Holds), $"{what}: folded, on its way, with no Undo");
+            await store.RefreshAsync();
+            for (var i = 0; i < 100 && !(Answers(need).Length == 1 && store.State is { HeldAnswers.IsEmpty: true, Sending: false }); i++)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(300));
+                await Task.Delay(30);
+            }
+            Assert.AreEqual(1, Answers(need).Length, $"{what}: it went once the store could write");
         }
-        Assert.AreEqual((1, 1), (Answers(1).Length, Answers(2).Length), "both went once the store could write");
+        store.Hold(1, CardAnswer.Ticked([2, 0]), InChat);
+        await WaitsForTheStore(1, "the ticks");
         CollectionAssert.AreEqual(new[] { 0, 2 }, Answers(1).Single().GetProperty("choices").EnumerateArray().Select(e => e.GetInt32()).ToArray());
+        store.SetAnswerDraft(2, "Send it on Tuesday instead");
+        store.Hold(2, CardAnswer.Typed, InChat);
+        store.SetAnswerDraft(2, "");
+        await WaitsForTheStore(2, "his words");
         Assert.AreEqual("Send it on Tuesday instead", Answers(2).Single().GetProperty("answer").GetString());
         Assert.IsFalse(store.State.AnswerDrafts.ContainsKey(2), "the receipt took the words out of the draft");
     }
@@ -240,7 +357,7 @@ public sealed class AnswerHoldTests
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         var store = await Store(clock);
         store.SetAnswerDraft(2, words);
-        store.Hold(2, CardAnswer.Typed);
+        store.Hold(2, CardAnswer.Typed, InChat);
         store.SetAnswerDraft(2, "");                     // the box empties at his Send
         Assert.AreEqual(words, store.State.AnswerDrafts.GetValueOrDefault(2), "the draft keeps them");
         StringAssert.Contains(File.ReadAllText(Path.Combine(folder, "drafts.json")), words, "and its file, for a crash or a kill");

@@ -156,7 +156,22 @@ final class OwnerRequestTests {
         let session = SessionLabel.clientSession("codex-mcp-client")
         #expect(session?.hasPrefix("codex/mcp-") == true)
         #expect(SessionLabel.current([:], client: session) == session)
-        #expect(SessionLabel.clientSession("grok-cli") == nil && SessionLabel.clientSession(nil) == nil)
+        #expect(SessionLabel.clientSession("grok-shell-founderizer") == nil && SessionLabel.clientSession(nil) == nil)
+    }
+
+    /// **A Grok Build or OpenCode session names itself too** (proven at their pins on 30 November 2026), as
+    /// `owner_mcp.py`'s: Grok's session id in a shell command's and an MCP server's environment alike, OpenCode's in a
+    /// shell command's only, and OpenCode's client name `opencode` in the MCP form's initialize. Grok's client is named
+    /// for the server (`grok-shell-<name>`), so no fixed name marks it. A bug here leaves a Grok or OpenCode session's
+    /// message with no AI mark, or draws it as the owner's own.
+    @Test func aGrokOrOpenCodeSessionIsNamedByItsVariableOrOpenCodesClientName() {
+        let grok = "01a22ce7-9cd0-7ab0-a640-6ce677b0cc5c", opencode = "ses_dd318986effe2FqqSJusaPtxQ2"
+        #expect(SessionLabel.current(["GROK_SESSION_ID": grok], client: nil) == "grok/" + grok)
+        #expect(SessionLabel.current(["OPENCODE_SESSION_ID": opencode], client: nil) == "opencode/" + opencode)
+        #expect(SessionLabel.current(["CODEX_THREAD_ID": "a1b2", "GROK_SESSION_ID": grok], client: nil) == "codex/a1b2")
+        let session = SessionLabel.clientSession("opencode")
+        #expect(session?.hasPrefix("opencode/mcp-") == true && session?.count == "opencode/mcp-".count + 32)
+        #expect(SessionLabel.current(["GROK_SESSION_ID": grok], client: session) == "grok/" + grok)
     }
 
     /// **The MCP form keeps the session that its client's initialize names** (`OwnerMCP.rpc`, `SessionLabel.noteClient`),
@@ -172,7 +187,7 @@ final class OwnerRequestTests {
             _ = mcp.rpc(.object(["jsonrpc": .string("2.0"), "id": .int(1), "method": .string("initialize"),
                                  "params": .object(["clientInfo": .object(["name": name])])]))
         }
-        initialize(.string("grok-cli"))
+        initialize(.string("grok-shell-founderizer"))
         initialize(.array([.string("codex-mcp-client")]))
         #expect(SessionLabel.keptSession == nil)
         initialize(.string("codex-mcp-client"))

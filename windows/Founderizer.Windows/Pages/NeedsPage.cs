@@ -26,8 +26,28 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
     private readonly PictureReads reads;
     private readonly ScrollViewer stage;
     private readonly EndedView ended;
-    private readonly StackPanel empty = new() { Spacing = 12, Padding = new Thickness(0, 66, 0, 0), HorizontalAlignment = HorizontalAlignment.Center };
+    /// <summary>"Nothing needs you", at the top of its column: its height is its own, which the badge's place reads.</summary>
+    private readonly StackPanel empty = new()
+    {
+        Spacing = 12, Padding = new Thickness(0, 66, 0, 0), HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Top,
+    };
     private readonly TextBlock emptyWords = Look.Words("", brush: Look.Muted, wrap: false);
+    /// <summary>**The badge of his held answer under the request at hand** (the Mac's NeedsBoard.answerBadge): 20 under the
+    /// end of what stands at hand, in the middle of its column, as wide as its words and at most as wide as the request;
+    /// it moves with the next request to that request's end over 0.2 s, and stays at the column's foot when the request
+    /// is higher than the column.</summary>
+    private readonly AnswerBadgeView badge = new()
+    {
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Top,
+        MaxWidth = 540,
+        Margin = new Thickness(16, 0, 16, 0),
+    };
+    private readonly Microsoft.UI.Xaml.Media.TranslateTransform badgeTop = new();
+    private Microsoft.UI.Xaml.Media.Animation.Storyboard? badgeMove;
+    /// <summary>Where the badge stands now, from the column's top (NaN before its first place).</summary>
+    private double badgePlace = double.NaN;
     private StoreState state = new();
     private DateTimeOffset now;
     private bool reduceMotion;
@@ -55,7 +75,10 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         lane = new LaneView(this);
         lane.Footer(ended);
         lanes.Children.Add(lane);
-        step = new RequestStepView(this) { Margin = new Thickness(0, 66, 0, 24) };
+        // at the top of its column, so that its height is its own and not the column's, which a scroll gives to what
+        // stretches in it: the badge of his held answer stands 20 under its end (PlaceBadge; lane run 1 of U5a put the
+        // badge at the column's foot)
+        step = new RequestStepView(this) { Margin = new Thickness(0, 66, 0, 24), VerticalAlignment = VerticalAlignment.Top };
         var mark = Icons.Of(Icons.CheckCircle, Look.Text, 22);
         mark.HorizontalAlignment = HorizontalAlignment.Center;
         emptyWords.HorizontalAlignment = HorizontalAlignment.Center;
@@ -72,6 +95,13 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         };
         SetColumn(stage, 1);
         lanes.Children.Add(stage);
+        badge.RenderTransform = badgeTop;
+        badge.Undone += b => Undo(b.Need);
+        SetColumn(badge, 1);
+        lanes.Children.Add(badge);
+        step.SizeChanged += (_, _) => PlaceBadge(animate: true);
+        empty.SizeChanged += (_, _) => PlaceBadge(animate: true);
+        stage.SizeChanged += (_, _) => PlaceBadge(animate: false);
         SetRow(lanes, 1);
         Children.Add(lanes);
     }
@@ -87,6 +117,9 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         reads.Keep(next);
         var model = Screens.Needs(next, chosen, order, at, ScreenContext.Local);
         order = model.Order;
+        // a request that his answer here sent away gives its place to the one at hand now (NeedsModel.Choice), so that it
+        // does not come back to hand when the reading folds it
+        chosen = model.Choice;
         lane.Show(model.LaneHeading, model.OpenCount, model.Cards.Select(LaneCard.Of).ToList());
         ended.Show([], model.EndedCount == 0 ? null : model.EndedWords,
                    model.Ended.Select(day => (day.Day, (IReadOnlyList<EndedLine>)day.Rows
@@ -102,6 +135,41 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         else step.Visibility = Visibility.Collapsed;
         emptyWords.Text = model.EmptyWords;
         empty.Visibility = model.AtHand is null && model.Empty ? Visibility.Visible : Visibility.Collapsed;
+        bool came = !badge.Shows && model.Badge is not null;
+        badge.Show(model.Badge, reduce);
+        PlaceBadge(animate: !came);
+    }
+
+    /// <summary>The badge's place (the Mac's answerBadge: badgeGap 20, badgeFoot 24, badgeHeight 28): 20 under the end of
+    /// the request at hand, or of "Nothing needs you", at most at the column's foot less 24, and never over the request's
+    /// top; over 0.2 s, ease-out, when it moves with the next request, else at once.</summary>
+    private void PlaceBadge(bool animate)
+    {
+        if (!badge.Shows) return;
+        const double top = 66, gap = 20, foot = 24;
+        double end = step.Visibility == Visibility.Visible ? top + step.ActualHeight + gap
+            : empty.Visibility == Visibility.Visible ? empty.ActualHeight + gap : top + gap;
+        double place = Math.Max(Math.Min(end, stage.ActualHeight - AnswerBadgeView.CapsuleHeight - foot), top);
+        if (place == badgePlace) return;
+        bool moves = animate && !double.IsNaN(badgePlace) && !reduceMotion;
+        var from = badgePlace;
+        badgePlace = place;
+        badgeMove?.Stop();
+        // the end as the element's own value, so a move that stops leaves the badge at its place
+        badgeTop.Y = place;
+        if (!moves) return;
+        var part = new Microsoft.UI.Xaml.Media.Animation.DoubleAnimation
+        {
+            From = from,
+            To = place,
+            Duration = TimeSpan.FromSeconds(0.2),
+            EasingFunction = new Microsoft.UI.Xaml.Media.Animation.CubicEase { EasingMode = Microsoft.UI.Xaml.Media.Animation.EasingMode.EaseOut },
+        };
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTarget(part, badgeTop);
+        Microsoft.UI.Xaml.Media.Animation.Storyboard.SetTargetProperty(part, "Y");
+        badgeMove = new Microsoft.UI.Xaml.Media.Animation.Storyboard();
+        badgeMove.Children.Add(part);
+        badgeMove.Begin();
     }
 
     public void Open(LaneCard card)
@@ -117,26 +185,49 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         Show(state, DateTimeOffset.UtcNow, reduceMotion);
     }
 
-    // Each answer of the request at hand waits 5 seconds with Undo, and the request stays at hand meanwhile
-    // (OwnerStore.Hold; his "Yes, Undo there too").
-    public void Press(long need, int choice) => source.Hold(need, CardAnswer.Option(choice));
+    // Each answer of the request at hand waits 5 seconds with Undo (OwnerStore.Hold), and its request leaves at once: the
+    // next one comes to hand, with the badge of his answer under it (the Mac's F12).
+    public void Press(long need, int choice) => Answered(need, () => source.Hold(need, CardAnswer.Option(choice), Page.Needs));
 
-    public string? Reply(long need, string words) => source.Hold(need, CardAnswer.Reply(words));
+    public string? Reply(long need, string words)
+    {
+        string? standing = null;
+        Answered(need, () => standing = source.Hold(need, CardAnswer.Reply(words), Page.Needs));
+        return standing;
+    }
+
+    /// <summary>**His answer on this page, and what an assistive app hears of it** (the Mac's NeedsBoard.settle): where it
+    /// waits with Undo, the focus was on what he pressed, which left; one announcement says his answer as the badge says
+    /// it ("Answered: …") and what stands at hand now.</summary>
+    private void Answered(long need, Action answer)
+    {
+        answer();
+        var s = source.State;
+        if (s.HeldOnAPage() is not { Place.Kind: PageKind.Needs } held || held.Need != need || AnswerBadgeModel.Of(s, held) is not { } said)
+            return;
+        var model = Screens.Needs(s, chosen, order, DateTimeOffset.UtcNow, ScreenContext.Local);
+        var heard = said.Announced + (model.AtHand is { } next ? "\n" + next.Title : model.Empty ? "\n" + model.EmptyWords : "");
+        var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.FromElement(this)
+                   ?? Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(this);
+        peer?.RaiseNotificationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationNotificationKind.ActionCompleted,
+                                     Microsoft.UI.Xaml.Automation.Peers.AutomationNotificationProcessing.ImportantMostRecent, heard, "answer-badge");
+    }
 
     public void TicksShown(long need, long number) => source.TicksShown(need, number);
 
     public void Type(long need, string text) => source.SetAnswerDraft(need, text);
 
-    public void Answer(long need) => source.Hold(need, CardAnswer.Typed);
+    public void Answer(long need) => Answered(need, () => source.Hold(need, CardAnswer.Typed, Page.Needs));
 
     // A card with steps (owner feature need_steps): a press that goes on shows the next question at hand and sends
     // nothing, the last one waits 5 seconds with Undo (OwnerStore.PressQuestion), and a done mark goes back.
-    public void PressQuestion(long need, int question, int choice) => source.PressQuestion(need, question, choice);
+    public void PressQuestion(long need, int question, int choice) =>
+        Answered(need, () => source.PressQuestion(need, question, choice, Page.Needs));
 
     public void BackTo(long need, int question) => source.BackTo(need, question);
 
-    /// <summary>Undo: the answer goes nowhere, and the request is at hand again, opened as it was; the store's change
-    /// draws it.</summary>
+    /// <summary>Undo (the badge's under the request at hand): the answer goes nowhere, and the request is at hand again,
+    /// opened as it was; the store's change draws it.</summary>
     public void Undo(long need)
     {
         chosen = need;
@@ -155,7 +246,7 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
 
     private readonly HashSet<(long, string)> openParts = new();
 
-    public void Tick(long need, IReadOnlyCollection<int> choices) => source.Hold(need, CardAnswer.Ticked(choices));
+    public void Tick(long need, IReadOnlyCollection<int> choices) => Answered(need, () => source.Hold(need, CardAnswer.Ticked(choices), Page.Needs));
 
 
 

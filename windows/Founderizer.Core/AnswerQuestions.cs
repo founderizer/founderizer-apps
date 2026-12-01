@@ -19,8 +19,9 @@ public sealed partial class OwnerStore
     /// His words leave the store's draft in the same change as the press (the readers' round 1): a window draws each
     /// change, and a draw of the next question with the words of the one before loads them into the box
     /// (<see cref="AnswerBoxLoad"/>), where a later change of the draft alone loads nothing, so they would go as the next
-    /// question's answer.</summary>
-    public void PressQuestion(long need, int question, int choice)
+    /// question's answer. <paramref name="place"/>: the page where he pressed it (<see cref="HeldAnswer.Place"/>), for the
+    /// last press's hold.</summary>
+    public void PressQuestion(long need, int question, int choice, Page? place = null)
     {
         var s = State;
         if (s.Hub is not { } hub || s.Fleet is not { } fleet || fleet.Needs.FirstOrDefault(n => n.Id == need && n.IsOpen) is not { } item)
@@ -28,7 +29,7 @@ public sealed partial class OwnerStore
         var questions = CardQuestions.Drawn(s, item);
         if (questions.Count == 0)
         {
-            Hold(need, CardAnswer.Option(choice));
+            Hold(need, CardAnswer.Option(choice), place);
             return;
         }
         // a folded card takes no press: his answer waits on it, goes, or went
@@ -40,12 +41,12 @@ public sealed partial class OwnerStore
             return;
         if (question == 0 && CardQuestions.Ends(questions, choice))
         {
-            Hold(need, CardAnswer.Option(choice));
+            Hold(need, CardAnswer.Option(choice), place);
             return;
         }
         if (question == questions.Count - 1)
         {
-            Hold(need, CardAnswer.Questions(pressed.Append(choice)));
+            Hold(need, CardAnswer.Questions(pressed.Append(choice)), place);
             return;
         }
         Update(x => x.PressedOn(need).Count != question ? x : x with

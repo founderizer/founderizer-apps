@@ -12,8 +12,9 @@ namespace Founderizer.Core.Tests;
 /// <summary>**The first option of a GitHub App's card and of an Add device card is the Mac's** (FleetCore's
 /// OwnerNeed.firstOptionStartsOnTheMac, which the iPhone's MobileStore.startsOnTheMac holds to): only the Mac's press
 /// makes the App (GitHub's manifest flow) or opens the Add device picture, and a press on Windows answered the card with
-/// choice 0, so the hub closed it and nothing started. The option stands with its own words, grey and off; no route of
-/// the store sends it; the other options still go. Example names only.</summary>
+/// choice 0, so the hub closed it and nothing started. The card does not draw that option (U5's rule: its words and no
+/// action; until U5b it stood grey and off); no route of the store sends it; the other options still go. Example names
+/// only.</summary>
 [TestClass]
 public sealed class OptionOnTheMacTests
 {
@@ -74,8 +75,8 @@ public sealed class OptionOnTheMacTests
 
     /// <summary>Bug that this catches: the first option of such a card is a row like the others, which he presses on
     /// Windows, and the card closes with nothing started; or the PC holds a first option that the Mac's rule leaves to
-    /// a computer's press. So the card in a chat and the request at hand on Needs you both hold that option off (with its
-    /// own words), a click on it does nothing, and every other option stays on; a card with an empty account and
+    /// a computer's press. So the card in a chat and the request at hand on Needs you both leave that option undrawn (its
+    /// label stays, so every other option keeps its index), a click on it does nothing, and every other option stays on; a card with an empty account and
     /// add_device 0, a team yes, a full access, a give and a card of one option hold none (the Mac's rule, whole).</summary>
     [TestMethod]
     public async Task TheFirstOptionOfAGitHubAppOrAnAddDeviceCardIsOff()
@@ -87,13 +88,13 @@ public sealed class OptionOnTheMacTests
             var step = Screens.Step(store.State, Item(store, id), [], Clock, Utc).Options;
             foreach (var options in new[] { card, step })
             {
-                CollectionAssert.AreEqual(new[] { 0 }, options.OnlyOnTheMac.ToArray(), $"card {id}");
-                Assert.AreEqual(Item(store, id).Choices[0], options.Labels[0], "the option keeps its own words");
+                CollectionAssert.AreEqual(new[] { 0 }, options.Absent.ToArray(), $"card {id}");
+                Assert.AreEqual(Item(store, id).Choices[0], options.Labels[0], "its label stays, so the others keep their indexes");
                 Assert.AreEqual(OptionClickKind.Nothing, options.Click(0, onPicture: false).Kind);
                 Assert.AreNotEqual(OptionClickKind.Nothing, options.Click(1, onPicture: false).Kind);
             }
         }
-        Assert.AreEqual(0, Screens.Card(store.State, Item(store, 3), [], Clock, Utc).Options.OnlyOnTheMac.Count);
+        Assert.AreEqual(0, Screens.Card(store.State, Item(store, 3), [], Clock, Utc).Options.Absent.Count);
         foreach (var (id, what) in new[] { (4L, "a team yes"), (5L, "full access"), (6L, "a give"), (7L, "one option") })
             Assert.IsFalse(Item(store, id).FirstOptionOnTheMac, what);
     }
