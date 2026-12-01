@@ -173,6 +173,49 @@ struct DoorHostsTests {
         #expect(state.stop == nil && state.hosts["ci-3"] == nil)
     }
 
+    @Test func aRevisionOfTheDoorThatWasNotReadEndsNoStop() {
+        // before 30 November 2026 an empty or failed read of the door's revision ("" or "-") differed from the stop's,
+        // so the stop ended and the check or the install that failed ran again as root on that server (the audit of
+        // LocalShell's cut reads): only a new build of the app, or a new release of the door that was read, ends it
+        let a = String(repeating: "a", count: 40), b = String(repeating: "b", count: 40)
+        #expect(DoorHosts.revision("revision=\(a)\n") == a)
+        #expect(DoorHosts.revision("sudo: unable to resolve host web-1\nrevision=\(a)\n") == a)
+        for unread in [nil, "", "-", a, "revision=", "revision=current", "revision=\(a)0", "revision=\(a.uppercased())",
+                       "revision=\(String(a.dropLast()))"] {
+            #expect(DoorHosts.revision(unread) == nil)
+        }
+        // stopEnds is mutating: #expect takes no mutating call, so each result is read first
+        var state = DoorHosts.State()
+        state.stop = .init(host: "ci-2", reason: "the door's check failed: no TTY", app: "142", door: a)
+        for unread in [nil, "", "-", "current"] {
+            let ended = state.stopEnds(build: "142", door: unread)
+            #expect(!ended)
+        }
+        let same = state.stopEnds(build: "142", door: a)
+        #expect(!same && state.stop?.door == a)
+        let newRelease = state.stopEnds(build: "142", door: b)
+        #expect(newRelease)
+        let newBuild = state.stopEnds(build: "143", door: nil)
+        #expect(newBuild)
+        // a stop whose own revision was not read takes the first one that is read, and holds on
+        for unread in ["", "-"] {
+            state.stop = .init(host: "ci-2", reason: "the door's check failed: no TTY", app: "142", door: unread)
+            let noRead = state.stopEnds(build: "142", door: nil)
+            #expect(!noRead && state.stop?.door == unread)
+            let rawEmpty = state.stopEnds(build: "142", door: "")
+            #expect(!rawEmpty && state.stop?.door == unread)
+            let adopted = state.stopEnds(build: "142", door: b)
+            #expect(!adopted && state.stop?.door == b)
+            let again = state.stopEnds(build: "142", door: b)
+            #expect(!again)
+            let other = state.stopEnds(build: "142", door: a)
+            #expect(other)
+        }
+        var none = DoorHosts.State()
+        let noStop = none.stopEnds(build: "142", door: b)
+        #expect(!noStop && none.stop == nil)
+    }
+
     @Test func theBundleIsTheDoorsKeyItsRevisionAndATar() {
         let revision = String(repeating: "c", count: 40)
         let bundle = DoorHosts.Bundle(output: "door-key=\(Self.key)\nrevision=\(revision)\nbundle=aGVsbG8=\n")

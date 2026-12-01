@@ -145,24 +145,23 @@ final class DoorSyncModel {
         let fleetServers = DoorAccess.fleetServers(access: current, devices: devices, hub: hubDoor)
         for name in DoorAccess.servers(access: current, devices: devices).keys.sorted() + fleetServers {
             guard let device = byName[name], let address = device.address else { continue }
-            let answer = await ssh(device, address: address, DoorAccess.hostProgram)
-            if let answer, let reading = DoorAccess.HostReading(output: answer.output) {
+            switch DoorAccess.hostRead(await ssh(device, address: address, DoorAccess.hostProgram)?.output) {
+            case .reading(let reading)?:
                 facts.hosts[name] = reading
-            } else if answer != nil {           // no second sshd runs there: its install stopped, or it was taken away
+            case .bare?:                        // no second sshd runs there: its install stopped, or it was taken away
                 facts.bare.insert(name)
                 said.append("\(name) gave no key of its second sshd: its parts are not in place.")
-            } else {
+            case nil:                           // no answer, or a cut one: the file keeps the host
                 said.append("\(name) gave no key of its second sshd: its parts are not in place, or SSH did not answer.")
             }
         }
         for (business, box) in DoorAccess.operatorBoxes(devices: devices).sorted(by: { $0.key < $1.key }) {
             guard let box, let address = box.address else { facts.operators[business] = .some(nil); continue }
             // A box that did not answer leaves its business as the file has it, until it does.
-            guard let answer = await ssh(box, address: address, DoorAccess.boxProgram) else {
+            guard let agent = DoorAccess.boxRead(await ssh(box, address: address, DoorAccess.boxProgram)?.output) else {
                 said.append("The operator box \(box.name) did not answer over SSH.")
                 continue
             }
-            let agent = DoorAccess.operatorAgent(users: DoorAccess.boxUsers(output: answer.output))
             facts.operators[business] = .some(agent.map { DoorAccess.Operator(agent: $0, address: address) })
             if agent == nil { said.append("\(box.name) holds no one agent's OS user alone: it operates nothing.") }
         }
@@ -267,12 +266,11 @@ final class DoorSyncModel {
             guard let box = devices.first(where: { $0.address == address && !$0.tags.contains(DoorAccess.doorTag) }) else {
                 return .nobody          // the hub names a server that this Mac's Tailscale does not show
             }
-            guard let answer = await ssh(box, address: address, DoorAccess.boxProgram) else {
+            guard let read = DoorAccess.boxRead(await ssh(box, address: address, DoorAccess.boxProgram)?.output) else {
                 said.append("\(box.name), the server of the agent for the fleet's own servers, did not answer over SSH.")
                 return .keep
             }
-            let found = DoorAccess.operatorAgent(users: DoorAccess.boxUsers(output: answer.output))
-                .map { DoorAccess.Operator(agent: $0, address: address) }
+            let found = read.map { DoorAccess.Operator(agent: $0, address: address) }
             guard let found, view?.name(of: found) == agent else {
                 Self.log.notice("\(box.name, privacy: .public) does not hold the one agent \(agent, privacy: .public) alone: it holds none of the fleet's own servers.")
                 return .nobody
@@ -299,9 +297,9 @@ final class DoorSyncModel {
         var state = DoorHosts.State.read(hub: hub, database: database)
         defer { state.save(hub: hub, database: database) }
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
-        func revision() async -> String {
-            await ssh(door, address: doorAddress, DoorHosts.revisionProgram)?.output
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "-"
+        // nil when the door's revision was not read: such a read ends no stop (DoorHosts.State.stopEnds)
+        func revision() async -> String? {
+            DoorHosts.revision(await ssh(door, address: doorAddress, DoorHosts.revisionProgram)?.output)
         }
         @discardableResult
         func report(_ host: String, _ outcome: String, _ words: String) async -> Bool {
@@ -334,7 +332,7 @@ final class DoorSyncModel {
         let inFile = Set((current["hosts"] as? [String: Any] ?? [:]).keys).subtracting(facts.bare).subtracting(unmarked)
         if let stop = state.stop {
             let running = await revision()
-            guard stop.app != build || stop.door != running else {
+            guard state.stopEnds(build: build, door: running) else {
                 said.append("The door's parts go on no further server: \(stop.host): \(stop.reason)")
                 return false
             }
@@ -386,7 +384,8 @@ final class DoorSyncModel {
                 await report(host, "passed", "")
             } else {
                 let reason = "the door's check failed: " + result.failed.joined(separator: ", ")
-                state.stop = .init(host: host, reason: reason, app: build, door: await revision())
+                // a revision that was not read is kept as "": the stop takes the first one that is read (stopEnds)
+                state.stop = .init(host: host, reason: reason, app: build, door: await revision() ?? "")
                 await report(host, "failed", reason)
             }
             return true
@@ -608,8 +607,11 @@ final class DoorSyncModel {
     /// door again at the next write: a door put back to an older release takes no `--was`.
     private func write(_ file: Data, read: String, door: DoorAccess.Device, address: String) async -> DoorAccess.Written {
         if !probeWas {
-            guard let asked = await ssh(door, address: address, DoorAccess.wasProbe) else { return .refused }
-            probeWas = asked.output.contains("was=yes")
+            // a cut or empty read is no answer, never "no --was" (DoorAccess.wasRead)
+            guard let said = DoorAccess.wasRead(await ssh(door, address: address, DoorAccess.wasProbe)?.output) else {
+                return .refused
+            }
+            probeWas = said
         }
         let was = probeWas      // of this write: another write of this model can clear it while this one waits
         guard let program = DoorAccess.writeProgram(read: read, was: was) else { return .uncompared }

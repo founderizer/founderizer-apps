@@ -12,8 +12,21 @@ public enum DoorHosts {
     public static let ciTag = "tag:ci-runner"
     /// What a server says of its own release.
     public static let releaseProgram = ". /etc/os-release; echo \"release=${ID:-?}:${VERSION_ID:-?}\""
-    /// The revision that the door runs: a stop holds until it, or the app, changes.
-    public static let revisionProgram = "basename \"$(readlink -f /opt/fleet-door/current)\""
+    /// The revision that the door runs, on a line of its own as the bundle gives it (a login or sudo line can come before
+    /// it): a stop holds until it, or the app, changes.
+    public static let revisionProgram = "echo \"revision=$(basename \"$(readlink -f /opt/fleet-door/current)\")\""
+    /// A revision of the door: a commit id of 40 hex characters, as the bundle's and the door's releases' are.
+    public static func isRevision(_ text: String) -> Bool {
+        text.range(of: "^[0-9a-f]{40}\\z", options: .regularExpression) != nil
+    }
+    /// The revision that `revisionProgram` read (its last `revision=` line), or nil when it was not read: no answer, a cut
+    /// or empty output, or no release link (`current`). Only a revision that was read can end a stop (`State.stopEnds`).
+    public static func revision(_ output: String?) -> String? {
+        let lines = (output ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let line = lines.last(where: { $0.hasPrefix("revision=") }) else { return nil }
+        let value = String(line.dropFirst("revision=".count))
+        return isRevision(value) ? value : nil
+    }
     /// What the door gives for one install, as root: its public SSH key, the revision that it runs, and, in base64, a
     /// tar of `host/`'s install files and the release keys that it pinned at its own install.
     public static let bundleProgram = "set -e; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; c=/opt/fleet-door/current; "
@@ -275,6 +288,23 @@ public enum DoorHosts {
         public var waiting: Waiting? = nil
 
         public init() {}
+
+        /// Whether the stop ends at this round: only at a new build of the app (`build`), or at a revision of the door that
+        /// was read (`door`, from `DoorHosts.revision`) and is not the stop's. A revision that was not read (nil) never ends
+        /// it: an empty or failed answer of SSH is no new release of the door (the audit of LocalShell's cut reads, 30
+        /// November 2026), and else the check or the install that failed would run again as root on that server. A stop
+        /// whose own revision was not read when it began takes the first one that is read, and holds on.
+        public mutating func stopEnds(build: String, door: String?) -> Bool {
+            guard var stop else { return false }
+            if stop.app != build { return true }
+            guard let door, DoorHosts.isRevision(door) else { return false }
+            if !DoorHosts.isRevision(stop.door) {
+                stop.door = door
+                self.stop = stop
+                return false
+            }
+            return stop.door != door
+        }
 
         /// The end of a stop, at a new build of the app or a new release of the door (API 1.241): its server goes back to
         /// its check when the door's file holds it (`holds`: the set that `next` gets), so that a check that failed runs

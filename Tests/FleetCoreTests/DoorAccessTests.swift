@@ -992,6 +992,35 @@ struct DoorAccessTests {
         #expect((try? ServerGrantCommand.body(requestID: UUID(), database: "g", agent: "otto", server: "agents-1", level: "root")) == nil)
     }
 
+    @Test func aHostABoxOrTheWasProbeWithNoEndLineChangesNothing() {
+        // LocalShell can give status 0 with a cut output (its reader's 5 s wait, its cap): before 30 November 2026 an
+        // empty read made a host bare, which takes it out of the door's file, made a box operate nothing, which takes its
+        // business's servers from its agent, and read as a door with no --was. Each program now ends with its own line.
+        let key = "ssh-ed25519 " + String(repeating: "A", count: 68)
+        #expect(DoorAccess.hostProgram.hasSuffix("echo \(DoorAccess.hostEnd); true"))
+        #expect(DoorAccess.boxProgram.hasSuffix("; echo \(DoorAccess.boxEnd)"))
+        for cut in [nil, "", "\(key)\nmode=fix\n", "mode=\n"] {
+            #expect(DoorAccess.hostRead(cut) == nil)
+        }
+        #expect(DoorAccess.hostRead("mode=\nhost-read=end\n") == .bare)
+        if case .reading(let reading)? = DoorAccess.hostRead("\(key)\nmode=fix\nhost-read=end\n") {
+            #expect(reading.hostKey == key && reading.mode == "fix")
+        } else {
+            Issue.record("a whole read gives the host's reading")
+        }
+        for cut in [nil, "", "fleet-otto", "fleet-otto\n"] {
+            #expect(DoorAccess.boxRead(cut) == nil)
+        }
+        #expect(DoorAccess.boxRead("box-read=end\n") == .some(nil))
+        #expect(DoorAccess.boxRead("fleet-otto\nbox-read=end\n") == .some("otto"))
+        #expect(DoorAccess.boxRead("fleet-otto,fleet-ivy\nbox-read=end\n") == .some(nil))
+        #expect(DoorAccess.boxRead("sudo: unable to resolve host box-1\nfleet-otto\nbox-read=end\n") == .some("otto"))
+        #expect(DoorAccess.wasRead("was=yes\n") == true && DoorAccess.wasRead("was=no\n") == false)
+        for cut in [nil, "", "was"] {
+            #expect(DoorAccess.wasRead(cut) == nil)
+        }
+    }
+
     @Test func aHostSaysItsKeyItsModeAndWhetherItIsTheFleets() {
         #expect(DoorAccess.HostReading(output: "\(Self.key) root@web-1\nmode=fix\n")
                     == DoorAccess.HostReading(hostKey: Self.key, mode: "fix", fleet: false))

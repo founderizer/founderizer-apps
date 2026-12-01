@@ -143,35 +143,40 @@ final class OwnerRequestTests {
         #expect(SessionLabel.current(["CLAUDE_CODE_SESSION_ID": String(repeating: "a", count: 120)]) == nil)
     }
 
-    /// **A Codex session names itself too** (both signs proven on 26 November 2026), as `owner_mcp.py`'s: its thread's
-    /// id in a shell command's environment, and in the MCP form only its own name in the client's initialize. A client
-    /// of no known name names no session. A bug here leaves a Codex session's message with no AI mark and no session,
-    /// or marks another client as an AI's.
-    @Test func aCodexSessionIsNamedByItsThreadOrByItsClientsName() {
+    /// **Each AI session names itself by its own sign** (Codex's proven on 26 November 2026, Grok Build's and
+    /// OpenCode's at their pins on 30 November 2026), as `owner_mcp.py`'s: a variable of a shell command's environment
+    /// (Codex's thread, Grok's and OpenCode's session; Grok gives an MCP server its variable too), else in the MCP form
+    /// the client's own name in its initialize (`codex-mcp-client`, `opencode`). Grok's client is named for the server
+    /// (`grok-shell-<name>`), and a client of no known name names no session. A bug here leaves an AI session's message
+    /// with no AI mark and no session, or marks another client as an AI's.
+    @Test func eachAISessionIsNamedByItsOwnVariableOrByItsClientsName() {
         let thread = "a1b2c3d4-0000-4000-8000-000000000001"
+        let grok = "01a22ce7-9cd0-7ab0-a640-6ce677b0cc5c", opencode = "ses_dd318986effe2FqqSJusaPtxQ2"
         #expect(SessionLabel.current(["CODEX_THREAD_ID": thread], client: nil) == "codex/" + thread)
         #expect(SessionLabel.current(["CODEX_THREAD_ID": thread, "CLAUDE_CODE_SESSION_ID": "0d8aa41c-95ba"], client: nil)
                 == "claude-code/0d8aa41c-95ba")
+        #expect(SessionLabel.current(["GROK_SESSION_ID": grok], client: nil) == "grok/" + grok)
+        #expect(SessionLabel.current(["OPENCODE_SESSION_ID": opencode], client: nil) == "opencode/" + opencode)
+        #expect(SessionLabel.current(["CODEX_THREAD_ID": "a1b2", "GROK_SESSION_ID": grok], client: nil) == "codex/a1b2")
         #expect(SessionLabel.current([:], client: nil) == nil)
         let session = SessionLabel.clientSession("codex-mcp-client")
         #expect(session?.hasPrefix("codex/mcp-") == true)
         #expect(SessionLabel.current([:], client: session) == session)
+        let named = SessionLabel.clientSession("opencode")
+        #expect(named?.hasPrefix("opencode/mcp-") == true && named?.count == "opencode/mcp-".count + 32)
+        #expect(SessionLabel.current(["GROK_SESSION_ID": grok], client: named) == "grok/" + grok)
         #expect(SessionLabel.clientSession("grok-shell-founderizer") == nil && SessionLabel.clientSession(nil) == nil)
     }
 
-    /// **A Grok Build or OpenCode session names itself too** (proven at their pins on 30 November 2026), as
-    /// `owner_mcp.py`'s: Grok's session id in a shell command's and an MCP server's environment alike, OpenCode's in a
-    /// shell command's only, and OpenCode's client name `opencode` in the MCP form's initialize. Grok's client is named
-    /// for the server (`grok-shell-<name>`), so no fixed name marks it. A bug here leaves a Grok or OpenCode session's
-    /// message with no AI mark, or draws it as the owner's own.
-    @Test func aGrokOrOpenCodeSessionIsNamedByItsVariableOrOpenCodesClientName() {
-        let grok = "01a22ce7-9cd0-7ab0-a640-6ce677b0cc5c", opencode = "ses_dd318986effe2FqqSJusaPtxQ2"
-        #expect(SessionLabel.current(["GROK_SESSION_ID": grok], client: nil) == "grok/" + grok)
-        #expect(SessionLabel.current(["OPENCODE_SESSION_ID": opencode], client: nil) == "opencode/" + opencode)
-        #expect(SessionLabel.current(["CODEX_THREAD_ID": "a1b2", "GROK_SESSION_ID": grok], client: nil) == "codex/a1b2")
-        let session = SessionLabel.clientSession("opencode")
-        #expect(session?.hasPrefix("opencode/mcp-") == true && session?.count == "opencode/mcp-".count + 32)
-        #expect(SessionLabel.current(["GROK_SESSION_ID": grok], client: session) == "grok/" + grok)
+    /// **Each runtime that names a session has its mark in the apps** (`OwnerHand.Runtime`): the owner's rule that all
+    /// AI providers work together makes a runtime of the session table with no case a real fault, whose messages the
+    /// apps would draw in the outline with no AI mark.
+    @Test func eachRuntimeThatNamesASessionHasItsMarkInTheApps() {
+        let runtimes = Set(SessionLabel.variables.map { $0.1 } + SessionLabel.clients.values)
+        #expect(runtimes.isSuperset(of: ["claude-code", "codex", "grok", "opencode"]))
+        for runtime in runtimes {
+            #expect(OwnerHand.Runtime(hub: runtime) != nil, "\(runtime) has no mark in OwnerHand")
+        }
     }
 
     /// **The MCP form keeps the session that its client's initialize names** (`OwnerMCP.rpc`, `SessionLabel.noteClient`),

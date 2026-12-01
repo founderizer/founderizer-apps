@@ -314,6 +314,101 @@ public struct OwnerDeviceInput: Codable, Equatable, Sendable {
     public func payload() throws -> String { String(decoding: try JSONEncoder().encode(normalized), as: UTF8.self) }
 }
 
+/// **The code that carries its hub** (F7 B3 of the owner's feedback of 22 November 2026, and the owner's answer of that day:
+/// "The code carries the hub's address: 13 characters, nothing new leaves the fleet"). A phone that is in no fleet yet
+/// does not know its hub, so a typed code of 8 characters cannot reach it. For a hub at
+/// `http://<an IPv4 address in 100.64.0.0/10>:8765` (a hub on Tailscale, at the hub's port) the code is 13 characters,
+/// `AAAAA-CCCC-CCCC`: 5 for the address, then the hub's own code of 8. The 5 hold 25 bits: the 22 bits of the address's
+/// place in 100.64.0.0/10, then 3 check bits, the CRC-3 (x³ + x + 1) of those 22 bits and of the 40 bits of the code,
+/// so that most typing faults in any of the 13 characters are refused before any request. A hub at another port, name
+/// or address keeps the code of 8, and the picture is its way. The hub does not change: a device sends it the 8.
+/// `app/vectors/join-code.json` (`makers/join_code.py`, a second writing of the same rule in Python) holds both
+/// directions for the phone's and the PC's readers. (`JoinCode` in Servers.swift is another thing: a server's code to
+/// join the fleet.)
+public enum PairingCode {
+    static let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+    /// The hub's port, which the 13 characters do not carry.
+    public static let port = 8765
+    /// 100.64.0.0/10, Tailscale's addresses: the first 10 bits of each address in it.
+    static let network: UInt32 = 100 << 24 | 64 << 16
+
+    /// What a device types for `code` of the hub at `hub`: 13 characters for a hub that the rule takes, else `code`
+    /// itself. A text that is no code of the hub (`OwnerDevices.isCode`) also stays as it is.
+    public static func shown(hub: URL, code: String) -> String {
+        guard OwnerDevices.isCode(code), let place = place(of: hub) else { return code }
+        let values = code.compactMap { alphabet.firstIndex(of: $0) }
+        let head = place << 3 | check(place, values)
+        return String((0..<5).map { alphabet[Int(head >> (20 - 5 * UInt32($0)) & 31)] }) + "-" + code
+    }
+
+    /// What a person typed, read: spaces and hyphens drop out, and the case does not count.
+    public enum Typed: Equatable, Sendable {
+        /// 13 characters: the hub that they carry, and its code as `XXXX-XXXX`.
+        case withHub(URL, code: String)
+        /// 8 characters: a code for the hub that the device knows already, as `XXXX-XXXX`.
+        case code(String)
+    }
+
+    /// The hub and the code that `typed` holds, or nil: a character outside the hub's alphabet, a length that is not
+    /// 8 or 13, or 13 characters whose check bits do not match (a typing fault, which goes to no address).
+    public static func read(_ typed: String) -> Typed? {
+        var values: [Int] = []
+        for character in typed.uppercased() where !character.isWhitespace && character != "-" {
+            guard let value = alphabet.firstIndex(of: character) else { return nil }
+            values.append(value)
+        }
+        switch values.count {
+        case 8:
+            return .code(code(values))
+        case 13:
+            let head = values[0..<5].reduce(UInt32(0)) { $0 << 5 | UInt32($1) }
+            let rest = Array(values[5...])
+            guard head & 7 == check(head >> 3, rest) else { return nil }
+            return .withHub(hub(head >> 3), code: code(rest))
+        default:
+            return nil
+        }
+    }
+
+    /// The place of `hub`'s address in 100.64.0.0/10 (22 bits), or nil for a hub that the rule does not take: only
+    /// `http`, a dotted IPv4 address in that network, the port 8765, and no path, user, query or fragment.
+    static func place(of hub: URL) -> UInt32? {
+        guard hub.scheme == "http", hub.port == port, hub.user == nil, hub.password == nil, hub.query == nil,
+              hub.fragment == nil, hub.path.isEmpty || hub.path == "/", let host = hub.host,
+              let address = IPv4Address(host), address.rawValue.count == 4 else { return nil }
+        let value = address.rawValue.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+        // The text must be the address's own dotted form, so that the 13 characters give back the same hub.
+        guard dotted(value) == host, value >> 22 == network >> 22 else { return nil }
+        return value & 0x3F_FFFF
+    }
+
+    static func hub(_ place: UInt32) -> URL {
+        URL(string: "http://\(dotted(network | place)):\(port)")!
+    }
+
+    static func dotted(_ value: UInt32) -> String {
+        [24, 16, 8, 0].map { String(value >> UInt32($0) & 255) }.joined(separator: ".")
+    }
+
+    static func code(_ values: [Int]) -> String {
+        let text = String(values.map { alphabet[$0] })
+        return String(text.prefix(4)) + "-" + String(text.suffix(4))
+    }
+
+    /// The CRC-3 with the polynomial x³ + x + 1 of the address's 22 bits, then the 5 bits of each character of the
+    /// code, each from its highest bit: the remainder of those bits, followed by three zeros, divided by 1011.
+    static func check(_ place: UInt32, _ values: [Int]) -> UInt32 {
+        var bits = (0..<22).map { place >> (21 - UInt32($0)) & 1 }
+        for value in values { bits += (0..<5).map { UInt32(value) >> (4 - UInt32($0)) & 1 } }
+        var remainder: UInt32 = 0
+        for bit in bits + [0, 0, 0] {
+            remainder = remainder << 1 | bit
+            if remainder & 0b1000 != 0 { remainder ^= 0b1011 }
+        }
+        return remainder
+    }
+}
+
 /// **A phone's signing key, bound to the Mac's QR** (owner feature `door_calls`, API 1.81). The QR carries `bind`, 32
 /// random bytes in base64url, which only the picture holds. At enrollment the phone sends its own P-256 key with
 /// HMAC-SHA256(key: bind, data: the key's 65 bytes), and this Mac, which kept `bind`, checks that HMAC before it signs

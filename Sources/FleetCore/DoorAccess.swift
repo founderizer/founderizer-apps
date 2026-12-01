@@ -83,7 +83,12 @@ public enum DoorAccess {
     }
     /// Whether the door's `access` takes `--was`: the parser's line in the door's own `door.py`, which `test_door`
     /// checks is there. A door from before gets the write of `writeProgram`, as before.
-    public static let wasProbe = "grep -qs -- 'accessing.add_argument(\"--was\"' /opt/fleet-door/current/door.py && echo was=yes; true"
+    public static let wasProbe = "grep -qs -- 'accessing.add_argument(\"--was\"' /opt/fleet-door/current/door.py && echo was=yes || echo was=no"
+    /// What `wasProbe` said: true or false by its own line, nil with neither (a cut or empty read), which is no answer.
+    public static func wasRead(_ output: String?) -> Bool? {
+        let lines = Set((output ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) })
+        return lines.contains("was=yes") ? true : lines.contains("was=no") ? false : nil
+    }
     /// The words of the door's refusal of a write with `--was` whose file changed after the read.
     public static let wasRefused = "changed after the read"
     /// The SHA-256 of the door's file as `readProgram` printed it, in hex, with the white space around the file left
@@ -100,7 +105,34 @@ public enum DoorAccess {
     public static let hostProgram = "systemctl is-active --quiet ops-sshd.service && "
         + "cat /etc/ops-root/ssh_host_ed25519_key.pub 2>/dev/null; "
         + "echo \"mode=$(cat /etc/ops-root/mode 2>/dev/null)\"; "
-        + "if test -e /etc/ops-root/fleet || test -e /etc/ops-root/fleet-kit; then echo fleet=yes; fi; true"
+        + "if test -e /etc/ops-root/fleet || test -e /etc/ops-root/fleet-kit; then echo fleet=yes; fi; echo \(hostEnd); true"
+    /// The last line of `hostProgram`, and of `boxProgram` (`boxEnd`): a read without it was cut or did not run, and is
+    /// no answer, which changes nothing in the door's file (LocalShell can give status 0 with a cut output).
+    static let hostEnd = "host-read=end"
+    static let boxEnd = "box-read=end"
+    /// What one read of `hostProgram` says: its reading, `bare` (it ran to its end and found no second sshd, which takes
+    /// the host out of the door's file), or nil with no end line (no answer: the file keeps the host).
+    public enum HostRead: Equatable, Sendable { case reading(HostReading), bare }
+    public static func hostRead(_ output: String?) -> HostRead? {
+        guard endsWith(output, hostEnd), let output else { return nil }
+        return HostReading(output: output).map { .reading($0) } ?? .bare
+    }
+    /// What one read of `boxProgram` says: nil with no end line (no answer: the business stays as the file has it); else
+    /// the one agent whose OS user the box holds alone (`operatorAgent`), or nil inside when it holds none.
+    public static func boxRead(_ output: String?) -> String?? {
+        guard endsWith(output, boxEnd), let output else { return nil }
+        // `cut` prints one line: the last one before the end line. A login or sudo line before it is no user.
+        let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let users = lines.count >= 2 ? lines[lines.count - 2] : ""
+        return .some(operatorAgent(users: boxUsers(output: users)))
+    }
+    /// Whether the last line of `output` that is not empty is `end`. A line after it (none today) makes each read no answer:
+    /// the safe side, as the file stays as it is.
+    static func endsWith(_ output: String?, _ end: String) -> Bool {
+        (output ?? "").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .last(where: { !$0.isEmpty }) == end
+    }
     /// **The fleet's own servers through the door** (the owner, 17 November 2026, after three of them ran out of memory
     /// and each time a card asked him for a root command: "someone should probably have root, I dont want to be doing
     /// devops work on the fleet!"). Each Linux server of the fleet, a server that runs agents or the hub's server, is a
@@ -120,7 +152,7 @@ public enum DoorAccess {
     /// `test_door` checks is there. A door from before gets no flag, so it gives no refusal that would count as no step.
     public static let firstProbe = "grep -qs -- 'probing.add_argument(\"--first\"' /opt/fleet-door/current/door.py && echo first=yes; true"
     /// The OS users of the agents on an operator box: the members of the group that every agent's user is in.
-    public static let boxProgram = "getent group fleet-agents | cut -d: -f4"
+    public static let boxProgram = "getent group fleet-agents | cut -d: -f4; echo \(boxEnd)"
     /// The door's service port on the private network, the default of its entry in the fleet's configuration.
     public static let doorPort = 8766
 
