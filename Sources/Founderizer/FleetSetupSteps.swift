@@ -74,6 +74,10 @@ extension SetupSteps {
         case .hostinger:
             // The words of the mock-up of 25 November 2026, which wait for the owner's yes with Hostinger's card.
             return SetupSteps([String(l10n: "Open [API](\(page)) in Hostinger's hPanel"), String(l10n: "New token, with Never expires, then copy it")])
+        case .contabo:
+            // The words of the mock-up of 25 November 2026 (the owner's "Yes, as drawn: four fields and Connect").
+            return SetupSteps([String(l10n: "Open [API](\(page)) in Contabo's Customer Control Panel"), String(l10n: "Set an API password"),
+                               String(l10n: "Copy the four values below")])
         }
     }
 }
@@ -175,6 +179,14 @@ final class FleetNetworkModel {
 
 // MARK: - A VPS made at a provider
 
+/// **Contabo's four API values as its key page holds them while they are typed** (`ContaboKeys`).
+struct ContaboFields: Equatable {
+    var id = ""
+    var secret = ""
+    var user = ""
+    var password = ""
+}
+
 @MainActor @Observable
 final class FleetCloudModel {
     /// `choosing`: the provider's own servers and the new one, of which the owner chooses one before anything is made
@@ -193,6 +205,9 @@ final class FleetCloudModel {
     private(set) var provider: CloudProvider? { didSet { tell() } }
     /// The token as it is pasted: memory only, and emptied the moment it is sent.
     var tokenText = ""
+    /// **Contabo's four API values as they are typed** (`ContaboKeys`): memory only. The secret and the password are
+    /// emptied the moment they are sent, the ID and the user once Contabo took them.
+    var contabo = ContaboFields()
     /// While the owner chooses: the server this app would make, and the servers the account holds already. nil while
     /// they are read.
     private(set) var offer: CloudOffer?
@@ -250,6 +265,11 @@ final class FleetCloudModel {
         var publicKey: @Sendable () async throws -> String = { try await AppSSHKey.make() }
         var joinKey: @Sendable (String) async throws -> String = { try await CloudServers.joinKey(for: $0) }
         var network: @Sendable () async -> String? = { await MacNetwork.status() }
+        /// The tailnet's own list of a device of this name that joined since that time, for a new key of a server that
+        /// Contabo made late (`rekey`); the join's own wait reads the list itself.
+        var listed: @Sendable (String, Date) async throws -> JoinedDevice? = {
+            try await TailscaleFleetKey().joined(hostname: $0, since: $1)
+        }
     }
     @ObservationIgnored private let outside: Outside
 
@@ -268,6 +288,7 @@ final class FleetCloudModel {
         case .vultr: URL(string: "https://my.vultr.com/settings/#settingsapi")!
         case .akamai: URL(string: "https://cloud.linode.com/profile/tokens")!
         case .hostinger: URL(string: "https://hpanel.hostinger.com/api")!
+        case .contabo: URL(string: "https://my.contabo.com/api/details")!
         }
     }
 
@@ -279,6 +300,26 @@ final class FleetCloudModel {
         let token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
         tokenText = ""
         guard work == nil, !token.isEmpty else { return }
+        send(provider, use: use, lists: lists) { try await CloudServers(provider: provider).connect(token: token) }
+    }
+
+    /// **Contabo's Connect**: its four values go once, as a token does, and once Contabo took them the choice opens.
+    /// Values of the wrong form never leave this Mac: the line says so, and the fields keep what was typed.
+    func sendContaboKeys(use: CloudServerUse, lists: Bool = true) {
+        guard work == nil else { return }
+        guard let keys = ContaboKeys(clientID: contabo.id, clientSecret: contabo.secret, user: contabo.user,
+                                     password: contabo.password) else {
+            failure = CloudError.notAToken(.contabo).errorDescription
+            stopped = .token
+            return
+        }
+        contabo.secret = ""; contabo.password = ""
+        send(.contabo, use: use, lists: lists) { try await CloudServers(provider: .contabo).connect(contabo: keys) }
+    }
+
+    /// A provider's token, or Contabo's values, go once (`connect`); once the provider took them the choice opens.
+    private func send(_ provider: CloudProvider, use: CloudServerUse, lists: Bool,
+                      connect: @escaping @Sendable () async throws -> Void) {
         listing += 1
         failure = nil; stopped = nil; self.provider = provider; self.use = use; anotherProject = false; self.lists = lists
         wanted = nil; accountFull = false
@@ -286,7 +327,7 @@ final class FleetCloudModel {
         work = Task { [weak self] in
             guard let self else { return }
             defer { if !Task.isCancelled { work = nil } }
-            do { try await CloudServers(provider: provider).connect(token: token) } catch {
+            do { try await connect() } catch {
                 guard !Task.isCancelled else { return }
                 failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 stopped = .token
@@ -295,6 +336,7 @@ final class FleetCloudModel {
             }
             guard !Task.isCancelled else { return }
             tokenTaken = true
+            if provider == .contabo { contabo = ContaboFields() }
             await read(provider, use: use, lists: lists)
         }
     }
@@ -447,8 +489,19 @@ final class FleetCloudModel {
             made?(name, nil)
             kept = BuildRecord(provider: provider, use: use, hub: hub?.absoluteString, name: name)
             keep()
-            let server = try await outside.servers(provider).createServer(name: name, use: use, publicKey: publicKey,
-                                                                          authKey: authKey, offer: offer)
+            // A server that was paid is in the build's record by its id at once: a quit in the long wait keeps it.
+            var bought: (@Sendable (String) -> Void)?
+            if provider.billsMonthly, let early = kept {
+                let records = BuildRecords.shared
+                bought = { @Sendable id in
+                    var record = early
+                    record.made(id: id)
+                    records.write(record)
+                }
+            }
+            let server = try await outside.servers(provider).createServer(
+                name: name, use: use, publicKey: publicKey, authKey: authKey, offer: offer,
+                rekey: Self.rekey(provider, name: name, since: started, outside: outside), bought: bought)
             made?(name, server.id)
             kept?.made(id: server.id, type: server.type, monthlyPrice: server.monthlyPrice, currency: server.currency)
             keep()
@@ -534,10 +587,34 @@ final class FleetCloudModel {
         stage = .token
     }
 
+    /// **A new network key for a server that Contabo made late** (`CloudServers.contabo`), or nil: never for a server
+    /// that joined already, by this Mac's network (its name in Tailscale, or the host name that it gave, when Tailscale
+    /// named it `worker-5-1`) or by the tailnet's own list, and none when that list cannot be read twice, since a
+    /// server that joined must never lose its system to a second install. Another provider makes its server within the
+    /// key's hour, and gets none.
+    nonisolated static func rekey(_ provider: CloudProvider, name: String, since: Date,
+                                  outside: Outside) -> (@Sendable () async throws -> String?)? {
+        guard provider == .contabo else { return nil }
+        return {
+            if let json = await outside.network(),
+               FleetOnTailscale.devices(in: json).contains(where: { $0.name == name || $0.host == name }) { return nil }
+            var read = false
+            for _ in 0..<2 where !read {
+                do {
+                    if try await outside.listed(name, since) != nil { return nil }
+                    read = true
+                } catch {}
+            }
+            guard read else { return nil }
+            return try await outside.joinKey(name)
+        }
+    }
+
     /// Ends a build or a choice, and forgets a paste that was never sent.
     func cancel() {
         listing += 1
         work?.cancel(); work = nil; failure = nil; stopped = nil; stage = .token; provider = nil; tokenText = ""; accountFull = false
+        contabo = ContaboFields()
         offer = nil; choices = []; existing = []; chosen = nil; anotherProject = false; tokenTaken = false; taken = []
     }
 }
@@ -699,7 +776,8 @@ struct CloudCards: View {
         case .digitalOcean: String(l10n: "Simple to use")
         case .vultr: String(l10n: "Many regions")
         case .akamai: String(l10n: "Formerly Linode")
-        // The mock-up's words of 25 November 2026, which wait for the owner's yes with the card.
+        // The mock-up's words of 25 November 2026 (the owner's "Yes, as drawn").
+        case .contabo: String(l10n: "More memory for less")
         case .hostinger: String(l10n: "Monthly plans")
         }
     }
@@ -716,6 +794,64 @@ struct GuideLink: View {
             SetupLink(String(l10n: "Step-by-step guide ↗")) { NSWorkspace.shared.open(url) }
                 .accessibilityIdentifier("cloud-token-guide")
         }
+    }
+}
+
+/// **Contabo's four API values and Connect** (the owner's "Yes, as drawn: four fields and Connect" of 25 November
+/// 2026, in place of the one token field): each value with its label over its field, the ID and the user in words
+/// with the drawing's examples, the secret and the password as dots, and Connect, which Return presses too once all
+/// four are there. The cursor starts in the first field, as a token's field has it.
+struct ContaboKeyFields: View {
+    @Binding var fields: ContaboFields
+    let connect: () -> Void
+    @FocusState private var id: Bool
+    @FocusState private var secret: Bool
+    @FocusState private var user: Bool
+    @FocusState private var password: Bool
+
+    /// All four hold something; their form is checked by Connect (`ContaboKeys`), which says what is wrong.
+    private var complete: Bool {
+        [fields.id, fields.secret, fields.user, fields.password].allSatisfy {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            label(String(l10n: "Client ID"))
+            plain("INT-1234567", text: $fields.id, focus: $id).accessibilityIdentifier("add-server-contabo-id")
+            label(String(l10n: "Client secret"))
+            hidden($fields.secret, focus: $secret).accessibilityIdentifier("add-server-contabo-secret")
+            label(String(l10n: "API user (your login email)"))
+            plain("you@example.com", text: $fields.user, focus: $user)
+                .accessibilityIdentifier("add-server-contabo-user")
+            label(String(l10n: "API password"))
+            hidden($fields.password, focus: $password).accessibilityIdentifier("add-server-contabo-password")
+            Button(String(l10n: "Connect"), action: connect)
+                .buttonStyle(FleetPrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(!complete)
+                .padding(.top, SetupMetrics.gap / 2)
+                .accessibilityIdentifier("add-server-contabo-connect")
+        }
+        // Not after a front from outside, until the owner's click (`AppFront`): the page then takes no key.
+        .task { if !AppFront.holdsKeys { id = true } }
+    }
+
+    private func label(_ words: String) -> some View {
+        Text(words).font(SetupMetrics.textFont).foregroundStyle(FleetStyle.muted)
+            .frame(width: SetupMetrics.field, alignment: .leading)
+    }
+
+    private func plain(_ example: String, text: Binding<String>, focus: FocusState<Bool>.Binding) -> some View {
+        TextField(text: text, prompt: Text(verbatim: "")) { Text(example) }
+            .fieldPlaceholder(example, shows: text.wrappedValue.isEmpty)
+            .setupField(focus: focus)
+            .onSubmit { if complete { connect() } }
+    }
+
+    private func hidden(_ text: Binding<String>, focus: FocusState<Bool>.Binding) -> some View {
+        SecureField(text: text, prompt: Text(verbatim: "")) { Text(verbatim: "") }
+            .setupField(focus: focus)
+            .onSubmit { if complete { connect() } }
     }
 }
 
@@ -979,6 +1115,10 @@ struct CloudBuilding: View {
 
     private var status: String? {
         switch stage {
+        // Contabo checks an order before it makes the server (the owner's yes of 25 November 2026 to "the build page
+        // says so while it waits").
+        case .making where provider == .contabo:
+            String(l10n: "Making your server at Contabo. It can take from a few minutes to some hours, and Contabo can ask a new account to verify itself first.")
         case .making: provider.map { String(l10n: "Making your server at \($0.name)") } ?? String(l10n: "Making your server")
         case .joining: String(l10n: "Starting your server")
         case .token, .choosing: nil

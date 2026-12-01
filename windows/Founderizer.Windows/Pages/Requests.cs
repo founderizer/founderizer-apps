@@ -130,10 +130,10 @@ internal sealed class AnswerParts
     /// a chat** (owner feature `need_steps`): the next question comes under the pointer as the first click goes on, so a
     /// double click on Yes does not fall on the next question's first option. The rule is Founderizer.Core's
     /// SecondClick: Windows' own double click, by the pointer's presses.</summary>
-    private bool SecondClick() => clicks.Is();
+    internal bool SecondClick() => clicks.Is();
 
     /// <summary>The pointer's press on a control that answers, also when the button takes the press as its own.</summary>
-    private void Watch(UIElement control) =>
+    internal void Watch(UIElement control) =>
         control.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
         {
             var point = e.GetCurrentPoint(null);
@@ -1457,6 +1457,14 @@ internal sealed class RequestStepView : StackPanel
         Children.Add(keyForm);
         Children.Add(parts.Clarify);
     }
+
+    /// <summary>**A control beside the request at hand that its double click can reach** (Undo of his answer's badge):
+    /// its press counts with the answering controls' presses (<see cref="AnswerParts.SecondClick"/>), and
+    /// <see cref="SecondClick"/> says that its click is the second of a double click.</summary>
+    public void WatchPress(UIElement control) => parts.Watch(control);
+
+    /// <summary>The click that comes now on a control of <see cref="WatchPress"/> is the second of a double click.</summary>
+    public bool SecondClick() => parts.SecondClick();
 
     public void Show(RequestStep next, bool sendable)
     {

@@ -328,6 +328,13 @@ Mac, and a device route is all that the PC reaches.
   is built on the PC's first run (28 and 29 November 2026): "Step-by-step guide ↗" under each field of a provider's
   token, the hub's provider's on its page and the manager's own provider's on its page and on the build page
   (`SetupParts.Guide`, `CloudProviders.Guide`), in English, as the PC's words are. Contabo follows the same way.
+- **Contabo in Add server, a provider that bills by the month** (the owner's "Yes, as drawn" of 25 November 2026 to its
+  card, its key page of four values and Connect, the bought rows and the charge line, and the Remove words; built on
+  the Mac on 1 December 2026): **waits** on the PC, as Hostinger does. The Mac's FleetCore holds the calls
+  (`CloudContabo.swift`: the OAuth password grant and `x-request-id` of each request, the price table
+  `ContaboProduct`, the purchase for one month, the setup of a VPS with no system, the wait of up to six hours, a new
+  network key for a server that ran after the key's hour, and the cancel in place of a delete; `ContaboTests`). The
+  PC's twin needs a key page of four fields of its own (`ContaboKeys`), and the same table of prices.
 - **A known hole: the setup of an inactive agent on a key or a model server** (OpenCode, and Grok with a key; the
   owner's rule of 30 November 2026 that every feature works for each runtime): the PC has no such setup, and the agent's
   chat stays. The Mac has it: `AgentSetupFlow.shows` with `modelProvider` (`AgentSetupFlow.swift:54`), and in

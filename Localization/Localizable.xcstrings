@@ -275,6 +275,16 @@
         }
       }
     },
+    "%@ answered with a fault of its own (%@), so it may still set up %@ on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ respondió con un fallo propio (%2$@), así que aún puede configurar %3$@ en tu VPS. Espera unos minutos: si el VPS sigue apareciendo aquí como comprado y sin configurar, elígelo de nuevo."
+          }
+        }
+      }
+    },
     "%@ answers with another host key than this Mac knows. If the server was rebuilt, run ssh-keygen -R %@ on this Mac, then check again." : {
       "localizations" : {
         "es" : {
@@ -531,6 +541,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$@ no respondió a la petición que crea %2$@, así que puede que lo haya creado de todos modos. Mientras esta app esté abierta, busca %3$@ durante una hora y lo borra si aparece. Si la cierras antes, borra el %4$@ %5$@ en %6$@ si está allí."
+          }
+        }
+      }
+    },
+    "%@ did not answer the call that sets up %@, so it may still set it up on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ no respondió a la llamada que configura %2$@, así que aún puede configurarlo en tu VPS. Espera unos minutos: si el VPS sigue apareciendo aquí como comprado y sin configurar, elígelo de nuevo."
           }
         }
       }
@@ -4010,6 +4030,26 @@
         }
       }
     },
+    "API password" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contraseña de la API"
+          }
+        }
+      }
+    },
+    "API user (your login email)" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usuario de la API (tu correo de inicio de sesión)"
+          }
+        }
+      }
+    },
     "About Founderizer" : {
       "localizations" : {
         "es" : {
@@ -6720,6 +6760,16 @@
         }
       }
     },
+    "Client ID" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ID de cliente"
+          }
+        }
+      }
+    },
     "Client id" : {
       "localizations" : {
         "es" : {
@@ -7120,6 +7170,66 @@
         }
       }
     },
+    "Contabo answered with a fault of its own (%@), so it may have bought %@ all the same. Wait some minutes: when %@ shows here, choose it." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contabo respondió con un fallo propio (%1$@), así que puede que haya comprado %2$@ de todos modos. Espera unos minutos: cuando %3$@ aparezca aquí, elígelo."
+          }
+        }
+      }
+    },
+    "Contabo charges the card on your account %@ now and %@ each month after that. To stop it, remove the server in Founderizer: Contabo ends it at the end of its paid month." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contabo cobra a la tarjeta de tu cuenta %1$@ ahora y %2$@ cada mes después. Para pararlo, quita el servidor en Founderizer: Contabo lo termina al final de su mes pagado."
+          }
+        }
+      }
+    },
+    "Contabo charges the card on your account %@ now and each month after that. To stop it, remove the server in Founderizer: Contabo ends it at the end of its paid month." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contabo cobra a la tarjeta de tu cuenta %@ ahora y cada mes después. Para pararlo, quita el servidor en Founderizer: Contabo lo termina al final de su mes pagado."
+          }
+        }
+      }
+    },
+    "Contabo did not accept these values. Copy the Client ID and the Client secret again, check that the API user is the email you sign in to Contabo with, and set the API password again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contabo no aceptó estos valores. Copia de nuevo el ID de cliente y el secreto de cliente, comprueba que el usuario de la API es el correo con el que inicias sesión en Contabo y vuelve a establecer la contraseña de la API."
+          }
+        }
+      }
+    },
+    "Contabo did not answer the call that buys %@, so it may have bought it all the same. Wait some minutes: when %@ shows here, choose it." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contabo no respondió a la llamada que compra %1$@, así que puede que lo haya comprado de todos modos. Espera unos minutos: cuando %2$@ aparezca aquí, elígelo."
+          }
+        }
+      }
+    },
+    "Contabo still takes the payment of an earlier order. When it ends, Contabo makes that server: choose it here when it runs." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Contabo todavía cobra un pedido anterior. Cuando termine, Contabo creará ese servidor: elígelo aquí cuando esté en marcha."
+          }
+        }
+      }
+    },
     "Continue" : {
       "localizations" : {
         "es" : {
@@ -7286,6 +7396,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copiar el informe"
+          }
+        }
+      }
+    },
+    "Copy the four values below" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copia los cuatro valores de abajo"
           }
         }
       }
@@ -9940,6 +10060,16 @@
         }
       }
     },
+    "Germany" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alemania"
+          }
+        }
+      }
+    },
     "Get it at platform.founderizer.com/download." : {
       "localizations" : {
         "es" : {
@@ -10646,26 +10776,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Hillsboro, EE. UU."
-          }
-        }
-      }
-    },
-    "Hostinger answered with a fault of its own (%@), so it may still set up %@ on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again." : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Hostinger respondió con un fallo propio (%1$@), así que aún puede configurar %2$@ en tu VPS. Espera unos minutos: si el VPS sigue apareciendo aquí como comprado y sin configurar, elígelo de nuevo."
-          }
-        }
-      }
-    },
-    "Hostinger did not answer the call that sets up %@, so it may still set it up on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again." : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Hostinger no respondió a la llamada que configura %@, así que aún puede configurarlo en tu VPS. Espera unos minutos: si el VPS sigue apareciendo aquí como comprado y sin configurar, elígelo de nuevo."
           }
         }
       }
@@ -12770,6 +12880,16 @@
         }
       }
     },
+    "Making your server at Contabo. It can take from a few minutes to some hours, and Contabo can ask a new account to verify itself first." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Creando tu servidor en Contabo. Puede tardar desde unos minutos hasta algunas horas, y Contabo puede pedir a una cuenta nueva que se verifique primero."
+          }
+        }
+      }
+    },
     "Manager" : {
       "localizations" : {
         "es" : {
@@ -13020,6 +13140,16 @@
         }
       }
     },
+    "More memory for less" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Más memoria por menos"
+          }
+        }
+      }
+    },
     "More secure" : {
       "localizations" : {
         "es" : {
@@ -13136,6 +13266,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Moviendo un archivo"
+          }
+        }
+      }
+    },
+    "Mumbai, India" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bombay, India"
           }
         }
       }
@@ -15400,6 +15540,16 @@
         }
       }
     },
+    "Open [API](%@) in Contabo's Customer Control Panel" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abre [API](%@) en el Customer Control Panel de Contabo"
+          }
+        }
+      }
+    },
     "Open [API](%@) in DigitalOcean" : {
       "localizations" : {
         "es" : {
@@ -16486,6 +16636,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reproducir la nota de voz"
+          }
+        }
+      }
+    },
+    "Portsmouth, UK" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Portsmouth, Reino Unido"
           }
         }
       }
@@ -18930,6 +19090,16 @@
         }
       }
     },
+    "Seattle, USA" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seattle, EE. UU."
+          }
+        }
+      }
+    },
     "Secrets" : {
       "localizations" : {
         "es" : {
@@ -19750,6 +19920,16 @@
         }
       }
     },
+    "Set an API password" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Establece una contraseña de la API"
+          }
+        }
+      }
+    },
     "Set by %@, %@." : {
       "localizations" : {
         "es" : {
@@ -20430,6 +20610,16 @@
         }
       }
     },
+    "St. Louis, USA" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "San Luis, EE. UU."
+          }
+        }
+      }
+    },
     "Stale" : {
       "localizations" : {
         "es" : {
@@ -20836,6 +21026,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Cambiando…"
+          }
+        }
+      }
+    },
+    "Sydney, Australia" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sídney, Australia"
           }
         }
       }
@@ -25140,6 +25340,16 @@
         }
       }
     },
+    "These are not Contabo's API values. Copy the Client ID, the Client secret, the API user and the API password from API in Contabo's Customer Control Panel." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estos no son los valores de la API de Contabo. Copia el ID de cliente, el secreto de cliente, el usuario de la API y la contraseña de la API desde API en el Customer Control Panel de Contabo."
+          }
+        }
+      }
+    },
     "They" : {
       "localizations" : {
         "es" : {
@@ -25196,6 +25406,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Esta conexión caducó, o otra ocupó su lugar. Vuelve a pulsar Conectar."
+          }
+        }
+      }
+    },
+    "This Contabo API user cannot make servers. Use the account's own API user, or give this user a role that may manage instances and secrets." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este usuario de la API de Contabo no puede crear servidores. Usa el usuario de la API de la propia cuenta, o da a este usuario un rol que pueda gestionar instancias y secretos."
           }
         }
       }
@@ -25496,6 +25716,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Este Mac aún no tiene ningún token de %@. Pega uno primero."
+          }
+        }
+      }
+    },
+    "This Mac holds no Contabo API keys yet. Enter them first." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este Mac aún no tiene las claves de la API de Contabo. Escríbelas primero."
           }
         }
       }
@@ -26826,6 +27056,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Token rechazado"
+          }
+        }
+      }
+    },
+    "Tokyo, Japan" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tokio, Japón"
           }
         }
       }
@@ -29230,6 +29470,16 @@
         }
       }
     },
+    "Your Contabo API keys" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tus claves de la API de Contabo"
+          }
+        }
+      }
+    },
     "Your Discord" : {
       "localizations" : {
         "es" : {
@@ -31353,6 +31603,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "tu Mac"
+          }
+        }
+      }
+    },
+    "your account waits for Contabo's check of it. Answer Contabo's email \"Mandatory verification\", then try again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tu cuenta espera la comprobación de Contabo. Responde al correo \"Mandatory verification\" de Contabo y vuelve a intentarlo."
           }
         }
       }

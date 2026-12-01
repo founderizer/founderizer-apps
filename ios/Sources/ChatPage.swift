@@ -51,6 +51,14 @@ struct ChatPage: View {
     @State private var keyHold: MobileStore.ChatKeyHold?
     /// **The talk with this agent, while its screen is up** (elements 6 and 7; `TalkSession`).
     @State private var talk: TalkSession?
+    /// **A card that folds keeps its top edge where it stands** (`FoldFloor`, FleetCore; the owner, 1 December 2026:
+    /// his press of Done "did not respond at all ... ALL cards need to be super responsive and smooth"): the chat keeps
+    /// its height while the card folds, so the rows over it stay under his finger, until its next move to its end. The
+    /// measures stand where no change draws the chat again (`ChatFoldBox`): a card's height changes in each frame of
+    /// its fold.
+    @State private var foldBox = ChatFoldBox()
+    /// One more when the least height changes outside the chat's drawing: the body reads it again.
+    @State private var foldDraw = 0
 
     private var items: [MobileChatItem] { store.items(for: agent) }
     /// The open requests this agent raised, the oldest first, as the conversation reads.
@@ -110,6 +118,13 @@ struct ChatPage: View {
     }
 
     var body: some View {
+        // The chat's least height in this frame (`foldLeast`), read where it draws: it comes in the frame that a card
+        // begins to fold, and in that frame's layout.
+        let least = foldLeast
+        // The chat's draw count, read here in its own body (a read in ScrollViewReader's closure drew only that closure
+        // again, with the `least` of before): a tick of the box draws the chat, so `least` follows the box's
+        // (`ChatFoldBox.tick`), and every count lays the rows out again (`LeastHeight.draw`).
+        let draw = foldDraw &+ foldBox.tick.count
         ScrollViewReader { proxy in
             ScrollView {
                 // **One plain stack, not a lazy one** (fix round 1): a lazy stack measures the rows it has not drawn
@@ -123,54 +138,83 @@ struct ChatPage: View {
                 // and stands under it, takes no line's place.
                 let lastShown = rows.last { !$0.isAsk }?.id
                 let arrived = store.arrivals[agent] ?? [:]
-                VStack(alignment: .leading, spacing: 10) {
-                    // **A chat that opened with nothing read says so after a second** (fix round 2, item 104): the one
-                    // loading look in its first slot, held half a second once it shows (`MobileStore.settle`). On a
-                    // slow hub the chat stood empty until its read came.
-                    if isBlank && !store.hasRead(chat: agent) && store.readCanCome {
-                        LoadingLine(String(l10n: "Reading…"))
-                    }
-                    ForEach(rows) { row in
-                        switch row {
-                        case .run(let run):
-                            if let stamp = run.stamp { stampLine(stamp) }
-                            // **A reply takes the waiting line's place in one cross-fade** (D-6, fix round 3d): the
-                            // line went, and its place stood empty for three frames before the reply's fade began.
-                            let arrival = Self.arrival(of: run, isLast: row.id == lastShown,
-                                                       arrived: Set(arrived.keys),
-                                                       line: taken?.run == row.id ? taken?.line
-                                                           : lineShowing ? lastLine : nil)
-                            bubbles(run, isNewest: row.id == newest, arrived: arrived, taking: arrival.taking)
-                        case .request(let need, let stamp, let spoken):
-                            // A card raised an hour or a day after the row over it has its own mark.
-                            if let stamp { stampLine(stamp) }
-                            // **The request card in the chat** (D-7): what the agent asks him, answered where it is
-                            // asked, on the text column as the agent's words are (fix round 2, item 78: it stood 2
-                            // points wider at each side). Answered, it is two lines (item 103). **The stack's 10
-                            // points from the message above it, as between two runs** (margins pass, fault 19): 4 more
-                            // made it 14, though it belongs to the message above it.
-                            NeedCard(store: store, need: need,
-                                     answerFiles: items.last { $0.answer_to == need.id }?.attachments ?? [],
-                                     spoken: spoken)
-                        case .ask(let ask):
-                            // What he asked for here, under the reply of its turn: a tap opens its task.
-                            AskLine(store: store, row: ask)
+                // **The rows at their own height, and under them the room of a card that folds** (`LeastHeight`,
+                // `FoldFloor`), over the conversation's end.
+                VStack(alignment: .leading, spacing: 0) {
+                    LeastHeight(least: least, box: foldBox, draw: draw) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            // **A chat that opened with nothing read says so after a second** (fix round 2, item 104):
+                            // the one loading look in its first slot, held half a second once it shows
+                            // (`MobileStore.settle`). On a slow hub the chat stood empty until its read came.
+                            if isBlank && !store.hasRead(chat: agent) && store.readCanCome {
+                                LoadingLine(String(l10n: "Reading…"))
+                            }
+                            ForEach(rows) { row in
+                                switch row {
+                                case .run(let run):
+                                    if let stamp = run.stamp { stampLine(stamp) }
+                                    // **A reply takes the waiting line's place in one cross-fade** (D-6, fix round 3d):
+                                    // the line went, and its place stood empty for three frames before the reply's fade
+                                    // began.
+                                    let arrival = Self.arrival(of: run, isLast: row.id == lastShown,
+                                                               arrived: Set(arrived.keys),
+                                                               line: taken?.run == row.id ? taken?.line
+                                                                   : lineShowing ? lastLine : nil)
+                                    bubbles(run, isNewest: row.id == newest, arrived: arrived, taking: arrival.taking)
+                                case .request(let need, let stamp, let spoken):
+                                    // A card raised an hour or a day after the row over it has its own mark.
+                                    if let stamp { stampLine(stamp) }
+                                    // **The request card in the chat** (D-7): what the agent asks him, answered where
+                                    // it is asked, on the text column as the agent's words are (fix round 2, item 78:
+                                    // it stood 2 points wider at each side). Answered, it is two lines (item 103).
+                                    // **The stack's 10 points from the message above it, as between two runs** (margins
+                                    // pass, fault 19): 4 more made it 14, though it belongs to the message above it.
+                                    // **Measured in the chat's layout** (`CardShrinks`): a card that gets smaller with
+                                    // no fold (Details closed, a line under it that goes) keeps its top too
+                                    CardShrinks(id: need.id, box: foldBox) {
+                                        NeedCard(store: store, need: need,
+                                                 answerFiles: items.last { $0.answer_to == need.id }?.attachments ?? [],
+                                                 spoken: spoken)
+                                            // its top in the chat's content: only a card whose top shows keeps it as it
+                                            // folds or gets smaller
+                                            .onGeometryChange(for: CGFloat.self) {
+                                                $0.frame(in: .named(Self.content)).minY
+                                            } action: { foldBox.tops[need.id] = $0 }
+                                    }
+                                case .ask(let ask):
+                                    // What he asked for here, under the reply of its turn: a tap opens its task.
+                                    AskLine(store: store, row: ask)
+                                }
+                            }
+                            // **What the answer waits for** ("Thinking"), its room kept from the send's first frame
+                            // (fix round 2, item 74), so it comes into it at the receipt and moves nothing; it fades
+                            // in. **It goes in one frame, and a reply that takes its place draws its last words at the
+                            // top of the reply's own place, where the two cross-fade** (`ArrivalFade`; fix round 3d),
+                            // so no frame shows neither.
+                            if let line = waitingLine {
+                                ChatWaitingLine(waiting: line.waiting, agent: agent)
+                                    // Only its opacity moves: its place follows the conversation in the same frame.
+                                    .animation(.easeOut(duration: 0.15)) { $0.opacity(line.shows ? 1 : 0) }
+                                    .accessibilityHidden(!line.shows)
+                                    .transition(.identity)
+                            }
+                        }
+                        // the rows' own height: rows that fill the room of a folded card leave none
+                        // (`FoldFloor.laidOut`)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            foldBox.natural = height
+                            // (not while the room closes: the close goes to these rows' height, and clears at its end)
+                            if !foldBox.closes, foldBox.floor.laidOut(Double(height)) { foldDraw &+= 1 }
                         }
                     }
-                    // **What the answer waits for** ("Thinking"), its room kept from the send's first frame (fix round 2,
-                    // item 74), so it comes into it at the receipt and moves nothing; it fades in. **It goes in one
-                    // frame, and a reply that takes its place draws its last words at the top of the reply's own
-                    // place, where the two cross-fade** (`ArrivalFade`; fix round 3d), so no frame shows neither.
-                    if let line = waitingLine {
-                        ChatWaitingLine(waiting: line.waiting, agent: agent)
-                            // Only its opacity moves: its place follows the conversation in the same frame.
-                            .animation(.easeOut(duration: 0.15)) { $0.opacity(line.shows ? 1 : 0) }
-                            .accessibilityHidden(!line.shows)
-                            .transition(.identity)
-                    }
-                    // The end of the conversation, under the last run's time: the stack's 10 points above it and
-                    // these 2 are the 12 at its foot, so a scroll to it shows the newest message whole.
-                    Color.clear.frame(height: 2).id(Self.end)
+                    // A least height that comes with a fold comes in that frame, also in a transaction that moves
+                    // (a reading that brings a card): risen over 0.25 s, it stood under the rows' height while the card
+                    // folded, and they moved. Only its close moves (`ChatFoldBox.closes`).
+                    .transaction(value: least) { if !foldBox.closes { $0.animation = nil } }
+                    // The end of the conversation, under the last run's time and under the room of a folded card: the
+                    // stack's 10 points above it and its own 2 were the 12 at its foot, so a scroll to it shows the
+                    // newest message whole.
+                    Color.clear.frame(height: 12).id(Self.end)
                 }
                 // **The app's 16-point sides** (margins pass, fault 9): the column was 14, and the agent's words, the
                 // cards and the lines stood 2 points in from it, so his bubbles alone reached 2 points past the edge
@@ -178,10 +222,16 @@ struct ChatPage: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // the content's own space, where the scroll view's geometry counts too: the cards' tops (`FoldFloor`)
+                .coordinateSpace(.named(Self.content))
             }
             // The scroll view that opens with messages stands at their end, whatever its own anchor makes of the
             // composer under it: a scroll that is already there moves nothing.
-            .onAppear { if !isBlank { proxy.scrollTo(Self.end, anchor: .bottom) } }
+            .onAppear {
+                foldBox.onScreen = true
+                foldBox.appeared = ProcessInfo.processInfo.systemUptime
+                if !isBlank { proxy.scrollTo(Self.end, anchor: .bottom) }
+            }
             // **A chat's first messages come into a new scroll view, which opens at its end**: the first frame with
             // messages shows the newest one above the composer, and nothing moves after it. Into the scroll view
             // that stood empty they came at its top and then scrolled through the whole conversation to the newest
@@ -212,7 +262,10 @@ struct ChatPage: View {
                     // its top over 0.5 s. A still scroll to the end in the fling's first frame stops it there.
                     Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
                 } else if phase == .idle && oldPhase != .animating {
-                    let atEnd = Self.toEnd(context.geometry) < 100
+                    // the room of a folded card is no row under the view (`FoldFloor`): a chat at its last row is at
+                    // its end
+                    let atEnd = Self.toEnd(context.geometry)
+                        - CGFloat(foldBox.floor.room(natural: Double(foldBox.natural))) < 100
                     if repinned {
                         // Back at its end with the keyboard: it stays there until his next drag.
                     } else if endAtDrag {
@@ -246,17 +299,41 @@ struct ChatPage: View {
                     repinned = true
                     // At the animation's end a still scroll to the end stops what is left of the drag's own motion: it went
                     // on and took the chat 350 points away from its end over 0.75 s after the keyboard had gone.
+                    // The room of a folded card closes in the same motion (`FoldFloor`).
+                    closeFoldRoom(motion: true, own: true)
                     withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(Self.end, anchor: .bottom) } completion: {
                         Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
                     }
                     return
                 }
                 guard followsLatest, old != new else { return }
+                // **The keyboard, the composer or a bar moved the chat's end: the room of a folded card closes with
+                // that move, in the chat's 0.25 s** (`FoldFloor`): kept, it stood over the keyboard and pushed the
+                // newest rows out of the view; gone in one frame, every row dropped by it. A change of the content
+                // alone is no such move: the room's own close changes it in each frame.
+                if old.visible != new.visible || old.top != new.top || old.bottom != new.bottom {
+                    closeFoldRoom(motion: true, own: true)
+                }
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
+            }
+            // **The room of a folded card that stands wholly under the view goes at once** (`FoldFloor`): he reads
+            // above it, and nothing that shows moves then.
+            .onScrollGeometryChange(for: FoldWindow.self) { geometry in
+                FoldWindow(top: geometry.visibleRect.minY + geometry.contentInsets.top,
+                           bottom: geometry.visibleRect.maxY - geometry.contentInsets.bottom,
+                           content: geometry.contentSize.height)
+            } action: { _, now in
+                foldBox.window = now
+                let room = foldBox.floor.room(natural: Double(foldBox.natural))
+                if room > 0, !followsLatest, Double(now.content - now.bottom) >= room - 0.5 {
+                    Self.still { clearFoldRoom() }
+                }
             }
             .onChange(of: items.last?.id) { old, id in
                 // Only a new message in a chat that is already drawn moves the view, and only while he is at the end.
                 guard old != nil, id != nil, followsLatest else { return }
+                // the room of a folded card closes in the chat's 0.25 s, the newest row on the composer at its end
+                closeFoldRoom(motion: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
             }
             .onChange(of: waiting?.requestID) { _, id in
@@ -265,6 +342,8 @@ struct ChatPage: View {
                 // scroll.
                 guard id != nil else { return }
                 followsLatest = true
+                // the room of a folded card goes at once: his message stands on the composer in that frame
+                closeFoldRoom(motion: false, own: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
             }
             // **The chat follows the answer that he writes to a request**: his words stand at its end, also when he
@@ -272,7 +351,23 @@ struct ChatPage: View {
             .onChange(of: waitingAnswers.last?.requestID) { _, id in
                 guard id != nil else { return }
                 followsLatest = true
+                closeFoldRoom(motion: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
+            }
+            // **The last answer of this chat that waited with Undo leaves its wait** (`FoldFloor.answersEnd`): when it
+            // went out, its card still folded, that is the chat's move to its end, and the room closes; Undo opens its
+            // card into the room, and nothing closes.
+            .onChange(of: heldHere) { before, now in
+                guard now.isEmpty, !before.isEmpty, followsLatest else { return }
+                let went = before.contains { id in requests.first { $0.id == id }.map(standsFolded) ?? false }
+                guard foldBox.floor.answersEnd(went: went) else { return }
+                closeFoldRoom(motion: true)
+                Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
+            }
+            // a new scroll view (`id(isBlank)`) has no room of a card of the one before, and its cards start again
+            .onChange(of: isBlank) { _, _ in
+                foldBox.heights.reset()
+                Self.still { clearFoldRoom() }
             }
             // The line as it shows. The frame that a reply comes in still holds the line before it, so the reply takes
             // that line's place; once the line has gone, the run that took it keeps its words to its cross-fade's end.
@@ -308,7 +403,13 @@ struct ChatPage: View {
             await store.refresh()
         }
         // What came while the chat was open draws at once the next time (item 75).
-        .onDisappear { store.settleArrivals(of: agent) }
+        .onDisappear {
+            store.settleArrivals(of: agent)
+            // a chat that comes on screen again has no room of a card that folded before, and its looks only prime
+            // while it is off screen
+            resetFoldRoom()
+            foldBox.onScreen = false
+        }
         .refreshable { await store.refresh() }
         .navigationTitle(agentName(agent))
         .navigationBarTitleDisplayMode(.inline)
@@ -517,6 +618,110 @@ struct ChatPage: View {
     /// Nothing of the conversation is drawn yet: no message, no request of the agent's and none of his on its way, a
     /// message or an answer that he wrote.
     private var isBlank: Bool { items.isEmpty && waiting == nil && needs.isEmpty && waitingAnswers.isEmpty }
+
+    // MARK: A card that folds keeps its place
+
+    /// The name of the chat's content space, where the cards' tops and the scroll view's geometry count (`FoldFloor`).
+    private static let content = "chat-content"
+
+    /// **The chat's least height in this frame** (`FoldFloor`): its look at its cards, as each card stands by its own
+    /// rule (`NeedCard`: folded once answered, and from his press while his answer waits with Undo or goes), read where
+    /// the chat draws. So the least height comes in the frame that a card begins to fold, before its first smaller
+    /// frame: a room that came at a measure of the card came a frame late, and the rows over it moved by that frame's
+    /// step.
+    private var foldLeast: CGFloat {
+        let _ = foldDraw
+        var open = Set<Int>(), folded = Set<Int>()
+        for need in requests {
+            if standsFolded(need) { folded.insert(need.id) } else { open.insert(need.id) }
+        }
+        let box = foldBox
+        // While the chat is off screen (a page over it), its cards' looks only prime: a card answered elsewhere then
+        // folds with tops and a view of before, and left a room for his return.
+        guard box.onScreen else {
+            box.floor.reset()
+            box.floor.look(open: open, folded: folded, natural: Double(box.natural)) { _ in false }
+            return 0
+        }
+        // **A card that he presses while the room closes keeps the height that shows** (both reviews of 1 December
+        // 2026): the close stops where it stands, and does not clear the room at its end. That height is the close's
+        // own at this moment, on its curve (`ChatFoldBox.closingHeight`).
+        let shown = box.closes ? max(box.natural, box.closingHeight()) : box.natural
+        let folds = box.floor.folds
+        box.floor.look(open: open, folded: folded, natural: Double(shown)) { box.topInView($0) }
+        if box.floor.folds != folds, box.closes {
+            box.closes = false
+            box.closeRun &+= 1
+        }
+        return CGFloat(box.floor.least)
+    }
+
+    /// The card of `need` stands folded by its own rule (`NeedCard`): answered, or from his press while his answer
+    /// waits with Undo, waits for the hub, or goes.
+    private func standsFolded(_ need: OwnerNeed) -> Bool {
+        !need.isOpen || NeedCard.going(need, store: store, given: store.givenAnswer(to: need.id)) != nil
+    }
+
+    /// The requests of this chat whose answer waits its 5 seconds with Undo now (`MobileStore.heldAnswer`).
+    private var heldHere: Set<Int> { Set(requests.lazy.filter { store.heldAnswer(to: $0.id) != nil }.map(\.id)) }
+
+    /// **The room of a folded card closes at the chat's next move to its end** (`FoldFloor`): in the 0.25 s of the
+    /// chat's own motions (`motion`), as the rows go down to the composer, or at once (his own message, which stands on
+    /// the composer in its first frame; Reduce Motion). **While an answer of his to this chat waits with Undo, a move
+    /// that the chat makes by itself leaves the room** (`FoldFloor.moved`; the Mac's rule): its close then moved the
+    /// card that he had just pressed, and its Undo, from under his finger; the end of that wait closes it. His own
+    /// moves (`own`: his message, the keyboard, a bar) close it all the same. A fold during the close stops it
+    /// (`foldLeast`).
+    private func closeFoldRoom(motion: Bool, own: Bool = false) {
+        guard own ? foldBox.floor.least > 0 : foldBox.floor.moved(answerWaits: !heldHere.isEmpty) else { return }
+        // a close that runs goes on to its end (the second reading of 1 December 2026): a second one found no room and
+        // cleared it at once, and every row dropped by what the first had not closed yet. His own message stops it and
+        // stands on the composer in its first frame.
+        if foldBox.closes {
+            guard !motion else { return }
+            foldBox.closes = false
+            foldBox.closeRun &+= 1
+        }
+        let natural = Double(foldBox.natural)
+        guard motion, !reduceMotion, foldBox.floor.room(natural: natural) > 0 else {
+            Self.still { clearFoldRoom() }
+            return
+        }
+        foldBox.closeFrom = foldBox.floor.least
+        foldBox.closeStart = .now
+        foldBox.floor.closing(to: natural)
+        foldBox.closes = true
+        foldBox.closeRun &+= 1
+        let run = foldBox.closeRun
+        withAnimation(.easeOut(duration: 0.25)) { foldDraw &+= 1 } completion: {
+            // the rows' own height, reached: no least height is left, unless a fold stopped this close
+            guard foldBox.closeRun == run else { return }
+            foldBox.closes = false
+            Self.still { clearFoldRoom() }
+        }
+    }
+
+    /// The room of a folded card goes in the transaction of the caller, and the chat draws its end again.
+    private func clearFoldRoom() {
+        if foldBox.floor.clear() { foldDraw &+= 1 }
+    }
+
+    /// A new view of the chat: no room, no close, and its cards' next look counts from that view's cards.
+    private func resetFoldRoom() {
+        let had = foldBox.floor.least > 0
+        foldBox.floor.reset()
+        foldBox.shrank = []
+        foldBox.closes = false
+        foldBox.closeRun &+= 1
+        if had { Self.still { foldDraw &+= 1 } }
+    }
+
+    /// The part of the chat's content that shows between its bars, and the content's height, in the content's space.
+    struct FoldWindow: Equatable {
+        let top: CGFloat
+        let bottom: CGFloat
+        let content: CGFloat
+    }
 
     // MARK: The runs
 
@@ -924,7 +1129,7 @@ struct ChatPage: View {
     }
 
     /// The room at the left of his bubble.
-    private static let bubbleRoom: CGFloat = 75
+    static let bubbleRoom: CGFloat = 75
 
     /// The time the newest run says quietly under itself. Where he wrote his own message is the chat app's mark on
     /// its bubble, and nothing for his own apps; "Sent first" under a report that answers nothing went with D-2.
@@ -1534,5 +1739,159 @@ private struct AskLine: View {
         .accessibilityLabel([row.title, words].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("chat-ask-\(row.id)")
+    }
+}
+
+/// **The measures of the chat's folding cards** (`FoldFloor`), in a box that SwiftUI does not observe: a change draws
+/// nothing, and the chat reads it where it draws (`ChatPage.foldDraw`). A card's top and the chat's rows change their
+/// measures in each frame of a fold and of a scroll.
+@MainActor final class ChatFoldBox {
+    var floor = FoldFloor()
+    /// The chat's rows at their own height in their last layout, with no least height.
+    var natural: CGFloat = 0
+    /// Each card's top in the chat's content, in its last layout.
+    var tops: [Int: CGFloat] = [:]
+    /// The part of the content that shows between the bars, at the last scroll.
+    var window: ChatPage.FoldWindow?
+    /// The chat is on screen (`onAppear`, `onDisappear`).
+    var onScreen = false
+    /// The room closes in a motion now: the one change of the least height that moves.
+    var closes = false
+    /// The least height and the moment at the start of that close (`ChatPage.closeFoldRoom`).
+    var closeFrom: Double = 0
+    var closeStart = Date.distantPast
+    /// One more for each close, and when a fold stops one: the close's end clears the room only while it is the last.
+    var closeRun = 0
+
+    /// The rows' height that the close of the room shows now: on the close's own curve (the chat's 0.25 s, easing
+    /// out), from its start to its end, the least height. A measure of the drawn content came a frame late, and a close
+    /// moves 20 to 40 points in its first frames.
+    func closingHeight() -> CGFloat {
+        let done = UnitCurve.easeOut.value(at: min(1, max(0, Date.now.timeIntervalSince(closeStart) / 0.25)))
+        return CGFloat(closeFrom + (self.floor.least - closeFrom) * done)
+    }
+
+    /// The card's top stands in the part that shows, under the title's bar and over the composer: a top under a bar is
+    /// out of the view, and a folded card kept there stood hidden under it.
+    func topInView(_ id: Int) -> Bool {
+        guard let top = tops[id], let window else { return false }
+        return top >= window.top && top < window.bottom
+    }
+
+    /// Each card's own height in the chat's layouts (`CardShrinks`). **Kept while a page stands over the chat**: SwiftUI
+    /// measures again only a card that changed, so records that went at `onDisappear` missed the next shrink of every
+    /// card, however long after he came back.
+    var heights = CardHeights()
+    /// The cards that got smaller in the layout that runs now, until the chat's own measure in it (`LeastHeight`).
+    var shrank: Set<Int> = []
+    /// When the chat came on screen (`onAppear`; seconds of the system's uptime): a card that changed while a page stood
+    /// over it settles in the chat's first layouts after (`CardHeights.settles`), and keeps nothing.
+    var appeared: Double = 0
+    /// **One more when the chat's layout changed the least height** (`settleShrinks`): the chat's body draws again, so the
+    /// drawn `least` follows the box's. With the drawn one of before, a close of the room started from it and closed in
+    /// one frame.
+    let tick = FoldTick()
+
+    /// The card `id` measured `height` in the layout that runs now, at the chat's one width (`LeastHeight`; a measure
+    /// with no height proposed: the others are a container's questions, not the card that shows).
+    func measured(_ id: Int, proposal: ProposedViewSize, height: CGFloat) {
+        guard proposal.height == nil, let width = proposal.width, width.isFinite, width > 0 else { return }
+        if heights.measured(id, width: Double(width), height: Double(height), at: ProcessInfo.processInfo.systemUptime) {
+            shrank.insert(id)
+        }
+    }
+
+    /// **The cards that got smaller in this layout keep the chat's height in it** (`FoldFloor.shrinks`): the height that
+    /// showed is the rows' own in their last layout, or, while the room closes, the close's drawn height in this frame
+    /// of its motion (`drawn`), and a card whose top shows stops that close there, as a fold does. A card whose top is
+    /// out of the view lets the room go, and the close with it. Off screen, and in the first moment after the chat came
+    /// back, nothing is kept.
+    func settleShrinks(drawn: CGFloat) {
+        guard !shrank.isEmpty else { return }
+        let cards = shrank
+        shrank = []
+        guard onScreen, ProcessInfo.processInfo.systemUptime - appeared >= CardHeights.settles else { return }
+        let inView = cards.allSatisfy(topInView)
+        let shown = closes ? max(natural, drawn) : natural
+        let before = floor.least
+        floor.shrinks(topInView: inView, shown: Double(shown))
+        let stopped = closes
+        if closes {
+            closes = false
+            closeRun &+= 1
+        }
+        guard floor.least != before || stopped else { return }
+        // the body after this layout (no state changes in a layout)
+        let tick = tick
+        Task { @MainActor in tick.count &+= 1 }
+    }
+}
+
+/// **The chat's body draws again after its own layout changed the least height** (`ChatFoldBox.settleShrinks`): read
+/// where the chat draws, so a change of it draws the chat again.
+@MainActor @Observable final class FoldTick {
+    var count = 0
+}
+
+/// **A card of the chat at its own height, measured in the chat's layout** (`ChatFoldBox.measured`; the owner, 1
+/// December 2026: "ALL cards need to be super responsive and smooth"): a card that gets smaller with no fold — Details
+/// closed, the field of Needs clarification back to its link, a line under the card that goes, a line that he deletes in
+/// its box — is known in the layout that draws it, before the chat's own height is set there (`LeastHeight`). The chat
+/// at its end pulled every row over the card down by that height in the frame of his tap (measured in the simulator
+/// with the sample fleet: about 30 points for Details, 21 for "Not sent" with Discard). It places the card as it is.
+private struct CardShrinks: Layout {
+    let id: Int
+    let box: ChatFoldBox
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let card = subviews.first else { return .zero }
+        let size = card.sizeThatFits(proposal)
+        // SwiftUI lays out on the main thread
+        MainActor.assumeIsolated { box.measured(id, proposal: proposal, height: size.height) }
+        return size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
+    }
+}
+
+/// **The chat's rows at their own height, with a room under them up to `least`** (`FoldFloor`): drawn in the same
+/// layout as the rows, so a card that folds in a frame leaves the chat's height as it was in that frame, and nothing
+/// over the card moves. It animates, so the room closes over the frames of a motion as a card's fold does (`Fold`).
+/// **A card that got smaller in this layout keeps the chat's height in it** (`CardShrinks`, `settleShrinks`): the least
+/// height is the box's, read after the rows' measure; the drawn `least` counts only while the room closes, whose motion
+/// it carries. **The rows at the width that the chat offers**, measured and placed: placed at its own width, one row
+/// wider than the column widened every row (his bubble measured on one line made the chat 411.7 points wide where 370
+/// were offered, ae7a43830), and the cards were measured at both widths in turn.
+private struct LeastHeight: Layout {
+    var least: CGFloat
+    let box: ChatFoldBox
+    /// The chat's draw count (`foldDraw` and the box's tick): one more lays the rows out again, so a room that the box
+    /// cleared leaves the drawing too. With the same `least` as before, SwiftUI kept its last layout, and the room stood.
+    let draw: Int
+    var animatableData: CGFloat {
+        get { least }
+        set { least = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let rows = subviews.first else { return .zero }
+        let size = rows.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        // SwiftUI lays out on the main thread
+        let held = MainActor.assumeIsolated { () -> CGFloat in
+            box.settleShrinks(drawn: least)
+            let floor = CGFloat(box.floor.least)
+            return box.closes ? max(least, floor) : floor
+        }
+        let width = proposal.width.map { min(size.width, $0) } ?? size.width
+        return CGSize(width: width, height: max(size.height, held))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
+                              proposal: ProposedViewSize(width: proposal.width ?? bounds.width, height: nil))
+        // a card measured while the rows are placed, after this layout's own measure, keeps nothing in a later layout
+        MainActor.assumeIsolated { box.shrank = [] }
     }
 }

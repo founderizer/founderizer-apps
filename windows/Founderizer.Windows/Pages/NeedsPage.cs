@@ -53,6 +53,8 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
     private bool reduceMotion;
     private long? chosen;
     private ValueList<long>? order;
+    /// <summary>The request at hand in the last drawing, null for none.</summary>
+    private long? shownAtHand;
 
     public NeedsPage(PageServices services, long? chosen)
     {
@@ -77,8 +79,11 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         lanes.Children.Add(lane);
         // at the top of its column, so that its height is its own and not the column's, which a scroll gives to what
         // stretches in it: the badge of his held answer stands 20 under its end (PlaceBadge; lane run 1 of U5a put the
-        // badge at the column's foot)
-        step = new RequestStepView(this) { Margin = new Thickness(0, 66, 0, 24), VerticalAlignment = VerticalAlignment.Top };
+        // badge at the column's foot). **56 under it, as the Mac's stage** (NeedsBoard: padding 56 under NeedStep): a long
+        // request at its end stood 24 over the column's foot, and the badge that his answer brings stands 24 to 52 over
+        // it (PlaceBadge), so a double click on its last row put the second click on the badge, whose Undo took his
+        // answer back.
+        step = new RequestStepView(this) { Margin = new Thickness(0, 66, 0, 56), VerticalAlignment = VerticalAlignment.Top };
         var mark = Icons.Of(Icons.CheckCircle, Look.Text, 22);
         mark.HorizontalAlignment = HorizontalAlignment.Center;
         emptyWords.HorizontalAlignment = HorizontalAlignment.Center;
@@ -96,7 +101,12 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         SetColumn(stage, 1);
         lanes.Children.Add(stage);
         badge.RenderTransform = badgeTop;
-        badge.Undone += b => Undo(b.Need);
+        // **The second click of a double click on an answer does not press the badge's Undo** (the review of 1 December
+        // 2026): the next request comes to hand at once, and the badge 20 under its end can stand under his pointer,
+        // where the second click took his answer back. The rule is the answering controls' (SecondClick), on the same
+        // presses, so a quick click of Undo after another press elsewhere goes.
+        step.WatchPress(badge.UndoButton);
+        badge.Undone += b => { if (!step.SecondClick()) Undo(b.Need); };
         SetColumn(badge, 1);
         lanes.Children.Add(badge);
         step.SizeChanged += (_, _) => PlaceBadge(animate: true);
@@ -131,8 +141,14 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
             step.Show(hand with { Options = reads.Mark(hand.Options) },
                       AnswerBoxModel.CanSend(next, at, hand.Answer.Draft, hand.Answer.Files.Count,
                                             held: hand.Answer.KeyHold is not null, wordsOnly: hand.Answer.WordsOnly));
+            // **A request that comes to hand stands at its top** (the Mac's stage: a new scroll view for each request at
+            // hand): the stage kept the place of the request before it, so after his answer at the foot of a long
+            // request the next one came at that place, its question over the view and its lower rows under his
+            // pointer. A drawing of the same request keeps his place in it.
+            if (hand.Id != shownAtHand) stage.ChangeView(null, 0, null, true);
         }
         else step.Visibility = Visibility.Collapsed;
+        shownAtHand = model.AtHand?.Id;
         emptyWords.Text = model.EmptyWords;
         empty.Visibility = model.AtHand is null && model.Empty ? Visibility.Visible : Visibility.Collapsed;
         bool came = !badge.Shows && model.Badge is not null;

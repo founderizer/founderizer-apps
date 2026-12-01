@@ -423,6 +423,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
         Add("who", RowKind.Who, model.Who);
         foreach (var (key, words) in new[] { ("stalled", model.StalledReason), ("limit", model.LimitWords), ("missing", model.MissingWords) })
             if (words is not null) Add(key, RowKind.Who, new AlertLine(words));
+        thread.ReduceMotion = reduceMotion;
         thread.Show(rows, opening: !loaded || childChanged);
         loaded = true;
         lastReduceMotion = reduceMotion;

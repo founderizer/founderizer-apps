@@ -453,7 +453,7 @@ public enum GuideRules {
             case (let name?, true):
                 guard isNamed(name, by: state.typed) else { throw GuideRefusal(notNamed(name)) }
                 guard let known = CloudProvider.allCases.first(where: { [$0.rawValue, $0.name.lowercased()].contains(name.lowercased()) }) else {
-                    throw GuideRefusal("The app lists servers at Hetzner, DigitalOcean, Vultr and Akamai. For another provider, ask the owner for each server's address.")
+                    throw GuideRefusal("The app lists servers at Hetzner, DigitalOcean, Vultr, Akamai, Contabo and Hostinger. For another provider, ask the owner for each server's address.")
                 }
                 guard facts.tokens.contains(known) else {
                     throw GuideRefusal("This Mac holds no token of \(known.name). Ask the owner for each server's address, or show the app's page for the token.")

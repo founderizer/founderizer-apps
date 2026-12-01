@@ -356,7 +356,8 @@ struct AddServerView: View {
                 : cloud.stage == .choosing || cloud.tokenTaken
                     ? placing.map { String(l10n: "\($0.agent.agentLabel)'s server at \(provider.name)") }
                     ?? String(l10n: "A server at \(provider.name)")
-                : String(l10n: "Your \(provider.name) token")
+                // Contabo's API takes four values, never one token (the mock-up of 25 November 2026).
+                : provider == .contabo ? String(l10n: "Your Contabo API keys") : String(l10n: "Your \(provider.name) token")
         case .vps:
             switch vps.phase {
             case .address: String(l10n: "Your VPS")
@@ -760,11 +761,15 @@ struct AddServerView: View {
         } else if !cloud.tokenTaken {
             // A token that the provider took is never asked for again on this page (`FleetCloudModel.tokenTaken`).
             SetupSteps.token(provider)
-            PasteField(placeholder: String(l10n: "Paste it here"), text: $cloud.tokenText,
-                       accepts: { $0.count >= 20 && !$0.contains(" ") }) {
-                cloud.sendToken(provider, use: .agent)
+            if provider == .contabo {
+                ContaboKeyFields(fields: $cloud.contabo) { cloud.sendContaboKeys(use: .agent) }
+            } else {
+                PasteField(placeholder: String(l10n: "Paste it here"), text: $cloud.tokenText,
+                           accepts: { $0.count >= 20 && !$0.contains(" ") }) {
+                    cloud.sendToken(provider, use: .agent)
+                }
+                .accessibilityIdentifier("add-server-cloud-token")
             }
-            .accessibilityIdentifier("add-server-cloud-token")
             GuideLink(provider: provider)
         }
         // While the list shows, its own press carries the line (`CloudChoice`).

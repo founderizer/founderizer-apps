@@ -250,6 +250,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         composer.Tint(tint.Fill, tint.Ink);
         if (!loaded) composer.Load(model.Composer.Draft);
 
+        thread.ReduceMotion = reduceMotion;
         thread.Show(Rows(model, next, at), opening: !loaded);
         loaded = true;
     }

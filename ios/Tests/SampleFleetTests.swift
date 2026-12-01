@@ -1731,6 +1731,84 @@ extension SampleFleetTests {
             try await Task.sleep(for: .milliseconds(500))
             #expect(window.labels.contains(play), "the bubble has no play line")
             #expect(store.pending?.notSentLine == "Not sent: This is a sample.")
+            // **The play line takes only what it needs** (`WordsOverSound`): the bubble of short words with their voice
+            // note stands at the right, as wide as its words or its play line (its words about 100 points in from the
+            // room's left edge); a play line at the given width filled every voice bubble's whole room, its words at
+            // that edge
+            let words = try #require(window.labelled.first { $0.words == "Ship it on Tuesday." }, "no words drawn")
+            #expect(words.frame.minX > 16 + ChatPage.bubbleRoom + 14 + 40,
+                    "the voice bubble fills its room: \(words.frame)")
+        }
+    }
+
+    /// **His message wraps in his bubble, and the chat stands within the screen** (`WordsOverSound`, the bubble's words
+    /// and play line). The bug that this stops: his words with no voice note were measured on one line, as wide as
+    /// they were long, so one message of his longer than a line made the whole chat wider than the phone, and its line
+    /// over the page, its cards, the replies and the composer stood cut at both edges (the sample fleet's Fleet Manager
+    /// chat, 1 December 2026, from the voice notes of 25 November).
+    @MainActor @Test("a chat with a message of his longer than a line stands within the screen",
+                     .timeLimit(.minutes(1)))
+    func hisLongMessageStandsWithinTheScreen() async throws {
+        try await Self.withoutHub {
+            let store = MobileStore()
+            store.startSample()
+            defer { store.leaveSample() }
+            store.chatRoute = [.chat("manager")]
+            await store.refresh()
+            let his = try #require(store.items(for: "manager").last { $0.kind == .message && !$0.text.isEmpty })
+            // his words on one line are wider than his bubble's room in the window: the window less the column's
+            // 16-point sides, the room at his bubble's left and the bubble's 14-point sides (`ChatPage.bubble`)
+            let room = 402 - 32 - ChatPage.bubbleRoom - 28
+            let line = (his.text as NSString).size(withAttributes: [.font: UIFont.preferredFont(forTextStyle: .body)])
+            try #require(line.width > room, "his message in the sample fits on one line: this check needs a longer one")
+            let window = CardWindow(ChatPage(store: store, agent: "manager"))
+            defer { window.close() }
+            try await Self.until { window.labelled.contains { $0.words.contains(his.text) } }
+            let shown = window.labelled
+            // his words wrap in the room of his bubble: the narrowest element that holds them is his words' own
+            let holding = shown.filter { $0.words.contains(his.text) }
+            let words = try #require(holding.min { $0.frame.width < $1.frame.width }, "his message is not drawn")
+            #expect(words.frame.width <= room + 0.5, "his words stand on one line: \(words.frame)")
+            // and nothing of the chat stands past the screen's edges (the sample's chat has no code or table, whose
+            // strip scrolls sideways)
+            let width = window.window.bounds.width
+            let past = shown.filter { $0.frame.minX < -0.5 || $0.frame.maxX > width + 0.5 }
+            #expect(past.isEmpty, "past the screen's edges: \(past.map { "\($0.words) \($0.frame)" })")
+        }
+    }
+}
+
+extension SampleFleetTests {
+    /// **A voice note's play line is never wider than the room that it is given** (`WordsOverSound`): where its own
+    /// width is more, it takes the room, and its time stands smaller. The bug that this stops: a play line measured
+    /// only at its own width, wider than a narrow bubble at a large text size, made the whole chat wider than the
+    /// screen, as his words on one line did (1 December 2026).
+    @MainActor @Test("a voice note's play line takes no more than its bubble's room", .timeLimit(.minutes(1)))
+    func aPlayLineTakesNoMoreThanItsRoom() async throws {
+        try await Self.withoutHub {
+            let sound = MessageAttachment(id: 4, name: VoiceNote.name, mime: VoiceNote.mime, size: 4_000,
+                                          sha256: String(repeating: "a", count: 64), created: 1_800_000_000)
+            let bubble = UIHostingController(rootView: VoiceBubbleWords(text: "", sound: sound, store: MobileStore()))
+            let any = CGFloat.greatestFiniteMagnitude
+            let own = bubble.sizeThatFits(in: CGSize(width: any, height: any)).width
+            let room = own - 8
+            #expect(bubble.sizeThatFits(in: CGSize(width: room, height: any)).width <= room + 0.5)
+        }
+    }
+
+    /// **A picture's tile is never wider than the room that it is given** (`ShrinkToRoom`): under his bubble's room on
+    /// a 320-point screen (an iPhone mini with Display Zoom) it is as wide as that room, in its own shape. The bug that
+    /// this stops: the tile's fixed 240 points made the whole chat wider than the screen there (the readers of 1
+    /// December 2026).
+    @MainActor @Test("a picture's tile is never wider than the room that it is given", .timeLimit(.minutes(1)))
+    func aPictureTileFitsItsRoom() async throws {
+        try await Self.withoutHub {
+            let picture = MessageAttachment(id: 3, name: "photo.png", mime: "image/png", size: 4_000,
+                                            sha256: String(repeating: "b", count: 64), created: 1_800_000_000)
+            let gallery = UIHostingController(rootView: AttachmentGallery(store: MobileStore(), files: [picture]))
+            let room = 320 - 32 - ChatPage.bubbleRoom
+            let size = gallery.sizeThatFits(in: CGSize(width: room, height: .greatestFiniteMagnitude))
+            #expect(size.width <= room + 0.5 && abs(size.height - room * 150 / 240) < 1, "the tile is \(size)")
         }
     }
 }
@@ -2395,6 +2473,14 @@ private final class PictureHub: LoopbackHub, @unchecked Sendable {
 
     /// The words of every element under the window that has some, as VoiceOver reads them.
     var labels: [String] { elements.compactMap { $0.accessibilityLabel }.filter { !$0.isEmpty } }
+
+    /// Every element under the window that has words, with where it stands, as VoiceOver finds it.
+    var labelled: [(words: String, frame: CGRect)] {
+        elements.compactMap { element in
+            guard let words = element.accessibilityLabel, !words.isEmpty else { return nil }
+            return (words, element.accessibilityFrame)
+        }
+    }
 
     /// Where the part with this identifier stands, as VoiceOver finds it.
     func frame(of id: String) -> CGRect? { parts[id]?.accessibilityFrame }

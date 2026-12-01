@@ -447,6 +447,14 @@ extension CloudOffer {
     /// provider that bills by the hour and for a server that the account bought already.
     public var chargeLine: String? {
         guard provider.billsMonthly, !paid else { return nil }
+        // Contabo's own words, as drawn: it cancels the contract to the end of the month, and a product's setup fee of
+        // the one-month term is in what the first month costs.
+        if provider == .contabo {
+            guard let firstPrice else {
+                return String(l10n: "Contabo charges the card on your account \(amount) now and each month after that. To stop it, remove the server in Founderizer: Contabo ends it at the end of its paid month.")
+            }
+            return String(l10n: "Contabo charges the card on your account \(Self.money(firstPrice, currency)) now and \(amount) each month after that. To stop it, remove the server in Founderizer: Contabo ends it at the end of its paid month.")
+        }
         let now = Self.money(firstPrice ?? monthlyPrice, currency)
         return String(l10n: "\(provider.name) charges the card on your account \(now) now and \(amount) each month after that. To stop it, remove the server in Founderizer: it then runs until its paid month ends.")
     }

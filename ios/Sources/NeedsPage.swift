@@ -41,58 +41,129 @@ struct NeedsPage: View {
     /// The column of a task's mark, as on a task's row: it grows with the mark.
     @ScaledMetric(relativeTo: .title3) private var markWidth: CGFloat = 22
     @Environment(\.dynamicTypeSize) private var typeSize
+    /// **An item that folds keeps the rows over it where they stand** (`FoldFloor`, FleetCore; the owner, 1 December
+    /// 2026: his press of Done "did not respond at all ... ALL cards need to be super responsive and smooth"): the page
+    /// keeps its height while the item's card folds at his press and while the item folds away, so the rows over it
+    /// stay under his finger. The measures stand where no change draws the page again (`NeedsFoldBox`): an item's
+    /// height changes in each frame of its fold.
+    @State private var foldBox = NeedsFoldBox()
+    /// One more when the least height changes outside the page's drawing: the body reads it again.
+    @State private var foldDraw = 0
 
     var body: some View {
+        let going = goingAnswers
+        let openIDs = Set(store.openNeeds.map(\.id))
+        let drawn = Self.drawn(shown ?? store.openNeeds, open: store.openNeeds)
+        // The page's least height in this frame (`foldLeast`), read where it draws: it comes in the frame that an item
+        // begins to fold, and in that frame's layout.
+        let floor = foldLeast(drawn, going: going, open: openIDs)
+        ScrollViewReader { proxy in
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if store.readsTheHub {
-                    LoadingLine(String(l10n: "Reading the hub…"))
-                        .padding(.horizontal, 16).padding(.vertical, 12)
-                }
-                let going = goingAnswers
-                let openIDs = Set(store.openNeeds.map(\.id))
-                ForEach(Self.drawn(shown ?? store.openNeeds, open: store.openNeeds)) { need in
-                    let folds = folding.contains(need.id)
-                    let answer = Self.kept(given[need.id], of: need.id, going: going, open: openIDs)
-                    // **An answered item folds away** (items 76 and 95): its height goes to nothing over 250 ms, easing
-                    // out, its content clipped to what is left of it and fading, and the items under it rise into the
-                    // room it frees, never over it.
-                    Fold(shown: folds ? 0 : 1) {
-                        NeedCard(store: store, need: need, header: true, given: answer)
-                            .padding(.bottom, NeedCard.gap)
+            // **The rows at their own height, and under them the room of an item that folds** (`FloorHeight`,
+            // `FoldFloor`), at the page's end.
+            FloorHeight(least: CGFloat(floor.least), kept: CGFloat(floor.kept)) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if store.readsTheHub {
+                        LoadingLine(String(l10n: "Reading the hub…"))
+                            .padding(.horizontal, 16).padding(.vertical, 12)
                     }
-                    .clipped()
-                    .opacity(folds ? 0 : 1)
-                    .allowsHitTesting(!folds && answer == nil)
-                    .accessibilityHidden(folds)
-                    .accessibilityIdentifier("need-\(need.id)")
-                }
-                if !store.ownerTasks.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(store.ownerTasks.enumerated()), id: \.element.id) { index, task in
-                            // From the words to 16 points before the card's edge, as a list's row line (margins
-                            // pass, fault 24): it started under the mark and ran to the edge. At the accessibility
-                            // sizes the words start under the mark, at the row's edge.
-                            if index > 0 {
-                                RowLine().padding(.leading, typeSize.isAccessibilitySize ? 16 : 16 + markWidth + 12)
-                                    .padding(.trailing, 16)
-                            }
-                            ownerTask(task)
+                    ForEach(drawn) { need in
+                        let folds = folding.contains(need.id)
+                        let answer = Self.kept(given[need.id], of: need.id, going: going, open: openIDs)
+                        // **An answered item folds away** (items 76 and 95): its height goes to nothing over 250 ms,
+                        // easing out, its content clipped to what is left of it and fading, and the items under it rise
+                        // into the room it frees, never over it.
+                        Fold(shown: folds ? 0 : 1) {
+                            // its card's top in the page's content, under its head: only an item whose card shows
+                            // keeps the page's height as it folds
+                            NeedCard(store: store, need: need, header: true, given: answer, foldBox: foldBox)
+                                .padding(.bottom, NeedCard.gap)
                         }
+                        .clipped()
+                        .opacity(folds ? 0 : 1)
+                        .allowsHitTesting(!folds && answer == nil)
+                        .accessibilityHidden(folds)
+                        .accessibilityIdentifier("need-\(need.id)")
                     }
-                    .background(Brand.surface, in: NeedCard.shape(onPage: true))
-                    .overlay(NeedCard.shape(onPage: true).strokeBorder(Brand.cardEdge, lineWidth: 1))
-                    .padding(.top, NeedCard.head)
+                    if !store.ownerTasks.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(store.ownerTasks.enumerated()), id: \.element.id) { index, task in
+                                // From the words to 16 points before the card's edge, as a list's row line (margins
+                                // pass, fault 24): it started under the mark and ran to the edge. At the accessibility
+                                // sizes the words start under the mark, at the row's edge.
+                                if index > 0 {
+                                    RowLine()
+                                        .padding(.leading, typeSize.isAccessibilitySize ? 16 : 16 + markWidth + 12)
+                                        .padding(.trailing, 16)
+                                }
+                                ownerTask(task)
+                            }
+                        }
+                        .background(Brand.surface, in: NeedCard.shape(onPage: true))
+                        .overlay(NeedCard.shape(onPage: true).strokeBorder(Brand.cardEdge, lineWidth: 1))
+                        .padding(.top, NeedCard.head)
+                    }
+                    // The rows' end: the page's 24 points under its last row, so a scroll to it shows that row whole
+                    // (`settleFoldRoom`).
+                    Color.clear.frame(height: Self.foot).id(Self.rowsEnd)
+                }
+                // The page's whole width (fix round 3, item 24): empty, the column was 32 points and "Nothing needs
+                // you" broke inside its words.
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                // the rows' own height: rows that fill the room of a folded item leave none (`FoldFloor.laidOut`)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    foldBox.natural = height
+                    // a kept room ends when the rows stop changing, not at a clock alone: a fold that still shrinks
+                    // them is a fold that still runs (the first reader, third round)
+                    if foldBox.floor.kept > 0 {
+                        foldBox.foldsUntil = max(foldBox.foldsUntil, .now + .milliseconds(50))
+                    }
+                    if foldBox.floor.laidOut(Double(height)) {
+                        Self.still { foldDraw &+= 1 }
+                    } else {
+                        settleFoldRoom(proxy)
+                    }
                 }
             }
-            // The page's whole width (fix round 3, item 24): empty, the column was 32 points and "Nothing needs you"
-            // broke inside its words.
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 24)
+            // the content's own space, where the scroll view's geometry counts too: the items' tops (`FoldFloor`)
+            .coordinateSpace(.named(Self.content))
         }
         .scrollDismissesKeyboard(.interactively)
-        .onAppear { if shown == nil { shown = store.openNeeds } }
+        // **The room of a folded item goes where nothing that shows moves** (`FoldFloor.goesUnseen`): he scrolled it
+        // under the view, or the page stands at its top. While he touches the page or it moves, it makes no move of
+        // its own (`showsNoRow`).
+        .onScrollGeometryChange(for: ChatPage.FoldWindow.self) { geometry in
+            ChatPage.FoldWindow(top: geometry.visibleRect.minY + geometry.contentInsets.top,
+                                bottom: geometry.visibleRect.maxY - geometry.contentInsets.bottom,
+                                content: geometry.contentSize.height)
+        } action: { _, now in
+            foldBox.window = now
+            settleFoldRoom(proxy)
+        }
+        .onScrollPhaseChange { _, phase in
+            foldBox.moves = phase != .idle
+            // he scrolls a room that stands himself: the page makes no scroll of its own for the folds before (both
+            // readers: he dragged into the empty room, and the page took him back)
+            if phase == .tracking || phase == .interacting, foldBox.floor.least > 0 || foldBox.floor.kept > 0 {
+                foldBox.showedFor = foldBox.floor.folds
+            }
+            if phase == .idle { settleFoldRoom(proxy) }
+        }
+        .onAppear {
+            if shown == nil { shown = store.openNeeds }
+            foldBox.onScreen = true
+        }
+        // a page that comes on screen again has no room of an item that folded before, and its looks only prime while
+        // it is off screen
+        .onDisappear {
+            let had = foldBox.floor.least > 0 || foldBox.floor.kept > 0
+            foldBox.floor.reset()
+            foldBox.onScreen = false
+            // (a phase that he left in a motion never comes back to idle on this page)
+            foldBox.moves = false
+            if had { Self.still { foldDraw &+= 1 } }
+        }
         // **The copies that the page keeps follow each reading** (review B, round 2): a card that closes is drawn from
         // the last reading that had it open, with its talk, and not from the copy of the last time a card came or
         // went, whose talk went in the frame the hub closed the card, under his answer's check.
@@ -129,6 +200,92 @@ struct NeedsPage: View {
         .refreshable { await store.refresh() }
         .tabRootPage()
         .hubBanner(store)
+        } // ScrollViewReader: the page's scroll to its last row (`settleFoldRoom`)
+    }
+
+    // MARK: An item that folds keeps the rows over it
+
+    /// The name of the page's content space, where the cards' tops and the scroll view's geometry count (`FoldFloor`).
+    fileprivate static let content = "needs-content"
+    /// The page's end under its last row (`settleFoldRoom`), and its 24 points there.
+    private static let rowsEnd = "needs-rows-end"
+    private static let foot: CGFloat = 24
+    /// Less than a touch's height of rows over the room is no row (`FoldFloor.showsNoRow`): a strip of a card at the
+    /// top kept an empty page, and a strip of the tasks' block has no gap of an item under it.
+    private static let touch: CGFloat = 44
+
+    /// **The page's least height in this frame** (`FoldFloor`): its look at its items, as each card stands by its own
+    /// rule (`NeedCard`: folded from his press while his answer waits with Undo, waits for the hub or goes) and as each
+    /// item folds away (`folding`), read where the page draws. So the least height comes in the frame that a fold
+    /// begins, before its first smaller frame: a room that came at a measure of the item came a frame late, and the
+    /// rows over it moved by that frame's step.
+    private func foldLeast(_ drawn: [OwnerNeed], going: [Int: MobileStore.GivenAnswer], open: Set<Int>) -> FoldFloor {
+        let _ = foldDraw
+        let items = drawn.map { need in
+            let answer = Self.kept(given[need.id], of: need.id, going: going, open: open)
+            let card = !need.isOpen
+                || NeedCard.going(need, store: store, given: answer ?? store.givenAnswer(to: need.id)) != nil
+            return FoldFloor.PageItem(id: need.id, cardFolded: card, goes: folding.contains(need.id))
+        }
+        let box = foldBox
+        // While the page is off screen (another tab), its items' looks only prime: an item answered elsewhere then
+        // folds with tops and a view of before, and left a room for his return.
+        guard box.onScreen else {
+            box.floor.reset()
+            box.floor.look(page: items, natural: Double(box.natural)) { _ in false }
+            return FoldFloor()
+        }
+        let folds = box.floor.folds
+        box.floor.look(page: items, natural: Double(box.natural)) { box.topInView($0) }
+        // no room goes while a fold runs: its rows' height goes on shrinking after this frame (`settleFoldRoom`)
+        if box.floor.folds != folds { box.foldsUntil = .now + .milliseconds(300) }
+        return box.floor
+    }
+
+    /// **The room of a folded item goes where nothing that shows moves** (`FoldFloor.goesUnseen`): he scrolled it under
+    /// the view, or the page stands at its top. **Where no row shows over it** (`FoldFloor.showsNoRow`: his answers
+    /// folded away every item that showed), the page shows its last row again, in 0.25 s, easing out, and the room
+    /// then goes unseen; not while he touches the page or it moves, once for each fold, and not for folds whose room he
+    /// scrolled himself (`onScrollPhaseChange`). Never while a fold runs:
+    /// the rows' height then goes on shrinking, and a room that went at a measure of one frame left the rows over the
+    /// item to drop in the next ones.
+    private func settleFoldRoom(_ proxy: ScrollViewProxy) {
+        let box = foldBox
+        guard box.floor.least > 0 || box.floor.kept > 0, let window = box.window else { return }
+        let wait = box.foldsUntil - .now
+        if wait > .zero {
+            guard !box.settleWaits else { return }
+            box.settleWaits = true
+            Task { @MainActor in
+                try? await Task.sleep(for: wait)
+                box.settleWaits = false
+                settleFoldRoom(proxy)
+            }
+            return
+        }
+        let natural = Double(box.natural)
+        // the folds over the view have run: their kept room is a least height again, and the page stays as it is
+        if box.floor.foldsEnded(natural: natural) { Self.still { foldDraw &+= 1 } }
+        if box.floor.goesUnseen(top: Double(window.top), bottom: Double(window.bottom), natural: natural) {
+            Self.still { if box.floor.clear() { foldDraw &+= 1 } }
+            return
+        }
+        guard !box.moves, box.showedFor != box.floor.folds,
+              box.floor.showsNoRow(top: Double(window.top), natural: natural, foot: Double(Self.foot + Self.touch))
+        else { return }
+        box.showedFor = box.floor.folds
+        if reduceMotion {
+            Self.still { proxy.scrollTo(Self.rowsEnd, anchor: .bottom) }
+        } else {
+            withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(Self.rowsEnd, anchor: .bottom) }
+        }
+    }
+
+    /// A change with no animation, whatever transaction it runs in.
+    private static func still(_ change: () -> Void) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction, change)
     }
 
     /// **What the page draws for each item that it keeps: the reading's own copy while the item is open**, and the copy
@@ -161,6 +318,10 @@ struct NeedsPage: View {
         folded = goneIDs.contains { given[$0] != nil }
         Task { @MainActor in
             if let hold, hold > .zero { try? await Task.sleep(for: hold) }
+            // **A reading's fold waits for a fold that runs** (`NeedsFoldBox.foldsUntil`; the second reader, third
+            // round): begun in another one's 250 ms, it moved the page to the other form of its room, and the rest of
+            // the fold that ran moved the rows in view.
+            while foldBox.foldsUntil > .now { try? await Task.sleep(for: foldBox.foldsUntil - .now) }
             withAnimation(.easeOut(duration: reduceMotion ? 0.2 : 0.25)) { folding.formUnion(goneIDs) }
             try? await Task.sleep(for: .milliseconds(reduceMotion ? 210 : 260))
             var still = Transaction()
@@ -247,6 +408,62 @@ extension MobileStore {
     func state(of name: String) -> AgentState {
         guard let agent = agent(name), let snapshot else { return .unknown }
         return agent.mobileState(in: snapshot, isFresh: showsCurrent)
+    }
+}
+
+/// **The measures of the page's folding items** (`FoldFloor`), in a box that SwiftUI does not observe: a change draws
+/// nothing, and the page reads it where it draws (`NeedsPage.foldDraw`). An item's top and the page's rows change their
+/// measures in each frame of a fold and of a scroll.
+@MainActor final class NeedsFoldBox {
+    var floor = FoldFloor()
+    /// The page's rows at their own height in their last layout, with no least height.
+    var natural: CGFloat = 0
+    /// Each item's card's top in the page's content, under its head, in its last layout.
+    var tops: [Int: CGFloat] = [:]
+    /// The part of the content that shows between the bars, at the last scroll.
+    var window: ChatPage.FoldWindow?
+    /// The page is on screen (`onAppear`, `onDisappear`).
+    var onScreen = false
+    /// He touches the page, or it moves (`onScrollPhaseChange`).
+    var moves = false
+    /// No room goes before this moment: a fold runs (`NeedsPage.settleFoldRoom`).
+    var foldsUntil = ContinuousClock.now
+    /// A look at the room waits for that moment.
+    var settleWaits = false
+    /// The fold (`FoldFloor.folds`) after which the page last showed its last row again by itself.
+    var showedFor = -1
+
+    /// **The item's card shows: its top stands in the view, or at most 16 points over it** (under the status bar's
+    /// soft edge), and over the tab bar. The card's own top, not the item's: the item's head ("From Iris · 0:08")
+    /// stands about 44 points over it. At the page's end the last card often stands just over the view's top (measured
+    /// with the fixture hub: about 6 points behind the status bar), and a test of the view's top let its fold pull the
+    /// page down as before; a test of the screen's edge kept a card whose folded form stood under an opaque bar (the
+    /// sample fleet's line, iOS 18's inline bar). A card whose top stands higher folds keeping the room (`FoldFloor`),
+    /// so that its folded form comes down into the view.
+    func topInView(_ id: Int) -> Bool {
+        guard let top = tops[id], let window else { return false }
+        return top >= window.top - 16 && top < window.bottom
+    }
+}
+
+/// **The page's rows at their own height, with a room under them**: up to `least` while folds whose card shows keep
+/// the page's height, or `kept` under the rows while a fold over the view runs (`FoldFloor`). Drawn in the same layout as
+/// the rows, so an item that folds in a frame leaves the page's height, or its room, as it was in that frame. **It never
+/// moves itself** (unlike the chat's `LeastHeight`): its heights come in the transaction of an item's fold, which
+/// moves, and a least height that rose with it over 0.25 s stood under the rows' height while they folded.
+private struct FloorHeight: Layout {
+    var least: CGFloat
+    var kept: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let rows = subviews.first else { return .zero }
+        let size = rows.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: proposal.width ?? size.width, height: max(size.height + kept, least))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
+                              proposal: ProposedViewSize(width: bounds.width, height: nil))
     }
 }
 
@@ -357,6 +574,10 @@ struct NeedCard: View {
     /// In a chat: his answer stands there as his own message (`ChatRequestPlaces.spoken`), so the folded card does not
     /// say it a second time.
     var spoken = false
+    /// On Needs you: the page's box, where the card writes its top in the page's content, under its head, at each
+    /// layout (`NeedsFoldBox.topInView`). A box, not a closure: SwiftUI compares it by identity, and a new closure in
+    /// each drawing of the page drew every card again (both readers, third round).
+    var foldBox: NeedsFoldBox? = nil
 
     /// The card's shape: 26 on Needs you, as a card of the system's lists, and 18 in a chat, as a bubble.
     static func shape(onPage: Bool) -> RoundedRectangle {
@@ -389,6 +610,10 @@ struct NeedCard: View {
             .background(Brand.surface, in: Self.shape(onPage: header))
             // The card's edge, under Increase Contrast only (item 55).
             .overlay(Self.shape(onPage: header).strokeBorder(Brand.cardEdge, lineWidth: 1))
+            // its top on Needs you (none in a chat, which has no such space)
+            .onGeometryChange(for: CGFloat?.self) { [measures = foldBox != nil] proxy in
+                measures ? proxy.frame(in: .named(NeedsPage.content)).minY : nil
+            } action: { top in if let top { foldBox?.tops[need.id] = top } }
             // **The line under the card folds with the card** (polish pass: the receipt's jump): in a chat its height
             // goes on the fold's own clock, and on Needs you the page folds the card and its line as one. It went in
             // the frame the fold began, or at the receipt, one read before the fold.

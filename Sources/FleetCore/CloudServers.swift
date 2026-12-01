@@ -48,21 +48,25 @@ public struct CloudServers: Sendable {
     public let provider: CloudProvider
     private let exchange: ProviderExchange
     private let shelf: any CredentialShelf
-    private let zone: TimeZone
-    private let pause: Pause
+    let zone: TimeZone
+    let pause: Pause
+    /// The time now: a test moves it with its `pause` (the key's hour at Contabo, `contabo`).
+    let now: @Sendable () -> Date
     private let follow: Follow
 
     /// How a call starts the reads that go on after it ended (`followUp`): a task of its own, which a test can wait for.
     public typealias Follow = @Sendable (@escaping @Sendable () async -> Void) -> Void
 
     /// `zone` is this Mac's, which says where the server goes; `pause` is the wait between two reads of a server that is
-    /// being made, which a test does not wait; `follow` starts the reads that go on after a call whose end is not known.
+    /// being made, which a test does not wait; `follow` starts the reads that go on after a call whose end is not known;
+    /// `now` is the time, which a test moves with its pause.
     public init(provider: CloudProvider, exchange: @escaping ProviderExchange = ProviderConnection.live,
                 shelf: (any CredentialShelf)? = nil, zone: TimeZone = .current,
                 pause: @escaping Pause = { try await Task.sleep(for: $0) },
-                follow: @escaping Follow = { body in Task.detached { await body() } }) {
+                follow: @escaping Follow = { body in Task.detached { await body() } },
+                now: @escaping @Sendable () -> Date = { Date() }) {
         self.provider = provider; self.exchange = exchange; self.shelf = shelf ?? provider.keychain
-        self.zone = zone; self.pause = pause; self.follow = follow
+        self.zone = zone; self.pause = pause; self.follow = follow; self.now = now
     }
 
     /// Whether this Mac holds a token of this provider.
@@ -97,12 +101,32 @@ public struct CloudServers: Sendable {
         case .hostinger:
             // A Hostinger token has the rights of the user that made it, so a read is the whole check.
             _ = try await hostingerList("vps/v1/virtual-machines", call)
+        case .contabo:
+            // Contabo takes four values, never one token (`connect(contabo:)`).
+            throw CloudError.notAToken(provider)
         }
+        try await probeWrites(call)
+        try shelf.keep(Data(token.utf8))
+    }
+
+    /// **Checks Contabo's four API values** (the owner's "Yes, as drawn: four fields and Connect" of 25 November
+    /// 2026), that Contabo gives an access for them, that they read the account and that they may make what a server
+    /// needs, and keeps them. Nothing is kept of values that fail.
+    public func connect(contabo keys: ContaboKeys) async throws {
+        guard provider == .contabo else { throw CloudError.notAToken(provider) }
+        let call = CloudCall(provider: provider, token: "", exchange: exchange, contabo: ContaboSession(keys))
+        _ = try await call.send("GET", "compute/instances", query: [URLQueryItem(name: "size", value: "1")])
+        try await probeWrites(call)
+        try shelf.keep(keys.stored)
+    }
+
+    /// Whether the token may make things: a write that cannot make anything, which a token that may write is told is
+    /// wrong (`writeProbes`).
+    private func probeWrites(_ call: CloudCall) async throws {
         for path in provider.writeProbes {
             let probe = try await call.answer("POST", path, body: [:])
             guard probe.ok || [400, 422].contains(probe.status) else { throw call.failure(probe) }
         }
-        try shelf.keep(Data(token.utf8))
     }
 
     // MARK: - Each time: one server
@@ -111,9 +135,13 @@ public struct CloudServers: Sendable {
     /// month. `name` becomes its name at the provider and in Tailscale; `publicKey` is this app's own SSH public key, as
     /// one line of `authorized_keys`; `authKey` is the single-use key it joins the private network with. `offer`: the
     /// server the owner was shown and said yes to (`offer(use:)`), which is then the only one tried; nil tries each
-    /// offer in turn.
+    /// offer in turn. `rekey`: a new join key for the same server, or nil when it joined already or that cannot be
+    /// told, for a provider that can take longer to make it than the key lives; `bought`: the provider's id of a server
+    /// that was paid, the moment it is known (both Contabo's, `contabo`).
     public func createServer(name: String, use: CloudServerUse, publicKey: String, authKey: String,
-                             offer: CloudOffer? = nil) async throws -> CloudServer {
+                             offer: CloudOffer? = nil,
+                             rekey: (@Sendable () async throws -> String?)? = nil,
+                             bought: (@Sendable (String) -> Void)? = nil) async throws -> CloudServer {
         guard Self.isName(name) else { throw CloudError.notAServerName }
         guard let key = SSHPublicKey(publicKey) else { throw CloudError.notAPublicKey }
         guard TailscaleFleetKey.isAuthKey(authKey) else { throw CloudError.notAnAuthKey }
@@ -126,15 +154,20 @@ public struct CloudServers: Sendable {
         case .vultr: return try await vultr(made, use: use, key: key, userData: userData, offer: offer, call)
         case .akamai: return try await akamai(made, use: use, key: key, userData: userData, offer: offer, call)
         case .hostinger: return try await hostinger(made, use: use, key: key, userData: userData, offer: offer, call)
+        case .contabo:
+            return try await contabo(made, use: use, key: key, userData: userData, offer: offer, rekey: rekey,
+                                     bought: bought, call)
         }
     }
 
-    /// A call with the token this Mac holds for this provider.
-    private func heldCall() throws -> CloudCall {
-        guard let token = shelf.read().map({ String(decoding: $0, as: UTF8.self) }), !token.isEmpty else {
-            throw CloudError.noToken(provider)
+    /// A call with the token this Mac holds for this provider; at Contabo, with its four values.
+    func heldCall() throws -> CloudCall {
+        guard let held = shelf.read(), !held.isEmpty else { throw CloudError.noToken(provider) }
+        if provider == .contabo {
+            guard let keys = ContaboKeys(stored: held) else { throw CloudError.noToken(provider) }
+            return CloudCall(provider: provider, token: "", exchange: exchange, contabo: ContaboSession(keys))
         }
-        return CloudCall(provider: provider, token: token, exchange: exchange)
+        return CloudCall(provider: provider, token: String(decoding: held, as: UTF8.self), exchange: exchange)
     }
 
     // MARK: - Before a server is made: what it would be, and what the account holds already
@@ -179,8 +212,9 @@ public struct CloudServers: Sendable {
     }
 
     static func kind(_ provider: CloudProvider, type: String, cores: Int?, memoryGB: Double?, dedicated: Bool) -> String {
-        // A Hostinger row is one VPS that the account bought, or one plan of the catalog: its type names it.
-        [.hetzner, .hostinger].contains(provider) ? type : "\(cores ?? 0) \(memoryGB ?? 0) \(dedicated)"
+        // A Hostinger or Contabo row is one VPS that the account bought, or one plan of the catalog or of this app's
+        // table: its type names it.
+        [.hetzner, .hostinger, .contabo].contains(provider) ? type : "\(cores ?? 0) \(memoryGB ?? 0) \(dedicated)"
     }
 
     /// Every offer of this provider for what the server is for, the one to show first first.
@@ -191,6 +225,7 @@ public struct CloudServers: Sendable {
         case .vultr: try await vultrOffers(use, call)
         case .akamai: try await akamaiOffers(use, call)
         case .hostinger: try await hostingerOffers(use, call)
+        case .contabo: try await contaboOffers(use, call)
         }
     }
 
@@ -207,6 +242,7 @@ public struct CloudServers: Sendable {
         case .vultr: return try await vultrServers(call)
         case .akamai: return try await akamaiServers(call)
         case .hostinger: return try await hostingerServers(call)
+        case .contabo: return try await contaboServers(call)
         }
     }
 
@@ -966,7 +1002,7 @@ public struct CloudServers: Sendable {
     /// One read of a server that is being made. A read that does not get through, or that the provider asks this Mac to
     /// wait with, says nothing about the server, so it is no reason to take the server back: the next read asks again,
     /// within the same count.
-    private func read(_ path: String, _ call: CloudCall) async throws -> [String: Any]? {
+    func read(_ path: String, _ call: CloudCall) async throws -> [String: Any]? {
         do { return try await call.send("GET", path) } catch CloudError.unreachable, CloudError.rateLimited { return nil }
     }
 
@@ -1341,8 +1377,9 @@ public struct CloudServers: Sendable {
     /// owner's "Remove ends the renewal" of 25 November 2026): the end of its paid period by the provider's own record.
     /// nil where the provider does not say.
     public func paidUntil(id: String) async throws -> Date? {
-        guard provider == .hostinger, Self.isID(id) else { return nil }
+        guard provider.billsMonthly, Self.isID(id) else { return nil }
         let call = try heldCall()
+        if provider == .contabo { return try await contaboPaidUntil(id, call) }
         guard let subscription = try await call.send("GET", provider.serverPath(id))["subscription_id"] as? String else {
             return nil
         }
@@ -1433,9 +1470,9 @@ public struct CloudServers: Sendable {
                       entity["label"] as? String == made.name else { return nil }
                 return (entity["id"] as? Int).map(String.init)
             }
-        case .hostinger:
-            // Hostinger's purchase reads its own unclear answers (`hostingerFind`), and it makes no firewall: no call of
-            // it goes through `create`.
+        case .hostinger, .contabo:
+            // Hostinger's and Contabo's purchases read their own unclear answers (`hostingerFind`, `contaboFind`), and
+            // they make no firewall: no call of them goes through `create`.
             return []
         }
     }
@@ -1605,6 +1642,7 @@ public struct CloudServers: Sendable {
         guard Self.isID(id) else { throw CloudError.notUnderstood(provider) }
         let call = try heldCall()
         if provider == .hostinger { return try await hostingerEnd(id, accepted: accepted, call) }
+        if provider == .contabo { return try await contaboEnd(id, accepted: accepted, call) }
         let answer = try await call.answer("DELETE", provider.serverPath(id))
         if answer.status == 404 { return .notThere(call.failure(answer)) }
         guard answer.ok else { throw call.failure(answer) }
@@ -1705,8 +1743,8 @@ public struct CloudServers: Sendable {
                 page += 1
             }
             return found
-        case .hostinger:
-            // This app makes no firewall at Hostinger (`hostinger`).
+        case .hostinger, .contabo:
+            // This app makes no firewall at Hostinger or Contabo (`hostinger`, `contabo`).
             return []
         }
     }
@@ -1792,6 +1830,9 @@ public struct CloudServers: Sendable {
             guard let id = try await hostingerList("vps/v1/public-keys", call)
                 .first(where: { Self.sameKey($0["key"] as? String, key) })?["id"] as? Int else { return }
             path = "vps/v1/public-keys/\(id)"
+        case .contabo:
+            guard let id = try await contaboKeyID(key, call) else { return }
+            path = "secrets/\(id)"
         }
         let answer = try await call.answer("DELETE", path)
         guard answer.ok || answer.status == 404 else { throw call.failure(answer) }
@@ -1801,14 +1842,18 @@ public struct CloudServers: Sendable {
     static func isSet(_ value: Any?) -> Bool { value != nil && !(value is NSNull) }
 }
 
-/// Hetzner Cloud, DigitalOcean, Vultr, Akamai and Hostinger: the providers a server can be made at from this Mac, in the
-/// order their cards stand.
+/// Hetzner Cloud, DigitalOcean, Vultr, Akamai, Contabo and Hostinger: the providers a server can be made at from this
+/// Mac, in the order their cards stand.
 public enum CloudProvider: String, CaseIterable, Codable, Sendable {
     case hetzner
     case digitalOcean = "digitalocean"
     case vultr
     /// Akamai Cloud, which was Linode: its API and its console keep Linode's names.
     case akamai
+    /// Contabo's Cloud VPS, which bill by the month or longer (the owner, 25 November 2026: "we also need to add support
+    /// for Contabo and Hostinger"; on 1 December 2026, for the server of a new agent: Contabo's support was started, so
+    /// its card is to be finished).
+    case contabo
     /// Hostinger's VPS, which bill by the month or longer (the owner, 25 November 2026: "we also need to add support
     /// for Contabo and Hostinger", and his "Also buy from the app").
     case hostinger
@@ -1818,10 +1863,10 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
     /// 25 November 2026 (`~/dev/founderizer-plans/providers-contabo-hostinger-2026-11-25`).
     public static let shown: [CloudProvider] = [.hetzner, .digitalOcean, .vultr, .akamai]
 
-    /// **The cards of Add server**: the first run's, and Hostinger after them (the owner's "Yes, as drawn" of 25
-    /// November 2026, and his "Buy in the app demo"). The first run's page, which can make two servers at once, takes it
-    /// in a step of its own.
-    public static let addServer: [CloudProvider] = shown + [.hostinger]
+    /// **The cards of Add server**: the first run's, then Contabo and Hostinger, in the order of the mock-up (the
+    /// owner's "Yes, as drawn" of 25 November 2026, and his "Buy in the app demo"). The first run's page, which can make
+    /// two servers at once, takes them in a step of its own.
+    public static let addServer: [CloudProvider] = shown + [.contabo, .hostinger]
 
     /// **Its step-by-step guide on founderizer.com**, in the language of the app's words (the owner's "Yes, as drawn" of
     /// 25 November 2026 to the link under each key page's field): nil for a provider whose guide is not on the site.
@@ -1837,7 +1882,7 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
 
     /// **A provider that bills by the month or longer**, where a server that this app makes is bought, and a remove
     /// ends its renewal in place of a delete.
-    public var billsMonthly: Bool { self == .hostinger }
+    public var billsMonthly: Bool { self == .hostinger || self == .contabo }
 
     public var name: String {
         switch self {
@@ -1845,6 +1890,7 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
         case .digitalOcean: "DigitalOcean"
         case .vultr: "Vultr"
         case .akamai: "Akamai"
+        case .contabo: "Contabo"
         case .hostinger: "Hostinger"
         }
     }
@@ -1860,6 +1906,7 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
         case .digitalOcean: URL(string: "https://api.digitalocean.com/v2")!
         case .vultr: URL(string: "https://api.vultr.com/v2")!
         case .akamai: URL(string: "https://api.linode.com/v4")!
+        case .contabo: URL(string: "https://api.contabo.com/v1")!
         case .hostinger: URL(string: "https://developers.hostinger.com/api")!
         }
     }
@@ -1872,6 +1919,8 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
         case .digitalOcean: "ubuntu-\(CloudServers.ubuntu.replacingOccurrences(of: ".", with: "-"))-x64"
         case .vultr: "Ubuntu \(CloudServers.ubuntu)"
         case .akamai: "linode/ubuntu\(CloudServers.ubuntu)"
+        // The name of the standard image in Contabo's list, whose id is read there (`contaboImage`).
+        case .contabo: "ubuntu-\(CloudServers.ubuntu)"
         // The start of the template's name in Hostinger's list ("Ubuntu 24.04 LTS"), whose id is read there.
         case .hostinger: "Ubuntu \(CloudServers.ubuntu)"
         }
@@ -1886,6 +1935,9 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
         case .digitalOcean: ["account/keys"]
         case .vultr: ["ssh-keys"]
         case .akamai: ["linode/instances", "networking/firewalls"]
+        // A user of a Contabo account can hold a role that may only read: its secret, which every server needs, is
+        // asked.
+        case .contabo: ["secrets"]
         // A Hostinger token has the rights of the user that made it: no token of it can only read.
         case .hostinger: []
         }
@@ -1898,6 +1950,7 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
         case .digitalOcean: "droplets/\(id)"
         case .vultr: "instances/\(id)"
         case .akamai: "linode/instances/\(id)"
+        case .contabo: "compute/instances/\(id)"
         case .hostinger: "vps/v1/virtual-machines/\(id)"
         }
     }
@@ -1922,6 +1975,10 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
         case .digitalOcean: [("fra1", 1), ("ams3", 1), ("lon1", 0), ("nyc3", -5), ("sfo3", -8), ("sgp1", 8)]
         case .vultr: [("fra", 1), ("ams", 1), ("lhr", 0), ("ewr", -5), ("sjc", -8), ("sgp", 8)]
         case .akamai: [("eu-central", 1), ("nl-ams", 1), ("eu-west", 0), ("us-east", -5), ("us-west", -8), ("ap-south", 8)]
+        // Contabo's regions by its own names; a product of the table has its price in each region that sells it
+        // (`ContaboProduct`).
+        case .contabo: [("EU", 1), ("UK", 0), ("US-east", -5), ("US-central", -6), ("US-west", -8), ("IND", 5.5),
+                        ("SIN", 8), ("JPN", 9), ("AUS", 10)]
         // Hostinger's data centers come from its own list, with their cities (`CloudServers.hostingerNear`).
         case .hostinger: []
         }
@@ -1936,7 +1993,11 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
                       "fra": String(l10n: "Frankfurt, Germany"), "ams": String(l10n: "Amsterdam, Netherlands"), "lhr": String(l10n: "London, UK"),
                       "ewr": String(l10n: "New Jersey, USA"), "sjc": String(l10n: "Silicon Valley, USA"), "sgp": String(l10n: "Singapore"),
                       "eu-central": String(l10n: "Frankfurt, Germany"), "nl-ams": String(l10n: "Amsterdam, Netherlands"), "eu-west": String(l10n: "London, UK"),
-                      "us-east": String(l10n: "Newark, USA"), "us-west": String(l10n: "Fremont, USA"), "ap-south": String(l10n: "Singapore")]
+                      "us-east": String(l10n: "Newark, USA"), "us-west": String(l10n: "Fremont, USA"), "ap-south": String(l10n: "Singapore"),
+                      // Contabo's regions: the cities of its data centers, and the European Union's are in Germany.
+                      "EU": String(l10n: "Germany"), "UK": String(l10n: "Portsmouth, UK"), "US-east": String(l10n: "New York, USA"),
+                      "US-central": String(l10n: "St. Louis, USA"), "US-west": String(l10n: "Seattle, USA"), "IND": String(l10n: "Mumbai, India"),
+                      "SIN": String(l10n: "Singapore"), "JPN": String(l10n: "Tokyo, Japan"), "AUS": String(l10n: "Sydney, Australia")]
         return places[location] ?? location
     }
 
@@ -1957,6 +2018,8 @@ public enum CloudProvider: String, CaseIterable, Codable, Sendable {
 
     /// A pasted token, trimmed, or the reason it is not one. Nothing goes to the provider before this.
     func token(_ given: String) throws -> String {
+        // Contabo takes four values, never one token (`ContaboKeys`).
+        guard self != .contabo else { throw CloudError.notAToken(self) }
         let token = given.trimmingCharacters(in: .whitespacesAndNewlines)
         // Hostinger does not say the form of its tokens: a `|` between an id and the secret is let through too.
         let form = self == .hostinger ? "^[A-Za-z0-9_|.-]+$" : "^[A-Za-z0-9_-]+$"
@@ -2207,6 +2270,14 @@ public enum CloudError: LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
+        // Contabo's four API values (`ContaboKeys`), in the words of its key page.
+        case .notAToken(.contabo):
+            String(l10n: "These are not Contabo's API values. Copy the Client ID, the Client secret, the API user and the API password from API in Contabo's Customer Control Panel.")
+        case .noToken(.contabo): String(l10n: "This Mac holds no Contabo API keys yet. Enter them first.")
+        case .tokenNotAccepted(.contabo):
+            String(l10n: "Contabo did not accept these values. Copy the Client ID and the Client secret again, check that the API user is the email you sign in to Contabo with, and set the API password again.")
+        case .readOnlyToken(.contabo):
+            String(l10n: "This Contabo API user cannot make servers. Use the account's own API user, or give this user a role that may manage instances and secrets.")
         case .notAToken(let provider): String(l10n: "This is not a \(provider.name) API token. Copy the token \(provider.name) showed you, and paste it.")
         case .noToken(let provider): String(l10n: "This Mac holds no \(provider.name) token yet. Paste one first.")
         case .tokenNotAccepted(let provider):
@@ -2222,11 +2293,18 @@ public enum CloudError: LocalizedError, Equatable, Sendable {
         case .rateLimited(let provider): String(l10n: "\(provider.name) asks this Mac to wait. Try again in a minute.")
         case .unreachable(let provider): String(l10n: "\(provider.name) could not be reached. Check this Mac's connection to the internet.")
         case .refused(let provider, let says): String(l10n: "\(provider.name) refused: \(says)")
-        // Hostinger's setup of a VPS that the account bought (`hostingerSetUp`): nothing there to look for or delete.
-        case .unsure(.hostinger, let says?, let server, _):
-            String(l10n: "Hostinger answered with a fault of its own (\(says)), so it may still set up \(server) on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again.")
-        case .unsure(.hostinger, nil, let server, _):
-            String(l10n: "Hostinger did not answer the call that sets up \(server), so it may still set it up on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again.")
+        // Contabo's purchase (`contaboBuy`), whose mark is empty: nothing there to look for or delete, and nothing
+        // bought twice.
+        case .unsure(.contabo, let says?, let server, ""):
+            String(l10n: "Contabo answered with a fault of its own (\(says)), so it may have bought \(server) all the same. Wait some minutes: when \(server) shows here, choose it.")
+        case .unsure(.contabo, nil, let server, ""):
+            String(l10n: "Contabo did not answer the call that buys \(server), so it may have bought it all the same. Wait some minutes: when \(server) shows here, choose it.")
+        // The setup of a VPS that the account bought at a provider that bills by the month (`hostingerSetUp`,
+        // `contaboSetUp`), whose mark is the VPS's id: nothing there to look for or delete.
+        case .unsure(let provider, let says?, let server, _) where provider.billsMonthly:
+            String(l10n: "\(provider.name) answered with a fault of its own (\(says)), so it may still set up \(server) on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again.")
+        case .unsure(let provider, nil, let server, _) where provider.billsMonthly:
+            String(l10n: "\(provider.name) did not answer the call that sets up \(server), so it may still set it up on your VPS. Wait a few minutes: if the VPS still shows here as bought and not set up, choose it again.")
         case .unsure(let provider, let says?, let server, let mark):
             String(l10n: "\(provider.name) answered with a fault of its own (\(says)), so it may have made \(server) all the same. While this app is open, it looks for \(server) for an hour and deletes it if it comes. If you quit it sooner, delete the \(server) \(Self.marked(mark, at: provider)) at \(provider.name) if it is there.")
         case .takenBack(let provider, let says?, let server):
@@ -2254,6 +2332,8 @@ public enum CloudError: LocalizedError, Equatable, Sendable {
                 : String(l10n: "\(reason) This app could not delete \(left.joined(separator: " and ")): delete it at \(provider.name).")
         case .noPaymentMethod(let provider):
             String(l10n: "\(provider.name) has no default card that it can charge in your account. Set one at \(provider.name), then try again.")
+        case .paymentPending(.contabo):
+            String(l10n: "Contabo still takes the payment of an earlier order. When it ends, Contabo makes that server: choose it here when it runs.")
         case .paymentPending(let provider):
             String(l10n: "\(provider.name) still takes the payment. When it ends, \(provider.name) may set up the server by itself; if it does not, the server shows here as bought and not set up: choose it then.")
         case .paidNotReady(let provider, let name, _):
@@ -2267,6 +2347,8 @@ struct CloudCall: Sendable {
     let provider: CloudProvider
     let token: String
     let exchange: ProviderExchange
+    /// Contabo's access, which gives each request its token (`ContaboSession`); nil at every other provider.
+    var contabo: ContaboSession? = nil
 
     struct Answer {
         let status: Int
@@ -2282,6 +2364,8 @@ struct CloudCall: Sendable {
         var says: String {
             if let message = (object["error"] as? [String: Any])?["message"] as? String { return message }
             if let message = object["message"] as? String { return message }
+            // Contabo's words of a request that it refuses can be a list.
+            if let messages = object["message"] as? [String], !messages.isEmpty { return messages.joined(separator: "; ") }
             if let message = object["error"] as? String { return message }
             let reasons = ((object["errors"] as? [[String: Any]]) ?? []).compactMap { error -> String? in
                 guard let reason = error["reason"] as? String else { return nil }
@@ -2292,6 +2376,16 @@ struct CloudCall: Sendable {
     }
 
     func answer(_ method: String, _ path: String, query: [URLQueryItem] = [], body: [String: Any]? = nil) async throws -> Answer {
+        let answer = try await once(method, path, query: query, body: body)
+        // Contabo's access can end before its time: one more try with a new one.
+        guard contabo != nil, answer.status == 401 else { return answer }
+        return try await once(method, path, query: query, body: body, fresh: true)
+    }
+
+    /// One request. At Contabo it carries the access of its four values, and a request id of its own, which Contabo
+    /// asks of every request (`x-request-id`, a UUID of version 4).
+    private func once(_ method: String, _ path: String, query: [URLQueryItem], body: [String: Any]?,
+                      fresh: Bool = false) async throws -> Answer {
         var url = provider.api.appendingPathComponent(path)
         if !query.isEmpty, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             parts.queryItems = query
@@ -2299,7 +2393,12 @@ struct CloudCall: Sendable {
         }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        if let contabo {
+            request.setValue("Bearer " + (try await contabo.bearer(exchange, fresh: fresh)), forHTTPHeaderField: "Authorization")
+            request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "x-request-id")
+        } else {
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2326,7 +2425,7 @@ struct CloudCall: Sendable {
     func failure(_ answer: Answer) -> CloudError {
         switch (provider, answer.status) {
         case (.vultr, 401) where !answer.says.localizedCaseInsensitiveContains("IP address"): return .tokenNotAccepted(provider)
-        case (.vultr, 403), (.akamai, 403): return .readOnlyToken(provider)
+        case (.vultr, 403), (.akamai, 403), (.contabo, 403): return .readOnlyToken(provider)
         case (.akamai, 401):
             return answer.says.localizedCaseInsensitiveContains("not authorized") ? .readOnlyToken(provider) : .tokenNotAccepted(provider)
         default: break
@@ -2345,8 +2444,11 @@ struct CloudCall: Sendable {
 
     /// The provider's own words for a refusal, on one line and without the token.
     private func words(_ answer: Answer) -> String {
-        let says = answer.says.replacingOccurrences(of: token, with: String(l10n: "(not shown)"))
-            .trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+        var says = answer.says
+        for secret in [token] + (contabo?.hidden ?? []) where !secret.isEmpty {
+            says = says.replacingOccurrences(of: secret, with: String(l10n: "(not shown)"))
+        }
+        says = says.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
         // A gateway's own page (a 502 or 504 of HTML) is no words for the owner (the validation of c64b10b03, S5).
         let page = says.hasPrefix("<") || says.range(of: "<html", options: .caseInsensitive) != nil
         return says.isEmpty || page ? String(l10n: "it answered \(answer.status) and said nothing.") : String(says.prefix(300))

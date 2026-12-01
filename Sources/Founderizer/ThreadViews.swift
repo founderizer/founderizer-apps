@@ -71,6 +71,19 @@ struct ManagerView: View {
     @State private var answersKept: [Int: PendingRequest] = [:]
     /// The rows whose words can be selected: the row under the pointer and the row whose words he pressed last.
     @State private var selection = ChatSelection()
+    /// **A card that folds keeps its top edge where it stands** (`FoldRoom`; the owner, 1 December 2026: his press of
+    /// Done "did not respond at all"): the chat's end takes the height that the card gave up, so the rows over it stay
+    /// where they stand, until the chat's next move to its newest row (`toLatest`). The measures of the cards stand
+    /// where no change draws the chat again (`FoldBox`): a card's height changes at each line of his answer and at each
+    /// frame of a window that he resizes, and the chat's whole body takes tens of milliseconds.
+    @State private var foldBox = FoldBox()
+    /// One more when the room changes (`FoldRoom.measured`, a clear): the body reads the room again.
+    @State private var foldDraw = 0
+    /// That room closes in a motion now (`toLatest`): a second move to the chat's end in the same update goes with it.
+    @State private var roomCloses = false
+    /// A move to the chat's end that waited while an answer of his waited (`toLatest`): it comes once none waits, also
+    /// when he took that answer back with Undo, which sends nothing that would move the chat.
+    @State private var latestWaits = false
     /// The replies of a run share one hover: the pointer on any of them shows Copy and the age under the last one.
     @State private var replyHover = ReplyRunHover()
     /// The gap between chat entries. A reply's footer takes its height from it, and every other entry gets the same
@@ -207,6 +220,10 @@ struct ManagerView: View {
         let asks = self.asks
         // What it waits for, read once for its line and the two changes that follow it.
         let waiting = self.waiting
+        // The chat's room under its last row, with the room that folded cards gave it (`FoldRoom`), read once for the
+        // room itself and for the measures of its end; `foldDraw` draws it again when it changes.
+        let _ = foldDraw
+        let room = Self.endRoom + foldBox.room.room(folded: foldedNow)
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Self.entrySpacing - Self.footer) {
@@ -299,15 +316,23 @@ struct ManagerView: View {
                     // What the owner is waiting for, under his last message and above nothing: one muted line,
                     // in the place the answer will take.
                     if let waiting { ChatWaitingLine(waiting: waiting, agent: agent, moves: store.marksMove).padding(.bottom, Self.footer) }
-                    Color.clear.frame(height: Self.endRoom)
+                    Color.clear.frame(height: room)
                     Color.clear.frame(height: 1).id("latest")
                 }.threadRows(top: Self.topInset)
                     // a badge of a message opens its page in this window (`FleetStore.openCardLink`), as on a card
                     .environment(\.openURL, OpenURLAction { store.openCardLink($0) })
                     .environment(\.cardServerSymbols, store.chatServerSymbols)
             }
-            .keepsEnd($end, room: Self.endRoom)
-            .knowsFarEnd($farFromEnd, room: Self.endRoom)
+            .keepsEnd($end, room: room)
+            .knowsFarEnd($farFromEnd, room: room)
+            // **Room of folded cards that stands wholly under the view goes at once** (`FoldRoom`): nothing that
+            // shows moves then. He scrolled up, or the card folded far over the chat's end (his answer from his
+            // phone): a room kept there stood blank at the chat's end until its next move to its newest row.
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                room > Self.endRoom && geometry.contentSize.height - geometry.visibleRect.maxY >= room - Self.endRoom
+            } action: { _, under in
+                if under { clearFoldRoom() }
+            }
             // No row gets or loses its selectable words while the chat moves (`ChatWordsSelection`).
             .scrollsAsAChat(selection, store: store)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -317,7 +342,7 @@ struct ManagerView: View {
             .onChange(of: growing) { _, now in
                 // the last rows stand: a chat that follows its end stands there (rows that came over a first frame
                 // shorter than its room left it at their top)
-                if now == nil, end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+                if now == nil, end.followsLatest { toLatest(proxy) }
                 grow()
             }
             // newest rows that do not fill the room would stand at its top and move down as the rest came: all at once
@@ -333,7 +358,7 @@ struct ManagerView: View {
             // His message on its way is the newest entry from the frame it went, and the hub's copy, which takes its
             // place, may bring its files under it.
             .onChange(of: drawn.last) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+                if end.followsLatest { toLatest(proxy) }
             }
             .onChange(of: store.pending?.requestID, initial: true) { _, _ in
                 if let request = store.messageOnItsWay(to: agent) { sent = request }
@@ -348,13 +373,13 @@ struct ManagerView: View {
                 }
                 if answers {
                     end.followsLatest = true
-                    proxy.scrollTo("latest", anchor: .bottom)
+                    toLatest(proxy)
                 }
             }
             // A match of the search card: the chat draws back to it and shows it in its middle.
             .onChange(of: store.chatFocus, initial: true) { _, focus in reveal(focus, proxy) }
             .onChange(of: requests.map(\.id)) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+                if end.followsLatest { toLatest(proxy) }
             }
             // **The chat follows the answer of a key's or a login's form on this Mac, with the reading that brings
             // it**: the form sends its answer by itself, with no request of the store, and its card then goes to
@@ -363,15 +388,19 @@ struct ManagerView: View {
             .onChange(of: formsAnsweredHere) { before, now in
                 guard now > before else { return }
                 end.followsLatest = true
-                proxy.scrollTo("latest", anchor: .bottom)
+                toLatest(proxy)
             }
             // A row of a thing that he asked for comes under the newest reply, as a card does.
             .onChange(of: asks.map(\.id)) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+                if end.followsLatest { toLatest(proxy) }
             }
             // The line appears and goes under his last message, so the view follows it as it does a reply.
             .onChange(of: waiting?.says) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+                if end.followsLatest { toLatest(proxy) }
+            }
+            // the move to the end that waited for his answer (`latestWaits`)
+            .onChange(of: answerWaitsHere) { _, waits in
+                if !waits, latestWaits, end.followsLatest { toLatest(proxy) }
             }
             .onChange(of: waiting, initial: true) { _, now in
                 lineShowing = now != nil
@@ -397,7 +426,7 @@ struct ManagerView: View {
             // **"Latest" scrolls to the chat's end over 0.25 s** (`FleetMotion.latest`; the owner's yes of 17 November
             // 2026), as the iPhone's chat does: the view jumped there. An end that is far stays a jump.
             .overlay(alignment: .bottomTrailing) {
-                ChatLatestButton(end: $end, far: $farFromEnd) { proxy.scrollTo("latest", anchor: .bottom) }
+                ChatLatestButton(end: $end, far: $farFromEnd) { toLatest(proxy, asked: true) }
             }
             // Owner feature attachments: a file dropped anywhere in the conversation is staged in this chat's
             // composer, with the rules and the words of a file picked with the plus.
@@ -479,6 +508,60 @@ struct ManagerView: View {
         !need.isOpen || store.answerOnItsWay(to: need, kept: answersKept[need.id]) != nil
     }
 
+    /// The card stands folded now, by the card's own rule (`NeedRequestCard.body`): it `folds`, or his answer waits its
+    /// 5 seconds or goes out of that wait (`NeedRequestCard.answerWaits`, also with its long part open), and no run of
+    /// it goes on. **A card whose answer waits keeps 28 points to the card over it**, as before, and takes its 8 once
+    /// the answer goes: those 20 points less over it would pull the rows over the card down by as much.
+    private func standsFolded(_ need: OwnerNeed) -> Bool {
+        (folds(need) || AnswerHolds.shared.held(need, in: store) != nil || AnswerHolds.shared.leaving(need, in: store) != nil)
+            && store.needRuns[need.id]?.busy != true
+    }
+
+    /// The requests of this chat whose card stands folded now (`standsFolded`).
+    private var foldedNow: Set<Int> { Set(mine.lazy.filter(standsFolded).map(\.id)) }
+
+    /// An answer of his to a request of this chat waits its 5 seconds now (`AnswerHolds`).
+    private var answerWaitsHere: Bool { mine.contains { AnswerHolds.shared.held($0, in: store) != nil } }
+
+    /// The room of the folded cards goes (`FoldRoom.clear`), and the chat draws its end again.
+    private func clearFoldRoom() {
+        foldBox.room.clear(folded: foldedNow)
+        foldDraw &+= 1
+    }
+
+    /// **The chat goes to its newest row**, and the room that folded cards gave its end goes with that move
+    /// (`FoldRoom`): the view stands at the chat's end after it, with nothing under it to keep. **That room closes in
+    /// the motion of Latest** (`FleetMotion.latest`, 0.25 s): in one frame, every row over the card moved down by the
+    /// height that the card gave up. A move with no room to close is as it was, and an end that is far stays a jump, as
+    /// Latest's. **While an answer of his to this chat waits its 5 seconds, the chat moves by itself nowhere**
+    /// (`asked` false): his next press sends the answer before it at once, whose card then goes to the chat's end, and
+    /// that move pulled the card that he had just pressed from under the pointer. The answer that waits last moves the
+    /// chat once it goes. Latest (`asked`) goes at once.
+    private func toLatest(_ proxy: ScrollViewProxy, asked: Bool = false) {
+        guard asked || !answerWaitsHere else {
+            if end.followsLatest { latestWaits = true }
+            return
+        }
+        latestWaits = false
+        let closes = roomCloses || foldBox.room.room(folded: foldedNow) > 0
+        guard closes, !reduceMotion, !farFromEnd else {
+            clearFoldRoom()
+            proxy.scrollTo("latest", anchor: .bottom)
+            return
+        }
+        if !roomCloses {
+            roomCloses = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                roomCloses = false
+            }
+        }
+        withAnimation(FleetMotion.latest) {
+            clearFoldRoom()
+            proxy.scrollTo("latest", anchor: .bottom)
+        }
+    }
+
     /// A request's card in the chat, at the column's width, waiting or folded. `ask`: the thing that he asked for in
     /// this chat and that waits for it, which the card's head names (`ChatAskPlaces.onCards`). `together`: it is folded
     /// and the row under it is a folded card too, so the two stand 8 points apart.
@@ -489,6 +572,16 @@ struct ManagerView: View {
             // Undo brings him back to this chat (`AnswerHolds.Place`)
             .environment(\.cardOnPage, true)
             .padding(.bottom, Self.footer - (together ? Self.entrySpacing - 8 : 0))
+            // its height, open or folded, for the room that its fold gives the chat's end (`FoldRoom`)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if foldBox.room.measured(need.id, height: Double(height), folded: standsFolded(need)) { foldDraw &+= 1 }
+            }
+            // its top in the chat's view or not: only a card whose top shows keeps it there as it folds (`FoldRoom`)
+            .onGeometryChange(for: Bool.self) { proxy in
+                proxy.bounds(of: .scrollView).map { $0.minY <= 0 && $0.maxY > 0 } ?? false
+            } action: { inView in
+                foldBox.room.seen(need.id, topInView: inView)
+            }
             .wordsSelectable(in: selection, row: "need-\(need.id)").id("need-\(need.id)")
     }
 
@@ -515,6 +608,12 @@ struct ManagerView: View {
             if let delivery = report.delivery { DeliveryLine(store: store, delivery: delivery) }
         })
     }
+}
+
+/// The measures of a chat's folding cards (`FoldRoom`), in a box that SwiftUI does not observe: a change draws nothing,
+/// and the chat reads it when it draws (`ManagerView.foldDraw`).
+@MainActor final class FoldBox {
+    var room = FoldRoom()
 }
 
 /// **His words on their way** (`WordsOnTheirWay`; fix round 3, item 11): what the chat, its field and a request's card

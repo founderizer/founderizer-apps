@@ -63,8 +63,8 @@ struct CloudServersTests {
         #expect(CloudProvider.akamai.api.absoluteString == "https://api.linode.com/v4")
         // The cards stand in this order, and a provider's card shows only after the owner's yes to it.
         #expect(CloudProvider.shown == [.hetzner, .digitalOcean, .vultr, .akamai])
-        #expect(CloudProvider.allCases == [.hetzner, .digitalOcean, .vultr, .akamai, .hostinger])
-        #expect(CloudProvider.allCases.map(\.name) == ["Hetzner", "DigitalOcean", "Vultr", "Akamai", "Hostinger"])
+        #expect(CloudProvider.allCases == [.hetzner, .digitalOcean, .vultr, .akamai, .contabo, .hostinger])
+        #expect(CloudProvider.allCases.map(\.name) == ["Hetzner", "DigitalOcean", "Vultr", "Akamai", "Contabo", "Hostinger"])
     }
 
     /// **The first boot waits for apt's lock, then joins the private network once.** Tailscale's installer runs apt-get

@@ -233,8 +233,10 @@ struct VoicePlayLine: View {
             .accessibilityValue(Text(verbatim: VoiceNote.time(seconds ?? VoiceNote.seconds(ofSize: file.size))))
             .accessibilityIdentifier("play-\(file.id)")
             VoiceBars(levels: Self.mark(of: file), share: player.share(of: key))
+            // one line, smaller where a narrow bubble at a large text size leaves it less room (`WordsOverSound`)
             Text(verbatim: VoiceNote.time(seconds ?? VoiceNote.seconds(ofSize: file.size)))
                 .font(.caption).monospacedDigit().foregroundStyle(AttachmentGallery.sizeInk)
+                .lineLimit(1).minimumScaleFactor(0.5)
                 .accessibilityHidden(true)
         }
         .padding(.top, line ? 7 : 0)
@@ -275,13 +277,20 @@ struct VoiceBubbleWords: View {
     var body: some View {
         WordsOverSound {
             if !text.isEmpty { ReplyText(text: text) }
-            if let sound { VoicePlayLine(store: store, file: sound, line: !text.isEmpty).padding(.top, text.isEmpty ? 0 : 6) }
+            if let sound {
+                VoicePlayLine(store: store, file: sound, line: !text.isEmpty).padding(.top, text.isEmpty ? 0 : 6)
+                    .layoutValue(key: PlayLineRow.self, value: true)
+            }
         }
     }
 }
 
-/// A column whose last row, the play line, is as wide as the rows over it, and at least its own width: the words wrap
-/// in the width that they are given, the play line takes only what it needs.
+/// A column whose play line is as wide as the rows over it: the words wrap in the width that they are given, and the
+/// play line takes only what it needs, its own width, or that width where its own is wider. **Only the play line is
+/// measured at its own width** (`PlayLineRow`): the last row was, so his message with no voice note, whose last row
+/// is its words, was measured on one line, as wide as its words were long, and one message of his longer than a line
+/// made the whole chat wider than the screen, its line over the page, cards, replies and composer cut at both edges
+/// (the sample fleet's Fleet Manager chat, 1 December 2026: about 21 points past each edge of an iPhone 17 Pro).
 private struct WordsOverSound: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let sizes = sizes(subviews, proposal)
@@ -299,11 +308,19 @@ private struct WordsOverSound: Layout {
     }
 
     private func sizes(_ subviews: Subviews, _ proposal: ProposedViewSize) -> [CGSize] {
-        subviews.indices.map { index in
-            subviews[index].sizeThatFits(index == subviews.count - 1 ? .unspecified
-                                         : ProposedViewSize(width: proposal.width, height: nil))
+        let given = ProposedViewSize(width: proposal.width, height: nil)
+        return subviews.map { subview in
+            guard subview[PlayLineRow.self] else { return subview.sizeThatFits(given) }
+            let own = subview.sizeThatFits(.unspecified)
+            guard let width = proposal.width, own.width > width else { return own }
+            return subview.sizeThatFits(given)
         }
     }
+}
+
+/// The row of `WordsOverSound` that is the play line.
+private struct PlayLineRow: LayoutValueKey {
+    static let defaultValue = false
 }
 
 /// **One sound plays at a time on the phone**: a voice note of a composer or of a message. The audio session is the

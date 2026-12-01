@@ -53,6 +53,14 @@ import Testing
 
     @MainActor private final class Ended { var press = false }
 
+    /// The names that a test's join key was minted for.
+    private final class Mints: @unchecked Sendable {
+        private let lock = NSLock()
+        private var names: [String] = []
+        func add(_ name: String) { lock.withLock { names.append(name) } }
+        var all: [String] { lock.withLock { names } }
+    }
+
     /// What one press came to: the servers that the provider was asked for, the build's stage, the line over the press,
     /// and the servers that this Mac then kept as made for its hub.
     private struct Pressed: Sendable {
@@ -105,6 +113,142 @@ import Testing
         }
         #expect(screen.stayedHis)
         return seen
+    }
+
+    /// **A new network key only for a Contabo server that has not joined** (`FleetCloudModel.rekey`, which the build
+    /// hands to `createServer`): Contabo can make a server after the first key's hour, and its system then goes again
+    /// with a new key. A server that this Mac's network or the tailnet's own list has under its name joined already
+    /// and keeps its system; a list that cannot be read gives no key either; another provider gets none. A build that
+    /// lost the key (a server that never joins) or that installs a joined server again (its node gone, a second name)
+    /// fails here.
+    @Test func aNewKeyOnlyForAContaboServerThatHasNotJoined() async throws {
+        let mints = Mints()
+        func outside(_ network: String, listed: @escaping @Sendable (String, Date) async throws -> JoinedDevice?)
+            -> FleetCloudModel.Outside {
+            FleetCloudModel.Outside(servers: { CloudServers(provider: $0, shelf: TestToken()) }, publicKey: { "" },
+                                    joinKey: { mints.add($0); return "tskey-auth-kNEW1234CNTRL-notarealkey" },
+                                    network: { network }, listed: listed)
+        }
+        let empty = #"{"Peer":{}}"#
+        let joined = #"{"Peer":{"a":{"DNSName":"worker-5.tail1234.ts.net.","TailscaleIPs":["100.64.0.5"],"Online":false,"HostName":"worker-5"}}}"#
+        // Tailscale names a second device of one host name worker-5-1: the host name that it gave is the server's.
+        let second = #"{"Peer":{"a":{"DNSName":"worker-5-1.tail1234.ts.net.","TailscaleIPs":["100.64.0.6"],"Online":true,"HostName":"worker-5"}}}"#
+        let since = Date()
+        let none: @Sendable (String, Date) async throws -> JoinedDevice? = { _, _ in nil }
+        #expect(FleetCloudModel.rekey(.hetzner, name: "worker-5", since: since, outside: outside(empty, listed: none)) == nil)
+        #expect(FleetCloudModel.rekey(.hostinger, name: "worker-5", since: since, outside: outside(empty, listed: none)) == nil)
+        let seen = try #require(FleetCloudModel.rekey(.contabo, name: "worker-5", since: since, outside: outside(joined, listed: none)))
+        #expect(try await seen() == nil)
+        let renamed = try #require(FleetCloudModel.rekey(.contabo, name: "worker-5", since: since, outside: outside(second, listed: none)))
+        #expect(try await renamed() == nil)
+        let listed = try #require(FleetCloudModel.rekey(.contabo, name: "worker-5", since: since, outside: outside(empty) { name, _ in
+            JoinedDevice(name: name, addresses: ["100.64.0.5"])
+        }))
+        #expect(try await listed() == nil)
+        let reads = Mints()
+        let unread = try #require(FleetCloudModel.rekey(.contabo, name: "worker-5", since: since, outside: outside(empty) { name, _ in
+            reads.add(name)
+            throw URLError(.notConnectedToInternet)
+        }))
+        #expect(try await unread() == nil && reads.all.count == 2)
+        #expect(mints.all.isEmpty)
+        let fresh = try #require(FleetCloudModel.rekey(.contabo, name: "worker-5", since: since, outside: outside(empty, listed: none)))
+        #expect(try await fresh() == "tskey-auth-kNEW1234CNTRL-notarealkey" && mints.all == ["worker-5"])
+    }
+
+    /// **Contabo's API and its OAuth server as one purchase needs them**: an empty account, Ubuntu 24.04, this app's key
+    /// as a secret, and a server that stays in Contabo's making until the test lets it run. It keeps each call.
+    /// Synthetic data only.
+    private final class ContaboCalls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [String] = []
+        private var up = false
+        /// The test's clock, which each pause of the wait moves.
+        private var time = Date(timeIntervalSince1970: 1_790_000_000)
+        let start = Date(timeIntervalSince1970: 1_790_000_000)
+
+        func count(_ call: String) -> Int { lock.withLock { kept.filter { $0 == call }.count } }
+        func run() { lock.withLock { up = true } }
+        var now: Date { lock.withLock { time } }
+        func pass(_ duration: Duration) { lock.withLock { time += TimeInterval(duration.components.seconds) } }
+
+        var exchange: ProviderExchange {
+            { [self] request in
+                let url = request.url!
+                let call = "\(request.httpMethod ?? "GET") \(url.path)"
+                let running = lock.withLock { kept.append(call); return up }
+                return (Data(Self.answer(call, running: running).utf8),
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+
+        private static func page(_ items: String) -> String { #"{"_pagination":{"totalPages":1},"data":\#(items)}"# }
+
+        private static func answer(_ call: String, running: Bool) -> String {
+            switch call {
+            case "POST /auth/realms/contabo/protocol/openid-connect/token": #"{"access_token":"access-1","expires_in":300}"#
+            case "GET /v1/compute/images": page(#"[{"imageId":"img-2404","name":"ubuntu-24.04"}]"#)
+            case "POST /v1/secrets": page(#"[{"secretId":61}]"#)
+            case "POST /v1/compute/instances": page(#"[{"instanceId":9300303}]"#)
+            case "GET /v1/compute/instances/9300303":
+                page(running ? #"[{"instanceId":9300303,"status":"running","ipConfig":{"v4":{"ip":"203.0.113.33"}}}]"#
+                     : #"[{"instanceId":9300303,"status":"provisioning"}]"#)
+            case "PUT /v1/compute/instances/9300303": page(#"[{"instanceId":9300303}]"#)
+            default: page("[]")             // the account's instances, and its secrets of this key's name
+            }
+        }
+    }
+
+    /// Contabo's four values of a test: no keychain.
+    private struct ContaboValues: CredentialShelf {
+        func read() -> Data? {
+            Data(#"{"clientID":"INT-1234567","clientSecret":"notarealsecret0123456789","password":"notarealpassword","user":"you@example.com"}"#.utf8)
+        }
+        func keep(_ data: Data) throws {}
+    }
+
+    /// **A Contabo build keeps the paid server's id before its long wait, and a server that ran late gets a new key**
+    /// (`FleetCloudModel.build`, which hands `bought` and `rekey` to `createServer`): the build's record holds the id
+    /// while Contabo still makes the server, so a quit in the wait of up to six hours keeps a server that Remove can
+    /// cancel; and a server that ran 30 minutes after the call gets its system again with a second key. A build that
+    /// hands neither (the id lost to a quit, a dead key in a paid server) fails here.
+    @Test func aContaboBuildKeepsThePaidServersIdBeforeItsWaitAndGivesALateServerANewKey() async throws {
+        /// What the build came to: the record's id during the wait, the keys minted, and the calls.
+        struct Seen: Sendable { let idInWait: Bool; let making: Bool; let joining: Bool; let mints: Int; let puts: Int; let buys: Int }
+        let (seen, screen) = try await ViewHost.onMainLoop(limit: 60) { () -> Seen in
+            let calls = ContaboCalls()
+            let mints = Mints()
+            let model = FleetCloudModel(outside: .init(
+                servers: { CloudServers(provider: $0, exchange: calls.exchange, shelf: ContaboValues(),
+                                        zone: TimeZone(identifier: "Europe/Berlin")!,
+                                        pause: { calls.pass($0); try await Task.sleep(for: .milliseconds(5)) },
+                                        now: { calls.now }) },
+                publicKey: { "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAo/DN+NoNbdAzU3DYGLTD7ne5vXT9bm+oEyoiacxwWg founderizer-test" },
+                joinKey: { mints.add($0); return "tskey-auth-kAUTH1234CNTRL-notarealkey" },
+                network: { "{}" }, listed: { _, _ in nil }))
+            defer { model.cancel() }                                // the build's wait for the server ends with the test
+            model.open(.contabo, use: .agent, lists: false)
+            guard ViewHost.turn(15, until: { model.offer != nil }) else {
+                throw ViewHost.Missing(description: "Contabo's offer did not come")
+            }
+            let pressed = Date().addingTimeInterval(-1)
+            model.makeNew { _ in }
+            // While Contabo still makes the server, the build's record holds its id already.
+            let kept = {
+                BuildRecords.shared.all().first { $0.provider == .contabo && $0.serverID == "9300303" && $0.began >= pressed }
+            }
+            let idInWait = ViewHost.turn(15) { kept() != nil } && kept()?.atProvider == .server
+            let making = model.stage == .making
+            // Past the margin, the server runs: a second key, and its system again.
+            _ = ViewHost.turn(15) { calls.now.timeIntervalSince(calls.start) >= 1800 }
+            calls.run()
+            let joining = ViewHost.turn(15) { model.stage == .joining }
+            return Seen(idInWait: idInWait, making: making, joining: joining, mints: mints.all.count,
+                        puts: calls.count("PUT /v1/compute/instances/9300303"), buys: calls.count("POST /v1/compute/instances"))
+        }
+        #expect(screen.stayedHis)
+        #expect(seen.idInWait && seen.making, "the record has no id while Contabo makes the server")
+        #expect(seen.joining && seen.mints == 2 && seen.puts == 1 && seen.buys == 1)
     }
 
     /// **One press makes one server, once the hub answered**, and this Mac keeps it as made for that hub. A move that lost

@@ -66,6 +66,8 @@ public struct BuildRecord: Codable, Equatable, Sendable, Identifiable {
             case .leftBehind: return .leftBehind
             // A server that the account bought stays at the provider, paid, whatever step after the purchase failed.
             case .paidNotReady: return .server
+            // Contabo's payment that waits stops a press before its purchase (`contaboWaiting`): nothing was bought.
+            case .paymentPending(.contabo): return .nothing
             // A payment that the provider still takes can end in a server that waits to be set up.
             case .unreachable, .notUnderstood, .unsure, .unread, .paymentPending: return .notKnown
             case .notAToken, .noToken, .tokenNotAccepted, .readOnlyToken, .rateLimited, .refused, .takenBack, .unreadTakenBack, .noRoom,

@@ -40,6 +40,9 @@ internal sealed class AnswerBadgeView : Grid
     /// <summary>A press of Undo: the answer of the badge goes nowhere, and its card comes back where he gave it.</summary>
     public event Action<AnswerBadgeModel>? Undone;
 
+    /// <summary>Its Undo, for a page whose double click on an answer can reach it (Needs you's SecondClick).</summary>
+    public Button UndoButton => undo;
+
     public AnswerBadgeView()
     {
         check = Icons.Of(Icons.Check, Look.Text, 12);

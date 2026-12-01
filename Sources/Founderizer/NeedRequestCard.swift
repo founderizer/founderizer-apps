@@ -1277,6 +1277,16 @@ struct NeedRequestCard: View {
     }
     /// **His answer waits 5 seconds, with Undo** (`AnswerHolds`): the card stands folded as with an answer on its way.
     private var holding: AnswerHolds.Held? { AnswerHolds.shared.held(need, in: store) }
+    /// **His answer waits its 5 seconds, or goes out of that wait: the card folds also with its long part open**
+    /// (Details, Show all; the owner, 1 December 2026: "when I clicked on DONE ... the UI did not respond at all, it
+    /// took a good 10 seconds before the card showed as done"). An opened card folded only once the answer went, so for
+    /// those 5 seconds it stood as before his press, with its options, and each press again began the 5 seconds again:
+    /// he pressed Done three times, and his answer went 5 seconds after the third. The long part stays as he had it, so
+    /// Undo gives the card back as it was; once the answer goes, it closes (`sent`).
+    private var answerWaits: Bool { holding != nil || AnswerHolds.shared.leaving(need, in: store) != nil }
+    /// The card folded while his answer waited, and that answer went: it stays folded until the answer on its way
+    /// closes its long part (`sent`), with no frame of the opened card between the end of the wait and that close.
+    @State private var foldedByWait = false
     /// **Undo stands at the end of the folded card's line while his answer waits, where the mark will stand**
     /// (`undoOnLine`; his yes of 21 November 2026), in a chat too, for an answer given on that chat's page: the owner,
     /// 26 November 2026, of the badge at the foot of the sidebar: "it is very far from where I clicked, it should be
@@ -1364,7 +1374,7 @@ struct NeedRequestCard: View {
             // a run that goes on keeps the card open, with its Stop, also when the item closed meanwhile; a key save
             // keeps it until its check has drawn itself, or with its failed step (`KeySaveCard.folds`)
             if keySave.folds(answered: (!need.isOpen || onItsWay != nil) && store.needRuns[need.id]?.busy != true,
-                             expanded: expanded) {
+                             expanded: expanded && !answerWaits && !foldedByWait) {
                 // **The files of his answer stand under it on the folded card**, as they stood under his message: the
                 // card is his answer in the chat, and a file is pressed by itself, outside the card's own press.
                 let names = need.answeredWithKey || ranAnswer != nil ? nil : store.cardNames(for: need)
@@ -1429,7 +1439,7 @@ struct NeedRequestCard: View {
                 // **A card that he opened (Details, Show all) folds too when his answer goes**: the fold is where
                 // the chat says his answer, and the whole card says it only once the reading has it. His words
                 // showed nowhere for that round trip.
-                if sent?.requestID != request.requestID { expanded = false }
+                if sent?.requestID != request.requestID { expanded = false; foldedByWait = false }
                 sent = request
             }
         }
@@ -1437,7 +1447,12 @@ struct NeedRequestCard: View {
         // card that he had opened folds with the reading that brings it. One that he opens after his own answer
         // went stays as he has it.
         .onChange(of: need.isOpen) { _, open in
-            if !open, sent == nil { expanded = false }
+            if !open, sent == nil { expanded = false; foldedByWait = false }
+        }
+        // His answer waits: the card stays folded past the wait's end while that answer goes (`foldedByWait`); Undo,
+        // or a send that went nowhere, gives the card back as he had it.
+        .onChange(of: answerWaits) { _, waits in
+            if waits { foldedByWait = true } else if onItsWay == nil { foldedByWait = false }
         }
         // The check of his key save draws itself and goes quiet; then the folded card, with that check at rest, may
         // take the card's place.

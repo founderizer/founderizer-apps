@@ -291,7 +291,7 @@ private struct PictureTile: View {
                 }
             }
         }
-        .frame(width: slot.width, height: slot.height)
+        .shrinksToRoom(slot)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         // Read again after a new hub or generation, which empties the store's files, and when this tile's number
         // names another file: a tile that SwiftUI keeps would stand on "Reading…" for ever.
@@ -299,6 +299,29 @@ private struct PictureTile: View {
             if store.picture(of: file) == nil { await store.load(file) }
         }
     }
+}
+
+/// **A picture's tile is never wider than the room that it is given** (`PictureTile`, a picture that did not come): at
+/// its own size where the room takes it, else as wide as the room, in its own shape. A fixed 240 points under his
+/// bubble's 75-point room was wider than the column of a 320-point screen (an iPhone mini with Display Zoom), and it
+/// made the whole chat wider than the screen, cut at both edges (the readers of 1 December 2026).
+private struct ShrinkToRoom: Layout {
+    let size: CGSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = min(size.width, max(0, proposal.width ?? size.width))
+        // a whole number of points high, as the slots are (`PictureTile.slot`)
+        return CGSize(width: width, height: size.width > 0 ? (width * size.height / size.width).rounded() : size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for subview in subviews { subview.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size)) }
+    }
+}
+
+private extension View {
+    /// This view at `size`, or narrower in the same shape where the room is narrower (`ShrinkToRoom`).
+    func shrinksToRoom(_ size: CGSize) -> some View { ShrinkToRoom(size: size) { self } }
 }
 
 /// The files of one message, under its text: a picture is shown, another file is a row with its kind, its name and
@@ -367,7 +390,7 @@ struct AttachmentGallery: View {
                 Text("Not loaded").font(.footnote).foregroundStyle(Brand.warning)
             }
         }
-        .frame(width: PictureTile.box.width, height: PictureTile.box.height)
+        .shrinksToRoom(PictureTile.box)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(alignment: .topTrailing) {
             // A 28-point circle with the platform's 44-point touch around it.

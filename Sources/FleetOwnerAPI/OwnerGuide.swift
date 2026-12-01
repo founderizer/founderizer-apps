@@ -775,6 +775,13 @@ public enum OwnerGuide {
             the owner buys NO new server for it: when that VPS shows in the page's list as bought and not set up,
             choosing it charges nothing. Any other stop there (a refusal, no default card) bought nothing. Say only what
             the page says.
+          - With "provider" "contabo" (Add server only), nothing is taken back either: Contabo deletes no server, and
+            one that it sold is paid. Contabo can take some hours to make a server, while the page says so. When the
+            page's words say one of these: a server that did not come up and stays in the account, paid; a payment
+            that Contabo still takes; or that Contabo may have bought the server or may still set it up, the owner
+            buys NO new server for it: the server shows in the page's list once Contabo made it, and a VPS with no
+            system on it shows as bought and not set up. Any other stop there (a refusal, an account that waits for
+            Contabo's check of it) bought nothing. Say only what the page says.
         - "stopped_at" "joining": "The server was made at your provider. It did not join your network, or this Mac does
           not see it yet." It exists, and the provider bills it. The owner makes NO new server.
           - For "add_server_build": when the hub answers again, the list on Add server can offer that server. A row

@@ -95,7 +95,12 @@ first, or the agent above it on the chain, and no card, no Needs-you row and no 
 an agent's chat,
 **the requests that agent asked him** (`NeedRequestCard`; the owner's yes of 28 October 2026, D-7): each stands where
 it was raised in the conversation (the owner, 14 November 2026), so he answers in the chat where the agent asked
-him, and Needs you has them all in its lane; one he answered stays in the chat, folded, where he answered it. Each is a card because it is a form, and not
+him, and Needs you has them all in its lane; one he answered stays in the chat, folded, where he answered it. **His press
+folds the card at once, also with Details open, and a card whose top shows keeps that top where it stands** (`FoldRoom`,
+`NeedRequestCard.answerWaits`; the owner, 1 December 2026: "ALL cards need to be super responsive and smooth"): nothing
+over it moves, the rows under it come up, and the chat's end keeps the height that it gave up until the chat's next move to
+its newest row, which closes that room in the motion of Latest. While an answer of his to the chat waits its 5 seconds,
+the chat moves to its end by itself only once that answer goes. Each is a card because it is a form, and not
 because it stands in a conversation. The plan of a task that runs is no card either: it stands open under the thread's
 latest activity in the box of an open fold, with no fold over it, and goes when the task ends (`LivePlan`; the owner's
 yes of 4 November 2026 to its mockup). **In an agent's chat, each thing that he asked there is one row** (`ChatAskLine`,
