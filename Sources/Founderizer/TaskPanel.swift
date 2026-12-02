@@ -63,6 +63,9 @@ struct TaskPanel: View {
         .environment(\.cardFill, FleetStyle.chrome)
         .background(FleetStyle.rail)
         .task(id: "\(store.hub)/\(state?.db ?? "")/\(store.isFresh)") { await readMachines() }
+        .task(id: "\(store.hub)/\(state?.db ?? "")/\(task.owner)/\(store.isFresh)") {
+            _ = try? await AgentTaskCostsReader.readOnce(store: store, agent: task.owner)
+        }
     }
 
     @ViewBuilder private var content: some View {
@@ -89,6 +92,7 @@ struct TaskPanel: View {
         section(String(l10n: "Runs on")) {
             if let provider = providerWords { providerRow(provider) }
             serverRow
+            costRow
         }
         let subtasks = (state?.tasks ?? []).filter { $0.parent == task.id }
         if !subtasks.isEmpty {
@@ -238,6 +242,44 @@ struct TaskPanel: View {
     }
 
     // MARK: Runs on
+
+    /// The task's list price, tokens, calls, and duration (SMB audit S6, owner approval of 2 December 2026), shown once
+    /// the agent's `TaskTokenSeries` reading holds tokens for this task. Hover shows the 4-way token breakdown + models.
+    @ViewBuilder private var costRow: some View {
+        if let series: TaskTokenSeries = store.reading(AgentTaskCostsReader.name(for: task.owner)) {
+            let totals = TaskCostBreakdown.taskLifetime(task.id, in: series)
+            if !totals.isEmpty {
+                let now = state?.time ?? Date().timeIntervalSince1970
+                let duration = TaskDuration.of(task, now: now)
+                let price = TokenFormat.money(totals.cost, cents: true)
+                let detail = [
+                    String(l10n: "\(TokenFormat.tokens(totals.tokens)) tokens"),
+                    String(l10n: "\(TokenFormat.count(totals.calls)) calls"),
+                    duration.live ? duration.text : String(l10n: "took \(duration.text)")
+                ].joined(separator: " · ")
+                HStack(spacing: 0) {
+                    RowMark {
+                        Image(systemName: "dollarsign.circle")
+                            .font(IconMetrics.symbol(Self.mark))
+                            .foregroundStyle(FleetStyle.muted)
+                    }.accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(verbatim: price).font(FormMetrics.text).monospacedDigit().foregroundStyle(FleetStyle.text)
+                            Text(String(l10n: "at list price")).font(FormMetrics.text).foregroundStyle(FleetStyle.muted)
+                        }.lineLimit(1)
+                        Text(verbatim: detail).font(FormMetrics.detail).monospacedDigit().foregroundStyle(FleetStyle.muted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 9)
+                .frame(minHeight: FormMetrics.twoLineRow)
+                .help(totals.breakdownWords())
+                .accessibilityIdentifier("task-cost")
+            }
+        }
+    }
 
     /// The AI provider of this attempt and the model that it used last, as the provider names it on the agent's server
     /// ("Claude Code · Opus 5.5"; `ModelWords`), with every model that the attempt used. Before the thread's reading the

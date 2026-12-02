@@ -205,6 +205,21 @@ struct FleetView: View {
                 .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
                 .environment(\.glyphPresence, glyphPresences)
         }
+        // **Shared agent task-cost drilldown modal** (`FleetStore.agentTasks`, `AgentTasksModal`), opened by clicking
+        // an agent row on `Agents` or `Settings › Stats`. Attached before `detail` so clicking a task row inside it
+        // opens `DetailCardView` on top and closing that card returns to the modal.
+        .fleetModal(item: $store.agentTasks, sized: { _ in AgentTasksModal.size },
+                    escape: { store.agentTasks = nil }, name: SetupChannel.agentTasksWindow) { card in
+            AgentTasksModal(store: store, agent: card.agent, initialPeriod: card.initialPeriod,
+                            openChat: {
+                                store.agentTasks = nil
+                                openAgent(card.agent, .chat)
+                            },
+                            done: { store.agentTasks = nil })
+                .id("\(store.hub)/\(card.agent)")
+                .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
+                .environment(\.glyphPresence, glyphPresences)
+        }
         // **A task and a job open as one card over the window** (`FleetStore.detail`, `DetailCardView`): the job level
         // as high as its content, the task level and an ask's card at their own size, built once (`sized`). Esc goes one
         // level back; Done and a click on the dimmed window close it. The job level keeps its top as it gets shorter, a
@@ -766,7 +781,7 @@ struct FleetView: View {
             // Tasks, from the sidebar or from an agent's chat panel with the back link to that chat: one case, so that the
             // board keeps its open rows when the sidebar's Tasks takes the link away.
             case .activity, .activityFrom: ActivityBoard(store: store, back: store.destination.tasksFrom)
-            case .agents: AgentsPage(store: store) { openAgent($0, .chat) }
+            case .agents: AgentsPage(store: store) { store.showAgentTasks($0) }
             case .addAgent: addAgentPage
             case .settings, .server, .addServer, .app, .connectKey: EmptyView()
             // Signing a machine's runtime in: its own wizard, as adding a machine has one.

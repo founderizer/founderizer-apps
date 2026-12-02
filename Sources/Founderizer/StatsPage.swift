@@ -17,6 +17,7 @@ struct StatsPage: View {
     /// The words of the page's last read that failed, and when the reads began to fail.
     @State private var failure: String?
     @State private var failedSince: ContinuousClock.Instant?
+    @State private var hoveredAgent: String?
     @Environment(\.glyphTeam) private var team
 
     /// The name of the page's reading in the store (`PageReadings`): the last 90 days, read once for every period, so
@@ -219,31 +220,56 @@ struct StatsPage: View {
         let height = split == .agents && groups.contains { $0.key.flatMap { AgentNames.shared.role($0) } != nil }
             ? FormMetrics.twoLineRow : FormMetrics.row
         return FormSection(split == .agents ? String(l10n: "Agents") : String(l10n: "Models")) {
-            Grid(alignment: .trailing, horizontalSpacing: 16, verticalSpacing: 0) {
+            Grid(alignment: .trailing, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
-                    Color.clear.frame(height: 1).gridColumnAlignment(.leading)
-                    if most > 0 { Text(verbatim: String(l10n: "Per day")).gridColumnAlignment(.leading) }
-                    ForEach(Self.columns, id: \.self) { Text($0) }
+                    Color.clear.frame(height: 1).padding(.leading, FormMetrics.rowInset).gridColumnAlignment(.leading)
+                    if most > 0 { Text(verbatim: String(l10n: "Per day")).padding(.leading, 16).gridColumnAlignment(.leading) }
+                    ForEach(Array(Self.columns.enumerated()), id: \.offset) { idx, title in
+                        Text(title)
+                            .padding(.leading, 16)
+                            .padding(.trailing, idx == Self.columns.count - 1 ? FormMetrics.rowInset : 0)
+                    }
                 }
                 .font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
                 .padding(.bottom, 6)
                 ForEach(groups) { group in
+                    let clickable = split == .agents && group.key != nil
                     Divider().overlay(FleetStyle.line).gridCellUnsizedAxes(.horizontal)
                     GridRow {
-                        rowName(group.key).frame(minHeight: height)
-                        if most > 0 { strip(days[group.id] ?? [], most: most, tint: tint(of: group.key, looks: looks)) }
-                        cell(TokenFormat.column(group.totals.input))
-                        cell(TokenFormat.column(group.totals.cacheRead))
-                        cell(TokenFormat.column(group.totals.cacheWrite))
-                        cell(TokenFormat.column(group.totals.output))
-                        cell(TokenFormat.column(group.totals.calls))
-                        cell(TokenFormat.money(group.totals.cost, cents: true))
+                        rowName(group.key).frame(minHeight: height).padding(.leading, FormMetrics.rowInset)
+                        if most > 0 { strip(days[group.id] ?? [], most: most, tint: tint(of: group.key, looks: looks)).padding(.leading, 16) }
+                        cell(TokenFormat.column(group.totals.input)).padding(.leading, 16)
+                        cell(TokenFormat.column(group.totals.cacheRead)).padding(.leading, 16)
+                        cell(TokenFormat.column(group.totals.cacheWrite)).padding(.leading, 16)
+                        cell(TokenFormat.column(group.totals.output)).padding(.leading, 16)
+                        cell(TokenFormat.column(group.totals.calls)).padding(.leading, 16)
+                        HStack(spacing: 6) {
+                            cell(TokenFormat.money(group.totals.cost, cents: true))
+                            if clickable {
+                                Image(systemName: "chevron.right")
+                                    .font(IconMetrics.symbol(10, weight: .semibold))
+                                    .foregroundStyle(hoveredAgent == group.key ? FleetStyle.muted : FleetStyle.muted.opacity(0.5))
+                            }
+                        }
+                        .padding(.leading, 16).padding(.trailing, FormMetrics.rowInset)
                     }
+                    .frame(maxHeight: .infinity)
                     .font(FormMetrics.text).monospacedDigit()
                     .foregroundStyle(fresh ? FleetStyle.text : FleetStyle.muted)
+                    .background(clickable && hoveredAgent == group.key ? FleetStyle.lifted : Color.clear)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        guard clickable, let key = group.key else { return }
+                        hoveredAgent = inside ? key : (hoveredAgent == key ? nil : hoveredAgent)
+                    }
+                    .onTapGesture {
+                        guard clickable, let key = group.key else { return }
+                        store.showAgentTasks(key, period: period)
+                    }
+                    .accessibilityIdentifier(clickable && group.key != nil ? "stats-agent-\(group.key!)" : "")
                 }
             }
-            .padding(.horizontal, FormMetrics.rowInset).padding(.top, FormMetrics.rowInset).padding(.bottom, 4)
+            .padding(.top, FormMetrics.rowInset).padding(.bottom, 4)
         }
     }
 

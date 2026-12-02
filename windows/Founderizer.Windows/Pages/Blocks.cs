@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.UI;
 
 namespace Founderizer.Windows.Pages;
 
@@ -42,7 +43,8 @@ internal static class Blocks
     /// script, and no other text has them.</summary>
     public static StackPanel Of(IReadOnlyList<MessageBlock> blocks, string text, bool script = false, Measure? measure = null,
                                 bool card = false, bool copies = false, bool centred = false,
-                                IReadOnlyList<ValueList<CardValue>>? values = null)
+                                IReadOnlyList<ValueList<CardValue>>? values = null, bool inBubble = false,
+                                Action<TextBlock>? onText = null)
     {
         var m = measure ?? Measure.Chat;
         var panel = new StackPanel();
@@ -52,8 +54,10 @@ internal static class Blocks
         {
             var block = blocks[index];
             var chips = values is not null && !script && index < values.Count ? values[index] : null;
-            var view = Block(block, script, m, card, copies && !script, centred, chips);
+            var view = Block(block, script, m, card, copies && !script, centred, chips, inBubble, onText);
             double top = before is null ? 0
+                : inBubble && before.Kind == MessageBlock.Kinds.Quote && block.Kind != MessageBlock.Kinds.Quote ? 6
+                : inBubble && block.Kind == MessageBlock.Kinds.Quote ? 12
                 : before.Kind == MessageBlock.Kinds.Item && block.Kind == MessageBlock.Kinds.Item ? m.ItemGap
                 : block.Kind == MessageBlock.Kinds.Table ? m.BlockGap + 2 : m.BlockGap;
             var margin = view.Margin;
@@ -65,7 +69,7 @@ internal static class Blocks
     }
 
     private static FrameworkElement Block(MessageBlock block, bool script, Measure m, bool card, bool copies, bool centred,
-                                          IReadOnlyList<CardValue>? values)
+                                          IReadOnlyList<CardValue>? values, bool inBubble, Action<TextBlock>? onText)
     {
         switch (block.Kind)
         {
@@ -73,6 +77,7 @@ internal static class Blocks
             {
                 var heading = Valued(block.Text, values, m, semibold: true, size: m.Heading);
                 if (m == Measure.Chat) heading.Words.FontFamily = Look.Display;
+                onText?.Invoke(heading.Words);
                 return heading.View;
             }
             case MessageBlock.Kinds.Item:
@@ -82,22 +87,49 @@ internal static class Blocks
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 var marker = Look.Words(block.Marker.Length > 0 ? block.Marker : "•", m.Size, m.Line, wrap: false);
                 marker.HorizontalAlignment = HorizontalAlignment.Right;
-                var words = Valued(block.Text, values, m).View;
-                Grid.SetColumn(words, 1);
+                var words = Valued(block.Text, values, m);
+                onText?.Invoke(words.Words);
+                Grid.SetColumn(words.View, 1);
                 grid.Children.Add(marker);
-                grid.Children.Add(words);
+                grid.Children.Add(words.View);
                 return grid;
             }
             case MessageBlock.Kinds.Quote:
             {
-                var words = Valued(block.Text, values, m, Look.Muted).View;
-                words.Margin = new Thickness(12, 0, 0, 0);
+                if (inBubble)
+                {
+                    var words = Valued(block.Text, values, m, Look.Brush(Look.White(0.72)), size: 12.5);
+                    words.Words.MaxLines = 3;
+                    words.Words.TextTrimming = TextTrimming.CharacterEllipsis;
+                    var row = new Grid
+                    {
+                        ColumnSpacing = 8,
+                        ColumnDefinitions =
+                        {
+                            new ColumnDefinition { Width = GridLength.Auto },
+                            new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                        },
+                        Children = { new Rectangle { Width = 2, Fill = Look.Brush(Look.White(0.35)), RadiusX = 1, RadiusY = 1 } },
+                    };
+                    Grid.SetColumn(words.View, 1);
+                    row.Children.Add(words.View);
+                    return new Border
+                    {
+                        Background = new SolidColorBrush(Color.FromArgb(56, 0, 0, 0)),
+                        CornerRadius = new CornerRadius(6),
+                        Padding = new Thickness(9, 5, 9, 5),
+                        Child = row,
+                    };
+                }
+                var plain = Valued(block.Text, values, m, Look.Muted);
+                onText?.Invoke(plain.Words);
+                plain.View.Margin = new Thickness(12, 0, 0, 0);
                 return new Grid
                 {
                     Children =
                     {
                         new Rectangle { Width = 3, Fill = Look.Line, HorizontalAlignment = HorizontalAlignment.Left, RadiusX = 1.5, RadiusY = 1.5 },
-                        words,
+                        plain.View,
                     },
                 };
             }
@@ -134,6 +166,7 @@ internal static class Blocks
             {
                 var words = Valued(block.Text, values, m);
                 if (centred) words.Words.TextAlignment = TextAlignment.Center;
+                onText?.Invoke(words.Words);
                 return words.View;
             }
         }

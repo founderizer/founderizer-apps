@@ -93,7 +93,8 @@ public static class KeyHold
     /// <summary>The words of a box in the state, or null for a name that is no box.</summary>
     internal static string? TextOf(StoreState s, string box)
     {
-        if (box.StartsWith("agent:", StringComparison.Ordinal)) return s.Drafts.GetValueOrDefault(box[6..], "");
+        if (box.StartsWith("agent:", StringComparison.Ordinal))
+            return ChatQuote.OwnerTypedText(s.QuotesFor(box), s.Drafts.GetValueOrDefault(box[6..], ""));
         if (box.StartsWith("need:", StringComparison.Ordinal) && long.TryParse(box.AsSpan(5), out var need))
             return s.AnswerDrafts.GetValueOrDefault(need, "");
         if (box.StartsWith("talk:", StringComparison.Ordinal) && long.TryParse(box.AsSpan(5), out var card))

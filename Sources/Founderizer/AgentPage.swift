@@ -191,7 +191,7 @@ struct AgentPage: View {
                 AgentSetupView(store: store, agent: agent)
             }
         case .behaviour: BehaviourView(store: store, team: team, agent: agent, open: open)
-        case .tasks: ActivityBoard(store: store, scope: agent)
+        case .tasks: AgentTasksPage(store: store, agent: agent)
         case .kpis: KPIsTab(store: store, agent: agent)
         case .people: AgentPeoplePart(store: store, agent: agent)
         case .canUse: AgentCanUsePart(store: store, agent: agent)

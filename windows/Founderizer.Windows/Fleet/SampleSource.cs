@@ -36,6 +36,7 @@ public sealed partial class SampleSource : IFleetSource
     private readonly ImmutableDictionary<string, ChatPageState> chats;
     private readonly ImmutableDictionary<long, TaskPageState> tasks;
     private ImmutableDictionary<string, string> drafts = ImmutableDictionary<string, string>.Empty;
+    private ImmutableDictionary<string, ValueList<ChatQuote>> quotes = ImmutableDictionary<string, ValueList<ChatQuote>>.Empty;
     private ImmutableDictionary<long, string> answerDrafts = ImmutableDictionary<long, string>.Empty;
     private ImmutableDictionary<long, string> clarifyDrafts = ImmutableDictionary<long, string>.Empty;
     /// <summary>The presses on a card with steps, as the store keeps them (StoreState.Presses).</summary>
@@ -108,6 +109,35 @@ public sealed partial class SampleSource : IFleetSource
     public void SetDraft(string agent, string text)
     {
         lock (gate) drafts = text.Length == 0 ? drafts.Remove(agent) : drafts.SetItem(agent, text);
+        Renew();
+    }
+
+    public void AddQuote(string composer, ChatQuote quote)
+    {
+        lock (gate) quotes = quotes.SetItem(composer, ValueList.Of(quotes.GetValueOrDefault(composer, ValueList<ChatQuote>.Empty).Append(quote)));
+        Renew();
+    }
+
+    public void UpdateQuote(string composer, Guid id, string reply)
+    {
+        lock (gate)
+        {
+            var list = quotes.GetValueOrDefault(composer, ValueList<ChatQuote>.Empty);
+            if (list.Count == 0) return;
+            quotes = quotes.SetItem(composer, ValueList.Of(list.Select(q => q.Id == id ? q with { Reply = reply.Trim() } : q)));
+        }
+        Renew();
+    }
+
+    public void RemoveQuote(string composer, Guid id)
+    {
+        lock (gate)
+        {
+            var list = quotes.GetValueOrDefault(composer, ValueList<ChatQuote>.Empty);
+            if (list.Count == 0) return;
+            var kept = list.Where(q => q.Id != id).ToList();
+            quotes = kept.Count == 0 ? quotes.Remove(composer) : quotes.SetItem(composer, ValueList.Of(kept));
+        }
         Renew();
     }
 
@@ -295,6 +325,7 @@ public sealed partial class SampleSource : IFleetSource
         TaskPages = tasks,
         Outputs = outputs,
         Drafts = drafts,
+        Quotes = quotes,
         AnswerDrafts = answerDrafts,
         ClarifyDrafts = clarifyDrafts,
         KeysKept = keysKept,

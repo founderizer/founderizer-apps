@@ -77,6 +77,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     private readonly AgentGlyph pillMark = new() { Side = 22, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock pillWords = Look.Words("", semibold: true, wrap: false);
     private readonly Field composer;
+    private readonly QuoteOverlay quotes;
     private readonly AgentPanelView panel = new();
     private StoreState state = new();
     private DateTimeOffset now;
@@ -132,7 +133,12 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         };
         composer.Typed += text => source.SetDraft(agent, text);
         // Words that look like a key wait for his choice (KeyHold): they stay in the field, and "Keep it" lets them go.
-        composer.HoldsKey = text => source.State.HoldsKey(KeyHold.Chat(agent), text);
+        composer.HoldsKey = text => source.State.HoldsKey(KeyHold.Chat(agent), ChatQuote.OwnerTypedText(source.State.QuotesFor("agent:" + agent), text));
+        quotes = new QuoteOverlay(
+            quote => source.AddQuote("agent:" + agent, quote),
+            () => composer.Box.Focus(FocusState.Programmatic),
+            () => composer.Visibility == Visibility.Visible);
+        Unloaded += (_, _) => quotes.Hide();
         composer.KeepPressed += () => source.KeepKey(KeyHold.Chat(agent));
         // A key that he pastes here waits for his choice too, and "Save it as a secret" puts it into Save a secret (U5d).
         composer.PasteHold = () => KeyHold.Pasted(source.State, agent);
@@ -248,6 +254,11 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         note.Text = model.Composer.Note ?? "";
         note.Foreground = model.Composer.NoteIsWarning ? Look.Orange : Look.Muted;
         note.Visibility = model.Composer.Note is null ? Visibility.Collapsed : Visibility.Visible;
+        var composerKey = "agent:" + agent;
+        composer.ShowQuoteChips(model.Composer.Quotes.Select(q => (UIElement)new QuoteChipView(
+            q,
+            (qid, reply) => source.UpdateQuote(composerKey, qid, reply),
+            qid => source.RemoveQuote(composerKey, qid))).ToList());
         composer.ShowChips(model.Composer.Chips.Select(chip => (UIElement)new FileChipView(chip, Chip, Thumb(chip))).ToList());
         var tint = Look.Tint(MarkLook.Of(next.MarkOf(agent), AgentState.Online, moves: false));
         composer.Tint(tint.Fill, tint.Ink);
@@ -416,6 +427,8 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
 
 
     public bool CanSendTicks(long need, int ticked) => OptionsModel.CanSendTicks(state, DateTimeOffset.UtcNow, need, ticked);
+
+    public void AttachQuotable(TextBlock block) => quotes.Attach(block);
 
     public async void AddFiles(long need)
     {

@@ -43,6 +43,9 @@ internal interface IThreadContext : IAnswers
     /// <summary>"Open agent thread", or a child agent in the panel: its thread takes the task thread's place.</summary>
     void OpenChild(ToolKey child) { }
 
+    /// <summary>Wires a selectable text block in a reply or task note for Quote and inline reply.</summary>
+    void AttachQuotable(TextBlock block) { }
+
     /// <summary>"Back" over a child agent's thread: one level up.</summary>
     void CloseChild() { }
 
@@ -592,7 +595,7 @@ internal sealed class RowFactory : IElementFactory
     {
         RowKind.Stamp => new StampRowView(),
         RowKind.Own => new OwnRowView(context),
-        RowKind.Reply => new ReplyRowView(),
+        RowKind.Reply => new ReplyRowView(context),
         RowKind.Request => new RequestRowView(context, shrinks, grows),
         RowKind.Waiting => new WaitingRowView(),
         RowKind.Earlier => new EarlierRowView(context),
@@ -740,14 +743,24 @@ internal sealed class OwnRowView : RowView
 
     protected override void DrawRow(ThreadItem item)
     {
-        words.Text = item.Model switch
+        var text = item.Model switch
         {
             OwnRow own => own.Row.Text,
             ChatRow row => row.Text,
             string asks => asks,
             _ => "",
         };
-        bubbleCell.Visibility = words.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (text.Length > 0 && MessageBlock.Parse(text) is { Count: > 0 } blocks &&
+            (blocks.Count > 1 || blocks[0].Kind != MessageBlock.Kinds.Paragraph))
+        {
+            bubble.Child = Blocks.Of(blocks, text, inBubble: true);
+        }
+        else
+        {
+            words.Text = text;
+            bubble.Child = words;
+        }
+        bubbleCell.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         var hand = item.Model switch { OwnRow own => own.Row.Hand, ChatRow row => row.Hand, _ => HandLook.His };
         Look.OwnBubble(bubble, hand, Room);
         mark.Show(hand.Mark);
@@ -765,13 +778,16 @@ internal sealed class OwnRowView : RowView
 /// <summary>An agent's reply, or a task's progress note, as plain text in its blocks (AgentReply), 14 on 22.</summary>
 internal sealed class ReplyRowView : RowView
 {
+    private readonly IThreadContext? context;
     private readonly ContentControl content = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
     // Most replies are one paragraph: the view keeps its one text block and changes only its words.
     private readonly TextBlock paragraph = Blocks.Selectable("");
     private readonly MessageFooter footer = new(right: false);
 
-    public ReplyRowView()
+    public ReplyRowView(IThreadContext? context = null)
     {
+        this.context = context;
+        context?.AttachQuotable(paragraph);
         Children.Add(new StackPanel { Children = { content, footer } });
         PointerEntered += (_, _) => footer.Pointer(true);
         PointerExited += (_, _) => footer.Pointer(false);
@@ -796,7 +812,7 @@ internal sealed class ReplyRowView : RowView
             Blocks.Fill(paragraph, blocks.Count == 0 ? text : blocks[0].Text);
             content.Content = paragraph;
         }
-        else content.Content = Blocks.Of(blocks, text);
+        else content.Content = Blocks.Of(blocks, text, onText: context is null ? null : context.AttachQuotable);
     }
 }
 

@@ -39,6 +39,11 @@ public interface IFleetSource : IAsyncDisposable
     /// <summary>His words in a chat's composer, kept as he types.</summary>
     void SetDraft(string agent, string text);
 
+    /// <summary>Adds, updates or removes a compact quoted reply chip in a chat or task composer.</summary>
+    void AddQuote(string composer, ChatQuote quote);
+    void UpdateQuote(string composer, Guid id, string reply);
+    void RemoveQuote(string composer, Guid id);
+
     /// <summary>Sends the chat's draft through the store's outbox. Null when it went; else the owner's words.</summary>
     Task<string?> SendMessageAsync(string agent);
 

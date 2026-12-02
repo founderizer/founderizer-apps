@@ -203,6 +203,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     private bool loaded;
     private readonly Button latest;
     private readonly PageServices services;
+    private readonly QuoteOverlay quotes;
 
     public TaskPage(long id, PageServices services)
     {
@@ -255,6 +256,11 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
             _ = source.GuideAsync(id, guidance.Box.Text);
             guidance.Clear();
         };
+        quotes = new QuoteOverlay(
+            quote => source.AddQuote("task:" + id, quote),
+            () => guidance.Box.Focus(FocusState.Programmatic),
+            () => guidance.Visibility == Visibility.Visible);
+        Unloaded += (_, _) => quotes.Hide();
 
         // "Latest" while the thread stands away from its end (the Mac's TaskView, FleetCore's ChatEnd), as in a chat:
         // the library's word for it is the chat's (ChatModel.LatestWords).
@@ -356,7 +362,14 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
         thread.Scroll.Margin = new Thickness(0, 0, 0, model.Guidance is not null ? 104 : model.Controls is not null ? 52 : 0);
         latest.Margin = new Thickness(0, 0, 12, thread.Scroll.Margin.Bottom + 24);
         if (model.Guidance is { } g)
+        {
+            var composerKey = "task:" + id;
+            guidance.ShowQuoteChips(next.QuotesFor(composerKey).Select(q => (UIElement)new QuoteChipView(
+                q,
+                (qid, reply) => source.UpdateQuote(composerKey, qid, reply),
+                qid => source.RemoveQuote(composerKey, qid))).ToList());
             guidance.Show(g.Placeholder, false, GuidanceModel.CanSend(next, at, id, guidance.Box.Text));
+        }
 
         var rows = new List<ThreadItem>();
         RowKind? previous = null;
@@ -713,4 +726,5 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     public bool CanSendTicks(long need, int ticked) => false;
     public bool IsOpen(long need, string part) => false;
     public void SetOpen(long need, string part, bool open) { }
+    public void AttachQuotable(TextBlock block) => quotes.Attach(block);
 }

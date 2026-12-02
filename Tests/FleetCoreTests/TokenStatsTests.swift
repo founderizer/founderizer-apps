@@ -164,4 +164,58 @@ struct TokenStatsTests {
         #expect(TokenStats.days(count: 3, at: time, zone: utc.timeZone) == ["2026-11-17", "2026-11-18", "2026-11-19"])
         #expect(TokenStats.days(count: 90, at: time, zone: utc.timeZone).count == 90)
     }
+
+    /// **Per-task token series (`GET /ui/costs?by=day,task,model`)**: decodes, filters bad rows, sums multiple models
+    /// per task, keeps standing/chat (`task == nil`) separate so `byTask + standing == total`, and formats durations.
+    @Test func taskTokenSeriesReconcilesTasksAndStandingAndFormatsDuration() throws {
+        let json = """
+        {"db": "g1", "from": 1.0, "to": 2.0, "by": ["day", "task", "model"], "unit": "list dollars",
+         "zone": "UTC", "slot_seconds": 900,
+         "rows": [{"day": "2026-12-01", "task": 10, "model": "claude-opus-5-5", "input": 100, "cache_read": 900,
+                   "cache_write": 50, "output": 20, "calls": 3, "cost": 1.50},
+                  {"day": "2026-12-02", "task": 10, "model": "claude-haiku-5-5", "input": 50, "cache_read": 0,
+                   "cache_write": 0, "output": 10, "calls": 1, "cost": 0.10},
+                  {"day": "2026-12-02", "task": 11, "model": "own/qwen3:32b", "input": 500, "cache_read": 0,
+                   "cache_write": 0, "output": 100, "calls": 2, "cost": 0.0},
+                  {"day": "2026-12-02", "task": null, "model": "claude-opus-5-5", "input": 40, "cache_read": 200,
+                   "cache_write": 0, "output": 15, "calls": 2, "cost": 0.40},
+                  {"day": "2026-11-01", "task": 9, "model": "claude-opus-5-5", "input": 999, "cache_read": 0,
+                   "cache_write": 0, "output": 0, "calls": 1, "cost": 9.99},
+                  {"day": "2026-12-02", "task": 12, "model": "x", "input": -5, "cache_read": 0,
+                   "cache_write": 0, "output": 0, "calls": 1, "cost": 0.1}]}
+        """
+        let decoded = try JSONDecoder().decode(TaskTokenSeries.self, from: Data(json.utf8))
+        let checked = try #require(decoded.checked(database: "g1"))
+        #expect(checked.rows.count == 5)
+        #expect(decoded.checked(database: "g2") == nil)
+
+        let breakdown = TaskCostBreakdown(series: checked, days: ["2026-12-01", "2026-12-02"])
+        #expect(breakdown.byTask[10]?.tokens == 1_130 && breakdown.byTask[10]?.calls == 4)
+        #expect(breakdown.byTask[10]?.models == ["claude-opus-5-5", "claude-haiku-5-5"])
+        #expect(breakdown.byTask[11]?.cost == 0.0)
+        #expect(breakdown.standing.tokens == 255 && breakdown.standing.cost == 0.40)
+        let summedTokens = breakdown.byTask.values.reduce(0) { $0 + $1.tokens } + breakdown.standing.tokens
+        #expect(summedTokens == breakdown.total.tokens)
+        #expect(abs((breakdown.total.cost ?? 0) - 2.0) < 0.0001)
+        #expect(TaskCostBreakdown.taskLifetime(9, in: checked).tokens == 999)
+
+        #expect(TaskDuration.format(0) == "<1s")
+        #expect(TaskDuration.format(42) == "42s")
+        #expect(TaskDuration.format(1120) == "18m 40s")
+        #expect(TaskDuration.format(7200) == "2h")
+        #expect(TaskDuration.format(4320) == "1h 12m")
+        #expect(TaskDuration.format(90000) == "1d 1h")
+
+        // Orphan tasks from breakdown still appear in modal mode (sorted by cost desc) so rows reconcile with total.
+        let orphanRows = AgentTaskTable.entries(
+            agent: "dev", state: nil, breakdown: breakdown, periodDays: 7, status: .all,
+            sort: .cost, ascending: false, includeOrphanSpend: true, now: 1_796_200_000
+        )
+        #expect(orphanRows.map(\.id) == ["task-10", "task-11"])
+        let noOrphans = AgentTaskTable.entries(
+            agent: "dev", state: nil, breakdown: breakdown, periodDays: 7, status: .all,
+            sort: .when, ascending: false, includeOrphanSpend: false, now: 1_796_200_000
+        )
+        #expect(noOrphans.isEmpty)
+    }
 }

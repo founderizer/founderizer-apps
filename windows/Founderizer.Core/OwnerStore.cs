@@ -1148,13 +1148,66 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     public void SetDraft(string agent, string text)
     {
-        var key = KeyInText.Contains(text);
+        var key = KeyInText.Contains(ChatQuote.OwnerTypedText(State.QuotesFor("agent:" + agent), text));
         Update(x => x with
         {
             Drafts = text.Length == 0 ? x.Drafts.Remove(agent) : x.Drafts.SetItem(agent, text),
             KeyDrafts = key ? x.KeyDrafts.Add(KeyHold.Chat(agent)) : x.KeyDrafts,
         });
         KeepDrafts();
+    }
+
+    public void AddQuote(string composer, ChatQuote quote)
+    {
+        Update(x =>
+        {
+            var next = ValueList.Of(x.QuotesFor(composer).Append(quote));
+            var quotes = x.Quotes.SetItem(composer, next);
+            var keyDrafts = x.KeyDrafts;
+            if (composer.StartsWith("agent:", StringComparison.Ordinal))
+            {
+                var agent = composer["agent:".Length..];
+                if (KeyInText.Contains(ChatQuote.OwnerTypedText(next, x.Drafts.GetValueOrDefault(agent, ""))))
+                    keyDrafts = keyDrafts.Add(KeyHold.Chat(agent));
+            }
+            return x with { Quotes = quotes, KeyDrafts = keyDrafts };
+        });
+    }
+
+    public void UpdateQuote(string composer, Guid id, string reply)
+    {
+        Update(x =>
+        {
+            var list = x.QuotesFor(composer);
+            if (list.Count == 0) return x;
+            var trimmed = reply.Trim();
+            var next = ValueList.Of(list.Select(q => q.Id == id ? q with { Reply = trimmed } : q));
+            var quotes = x.Quotes.SetItem(composer, next);
+            var keyDrafts = x.KeyDrafts;
+            if (composer.StartsWith("agent:", StringComparison.Ordinal))
+            {
+                var agent = composer["agent:".Length..];
+                if (KeyInText.Contains(ChatQuote.OwnerTypedText(next, x.Drafts.GetValueOrDefault(agent, ""))))
+                    keyDrafts = keyDrafts.Add(KeyHold.Chat(agent));
+            }
+            return x with { Quotes = quotes, KeyDrafts = keyDrafts };
+        });
+    }
+
+    public void RemoveQuote(string composer, Guid id)
+    {
+        Update(x =>
+        {
+            var list = x.QuotesFor(composer);
+            if (list.Count == 0) return x;
+            var kept = list.Where(q => q.Id != id).ToList();
+            return x with { Quotes = kept.Count == 0 ? x.Quotes.Remove(composer) : x.Quotes.SetItem(composer, ValueList.Of(kept)) };
+        });
+    }
+
+    public void ClearQuotes(string composer)
+    {
+        Update(x => x.Quotes.ContainsKey(composer) ? x with { Quotes = x.Quotes.Remove(composer) } : x);
     }
 
     public void SetAnswerDraft(long need, string text)
@@ -1450,9 +1503,12 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// hub or database goes up again to the hub of now first (<see cref="FreshFilesAsync"/>).</summary>
     public async Task<string?> SendMessageAsync(string agent, string? text = null)
     {
-        var words = text ?? State.Drafts.GetValueOrDefault(agent, "");
-        if (State.HoldsKey(KeyHold.Chat(agent), words)) return null;
         var composer = "agent:" + agent;
+        var quotes = State.QuotesFor(composer);
+        var raw = text ?? State.Drafts.GetValueOrDefault(agent, "");
+        var typed = text is null ? ChatQuote.OwnerTypedText(quotes, raw) : raw;
+        if (State.HoldsKey(KeyHold.Chat(agent), typed)) return null;
+        var words = text is null ? ChatQuote.Compose(quotes, raw) : raw;
         if (await FreshFilesAsync(composer) is { } waits) return waits;
         var (files, places) = FilesWithPlaces(State, composer);
         return await WriteAsync(words, recipient: agent, files: files, places: places);
@@ -1732,9 +1788,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
     public Task<string?> GuideAsync(long task, string text)
     {
         var s = State;
+        var composer = "task:" + task;
+        var composed = ChatQuote.Compose(s.QuotesFor(composer), text);
         var attempt = s.TaskPages.TryGetValue(task, out var page) ? page.Task.Attempt
             : s.Fleet?.Tasks.FirstOrDefault(t => t.Id == task)?.Attempt ?? 0;
-        return attempt > 0 ? WriteAsync(text, command: OwnerCommand.Steer(task, attempt), feature: "task_steering") : NoWrite;
+        if (attempt <= 0 || composed.Length == 0) return NoWrite;
+        ClearQuotes(composer);
+        return WriteAsync(composed, command: OwnerCommand.Steer(task, attempt), feature: "task_steering");
     }
 
     /// <summary>**His message under a card** (Needs clarification, owner feature `need_clarify`; the owner, 20 November
@@ -2165,11 +2225,14 @@ public sealed partial class OwnerStore : IAsyncDisposable
             lock (talkSends) talkSends[request.RequestId] = shown.Count(m => m.FromOwner && m.Text == request.Text);
         }
         var x = WithClaims(AppendToOutbox(state, request));
+        var draftBox = draft is not null ? "agent:" + draft : null;
+        var clearsDraft = draft is not null && draftBox is not null
+            && ChatQuote.Compose(x.QuotesFor(draftBox), x.Drafts.GetValueOrDefault(draft, "")) == request.Text;
         x = x with
         {
             AnswersTaken = request.NeedId is { } id ? x.AnswersTaken.Remove(id) : x.AnswersTaken,
-            Drafts = draft is not null && x.Drafts.GetValueOrDefault(draft, "").Trim() == request.Text
-                ? x.Drafts.Remove(draft) : x.Drafts,
+            Drafts = clearsDraft ? x.Drafts.Remove(draft!) : x.Drafts,
+            Quotes = clearsDraft ? x.Quotes.Remove(draftBox!) : x.Quotes,
             // **Gone from the card's field once the outbox has his message, and the link comes back** (the Mac's
             // sendClarify): a request that the hub did not confirm goes again from the outbox, and words left in the
             // field would go a second time with a second Send. A refused one gives them back at its Discard.
@@ -2445,6 +2508,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             var y = ApplyLoadedOutbox(x, kept) with
             {
                 Drafts = ImmutableDictionary<string, string>.Empty,
+                Quotes = ImmutableDictionary<string, ValueList<ChatQuote>>.Empty,
                 AnswerDrafts = ImmutableDictionary<long, string>.Empty,
                 ClarifyDrafts = ImmutableDictionary<long, string>.Empty,
                 HeldAnswers = x.HeldAnswers.RemoveRange(heldWords.Select(h => h.Need)),

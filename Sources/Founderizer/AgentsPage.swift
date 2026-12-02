@@ -178,7 +178,7 @@ struct AgentsPage: View {
         .accessibilityLabel([agent.name.agentLabel, AgentNames.shared.role(agent.name) ?? "", server?.name ?? "",
                              work.map(nowWords) ?? "", work.map(daysWords) ?? "", account.name, account.usage]
             .filter { !$0.isEmpty }.joined(separator: ", "))
-        .accessibilityHint("Opens its chat")
+        .accessibilityHint("Shows its tasks and cost")
         .accessibilityIdentifier("agents-\(agent.name)")
     }
 

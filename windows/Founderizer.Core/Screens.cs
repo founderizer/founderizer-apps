@@ -613,19 +613,23 @@ public static partial class Screens
 
     private static ComposerModel Composer(StoreState s, string agent, bool canChat, DateTimeOffset now)
     {
+        var composer = "agent:" + agent;
         var draft = s.Drafts.GetValueOrDefault(agent, "");
-        var count = Characters(draft.Trim());
+        var quotes = s.QuotesFor(composer);
+        var composed = ChatQuote.Compose(quotes, draft);
+        var count = Characters(composed);
         string? note = null;
         var warning = false;
         if (!canChat) { note = UnavailableWords(s, agent); warning = true; }
         else if (s.StorageError is not null) { note = s.StorageError; warning = true; }
         else if (s.FileError is not null) { note = s.FileError; warning = true; }
-        else if (s.FileWaitWords("agent:" + agent) is { } wait) { note = wait.Words; warning = wait.Warning; }
+        else if (s.FileWaitWords(composer) is { } wait) { note = wait.Words; warning = wait.Warning; }
         else if (count > StoreState.TextLimit) { note = "Use no more than 16,000 characters."; warning = true; }
         else if (count > 15_500) note = $"{count.ToString("N0", CultureInfo.CurrentCulture)} of 16,000 characters";
-        var files = Unsent(s, s.Staged.GetValueOrDefault("agent:" + agent));
-        var waits = s.FilesWait("agent:" + agent);
-        var hold = canChat ? KeyHold.Of(s, KeyHold.Chat(agent), draft, agent) : null;
+        var files = Unsent(s, s.Staged.GetValueOrDefault(composer));
+        var waits = s.FilesWait(composer);
+        var typed = ChatQuote.OwnerTypedText(quotes, draft);
+        var hold = canChat ? KeyHold.Of(s, KeyHold.Chat(agent), typed, agent) : null;
         return new ComposerModel
         {
             KeyHold = hold,
@@ -633,9 +637,10 @@ public static partial class Screens
             ShowsField = canChat,
             ShowsPlus = canChat && s.Offers("attachments"),
             Draft = draft,
+            Quotes = quotes,
             Files = files,
             Chips = ValueList.Of(files.Select(f => Chip(s, f))),
-            PlusHover = AttachWords.PlusHover(s.Staged.GetValueOrDefault("agent:" + agent)?.Count ?? 0),
+            PlusHover = AttachWords.PlusHover(s.Staged.GetValueOrDefault(composer)?.Count ?? 0),
             Note = note,
             NoteIsWarning = warning,
             // A file on its way, or one that did not go, holds the message back (filesAreWaiting), and so do words that
@@ -1656,6 +1661,7 @@ public sealed record ComposerModel
     public bool ShowsField { get; init; }
     public bool ShowsPlus { get; init; }
     public string Draft { get; init; } = "";
+    public ValueList<ChatQuote> Quotes { get; init; } = ValueList<ChatQuote>.Empty;
     public ValueList<StagedFile> Files { get; init; } = ValueList<StagedFile>.Empty;
     /// <summary>Each file of <see cref="Files"/> as its chip draws it.</summary>
     public ValueList<FileChip> Chips { get; init; } = ValueList<FileChip>.Empty;
@@ -2552,9 +2558,12 @@ public sealed record GuidanceModel
     public string SendHover { get; init; } = "";
 
     /// <summary>Send shows while the store can write in the scope of <paramref name="task"/> (R23, as on the Mac) and
-    /// the box holds words, at most 4000 characters.</summary>
-    public static bool CanSend(StoreState s, DateTimeOffset now, long task, string text) =>
-        s.CanWrite(OutboxScope.Task(task), now) && text.Trim().Length > 0 && text.Length <= 4000;
+    /// the composed guidance holds words, at most 4000 characters.</summary>
+    public static bool CanSend(StoreState s, DateTimeOffset now, long task, string text)
+    {
+        var composed = ChatQuote.Compose(s.QuotesFor("task:" + task), text);
+        return s.CanWrite(OutboxScope.Task(task), now) && composed.Length > 0 && composed.Length <= 4000;
+    }
 }
 
 public sealed record Fact(string Label, string Value, string? Agent = null)

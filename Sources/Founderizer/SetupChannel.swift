@@ -536,6 +536,8 @@ final class SetupChannel {
     static let fleetWindow = "fleet"
     /// The window of the detail card over the fleet's window (`FleetView`'s `fleetModal` of `FleetStore.detail`).
     static let detailWindow = "detail-card"
+    /// The shared agent task-cost drilldown modal (`AgentTasksModal`, `FleetStore.agentTasks`).
+    static let agentTasksWindow = "agent-tasks-card"
     /// The take-over card's window (`TakeOverCard`).
     static let takeOverWindow = "take-over-card"
     private static let overLog = Logger(subsystem: "com.founderizer.app", category: "over")

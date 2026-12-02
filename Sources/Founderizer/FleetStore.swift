@@ -688,6 +688,8 @@ final class FleetStore {
             if !stepping, !keepsDetail, detail != nil { detail = nil }
             // A secret's card over the page goes with the page that it stood over (`secretCard`).
             if destination != oldValue, secretCard != nil { secretCard = nil }
+            // The agent task-cost drilldown modal goes with the page that opened it (`agentTasks`).
+            if destination != oldValue, agentTasks != nil { agentTasks = nil }
             // A chat that `setup_show` just opened keeps its mark; every other change of page ends it (`ShownPage`).
             if shown.chat != nil { shown.went(to: destination.agentTab == .chat ? destination.agentName : nil) }
             markRepliesSeen()
@@ -995,6 +997,12 @@ final class FleetStore {
     var agentAction: AgentActionRequest?
     /// Delete… from an agent's menu: its confirmation stands over the window until he answers it (`AgentDeleteCard`).
     var deleting: AgentDeleteRequest?
+    /// **Shared agent task-cost drilldown modal** (`AgentTasksModal`): opened from `Agents` and `Settings › Stats`.
+    var agentTasks: AgentTasksCard?
+    /// Opens the shared agent task-cost drilldown modal for `agent` without navigating away.
+    func showAgentTasks(_ agent: String, period: Int = 30) {
+        agentTasks = AgentTasksCard(agent: agent, initialPeriod: period)
+    }
     /// The knowledge file whose text Settings › Knowledge opens, asked by the eye of a file's card on an agent's Can use
     /// or by a press of the file's badge in a request's words (`openCardLink`): the page takes it when it shows, and
     /// clears it.

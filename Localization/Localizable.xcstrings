@@ -315,6 +315,16 @@
         }
       }
     },
+    "%@ calls" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ llamadas"
+          }
+        }
+      }
+    },
     "%@ can no longer use it." : {
       "localizations" : {
         "es" : {
@@ -1975,6 +1985,16 @@
         }
       }
     },
+    "%@ tokens" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ tokens"
+          }
+        }
+      }
+    },
     "%@ tokens recorded" : {
       "localizations" : {
         "es" : {
@@ -3091,6 +3111,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%lld%% de los resultados"
+          }
+        }
+      }
+    },
+    "%lldd" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld d"
           }
         }
       }
@@ -4780,6 +4810,16 @@
         }
       }
     },
+    "All statuses" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Todos los estados"
+          }
+        }
+      }
+    },
     "Allow Founderizer notifications in System Settings." : {
       "localizations" : {
         "es" : {
@@ -5730,12 +5770,32 @@
         }
       }
     },
+    "Cache read: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lectura de caché: %@"
+          }
+        }
+      }
+    },
     "Cache write" : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Escritura de caché"
+          }
+        }
+      }
+    },
+    "Cache write: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escritura de caché: %@"
           }
         }
       }
@@ -6136,6 +6196,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Chat"
+          }
+        }
+      }
+    },
+    "Chat & standing" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat y sesiones fijas"
           }
         }
       }
@@ -8930,6 +9000,16 @@
         }
       }
     },
+    "Finished %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terminó %@"
+          }
+        }
+      }
+    },
     "Firewall" : {
       "localizations" : {
         "es" : {
@@ -11140,6 +11220,16 @@
         }
       }
     },
+    "Input: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entrada: %@"
+          }
+        }
+      }
+    },
     "Install" : {
       "localizations" : {
         "es" : {
@@ -12146,6 +12236,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Archivos de conocimiento"
+          }
+        }
+      }
+    },
+    "Last %lld days" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Últimos %lld días"
           }
         }
       }
@@ -15690,6 +15790,16 @@
         }
       }
     },
+    "Open chat" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abrir chat"
+          }
+        }
+      }
+    },
     "Open child thread · Attempt %lld" : {
       "localizations" : {
         "es" : {
@@ -16190,6 +16300,16 @@
         }
       }
     },
+    "Output: %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salida: %@"
+          }
+        }
+      }
+    },
     "Own model" : {
       "localizations" : {
         "es" : {
@@ -16206,6 +16326,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Propietario"
+          }
+        }
+      }
+    },
+    "Owner chat and standing sessions (no tasks in this period)" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat contigo y sesiones fijas (sin tareas en este período)"
+          }
+        }
+      }
+    },
+    "Owner chat and standing sessions outside tasks" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat contigo y sesiones fijas fuera de tareas"
           }
         }
       }
@@ -17136,6 +17276,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Leyendo una página web"
+          }
+        }
+      }
+    },
+    "Reading task costs…" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leyendo los costes de las tareas…"
           }
         }
       }
@@ -20300,6 +20450,16 @@
         }
       }
     },
+    "Shows its tasks and cost" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Muestra sus tareas y coste"
+          }
+        }
+      }
+    },
     "Shows the whole request" : {
       "localizations" : {
         "es" : {
@@ -20710,6 +20870,16 @@
         }
       }
     },
+    "Started %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Empezó %@"
+          }
+        }
+      }
+    },
     "Starting" : {
       "localizations" : {
         "es" : {
@@ -20806,6 +20976,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Estadísticas"
+          }
+        }
+      }
+    },
+    "Status" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Estado"
           }
         }
       }
@@ -21486,6 +21666,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tarea"
+          }
+        }
+      }
+    },
+    "Task #%lld" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tarea #%lld"
           }
         }
       }
@@ -25020,6 +25210,16 @@
         }
       }
     },
+    "The task costs could not be read." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron leer los costes de las tareas."
+          }
+        }
+      }
+    },
     "The team changed. Load the current version before saving." : {
       "localizations" : {
         "es" : {
@@ -27080,6 +27280,16 @@
         }
       }
     },
+    "Tokens" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tokens"
+          }
+        }
+      }
+    },
     "Tokyo, Japan" : {
       "localizations" : {
         "es" : {
@@ -27116,6 +27326,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Demasiado antiguo para enviarlo a %@"
+          }
+        }
+      }
+    },
+    "Took" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Duración"
           }
         }
       }
@@ -28760,6 +28980,16 @@
         }
       }
     },
+    "When" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cuándo"
+          }
+        }
+      }
+    },
     "When %@ says yes, make the server again" : {
       "localizations" : {
         "es" : {
@@ -29046,6 +29276,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Trabajando"
+          }
+        }
+      }
+    },
+    "Working & waiting" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En curso y en espera"
           }
         }
       }
@@ -30600,6 +30840,16 @@
         }
       }
     },
+    "at list price" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "a precio de lista"
+          }
+        }
+      }
+    },
     "behind the firewall %@" : {
       "localizations" : {
         "es" : {
@@ -31543,6 +31793,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "mañana %@"
+          }
+        }
+      }
+    },
+    "took %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "tardó %@"
           }
         }
       }

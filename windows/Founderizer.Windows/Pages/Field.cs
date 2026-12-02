@@ -63,6 +63,7 @@ internal sealed class Field : Grid
     public Func<string, bool>? HoldsKey { get; set; }
 
     // 12 over the chips, under the field's edge (picture 4: 13 from the edge's top to the chip).
+    private readonly StackPanel quoteChips = new() { Orientation = Orientation.Horizontal, Spacing = 6, Padding = new Thickness(6, 10, 8, 0), Visibility = Visibility.Collapsed };
     private readonly StackPanel chips = new() { Orientation = Orientation.Horizontal, Spacing = 8, Padding = new Thickness(6, 12, 8, 0), Visibility = Visibility.Collapsed };
     /// <summary>The hold of a key, over the line inside the field's edge, as the Mac's stands inside its capsule.</summary>
     private readonly ContentControl hold = new()
@@ -174,15 +175,26 @@ internal sealed class Field : Grid
         rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        rows.Children.Add(quoteChips);
+        Grid.SetRow(chips, 1);
         rows.Children.Add(chips);
-        Grid.SetRow(hold, 1);
+        Grid.SetRow(hold, 2);
         rows.Children.Add(hold);
-        Grid.SetRow(line, 2);
+        Grid.SetRow(line, 3);
         rows.Children.Add(line);
         frame.Child = rows;
         // The edge's lighter bottom line stays at the foot while the field grows by its files.
         frame.SizeChanged += (_, e) => frame.BorderBrush = Look.FieldEdge(Math.Max(e.NewSize.Height, 2), Look.White(0.45));
         Children.Add(frame);
+    }
+
+    /// <summary>Compact quoted reply chips shown above the field line (owner's approval of 2 December 2026).</summary>
+    public void ShowQuoteChips(IReadOnlyList<UIElement> quotes)
+    {
+        quoteChips.Children.Clear();
+        foreach (var q in quotes) quoteChips.Children.Add(q);
+        quoteChips.Visibility = quotes.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>The files that he added, over the line (none: the field is one line high again).</summary>

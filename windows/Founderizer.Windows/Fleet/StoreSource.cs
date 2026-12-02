@@ -269,6 +269,12 @@ public sealed class StoreSource : IFleetSource, IKeyForms
 
     public void SetDraft(string agent, string text) => store.SetDraft(agent, text);
 
+    public void AddQuote(string composer, ChatQuote quote) => store.AddQuote(composer, quote);
+
+    public void UpdateQuote(string composer, Guid id, string reply) => store.UpdateQuote(composer, id, reply);
+
+    public void RemoveQuote(string composer, Guid id) => store.RemoveQuote(composer, id);
+
     public Task<string?> SendMessageAsync(string agent) => store.SendMessageAsync(agent);
 
     public void SetAnswerDraft(long need, string text) => store.SetAnswerDraft(need, text);

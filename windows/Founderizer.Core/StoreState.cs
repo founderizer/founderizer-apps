@@ -359,6 +359,9 @@ public sealed record StoreState
     public string? SeenContext { get; init; }
     /// <summary>One draft for each agent, and one for each open request.</summary>
     public ImmutableDictionary<string, string> Drafts { get; init; } = ImmutableDictionary<string, string>.Empty;
+    /// <summary>Compact quoted reply chips staged in each composer ("agent:&lt;name&gt;" or "task:&lt;id&gt;"), in memory only.</summary>
+    public ImmutableDictionary<string, ValueList<ChatQuote>> Quotes { get; init; } = ImmutableDictionary<string, ValueList<ChatQuote>>.Empty;
+    public ValueList<ChatQuote> QuotesFor(string composer) => Quotes.GetValueOrDefault(composer, ValueList<ChatQuote>.Empty);
     public ImmutableDictionary<long, string> AnswerDrafts { get; init; } = ImmutableDictionary<long, string>.Empty;
     /// <summary>**The field of Needs clarification of each card where it stands, with his words, in memory only**
     /// (owner feature `need_clarify`; the Mac's clarifyDrafts, the iPhone's clarifyDrafts): a press on the link puts the
