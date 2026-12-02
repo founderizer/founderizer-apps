@@ -735,7 +735,7 @@ public final class SecretsClient: Sendable {
         let id = UUID()
         let body = try SecretCommand.importAll(requestID: id, database: database, entries: entries)
         let receipt = try JSONDecoder().decode(SecretImportReceipt.self,
-                                               from: await command("ui/secrets/import", hub: hub, client: client, body: body, on: slow))
+                                               from: await command(HubWireRoutes.import_secrets, hub: hub, client: client, body: body, on: slow))
         return try Self.answers(receipt, for: entries, requestID: id, client: client)
     }
 
@@ -762,7 +762,7 @@ public final class SecretsClient: Sendable {
         let id = UUID()
         let body = try SecretCommand.add(requestID: id, database: database, login: login, title: title, kind: kind, variable: variable,
                                          address: address, fingerprints: fingerprints)
-        let receipt = try JSONDecoder().decode(SecretAddReceipt.self, from: await command("ui/secrets/add", hub: hub, client: client, body: body))
+        let receipt = try JSONDecoder().decode(SecretAddReceipt.self, from: await command(HubWireRoutes.register_secret, hub: hub, client: client, body: body))
         guard receipt.ok, receipt.request_id == id.uuidString.lowercased(), receipt.client == client, receipt.login == login,
               receipt.stored >= 0, receipt.known >= 0, receipt.stored + receipt.known == fingerprints.count else { throw HubError.invalidResponse }
         return receipt
@@ -772,7 +772,7 @@ public final class SecretsClient: Sendable {
     public func grant(hub: URL, database: String, client: String, login: String, agent: String, grant: SecretGrant?) async throws -> SecretGrantReceipt {
         let id = UUID()
         let body = try SecretCommand.grant(requestID: id, database: database, login: login, agent: agent, grant: grant)
-        let receipt = try JSONDecoder().decode(SecretGrantReceipt.self, from: await command("ui/secrets/grant", hub: hub, client: client, body: body))
+        let receipt = try JSONDecoder().decode(SecretGrantReceipt.self, from: await command(HubWireRoutes.secret_grant, hub: hub, client: client, body: body))
         guard receipt.ok, receipt.request_id == id.uuidString.lowercased(), receipt.client == client, receipt.login == login,
               receipt.agent == agent, receipt.grant == grant?.rawValue else { throw HubError.invalidResponse }
         return receipt
@@ -789,12 +789,8 @@ public final class SecretsClient: Sendable {
         return data
     }
 
-    private func command(_ route: String, hub: URL, client: String, body: Data, on chosen: URLSession? = nil) async throws -> Data {
-        var request = URLRequest(url: hub.appendingPathComponent(route))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(client, forHTTPHeaderField: "X-Fleet-Client")
-        request.httpBody = body
+    private func command(_ operation: HubWireOperation, hub: URL, client: String, body: Data, on chosen: URLSession? = nil) async throws -> Data {
+        let request = try operation.command(at: hub, client: client, data: body)
         let (data, response) = try await (chosen ?? session).hubData(for: request)
         HubWrites.note(request)
         guard let response = response as? HTTPURLResponse else { throw HubError.invalidResponse }
@@ -1102,7 +1098,12 @@ extension SecretsClient {
                         decline: String?, note: String? = nil, clarify: String? = nil) async throws -> SecretAnswerReceipt {
         let body = try SecretCommand.answer(requestID: requestID, database: database, login: login, decline: decline,
                                             note: note, clarify: clarify)
-        let receipt = try JSONDecoder().decode(SecretAnswerReceipt.self, from: await command("ui/needs/\(need)/secret", hub: hub, client: client, body: body))
+        let operation: HubWireOperation
+        if clarify != nil { operation = try HubWireRoutes.clarify_secret(need: String(need)) }
+        else if decline != nil { operation = try HubWireRoutes.decline(need: String(need)) }
+        else { operation = try HubWireRoutes.answer_secret(need: String(need)) }
+        let receipt = try JSONDecoder().decode(SecretAnswerReceipt.self,
+                                               from: await command(operation, hub: hub, client: client, body: body))
         guard receipt.ok, receipt.request_id == requestID.uuidString.lowercased(), receipt.client == client, receipt.need == need,
               receipt.login == login else { throw HubError.invalidResponse }
         return receipt

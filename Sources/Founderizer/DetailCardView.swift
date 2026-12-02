@@ -92,6 +92,8 @@ struct TaskDetail: View {
                 // (`FeedbackRows`), and the thread follows each new row of it to its end.
                 let feedbackRows = state.messages(aboutTask: task.id)
                 let going = feedback.flatMap { store.feedbackOnItsWay($0, kept: feedbackSent) }.map { !$0.text.isEmpty } == true
+                let quoteComposer = guides ? FleetStore.stageKey(task: task.id, database: state.db)
+                    : feedback.map { FleetStore.stageKey(about: $0.about, database: state.db) }
                 TaskView(store: store, task: task, state: state, hub: store.hub, isFresh: store.isFresh,
                          top: back == nil ? Self.top : FleetSpace.underBand,
                          after: { selection in
@@ -101,6 +103,7 @@ struct TaskDetail: View {
                          afterCount: feedbackRows.count + feedbackRows.reduce(0) { $0 + state.replies(to: $1).count } + (going ? 1 : 0))
                     .id("\(store.hub)/\(task.id)")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .quotableMessages(composer: quoteComposer ?? "", store: store, enabled: quoteComposer != nil)
                 // **Under the thread, its guidance box alone, as a chat has its composer** (the owner's yes of 17
                 // November 2026 to the pictures of the Task page): its Pause and Stop are in its facts' state row
                 // (`TaskHoldControls`). Only the check of a result that nobody knows stands over the box, and only
@@ -115,7 +118,7 @@ struct TaskDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 // The window's request line stands under the card's dim: the card has its own, over the box.
-                if store.pending != nil, !store.sending { PendingBar(store: store) }
+                if store.stalledRequest != nil { PendingBar(store: store) }
                 if guides {
                     TaskSteering(store: store, task: task).id("\(store.hub)/\(task.id)/\(task.attempt)")
                         .fixedSize(horizontal: false, vertical: true)

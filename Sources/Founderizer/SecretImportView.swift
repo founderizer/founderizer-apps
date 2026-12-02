@@ -511,6 +511,8 @@ struct SecretImportView: View {
                 }
             }
         }
+        let accepted = Set(items.compactMap { saved[$0.row.id] })
+        await GrantSigning.afterIntake(accepted, store: store, hub: hub, database: database)
     }
 
     /// One reference's salts, for a task of `registerAll`: the row with its salts, or with the reason that it has none.

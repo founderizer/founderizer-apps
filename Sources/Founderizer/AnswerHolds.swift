@@ -76,6 +76,8 @@ import SwiftUI
     /// has ended (`leaving`), so it does not open for a moment between the end of the wait and the outbox (review).
     private var gone: [Int: Held] = [:]
     private var waits: [Int: Task<Void, Never>] = [:]
+    var pendingNeedIDs: Set<Int> { Set(held.keys).union(gone.keys) }
+
     /// The presses that the end of a hold started and that have not ended: a quit waits for them (`settle`).
     private var going: [UUID: Going] = [:]
     /// The options to tick again on a card whose answer he took back, until its box has taken them (`restoredTicks`).

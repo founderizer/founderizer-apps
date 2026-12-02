@@ -330,7 +330,8 @@ struct FleetView: View {
             return true
         }
         if store.editingMessage?.chatRecipient == name {
-            guard !store.sending, store.pending == nil else { return false }
+            let lane = store.chatScope(for: name)
+            guard !store.isSending(in: lane), store.pending(in: lane) == nil else { return false }
             ComposerCaret.hold(event)
             correctionFocused = true
             ComposerCaret.toEnd(of: store.editText, in: ComposerCaret.correction)
@@ -849,7 +850,9 @@ struct FleetView: View {
         // older one is "your message".
         let newest = store.newestMessage(to: message.chatRecipient)
         let inPlace = store.editsInPlace(message)
-        let canSend = store.canWrite && !store.editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // (its chat's lane, R23: a send of another chat holds nothing here)
+        let lane = store.chatScope(for: message.chatRecipient)
+        let canSend = store.canWrite(in: lane) && !store.editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && store.editText.count <= 16_000
         // A correction on its way takes Send away, as a message does; one the hub did not confirm is the request
         // line's, with its words and Try again (`pendingBar`).
@@ -864,7 +867,7 @@ struct FleetView: View {
                     Text("Cancel").foregroundStyle(FleetStyle.text)
                         .padding(.vertical, IconMetrics.reach).contentShape(Rectangle())
                 }.buttonStyle(.plain).padding(.vertical, -IconMetrics.reach)
-                    .keyboardShortcut(.cancelAction).disabled(store.sending)
+                    .keyboardShortcut(.cancelAction).disabled(store.isSending(in: lane))
                     .accessibilityIdentifier("edit-message-cancel")
             }
             .font(ChatStyle.detail).foregroundStyle(FleetStyle.muted)
@@ -877,7 +880,7 @@ struct FleetView: View {
                 }
             } line: {
                 TextField("Correct your message", text: $store.editText, axis: .vertical)
-                    .disabled(store.sending || store.pending != nil)
+                    .disabled(store.isSending(in: lane) || store.pending(in: lane) != nil)
                     .focused($correctionFocused)
                     // The correction has the keyboard: the chat's box, which comes after it, does not ask for it then.
                     .onAppear { focusChat = nil }
@@ -949,14 +952,18 @@ struct FleetView: View {
         // the open chat's draft, so a Return or a Send that comes before the box draws the chat that a press opened
         // sends nothing (the next one, after the draw, checks and sends that chat's words).
         let drawsOpenChat = { agent == store.chatAgent }      // asked at the press, not at the draw
-        let trimmed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let routeAvailable = store.canChat(with: store.chatAgent)
         // Owner feature attachments: the files that the owner picked for this composer.
         let composer = FleetStore.stageKey(agent: store.chatAgent)
-        let files = store.readyFiles(for: composer)
+        let quotes = store.quotes(for: composer)
+        let composed = ChatQuote.compose(quotes, message: text.wrappedValue)
+        // (a file that a message of this box carries already is on its way with it: `filesOnTheirWay`)
+        let away = store.filesOnTheirWay(in: composer)
+        let files = store.readyFiles(for: composer).filter { !away.contains($0) }
         let filesWaiting = store.filesAreWaiting(for: composer)
-        let canSend = store.canWrite && routeAvailable && !filesWaiting && trimmed.count <= 16_000
-            && (!trimmed.isEmpty || !files.isEmpty)
+        // Its chat's lane (R23): a send of another chat, a card or a task holds nothing here.
+        let canSend = store.canWrite(in: store.chatScope(for: store.chatAgent)) && routeAvailable && !filesWaiting
+            && composed.count <= 16_000 && (!composed.isEmpty || !files.isEmpty)
         // **The @ list** (owner feature `agent_tags`): open while the box has the keyboard and one caret, after an "@"
         // that he did not close, with rows for its letters (`AgentTags.query`, `rows(for:)`); its keys stand before
         // the box's own, and a Backspace that ends a tag takes it whole (`afterDelete`).
@@ -977,6 +984,8 @@ struct FleetView: View {
         }
         return ComposerCapsule(focus: $composerFocused) {
             if !rows.isEmpty { AgentTagList(rows: rows, lighter: lighter, hover: { tag.row = $0 }, pick: pick) }
+            // Compact quoted reply chips (`ChatQuoteUI`, owner's approval of 2 December 2026).
+            QuotedChipsStrip(store: store, composer: composer)
             // What the line needs said stands over it, inside the capsule, which grows upward for it: the files
             // that wait, why this chat takes no message, the guard of a pasted key, and what is wrong with the text.
             StagedFilesStrip(store: store, composer: composer)
@@ -989,7 +998,7 @@ struct FleetView: View {
                 KeyHoldBanner(hold: held.hold, agent: store.chatAgent) { saveHeldKey(held, text: text, tell: store.chatAgent) } goOn: { keepHeldKey(held, text: text) }
             }
             // The number in this Mac's own format, as the phone writes it (T-33, fix round 2).
-            if trimmed.count > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
+            if composed.count > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
             if let words = store.fileError(for: composer) {
                 Text(words).font(ChatStyle.detail).foregroundStyle(.orange).help(store.fileCause(for: composer) ?? "")
             }
@@ -1023,8 +1032,9 @@ struct FleetView: View {
                 // ideas 1–5" of 16 November 2026): the correction's line takes the box's place, as its Correct does.
                 .onKeyPress(keys: [.upArrow], phases: .down) { press in
                     // Not while a message is on its way, which is not in the reading yet, nor over another correction.
-                    guard press.modifiers.isDisjoint(with: [.shift, .control, .option, .command]), text.wrappedValue.isEmpty,
-                          !store.sending, store.pending == nil, store.editingMessage == nil,
+                    guard press.modifiers.isDisjoint(with: [.shift, .control, .option, .command]), text.wrappedValue.isEmpty, quotes.isEmpty,
+                          !store.isSending(in: store.chatScope(for: store.chatAgent)),
+                          store.pending(in: store.chatScope(for: store.chatAgent)) == nil, store.editingMessage == nil,
                           let newest = store.newestMessage(to: store.chatAgent), store.canEdit(newest) else { return .ignored }
                     store.beginEdit(newest)
                     return .handled
@@ -1049,7 +1059,11 @@ struct FleetView: View {
                     return .handled
                 }
                 .composerField(alone: !store.supportsAttachments)
-                .onChange(of: text.wrappedValue) { _, now in heldKeyCheck(now, composer: composer) }
+                .onChange(of: text.wrappedValue) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(quotes, message: now), composer: composer) }
+                .onChange(of: quotes) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(now, message: text.wrappedValue), composer: composer) }
+                .onChange(of: store.quoteFocusComposer) { _, target in
+                    if target == composer { composerFocused = true; store.quoteFocusComposer = nil }
+                }
                 // One Backspace that takes a tag's last character, or the space after it, takes the whole tag
                 // (`AgentTags.afterDelete`); a closed list's "@" that goes, or a new "@", opens the list again.
                 .onChange(of: text.wrappedValue) { old, now in
@@ -1116,7 +1130,8 @@ struct FleetView: View {
 
     /// Sends the chat's message, unless it holds what looks like a key that the owner did not choose to keep.
     private func sendChat(_ text: String, composer: String) {
-        if SecretEntryView.isOffered(by: store) && !keyAllowed.contains(composer) && KeyInText.contains(text) {
+        let typed = ChatQuote.ownerTypedText(store.quotes(for: composer), message: text)
+        if SecretEntryView.isOffered(by: store) && !keyAllowed.contains(composer) && KeyInText.contains(typed) {
             store.heldKey = HeldKey(composer: composer, hold: .text)
             return
         }
@@ -1172,7 +1187,7 @@ struct FleetView: View {
     /// lead's call): an unanswered save of Runs on said so in its row with Try again, and here a second time with a
     /// second Try again.
     private var pendingBarShows: Bool {
-        guard let pending = store.pending, !store.sending else { return false }
+        guard let pending = store.stalledRequest else { return false }
         guard let row = store.pendingInItsRow, row.id == pending.requestID else { return true }
         return store.destination.agentName != row.agent || store.destination.agentTab != row.tab
     }
@@ -1188,7 +1203,8 @@ struct PendingBar: View {
     @Bindable var store: FleetStore
 
     var body: some View {
-        if let pending = store.pending {
+        // the oldest request of a lane that no send holds, whatever another lane sends meanwhile (R23)
+        if let pending = store.stalledRequest {
             VStack(alignment: .leading, spacing: 8) {
                 Text(pending.refusal == nil ? String(l10n: "Not sent") : Self.notSent(pending))
                     .font(FormMetrics.detailTitle).foregroundStyle(.orange).textSelection(.enabled)
@@ -1206,13 +1222,14 @@ struct PendingBar: View {
                 }
                 // **Each button only while it can act** (fix round 2, item 51), never grey: Refresh always can — a press
                 // during a read loses nothing, the store reads once more after it (`refresh`) — and the bar stands only
-                // while nothing is on its way, so Discard always can too; Try again needs a hub that answers now.
+                // while nothing of its lane is on its way, so Discard always can too; Try again needs a hub that answers
+                // now. Both act on this request, the one that the bar shows.
                 HStack(spacing: 8) {
                     Button("Refresh receipt") { Task { await store.refresh() } }
                     if pending.refusal != nil {
-                        Button("Discard") { store.discardRefused() }
-                    } else if store.canRetry {
-                        Button("Try again") { Task { await store.retry() } }
+                        Button("Discard") { store.discard(pending) }
+                    } else if store.canRetry(pending) {
+                        Button("Try again") { Task { await store.retry(pending) } }
                     }
                 }.buttonStyle(FleetOutlineButtonStyle())
             }.padding(12).frame(maxWidth: .infinity, alignment: .leading).background(FleetStyle.surface)

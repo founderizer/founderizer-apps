@@ -388,8 +388,7 @@ public struct KeySwapState: Codable, Equatable, Sendable {
     public mutating func setUpdate(_ update: KeySwapUpdate?, fleet: String) { updates[fleet] = update }
 
     public static var file: URL {
-        AppFolders.support
-            .appendingPathComponent("Founderizer/key-swap.json")
+        AppFolders.app.appendingPathComponent("key-swap.json")
     }
 
     /// The records in `file`, or none when there is no file or it cannot be read: the same as a new Mac's. Only a

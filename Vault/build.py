@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Build the standalone Mac vault. Download the pinned age release; never read a vault credential."""
+"""Build the standalone Mac vault. Download the pinned age release; never read a vault credential.
+
+    build.py              the signed vault: its Developer ID profile inside, each program signed (release.sh)
+    build.py --unsigned   the same bundle with no profile and no signature (release.sh --unsigned, which the build
+                          Mac's user builder runs: the release server puts the profile in and signs, macbuild/README.md)
+"""
 import hashlib
 import io
 import os
@@ -9,6 +14,7 @@ import plistlib
 from datetime import datetime, timezone
 import shutil
 import subprocess
+import sys
 import tarfile
 import urllib.request
 
@@ -19,6 +25,7 @@ AGE_SHA = {"arm64": "e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f76
 # The Developer ID Application identity that signs the vault, as `security find-identity -v -p codesigning` prints
 # it. release.sh passes its own.
 SIGNER = os.environ.get("FLEET_SIGN_IDENTITY", "")
+FILTERED = hasattr(tarfile, "data_filter")             # Python 3.12, and 3.9.17 or later
 
 
 def fetch(url, digest):
@@ -41,9 +48,26 @@ def carries_no_library(app):
         raise SystemExit("The vault bundle holds a library, which no build may carry: " + ", ".join(found))
 
 
-def main():
-    if platform.system() != "Darwin":
-        raise SystemExit("Build on macOS with Swift and a Developer ID signing identity.")
+def extract(archive, folder):
+    """The age archive into the folder, with tarfile's data filter; on a Python that has none (Apple's 3.9, which the
+    build Mac's builder runs: macbuild/README.md), the archive's files and folders only, each inside the folder, with
+    no mode that sets an id and none that others write (shutil.copy2 would carry it into the bundle)."""
+    if FILTERED:
+        archive.extractall(folder, filter="data")
+        return
+    members = archive.getmembers()
+    for member in members:
+        parts = member.name.split("/")
+        if member.name.startswith("/") or ".." in parts or not (member.isfile() or member.isdir()) \
+                or member.mode & 0o7000:
+            raise SystemExit("The age archive holds " + member.name + ", which no build takes.")
+        member.mode &= 0o755
+    archive.extractall(folder, members=members)
+
+
+def checked_profile():
+    """The Developer ID profile that FLEET_VAULT_PROFILE names, once it authorizes this helper's private Keychain group
+    for distribution, and the identity that signs: the signed build's alone."""
     if not SIGNER:
         raise SystemExit("Set FLEET_SIGN_IDENTITY to the Developer ID Application identity that signs the vault.")
     profile_path = os.environ.get("FLEET_VAULT_PROFILE")
@@ -61,13 +85,24 @@ def main():
             and not allowed.get("get-task-allow", False)
             and (identifier in groups or "6EBZ756H9Q.*" in groups)):
         raise SystemExit("The profile does not authorize this helper's private Keychain group for distribution.")
+    return profile
+
+
+def main(arguments=()):
+    """The vault's bundle in build/; with --unsigned the same bundle with no profile and no signature."""
+    if list(arguments) not in ([], ["--unsigned"]):
+        raise SystemExit("Usage: build.py [--unsigned]")
+    signed = not arguments
+    if platform.system() != "Darwin":
+        raise SystemExit("Build on macOS with Swift, and with a Developer ID signing identity unless --unsigned.")
+    profile = checked_profile() if signed else None
     CACHE.mkdir(parents=True, exist_ok=True)
     architecture = "arm64" if platform.machine() == "arm64" else "amd64"
     # Extract the pinned release again, so edits in the build cache cannot enter a signed release.
     with tarfile.open(fileobj=io.BytesIO(fetch(
             f"https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-darwin-{architecture}.tar.gz",
             AGE_SHA[architecture]))) as archive:
-        archive.extractall(CACHE, filter="data")
+        extract(archive, CACHE)
     run("swift", "build", "-c", "release", "--product", "FleetVault")
     app = ROOT / "build/Fleet Vault.app"
     # A new bundle each time: nothing of an earlier build stays in it.
@@ -79,7 +114,8 @@ def main():
         (app / "Contents" / directory).mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / ".build/release/FleetVault", app / "Contents/MacOS/FleetVault")
     shutil.copy2(ROOT / "Vault/Info.plist", app / "Contents/Info.plist")
-    shutil.copy2(profile, app / "Contents/embedded.provisionprofile")
+    if signed:
+        shutil.copy2(profile, app / "Contents/embedded.provisionprofile")
     shutil.copy2(CACHE / "age/LICENSE", app / "Contents/Resources/age-LICENSE")
     # The Mac's root updater replaces itself with the one that a vault it has checked carries (Vault/update.zsh).
     shutil.copy2(ROOT / "Vault/update.zsh", app / "Contents/Resources/update.zsh")
@@ -91,14 +127,16 @@ def main():
     for name in ["age", "age-keygen"]:
         target = app / "Contents/Helpers" / name
         shutil.copy2(CACHE / "age" / name, target)
-        run("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", SIGNER, str(target))
+        if signed:
+            run("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", SIGNER, str(target))
     carries_no_library(app)
-    # Library validation remains enabled. All executable code has the same Developer ID.
-    run("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", SIGNER,
-        "--entitlements", str(ROOT / "Vault/Entitlements.plist"), str(app))
-    run("codesign", "--verify", "--deep", "--strict", str(app))
+    if signed:
+        # Library validation remains enabled. All executable code has the same Developer ID.
+        run("codesign", "--force", "--options", "runtime", "--timestamp", "--sign", SIGNER,
+            "--entitlements", str(ROOT / "Vault/Entitlements.plist"), str(app))
+        run("codesign", "--verify", "--deep", "--strict", str(app))
     print(app)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

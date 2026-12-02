@@ -25,6 +25,7 @@ struct NeedsBoard: View {
     @Bindable var store: FleetStore
     /// The lane shows the requests that ended, under its row that counts them.
     @State private var showsEnded = false
+    @State private var endedLimit = 48
     /// A request that ended, which stands in the place of the request at hand, with its answer: one that he opened from
     /// the list, or the request at hand itself when it ended and not by his answer here (`settle`).
     @State private var endedAtHand: Int?
@@ -92,23 +93,24 @@ struct NeedsBoard: View {
 
     var body: some View {
         let state = store.state
-        let needs = state?.needs ?? []
+        let held = settling.union(keySaves.filter(\.value.holds).keys)
+        let needs = BoardNeedRows(state: state, model: store.clientStateDB, endedLimit: showsEnded ? endedLimit + held.count : 0)
         let now = state?.time ?? Date().timeIntervalSince1970
-        let onWay = Dictionary(needs.compactMap { need in onItsWay(need).map { (need.id, $0) } }) { first, _ in first }
-        // A request whose answer settles is still in the lane, at hand, until its moment ends (`hold`). **An answer that
-        // waits with Undo leaves as an answer on its way does** (`onItsWay`; the owner's F12, 22 November 2026): its
-        // Undo is the badge's under the request at hand (`answerBadge`).
-        let lane = NeedsLane(needs, sent: Set(onWay.keys), held: settling.union(keySaves.filter(\.value.holds).keys),
-                             now: now)
-        let open = lane.open.map(\.id)
-        // The request at hand, by the one rule of this pass and of what `settle` writes back: the item that replaced the
-        // one he chose (`NeedsLane.replacement`), else `NeedsLane.atHand`.
-        let hand = store.selectedNeed.flatMap { NeedsLane.replacement(of: $0, in: needs, open: open) }
+        let candidates = AnswerHolds.shared.pendingNeedIDs.union(sent.keys).union(confirmed.keys)
+            .union(store.outboxRequests.compactMap(\.needID))      // each lane's answer (R23)
+        let onWay = Dictionary(uniqueKeysWithValues: candidates.compactMap { id in
+            needs.row(id).flatMap { onItsWay($0) }.map { (id, $0) }
+        })
+        let lane = BoardNeedLane(rows: needs, sent: Set(onWay.keys), held: held, now: now)
+        let open = lane.open
+        let hand = store.selectedNeed.flatMap { needs.replacement(of: $0, open: open) }
             ?? NeedsLane.atHand(chosen: store.selectedNeed, order: order, open: open)
-        let atHand = lane.open.first { $0.id == hand }
-        let ended = endedAtHand.flatMap { id in open.contains(id) ? nil : needs.first { $0.id == id } }
+        let atHand = hand.flatMap(needs.row)
+        let ended = endedAtHand.flatMap { id in open.contains(id) ? nil : needs.row(id) }
         let shown = ended ?? atHand
-        let tasks = state?.ownerTasks ?? []
+        let taskReading = state.map { needs.taskReading($0) }
+        let tasks = taskReading?.ownerTasks ?? []
+        let waits = taskReading?.needWaits ?? [:]
         FleetPage("Needs you", fills: true) {
             GeometryReader { proxy in
                 // The lane takes a third of the column, less the room between three lanes: the width of a lane of the
@@ -120,9 +122,10 @@ struct NeedsBoard: View {
                 // page again, and a key that he was typing went with it.
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: Self.spacing) {
-                        cards(lane, tasks: tasks, atHand: ended == nil ? atHand?.id : nil, state: state, now: now)
+                        cards(lane, needs: needs, tasks: tasks, atHand: ended == nil ? atHand?.id : nil,
+                              state: taskReading, waits: waits, now: now)
                             .frame(width: width)
-                        stage(shown, onItsWay: shown.flatMap { onWay[$0.id] }, waits: shown.flatMap { state?.needWaits[$0.id] } ?? [],
+                        stage(shown, onItsWay: shown.flatMap { onWay[$0.id] }, waits: shown.flatMap { waits[$0.id] } ?? [],
                               now: now, empty: tasks.isEmpty)
                             .frame(width: fits ? proxy.size.width - width - Self.spacing : Self.stageWidth)
                     }
@@ -136,29 +139,34 @@ struct NeedsBoard: View {
             }
         }
         .onChange(of: open, initial: true) { _, lane in settle(lane, needs: needs) }
-        .onChange(of: store.pending?.requestID, initial: true) { _, _ in
-            if let pending = store.pending, pending.refusal == nil, let need = pending.needID { sent[need] = pending }
+        // (every answer of the Outbox, each in its item's own lane, and each lane's own receipt: R23)
+        .onChange(of: store.outboxRequests.map(\.requestID), initial: true) { _, _ in
+            for pending in store.outboxRequests where pending.refusal == nil {
+                if let need = pending.needID { sent[need] = pending }
+            }
         }
         .onChange(of: store.lastReceipt?.request_id, initial: true) { _, _ in
-            guard let receipt = store.lastReceipt else { return }
-            for (need, request) in sent where receipt.matches(request) { confirmed[need] = request }
+            for (need, request) in sent where store.lastReceipt(in: .need(need))?.matches(request) == true {
+                confirmed[need] = request
+            }
         }
         // The hub refused his answer: the request is his again, and it comes back to hand, where the line of the
         // write that did not go names it. Its card came back into the lane, and the next request stayed at hand.
-        .onChange(of: store.pending?.refusal) { _, refusal in
-            guard refusal != nil, let need = store.pending?.needID else { return }
-            sent[need] = nil
-            confirmed[need] = nil
-            settling.remove(need)
-            took.remove(need)
-            his.remove(need)
-            // The request waits again: it comes to hand. It ended meanwhile (he answered it on his phone too): it
-            // shows with its answer, and the request at hand keeps its place in the lane.
-            if open.contains(need) {
-                endedAtHand = nil
-                choose(need)
-            } else if needs.contains(where: { $0.id == need }) {
-                endedAtHand = need
+        .onChange(of: Set(store.outboxRequests.filter { $0.refusal != nil }.compactMap(\.needID))) { before, now in
+            for need in now.subtracting(before) {
+                sent[need] = nil
+                confirmed[need] = nil
+                settling.remove(need)
+                took.remove(need)
+                his.remove(need)
+                // The request waits again: it comes to hand. It ended meanwhile (he answered it on his phone too): it
+                // shows with its answer, and the request at hand keeps its place in the lane.
+                if open.contains(need) {
+                    endedAtHand = nil
+                    choose(need)
+                } else if needs.row(need) != nil {
+                    endedAtHand = need
+                }
             }
         }
         // **His Undo** (the badge's, or Edit › Undo): the request is his again, and it comes to hand (the Undo chose it)
@@ -181,7 +189,7 @@ struct NeedsBoard: View {
         // something chose one for it; a choice of an earlier visit would count as such a choice.
         .onDisappear { store.selectedNeed = nil }
         // An answer that the reading has is on its way no more, and what he left open in that request goes with it.
-        .onChange(of: needs.filter(\.isOpen).map(\.id)) { _, waiting in
+        .onChange(of: needs.index.open) { _, waiting in
             sent = sent.filter { waiting.contains($0.key) }
             confirmed = confirmed.filter { waiting.contains($0.key) }
             memory = memory.filter { waiting.contains($0.key) }
@@ -193,9 +201,9 @@ struct NeedsBoard: View {
         .onChange(of: store.selectedNeed) { _, asked in
             guard asked != settled else { return }
             writes = false
-            let renewed = asked.flatMap { NeedsLane.replacement(of: $0, in: needs, open: open) }
+            let renewed = asked.flatMap { needs.replacement(of: $0, open: open) }
             endedAtHand = renewed != nil ? nil : asked.flatMap { id in
-                !open.contains(id) && needs.contains { $0.id == id } ? NeedsLane.chainEnd(of: id, in: needs) ?? id : nil
+                !open.contains(id) && needs.row(id) != nil ? needs.chainEnd(of: id) ?? id : nil
             }
             choose(renewed ?? NeedsLane.atHand(chosen: asked, order: order, open: open))
         }
@@ -232,27 +240,27 @@ struct NeedsBoard: View {
     ///   with a click on a card or with Down. A request for a key is the one exception: its own form answers it here,
     ///   with no saved request to tell it by, so the next request comes. Its save here holds it at hand while the ring
     ///   turns and its check draws (`keySaves`), and then it leaves as an answer that settles does.
-    private func settle(_ lane: [Int], needs: [OwnerNeed]) {
+    private func settle(_ lane: [Int], needs: BoardNeedRows) {
         let chosen = store.selectedNeed
-        let renewed = chosen.flatMap { NeedsLane.replacement(of: $0, in: needs, open: lane) }
+        let renewed = chosen.flatMap { needs.replacement(of: $0, open: lane) }
         // the request that ended: the one he chose, or the end of its chain when a new item replaced it
-        let end = chosen.flatMap { NeedsLane.chainEnd(of: $0, in: needs) ?? $0 }
+        let end = chosen.flatMap { needs.chainEnd(of: $0) ?? $0 }
         let next = renewed ?? NeedsLane.atHand(chosen: chosen, order: order, open: lane)
         if renewed != nil {
             // The new item is the request at hand now: the old one is no request that ended in another way.
-        } else if let chosen, order.isEmpty, !lane.contains(chosen), needs.contains(where: { $0.id == chosen }) {
+        } else if let chosen, order.isEmpty, !lane.contains(chosen), needs.row(chosen) != nil {
             // The page opens on a request that something chose for it and that ended: a notification that he
             // clicks after he answered on his phone. (The page's own choice goes when the page goes.)
             endedAtHand = end
         } else if let chosen, order.contains(chosen), !lane.contains(chosen) {
             // His answer here sent it away, and the reading can have that answer already: it is no request that
             // ended in another way.
-            if !his.contains(chosen), let left = needs.first(where: { $0.id == end }), !left.isOpen, !left.asksForSecret {
+            if !his.contains(chosen), let left = end.flatMap({ needs.row($0) }), !left.isOpen, !left.asksForSecret {
                 endedAtHand = end
             } else {
                 // VoiceOver's focus was on what he pressed, which left: it hears his answer that the app holds (the
                 // badge says it) and what stands there now, in one announcement.
-                let heard = [heldAnswer(chosen, in: needs), next.flatMap { id in needs.first { $0.id == id }?.shownTitle }]
+                let heard = [heldAnswer(chosen, in: needs), next.flatMap { id in needs.row(id)?.shownTitle }]
                     .compactMap { $0 }
                 if !heard.isEmpty { AccessibilityNotification.Announcement(heard.joined(separator: "\n")).post() }
             }
@@ -263,8 +271,8 @@ struct NeedsBoard: View {
 
     /// "Answered: <words>" of his answer to `id` that the app holds (`AnswerHolds`), as the badge says it
     /// (`AnswerBadge.Look`); nil for none.
-    private func heldAnswer(_ id: Int, in needs: [OwnerNeed]) -> String? {
-        guard let need = needs.first(where: { $0.id == id }), let held = AnswerHolds.shared.held(need, in: store) else {
+    private func heldAnswer(_ id: Int, in needs: BoardNeedRows) -> String? {
+        guard let need = needs.row(id), let held = AnswerHolds.shared.held(need, in: store) else {
             return nil
         }
         return held.look.announced
@@ -376,8 +384,8 @@ struct NeedsBoard: View {
 
     /// The lane: its heading with its count, the cards of the requests that wait, the cards of the tasks that only he
     /// can move, and the row that opens the requests that ended. It scrolls by itself, as a lane of the Tasks board.
-    private func cards(_ lane: NeedsLane, tasks: [FleetTask], atHand: Int?, state: HubState?, now: Double) -> some View {
-        let waits = state?.needWaits ?? [:]
+    private func cards(_ lane: BoardNeedLane, needs: BoardNeedRows, tasks: [FleetTask], atHand: Int?,
+                       state: HubState?, waits: [Int: [String]], now: Double) -> some View {
         let owner = state?.ownerWaits ?? [:]
         return VStack(alignment: .leading, spacing: FleetSpace.inside) {
             // The heading of a lane of the Tasks board (`ActivityBoard.lane`): 2 points in, in the 28-point heading row.
@@ -394,10 +402,12 @@ struct NeedsBoard: View {
                         // and a request's row all have a number as their id, and the lane keeps a row's view by its
                         // key. With the numbers alone, a request that he answered while its list was open kept its
                         // card where its row came to stand.
-                        ForEach(lane.open, id: \.cardKey) { need in
-                            NeedCard(need: need, selected: need.id == atHand, waits: waits[need.id] ?? [],
-                                     took: took.contains(need.id), now: now) { pick(need.id) }
-                                .transition(.opacity)
+                        ForEach(lane.open, id: \.needCardKey) { id in
+                            VisibleNeed(rows: needs, id: id) { need in
+                                NeedCard(need: need, selected: need.id == atHand, waits: waits[need.id] ?? [],
+                                         took: took.contains(need.id), now: now) { pick(need.id) }
+                                    .transition(.opacity)
+                            }
                         }
                         // A task that only he can move, as its card of the Tasks board: its orange words say what it
                         // waits for, and a click opens the task.
@@ -409,11 +419,11 @@ struct NeedsBoard: View {
                                 store.show(.task(task.id))
                             }.opensTask(task.id, store: store).focused($focusedTask, equals: task.id)
                         }
-                        if lane.endedCount > 0 { endedRows(lane, now: now) }
+                        if lane.endedCount > 0 { endedRows(lane, needs: needs, now: now) }
                     }
                     .padding(.bottom, FleetSpace.bottom)
                     // A card that leaves fades, and the cards under it move up to its place.
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: lane.open.map(\.id))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: lane.open)
                 }
                 // The card of the request at hand is in view: when the page opens on a request that something chose, and
                 // when a key moves it.
@@ -425,10 +435,10 @@ struct NeedsBoard: View {
 
     /// **The requests that ended, behind one row** that counts them, by day, as the tasks behind "110 more" on the
     /// Tasks board: a row is the request's title with its agent's glyph, and a click shows the request with its answer.
-    @ViewBuilder private func endedRows(_ lane: NeedsLane, now: Double) -> some View {
+    @ViewBuilder private func endedRows(_ lane: BoardNeedLane, needs: BoardNeedRows, now: Double) -> some View {
         Button {
             showsEnded.toggle()
-            if !showsEnded { endedAtHand = nil }
+            if !showsEnded { endedAtHand = nil; endedLimit = 48 }
         } label: {
             HStack(spacing: 6) {
                 Text("\(lane.endedCount) answered").rolls(lane.endedCount)
@@ -442,13 +452,16 @@ struct NeedsBoard: View {
         .buttonStyle(FleetRowButtonStyle())
         .accessibilityValue(showsEnded ? String(localized: "Open (a state)", defaultValue: "Open", bundle: Localized.bundle, locale: Localized.digits) : String(l10n: "Closed")).accessibilityIdentifier("needs-ended-more")
         if showsEnded {
-            ForEach(lane.ended, id: \.key) { day in
+            ForEach(lane.days, id: \.key) { day in
                 Text(ActivityBoard.dayWords(day.start, now: now)).font(FormMetrics.detailTitle).foregroundStyle(FleetStyle.muted)
                     .padding(.leading, EndedRow.inset).frame(minHeight: FormMetrics.headingRow, alignment: .bottomLeading)
                     .accessibilityAddTraits(.isHeader)
-                ForEach(day.needs, id: \.endedKey) { need in
-                    EndedRow(title: need.shownTitle, owner: need.by, selected: endedAtHand == need.id) { endedAtHand = need.id }
-                        .accessibilityIdentifier("needs-ended-\(need.id)")
+                ForEach(day.ids, id: \.needEndedKey) { id in
+                    VisibleNeed(rows: needs, id: id) { need in
+                        EndedRow(title: need.shownTitle, owner: need.by, selected: endedAtHand == id) { endedAtHand = id }
+                            .accessibilityIdentifier("needs-ended-\(id)")
+                            .onAppear { if id == lane.loadAfter { endedLimit += 48 } }
+                    }
                 }
             }
         }
@@ -601,18 +614,16 @@ private enum LaneKey: Hashable {
     case card(Int), task(Int), day(Double), ended(Int)
 }
 
-private extension OwnerNeed {
-    /// Its card in the lane, while it waits.
-    var cardKey: LaneKey { .card(id) }
-    /// Its row under the day it ended.
-    var endedKey: LaneKey { .ended(id) }
+private extension Int {
+    var needCardKey: LaneKey { .card(self) }
+    var needEndedKey: LaneKey { .ended(self) }
 }
 
 private extension FleetTask {
     var cardKey: LaneKey { .task(id) }
 }
 
-private extension NeedsLane.Day {
+private extension BoardNeedLane.Day {
     var key: LaneKey { .day(start) }
 }
 
@@ -1188,5 +1199,98 @@ struct PageKeys: NSViewRepresentable {
             // A field has the cursor (its editor is the first responder): the key is its.
             return !(window.firstResponder is NSText)
         }
+    }
+}
+
+/// The selected item and each visible card read by key. Keyboard navigation uses only the ordered IDs.
+private final class BoardNeedRows {
+    let index: NeedListIndex
+    private let model: ClientStateDB?
+    private let cursor: ClientStateDB.Cursor?
+    private let fallback: [OwnerNeed]
+    private var loaded: [Int: OwnerNeed] = [:]
+
+    init(state: HubState?, model: ClientStateDB?, endedLimit: Int) {
+        fallback = state?.needs ?? []
+        if let model, let state, !state.leavesNeedsOut, let seq = state.seq {
+            let at = ClientStateDB.Cursor(db: state.db, seq: seq)
+            if let index = try? model.needListIndex(endedLimit: endedLimit, at: at) {
+                self.model = model
+                self.cursor = at
+                self.index = index
+                return
+            }
+        }
+        self.model = nil
+        cursor = nil
+        index = NeedListIndex(needs: fallback, endedLimit: endedLimit)
+        loaded = Dictionary(fallback.map { ($0.id, $0) }) { first, _ in first }
+    }
+
+    func row(_ id: Int) -> OwnerNeed? {
+        if let known = loaded[id] { return known }
+        guard let model, let cursor else { return nil }
+        // A new snapshot can land between the outline read and the lazy card read.
+        let need = (try? model.needForCard(id, at: cursor)) ?? fallback.first { $0.id == id }
+        loaded[id] = need
+        return need
+    }
+
+    func taskReading(_ state: HubState) -> HubState {
+        guard let model, let cursor, let reading = try? model.needsTaskReading(state, at: cursor) else { return state }
+        return reading
+    }
+
+    func chainEnd(of id: Int) -> Int? {
+        NeedsLane.chainEnd(of: id, row: row)
+    }
+
+    func replacement(of id: Int, open: [Int]) -> Int? {
+        guard !open.contains(id), let end = chainEnd(of: id), open.contains(end) else { return nil }
+        return end
+    }
+}
+
+/// Each lazy stack entry has one identity. Its row is decoded when the entry builds its body.
+private struct VisibleNeed<Content: View>: View {
+    let rows: BoardNeedRows
+    let id: Int
+    @ViewBuilder let content: (OwnerNeed) -> Content
+
+    var body: some View {
+        if let need = rows.row(id) { content(need) }
+    }
+}
+
+private struct BoardNeedLane {
+    struct Day {
+        let start: Double
+        var ids: [Int]
+    }
+    let open: [Int]
+    let endedCount: Int
+    let days: [Day]
+    let loadAfter: Int?
+
+    init(rows: BoardNeedRows, sent: Set<Int>, held: Set<Int>, now: Double) {
+        let index = rows.index
+        let heldRows = held.compactMap(rows.row)
+        let heldIDs = Set(heldRows.map(\.id))
+        let waiting = Set(index.open)
+        open = waiting.subtracting(sent).union(heldIDs).sorted(by: >)
+        let leaving = sent.intersection(waiting).subtracting(heldIDs)
+        endedCount = index.endedCount + leaving.count - heldRows.filter { !$0.isOpen && $0.replaced_by == nil }.count
+        var ends = index.ended.filter { !heldIDs.contains($0.id) }
+        ends += leaving.map { NeedListIndex.End(id: $0, at: now) }
+        ends.sort { ($0.at, $0.id) > ($1.at, $1.id) }
+        var grouped: [Day] = []
+        let calendar = Calendar.current
+        for item in ends {
+            let start = calendar.startOfDay(for: Date(timeIntervalSince1970: item.at)).timeIntervalSince1970
+            if grouped.last?.start != start { grouped.append(Day(start: start, ids: [])) }
+            grouped[grouped.count - 1].ids.append(item.id)
+        }
+        days = grouped
+        loadAfter = index.ended.count < index.endedCount ? ends.last?.id : nil
     }
 }

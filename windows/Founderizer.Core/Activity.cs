@@ -215,11 +215,11 @@ public static class Activity
 
     /// <summary>The requests that a page draws a card for (FleetCore's drawn, owner API 1.274; the owner, 20 November 2026,
     /// of a chat where a folded card said "Replaced by manager with a new item: …" over the card of the new item): none
-    /// that a new item replaced (<see cref="OwnerNeed.ReplacedBy"/>), apart from <paramref name="holding"/>, the request
-    /// whose answer of his is on its way or was refused (the outbox's request): its words need the card's place. The
-    /// field decides, never the hub's words of the answer.</summary>
-    public static IEnumerable<OwnerNeed> Drawn(this IEnumerable<OwnerNeed> needs, long? holding = null) =>
-        needs.Where(n => n.ReplacedBy is null || n.Id == holding);
+    /// that a new item replaced (<see cref="OwnerNeed.ReplacedBy"/>), apart from <paramref name="holding"/>, the requests
+    /// whose answer of his is on its way or was refused (the outbox's requests, one in each request's scope): its words
+    /// need the card's place. The field decides, never the hub's words of the answer.</summary>
+    public static IEnumerable<OwnerNeed> Drawn(this IEnumerable<OwnerNeed> needs, IReadOnlySet<long>? holding = null) =>
+        needs.Where(n => n.ReplacedBy is null || holding?.Contains(n.Id) == true);
 
     /// <summary>The tasks of the board for one agent (null: all) and one period, newest activity first in each lane, and in
     /// Waiting the tasks that wait for the owner before the others (HubState.activity). A task that waits for the owner
@@ -258,8 +258,13 @@ public static class Activity
     /// owners of tasks, then the saved choice when the hub no longer has it.</summary>
     public static IReadOnlyList<string> Agents(MobileSnapshot snapshot, string? saved, IReadOnlyList<MobileTaskHead>? ended = null)
     {
+        return AgentChoices(snapshot, saved, AllTasks(snapshot, ended).Select(t => t.Owner));
+    }
+
+    internal static IReadOnlyList<string> AgentChoices(MobileSnapshot snapshot, string? saved, IEnumerable<string> owners)
+    {
         var names = snapshot.Agents.Select(a => a.Name).ToList();
-        names.AddRange(AllTasks(snapshot, ended).Select(t => t.Owner).Distinct().Except(names).Order(StringComparer.Ordinal));
+        names.AddRange(owners.Distinct().Except(names).Order(StringComparer.Ordinal));
         if (!string.IsNullOrEmpty(saved) && !names.Contains(saved)) names.Add(saved);
         return names;
     }
@@ -292,11 +297,12 @@ public sealed record EndedTasks
     public int Rest { get; }
 
     /// <summary><paramref name="tasks"/>: the Ended lane, newest first.</summary>
-    public EndedTasks(IReadOnlyList<MobileTaskHead> tasks, ScreenContext context)
+    public EndedTasks(IReadOnlyList<MobileTaskHead> tasks, ScreenContext context, bool expanded = true)
     {
         Failed = tasks.Where(t => t.EndedBadly()).ToList();
         var others = tasks.Where(t => !t.EndedBadly()).ToList();
         Rest = others.Count;
+        if (!expanded) { Days = []; return; }
         var days = new List<Day>();
         double? start = null;
         var members = new List<MobileTaskHead>();

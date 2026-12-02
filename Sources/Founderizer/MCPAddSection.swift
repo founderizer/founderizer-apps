@@ -365,6 +365,7 @@ final class MCPAdding {
         _ = try await SecretsClient().add(hub: hub, database: database, client: client, login: reference, title: secret.title,
                                           kind: .apiKey, variable: secret.variable, fingerprints: prints)
         _ = try await VaultClient().intake(hub: hub, database: database, client: client, login: reference, ciphertext: sealed)
+        await GrantSigning.afterIntake([reference], store: store, hub: hub, database: database)
     }
 
     /// On an agent's page: the server for that agent, then Reads it on each of the server's keys (`MCPKeyGrants`), as

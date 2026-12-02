@@ -1380,6 +1380,7 @@ struct FirstRunView: View {
         // Its record at the hub (F17's SP1) is this hub's too, and no more an earlier try's.
         if let record = ServerMade.Fields(machine: made.name.lowercased(), provider: made.provider, id: id, use: .agent) {
             ServerMade.Fresh.add(record, hub: hub)
+            if store.hub == hub { store.serverStatements.forHub(hub).submit(store: store) }
         }
     }
 

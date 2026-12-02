@@ -9,9 +9,9 @@ import SwiftUI
 /// via a setting, like a backup and probably on icloud?"
 ///
 /// It does exactly what Save a copy does — take it from the hub, check it against the hub's own digest, write it
-/// where he said, and only then confirm it (`FleetCopyModel`) — on the schedule `CopySchedule` decides. Nothing
-/// here chooses a moment of its own: `tick` is called from the fleet's own poll, so a copy is taken the first
-/// time Founderizer is open after one is due, which is the only promise an app that runs when he runs it can keep.
+/// where he said, and only then confirm it. macOS schedules each try (`scheduleMirror`, every quarter of an hour),
+/// beside the fleet's poll and never in it, so a copy is taken while Founderizer runs once one is due. The hub keeps
+/// and schedules no copy of its own (PRODUCT.md 4.9): this Mac's copy is the only one.
 ///
 /// **iCloud needs no API.** iCloud Drive is a folder, so a copy written into it is carried off this Mac by Apple
 /// and this app asks for no entitlement, no account and no token. It is where a fleet that has never been asked
@@ -37,11 +37,6 @@ final class FleetCopyKeeper {
     @ObservationIgnored private var folderReadAt: Date?
     /// This start tried to make the default folder (`takeTheDefaultFolder`), with or without a result.
     @ObservationIgnored private var defaultTried = false
-    /// The fleet's access key that goes into each copy (`OwnerAccess.withKey`): the keychain's, or a test's own.
-    @ObservationIgnored var accessKey: (String) throws -> OwnerAccessKey = OwnerAccessKeychain.kept
-    /// Why the access key did not go into the last copy of the hub that the app shows, automatic or Save copy, in the
-    /// system's or this app's words (`OwnerAccess.keyed`), until a copy with the key is kept: Report a problem carries it.
-    private(set) var keyCause: String?
 
     /// How many copies stay in his folder. A week of daily copies is enough to find a fleet that went wrong a few
     /// days ago, and his standing rule is against copies piling up. The screens say this number, because deleting
@@ -49,6 +44,23 @@ final class FleetCopyKeeper {
     static let keeps = 7
 
     private let defaults: UserDefaults
+
+    @ObservationIgnored private var mirror: NSBackgroundActivityScheduler?
+
+    /// macOS schedules the tries, independently of the window and of the fleet's poll.
+    func scheduleMirror(store: FleetStore) {
+        guard mirror == nil, !AppFolders.build.isolated else { return }
+        let activity = NSBackgroundActivityScheduler(identifier: "com.founderizer.app.copy-delivery")
+        activity.repeats = true
+        activity.interval = 15 * 60
+        activity.schedule { [weak self, weak store] done in
+            Task { @MainActor in
+                if let store { await self?.tick(store: store) }
+                done(.finished)
+            }
+        }
+        mirror = activity
+    }
 
     init(defaults: UserDefaults = AppDefaults.store) {
         self.defaults = defaults
@@ -89,26 +101,17 @@ final class FleetCopyKeeper {
         return try? wanted.bookmarkData()
     }
 
-    /// One try for each start, when the first copy is due. macOS can hold the try behind its own question for as
-    /// long as he leaves it open. So the work runs away from the main thread, and **nothing waits for it**: the
-    /// fleet's poll calls `tick` and goes on only when `tick` returns, and a poll that waited here would stop every
-    /// read of the fleet for as long as the question stood. `busy` holds the next ticks, and the tick after the
-    /// answer keeps the first copy.
-    private func takeTheDefaultFolder() {
+    /// A Documents permission prompt can stay open while the window continues to read the fleet.
+    private func takeTheDefaultFolder() async {
         busy = true
-        Task { [weak self] in
-            let bookmark = await Task.detached(priority: .utility) { Self.makeTheDefaultFolder() }.value
-            guard let self else { return }
-            self.defaultTried = true
-            // A folder that he chose while macOS asked stays his choice.
-            if let bookmark, self.defaults.data(forKey: "copyFolder") == nil {
-                self.defaults.set(bookmark, forKey: "copyFolder")
-            }
-            // With no folder the schedule is `noFolder`, which is a cross on System status with Choose a folder
-            // behind it, and that is the honest state.
-            self.readFolder()
-            self.busy = false
+        defer { busy = false }
+        let bookmark = await Task.detached(priority: .utility) { Self.makeTheDefaultFolder() }.value
+        defaultTried = true
+        // Keep a folder chosen while macOS asked.
+        if let bookmark, defaults.data(forKey: "copyFolder") == nil {
+            defaults.set(bookmark, forKey: "copyFolder")
         }
+        readFolder()
     }
 
     /// What the Where row says: the folder that holds the copies, or the name of the default one while it is still
@@ -155,7 +158,7 @@ final class FleetCopyKeeper {
         let panel = NSOpenPanel()
         panel.title = String(l10n: "Where Founderizer keeps a copy of your fleet")
         panel.prompt = String(l10n: "Choose")
-        panel.message = String(l10n: "Every copy goes here. Founderizer keeps the newest \(Self.keeps) and deletes the older ones, but not the last one with the key to your servers.")
+        panel.message = String(l10n: "Every copy goes here. Founderizer keeps the newest \(Self.keeps) and deletes the older ones.")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -236,8 +239,6 @@ final class FleetCopyKeeper {
         let failure = CopyKept.failure(hub: hub, in: defaults)
         schedule.failure = failure?.words
         schedule.failedAt = failure?.at
-        schedule.keyMissing = failure?.keyMissing ?? false
-        keyCause = failure?.cause
     }
 
     /// The records of this address are another fleet's now (a server rebuilt or restored there): the app forgets what it
@@ -249,26 +250,26 @@ final class FleetCopyKeeper {
         schedule.keptAt = nil
         schedule.failure = nil
         schedule.failedAt = nil
-        schedule.keyMissing = false
-        keyCause = nil
         kept = nil
     }
 
-    /// Called from the fleet's own poll. It does nothing at all until a copy is due, which is two dates compared.
+    /// Read the local receipt when the window changes fleets, including when automatic copies are off.
+    func show(hub: URL, database: String?) {
+        show(hub: hub.absoluteString)
+        if let database { generation(database, hub: hub.absoluteString) }
+    }
+
+    /// An opportunity to save a client copy. Verify the selected fleet, folder, and due time before a download.
     func tick(store: FleetStore, now: Date = Date()) async {
-        show(hub: store.hub.absoluteString)
-        if let database = store.state?.db { generation(database, hub: store.hub.absoluteString) }
-        guard !busy, schedule.on, store.isFresh, store.state?.db != nil else { return }
-        // The first copy of a fleet that was never given a folder: the default one is made now, and not before. This
-        // tick ends here, and the one after the folder is there keeps the copy.
+        let hub = store.hub
+        let database = store.state?.db
+        show(hub: hub, database: database)
+        guard !busy, schedule.on, store.isFresh, database != nil else { return }
         if defaultPending {
-            takeTheDefaultFolder()
-            return
+            await takeTheDefaultFolder()
+            guard schedule.on, store.isFresh, hub == store.hub, database == store.state?.db else { return }
         }
-        // The folder is read from the disk at most once a minute, not on every poll: this runs every three
-        // seconds for the whole life of the app. It has to be read at all, and before the decision, because a
-        // folder that was renamed or unplugged is `hasFolder` false — which is a cross on the screen with a
-        // button, and not a copy that stops without saying anything.
+        // A renamed or unplugged folder must appear as missing before the due-time check.
         if folderReadAt.map({ now.timeIntervalSince($0) > 60 }) ?? true {
             folderReadAt = now
             readFolder()
@@ -293,22 +294,16 @@ final class FleetCopyKeeper {
             let copy = try await client.takeCopy(hub: hub, database: database)
             taken = copy
             // Only a copy in the one form that a hub writes is kept (`OwnerAccess.checkHubForm`), so no hub's own key
-            // stays with him; a copy that is not kept removes no copy of his that has its name.
+            // stays with the owner; a copy that is not kept removes no copy of theirs that has its name. It is kept as the
+            // hub wrote it: the hub's records and its sealed vault, and no access key (Q-R01, `OwnerAccess`).
             let file = copy.file
             let form = try await Task.detached(priority: .utility) { try OwnerAccess.checkHubForm(file) }.value
             let kept = folder.appendingPathComponent(copy.suggestedName)
             try? FileManager.default.removeItem(at: kept)
-            // The copy that he keeps carries the fleet's access key, his way back after a lost Mac (`OwnerAccess`). A copy
-            // whose key did not go in is kept all the same, and the hub hears that it has none (the audit's finding 1).
-            let withKey = try OwnerAccess.keyed(form, key: accessKey)
-            try FileManager.default.moveItem(at: withKey.file ?? copy.file, to: kept)
-            // Retention knows this copy's key by its name from now on, also once iCloud takes its bytes back, and also
-            // when the hub does not take the confirm.
-            let fleet = CopyFolder.fleet(of: copy.suggestedName)
-            CopyKept.keep(copy: copy.suggestedName, keyed: withKey.file != nil, fleet: fleet, in: defaults)
+            try FileManager.default.moveItem(at: try form.unchanged(), to: kept)
             try await client.confirmCopy(hub: hub, database: database, client: store.installation,
-                                         sha256: copy.sha256, bytes: copy.bytes, keyed: withKey.file != nil)
-            let found = prune(in: folder, fleet: fleet)
+                                         sha256: copy.sha256, bytes: copy.bytes)
+            let found = prune(in: folder, fleet: CopyFolder.fleet(of: copy.suggestedName))
             // When it was kept, not when it began: a Save copy that failed while this copy arrived ends here
             // (`CopySchedule.warning`; the second reader's R2-3).
             let keptAt = Date(), address = hub.absoluteString
@@ -320,13 +315,7 @@ final class FleetCopyKeeper {
                 schedule.keptAt = keptAt
                 self.kept = sameFolder ? found : nil
             }
-            // A copy with no key is a failure of the row until a copy with the key is kept: the next is due on the day
-            // as always (`keptAt`), because an hourly retry would turn his seven daily copies into seven hourly ones.
-            if withKey.file == nil {
-                fail(CopySchedule.noKey, at: keptAt, hub: address, keyMissing: true, cause: withKey.cause)
-            } else {
-                clearFailure(hub: address)
-            }
+            clearFailure(hub: address)
         } catch {
             // Now, not when the copy began: a copy that takes long and fails waits an hour from the failure (R15-6).
             fail((error as? LocalizedError)?.errorDescription ?? error.localizedDescription, hub: hub.absoluteString)
@@ -349,33 +338,10 @@ final class FleetCopyKeeper {
             return (file.lastPathComponent, values?.contentModificationDate ?? .distantPast,
                     Self.bytes(of: file, size: values?.fileSize))
         }
-        // The newest copy known to carry the access key stays (`CopyFolder.toDelete`): known by this Mac's record of the
-        // copies that it kept, else by a read, and each copy is read at most once. The record keeps only the names that
-        // are still in the folder.
-        CopyKept.keepOnly(Set(dated.map { CopyFolder.real($0.name) }), fleet: fleet, in: defaults)
-        var read: [String: Bool?] = [:]
-        let keyed = CopyFolder.keyed(known: CopyKept.keyed(fleet: fleet, in: defaults)) { name in
-            if let known = read[name] { return known }
-            let found = Self.carriesKey(folder.appendingPathComponent(name))
-            read[name] = found
-            return found
-        }
-        for name in CopyFolder.toDelete(dated.map { (name: $0.name, at: $0.at) }, keeping: Self.keeps, fleet: fleet,
-                                        keyed: keyed) {
+        for name in CopyFolder.toDelete(dated.map { (name: $0.name, at: $0.at) }, keeping: Self.keeps, fleet: fleet) {
             try? manager.removeItem(at: folder.appendingPathComponent(name))
         }
-        return CopyFolder.kept(dated, keeping: Self.keeps, fleet: fleet, keyed: keyed)
-    }
-
-    /// Whether the copy in this file carries the fleet's access key (`OwnerAccess.key(in:)`), or nil when its bytes are
-    /// not on this Mac now: an iCloud placeholder, or a file that iCloud took back. Such a file is never read here, since
-    /// a read would bring the whole copy down from iCloud.
-    nonisolated static func carriesKey(_ file: URL) -> Bool? {
-        guard CopyFolder.real(file.lastPathComponent) == file.lastPathComponent else { return nil }
-        let values = try? file.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-        if values?.isUbiquitousItem == true,
-           values?.ubiquitousItemDownloadingStatus.map({ [.current, .downloaded].contains($0) }) != true { return nil }
-        return OwnerAccess.carries(file)
+        return CopyFolder.kept(dated, keeping: Self.keeps, fleet: fleet)
     }
 
     /// The size of one copy: the file's own, and for a placeholder of iCloud (`.founderizer-….zip.icloud`) the size that
@@ -390,20 +356,16 @@ final class FleetCopyKeeper {
 
     /// A failure of one hub's copy, or of the folder (which is the app's, so for the hub that it shows). The older
     /// build's two values go too, for an older build that reads them.
-    private func fail(_ says: String, at: Date = Date(), hub failing: String? = nil, keyMissing: Bool = false,
-                      cause: String? = nil) {
+    private func fail(_ says: String, at: Date = Date(), hub failing: String? = nil) {
         guard let address = failing ?? hub else {
             schedule.failure = says
             schedule.failedAt = at
-            schedule.keyMissing = keyMissing
             return
         }
-        CopyKept.keep(failure: says, at: at, hub: address, keyMissing: keyMissing, cause: cause, in: defaults)
+        CopyKept.keep(failure: says, at: at, hub: address, in: defaults)
         if CopyKept.key(address) == CopyKept.key(hub ?? address) {
             schedule.failure = says
             schedule.failedAt = at
-            schedule.keyMissing = keyMissing
-            if keyMissing { keyCause = cause }
         }
         defaults.set(says, forKey: "copyFailure")
         defaults.set(at.timeIntervalSince1970, forKey: "copyFailedAt")
@@ -416,24 +378,7 @@ final class FleetCopyKeeper {
         if let address, CopyKept.key(address) != CopyKept.key(hub ?? address) { return }
         schedule.failure = nil
         schedule.failedAt = nil
-        schedule.keyMissing = false
-        keyCause = nil
         defaults.removeObject(forKey: "copyFailure")
         defaults.removeObject(forKey: "copyFailedAt")
-    }
-
-    /// **A Save copy of this hub was kept** (the validator's S2 of 25 November 2026): retention knows its key by its name
-    /// (a copy saved into the copies' folder under the hub's name is one of them), and one with the key ends the
-    /// automatic copy's "no key" failure at once, since the newest copy then carries the key; one with no key keeps its
-    /// cause for Report a problem.
-    func saved(_ name: String, keyed: Bool, cause: String?, hub address: String) {
-        CopyKept.keep(copy: name, keyed: keyed, fleet: CopyFolder.fleet(of: name), in: defaults)
-        guard CopyKept.key(address) == CopyKept.key(hub ?? address) else { return }
-        if !keyed {
-            keyCause = cause
-        } else {
-            keyCause = nil
-            if schedule.keyMissing { clearFailure(hub: address) }
-        }
     }
 }

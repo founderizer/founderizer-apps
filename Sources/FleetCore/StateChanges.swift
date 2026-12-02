@@ -79,6 +79,19 @@ public enum StateChanges {
         return now - lastWhole >= resync
     }
 
+    /// **The whole window at least once in ten minutes on the hub's cursor** (feature `ui_state_stream`): the
+    /// journal names each row that a write changes, and this bounds what it cannot name (a row that time alone
+    /// changes, such as a closed case that leaves a duty's last three days) and a silent error, to ten minutes. The
+    /// snapshot keeps the rows of older blocks (`ClientStateDB.applySnapshot`), so it costs one window.
+    public static let cursorResync: TimeInterval = 600
+
+    /// Whether the next cursor read takes the whole window: `lastWhole` as in `wholeDue`. A launch that shows the
+    /// cache that it kept reads its changes first, and counts the ten minutes from then.
+    public static func cursorWholeDue(lastWhole: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let lastWhole else { return false }
+        return now - lastWhole >= cursorResync
+    }
+
     /// Whether changes are paused now (`pause`): `failedAt` is the Mac's uptime at the last changes answer that did not
     /// apply or decode, nil when none did.
     public static func paused(failedAt: TimeInterval?, now: TimeInterval) -> Bool {

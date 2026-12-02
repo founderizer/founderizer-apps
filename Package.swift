@@ -3,8 +3,9 @@ import PackageDescription
 
 let package = Package(
     name: "Founderizer",
-    // The Mac app needs macOS 15; Fleet Mobile (ios/) needs iOS 18. Only `FleetCore` builds for both:
-    // the other targets are the Mac app and its two services, and nothing in iOS depends on them.
+    // The Mac app needs macOS 15; Fleet Mobile (ios/) needs iOS 18. `FleetCore`, `FleetClientPaths` (which
+    // `FleetCore` takes, and which decides the build's state for both) and `FleetMark` build for both: the other
+    // targets are the Mac app, its program and its services, and nothing in iOS depends on them.
     platforms: [.macOS(.v15), .iOS(.v18)],
     products: [.executable(name: "Founderizer", targets: ["Founderizer"]),
                .executable(name: "FounderizerInstaller", targets: ["FounderizerInstaller"]),
@@ -14,15 +15,16 @@ let package = Package(
                .library(name: "FleetCore", targets: ["FleetCore"]),
                .library(name: "FleetMark", targets: ["FleetMark"])],
     targets: [
-        .target(name: "FleetCore"),
+        .target(name: "FleetClientPaths"),
+        .target(name: "FleetCore", dependencies: ["FleetClientPaths"], linkerSettings: [.linkedLibrary("sqlite3")]),
         // An agent's mark: the one definition of its shape and its colour, for both apps. It imports SwiftUI, which
         // is why it is beside `FleetCore` and not inside it.
         .target(name: "FleetMark"),
         .target(name: "FleetSetupIPC"),
         // The owner API for the program inside the app: the table of the tools, the calls, the four reads, the MCP
         // server, the lock and the link. No view.
-        .target(name: "FleetOwnerAPI"),
-        .executableTarget(name: "FounderizerCLI", dependencies: ["FleetOwnerAPI"]),
+        .target(name: "FleetOwnerAPI", dependencies: ["FleetCore", "FleetClientPaths"]),
+        .executableTarget(name: "FounderizerCLI", dependencies: ["FleetOwnerAPI", "FleetClientPaths"]),
         .target(name: "FleetVaultIPC"),
         .target(name: "FleetVaultCore", dependencies: ["FleetVaultIPC"]),
         // The import of secrets from another password manager's export file (Bitwarden, 1Password): it reads the file

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -176,7 +177,8 @@ public sealed class StoreTests
         var s = store.State;
         Assert.AreEqual("Not sent: Wren is in setup.", s.Pending!.Refusal);
         Assert.AreEqual("Not sent: Wren is in setup.", s.SendError);
-        Assert.IsFalse(s.CanWrite(DateTimeOffset.UtcNow), "one request waits at a time");
+        Assert.IsFalse(s.CanWrite(OutboxScope.Chat("wren"), DateTimeOffset.UtcNow), "wren's scope waits until Discard");
+        Assert.IsTrue(s.CanWrite(OutboxScope.Chat("manager"), DateTimeOffset.UtcNow), "unrelated scopes stay writable");
         store.DiscardRefused();
         Assert.IsNull(store.State.Pending);
         Assert.AreEqual("Hello", store.State.Drafts["wren"]);
@@ -207,22 +209,45 @@ public sealed class StoreTests
         hub.Snapshot["ui_features"]!.AsArray().Add((System.Text.Json.Nodes.JsonNode)NeedClarify.Feature);
         hub.Snapshot["needs"]![0]!["clarify"] = true;
         await using var store = await Store();
-        hub.Refuse = (422, """{"error":"text matches a registered login"}""");
+        // (a Pause of task 12 waits for its receipt meanwhile, and the refused message waits at the hub until it is set)
+        hub.Hold = new ManualResetEventSlim(false);
+        hub.Holds = body => !body.TryGetProperty("text", out _);
+        using var refusal = new ManualResetEventSlim(false);
+        hub.Gate = seen => seen.Method == "POST" && System.Text.Encoding.UTF8.GetString(seen.Body).Contains("hunter2")
+            ? refusal.Wait(TimeSpan.FromSeconds(20)) ? LoopbackHub.Json(422, """{"error":"text matches a registered login"}""") : null
+            : null;
+        var pause = store.ControlAsync(12, TaskControl.Pause);
+        for (var i = 0; i < 200 && hub.Writes.IsEmpty; i++) await Task.Delay(25);
         store.SetDraft("manager", "the password is hunter2");
         store.SetAnswerDraft(1, "and hunter2");
         store.OpenClarify(1);
         store.SetClarifyDraft(1, "or hunter2");
-        await store.SendMessageAsync("manager");
+        var refused = store.SendMessageAsync("manager");
+        var behind = store.SendMessageAsync("manager", "One more line.");
+        await Task.Delay(200);
+        refusal.Set();
+        Assert.AreEqual("The hub refused registered login text. The text and the drafts are gone from this PC.", await behind,
+                        "the message behind it in its chat never went, and its caller hears so");
+        Assert.IsNotNull(await refused);
         var s = store.State;
         Assert.AreEqual("", s.Pending!.Text);
         Assert.IsNotNull(s.Pending.Refusal);
         Assert.AreEqual(0, s.Drafts.Count + s.AnswerDrafts.Count + s.ClarifyDrafts.Count);
-        Assert.IsFalse(File.ReadAllText(Path.Combine(folder, "outbox.json")).Contains("hunter2"));
+        var kept = File.ReadAllText(Path.Combine(folder, "outbox.json"));
+        Assert.IsFalse(kept.Contains("hunter2") || kept.Contains("One more line."));
         Assert.IsFalse(File.ReadAllText(Path.Combine(folder, "drafts.json")).Contains("hunter2"));
+        // the Pause of another scope stays, and its receipt takes it out
+        Assert.IsNull(s.OutboxLanes[OutboxScope.Task(12)].Single().Refusal);
+        hub.Hold.Set();
+        Assert.IsNull(await pause);
+        Assert.IsFalse(store.State.OutboxLanes.ContainsKey(OutboxScope.Task(12)));
+        Assert.AreEqual(1, hub.Writes.Count, "nothing of the chat went after the refused message");
     }
 
+    /// <summary>A press answers its request by its option's number, also while a message of a chat waits for its receipt:
+    /// that message holds its own chat only (R23), and waits for Try again.</summary>
     [TestMethod]
-    public async Task APressAnswersARequestAndAPressThatCannotGoWaits()
+    public async Task APressAnswersARequestAlsoWhileAMessageWaitsForItsReceipt()
     {
         await using var store = await Store();
         hub.Silent = true;
@@ -230,14 +255,13 @@ public sealed class StoreTests
         await using var slow = await Store(options: options);
         slow.SetDraft("manager", "first");
         await slow.SendMessageAsync("manager");                         // a request waits now
-        slow.Press(2, 0);
-        Assert.AreEqual(0, slow.State.WaitingPresses[2], "the press waits while the store cannot write");
         hub.Silent = false;
-        await slow.RetryAsync();
+        slow.Press(2, 0);
         for (var i = 0; i < 40 && hub.Writes.All(w => w.Path != "/ui/needs/2"); i++) await Task.Delay(100);
         var answer = hub.Writes.First(w => w.Path == "/ui/needs/2");
         Assert.AreEqual(0, answer.Body.GetProperty("choice").GetInt32());
         Assert.IsFalse(answer.Body.TryGetProperty("answer", out _));
+        Assert.AreEqual(OutboxScope.Chat("manager"), slow.State.Pending?.Scope, "the message still waits");
     }
 
     [TestMethod]

@@ -88,6 +88,8 @@ public sealed partial class MainWindow : Window
         {
             closed = true;
             beginExit();
+            // the one copy ends: a later start waits for its end (OneCopyGate), before a handler of the close pumps
+            OneCopyGate.Leave();
             System.Threading.Tasks.ValueTask ending;
             try
             {
@@ -552,6 +554,7 @@ public sealed partial class MainWindow : Window
         BackButton.IsEnabled = history.CanGoBack;
         ForwardButton.IsEnabled = history.CanGoForward;
         var current = history.Current;
+        source.ObservePage(current.Kind);
         // The first run, and the moment before it while the search looks, fill the window.
         if (searching || current.Kind == PageKind.Welcome)
         {
@@ -603,7 +606,7 @@ public sealed partial class MainWindow : Window
         {
             PageKind.Chat => new ChatPage(current.Agent!, services),
             PageKind.Needs => new NeedsPage(services, chosen),
-            PageKind.Tasks => new BoardPage(Go, OpenNeed),
+            PageKind.Tasks => new BoardPage(Go, OpenNeed, source),
             PageKind.Task => new TaskPage(current.Task!.Value, services),
             PageKind.Settings => new SettingsPage(source, Go, () => history.Start(Page.AddThisPc)),
             PageKind.AddThisPc => new AddThisPcPage(source),
@@ -750,6 +753,17 @@ public sealed partial class MainWindow : Window
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter) presenter.Restore();
         Activate();
         if (need is { } id) OpenNeed(id);
+    }
+
+    /// <summary>**Another start of this app came to this copy** (OneCopyGate in AppStart.cs: one copy for each store, as
+    /// the Mac app runs once): a notification's press opens Needs you at its request, as a press does while the app runs
+    /// (WindowsNotices.Pressed); any other start, from Start or a double-click, brings this window to the front, restored.</summary>
+    internal void ActivatedAgain(Microsoft.Windows.AppLifecycle.AppActivationArguments activation)
+    {
+        if (activation.Kind == Microsoft.Windows.AppLifecycle.ExtendedActivationKind.AppNotification &&
+            activation.Data is Microsoft.Windows.AppNotifications.AppNotificationActivatedEventArgs press)
+            notices.Pressed(press.Arguments);
+        else OpenNotice(null);
     }
 
     /// <summary>A task's orange line: Needs you opens with that request at hand.</summary>

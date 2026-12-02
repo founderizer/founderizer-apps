@@ -22,6 +22,9 @@ public sealed class AgentSignInSettings
     public Func<Task>? Refresh { get; init; }
     public Func<TimeSpan, CancellationToken, Task> Pause { get; init; } = Task.Delay;
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
+    /// <summary>The key's grant again of an agent on a key whose check found none (PC piece U5f,
+    /// <see cref="ManagerSetupSettings.GrantKey"/>); null: no grant goes.</summary>
+    public Func<string, string, CancellationToken, Task<bool>>? GrantKey { get; init; }
 }
 
 /// <summary>**The sign-in of an active agent that its provider signed out, in place of its chat** (windows-app-plan-v2.md,
@@ -70,6 +73,13 @@ public sealed class AgentSignIn(AgentSignInSettings settings)
     private readonly object gate = new();
     /// <summary>The sign-ins that show now or showed, by agent, with the warning's episode that opened the manager's.</summary>
     private readonly Dictionary<string, (ManagerSetup Setup, string? Episode)> setups = [];
+    /// <summary>**The setups of an account's program that ended on their own read** (PC piece U5f; the readers of round 3):
+    /// the hub, the generation, the agent and its program. Such an agent whose team says no account with a kind (Grok on a
+    /// plan, or a provider that this PC does not know) has no setup, as on the Mac, so its chat shows while its row stays
+    /// inactive on that program; another program, an activation or another hub or generation takes the mark away.</summary>
+    private readonly HashSet<(string Hub, string Db, string Agent, string Runtime)> endedOnAccount = [];
+    /// <summary>The account's mark of each account's setup that shows now, by agent.</summary>
+    private readonly Dictionary<string, (string Hub, string Db, string Agent, string Runtime)> onAccountSetups = [];
     /// <summary>The manager's warning episodes whose sign-in ended: hub, generation, agent and <c>since</c>.</summary>
     private readonly HashSet<string> endedEpisodes = [];
     /// <summary>What the reads of another agent said last, by agent: the hub, the generation, and signed out on its server.</summary>
@@ -97,20 +107,38 @@ public sealed class AgentSignIn(AgentSignInSettings settings)
                     return state.IsFresh(now) || kept.Setup.Runs ? kept.Setup : null;
                 }
                 setups.Remove(agent);
+                var wasOnAccount = onAccountSetups.Remove(agent, out var accountMark);
                 if (kept.Setup.View.Ended)
                 {
                     // The sign-in ended on its own reading: the word that opened it does not open it again.
                     if (kept.Episode is { } episode) endedEpisodes.Add(episode);
+                    // An account's setup marks the chat only when its own last reading showed the agent there, on that
+                    // program, with no account with a kind (the readers of U5f, round 4): not when it ended because the
+                    // agent went (deleted, then added again on a key) or became active.
+                    if (wasOnAccount && kept.Setup.View.Reading?.Agent is { OnAccount: false, Active: false } last &&
+                        last.Runtime == accountMark.Runtime)
+                        endedOnAccount.Add(accountMark);
                     read.Remove(agent);
                 }
             }
+            // A row that is missing or active in this reading takes the agent's account marks away (the readers of U5f,
+            // round 4): an agent deleted and added again, or activated and deactivated elsewhere, reads its team again.
+            if (fleet.Agents.FirstOrDefault(a => a.Name == agent) is not { Active: false }) endedOnAccount.RemoveWhere(m => m.Agent == agent);
             if (!state.IsFresh(now) || !AgentSetupFlow.Features.All(fleet.Offers)) return null;
-            if (fleet.Agents.FirstOrDefault(a => a.Name == agent) is not { } row || !MachineLogin.CanSignIn(row.Runtime)) return null;
+            if (fleet.Agents.FirstOrDefault(a => a.Name == agent) is not { } row) return null;
+            // **An inactive agent of an account's program on a hub with accounts with a kind** (PC piece U5f): its setup has no
+            // sign-in, and its own read of the team says its AI; any other agent needs a provider that signs in.
+            var onAccount = row.Active == false && fleet.Offers(ModelProviders.Feature) && ModelProviders.IsAccountProgram(row.Runtime);
+            var mark = (Key(hub), fleet.Db, agent, row.Runtime);
+            // Its setup ended on its own read, because its team says no account with a kind: its chat, with no read loop.
+            if (onAccount && endedOnAccount.Contains(mark)) return null;
+            if (!onAccount && !MachineLogin.CanSignIn(row.Runtime)) return null;
             if (row.Active == false)
             {
                 // Not active: its whole setup, with the check and the activation (piece U5c).
                 var setupOf = ManagerSetup.ForAgent(SetupSettings(), hub, fleet.Db, agent);
                 setups[agent] = (setupOf, null);
+                if (onAccount) onAccountSetups[agent] = mark;
                 return setupOf;
             }
             if (row.Active != true) return null;
@@ -141,6 +169,7 @@ public sealed class AgentSignIn(AgentSignInSettings settings)
         // The check and the activation go only while the owner's store can send a write (the Mac's `store.canWrite`).
         CanWrite = () => settings.State().CanWrite(settings.Now()),
         Pause = settings.Pause,
+        GrantKey = settings.GrantKey,
     };
 
     private static string Key(Uri hub) => hub.GetLeftPart(UriPartial.Authority);
@@ -195,6 +224,24 @@ public sealed class AgentSignIn(AgentSignInSettings settings)
         if (!state.Front || state.OpenChat != agent) return true;
         if (!state.IsFresh(settings.Now())) return false;
         if (!AgentSetupFlow.Features.All(fleet.Offers)) return true;
+        // **A marked agent's team, read again** (PC piece U5f, the readers of round 4): its chat stands because its team gave
+        // it no account with a kind; a team that gives it one now (a key that the owner gave it on the Mac) takes the mark
+        // away, so its setup comes back at the window's next ask.
+        if (fleet.Agents.FirstOrDefault(a => a.Name == agent) is { Active: false } inactive)
+        {
+            var mark = (Key(hub), fleet.Db, agent, inactive.Runtime);
+            bool marked;
+            lock (gate) marked = endedOnAccount.Contains(mark);
+            if (!marked) return true;
+            TeamReading? team;
+            try { team = (await OwnerReads.TeamAsync(settings.Calls, cancel).ConfigureAwait(false)).Value; }
+            catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { return true; }
+            if (team?.ModelAccountOf(agent) is null) return true;
+            bool dropped;
+            lock (gate) dropped = !cancel.IsCancellationRequested && endedOnAccount.Remove(mark);
+            if (dropped) Changed?.Invoke(this, EventArgs.Empty);
+            return true;
+        }
         if (fleet.Agents.FirstOrDefault(a => a.Name == agent) is not { Active: true, Role: not "manager" } row ||
             !MachineLogin.CanSignIn(row.Runtime))
             return true;

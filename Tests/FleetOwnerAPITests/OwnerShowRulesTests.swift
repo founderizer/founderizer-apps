@@ -1096,6 +1096,7 @@ struct OwnerShowRulesTests {
             // an answered mark's hover tag goes: it only draws, so it asks nothing, and a dropped click takes it too
             "AnsweredMarkView.swift: [.scrollWheel, .leftMouseDown, .rightMouseDown, .keyDown]",
             "AttachmentViews.swift: .keyDown",                      // Command and V with a file: asks `holdsKeys`
+            "ChatQuoteUI.swift: [.leftMouseUp, .keyUp, .leftMouseDown, .rightMouseDown, .scrollWheel]",  // Quote pill and inline popover: asks `reaches` and `holdsKeys`
             "ChatSelection.swift: [.leftMouseDown, .rightMouseDown, .otherMouseDown]",   // a chat's pressed row: asks `reaches` and its window
             "FleetMenu.swift: kinds",                               // the app's menu while it is open (four, below)
             "FleetMenu.swift: [.rightMouseDown, .leftMouseDown]",   // a right click opens the app's menu: asks `reaches`

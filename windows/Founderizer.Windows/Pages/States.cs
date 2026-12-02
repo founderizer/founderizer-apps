@@ -298,19 +298,20 @@ internal sealed class PendingBarView : Grid
         foreach (var action in model.Actions)
         {
             var button = Buttons.Plain(action.Words);
-            var what = action.Action;
-            button.Click += (_, _) => Act(what);
+            var (what, request) = (action.Action, model.RequestId);
+            button.Click += (_, _) => Act(what, request);
             actions.Children.Add(button);
         }
     }
 
-    private void Act(WriteAction action)
+    /// <summary>Each action on the request that the line showed at the press, by its number (R23).</summary>
+    private void Act(WriteAction action, Guid request)
     {
         switch (action)
         {
             case WriteAction.RefreshReceipt: _ = services.Source.RefreshAsync(); break;
-            case WriteAction.Discard: services.Source.DiscardRefused(); break;
-            case WriteAction.TryAgain: _ = services.Source.RetryAsync(); break;
+            case WriteAction.Discard: services.Source.DiscardRefused(request); break;
+            case WriteAction.TryAgain: _ = services.Source.RetryAsync(request); break;
         }
     }
 }

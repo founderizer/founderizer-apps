@@ -11909,7 +11909,7 @@
    "name": "grant_access: server is refused",
    "older_hub": 0,
    "outcome": {
-    "refusal": "A server goes with its business: the owner's app gives each server that carries a business's Tailscale tag to that business's DevOps agent (or the manager while it has none), puts the host's parts in place and writes the door's access file. Nothing here gives it."
+    "refusal": "A server goes with its business: the owner's app gives each server that carries a business's Tailscale tag to that business's DevOps agent (the agent that runs alone on a server of its own with that business's operator tag) and to no other agent, puts the host's parts in place and writes the door's access file. A fleet with no door gives no such server. Nothing here gives it."
    },
    "requests": [],
    "setup": {
@@ -31021,7 +31021,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-fleet-20261114T000000Z.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -31148,7 +31148,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/one.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -35872,7 +35872,7 @@
      },
      "bytes": 1052,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/c.zip",
      "sha256": "9b6c9067d85789ecf9b3a19458930902ffc69f1e5b895dc56f127bf614a75806"
@@ -35993,7 +35993,7 @@
      },
      "bytes": 355,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/c.zip",
      "sha256": "ff3423c7b42f8a6008dd265323d45ce0dcfec5e64ea3d4ba5074d2d02289eebe"
@@ -36114,7 +36114,7 @@
      },
      "bytes": 16645,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/c.zip",
      "sha256": "30e0a41d8a0d7d66c0b409fae3b7728ac791eb432fdf2d2d02969910de6c1417"
@@ -36235,7 +36235,7 @@
      },
      "bytes": 8484,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/c.zip",
      "sha256": "8d1d15afba34984a7b4b375a9c30d1f37ea4074ba109c8383fbae92d5bd47f0e"
@@ -36356,7 +36356,7 @@
      },
      "bytes": 672,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/c.zip",
      "sha256": "177400a45c1626f19385f3652f167c5d7350c78edc27cddce33364ef282424da"
@@ -36569,7 +36569,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -36784,7 +36784,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -36999,7 +36999,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -37214,7 +37214,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -37429,7 +37429,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -37644,7 +37644,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -37859,7 +37859,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -38074,7 +38074,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/safe.txt",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -38289,7 +38289,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -38504,7 +38504,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/kept name.txt",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -38719,7 +38719,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -38934,7 +38934,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -39149,7 +39149,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -39364,7 +39364,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/a\\b.txt",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -39579,7 +39579,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -39794,7 +39794,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/founderizer-1763078400.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -40009,7 +40009,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/plain-name.txt",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -40574,7 +40574,7 @@
      },
      "bytes": 406,
      "keyed": false,
-     "note": "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new Mac: only a copy that the Founderizer app keeps has it.",
+     "note": "This copy holds the fleet's records and its sealed vault, as each copy does, and no access key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps.",
      "ok": true,
      "path": "<tmp>/copies/one.zip",
      "sha256": "ab11a67647db2256117a061a980e23d013535515478add57a99a2a8d550fcb75"
@@ -67194,5 +67194,341 @@
    "tool": "cloud_remove"
   }
  ],
+ "catalog_execution": {
+  "activate_agent": [
+   "activate_agent",
+   "head",
+   "page_team"
+  ],
+  "add_agent": [
+   "add_agent",
+   "head",
+   "page_team"
+  ],
+  "add_machine": [
+   "join"
+  ],
+  "agent_key": [
+   "agent_key",
+   "head"
+  ],
+  "agent_settings": [
+   "agent_settings",
+   "head",
+   "page_team"
+  ],
+  "answer_needs_you": [
+   "answer",
+   "head"
+  ],
+  "attach_file": [
+   "head",
+   "upload"
+  ],
+  "automatic_releases": [
+   "automatic_releases",
+   "head"
+  ],
+  "check_machine": [
+   "check_machine",
+   "head"
+  ],
+  "check_mcp_server": [
+   "check_mcp_server",
+   "head"
+  ],
+  "check_releases": [
+   "check_releases",
+   "head"
+  ],
+  "claim_teams": [
+   "claim_teams",
+   "head"
+  ],
+  "clarify_needs_you": [
+   "clarify_needs_you",
+   "head"
+  ],
+  "connect_google": [
+   "google_finish",
+   "google_start"
+  ],
+  "control_conversation": [
+   "control_conversation",
+   "head"
+  ],
+  "control_task": [
+   "control_task",
+   "head"
+  ],
+  "decline_secret_request": [
+   "decline",
+   "head"
+  ],
+  "device_code": [
+   "device_code",
+   "head"
+  ],
+  "disconnect_google": [
+   "disconnect_google",
+   "head"
+  ],
+  "disconnect_mcp_server": [
+   "disconnect_mcp_server",
+   "head"
+  ],
+  "duty_state": [
+   "duty_state",
+   "head",
+   "page_responsibility"
+  ],
+  "end_standing": [
+   "end_standing",
+   "head"
+  ],
+  "fleet_overview": [
+   "head",
+   "overview",
+   "page_health",
+   "page_releases",
+   "page_servers"
+  ],
+  "fleet_read": [
+   "head",
+   "page_chat_link",
+   "page_health",
+   "page_knowledge",
+   "page_owner_chat",
+   "page_standing"
+  ],
+  "forget_lesson": [
+   "forget_lesson",
+   "head"
+  ],
+  "goal_state": [
+   "goal_state",
+   "head",
+   "page_goal"
+  ],
+  "grant_access": [
+   "google_grant",
+   "head",
+   "page_resources",
+   "page_team",
+   "page_vault",
+   "repo",
+   "secret_grant",
+   "tool_grant"
+  ],
+  "keep_attachment": [
+   "head",
+   "keep_attachment"
+  ],
+  "link_chat_app": [
+   "head",
+   "link_chat_app"
+  ],
+  "login_creation": [
+   "head",
+   "login_creation",
+   "page_team"
+  ],
+  "machine_access": [
+   "head",
+   "machine_access"
+  ],
+  "move_agent": [
+   "head",
+   "move_agent",
+   "page_team"
+  ],
+  "owner_device": [
+   "head",
+   "owner_device"
+  ],
+  "pause_chat_apps": [
+   "head",
+   "pause_chat_apps"
+  ],
+  "person_code": [
+   "head",
+   "person_code"
+  ],
+  "person_handle": [
+   "head",
+   "person_handle"
+  ],
+  "prepare_runtime": [
+   "head",
+   "prepare_runtime"
+  ],
+  "read_attachment": [
+   "download",
+   "head"
+  ],
+  "reload_team": [
+   "head",
+   "reload_team"
+  ],
+  "remove_agent": [
+   "head",
+   "page_team",
+   "remove_agent"
+  ],
+  "remove_machine": [
+   "head",
+   "page_team",
+   "remove_machine"
+  ],
+  "remove_owner_handle": [
+   "head",
+   "remove_owner_handle"
+  ],
+  "remove_skill": [
+   "head",
+   "remove_skill"
+  ],
+  "rename_agent": [
+   "head",
+   "page_team",
+   "rename_agent"
+  ],
+  "restore_notes": [
+   "head",
+   "restore_notes"
+  ],
+  "save_account": [
+   "head",
+   "save_account"
+  ],
+  "save_chat_account": [
+   "head",
+   "page_team",
+   "save_chat_account"
+  ],
+  "save_company": [
+   "company",
+   "head"
+  ],
+  "save_knowledge": [
+   "head",
+   "save_knowledge"
+  ],
+  "save_login": [
+   "head",
+   "save_login"
+  ],
+  "save_mcp_server": [
+   "head",
+   "page_team",
+   "save_mcp_server"
+  ],
+  "save_person": [
+   "head",
+   "save_person"
+  ],
+  "save_profile": [
+   "head",
+   "page_profiles",
+   "profile"
+  ],
+  "save_role": [
+   "head",
+   "save_role"
+  ],
+  "save_settings": [
+   "head",
+   "save_settings"
+  ],
+  "search_history": [
+   "head",
+   "history"
+  ],
+  "see_costs": [
+   "costs",
+   "head"
+  ],
+  "send_again": [
+   "head",
+   "send_again"
+  ],
+  "send_message": [
+   "head",
+   "message"
+  ],
+  "server_key_swap": [
+   "head",
+   "page_team",
+   "server_key_swap"
+  ],
+  "set_reporting_lines": [
+   "head",
+   "set_reporting_lines"
+  ],
+  "settle_outcome": [
+   "head",
+   "settle_outcome"
+  ],
+  "share_resource": [
+   "head",
+   "page_team",
+   "page_vault",
+   "standing"
+  ],
+  "sign_in_code": [
+   "head",
+   "sign_in_code"
+  ],
+  "sign_in_machine": [
+   "head",
+   "sign_in_machine"
+  ],
+  "start_manager_session": [
+   "head",
+   "start_manager_session"
+  ],
+  "steer_task": [
+   "head",
+   "steer_task"
+  ],
+  "switch_runtime": [
+   "head",
+   "page_team",
+   "switch_runtime"
+  ],
+  "take_backup": [
+   "backup",
+   "confirm_backup",
+   "head"
+  ],
+  "take_release": [
+   "head",
+   "take_release"
+  ],
+  "take_resource": [
+   "head",
+   "take_resource"
+  ],
+  "trigger_state": [
+   "head",
+   "page_trigger",
+   "trigger_state"
+  ],
+  "update_machine": [
+   "head",
+   "update_machine"
+  ],
+  "use_hub": [
+   "state_window"
+  ],
+  "vault_access": [
+   "head",
+   "page_team",
+   "vault_access"
+  ],
+  "which_hub": [
+   "head"
+  ]
+ },
  "now": 1763078400
 }

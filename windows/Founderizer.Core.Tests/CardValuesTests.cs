@@ -24,7 +24,9 @@ public sealed class CardValuesTests
     /// <summary>**The Mac's own case** (FleetCore CardValuesTests, aValueIsInlineCodeWithItsExactCharacters), with no
     /// names, because Windows draws no names as badges in a card's words: a plain inline code is a value with its exact
     /// characters, a trailing space too, and so is a knowledge file's path (on the Mac that one is its badge); code in
-    /// the words of a link, whose press is the link's, and code of white space only are no value.</summary>
+    /// the words of a link, whose press is the link's, and code of white space only are no value. Code in the words of a
+    /// link that does not open (http or mailto: <see cref="LinkRule"/>) is a value, as the Mac's card makes it with its
+    /// twin of the rule (Needs you's <c>CardNames.linksThatOpen</c>, in build).</summary>
     [TestMethod]
     public void AValueIsInlineCodeWithItsExactCharacters()
     {
@@ -32,6 +34,7 @@ public sealed class CardValuesTests
             Values("Make the bucket `acme-logs`, name it `ls ` and read `knowledge/owner/brand.md` and `cat knowledge/owner/brand.md`. Keep `  ` as it is."));
         Assert.AreEqual(0, Values("Nova has no code here.").Length);
         Assert.AreEqual(0, Values("Open [`acme-logs`](https://console.example.com) first.").Length);
+        CollectionAssert.AreEqual(new[] { "ABC-1", "help" }, Values("See [`ABC-1`](http://example.com/t) and [`help`](mailto:help@example.com)."));
     }
 
     /// <summary>**A copy holds the characters that the Mac copies**: the code as Foundation's AttributedString reads it

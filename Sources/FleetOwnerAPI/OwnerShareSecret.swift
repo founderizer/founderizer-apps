@@ -53,52 +53,7 @@ public enum ShareSecret {
     /// The id of a secret among the fleet's resources (`hub.py` `resource_ids`): `secret:` and its reference.
     public static func resourceID(_ login: String) -> String { "secret:" + login }
 
-    public static let tool = OwnerTable.Tool(
-        name: name, description: """
-            Access: Sets who may give one secret of the fleet, with the owner's signature, as Who may give it on \
-            the \
-            Founderizer app's Secrets page does. On a fleet with a central vault, the vault sends a secret's value \
-            to a server only for a grant that the owner's key signed, or for a secret that the owner's key signed \
-            into the grantable pool. A give of the fleet manager has no signature: it brings the value to a server \
-            only for a secret of that pool, or to a server for which the owner signed a grant of that secret. This \
-            tool makes the Founderizer app sign the secret into the pool with \
-            the owner's key on this Mac and send it, and then the hub writes the standing: the fleet manager may then \
-            give the secret itself to any worker or lead, at most at max. login: the secret's reference as \
-            fleet_read(page="team") gives it under logins: bws:// and a UUID in lower case, with no secret: before \
-            it. max: use, read or null, and it must be given. use lets the manager give the secret for use: an agent \
-            uses it and never sees it. read is only for an API key: an agent that the manager gives it to at read \
-            has the key's value in its sessions as a variable, so set read only when the owner asked for it. null \
-            makes the owner the only one who gives the secret again: the hub ends the standing first, and the app \
-            then ends the owner's signed pool statement. The grants that the manager gave from the standing stay in \
-            the fleet's list, and the central vault takes its copy back from each server for which the owner signed \
-            no grant of the secret, where that server's vault takes withdrawals, at the first pass of the hub at \
-            which that server takes part: a server that is off or not pinned keeps its copy until then. When the hub \
-            refuses the standing, the app reads the fleet's resources again and takes its pool statement back when \
-            the hub has no standing for this secret. Only the Mac that set up Founderizer Vault holds the owner's \
-            key and can sign. On a hub that takes no signed pool statement, the tool sends nothing: share_resource \
-            sets who may give a secret there. While the hub has no reading of a central vault, the tool sends \
-            nothing too: the fleet has none, or the hub has not read it since it started, and only on a fleet that \
-            has none does share_resource set a standing for a secret in this tool's place. It answers login, max, to \
-            (workers, for a \
-            standing), signed true, changed (whether the hub changed its standing) and note. After a standing, when \
-            the central vault holds the value, it sends it to the server of each worker or lead that the fleet's \
-            list gives the secret to, now and after each give of the fleet manager, where that server's vault takes \
-            deliveries, at the hub's next pass, usually within a minute (a delivery that failed waits up to six \
-            hours before the next try). One call writes at a time: a call that comes while another one is at its \
-            writes is refused. No answer has a secret's value.
-            """,
-        inputSchema: .object([
-            "type": .string("object"),
-            "properties": .object([
-                "login": .object(["type": .string("string")]),
-                "max": .object(["type": .array([.string("string"), .string("null")]),
-                                "enum": .array([.string("use"), .string("read"), .null])]),
-            ]),
-            "required": .array([.string("login"), .string("max")]),
-            "additionalProperties": .bool(false),
-        ]),
-        annotations: .object(["readOnlyHint": .bool(false)]), kind: .swift, route: "", fields: [], what: name,
-        revisionPage: nil, requestIDFromArguments: false, feature: nil)
+    public static let tool = OwnerTable.programTool(name)
 
     // ------------------------------------------------------------ the fixed sentences
 

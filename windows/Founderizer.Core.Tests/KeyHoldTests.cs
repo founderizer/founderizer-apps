@@ -385,7 +385,7 @@ public sealed class KeyHoldTests
         var box = Card(store, 2).Answer;
         Assert.IsNotNull(box.KeyHold);
         Assert.AreEqual("In a message, Fleet Manager and its transcripts would have it.", box.KeyHold.Line);
-        Assert.IsFalse(AnswerBoxModel.CanSend(store.State, clock.Now, box.Draft, 0, held: box.KeyHold is not null));
+        Assert.IsFalse(AnswerBoxModel.CanSend(store.State, clock.Now, 2, box.Draft, 0, held: box.KeyHold is not null));
         store.Hold(2, CardAnswer.Typed);
         Assert.IsTrue(store.State.HeldAnswers.IsEmpty, "the card does not fold");
         Assert.IsNull(await store.AnswerAsync(2));
@@ -426,14 +426,12 @@ public sealed class KeyHoldTests
     /// <summary>Bug that this catches (the review of round 2): the hold was asked again at each turn of a write that
     /// waited behind another write, with that turn's state. The field empties as his Send goes, the empty draft ends his
     /// "Keep it", and the write that waited then found a key that he had not kept: it went nowhere, and his words were
-    /// gone from the field and the draft. The same for the answer of a key request, which goes with no 5-second wait. So
-    /// his press decides, and a kept message and a kept answer reach the hub behind a write that the hub holds.</summary>
+    /// gone from the field and the draft. The same for a typed answer that goes at his press, with no 5-second wait
+    /// (AnswerAsync). So his press decides, and a kept message and a kept answer reach the hub behind a write that the hub
+    /// holds. (A key request took that answer before PC piece U5d; it takes no answer by its route now, KeyCardStoreTests.)</summary>
     [TestMethod]
     public async Task AKeptKeyGoesAlsoBehindAWriteThatWaits()
     {
-        var keyRequest = Need(4, "The API key of the example shop", "For the price import.", "manager", Now - 500);
-        keyRequest["kind"] = "secret";
-        hub.Snapshot["needs"]!.AsArray().Add(keyRequest);
         await using var store = await Store();
         hub.Hold = new ManualResetEventSlim(false);
         var first = store.SendMessageAsync("manager", "Is the banner ready?");
@@ -443,26 +441,29 @@ public sealed class KeyHoldTests
         store.KeepKey(KeyHold.Chat("wren"));
         var message = store.SendMessageAsync("wren");
         store.SetDraft("wren", "");                         // the field empties at his Send
-        store.SetAnswerDraft(4, "use " + Key);
-        store.KeepKey(KeyHold.Answer(4));
-        store.Hold(4, CardAnswer.Typed);                    // a key request's answer goes with no wait
-        store.SetAnswerDraft(4, "");                        // and its box empties at his Send
+        store.SetAnswerDraft(2, "use " + Key);
+        store.KeepKey(KeyHold.Answer(2));
+        var answer = store.AnswerAsync(2);                  // a typed answer that goes at his press, with no wait
+        store.SetAnswerDraft(2, "");                        // and its box empties at his Send
         await Task.Delay(600);
         hub.Hold.Set();
         await first;
         await message;
-        await Until(() => Texts("/ui/needs/4").Length == 1, "the key request's answer reached the hub");
+        await answer;
+        await Until(() => Texts("/ui/needs/2").Length == 1, "the kept answer reached the hub");
         CollectionAssert.AreEqual(new[] { "Is the banner ready?", "the key is " + Key }, Texts("/ui/messages"));
-        Assert.AreEqual("use " + Key, Texts("/ui/needs/4").Single());
+        Assert.AreEqual("use " + Key, Texts("/ui/needs/2").Single());
     }
 
-    /// <summary>Bug that this catches (the review of round 3): Undo put his typed words back into the box without the mark
-    /// that keeps a box that held a key out of the drafts' file. A refusal of registered login text (422) empties the
-    /// drafts, and so the mark, while a kept answer waits its 5 seconds; Undo then gave back words with a key and no mark,
-    /// and one Backspace in the key put 31 of its 32 characters into the file. So the words that Undo gives back are
-    /// marked as typed words are.</summary>
+    /// <summary>Bugs that this catches (the review of round 3, and R23's round 2): a refusal of registered login text
+    /// (422) empties the drafts, and the mark that keeps a box that held a key out of the drafts' file, while his typed
+    /// answer waits its 5 seconds with Undo; Undo then gave his words back into the box, so words with a key came back
+    /// with no mark and one Backspace put 31 of their 32 characters into the file, and login text that no key pattern
+    /// of this PC knows went into the file at once. So the refusal takes his typed answer that waits too: Undo has no
+    /// words to give back, the box stays empty, nothing of the words reaches the file, and the answer never
+    /// goes.</summary>
     [TestMethod]
-    public async Task WordsThatUndoGivesBackStayOutOfTheDraftsFile()
+    public async Task ARefusalOfLoginTextLeavesNoWordsForUndo()
     {
         const string run = "Xk7Qp2Lm9Rt4Vb8Nc3Wz6Hd1Jf5Gs0Ya";
         var clock = new ManualClock(DateTimeOffset.UtcNow);
@@ -474,10 +475,36 @@ public sealed class KeyHoldTests
         hub.Refuse = (422, """{"error":"text matches a registered login"}""");
         await store.SendMessageAsync("manager", "the password is hunter2");
         Assert.IsTrue(store.State.AnswerDrafts.IsEmpty, "the refusal took the drafts off this PC");
-        Assert.IsTrue(store.Undo(2));
-        Assert.AreEqual("token " + run, store.State.AnswerDrafts[2], "Undo gave his words back");
-        store.SetAnswerDraft(2, "token " + run[..31]);          // one Backspace
-        Assert.IsFalse(DraftsFile().Contains(run[..31], StringComparison.Ordinal), "the rest of the key stays out");
+        Assert.IsTrue(store.State.HeldAnswers.IsEmpty, "his typed answer still waits with its words");
+        Assert.IsFalse(store.Undo(2), "Undo gave the refused words back");
+        Assert.IsFalse(store.State.AnswerDrafts.ContainsKey(2));
+        Assert.IsFalse(DraftsFile().Contains(run[..31], StringComparison.Ordinal), "the key reached the drafts' file");
+        hub.Refuse = null;
+        clock.Advance(TimeSpan.FromSeconds(10));
+        await Task.Delay(300);
+        Assert.IsFalse(hub.Writes.Any(w => w.Path == "/ui/needs/2"), "the answer went after the refusal");
+    }
+
+    /// <summary>**A refusal of login text takes the drafts' file off the disk before it scrubs the outbox** (R23's readers
+    /// of round 4): the write of the drafts' file after the scrub failed (or the app stopped before it), and the next start
+    /// brought back his answer's draft of before the refusal. So the next start has no draft of before it, and the
+    /// outbox's refused request has no words.</summary>
+    [TestMethod]
+    public async Task ARefusalOfLoginTextLeavesNoDraftForTheNextStart()
+    {
+        await using (var store = await Store())
+        {
+            store.SetAnswerDraft(2, "Ship it on Friday.");
+            StringAssert.Contains(DraftsFile(), "Ship it on Friday.");
+            Directory.CreateDirectory(Path.Combine(folder, "drafts.json.new"));    // each later write of the file fails
+            hub.Refuse = (422, """{"error":"text matches a registered login"}""");
+            await store.SendMessageAsync("manager", "the password is hunter2");
+            Assert.IsTrue(store.State.AnswerDrafts.IsEmpty && store.State.StorageError is null);
+        }
+        Directory.Delete(Path.Combine(folder, "drafts.json.new"));
+        await using var next = new OwnerStore(new StoreSettings { Folder = folder, Keys = new MemoryKeyStore("device-key-1") });
+        Assert.IsFalse(next.State.AnswerDrafts.ContainsKey(2), "the next start brought back a draft of before the refusal");
+        Assert.AreEqual("", next.State.OutboxRequests.Single().Text);
     }
 
     /// <summary>Bugs that this catches: a key that he typed or pasted stays on this PC's disk in the drafts' file, where it

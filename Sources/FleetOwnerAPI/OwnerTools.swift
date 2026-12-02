@@ -1,4 +1,6 @@
+import FleetClientPaths
 import Foundation
+import FleetCore
 
 /// **What one process of the program knows of its place**: where the hub is, the way to it, the home folder, and the
 /// builds that say whether the app was updated under it. The program's own `main` fills it from this Mac; a test gives
@@ -277,7 +279,8 @@ public final class OwnerTools: @unchecked Sendable {
 
     /// The client of the hub that the setting names now, or the refusal for no hub.
     func currentHub() throws -> OwnerHub {
-        guard let base = Self.hubBase(context.hubSetting()) else { throw OwnerRefusal(Self.noFleet) }
+        guard let base = Self.hubBase(context.hubSetting()), let url = URL(string: base),
+              FleetClientBuild.current.permitsHub(url) else { throw OwnerRefusal(Self.noFleet) }
         if let hub {
             hub.move(to: base)
             return hub
@@ -285,7 +288,7 @@ public final class OwnerTools: @unchecked Sendable {
         let home = context.home
         let made = OwnerHub(base: base, transport: context.transport, userAgent: context.userAgent,
                             clientLabel: context.clientLabel,
-                            lockFile: context.home.appendingPathComponent(".founderizer/lock"),
+                            lockFile: FleetClientBuild.current.clientDirectory(in: home).appendingPathComponent("lock"),
                             ownerKey: { OwnerComputerKey.find(base: $0, home: home) })
         hub = made
         return made
@@ -367,6 +370,8 @@ public final class OwnerTools: @unchecked Sendable {
             return (Self.dataMark + "\n" + (result ?? .null).dumps(), false)
         } catch let refusal as OwnerRefusal {
             return (refusal.text, true)
+        } catch let invalid as HubWireOperation.InvalidSegment {
+            return (invalid.reason, true)
         } catch let notSent as NotSent {
             return ("\(name) could not be sent: \(notSent.reason)", true)
         } catch {
@@ -621,8 +626,7 @@ public final class OwnerTools: @unchecked Sendable {
             let word = String(rest[rest.index(after: open)..<close])
             // null was the part "None", and "" a route with no part there
             guard let value = args[word], !value.isNull, value.pythonText != "" else { throw OwnerRefusal(routeNeeds(word)) }
-            try onePart(word, value.pythonText)
-            out += OwnerHub.quote(value.pythonText, safe: "")
+            out += try HubWireOperation.segment(word, value.pythonText)
             rest = rest[rest.index(after: close)...]
         }
         return out + rest
@@ -634,14 +638,6 @@ public final class OwnerTools: @unchecked Sendable {
     /// "a", "a and b", "a, b and c"; after "no", "a or b" (`owner_mcp.py`'s `and_list`).
     static func andList(_ words: [String], last: String = "and") -> String {
         words.count == 1 ? words[0] : words.dropLast().joined(separator: ", ") + " \(last) " + (words.last ?? "")
-    }
-
-    /// A part of a route from an argument is never "." or "..": `quote` leaves both as they are, and a path with one of
-    /// them names another route. The words are `owner_mcp.py`'s `one_part`.
-    static func onePart(_ key: String, _ value: String) throws {
-        if PyText.same(value, ".") || PyText.same(value, "..") {
-            throw OwnerRefusal("\(key) cannot be \"\(value)\": a part of a route is never \".\" or \"..\".")
-        }
     }
 
     /// **One whole number from an argument, by the rule of `owner_mcp.py`'s `whole_number`**: absent, null or an empty
@@ -724,8 +720,7 @@ public final class OwnerTools: @unchecked Sendable {
             guard !value.isEmpty, !PyText.contains(value, "/"), !PyText.contains(value, "?") else {
                 throw OwnerRefusal("the page \(page) is about one thing: give \(word).")
             }
-            try Self.onePart(word, value)
-            route = route.replacingOccurrences(of: mark, with: OwnerHub.quote(value, safe: ""))
+            route = try route.replacingOccurrences(of: mark, with: HubWireOperation.segment(word, value))
             args[word] = nil
         }
         let query = table.pageQuery.compactMap { key in args[key].flatMap { $0.isNull ? nil : (key, $0) } }
@@ -738,19 +733,19 @@ public final class OwnerTools: @unchecked Sendable {
 
     /// `search_history`: `GET /ui/history`, with the route's own words.
     func history(_ args: [String: JSONValue], on hub: OwnerHub) throws -> JSONValue? {
-        try hub.get("/ui/history", "the history search", query: table.historyWords.map { ($0, args[$0] ?? .null) }).data
+        try hub.get(HubWireRoutes.history, "the history search", query: table.historyWords.map { ($0, args[$0] ?? .null) }).data
     }
 
     /// `see_costs`: `GET /ui/costs`, with the route's own words.
     func costs(_ args: [String: JSONValue], on hub: OwnerHub) throws -> JSONValue? {
-        try hub.get("/ui/costs", "the costs", query: table.costsWords.map { ($0, args[$0] ?? .null) }).data
+        try hub.get(HubWireRoutes.costs, "the costs", query: table.costsWords.map { ($0, args[$0] ?? .null) }).data
     }
 
     /// `fleet_overview`: what is my fleet doing, from the routes that the app's own screens read.
     func overview(_ args: [String: JSONValue], on hub: OwnerHub) throws -> JSONValue? {
         // the windows of the tasks (owner API 1.254) and of the rest (1.258), as `owner_mcp.py` overview reads them
-        let state = try hub.get("/ui/state", "a read of the fleet",
-                                query: [("tasks", .string("window")), ("rest", .string("window"))]).data ?? .null
+        let state = try hub.get(HubWireRoutes.overview, "a read of the fleet",
+                                query: HubWireRoutes.overview.fixedQuery.map { ($0.name, .string($0.value!)) }).data ?? .null
         func list(_ key: String) -> [JSONValue] { state[key]?.array ?? [] }
         func pick(_ item: JSONValue, _ keys: [String]) -> JSONValue {
             .object(Dictionary(uniqueKeysWithValues: keys.map { ($0, item[$0] ?? .null) }))

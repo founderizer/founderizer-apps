@@ -118,10 +118,11 @@ final class TeamModel {
     /// Deletes a rule that the owner added, in the same queue.
     func delete(_ key: EditKey, store: FleetStore) { enqueue(key, deleting: true, store: store) }
 
-    /// The same request again while it waits for its answer; else the save or delete again. False while the save waits
-    /// for his choice on a key in the rule's words, as `save`.
+    /// The same request again while it waits for its answer, in its own lane (R23: never another row's or chat's
+    /// request that waits meanwhile); else the save or delete again. False while the save waits for his choice on a key
+    /// in the rule's words, as `save`.
     @discardableResult func retry(_ key: EditKey, store: FleetStore) -> Bool {
-        if let unanswered, unanswered.key == key { Task { await store.retry() }; return true }
+        if let unanswered, unanswered.key == key { Task { await store.retry(request: unanswered.id) }; return true }
         if deleting.contains(key) { enqueue(key, deleting: true, store: store); return true }
         return save(key, store: store)
     }

@@ -8,10 +8,10 @@ import Testing
 /// the copy into a file as it arrives, with a delegate of its own (`CopyDownload`). No test gave it a 200: only its
 /// refusal ran. The stand-in hub gives 3 MiB in parts of 64 KiB, with its length, its generation and its SHA-256: the
 /// file that comes back holds those bytes. The same answer with another SHA-256 is refused as `.checksum`, and no folder
-/// of it stays. The file is mode 600, and so is the copy with the fleet's access key that the app makes of it to keep
-/// (`OwnerAccess.withKey`, here of the fixture copy of FleetCoreTests): its mode goes with it into his folder. The bugs
-/// that it catches: a delegate that writes nothing, or a part twice; a copy whose digest is not checked; a damaged
-/// copy's folder left on the disk; a kept copy, with every record and the root key in it, that other accounts of this
+/// of it stays. The file is mode 600, and so is the file that the app keeps of it (`HubCopy.unchanged`, here of the
+/// fixture copy of FleetCoreTests), the hub's bytes as they came, with no member added (Q-R01): its mode goes with it
+/// into the owner's folder. The bugs that it catches: a delegate that writes nothing, or a part twice; a copy whose digest is not
+/// checked; a damaged copy's folder left on the disk; a kept copy, with every record in it, that other accounts of this
 /// Mac can read (the second reader's M1).
 @Suite(.serialized, .timeLimit(.minutes(10)))
 struct CopyDownloadTests {
@@ -85,10 +85,9 @@ struct CopyDownloadTests {
         hub.give(copy: real, fields: answer(SHA256.hash(data: real).map { String(format: "%02x", $0) }.joined()))
         let small = try await HubClient().takeCopy(hub: address, database: "copy-test")
         defer { try? FileManager.default.removeItem(at: small.file.deletingLastPathComponent()) }
-        let key = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 7 + 3) })))
-        let kept = try #require(OwnerAccess.withKey(try OwnerAccess.checkHubForm(small.file)) { _ in key },
-                                "the fixture copy takes the key")
-        #expect(try Self.mode(kept) == 0o600, "the copy with the fleet's access key is this account's alone")
+        let kept = try OwnerAccess.checkHubForm(small.file).unchanged()
+        #expect(try Self.mode(kept) == 0o600, "the copy that the owner keeps, every record of the fleet, is this account's alone")
+        #expect(try Data(contentsOf: kept) == real, "the copy that the owner keeps is the hub's, with nothing added")
 
         hub.give(copy: body, fields: answer(String(repeating: "0", count: 64)))
         await #expect(throws: FleetCopyError.checksum) {

@@ -151,6 +151,8 @@ public sealed record ServerJob(
     /// <summary>The rows of the install of an agent on a key or a model server, or null.</summary>
     public IReadOnlyList<string>? StepList => Lenient.Strings(Steps);
     public string? CodeName => Lenient.Text(Code);
+    /// <summary>The names that fill the words of its code (<c>provider</c>, <c>server</c>), or null (PC piece U5f).</summary>
+    public IReadOnlyDictionary<string, string>? NameMap => Lenient.Texts(Names);
     public string? SignInWord => Lenient.Text(SignIn);
 
     /// <summary>The install of an agent on a key or on a model server, which has no sign-in.</summary>
@@ -207,6 +209,13 @@ public sealed record JoinAsk(string Kind);
 /// against the team.json that the app read, the agent, its provider, its role and whom it reports to (null: the
 /// manager). The setup sends it again for the install of an agent that failed: the same command on the same server.</summary>
 public sealed record AgentAsk(string BaseSha256, string Agent, string Runtime, string Role, string? ReportsTo);
+
+/// <summary>**The body of POST /ui/servers/&lt;server&gt;/agents for an agent on an account with a kind** (owner API 1.175;
+/// PC piece U5f; the Mac's second <c>addServerAgent</c>, with <c>account</c>): against the team.json that the app read, the
+/// agent, the id of its account in place of a provider (the hub takes the program from the account), its role, and whom
+/// it reports to, always null (the manager), as the Mac sends it. The setup sends it again for an install of such an
+/// agent that failed.</summary>
+public sealed record AccountAgentAsk(string BaseSha256, string Agent, string Account, string Role, string? ReportsTo = null);
 
 /// <summary>The answer of POST /ui/servers/&lt;server&gt;/agents (the Mac's ServerAgentReceipt): the install's job.</summary>
 public sealed record ServerAgentReceipt(bool Ok, string RequestId, string Agent, string Server, string Runtime, long Job,

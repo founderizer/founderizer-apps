@@ -732,9 +732,11 @@ struct AgentSetupWizard: View {
         busy = true; refusal = nil; sentFrom = login.updated_at
         Task {
             defer { busy = false }
-            if !(await store.command(.machineSigninCode(agent: agent, code: ready))) {
+            // (the words of this code's own request, never another lane's: R23)
+            let sent = await store.commandOutcome(.machineSigninCode(agent: agent, code: ready))
+            if !sent.confirmed {
                 sentFrom = nil
-                refusal = store.sendError ?? String(l10n: "The code did not reach the hub. Paste it again.")
+                refusal = sent.words ?? String(l10n: "The code did not reach the hub. Paste it again.")
             }
             code = ""
             await read()
@@ -821,8 +823,9 @@ struct AgentSetupWizard: View {
            teamLine?.runtime_switch?.ready == true, let sha256 = team?.sha256 {
             askedSwitch = true; busy = true
             defer { busy = false }
-            if !(await store.command(.agentRuntime(agent: agent, sha256: sha256, runtime: switchingTo))) {
-                refusal = store.sendError ?? String(l10n: "The switch was not confirmed.")
+            let sent = await store.commandOutcome(.agentRuntime(agent: agent, sha256: sha256, runtime: switchingTo))
+            if !sent.confirmed {
+                refusal = sent.words ?? String(l10n: "The switch was not confirmed.")
                 self.switchingTo = nil
             }
             await store.refresh()

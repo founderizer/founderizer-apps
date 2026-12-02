@@ -12,6 +12,7 @@
     <PackageReference Include="MSTest.TestFramework" Version="[4.5.1]" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="../../Tests/FleetOwnerAPITests/Fixtures/owner-tools.json" LogicalName="owner-tools.json" />
     <ProjectReference Include="../Founderizer.Core/Founderizer.Core.csproj" />
     <!-- The decode twin of the owner's reads of each page family (windows-app-plan-v2.md, section 6), which app_decode.py
          runs from this project: Founderizer.Owner names Founderizer.Core alone. -->

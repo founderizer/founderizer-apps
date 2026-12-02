@@ -93,8 +93,12 @@ final class AddServerEngine {
     private func make(then install: @escaping (InstallTarget) -> Void) {
         guard let store else { return }
         let fleet = store.hub
-        model.makeNew(for: fleet, made: { name, id in MadeServers.note(name, id: id, hub: fleet) },
-                      then: { [weak store] target in if store?.hub == fleet { install(target) } })
+        model.makeNew(for: fleet, made: { [weak store] name, id in
+            MadeServers.note(name, id: id, hub: fleet)
+            if id != nil, let store, store.hub == fleet {
+                store.serverStatements.forHub(fleet).submit(store: store)
+            }
+        }, then: { [weak store] target in if store?.hub == fleet { install(target) } })
     }
 
     /// **The install of a server**, at the address, user, port and key that a check proved or that a build gave, with

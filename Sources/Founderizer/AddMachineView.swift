@@ -128,6 +128,7 @@ struct AddServerView: View {
     /// The last press that the task took: a run of the page's tasks with no new press makes nothing.
     @State private var makeTaken = 0
     @State private var code: JoinCode?
+    @State private var finishedJoinID: String?
     @State private var list: ServerList?
     @State private var busy = false
     @State private var error: String?
@@ -1113,8 +1114,11 @@ struct AddServerView: View {
                     list = read
                     // Add server for that machine on this Mac: the server that joined with this page's own line loses a
                     // removal mark of its name (package 4 of the vault's gates).
-                    if let joined = code?.state(in: read), joined.state == "joined", let server = joined.server {
-                        store.vaultModel().added(server)
+                    if let code, code.request_id != finishedJoinID, let joined = code.state(in: read),
+                       joined.state == "joined", let server = joined.server {
+                        finishedJoinID = code.request_id
+                        let vault = store.vaultModel()
+                        Task { await vault.installedServer(server, store: store) }
                     }
                     if model.name.isEmpty, code == nil, !model.running {
                         model.name = Servers.suggestedName(taken: read.servers.map(\.name))

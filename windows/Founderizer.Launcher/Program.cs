@@ -126,7 +126,7 @@ internal static class Start
         Program.Take(gate);
         try
         {
-            return Choose(folder, passOn);
+            return Choose(folder, passOn, restart: after is not null);
         }
         finally
         {
@@ -147,13 +147,25 @@ internal static class Start
         }
     }
 
-    private static int Choose(InstallFolder folder, List<string> passOn)
+    private static int Choose(InstallFolder folder, List<string> passOn, bool restart)
     {
         CleanUp(folder);
         var current = folder.Current;
-        if (folder.Next is { } next && next != current && !folder.Failed.Contains(next) && File.Exists(folder.AppOf(next)))
+        // An app runs: a copy of this user's session that holds the store's gate (OneCopy), also one that ends: a copy
+        // that went on without the gate can run behind it, and a new build cannot see its key. An app from before the one
+        // copy holds none, and does not stop the new build. The update's restart (--after) never asks: it always tries
+        // the new build, which gives its start to a copy that came first and ends with OneCopy.HandedOver, no failure.
+        var appRuns = !restart && OneCopy.GateHeld(OneCopy.UserStore);
+        if (LaunchPlan.TriesNext(folder, appRuns) is { } next)
         {
             if (TryNew(folder, next, current, passOn)) return 0;
+        }
+        else if (appRuns && folder.Next is { } waits && waits != current && !folder.Failed.Contains(waits))
+        {
+            // The app runs as one copy for each store (OneCopy): this start goes to the current build, which hands it to
+            // the copy that runs, and the waiting build waits for the update's own restart.
+            folder.Log(Who, $"build {waits} waits for the update's own restart: an app runs on this user's store, so " +
+                            $"this start goes to build {current}, which hands it to that app");
         }
         if (current is { } build && File.Exists(folder.AppOf(build)))
         {
@@ -174,7 +186,8 @@ internal static class Start
     }
 
     /// <summary>Starts a checked new build and waits for its first good start or its end. False when it ended before
-    /// its first good start: it is kept as failed, so it is not taken again.</summary>
+    /// its first good start: it is kept as failed, so it is not taken again. A build that gave the start to the copy
+    /// of the app that runs (<see cref="OneCopy.HandedOver"/>) is not failed: true, and it waits.</summary>
     private static bool TryNew(InstallFolder folder, long next, long? current, List<string> passOn)
     {
         using var goodStart = new EventWaitHandle(false, EventResetMode.ManualReset, InstallFolder.GoodStartSignal(next));
@@ -201,6 +214,12 @@ internal static class Start
                 return true;
             }
             process.WaitForExit();
+            if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))
+            {
+                folder.Log(Who, $"build {next} gave this start to the copy of the app that runs and ended (exit code " +
+                                $"{process.ExitCode}): it is not failed, and it waits for the update's own restart");
+                return true;
+            }
             folder.Log(Who, $"build {next} ended before its first good start (exit code {process.ExitCode}): it is kept as " +
                             "failed and not taken again" + (current is { } back ? $", and build {back} starts again" : ""));
             folder.MarkFailed(next);

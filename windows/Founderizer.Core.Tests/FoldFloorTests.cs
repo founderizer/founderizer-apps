@@ -175,4 +175,25 @@ public sealed class FoldFloorTests
         Assert.IsFalse(Thread().Moved(answerWaits: false), "no room, nothing to close");
         Assert.IsFalse(Thread().AnswersEnd(went: true));
     }
+
+    /// <summary>Bugs that this catches (<see cref="TopKeep"/>; FleetCore's aCardThatGrowsByAPressKeepsTheChatsTop): the
+    /// thread at its end followed it after Show all, and the card and every row over it went up under his pointer; the
+    /// keep ended at the first layout, so the next model or a time that showed under a message took the opened card up a
+    /// moment later; a smaller room (the composer grew) or a new row no longer brought the thread to its end; a change
+    /// of the rows after that stayed under the view.</summary>
+    [TestMethod]
+    public void ACardThatGrowsByAPressKeepsTheThreadsTop()
+    {
+        var keep = new TopKeep();
+        Assert.IsTrue(keep.Follows(ends: false), "nothing kept: rows that grew are followed");
+        keep.Grows();
+        Assert.IsFalse(keep.Follows(ends: false), "the press's own growth");
+        Assert.IsFalse(keep.Follows(ends: false), "a later change of the rows' heights");
+        Assert.IsTrue(keep.Follows(ends: true), "a smaller room, or a new row at the end");
+        Assert.IsFalse(keep.Keeps);
+        Assert.IsTrue(keep.Follows(ends: false));
+        keep.Grows();
+        keep.End();
+        Assert.IsTrue(keep.Follows(ends: false), "his scroll or the true end ended it");
+    }
 }

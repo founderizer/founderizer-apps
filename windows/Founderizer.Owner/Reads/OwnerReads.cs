@@ -37,12 +37,13 @@ namespace Founderizer.Owner.Reads;
 [JsonSerializable(typeof(ActivationAsk))]
 [JsonSerializable(typeof(ActivationReceipt))]
 [JsonSerializable(typeof(AgentAsk))]
+[JsonSerializable(typeof(AccountAgentAsk))]
 [JsonSerializable(typeof(ServerAgentReceipt))]
 public sealed partial class ReadsJson : JsonSerializerContext;
 
 /// <summary>**The owner's reads of servers, machines and the team, and the writes of the agent setup**, as the owner's
 /// computer (the Mac's <c>HubClient.servers</c>, <c>machines</c>, <c>team</c>, <c>joinCode</c>, <c>moveAgent</c>,
-/// <c>addServerAgent</c>, <c>nameManager</c>, <c>respellAgent</c> and the commands <c>machineSignin</c>, <c>machineSigninCode</c>, <c>machineCheck</c> and
+/// both <c>addServerAgent</c>, <c>nameManager</c>, <c>respellAgent</c> and the commands <c>machineSignin</c>, <c>machineSigninCode</c>, <c>machineCheck</c> and
 /// <c>agentActivation</c>), through the store's owner calls. Each read has the
 /// Mac's size cap and its check of the answer; a changed generation is its own answer, and the store then reads the
 /// fleet again.</summary>
@@ -70,7 +71,7 @@ public static class OwnerReads
     public static async Task<OwnerAnswer<ServerList>> ServersAsync(ICalls calls, CancellationToken cancel = default)
     {
         var database = calls.Database ?? throw new InvalidOperationException("no generation of the hub is read yet");
-        var answer = await calls.GetAsync("ui/servers", ReadsJson.Default.ServerList, ServersLimit, cancel).ConfigureAwait(false);
+        var answer = await calls.GetAsync(HubWireRoutes.PageServers, ReadsJson.Default.ServerList, ServersLimit, cancel).ConfigureAwait(false);
         if (answer.Value is { } list && list.Problem(database) is { } why) throw HubException.InvalidResponse("GET /ui/servers", why);
         return answer;
     }
@@ -79,7 +80,7 @@ public static class OwnerReads
     public static async Task<OwnerAnswer<MachineList>> MachinesAsync(ICalls calls, CancellationToken cancel = default)
     {
         var database = calls.Database ?? throw new InvalidOperationException("no generation of the hub is read yet");
-        var answer = await calls.GetAsync("ui/machines", ReadsJson.Default.MachineList, MachinesLimit, cancel).ConfigureAwait(false);
+        var answer = await calls.GetAsync(HubWireRoutes.PageMachines, ReadsJson.Default.MachineList, MachinesLimit, cancel).ConfigureAwait(false);
         if (answer.Value is { } list && list.Problem(database) is { } why) throw HubException.InvalidResponse("GET /ui/machines", why);
         return answer;
     }
@@ -88,7 +89,7 @@ public static class OwnerReads
     public static async Task<OwnerAnswer<TeamReading>> TeamAsync(ICalls calls, CancellationToken cancel = default)
     {
         var database = calls.Database ?? throw new InvalidOperationException("no generation of the hub is read yet");
-        var answer = await calls.GetAsync("ui/team", ReadsJson.Default.TeamReading, TeamLimit, cancel).ConfigureAwait(false);
+        var answer = await calls.GetAsync(HubWireRoutes.PageTeam, ReadsJson.Default.TeamReading, TeamLimit, cancel).ConfigureAwait(false);
         if (answer.Value is { } team && team.Problem(database) is { } why) throw HubException.InvalidResponse("GET /ui/team", why);
         return answer;
     }
@@ -100,7 +101,7 @@ public static class OwnerReads
     public static async Task<OwnerAnswer<JoinCode>> JoinCodeAsync(ICalls calls, Guid? requestId = null, CancellationToken cancel = default)
     {
         var id = requestId ?? Guid.NewGuid();
-        var answer = await calls.PostAsync("ui/servers/join", new JoinAsk("linux"), ReadsJson.Default.JoinAsk,
+        var answer = await calls.PostAsync(HubWireRoutes.Join, new JoinAsk("linux"), ReadsJson.Default.JoinAsk,
                                            ReadsJson.Default.JoinCode, id, cancel).ConfigureAwait(false);
         if (answer.Value is { } code && !(code.Ok && Same(code.RequestId, id) && code.Name.Length == 0 && code.Kind == "linux" &&
                                           double.IsFinite(code.ExpiresAt)))
@@ -234,6 +235,29 @@ public static class OwnerReads
             throw HubException.InvalidResponse($"POST /ui/servers/{server}/agents", "the answer is not the install of this request");
         return answer;
     }
+
+    /// <summary>**POST /ui/servers/&lt;server&gt;/agents for an agent on an account with a kind** (owner API 1.175; PC piece
+    /// U5f; the Mac's second <c>addServerAgent</c>, with <c>account</c>): the same route as <see cref="AddAgentAsync"/>, with
+    /// the id of the agent's account in place of a provider, whose program the hub takes from the account, and with
+    /// <c>reports_to</c> null, as the Mac sends it. Its install has no sign-in step. The setup sends it for such an install
+    /// that failed: the same agent, server and account, and the server repeats only what is missing.</summary>
+    public static async Task<OwnerAnswer<ServerAgentReceipt>> AddAgentOnAccountAsync(ICalls calls, string server, string sha256, string agent,
+                                                                                     string account, string role = "worker",
+                                                                                     Guid? requestId = null, CancellationToken cancel = default)
+    {
+        if (!ServerNames.IsMachine(server) || !AgentName(agent) || !AccountName(account) || !Sha(sha256) || role is not ("worker" or "lead"))
+            throw new ArgumentException("the server, the agent, the account, the base or the role is of no valid shape");
+        var id = requestId ?? Guid.NewGuid();
+        var answer = await calls.PostAsync($"ui/servers/{server}/agents", new AccountAgentAsk(sha256, agent, account, role),
+                                           ReadsJson.Default.AccountAgentAsk, ReadsJson.Default.ServerAgentReceipt, id, cancel).ConfigureAwait(false);
+        if (answer.Value is { } r && !(r.Ok && Same(r.RequestId, id) && r.Agent == agent && r.Server == server && r.Job > 0))
+            throw HubException.InvalidResponse($"POST /ui/servers/{server}/agents", "the answer is not the install of this request");
+        return answer;
+    }
+
+    /// <summary>The id of an entry of team.json <c>accounts</c> (the Mac's <c>^[a-z][a-z0-9-]{1,30}$</c>).</summary>
+    private static bool AccountName(string id) =>
+        id.Length is >= 2 and <= 31 && id[0] is >= 'a' and <= 'z' && id.AsSpan(1).IndexOfAnyExcept("abcdefghijklmnopqrstuvwxyz0123456789-") < 0;
 
     private static void Receipt(OwnerAnswer<MachineReceipt> answer, Guid id, string write)
     {

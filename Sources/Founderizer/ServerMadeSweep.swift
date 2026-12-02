@@ -2,16 +2,26 @@ import FleetCore
 import Foundation
 import os
 
-/// **The servers that this Mac made, to the hub, signed** (F17's SP1, `ServerMade`; the owner's rule of 22 November
-/// 2026: "my mac is just a client ... we can't rely on the current mac!"). Each server that this Mac made for the
-/// fleet becomes a record of the hub that this Mac's owner key signed, so that another device, and later the fleet's
-/// keeper, knows the fleet's servers when this Mac is gone.
-///
-/// **Nothing of it is on a page.** It looks from the fleet's own poll, once a minute at most, only on a hub that keeps
-/// the records (`ServerMade.feature`), and it ends: once a round did all that it had, the hub is asked no more in this
-/// start of the app, but for a server that this run makes or another generation of the hub (`ServerMade.Pace`). A round
-/// that waits is tried again after ten minutes, with one line in the log and no row. The rules of a round are
-/// FleetCore's (`ServerMade.sweep`), the one of the fleet that this Mac pinned with them.
+/// Keep in-flight submissions per hub so that Start again can cancel them.
+@MainActor
+final class ServerMadeSubmissions {
+    private var models: [URL: ServerMadeModel] = [:]
+
+    func forHub(_ hub: URL) -> ServerMadeModel {
+        if let model = models[hub] { return model }
+        let model = ServerMadeModel(hub: hub)
+        models[hub] = model
+        return model
+    }
+
+    func forget(_ hub: URL) {
+        models.removeValue(forKey: hub)?.stop()
+    }
+}
+
+/// A provisioning action signs its receipt on the device that owns the key. The hub stores the signed receipt.
+/// Connecting or completing an install also submits outstanding receipts from this device, and so do a change of the
+/// hub's servers and the hourly pass (`OwnerSigningCoordinator`): a round that waits is tried again ten minutes later.
 @MainActor
 final class ServerMadeModel {
     /// What the hub says of its fleet (`VaultReading`): the fleet's id, and the machine of the hub.
@@ -22,8 +32,11 @@ final class ServerMadeModel {
 
     let hub: URL
     private let key: @Sendable (String) -> (any OwnerKey)?
-    private let said: @MainActor (FleetStore) -> Said
-    private var pace = ServerMade.Pace()
+    private let said: @MainActor (FleetStore) async -> Said
+    private var completed: Set<String> = []
+    /// The last round waits for something of the moment (`ServerMade.Outcome.waits`).
+    private var waits = false
+    private var requestedAgain = false
     private var work: Task<Void, Never>?
     private var logged: String?
     /// The app forgot this fleet: no round runs, and one that ran writes nothing more.
@@ -33,8 +46,9 @@ final class ServerMadeModel {
 
     /// `key`, `said`: for a test.
     init(hub: URL, key: @escaping @Sendable (String) -> (any OwnerKey)? = { OwnerKeychain.key(fleet: $0) },
-         said: @escaping @MainActor (FleetStore) -> Said = { store in
-             let reading = store.vaultModel().reading
+         said: @escaping @MainActor (FleetStore) async -> Said = { store in
+             guard let database = store.state?.db else { return Said() }
+             let reading = try? await VaultClient().reading(hub: store.hub, database: database)
              return Said(fleet: reading?.fleetID, machine: reading?.hub?.machine)
          }) {
         self.hub = hub; self.key = key; self.said = said
@@ -49,27 +63,46 @@ final class ServerMadeModel {
         work = nil
     }
 
-    /// Called from the fleet's own poll: between two looks it is two dates compared. No look while the vault's reading
-    /// names no fleet yet (the first polls of a start): such a round would only wait its ten minutes.
-    func tick(store: FleetStore, now: Date = Date()) {
-        let fresh = ServerMade.Fresh.holds(hub: hub)
-        guard work == nil, !stopped, pace.due(now, fresh: fresh), store.hub == hub, store.isFresh,
-              let database = store.state?.db, store.state?.ui_features?.contains(ServerMade.feature) == true else { return }
-        let named = said(store)
-        guard let fleet = named.fleet else { return }
-        pace.look(at: now)
-        let name = "\(database)|\(fleet)"
-        guard pace.runs(name, fresh: fresh) else { return }
-        let hub = hub, client = store.installation, key = key, files = pace.files(name)
-        let clock = VaultPlan.clockProblem(hubTime: store.state?.time, readAt: store.lastSuccess?.timeIntervalSince1970)
-        work = Task {
-            let outcome = await Self.round(hub: hub, database: database, client: client, said: named, clock: clock,
-                                           files: files, key: key)
-            guard !stopped else { return }
-            work = nil
-            pace.ended(name, done: outcome.done, files: files, freshLeft: ServerMade.Fresh.holds(hub: hub), at: now)
-            note(outcome)
+    func submit(store: FleetStore) {
+        guard !stopped, store.hub == hub, store.isFresh,
+              store.state?.ui_features?.contains(ServerMade.feature) == true else { return }
+        if work != nil {
+            requestedAgain = true
+            return
         }
+        work = Task {
+            repeat {
+                requestedAgain = false
+                await submitOnce(store)
+            } while requestedAgain && !Task.isCancelled
+            work = nil
+        }
+    }
+
+    /// One round from `OwnerSigningCoordinator`, waited for: it did not run while the hub's reading was not fresh, and
+    /// a round that waits is due again ten minutes later.
+    func pass(store: FleetStore) async -> OwnerSigningPass {
+        guard store.isFresh else { return .notRun }
+        waits = false
+        submit(store: store)
+        await work?.value
+        return .ran(retry: waits && !stopped ? Date().timeIntervalSince1970 + VaultTries.wait : nil)
+    }
+
+    private func submitOnce(_ store: FleetStore) async {
+        waits = false
+        guard !Task.isCancelled, store.hub == hub, let database = store.state?.db else { return }
+        let named = await said(store)
+        guard !Task.isCancelled, store.hub == hub, store.state?.db == database, let fleet = named.fleet else { return }
+        let name = "\(database)|\(fleet)"
+        guard !completed.contains(name) || ServerMade.Fresh.holds(hub: hub) else { return }
+        let clock = VaultPlan.clockProblem(hubTime: store.state?.time, readAt: store.lastSuccess?.timeIntervalSince1970)
+        let outcome = await Self.round(hub: hub, database: database, client: store.installation, said: named,
+                                       clock: clock, files: completed.contains(name) ? .closed : .read, key: key)
+        guard !Task.isCancelled else { return }
+        if outcome.done { completed.insert(name) } else { completed.remove(name) }
+        waits = !outcome.done && outcome.waits != nil
+        note(outcome)
     }
 
     private func note(_ outcome: ServerMade.Outcome) {

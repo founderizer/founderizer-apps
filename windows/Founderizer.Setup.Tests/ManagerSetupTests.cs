@@ -917,6 +917,8 @@ internal sealed class SetupHub : OwnerReads.ICalls
     public string? TeamDb { get; set; }
     /// <summary>The team's lines (GET /ui/team), the manager alone unless a test gives others.</summary>
     public string TeamLines { get; set; } = "[{\"agent\": \"juno\", \"role\": \"manager\"}]";
+    /// <summary>The team's accounts (team.json <c>accounts</c>), when a test gives them (PC piece U5f).</summary>
+    public string? TeamAccounts { get; set; }
     public string Servers { get; set; } = ServerList(managerOn: null);
     public string Machines { get; set; } = "{\"db\": \"db-1\", \"machines\": []}";
     public bool ServersFail { get; set; }
@@ -954,7 +956,7 @@ internal sealed class SetupHub : OwnerReads.ICalls
             "ui/machines" => Machines,
             "ui/team" => "{\"db\": \"" + (TeamDb ?? "db-1") + "\", \"revision\": \"" + new string('a', 40) + "\", \"sha256\": \"" +
                          (TeamShas.TryDequeue(out var sha) ? sha : new string('b', 64)) +
-                         "\", \"lines\": " + TeamLines + ", \"open_tasks\": {}}",
+                         "\", \"lines\": " + TeamLines + ", \"open_tasks\": {}" + (TeamAccounts is null ? "" : ", \"accounts\": " + TeamAccounts) + "}",
             _ => throw new InvalidOperationException("no read " + route),
         };
         return Task.FromResult(new OwnerAnswer<T>(JsonSerializer.Deserialize(json, type)));
@@ -981,6 +983,9 @@ internal sealed class SetupHub : OwnerReads.ICalls
                              "\"updates_requested\": [], \"settings_pending\": false, \"activation\": {\"check\": 4, \"checked_at\": 1763700098}}",
             AgentAsk add => $"{{\"ok\": true, \"request_id\": \"{id}\", \"agent\": \"{add.Agent}\", \"server\": \"{part[2]}\", \"runtime\": \"{add.Runtime}\", " +
                             $"\"job\": 8, \"revision\": \"{new string('a', 40)}\", \"sha256\": \"{new string('c', 64)}\"}}",
+            // The install of an agent on an account (PC piece U5f): the hub takes the program from the account.
+            AccountAgentAsk add => $"{{\"ok\": true, \"request_id\": \"{id}\", \"agent\": \"{add.Agent}\", \"server\": \"{part[2]}\", \"runtime\": \"opencode\", " +
+                                   $"\"job\": 8, \"revision\": \"{new string('a', 40)}\", \"sha256\": \"{new string('c', 64)}\"}}",
             JoinAsk => $"{{\"ok\": true, \"request_id\": \"{id}\", \"name\": \"\", \"kind\": \"linux\", \"expires_at\": 1763703600, \"code\": \"7KMQ2PRJ4TVW\", " +
                        "\"line\": \"curl -fsS http://100.64.0.9:8765/join | FLEET_JOIN=7KMQ2PRJ4TVW sh\"}",
             // The rename of a manager with no server: no job and no server (POST /ui/team/agents/<agent>/rename).

@@ -16,6 +16,13 @@ struct TeamEditor: View {
     private let database: String?
     private var contextMatches: Bool { store.hub == hub && store.state?.db == database }
     private var conflict: Bool { latest != nil && latest?.sha256 != original?.sha256 }
+    /// The refused save of the reporting lines that the Outbox keeps, wherever another request waits (R23).
+    private var refusedLines: PendingRequest? {
+        store.outboxRequests.first { request in
+            guard case .teamLines? = request.command else { return false }
+            return request.refusal != nil
+        }
+    }
     private var allowsLeads: Bool { store.state?.ui_features?.contains("leads") == true }
     private var problem: String? { original.flatMap { input.problem(against: $0, allowsLeads: allowsLeads) } }
 
@@ -57,7 +64,7 @@ struct TeamEditor: View {
                         }
                     }.font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
                     Button("Use current version") {
-                        if case .teamLines = store.pending?.command, store.pending?.refusal != nil { store.discardRefused() }
+                        if let refused = refusedLines { store.discard(refused) }
                         original = latest; input = TeamLinesInput(lines: latest.lines); error = nil
                     }.buttonStyle(FleetOutlineButtonStyle())
                 }
@@ -68,10 +75,12 @@ struct TeamEditor: View {
             // Not while the window's notice says the outage (`FleetStore.hubNoticeShows`; fix round 3, item 33: it is said
             // once, over the page). `failure` still keeps "Reading the reporting lines…" away while the hub is down.
             if let failure, !store.hubNoticeShows { Text(failure).font(FormMetrics.detail).foregroundStyle(.orange) }
-            if store.pending != nil { Text(store.sendError ?? String(l10n: "Waiting for the saved request. Check it at the bottom of the window.")).font(FormMetrics.detail).foregroundStyle(.orange) }
-            if !conflict, case .teamLines = store.pending?.command, store.pending?.refusal != nil {
+            // (the lane of the reporting lines, R23: a request of a chat, a card or a task is not this page's)
+            // (its own words, never another lane's `sendError`)
+            if let waiting = store.pending(in: .fleet) { Text(waiting.refusalLine ?? String(l10n: "Waiting for the saved request. Check it at the bottom of the window.")).font(FormMetrics.detail).foregroundStyle(.orange) }
+            if !conflict, let refused = refusedLines {
                 Button("Discard refused request") {
-                    store.discardRefused()
+                    store.discard(refused)
                     Task { await read() }
                 }.buttonStyle(FleetOutlineButtonStyle()).disabled(!contextMatches)
             }
@@ -80,7 +89,7 @@ struct TeamEditor: View {
             // other pages for the same issues!!"): under one row for each agent, a large team scrolled to it. Only
             // while a change waits and can go: never grey (the owner: "dont show the send button if it's not
             // clickable").
-            if original != nil, problem == nil, input.lines != original?.lines, store.canWrite, !loading, !conflict, contextMatches {
+            if original != nil, problem == nil, input.lines != original?.lines, store.canWrite(in: .fleet), !loading, !conflict, contextMatches {
                 Button("Save") { Task { await save() } }
                     .buttonStyle(FleetOutlineButtonStyle())
                     .accessibilityIdentifier("save-team-lines")

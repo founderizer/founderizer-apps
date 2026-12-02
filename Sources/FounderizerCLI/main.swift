@@ -1,3 +1,4 @@
+import FleetClientPaths
 import CoreFoundation
 import FleetOwnerAPI
 import Foundation
@@ -34,13 +35,14 @@ let relay = started.map { path in
     #if DEBUG
     if let given = ProcessInfo.processInfo.environment["FOUNDERIZER_HUB"], !given.isEmpty { return given }
     #endif
-    CFPreferencesAppSynchronize("com.founderizer.app" as CFString)
-    return CFPreferencesCopyAppValue("hubAddress" as CFString, "com.founderizer.app" as CFString) as? String
+    let domain = FleetClientBuild.current.defaultsDomain as CFString
+    CFPreferencesAppSynchronize(domain)
+    return CFPreferencesCopyAppValue("hubAddress" as CFString, domain) as? String
 }
 
 let out = FileHandle.standardOutput
 let status = OwnerCLI.run(
-    arguments: Array(CommandLine.arguments.dropFirst()), executable: executable,
+    arguments: CommandLine.arguments.dropFirst().filter { $0 != "--connect-live-fleet" }, executable: executable,
     context: OwnerContext(hubSetting: hubSetting, transport: SessionTransport(), home: home,
                           userAgent: "founderizer-cli/\(version)", ownBuild: ownBuild,
                           startedBuild: { ProgramPlace.build(behind: started) },

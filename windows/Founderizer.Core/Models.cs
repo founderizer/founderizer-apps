@@ -32,6 +32,11 @@ public sealed record MobileSnapshot(
     string? Token = null,
     string? EndedMark = null)
 {
+    /// <summary>The sequence of this mobile reading on a hub with state streaming.</summary>
+    public long? Seq { get; init; }
+
+    [JsonIgnore] internal (WeakReference<MobileSnapshot> Previous, IReadOnlySet<long> Tasks)? TaskChanges { get; init; }
+
     /// <summary>The hub's change token as one that the wait can ask from, or null.</summary>
     public LiveToken? LiveToken => Core.LiveToken.Parse(Token);
 

@@ -179,12 +179,12 @@ renamed or removed without a word to the screens lane.
     (`ChatPageState.Whole`: its first read gave fewer than `StoreState.ChatFirstPage` items);
   - the inline marks of a reply as runs: `InlineMarks.Runs(text)` gives each `InlineRun` (`Text`, `Bold`, `Italic`,
     `Struck`, `Code`, `Link`), read as FleetCore's `MessageBlock.inline` reads them (the Mac's MessageText draws those
-    runs); their words joined are always `InlineMarks.Plain(text)`. `Link` is only an http, https or mailto address
-    (`InlineMarks.OpensInBrowser`); any other link is its words with no link. A bare address is a link too, as
-    Apple's reader on the Mac makes one (the autolinks of GitHub's Markdown, measured on 15 November 2026): an http,
+    runs); their words joined are always `InlineMarks.Plain(text)`. `Link` is only an address that `LinkRule.Opens`
+    takes (https with a host and no user info); any other link is its words with no link. A bare address is found as
+    Apple's reader on the Mac finds one (the autolinks of GitHub's Markdown, measured on 15 November 2026): an http,
     https or ftp address, a `www.` address (to http) and an email address (to mailto), without a final `.`, `,`,
     `_` or other mark that ends a sentence, with its balanced parentheses, and never in inline code or in a link's
-    words. The cases are in `swift-words.json` (`inline`). A code span is CommonMark's, as the Mac reads it (measured
+    words. The rule then keeps only an https one as a link. The cases are in `swift-words.json` (`inline`). A code span is CommonMark's, as the Mac reads it (measured
     on 21 November 2026, `CardValuesTests`): a whole run of backticks that no backslash escapes, closed by one as long,
     also over a line's end (a space); one space goes from each end only when both have one; a backslash and an entity
     in it stay as written.
@@ -922,7 +922,25 @@ FleetCore's own code writes (`Tests/FleetCoreTests/SetupWordsVectorsTests.swift`
   `SignInPage`, a `JobPrompt`, a `MachineLogin` and a `JoinCode` names no link, no code and no command. A field that the Mac reads
   with `try?` is a `JsonElement` with a reader that never fails the list; fields that no page of the setup reads are
   skipped. `MobileAgent.Alive` is the sessions of an agent's helper, for the end of the manager's first setup.
-- **Not here, and why**: an agent on a key or a model server (its seal is wave B); a change of an agent's provider
+- **An agent on a key or a model server** (piece U5f; the Mac's `AgentSetupFlow` with `modelProvider`, and the wizard's
+  `accountPage`, `installStopped`, `installAgain` and `grantAgain`): its AI comes from GET /ui/team (each line's
+  `account` and team.json `accounts`, `TeamReading.ModelAccountOf`, `ModelProvider` with the Mac's names), which the setup
+  reads only for an agent of OpenCode or Grok Build on a hub with `model_accounts` (GET /ui/mobile has no
+  `model_account`); until a read of the team says it, such an agent counts as one (`SetupAgent.AccountUnread`). Its setup
+  shows only while it is not active (no sign-in), with no provider page: its install ("Installing Gemini on worker-3",
+  the agent's mark where the Mac shows the AI's logo, which this PC does not have), then "Setting up" while the check
+  and the activation go by themselves. An install that stopped is the activation's one orange line by the hub's code
+  (`AgentSetupFlow.Stopped` with the provider), and Try again runs it again with the Mac's second body
+  (`OwnerReads.AddAgentOnAccountAsync`: the account, the base, the role, `reports_to` null, held to HubClient.swift by a
+  test). A check that found no key gives the key's signed read grant again first (`ManagerSetupSettings.GrantKey`, the
+  window's `IKeyForms.GrantReadAsync`: the library's `ModelKeyGrant.GiveAsync`, a signed Read grant before the hub's, with the TPM owner key and the grant clock), then the
+  check. Try again is one press at a time (the Mac's `guard !busy`): its write, then a read under the same press, only
+  on this visit's read, from a current reading taken in front, while the store can send a write, of this setup's hub and
+  generation; a key's reference counts only in the vault's one spelling (`VaultIds.IsReference`); the key's reference comes
+  from a team read at the press, and the grant goes through the store's calls held to that place (`Held()`). The window
+  shows it in place of the agent's chat through U5c's `AgentSignIn`, whose gate takes an inactive
+  agent of an account's program on a hub with `model_accounts` (it has no sign-in), and gives its settings `GrantKey`.
+- **Not here, and why**: a change of an agent's provider
   (wave C's agent page); the account's own servers' re-install of the hub (`hubAgain`) and the three lines over the
   press of a list (wave C, with Add server); the second way of the welcome page; the Mac's `MadeServers` notes (each server
   that the PC makes has a build record with its hub). The sentences that the Mac holds only in its view files are copied
@@ -931,14 +949,14 @@ FleetCore's own code writes (`Tests/FleetCoreTests/SetupWordsVectorsTests.swift`
 
 ### The root jobs: `Founderizer.Setup/RootJobs` (step 2, piece L6)
 
-For the window's piece U4 (`Fleet/RootRounds.cs`, which starts the rounds from the store's read) and the vault's
-`VaultRound` (after piece L5). The steps that the owner's Mac runs by itself as root on the fleet's servers
+For the window's piece U4 (`Fleet/RootRounds.cs`, which starts the rounds from the store's reads: below, "The schedule")
+and the vault's `VaultRound` (piece U4b-1, through the seam `IVaultRound`). The steps that the owner's Mac runs by itself as root on the fleet's servers
 (`OwnerAccessSweep.swift`, `ServerHardening.swift`, `ServerBrowser.swift`, `CentralVault.swift` `CentralVaultRemote`,
 `OwnerMacKey.swift` the registration), with the same rules and the same programs: `../vectors/remote-root.json` and
 `remote-vault.json` hold them, made by FleetCore's own code (`Tests/FleetCoreTests/RootVectorsTests.swift` and
 `RemoteVaultVectorsTests.swift`), and `RootVectorTests` holds the C# equal to them, byte for byte. **Nothing of it is on a
 page**: what a run said is a line for the log. **No program's text comes from the hub or from a server**: each is of this
-build's own code (rule 12). Namespace `Founderizer.Setup.RootJobs`. These names stay. The folder names no type of L5.
+build's own code (rule 12). Namespace `Founderizer.Setup.RootJobs`. These names stay. Of L5's types, only `VaultRound.cs` names more than the pin's one rule (`VaultInstall.PinRefusal`).
 
 - **The engine** (`RootJob.cs`): `JobTries` (the Mac's VaultTries: a failure waits ten minutes, six in a row and then it
   waits for good), `SweepMemory` and `SweepReading` / `SweepStep` / `SweepOutcome` (the Mac's `ServerHardening.Memory`,
@@ -995,19 +1013,126 @@ build's own code (rule 12). Namespace `Founderizer.Setup.RootJobs`. These names 
   as that server**, the key that was read there is the one that the hub reports, and the clocks agree, and reads a server as
   a Mac only when the hub's `kind` and the node's Tailscale `OS` both say so (`VaultPins.ReadOf`); else as root, never as a
   record's user that is not root). All take plain values: the owner key's public half as base64, the release keys as text
-  (the window's `ReleaseChannel.ShippedKeys` and `EarlyKeys`), the Tailscale status as JSON, an `IOwnerKey`. `VaultRound`,
-  which joins them with L5's `VaultPlan`, keeps the pins and the Mac server pin's guard (the Mac's `MacVaultPin`, VAULT.md
-  limit 10) and sends the statement, is written after L5 is on `main`, with three rules of the Mac that it must keep: the
-  Mac server pin's guard comes **before** `VaultPins.TrustAsync`, which signs inside; it makes an owner key only when the
-  store says that none is there, and stops on a read that failed (the Mac's `OwnerKeychain.lookup`, 09edee16b); and the
-  PC's maker of the owner access key (whose public line `AccessLine` takes) keeps the key on a read that failed, and makes
-  one only where none is there (the Mac's `FleetKeychainItem.held` and `mayMake`, 5bc07c316).
-- **For U4, which starts the rounds**: (1) a kept connection keeps its `PortGivenFor` (the Mac's kept record,
-  `Machines.swift`, `portGivenFor`), else a hub at the owner's port 2222 is checked against the host's port 22 key and
-  every root job stops as `HostKeyUnknown`, with no word on a page; (2) the root jobs' `SshRemote` takes the first run's
-  `HostKeys` folder (`AppFolders.Setup`, as `Fleet/StoreSource.cs` does), so a key that an install kept is the one that a
-  root job reads; (3) one new `ServerRecords` for each round, as the Mac, so the list of machines is read once a round and
-  never kept from an earlier one.
+  (the window's `ReleaseChannel.ShippedKeys` and `EarlyKeys`), the Tailscale status as JSON, an `IOwnerKey`.
+- **The vault's round** (`VaultRound.cs`, piece U4b-1; the Mac's `CentralVaultModel` without its presses):
+  `new VaultRound(keys, box, releaseKeys, folder)` once for the app's life (`keys` the window's `OwnerKeys`, which is an
+  `IOwnerKeyStore`; `folder` the first run's `%LOCALAPPDATA%\Founderizer\setup`), and `RunAsync(context, cancel)` of
+  `IVaultRound` (`IVaultRound.cs`, U4b-2's seam) for one round, never two at a time (a second call returns at once). A
+  round reads `GET /ui/vault`, runs `VaultPlan`'s step (install, recover, update, or trust each server it names), and
+  reads again: at most `VaultRound.MostReads` = 5 passes of a read and its step, then one last read; with no step it
+  signs what the hub's default owes
+  (`VaultSigning.PoolsAsync`, at most 32). It ends at once when a read fails or is not of the round's generation (a
+  failed read decides nothing), when the store shows another hub or generation (no try counts), or when the plan waits
+  for the owner's Set up. A step that fails counts its own try (`VaultTries`: ten minutes, six in a row) and the round
+  goes on; an install or update with no connection to the hub's server yet waits and counts none in the first hour of
+  that streak (`VaultRound.NoRouteGrace`; the first run keeps that connection only when the hub's install, which runs on
+  after the claim, ends), with one line of the log for the streak, and then counts its tries, as the Mac's, so a PC that
+  never gets a route comes to its six tries and its Retry; a round with no route opens no owner key. No cancel of the
+  round cuts the install's or the update's SSH call (`hubsetup.py central-vault`) in the middle, as the Mac's vault never
+  cancels its SSH runs (a round that moved meanwhile pins nothing and counts no try); only the app's end does, because SSH
+  runs in the app where the Mac's `ssh` child goes on after Quit, and the next start runs the install again under the
+  server's CENTRAL_LOCK. The status of this PC's Tailscale serves the rounds 30 s for one hub, and a round whose list names
+  a server that it does not name reads it once more. A new generation clears the tries of the install, the recovery and the update; each server's tries and the time
+  of each signature stay; a new hub starts with nothing. Nothing of the tries is kept between two starts. Its files, beside
+  the rounds' log in that folder: `vault-pins.json` (`CentralVaultPinsFile`), `mac-vault-pins.json` (`MacVaultPinsFile`,
+  the Mac's `MacVaultPins`), `grant-clock.json` (`GrantClockFile`), `kept-connections.json` (below). The three rules of
+  the Mac that it keeps: **the Mac server pin's guard** (`MacVaultPin`, VAULT.md limit 10) asks before any SSH session
+  (`MayRead`) and the record takes the key before the pin leaves the PC, both around `VaultPins.TrustAsync`, which signs
+  inside; **an owner key is made only where the store says that none is there** (`OwnerKeyFound.None`): a read that failed
+  (`NotNow`, also a look that throws) stops the step and counts a try, and a key of another PC (`OtherPc`, the TPM's key
+  that is gone) waits for the owner's Set up with no try; **the access key** is not the round's: the window takes it with
+  `OwnerAccessKeeping.Kept`, which keeps the key on a read that failed. The record of Mac servers that does not read
+  throws, as the pins file does: a damaged record is not "no record". Its words are the Mac's (`VaultRoundWords`, held to
+  the Mac's catalog), but one: a key store that does not give the key now, which the Mac's says of its keychain.
+- **The kept connections** (`KeptConnections.cs`, the Mac's `InstallTargets`): the hub's install and the manager's join of
+  the first run (`SetupStore.KeepConnection`) keep the connection that they reached (`Installer.Reached`: host, user, port
+  and `PortGivenFor`, never a password, a key or a Tailscale key), by the hub's address and the server's name, in
+  `kept-connections.json` of the first run's folder, written whole. The hub's own install is kept under `@hub` of that hub,
+  because the PC does not know its server's name then; the hub's own row of a list takes it (`KeptConnections.Of`, which
+  is the round's `keptOf`) only where the row's own address is the install's host, and then in place of an older
+  connection of that name only where that connection's host is the install's host too (the same server's earlier
+  install: the mark is always the newest one; a broken hub that lists another server at the install's address never
+  moves the install over that server's own connection); a row with no address
+  takes it only at the host of the hub's address and only where its name holds no connection, so a fault of the hub that
+  calls another server its own never writes the hub's install over that server's connection. Start again forgets each
+  connection of the
+  hub that it ends (`Forget`, the Mac's `StartAgain`), and, when it deleted the hub's server, that hub's pins of the
+  central vault too (`CentralVaultPinsFile.Forget`, the Mac's `centralVaultPins`); a fault there stops nothing of Start
+  again and is one line of the log. A server renamed in Tailscale takes its connection
+  (`FollowRenames`, the Mac's `Servers.renames`), which the round that reads the list of servers calls. An entry or a file
+  that does not parse gives no connection, and the next write replaces such a file; a file that cannot be read now (a
+  fault of the disk or its rights) gives none, nothing is written over it, and the log gets one line (its type and code,
+  never a path). A read or a write that the disk refuses for a moment (an anti-virus scan that holds the file) is tried
+  `KeptConnections.Tries` = 5 times, 200 ms apart, before it counts; the caller then waits, at most 0.8 s and only while
+  the disk refuses the file, under the file's lock. No caller is the window's thread: the hub's install and the
+  manager's join run on the thread pool (`SetupStore`'s `Task.Run`), the rounds on their own, and Start again's forget in a
+  `Task.Run` of its own (`SetupStore.ClearAppAsync`). The first run's object (`SetupRecords.Connections`)
+  and the rounds' object (`StoreSource`'s region of the rounds) write their lines to the app's `update.log` (who
+  `setup`); a line names no path and no address. A kept connection is used only where this PC's own Tailscale names its host as that server, so it never
+  gives a wrong one.
+  Without it, a fleet whose owner has only a PC has no root connection to its hub's server, which the hub records as its
+  own user `fleet`.
+- **The schedule: the rounds run now** (the window's `Fleet/RootRounds.cs`, piece U4b-2; the Mac's `FleetStore.start`,
+  which ticks `CentralVaultModel`, `OwnerAccessModel` and `ServerHardeningModel`). `StoreSource` starts them for a store
+  that can be the owner's computer (a secret box), in a region of its own, and stops them at its dispose. A round starts
+  only while this PC is the owner's computer of a hub whose reading is current (`RootRounds.PlaceOf`). The vault's round
+  (the seam `IVaultRound`, `RootJobs/IVaultRound.cs`) runs every 60 s, or every 300 s after a round that read a hub with
+  no vault (`VaultRoundResult.Served` false); the access line runs every `AccessLine.Every` (900 s) and the root round every
+  `RootRound.Every` (300 s), each counted from its own last start. **One round of each kind at a time, and the kinds side
+  by side**, as the Mac's three models: a round that is due while a round of its own kind runs waits for that round's end,
+  and a long root round does not hold the vault's round. Inside one copy of the app no resource needs more: the records
+  file (`RootRecords`) takes one lock for its writers and reads again after another one wrote, the host keys' file one
+  lock, the log one lock, and the Mac guards the servers' side inside the programs (the browser step's `flock`, the apt
+  lock), which are the Mac's byte for byte. **A change of the hub or of the
+  generation stops the round** (its token is cancelled; it ends at its next step, and a root program that runs on a
+  server is not ended in the middle); another hub starts a new schedule. The rounds start from each change that the store
+  raises and from a tick of their own every 5 s (a read that brings nothing new raises no change). **The vault's wake**
+  (the Mac's `tick(woken: true)` at each wake of the hub's change signal): a reading whose change token of the hub
+  (`MobileSnapshot.LiveToken`) has another boot or state count (`LiveToken.Wakes`; the activity count wakes nothing, as on
+  the Mac), or a reading of another generation, starts the vault's round at once on a hub that serves the vault; a wake
+  while the vault's round runs, or while one ran past its hour, is dropped, as on the Mac. **The rounds' own read**: behind (or in the tray)
+  the store reads nothing on its clock, so on the owner's computer, while the store's reading is older than 45 s
+  (`StoreState.CurrentFor`) and no read of the store runs, the rounds ask the store for one read
+  (`OwnerStore.RefreshAsync`, which behind reads the fleet and none of the pages), at most at the vault's pace (60 s, or
+  300 s on a hub with no vault); its wait stops at a change of the hub or of the generation and at the app's end. A device
+  makes no such read, and the pages still read only in front. **One copy of the app on the servers**: the copy that runs the
+  rounds holds `root-rounds.lock` in the first run's folder, opened with no sharing. A copy takes it only at a look where
+  it is the owner's computer of a hub with its key in hand (`RootRounds.MayHold`: not on the welcome page, not a device,
+  not with a key that does not open), and lets it go when no round of it runs and it is that no longer, or has had no
+  current reading for ten minutes (`RootRounds.LockIdle`; it takes it again after a minute at the earliest, so a copy with
+  a current reading takes it first), or with its last round after its end (`RootRounds.Stop`), so a quick restart's new
+  copy runs no round of a kind beside the old copy's last one. Windows frees it when the process ends; a process that
+  hangs holds it until Windows ends that process. The lock guards the rounds only: a second copy in its first run writes
+  `kept-connections.json` and `vault-pins.json` with this process's locks alone (the app runs as one copy, so this is
+  rare). A copy without it starts no round and no read, and says why once in its
+  log (the exception's kind and code). So two copies never run rounds side by side, and the records' file,
+  whose lock holds inside one process only, has one writer process. **A round that runs longer than an hour**
+  (`RootRounds.RoundLimit`) is stopped and leaves its slot, with a line of the log; while its task has not ended, each
+  round of its kind that comes due is skipped, with a line of the log. **The end** (`RootRounds.Stop`, the first step of
+  the store's dispose) throws nothing: a callback of a round's token that throws is a line of the log, and the store's own
+  end goes on. A round past its hour writes its skip line once, not at each of its due times. **A round reads only its own place**: when the store's calls show another hub or generation at its start,
+  it reads nothing; a cancel that comes while it reads a server's connection starts no program there; and the vault's
+  round gets SSH that refuses each call after the round's cancel (`RoundRemote`: a cancel's result, the call's key or
+  password cleared). A program that runs is not ended: the app's exit cuts its connection. The engine's objects of each hub
+  (`RootRound`'s faults read and tries, `AccessLine`'s tries) are kept for the app's life, as the Mac keeps a model for
+  each hub address. Each round gets (1) a
+  new `ServerRecords`, as the Mac, so the list of machines is read once a round and never kept from an earlier one, with
+  the kept connection of each server (`keptOf`) and its `PortGivenFor` (the Mac's kept record, `Machines.swift`,
+  `portGivenFor`), else a hub at the owner's port 2222 is checked against the host's port 22 key and every root job stops
+  as `HostKeyUnknown`; (2) an `SshRemote` on the first run's `HostKeys` folder (`AppFolders.Setup`, as
+  `Fleet/StoreSource.cs` does), so a key that an install kept is the one that a root job reads; (3) this round's
+  `tailscale status --json`; and (4) the raw rows of `GET /ui/servers` (`RootServer.Of`) and the `access` of each row of
+  `GET /ui/machines` (`RoundReads`), with the setup's own checks of both lists. The access line takes the fleet's id from
+  `GET /ui/vault` and the line of the key that `OwnerAccessKeeping.Kept` keeps for that fleet (made when the box holds
+  none); the browser parts take the agents and the tasks of the store's reading of that generation. **Output: log lines
+  only**, in `root-rounds.log` of the first run's folder, each with its time (UTC), one line for each thing said (a line
+  end in a server's words is a space), the newer half kept past 1 MiB; no such line goes to `update.log`. **The wiring**
+  (`StoreSource`'s region): the vault's slot runs U4b-1's `VaultRound` (`new OwnerKeys(box)`, the TPM's owner key of each
+  fleet, the release keys `ReleaseChannel.ShippedKeys` and `EarlyKeys`), `keptOf` is `KeptConnections.Of`, and each
+  round that reads the hub's list of servers gives it to `KeptConnections.FollowRenames` first, so a server renamed in
+  Tailscale keeps its kept connection. The vault's round, the kept connections (`kept-connections.json`), the rounds'
+  records, their log and their lock share one folder: `AppFolders.Setup`. `NoVaultRound` stays for a test that needs an
+  empty slot, and the empty slot reads nothing (no Tailscale and no SSH).
 - **The owner's computer key** (`OwnerKeyProof.RunAsync(hub, box, post, read)` and `OwnerKeyPlan`): the registration of a key
   with the one-time proof that the PC reads over SSH. `OwnerPcKey` and the store call it in the repair (next piece of this
   entry).
@@ -1072,6 +1197,56 @@ The sentences that a view file of the Mac holds (`VaultWords`) are held to the M
 - **Not here**: `KeyInText` (Founderizer.Core, with the key hold); the part "Value" and its mark (`KeyValueMark`), the list
   of secrets and the words of `VaultMachine.why` (wave C's pages); the import; a store's key (a request for one gives no
   form, and no form changes such a key's value, because the PC has no door).
+
+### The key card: `Pages/Cards/KeyCard.cs`, `PasteGuard.cs` and `Founderizer.Owner/Vault/KeyCardLook.cs` (step 2, piece U5d)
+
+The Mac's key card in Windows' look (`SecretEntryView`, `SecretRequestViews`, `KeySaveMark`; a ported Mac element, the
+plan's decision 2). These names stay.
+
+- **The model** (`KeyFormLook.Of(form, state, place, detailsOpen, clarifyWords, label)`, library, tested on this Mac's
+  terms): what the form draws at `KeyFormAt.Card` (a request's card in a chat), `Step` (the request at hand on Needs
+  you) or `Sheet` (Save a secret): the rows (`KeyFormRow`), the column of titles (`InCard`, `ColumnTitles`,
+  `WidestWords` and `KeyFormLook.Fits(room, column, words)`: the column while the widest value, or a field's 200, fits
+  beside it, else every row under its title), the secrets that fit, Who can use it (`KeyAccessLine`), what came of a
+  save (`KeySavedRow`), the buttons (`KeyFormButton`), the wait's words and the card's look (`KeySaveLook`). The view
+  state with no value in it is `KeyFormState`. The sentences are `KeyCardWords`, each held to the Mac's catalog.
+- **The forms of the cards** (`IKeyForms`, `Fleet/KeyForms.cs`): `Make(preset)` (null where the hub offers no form),
+  `Shelf` (`KeyFormShelf`: one form for each request of a hub and generation, kept while the window draws the cards
+  again; it goes, its fields emptied, when its request closes and no save holds the card, and all go at another
+  generation) and `Drafts` (his words of Needs clarification, memory only, never a key). `StoreSource` gives the store's
+  forms: the store's calls held to the form's hub and generation, the pins of `setup\vault-pins.json` and the clock of
+  `setup\grant-clock.json` (`VaultFiles`: the files of the root rounds, U4b), the owner key of the fleet in the TPM
+  (`OwnerKeys.Key`; a fleet with no key on this PC signs nothing, and no key is made here), and the form's message to a
+  chat through the outbox (`OwnerStore.SayAsync`). `SampleSource` gives forms over the sample's own vault for the
+  pictures (`FOUNDERIZER_SAMPLE_STATE=key…`, `SampleKeyForms.cs`).
+- **In the card dispatch (U5b's `RequestAnswers.KeyForm`)**: the window's `KeyFormPlace` (`Pages/Requests.cs`) holds a
+  `KeyCardPart`, in a chat's card (`KeyFormAt.Card`) and at hand on Needs you (`KeyFormAt.Step`), and finds its form
+  first (`Find`): a save that runs, a step that failed or a check that still draws holds the card open over his answer
+  (`Holds`); while the card is its head (`Collapsed`), and folded once a saved key answered it (`RequestCard.SavedKey`), the
+  card is its title and the mark (`Head`), with nothing of its parts; at hand the mark stands alone in the form's place,
+  at 22. `IAnswers.KeyForms` gives the page's forms and state. A store's hold returns at once for a key request
+  (`AnswerHolds.Hold`), and its last wall sends nothing of it (`OwnerStore.Request`).
+- **The boxes of the form** (`KeyFormView`, the readers of U5d): each draw sets every kept box from the form's words, in
+  every phase, so a save, "Answer with it" or a form that closes (`SecretForm.Close` raises `Changed`) empties the boxes
+  with the form; a view that lets its form go (`Release`: the sheet's close, a card whose form went, another form in the
+  same view) or that leaves the window (its last Unloaded) lets its boxes go (`KeyField.LetGo`): no later change of a box
+  reaches the form, then the box empties, because a TextBox raises TextChanged after the call that set it. The next
+  draw on the window fills them from the form again (`KeyField.Take`), and only where the form's words are not the ones
+  that the box gave it last, so a key press whose change has not come yet stays. Whether the view stands in the window
+  is `KeyViewPresence` (library): its Loaded minus its Unloaded, never below zero. A field's row is made once for its form, in a grid: a new set of rows (Details
+  that open the Note row, a key found in the note, Add secret's other kind) changes its grid row, its title and whether
+  it shows, and no live field moves to a new parent (the 960 fault of run 3: `0xc000027b` in CoreMessagingXP).
+- **The guard of a pasted key** (`PasteGuard`, in each `Field` whose `PasteHold` the page sets): Ctrl+V, Paste or
+  Shift+Insert of a text that looks like a key, while the hub keeps secrets, pastes nothing and shows the hold of a
+  paste (`KeyHold.Pasted`); "Paste it anyway" pastes it, gives the store the words at once and keeps it, "Save it as a
+  secret" calls `Field.SaveKey`, also for the hold of words (the key cut out of them, `KeyCut`). The page opens
+  `SecretSheet.Save(from, source, agent, key)`, which says whether the card opened: only then does the key leave his
+  words (and the box's undo), or the hold of the paste go. The clipboard is read with Windows' own calls, at most the
+  block's own size and to its first NUL.
+- **The store**: a key request takes no answer by its route (`OwnerStore.Request`: no words, press, reply or ticks),
+  because the hub refuses each one (SECRET_NO_WORDS) and a key typed there would be in the agent's conversation. The
+  form's message to its chat (`OwnerStore.SayAsync`) is told once the hub took it, and also while it waits in the outbox
+  with no refusal, which sends it again by itself: so no Try again sends the line twice.
 
 ### The first run in the window (step 2, piece U1)
 
@@ -1411,6 +1586,22 @@ process at a time.
   of the table of services. And a write waits 15 seconds for its answer, as each write of this client, where the Mac's
   vault client waits 20: a save that the hub did not confirm goes again under the same reference, and each other step
   again with Try again.
+
+## One copy of the app
+
+- **The app runs as one copy for each store folder** (branch `win-one-copy`): the app's Main is `AppStart`
+  (`Founderizer.Windows/AppStart.cs`, the project's `StartupObject`, with `DISABLE_XAML_GENERATED_MAIN`), which runs
+  WinUI's own steps and, before Application.Start, `OneCopyGate.Decide`: the store's gate (a `Local\` mutex) and the
+  Windows App SDK's key of the store (`AppInstance.FindOrRegisterForKey`), named by `Founderizer.Install/OneCopy.cs` from
+  a hash of the store folder. A second start gives its start to the copy that runs, or brings its window to the front,
+  and ends with `OneCopy.HandedOver`; the window takes such starts through `OneCopyGate.Hand` (App.OnLaunched) and
+  `MainWindow.ActivatedAgain`, and at its close (the window's first Closed handler) `OneCopyGate.Leave` gives up the key
+  and marks that this copy ends, so that a later start waits for its end. After a wait that runs out, a start goes on
+  only when no copy holds the key and no copy shows a window. A notification's press that started a process is never
+  read there before the process registers its activator. The launcher tries a waiting build only while no copy holds
+  the store's gate (`OneCopy.GateHeld(OneCopy.UserStore)`), never asks at the update's restart, and counts a hand-over
+  as no failure (`Founderizer.Install/LaunchPlan.cs`). Each decision is a line of the install's update.log. PARITY.md
+  names the limits.
 
 ## The app's end and its crashes (PC piece E1)
 

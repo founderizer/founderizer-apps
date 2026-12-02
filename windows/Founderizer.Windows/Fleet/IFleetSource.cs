@@ -26,6 +26,13 @@ public interface IFleetSource : IAsyncDisposable
     /// <summary>The chat that a page shows now, or null.</summary>
     void OpenChat(string? agent);
 
+    /// <summary>Read more of an indexed chat. A sample source already holds its whole chat.</summary>
+    void ShowChatItems(string agent, int count) { }
+
+    void ObservePage(PageKind page) { }
+    void ObserveBoard(ActivityPeriod period, string? agent, int count, bool endedOpen) { }
+    void ObserveNeeds(long? chosen, int count) { }
+
     /// <summary>The task whose page shows now, or null.</summary>
     void OpenTask(long? task);
 
@@ -97,11 +104,11 @@ public interface IFleetSource : IAsyncDisposable
     /// <summary>A read now (the line's Try again, the request line's Refresh receipt).</summary>
     Task RefreshAsync();
 
-    /// <summary>The request line's Try again: the write that waits goes again.</summary>
-    Task RetryAsync();
+    /// <summary>The request line's Try again: the write that it shows, by its number, goes again.</summary>
+    Task RetryAsync(Guid request);
 
-    /// <summary>The request line's Discard: a refused write is taken away.</summary>
-    void DiscardRefused();
+    /// <summary>The request line's Discard: the refused write that it shows, by its number, is taken away.</summary>
+    void DiscardRefused(Guid request);
 
     /// <summary>A file that he added to a composer ("agent:&lt;name&gt;" or "need:&lt;id&gt;"). Null when it was
     /// taken; else the owner's words.</summary>

@@ -188,7 +188,9 @@ struct ManagerView: View {
     /// chat, and the old one with the hub's words went. One whose answer of his is on its way or was refused keeps its
     /// card while the outbox holds it, so that the refusal has its place.
     private var mine: [OwnerNeed] {
-        (store.state?.needs ?? []).filter { $0.by == agent }.drawn(holding: store.pending?.needID)
+        // (each item whose answer the Outbox holds, in its own lane: R23)
+        let held = Set(store.outboxRequests.compactMap(\.needID))
+        return (store.state?.needs ?? []).filter { $0.by == agent && ($0.replaced_by == nil || held.contains($0.id)) }
     }
 
     /// **What he asked this agent for in this chat, each as a row of its own** (the owner, 16 November 2026: "this
@@ -337,6 +339,7 @@ struct ManagerView: View {
             }
             // No row gets or loses its selectable words while the chat moves (`ChatWordsSelection`).
             .scrollsAsAChat(selection, store: store)
+            .quotableMessages(composer: FleetStore.stageKey(agent: agent), store: store, enabled: store.canChat(with: agent))
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             // the rows that come after the first frame come in over what shows, which stays where it stands
             .defaultScrollAnchor(keepsBottom ? .bottom : nil, for: .sizeChanges)
@@ -353,7 +356,7 @@ struct ManagerView: View {
             }
             // Text that scrolls up fades under the pill instead of running under it (T-20).
             .topFade(56)
-            .onAppear { shownUpTo = store.state?.reports.lazy.filter { $0.chatAgent == agent }.map(\.id).max() ?? 0 }
+            .onAppear { shownUpTo = store.newestReply(agent) }
             .onChange(of: store.chatTimeline.count(for: agent)) { oldCount, newCount in
                 if !end.followsLatest && newCount > oldCount { visibleCount += newCount - oldCount }
             }
@@ -362,7 +365,8 @@ struct ManagerView: View {
             .onChange(of: drawn.last) { _, _ in
                 if end.followsLatest { toLatest(proxy) }
             }
-            .onChange(of: store.pending?.requestID, initial: true) { _, _ in
+            // (each request that enters or leaves the Outbox, in any lane: R23)
+            .onChange(of: store.outboxRequests.map(\.requestID), initial: true) { _, _ in
                 if let request = store.messageOnItsWay(to: agent) { sent = request }
                 // **The chat follows his answer to a request** (the owner, 14 November 2026: "When I reply to a card,
                 // the conversation should follow!"): the card folds and stands at the chat's end, also when he
@@ -712,9 +716,16 @@ extension EnvironmentValues {
 /// draw from the request that the outbox saved, from the frame he sends it until the reading that holds the hub's copy.
 extension FleetStore {
     /// His message to `agent` on its way, or `kept`, the one a chat saw go, once the hub confirmed it.
+    /// **From its chat's own lane** (R23): a request of another chat, a card or a task that waits meanwhile hides
+    /// nothing of it, and only its lane's receipt confirms it.
     func messageOnItsWay(to agent: String, kept: PendingRequest? = nil) -> PendingRequest? {
-        WordsOnTheirWay.message(to: agent, pending: pending, kept: kept, receipt: lastReceipt, hub: hub,
-                                database: state?.db, messages: state?.messages ?? [])
+        let lane = chatScope(for: agent)
+        let mine = outboxQueue.requests(in: lane).first {
+            $0.needID == nil && $0.command == nil && $0.replacesRequestID == nil && ($0.recipient ?? "manager") == agent
+        }
+        guard mine != nil || kept != nil else { return nil }
+        return WordsOnTheirWay.message(to: agent, pending: mine, kept: kept, receipt: lastReceipt(in: lane), hub: hub,
+                                       database: state?.db, messages: state?.messages ?? [])
     }
 
     /// **What an agent's chat waits for, or nil**: one rule for the chat's own line and for the agent's row of the
@@ -730,7 +741,10 @@ extension FleetStore {
         let key = WaitingKey(agent: agent, sending: sending && onItsWay, fresh: isFresh, answers: answers)
         if let kept = waitingCache[key] { return kept }
         let waiting = state.agents.first(where: { $0.name == agent }).flatMap { entry in
-            entry.chatWaiting(in: state, sending: key.sending, fresh: key.fresh,
+            let includeAnswers = answers && ChatWaiting.waitsOnAnswers(role: entry.role,
+                hubSays: state.ui_features?.contains(ChatWaiting.answersFeature) == true)
+            let reading = (try? clientStateDB?.waitingReading(state, agent: agent, answers: includeAnswers)) ?? state
+            return entry.chatWaiting(in: reading, sending: key.sending, fresh: key.fresh,
                               until: { fleetComingTime($0, now: state.time) }, answers: answers)
         }
         waitingCache[key] = waiting
@@ -741,12 +755,16 @@ extension FleetStore {
     /// **Whether an agent works on his newest chat message now**: its chat says "Thinking". Its glyph then moves and
     /// its sidebar line moves, as for a task in work (`FleetAgent.presence`).
     func thinks(_ agent: String) -> Bool {
-        chatWaiting(for: agent, onItsWay: sending && messageOnItsWay(to: agent) != nil)?.moving == true
+        chatWaiting(for: agent, onItsWay: isSending(in: chatScope(for: agent)) && messageOnItsWay(to: agent) != nil)?.moving == true
     }
 
     /// His answer to `need` on its way, or `kept`, the one a card saw go, once the hub confirmed it.
+    /// From its card's own lane (R23), as a message from its chat's.
     func answerOnItsWay(to need: OwnerNeed, kept: PendingRequest? = nil) -> PendingRequest? {
-        WordsOnTheirWay.answer(to: need, pending: pending, kept: kept, receipt: lastReceipt, hub: hub, database: state?.db)
+        let lane = OutboxScope.need(need.id)
+        let mine = outboxQueue.requests(in: lane).first { $0.needID == need.id }
+        return WordsOnTheirWay.answer(to: need, pending: mine, kept: kept, receipt: lastReceipt(in: lane), hub: hub,
+                                      database: state?.db)
     }
 
     /// The chat's field: his draft, and nothing while it is his message on its way, so the field empties in the frame

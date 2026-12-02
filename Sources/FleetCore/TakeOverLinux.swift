@@ -100,18 +100,18 @@ public final class TakeOverClient: Sendable {
 extension ServerEntry {
     /// **The screen-sharing port of `agent` on this Linux server**, as the server's own reading names it (owner API
     /// 1.224): the parts ready, and the row of the ports file of the OS user that the agent runs as. nil otherwise.
-    public func screenPort(of agent: String) -> Int? {
-        guard kind == "linux", agents.contains(agent), let reading, reading.browser?.state == "ready",
+    public func screenPort(of agent: String, at time: Double = Date().timeIntervalSince1970) -> Int? {
+        guard kind == "linux", agents.contains(agent), let reading, reading.source == "server", reading.isCurrent(at: time),
+              let browser = reading.browser, browser.state == "ready",
               let user = reading.agents?.users[agent]?.user else { return nil }
-        return reading.browser?.ports?.first(where: { $0.user == user }).map(\.screen)
+        return browser.ports?.first(where: { $0.user == user && browser.verifiedScreens[user] == $0.screen }).map(\.screen)
             .flatMap { ServerBrowser.screenPorts.contains($0) ? $0 : nil }
     }
 }
 
 extension ScreenSharingConnection {
     /// **The tunnel to an agent's screen on its Linux server**: this Mac's own record of the server (`target`), to the
-    /// agent's screen-sharing port there. Only as root: the port rule of the server (D11) lets root and the server's
-    /// worker user reach that port, and a user who becomes root with `sudo` would be refused there. nil otherwise.
+    /// agent's screen-sharing port there. Only as root: the port rule of the server (D11) lets root and Vault reach that port, and a user who becomes root with `sudo` would be refused there. nil otherwise.
     public static func linux(target: InstallTarget, port: Int, agent: String) -> ScreenSharingConnection? {
         guard target.user == "root", !target.becomeRoot else { return nil }
         let way = ScreenSharingConnection(address: target.host, user: target.user, port: target.port, remotePort: port,

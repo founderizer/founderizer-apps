@@ -147,11 +147,8 @@ import Testing
                                 ["address", "db", "request_id"]])
     }
 
-    /// **The sweep of the poll ends after its work**: one listing in the start that moves the records, none after it,
-    /// one in the next start and none after that; and a fleet that this Mac did not pin at the hub's address asks for
-    /// no key and reads nothing. Bugs here: each Mac reads the hub each minute for ever; or a hub that is broken into
-    /// names another fleet of this Mac, and its key signs.
-    @Test func theSweepOfThePollEndsAndGoesToThePinnedFleetOnly() async throws {
+    /// Repeated provisioning events submit each receipt once, and only for the fleet pinned to this address.
+    @Test func provisioningSubmitsToThePinnedFleetOnce() async throws {
         struct Seen: Sendable {
             let other: [String], asked: [String], first: [String], later: [String], next: [String], unswept: Bool, kept: Bool
         }
@@ -172,19 +169,20 @@ import Testing
                     return (try? P256.Signing.PrivateKey(rawRepresentation: raw)).map { SoftwareOwnerKey($0) }
                 }, said: { _ in ServerMadeModel.Said(fleet: fleet) })
             }
-            @MainActor func run(_ model: ServerMadeModel, at seconds: TimeInterval) {
-                model.tick(store: store, now: Date(timeIntervalSinceNow: seconds))
+            @MainActor func run(_ model: ServerMadeModel) {
+                model.submit(store: store)
                 ViewHost.turn(10) { !model.working }
             }
-            run(model(Self.otherFleet), at: 0)
+            run(model(Self.otherFleet))
             let other = Self.paths(hub), askedThen = asked.all
             let one = model(Self.fleet)
-            run(one, at: 0)
+            run(one)
             let first = Self.paths(hub)
-            for minute in 1...30 { run(one, at: Double(minute) * 61) }
+            run(one)
             let later = Self.paths(hub)
             let two = model(Self.fleet)
-            for minute in 0...30 { run(two, at: Double(minute) * 61) }
+            run(two)
+            run(two)
             return Seen(other: other, asked: askedThen, first: first, later: later, next: Self.paths(hub),
                         unswept: BuildRecords.shared.unswept().contains { $0.id == build.id },
                         kept: BuildRecords.shared.all().contains { $0.id == build.id })
@@ -196,10 +194,8 @@ import Testing
         #expect(seen.kept && !seen.unswept)
     }
 
-    /// **The first look waits for the vault's reading, not ten minutes**: while the reading names no fleet (the first
-    /// polls of a start), the sweep makes no look, and it looks at the first poll that has one. A bug here: each start
-    /// sweeps only after ten minutes, and a start that is shorter never moves this Mac's records.
-    @Test func theFirstLookWaitsForTheVaultsReadingNotTenMinutes() async throws {
+    /// A provisioning action without a fleet id must leave its records available to the next action.
+    @Test func aLaterActionSubmitsOnceTheFleetIsKnown() async throws {
         struct Seen: Sendable { let before: [String], after: [String] }
         let (seen, _) = try await ViewHost.onMainLoop(limit: 60) { () -> Seen in
             let db = "made-\(UUID().uuidString)", hub = try LoopbackHub(state: Self.state(db))
@@ -209,11 +205,11 @@ import Testing
             let store = try Self.store(on: hub, Self.state(db)), named = Named()
             let model = ServerMadeModel(hub: store.hub, key: { _ in SoftwareOwnerKey() },
                                         said: { _ in ServerMadeModel.Said(fleet: named.fleet) })
-            model.tick(store: store, now: Date())
+            model.submit(store: store)
             ViewHost.turn(10) { !model.working }
             let before = Self.paths(hub)
             named.fleet = Self.fleet
-            model.tick(store: store, now: Date(timeIntervalSinceNow: 1))
+            model.submit(store: store)
             ViewHost.turn(10) { !model.working }
             return Seen(before: before, after: Self.paths(hub))
         }
@@ -228,7 +224,7 @@ import Testing
             let db = "made-\(UUID().uuidString)", hub = try LoopbackHub(state: Self.state(db))
             defer { hub.stop() }
             let store = try Self.store(on: hub, Self.state(db)), address = store.hub, key = SoftwareOwnerKey()
-            let model = store.madeModel()
+            let model = store.serverStatements.forHub(address)
             let server = try #require(ServerMade.Fields(machine: "worker-1", provider: .hetzner, id: "1001", use: .agent))
             let signed = try ServerMade.Signed.sign(server, fleet: Self.fleet, key: key)
             try ServerMade.Statements.app.keep([ServerMade.Statement(signed: signed, made: server)], fleet: Self.fleet,

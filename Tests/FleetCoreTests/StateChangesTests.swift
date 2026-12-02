@@ -345,7 +345,7 @@ struct StateChangesTests {
         #expect(asks(features, held: window, wholeDue: true) == nil)
         #expect(asks(features, held: window, paused: true) == "as before")
         func query(_ ask: StateChanges.Ask?) -> String? {
-            let request = HubClient.stateRequest(hub, present: true, asking: ask)
+            guard let request = try? HubClient.stateRequest(hub, present: true, asking: ask) else { return nil }
             #expect(request.value(forHTTPHeaderField: OwnerPresence.header) == OwnerPresence.value)
             #expect(request.value(forHTTPHeaderField: AppDraws.header) == AppDraws.value)
             return request.url?.query

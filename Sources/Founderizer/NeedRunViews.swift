@@ -36,7 +36,7 @@ struct NeedRunTarget: Equatable {
         if busy { return NeedRunTarget(need: need.id, command: command) }
         // a run that did not reach its Mac keeps its line only while Run itself may stand
         guard store.runPlace(need) != nil, store.answerOnItsWay(to: need) == nil,
-              store.pending?.needID != need.id else { return nil }
+              !store.outboxRequests.contains(where: { $0.needID == need.id }) else { return nil }
         return NeedRunTarget(need: need.id, command: command)
     }
 

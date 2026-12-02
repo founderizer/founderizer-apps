@@ -47,9 +47,13 @@ struct AskDetail: View {
             // **The field follows the last line, and the lines scroll when they are more than the card holds**, so the
             // field stays at the card's foot then.
             ViewThatFits(in: .vertical) {
-                VStack(alignment: .leading, spacing: 0) { conversation; composer }
+                VStack(alignment: .leading, spacing: 0) {
+                    conversation.quotableMessages(composer: FleetStore.stageKey(ask: id), store: store, enabled: store.canChat(with: agent))
+                    composer
+                }
                 VStack(alignment: .leading, spacing: 0) {
                     ScrollView { conversation }.defaultScrollAnchor(.bottom)
+                        .quotableMessages(composer: FleetStore.stageKey(ask: id), store: store, enabled: store.canChat(with: agent))
                     composer
                 }
             }
@@ -58,8 +62,11 @@ struct AskDetail: View {
         .padding(.horizontal, 28).padding(.top, 22).padding(.bottom, FleetSpace.under)
         .task(id: readKey) { await read() }
         .onChange(of: row?.answered, initial: true) { _, answered in seen(answered) }
-        .onChange(of: store.pending?.requestID, initial: true) { _, _ in
-            if let request = store.pending, request.ask?.caseInsensitiveCompare(id) == .orderedSame { sent = request }
+        // (this ask's message in the Outbox, whatever waits in another lane: R23)
+        .onChange(of: store.outboxRequests.map(\.requestID), initial: true) { _, _ in
+            if let request = store.outboxRequests.first(where: { $0.ask?.caseInsensitiveCompare(id) == .orderedSame }) {
+                sent = request
+            }
         }
     }
 
@@ -350,17 +357,19 @@ struct AskComposer: View {
 
     var body: some View {
         let words = Binding(get: { text }, set: { store.askDrafts[key] = $0.isEmpty ? nil : $0 })
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quotes = store.quotes(for: key)
+        let composed = ChatQuote.compose(quotes, message: text)
         let reaches = store.canChat(with: agent)
-        let canSend = store.canWrite && reaches && trimmed.count <= 16_000 && !trimmed.isEmpty
+        let canSend = store.canWrite(in: store.chatScope(for: agent)) && reaches && composed.count <= 16_000 && !composed.isEmpty
         return ComposerCapsule(focus: $focused) {
+            QuotedChipsStrip(store: store, composer: key)
             // What is wrong with the text, over the line, as in the chat's composer.
             if let held = store.heldKey, held.composer == key {
                 KeyHoldBanner(hold: held.hold, agent: agent) { saveHeldKey(held, words: words) } goOn: {
                     keepHeldKey(held, words: words)
                 }
             }
-            if trimmed.count > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
+            if composed.count > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
         } line: {
             TextField("Message \(agent.agentLabel)", text: words, axis: .vertical)
                 .disabled(!reaches)
@@ -374,7 +383,11 @@ struct AskComposer: View {
                     return .handled
                 }
                 .composerField(alone: true)
-                .onChange(of: text) { _, now in heldKeyCheck(now) }
+                .onChange(of: text) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(quotes, message: now)) }
+                .onChange(of: quotes) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(now, message: text)) }
+                .onChange(of: store.quoteFocusComposer) { _, target in
+                    if target == key { focused = true; store.quoteFocusComposer = nil }
+                }
             SendSlot(shows: canSend) {
                 Button { send() } label: { SendMark(agent: agent) }
                     .buttonStyle(FleetIconButtonStyle(filled: true)).keyboardShortcut(.return, modifiers: .command)
@@ -394,7 +407,8 @@ struct AskComposer: View {
 
     /// Sends his message, unless it holds what looks like a key that he did not choose to keep.
     private func send() {
-        if SecretEntryView.isOffered(by: store) && !keyAllowed && KeyInText.contains(text) {
+        let typed = ChatQuote.ownerTypedText(store.quotes(for: key), message: text)
+        if SecretEntryView.isOffered(by: store) && !keyAllowed && KeyInText.contains(typed) {
             store.heldKey = HeldKey(composer: key, hold: .text)
             return
         }

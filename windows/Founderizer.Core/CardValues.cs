@@ -23,8 +23,8 @@ public sealed record CardValue(int Start, string Text)
 /// nothing to copy; and a code block, which has its own copy icon. The rule is the Mac's with no names
 /// (<c>CardValues.values(in:names: nil)</c>): Windows draws no names as badges in a card's words, so a knowledge file's
 /// path in inline code is a value here, and no name and its role are joined (the Mac's CardJoin). A link whose address
-/// this PC does not open (not http, https or mailto) is words with no link on Windows (<see cref="InlineMarks.Runs"/>),
-/// so its code is a value.
+/// does not open (<see cref="LinkRule"/>: an http or mailto link too) is words with no link (<see cref="InlineMarks.Runs"/>),
+/// so its code is a value, as on the Mac with its twin of the rule (Needs you's <c>CardNames.linksThatOpen</c>, in build).
 ///
 /// Where a card draws values is the card's to say (<see cref="RequestBody"/>): its reason, its task, its steps and its
 /// details, never a door's script, the folded start of a long reason, his answer or a chat's message.</summary>

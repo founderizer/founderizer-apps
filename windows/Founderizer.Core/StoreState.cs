@@ -272,6 +272,14 @@ public sealed record StoreState
     /// <summary>The most characters of a message or an answer.</summary>
     public const int TextLimit = 16_000;
 
+    internal ClientStateDB? ScreenDB { get; init; }
+    internal PageKind? Screen { get; init; }
+    internal ActivityPeriod BoardPeriod { get; init; } = ActivityPeriod.Week;
+    internal string? BoardAgent { get; init; }
+    internal int LaneLimit { get; init; } = 60;
+    internal bool EndedOpen { get; init; }
+    internal long? SelectedNeed { get; init; }
+
     public long Version { get; init; }
     /// <summary>The hub's address, or null on a PC that has none yet (no read, no words of an outage).</summary>
     public Uri? Hub { get; init; }
@@ -320,8 +328,15 @@ public sealed record StoreState
 
     /// <summary>Every task head that the device holds (Activity.AllTasks with the ended read).</summary>
     public IReadOnlyList<MobileTaskHead> AllTasks() => Fleet is { } fleet ? Activity.AllTasks(fleet, EndedTasks) : [];
-    /// <summary>The one write that waits for its receipt, or that the hub refused and waits for the owner.</summary>
+    /// <summary>The oldest stalled/waiting write (for PendingBar and Settings), or the oldest active write while sending.</summary>
     public PendingRequest? Pending { get; init; }
+    /// <summary>Ordered non-empty outbox scopes (oldest first).</summary>
+    public ValueList<OutboxScope> OutboxOrder { get; init; } = ValueList<OutboxScope>.Empty;
+    /// <summary>FIFO request queues per causal scope.</summary>
+    public ImmutableDictionary<OutboxScope, ValueList<PendingRequest>> OutboxLanes { get; init; } =
+        ImmutableDictionary<OutboxScope, ValueList<PendingRequest>>.Empty;
+    /// <summary>Scopes currently transmitting over HTTP (at most <see cref="Outbox.MaxConcurrentScopes"/>).</summary>
+    public ImmutableHashSet<OutboxScope> SendingScopes { get; init; } = ImmutableHashSet<OutboxScope>.Empty;
     /// <summary>A confirmed message that its chat has not read back yet: its bubble stays until then.</summary>
     public PendingRequest? Delivered { get; init; }
     public bool Sending { get; init; }
@@ -426,18 +441,81 @@ public sealed record StoreState
     /// <summary>The items of a chat's first read (the hub's MOBILE_CHAT): the newest 30, then only newer ones.</summary>
     public const int ChatFirstPage = 30;
 
-    public bool CanWrite(DateTimeOffset now) => AnswersWrites(now) && !Sending && Pending is null && StorageError is null;
+    public int ActiveScopeCount => !SendingScopes.IsEmpty ? SendingScopes.Count : (Sending ? Outbox.MaxConcurrentScopes : 0);
+
+    public PendingRequest? PendingIn(OutboxScope scope) =>
+        OutboxLanes.TryGetValue(scope, out var lane) && lane.Count > 0 ? lane[0]
+        : OutboxLanes.IsEmpty && Pending?.Scope == scope ? Pending : null;
+
+    public bool IsSendingIn(OutboxScope scope) =>
+        SendingScopes.Contains(scope) || (SendingScopes.IsEmpty && Sending && (Pending is null || Pending.Scope == scope));
+
+    public bool HasPendingAnswer(long needId) =>
+        OutboxLanes.TryGetValue(OutboxScope.Need(needId), out var lane)
+            ? lane.Any(r => r.NeedId == needId)
+            : OutboxLanes.IsEmpty && Pending?.NeedId == needId;
+
+    /// <summary>His answer to <paramref name="need"/> in the outbox that the hub did not refuse: on its way, or waiting for
+    /// its receipt. Its card reads it, whatever another scope sends.</summary>
+    public PendingRequest? AnswerOnItsWay(long need) =>
+        OutboxLanes.TryGetValue(OutboxScope.Need(need), out var lane)
+            ? lane.FirstOrDefault(r => r.NeedId == need && r.Refusal is null)
+            : OutboxLanes.IsEmpty && Pending is { Refusal: null } p && p.NeedId == need ? p : null;
+
+    /// <summary>Every request of the outbox, scope by scope in their order.</summary>
+    public IEnumerable<PendingRequest> OutboxRequests =>
+        OutboxLanes.IsEmpty ? Pending is { } p ? [p] : []
+        : OutboxOrder.SelectMany(scope => OutboxLanes.GetValueOrDefault(scope) ?? ValueList<PendingRequest>.Empty);
+
+    /// <summary>The scope of a message to <paramref name="agent"/>: its own chat on a hub with direct chat, else the
+    /// manager's (<see cref="PendingRequest.Scope"/>).</summary>
+    public OutboxScope ChatScope(string agent) =>
+        OutboxScope.Chat(Offers("direct_chat") && !string.IsNullOrEmpty(agent) ? agent : "manager");
+
+    public bool CanWrite(OutboxScope scope, DateTimeOffset now)
+    {
+        if (!AnswersWrites(now) || StorageError is not null) return false;
+        if (OutboxLanes.TryGetValue(scope, out var lane) && lane.Count > 0)
+        {
+            if (!SendingScopes.Contains(scope)) return false;
+            if (lane[0].Refusal is not null) return false;
+            if (scope.Kind == "need" && lane.Any(r => r.NeedId == scope.Id)) return false;
+            return lane.Count < Outbox.MaxPerScopeDepth;
+        }
+        // its send still holds the scope after its last request: the write joins it
+        if (SendingScopes.Contains(scope)) return true;
+        if (OutboxLanes.IsEmpty && Pending is { } single && single.Scope == scope)
+        {
+            return Sending && single.Refusal is null && single.NeedId != scope.Id;
+        }
+        // **a scope that no send holds takes a new write also while every slot is taken** (R23's first reader of round 5):
+        // its head waits in line for a slot (OwnerStore.ClaimOrWaitLocked), and a send that gives its slot up gives it there
+        return true;
+    }
+
+    public bool CanWrite(DateTimeOffset now) =>
+        AnswersWrites(now) && StorageError is null && ActiveScopeCount < Outbox.MaxConcurrentScopes;
+
+    public WriteHold? HoldsWrites(OutboxScope scope, DateTimeOffset now)
+    {
+        if (CanWrite(scope, now)) return null;
+        if (StorageError is { } storage) return new WriteHold(false, storage);
+        if (PendingIn(scope) is not null)
+        {
+            return IsSendingIn(scope) ? new WriteHold(true, null) : new WriteHold(false, SavedRequestWaits);
+        }
+        if (ActiveScopeCount >= Outbox.MaxConcurrentScopes) return new WriteHold(true, null);
+        if (!HasNoHub && Front && ReadCanCome) return new WriteHold(true, null);
+        return new WriteHold(false, UnavailableWords(now) ?? KeyWords ?? NoAnswer);
+    }
 
     /// <summary>Why a write of the owner cannot go now, or null when it can. <c>Waits</c> when the cause ends by itself:
-    /// another write is on its way, or the reading is not answered yet while a read of the hub can come in front. Such
-    /// a write waits and goes then, because the window draws a change after the store made it, and a press can come
-    /// between them. Otherwise the owner's words, and nothing goes: the words of the line that already shows the same
-    /// cause (a request that waits in Settings, the connection line, the storage line).</summary>
+    /// all concurrency slots are on their way, or the reading is not answered yet while a read of the hub can come in front.</summary>
     public WriteHold? HoldsWrites(DateTimeOffset now)
     {
         if (CanWrite(now)) return null;
         if (StorageError is { } storage) return new WriteHold(false, storage);
-        if (Sending) return new WriteHold(true, null);
+        if (ActiveScopeCount >= Outbox.MaxConcurrentScopes) return new WriteHold(true, null);
         if (Pending is not null) return new WriteHold(false, SavedRequestWaits);
         if (!HasNoHub && Front && ReadCanCome) return new WriteHold(true, null);
         return new WriteHold(false, UnavailableWords(now) ?? KeyWords ?? NoAnswer);
@@ -456,8 +534,12 @@ public sealed record StoreState
     /// answer, or his message under it, of this hub and generation, which an error stopped, the hub refused, or the app
     /// started with. Only Try again, or Discard of a refused one, moves it, so a press on the card's options is dropped
     /// and does not wait behind it with no end (OwnerStore.Press).</summary>
-    public bool WaitsUnsent(long need) =>
-        Pending is { } p && !Sending && (p.NeedId == need || p.TalkNeed == need) && p.Hub == Hub && p.Database == Fleet?.Db;
+    public bool WaitsUnsent(long need)
+    {
+        var scope = OutboxScope.Need(need);
+        return PendingIn(scope) is { } p && !IsSendingIn(scope) &&
+               (p.NeedId == need || p.TalkNeed == need) && p.Hub == Hub && p.Database == Fleet?.Db;
+    }
 
     /// <summary>His answer that waits on <paramref name="need"/> (<see cref="HeldAnswers"/>), on the hub and generation
     /// that the store reads and while the request is open there; null where none does. A hold of another hub or
@@ -482,7 +564,10 @@ public sealed record StoreState
     public IReadOnlySet<long> AnswersOnTheirWay()
     {
         var sent = new HashSet<long>();
-        if (Pending is { NeedId: { } pending, Refusal: null }) sent.Add(pending);
+        foreach (var lane in OutboxLanes.Values)
+            foreach (var item in lane)
+                if (item is { NeedId: { } n, Refusal: null }) sent.Add(n);
+        if (OutboxLanes.IsEmpty && Pending is { NeedId: { } pending, Refusal: null }) sent.Add(pending);
         foreach (var id in AnswersTaken.Keys) sent.Add(id);
         foreach (var id in HeldAnswers.Keys) if (HeldOn(id) is not null) sent.Add(id);
         return sent;
@@ -498,9 +583,13 @@ public sealed record StoreState
             ? taken : read;
     }
 
-    public bool CanRetry(DateTimeOffset now) =>
-        Pending is { } p && AnswersWrites(now) && !Sending && StorageError is null && p.Refusal is null &&
-        p.Hub == Hub && p.Database == Fleet?.Db;
+    public bool CanRetry(DateTimeOffset now) => Pending is { } p && CanRetry(p, now);
+
+    /// <summary>Try again of <paramref name="p"/>, a request that waits with no send of its scope (R23: the one that a
+    /// line shows, by its number, whatever another scope's request does meanwhile).</summary>
+    public bool CanRetry(PendingRequest p, DateTimeOffset now) =>
+        AnswersWrites(now) && !IsSendingIn(p.Scope) && ActiveScopeCount < Outbox.MaxConcurrentScopes &&
+        StorageError is null && p.Refusal is null && p.Hub == Hub && p.Database == Fleet?.Db;
 
     public bool KeyIsHeldBack => !HasNoHub && Key is KeyState.Locked or KeyState.Failed;
     public bool ReadCanCome => ReadError is null && !KeyIsHeldBack && AuthProblem is null;
@@ -587,10 +676,13 @@ public sealed record StoreState
                            ChatWaiting.WaitsOnAnswers(entry.Role, Offers(ChatWaiting.AnswersFeature)));
 
     /// <summary>The agent's state as its row, its pill and its panel show it.</summary>
-    public AgentStatus StatusOf(string agent, DateTimeOffset now) =>
-        Fleet is not null && Agent(agent) is { } entry
-            ? AgentStatus.Of(entry, Fleet, ShowsCurrent(now), Thinks(agent, now))
-            : new AgentStatus(AgentState.Unknown);
+    public AgentStatus StatusOf(string agent, DateTimeOffset now)
+    {
+        if (Fleet is not { } fleet || Agent(agent) is not { } entry) return new AgentStatus(AgentState.Unknown);
+        var summary = ScreenDB?.SidebarAgent(this, agent);
+        if (summary is not null) fleet = fleet with { Tasks = summary.StatusHeads };
+        return AgentStatus.Of(entry, fleet, ShowsCurrent(now), Thinks(agent, now));
+    }
 
     /// <summary>The ids of the files of a composer that the hub holds, in the order he picked them.</summary>
     public IReadOnlyList<long> ReadyFiles(string composer) =>
@@ -745,9 +837,16 @@ public sealed record StoreChange
             Differ(before.Fleet?.Agents ?? [], after.Fleet?.Agents ?? [], a => a.Name, agents);
             Differ((before.Fleet?.Needs ?? []).Concat(before.Fleet?.AnsweredNeeds ?? []).ToList(),
                    (after.Fleet?.Needs ?? []).Concat(after.Fleet?.AnsweredNeeds ?? []).ToList(), n => n.Id, needs);
-            var oldTasks = before.AllTasks();
-            var newTasks = after.AllTasks();
-            Differ(oldTasks, newTasks, t => t.Id, tasks);
+            IReadOnlyList<MobileTaskHead> oldTasks = [], newTasks = [];
+            bool exactPacket = after.Fleet?.TaskChanges is { } packet && packet.Previous.TryGetTarget(out var basis)
+                && ReferenceEquals(basis, before.Fleet) && ReferenceEquals(before.Ended, after.Ended);
+            if (exactPacket) tasks.UnionWith(after.Fleet!.TaskChanges!.Value.Tasks);
+            else
+            {
+                oldTasks = before.AllTasks();
+                newTasks = after.AllTasks();
+                Differ(oldTasks, newTasks, t => t.Id, tasks);
+            }
             if (!(before.Fleet?.Holds ?? []).SequenceEqual(after.Fleet?.Holds ?? []) ||
                 !(before.Fleet?.Outcomes ?? []).SequenceEqual(after.Fleet?.Outcomes ?? []))
                 foreach (var t in (before.Fleet?.Holds ?? []).Concat(after.Fleet?.Holds ?? []).Select(h => h.Task)
@@ -755,7 +854,10 @@ public sealed record StoreChange
                     tasks.Add(t);
             foreach (var id in tasks)
             {
-                if (newTasks.Concat(oldTasks).FirstOrDefault(t => t.Id == id)?.Owner is { } owner) agents.Add(owner);
+                var head = exactPacket ? (after.Fleet?.Tasks.FirstOrDefault(t => t.Id == id) ??
+                    after.Fleet?.Recent.FirstOrDefault(t => t.Id == id) ?? before.Fleet?.Tasks.FirstOrDefault(t => t.Id == id))
+                    : newTasks.Concat(oldTasks).FirstOrDefault(t => t.Id == id);
+                if (head is not null) agents.Add(head.Owner);
             }
             foreach (var need in needs)
             {
@@ -867,7 +969,7 @@ internal sealed class StoreView
     public required ConnectionLine? Line { get; init; }
     public required string? ChatAgent { get; init; }
     public required ChatModel? Chat { get; init; }
-    public required NeedsModel Needs { get; init; }
+    public required NeedsModel? Needs { get; init; }
     public required IReadOnlyDictionary<long, RequestStep?> Steps { get; init; }
     public required IReadOnlyList<TaskBoardModel> Boards { get; init; }
     public required long? TaskId { get; init; }
@@ -878,16 +980,21 @@ internal sealed class StoreView
     public static StoreView Of(StoreState s, DateTimeOffset now, ScreenContext context)
     {
         var steps = new Dictionary<long, RequestStep?>();
-        foreach (var need in s.Fleet?.Needs ?? []) steps[need.Id] = Screens.Needs(s, need.Id, null, now, context).AtHand;
+        bool focused = s.ScreenDB is not null;
+        var screen = s.Screen ?? Screens.FirstPage(s).Kind;
+        if (!focused)
+            foreach (var need in s.Fleet?.Needs ?? []) steps[need.Id] = Screens.Needs(s, need.Id, null, now, context).AtHand;
         return new StoreView
         {
             Pane = Screens.Pane(s, Page.Tasks, now, context),
             Line = Screens.Line(s, now),
             ChatAgent = s.OpenChat,
             Chat = s.OpenChat is { } agent ? Screens.Chat(s, agent, now, context) : null,
-            Needs = Screens.Needs(s, null, null, now, context),
+            Needs = !focused || screen == PageKind.Needs
+                ? Screens.Needs(s, s.SelectedNeed, null, now, context, focused ? s.LaneLimit : int.MaxValue) : null,
             Steps = steps,
-            Boards = Enum.GetValues<ActivityPeriod>().Select(p => Screens.Board(s, p, null, now, context)).ToList(),
+            Boards = !focused ? Enum.GetValues<ActivityPeriod>().Select(p => Screens.Board(s, p, null, now, context)).ToList()
+                : screen == PageKind.Tasks ? [Screens.Board(s, s.BoardPeriod, s.BoardAgent, now, context, s.LaneLimit, s.EndedOpen)] : [],
             TaskId = s.OpenTask,
             Task = s.OpenTask is { } task ? Screens.Task(s, task, now, context) : null,
             Settings = Screens.Settings(s, "", now, context),

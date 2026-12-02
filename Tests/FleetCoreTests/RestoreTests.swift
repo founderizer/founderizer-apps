@@ -99,6 +99,23 @@ private func manifest(_ fields: [String: Any]) throws -> FleetManifest {
     }
 }
 
+/// Artifacts stage 1 (H4 release 1): the Mac app accepts `pages/PG-<id>/<file>` members before backups start writing
+/// them, while still refusing malformed paths under `pages/`.
+@Test func takesACopyThatCarriesArtifactFiles() throws {
+    let sha = String(repeating: "c", count: 64)
+    let valid: [String: Any] = ["fleet.sqlite3": ["bytes": 4096, "sha256": String(repeating: "a", count: 64)],
+                                "pages/PG-12/index.html": ["bytes": 128, "sha256": sha],
+                                "pages/PG-12/sub/app.js": ["bytes": 64, "sha256": sha]]
+    #expect(FleetManifest.pagesMember == "pages/")
+    #expect(throws: Never.self) { try manifest(["files": valid]).check() }
+    for bad in ["pages/other/index.html", "pages/PG-12/../evil.html", "pages/PG-12/.hidden.html", "pages/PG-12/"] {
+        #expect(throws: RestoreError.notACopy) {
+            try manifest(["files": ["fleet.sqlite3": ["bytes": 4096, "sha256": sha],
+                                    bad: ["bytes": 1, "sha256": sha]]]).check()
+        }
+    }
+}
+
 /// The hub that made the copy runs SQLite's own check every six hours, and the copy carries what it last said.
 @Test func saysWhenTheHubItselfDoubtedTheRecords() throws {
     #expect(try manifest(["integrity": "ok"]).recordsSound == true)

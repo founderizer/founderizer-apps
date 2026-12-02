@@ -160,3 +160,36 @@ public sealed class CardHeights
     /// <summary>The card <paramref name="id"/> starts again: its view left the thread's views, or holds another card.</summary>
     public void Forget(long id) => cards.Remove(id);
 }
+
+/// <summary>**A card that a press makes taller keeps the thread's top** (the owner, 1 December 2026: "ALL cards need to be
+/// super responsive and smooth"; FleetCore's TopKeep, the Mac's chat, which keeps its top on a size change). A thread
+/// that follows its end goes there after a layout that leaves it short of it, and after each model, so Show all or the
+/// field of Needs clarification opened at its end moved the card and every row over it up by all that it opened, under
+/// his pointer. **From the press on, the thread keeps its top** (<see cref="Keeps"/>): the card grows toward the
+/// composer, and nothing over it moves. **The thread's following stays as it was for the rest**: a smaller room for its
+/// rows (the composer grew, the window) and a model that moves it to its newest row bring it to its end, and end the
+/// keep; so do his own scroll, "Latest", the thread's opening and a view that comes to its true end.</summary>
+public sealed class TopKeep
+{
+    /// <summary>The thread keeps its top now: no layout or model that only changed the rows' heights takes it to its
+    /// end.</summary>
+    public bool Keeps { get; private set; }
+
+    /// <summary>A press inside a card makes it taller now: Show all, the field of Needs clarification.</summary>
+    public void Grows() => Keeps = true;
+
+    /// <summary>The thread would go to its end now, while it follows it: <paramref name="ends"/> when its own rule takes it
+    /// there (a smaller room for its rows; a model that moves it to its newest row, or opens it), which ends the keep;
+    /// else for rows that changed their heights, only while nothing keeps its top. True when it goes there. A kept growth
+    /// stays under the view for every later change of the rows' heights (a line under a card, a time that shows under
+    /// a message), as on the Mac: one that followed it moved the opened card up a moment later, at a change that he did
+    /// not make.</summary>
+    public bool Follows(bool ends)
+    {
+        if (ends) Keeps = false;
+        return !Keeps;
+    }
+
+    /// <summary>He took the view in hand, or it stands at its true end: the keep ends.</summary>
+    public void End() => Keeps = false;
+}

@@ -87,6 +87,14 @@ enum GrantSigning {
     /// `LinkTools.answerDesk`), which have their own.
     struct NotSigned: Error {}
 
+    typealias Signed = (statement: String, signature: String)
+    typealias Sign = @MainActor (String, (any OwnerKey) throws -> Signed) throws -> Signed
+
+    static func withOwnerKey(fleet: String, make: (any OwnerKey) throws -> Signed) throws -> Signed {
+        guard let key = OwnerKeychain.key(fleet: fleet) else { throw NotSigned() }
+        return try make(key)
+    }
+
     /// **One statement of one agent's grant of one secret, made, signed with the owner key of this Mac and sent**,
     /// for the link tool `grant_secret` (`LinkTools.grantDesk`): `grant` for the machine that the caller gives,
     /// `ungrant` for nil, under the fleet id that the caller gives. It does not look at the store's features and
@@ -98,11 +106,12 @@ enum GrantSigning {
     /// anything is sent. Every other error is the send's own (`VaultClient.grant`), after which the outcome can
     /// be unknown.
     static func send(grantOn machine: String?, login: String, agent: String, fleet: String, client: String, hub: URL,
-                     database: String) async throws {
+                     database: String, sign: Sign = withOwnerKey) async throws {
         let made: (statement: String, signature: String)
         do {
-            guard let key = OwnerKeychain.key(fleet: fleet) else { throw NotSigned() }
-            made = try signed(grantOn: machine, login: login, agent: agent, fleet: fleet, key: key)
+            made = try sign(fleet) { key in
+                try signed(grantOn: machine, login: login, agent: agent, fleet: fleet, key: key)
+            }
         } catch {
             throw NotSigned()
         }
@@ -119,11 +128,12 @@ enum GrantSigning {
     /// read, or it made no signature), before anything is sent; and every other error, the send's own
     /// (`VaultClient.grant`), after which the outcome can be unknown.
     static func send(pool inPool: Bool, login: String, fleet: String, client: String, hub: URL,
-                     database: String) async throws {
+                     database: String, sign: Sign = withOwnerKey) async throws {
         let made: (statement: String, signature: String)
         do {
-            guard let key = OwnerKeychain.key(fleet: fleet) else { throw NotSigned() }
-            made = try signed(pool: inPool, login: login, fleet: fleet, key: key)
+            made = try sign(fleet) { key in
+                try signed(pool: inPool, login: login, fleet: fleet, key: key)
+            }
         } catch {
             throw NotSigned()
         }
@@ -168,6 +178,26 @@ enum GrantSigning {
                                           statement: made.statement, signature: made.signature)
     }
 
+    /// Authorize the default for just the values this action put into the vault. Its status can still
+    /// predate the intake, so read the current catalog standing. The vault also checks the actual value
+    /// and preserves every signed unpool when it receives a default pool statement.
+    static func afterIntake(_ logins: Set<String>, store: FleetStore, hub: URL, database: String) async {
+        guard !logins.isEmpty, store.hub == hub, store.state?.db == database,
+              store.state?.ui_features?.contains("pool_default") == true,
+              let resources = try? await ResourcesClient().read(hub: hub, database: database) else { return }
+        let due = resources.resources.filter {
+            $0.kind == "secret" && $0.standing != .ownerOnly && logins.contains($0.what)
+        }.map { VaultPoolDue(login: $0.what, in: true) }
+        _ = await pools(due, store: store, hub: hub, database: database)
+    }
+
+    /// The vault must receive an owner's signed unpool for each catalog entry that the owner removed.
+    static func afterRemoval(_ logins: [String], store: FleetStore, hub: URL, database: String) async {
+        guard store.state?.ui_features?.contains("pool_default") == true else { return }
+        let due = logins.map { VaultPoolDue(login: $0, in: false) }
+        _ = await pools(due, store: store, hub: hub, database: database)
+    }
+
     /// **The pool statements that the hub's default owes the central vault, signed and sent under the hood** (owner
     /// feature `pool_default`, owner API 1.328: GET /ui/vault's `standing.due`). The hub lets the fleet manager give each
     /// secret that the fleet holds, and the vault seals a secret to a server only with the owner's signed grant or pool
@@ -177,12 +207,12 @@ enum GrantSigning {
     /// (`checkClock`). A `default_pool` never ends the owner's own `unpool` (`OwnerStatement.defaultPool`).
     /// The number sent: a stop ends the batch, and the next round reads the hub's list again.
     static func pools(_ due: [VaultPoolDue], store: FleetStore, hub: URL, database: String) async -> Int {
-        guard offered(store), !due.isEmpty else { return 0 }
+        guard store.hub == hub, store.state?.db == database, offered(store), !due.isEmpty else { return 0 }
         let clockGood = (try? checkClock(store)) != nil
         let owed = due.filter { !$0.in || clockGood }
-        guard !owed.isEmpty, let fleet = try? await VaultClient().reading(hub: hub, database: database)?.fleetID else {
-            return 0
-        }
+        guard !owed.isEmpty, let reading = try? await VaultClient().reading(hub: hub, database: database),
+              let fleet = reading.fleetID, reading.trusted(pin: CentralVaultPins.recipient(hub: hub, fleet: fleet)) != nil,
+              store.hub == hub, store.state?.db == database else { return 0 }
         let made = await Task.detached { () -> [(statement: String, signature: String)] in
             guard let key = OwnerKeychain.key(fleet: fleet) else { return [] }
             var made: [(statement: String, signature: String)] = []

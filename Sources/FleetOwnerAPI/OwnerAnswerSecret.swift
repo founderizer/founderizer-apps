@@ -51,53 +51,7 @@ public enum AnswerSecret {
     /// The largest id of a Needs-you item that the tool takes, as `decline_secret_request` takes it.
     static let needMost = 2_147_483_647
 
-    public static let tool = OwnerTable.Tool(
-        name: name, description: """
-            Needs you: Answers one request of an agent for a secret with a secret that the fleet's list has \
-            already, as Answer \
-            with it does in the Founderizer app's form of that request on Needs you. First the app gives the secret \
-            to each agent of give with the owner's signature, as grant_secret does. Then the hub answers the \
-            request: the agent that asked gets the hub's own words, which name the secret, its reference and who \
-            holds it, and never its value. need: the id of the Needs-you item, a whole number, as fleet_overview \
-            gives it under needs_you; the item's kind is secret, and its secret says what it asks for. login: the \
-            secret's reference as fleet_read(page="team") gives it under logins: bws:// and a UUID in lower case, \
-            with no secret: before it. The secret must fit the request: an API key of the variable name that the \
-            request names, or a login of the request's site. For a new value, save it first with save_secret and \
-            answer with the reference of that save. give: an object that must be given, of at most 12 agents: \
-            each key an agent's name, as fleet_read(page="team") gives it, and each value use or read. {} answers \
-            the request and gives the secret to no agent. The agent that asked gets the secret only when give names \
-            it or when it holds the secret already; the answer closes the request either way. use lets an agent use \
-            the secret and never see it. read is only for an API key: it puts the key's value into that agent's \
-            sessions as a variable, so give read only when the owner asked for it. Each agent must be a worker or a \
-            lead. The request's own give is a proposal and no decision: answer only with the secret and the agents \
-            that the owner named. The gives go one after the other in the order of the agents' names, and the first \
-            one that fails stops the call: the gives before it stand, and the call does not answer the request. \
-            A request for the door (its secret has door, or its give has the key door) is answered in the same \
-            way, and its give must name door with use: the app gives the secret to the door with the owner's \
-            signature, as the app's own form of that request does. A request whose secret has door asks for a key \
-            that the door alone holds: its give is {"door": "use"} and no agent, and the hub then keeps the secret as \
-            that key of the door. give names door only for a request for the door. A request \
-            that has its answer takes no other one. A no is decline_secret_request. Only the Mac that set up \
-            Founderizer Vault holds the owner's key and can sign a give; with give {} the app signs nothing. It \
-            answers need, login, answered true, given (for each agent: agent, level, server, changed, vault when \
-            the hub says it, and note; the door has no server) and note. One call of this tool or of grant_secret \
-            writes at a time: a call that comes while another one is at its writes is refused. No answer has a \
-            secret's value.
-            """,
-        inputSchema: .object([
-            "type": .string("object"),
-            "properties": .object([
-                "need": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(Int64(needMost))]),
-                "login": .object(["type": .string("string")]),
-                "give": .object(["type": .string("object"), "maxProperties": .int(Int64(giveMost)),
-                                 "additionalProperties": .object(["type": .string("string"),
-                                                                  "enum": .array([.string("use"), .string("read")])])]),
-            ]),
-            "required": .array([.string("need"), .string("login"), .string("give")]),
-            "additionalProperties": .bool(false),
-        ]),
-        annotations: .object(["readOnlyHint": .bool(false)]), kind: .swift, route: "", fields: [], what: name,
-        revisionPage: nil, requestIDFromArguments: false, feature: nil)
+    public static let tool = OwnerTable.programTool(name)
 
     // ------------------------------------------------------------ the fixed sentences
 

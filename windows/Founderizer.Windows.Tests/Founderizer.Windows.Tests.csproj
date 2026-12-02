@@ -24,11 +24,15 @@
     <ProjectReference Include="../Founderizer.Core/Founderizer.Core.csproj" />
     <ProjectReference Include="../Founderizer.Setup/Founderizer.Setup.csproj" />
     <ProjectReference Include="../Founderizer.Install/Founderizer.Install.csproj" />
+    <!-- The key card's forms (PC piece U5d): the sample fleet gives forms of the library's vault core. -->
+    <ProjectReference Include="../Founderizer.Owner/Founderizer.Owner.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../Founderizer.Windows/Fleet/IFleetSource.cs" Link="Linked/IFleetSource.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/SampleSource.cs" Link="Linked/SampleSource.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/SampleStates.cs" Link="Linked/SampleStates.cs" />
+    <Compile Include="../Founderizer.Windows/Fleet/SampleKeyForms.cs" Link="Linked/SampleKeyForms.cs" />
+    <Compile Include="../Founderizer.Windows/Fleet/KeyForms.cs" Link="Linked/KeyForms.cs" />
     <Compile Include="../Founderizer.Windows/Proofs.cs" Link="Linked/Proofs.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/WindowsParts.cs" Link="Linked/WindowsParts.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/TailscaleSetup.cs" Link="Linked/TailscaleSetup.cs" />
@@ -47,6 +51,11 @@
     <Compile Include="../Founderizer.Windows/Update/ReleaseChannel.cs" Link="Linked/ReleaseChannel.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/TpmOwnerKey.cs" Link="Linked/TpmOwnerKey.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/WindowPlace.cs" Link="Linked/WindowPlace.cs" />
+    <Compile Include="../Founderizer.Windows/Fleet/RootRounds.cs" Link="Linked/RootRounds.cs" />
+    <!-- StoreSource needs WinUI's build: RootRoundsTests reads its source for the rounds' region and its two call lines. -->
+    <None Include="../Founderizer.Windows/Fleet/StoreSource.cs" Link="source/StoreSource.cs" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Start again's forget of the kept connections runs off the window's thread: RootRoundsTests reads its source. -->
+    <None Include="../Founderizer.Setup/FirstRun/SetupStore.cs" Link="source/SetupStore.cs" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../Founderizer.Windows/Fleet/ExitSafeContext.cs" Link="Linked/ExitSafeContext.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/QueueGuard.cs" Link="Linked/QueueGuard.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/DisposeEnd.cs" Link="Linked/DisposeEnd.cs" />

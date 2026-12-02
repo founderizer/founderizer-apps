@@ -6,8 +6,10 @@ launchd that are stand-ins: curl serves the fixtures, codesign answers as told, 
 Run: python3 -m unittest Vault/test_update.py
 """
 import base64
+import datetime
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -846,6 +849,110 @@ class Install(unittest.TestCase):
         build = (HERE / "build.py").read_text()
         for name in ("update.zsh", "install.py", "starter.zsh"):
             self.assertIn(f'shutil.copy2(ROOT / "Vault/{name}", app / "Contents/Resources/{name}")', build)
+
+
+class UnsignedBuild(unittest.TestCase):
+    """build.py --unsigned is the vault that the build Mac's user builder sends to the release server, which puts the
+    profile in and signs it (macbuild/README.md): the signed build's bundle, file for file, with no profile and no
+    signature, and it asks for no identity and reads no profile. A file that only the signed path copies would leave
+    the server a vault that fails on customers' Macs; a codesign or a profile in it, a vault that the server refuses.
+    build.py runs as a module of this test, in a folder of its own: swift, codesign and security write down what they
+    were asked, and the pinned age archive is one of this test."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        spec = importlib.util.spec_from_file_location("vault_build", HERE / "build.py")
+        self.build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.build)
+        (self.tmp / "Vault").mkdir()
+        for name in ("Info.plist", "Entitlements.plist", "update.zsh", "install.py", "starter.zsh"):
+            shutil.copy2(HERE / name, self.tmp / "Vault" / name)
+        (self.tmp / ".build/release").mkdir(parents=True)
+        (self.tmp / ".build/release/FleetVault").write_bytes(b"the vault's program")
+        age = self.tmp / "age.tar.gz"
+        with tarfile.open(age, "w:gz") as archive:
+            for name in ("age", "age-keygen", "LICENSE"):
+                body = f"age's {name}".encode()
+                info = tarfile.TarInfo(f"age/{name}")
+                info.size = len(body)
+                archive.addfile(info, io.BytesIO(body))
+        self.ran = []
+        profile = self.tmp / "vault.provisionprofile"
+        profile.write_bytes(b"a profile")
+        metadata = plistlib.dumps({"Platform": ["OSX"], "ExpirationDate": datetime.datetime(2999, 1, 1),
+                                   "Entitlements": {"com.apple.application-identifier": GROUP,
+                                                    "com.apple.developer.team-identifier": "6EBZ756H9Q",
+                                                    "keychain-access-groups": [GROUP]}})
+
+        def security(args, **_):
+            self.ran.append(list(args))
+            return subprocess.CompletedProcess(args, 0, metadata, b"")
+        for name, value in (("ROOT", self.tmp), ("CACHE", self.tmp / "build/vault-dependencies"),
+                            ("AGE_SHA", {"arm64": hashlib.sha256(age.read_bytes()).hexdigest(),
+                                         "amd64": hashlib.sha256(age.read_bytes()).hexdigest()}),
+                            ("run", lambda *args, cwd=None: self.ran.append(list(args))),
+                            ("fetch", lambda url, digest: age.read_bytes()
+                             if hashlib.sha256(age.read_bytes()).hexdigest() == digest else None)):
+            patcher = mock.patch.object(self.build, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for patcher in (mock.patch.object(self.build.platform, "system", return_value="Darwin"),
+                        mock.patch.object(self.build.subprocess, "run", side_effect=security),
+                        mock.patch.dict(os.environ, {"FLEET_VAULT_PROFILE": str(profile)})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.app = self.tmp / "build/Fleet Vault.app"
+
+    def files(self):
+        return sorted(str(path.relative_to(self.app)) for path in self.app.rglob("*") if path.is_file())
+
+    def test_the_unsigned_vault_is_the_signed_bundle_with_no_profile_and_no_signature(self):
+        with mock.patch.object(self.build, "SIGNER", "an identity of this test"):
+            self.build.main([])
+        signed, signing = self.files(), [one[0] for one in self.ran]
+        self.assertEqual(signing.count("codesign"), 4)              # the signed path as it was: age, age-keygen, the app
+        self.assertIn("Contents/embedded.provisionprofile", signed)
+        self.ran.clear()
+        with mock.patch.object(self.build, "SIGNER", ""), mock.patch.dict(os.environ, {"FLEET_VAULT_PROFILE": ""}):
+            self.build.main(["--unsigned"])
+        self.assertEqual(self.ran, [["swift", "build", "-c", "release", "--product", "FleetVault"]])
+        self.assertEqual(self.files(), [name for name in signed if name != "Contents/embedded.provisionprofile"])
+        self.assertEqual((self.app / "Contents/Helpers/age").read_bytes(), b"age's age")
+        with self.assertRaises(SystemExit):
+            self.build.main(["--unsigned", "--sign"])               # no other word: a typo never signs or skips
+
+    def test_on_a_python_with_no_tar_filter_the_age_archive_gives_its_files_and_folders_alone(self):
+        """Apple's Python 3.9, which the build Mac's builder runs release.sh with, has no data filter: build.py
+        extracts the same files there, and refuses an archive that holds a link."""
+        with mock.patch.object(self.build, "FILTERED", False):
+            self.build.main(["--unsigned"])
+        self.assertEqual((self.app / "Contents/Helpers/age").read_bytes(), b"age's age")
+        linked = io.BytesIO()
+        with tarfile.open(fileobj=linked, mode="w:gz") as archive:
+            info = tarfile.TarInfo("age/age")
+            info.type, info.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            archive.addfile(info)
+        with tarfile.open(fileobj=io.BytesIO(linked.getvalue())) as archive, \
+                mock.patch.object(self.build, "FILTERED", False), self.assertRaises(SystemExit):
+            self.build.extract(archive, self.tmp / "out")
+        self.assertFalse((self.tmp / "out").exists())
+        for mode, kept in ((0o4755, None), (0o777, 0o755)):         # an id refused, others' write taken away
+            archive_bytes = io.BytesIO()
+            with tarfile.open(fileobj=archive_bytes, mode="w:gz") as archive:
+                info = tarfile.TarInfo("age/age")
+                info.size, info.mode = 3, mode
+                archive.addfile(info, io.BytesIO(b"age"))
+            out = self.tmp / f"out-{mode:o}"
+            with tarfile.open(fileobj=io.BytesIO(archive_bytes.getvalue())) as archive, \
+                    mock.patch.object(self.build, "FILTERED", False):
+                if kept is None:
+                    with self.assertRaises(SystemExit):
+                        self.build.extract(archive, out)
+                    self.assertFalse(out.exists())
+                else:
+                    self.build.extract(archive, out)
+                    self.assertEqual((out / "age/age").stat().st_mode & 0o7777, kept)
 
 
 if __name__ == "__main__":

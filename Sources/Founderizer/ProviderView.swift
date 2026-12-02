@@ -121,8 +121,14 @@ struct ProviderView: View {
     private var provider: ProviderState { ProviderState(configured: runtime, machine: machine, at: time) }
     /// A refused switch of this agent that the outbox keeps.
     private var refusal: String? {
-        guard let pending = store.pending, case .agentRuntime(let name, _, _)? = pending.command, name == agent else { return nil }
-        return pending.refusalLine
+        mine?.refusalLine
+    }
+    /// This agent's switch in the Outbox, in whatever lane and wherever another request waits (R23).
+    private var mine: PendingRequest? {
+        store.outboxRequests.first { request in
+            guard case .agentRuntime(let name, _, _)? = request.command else { return false }
+            return name == agent
+        }
     }
     /// Why the store cannot send now, when nothing else says it. **A request on its way is not a reason** (fix round
     /// 2, item 99): a save of the same card said "A saved request is waiting." here in orange while it went, and the
@@ -133,7 +139,7 @@ struct ProviderView: View {
         if !matches { return String(l10n: "The connection changed. Open this tab again.") }
         if !store.isFresh { return String(l10n: "No current hub status.") }
         if let refusal { return refusal }
-        if let pending = store.pending, !store.sending, case .agentRuntime(let name, _, _)? = pending.command, name == agent {
+        if let mine, !store.isSending(in: mine.scope) {
             return String(l10n: "A saved request is waiting.")
         }
         return nil
@@ -421,23 +427,27 @@ struct ProviderView: View {
         guard let base = teamHash, matches else { return }
         busy = true; defer { busy = false }
         writeError = nil
-        // Another save on its way goes first, as the store sends one request at a time.
-        guard await store.writable() else { return }
-        if await store.command(.agentRuntime(agent: agent, sha256: base, runtime: runtime)) {
-            if let receipt = store.lastControlReceipt, let result = receipt.sha256, receipt.changed?.settingChanges?.isEmpty == false {
+        // Another save of its lane goes first, in the lane's order (R23).
+        let command = OwnerCommand.agentRuntime(agent: agent, sha256: base, runtime: runtime)
+        guard await store.writable(in: command.outboxScope) else { return }
+        // the receipt of this switch, never another command's that went meanwhile
+        let sent = await store.commandWithReceipt(command, turnTaken: true)
+        if sent.confirmed {
+            if let receipt = sent.receipt, let result = receipt.sha256, receipt.changed?.settingChanges?.isEmpty == false {
                 asked = runtime
                 onSwitched?(base, result)
             }
             await store.refresh()
         } else {
-            writeError = refusal ?? store.sendError ?? String(l10n: "The switch was not confirmed.")
+            // (this agent's own switch, never another lane's words: R23)
+            writeError = refusal ?? String(l10n: "The switch was not confirmed.")
         }
         await refresh()
     }
 
     /// A refused switch of this agent stays in the outbox only while this view shows it.
     private func discardRefused() {
-        guard refusal != nil else { return }
-        store.discardRefused()
+        guard let mine, mine.refusal != nil else { return }
+        store.discard(mine)
     }
 }

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 import Synchronization
@@ -209,29 +210,173 @@ public struct EnclaveOwnerKey: OwnerKey {
     }
 }
 
-/// **One generic password of this app for each fleet**, readable while this Mac is unlocked, on this Mac only, and
-/// never in iCloud: the app has no keychain access group, so the item stays in this Mac's login keychain. It is how
-/// the owner key and the recovery code are kept, and nothing else of the central vault is.
+/// The four Keychain calls of `FleetKeychainItem`, so unit tests verify query attributes, atomic migration from the
+/// legacy file-based keychain, rollback on write failure, concurrency serialization and `-34018` fallback without
+/// touching a Mac's real Keychain.
+protocol FleetKeychainBackend: Sendable {
+    /// Advisory lock file serializing migrations and writes across processes on macOS (`nil` on iOS, where every item
+    /// already lives in the data-protection keychain).
+    var lockFile: URL? { get }
+    /// Crash-atomic ledger file beside `lockFile` recording hashed `(service, account)` coordinates that have moved to
+    /// the Data Protection Keychain on this Mac.
+    var ledgerFile: URL? { get }
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?)
+    func add(_ attributes: [String: Any]) -> OSStatus
+    func update(_ query: [String: Any], _ attributesToUpdate: [String: Any]) -> OSStatus
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+extension FleetKeychainBackend {
+    var ledgerFile: URL? {
+        lockFile?.deletingLastPathComponent().appendingPathComponent("keychain-move.ledger", isDirectory: false)
+    }
+}
+
+struct SystemFleetKeychain: FleetKeychainBackend {
+    var lockFile: URL? {
+        #if os(macOS)
+        AppFolders.app
+            .appendingPathComponent("keychain-move.lock", isDirectory: false)
+        #else
+        nil
+        #endif
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?) {
+        var value: CFTypeRef?
+        let asksData = (query[kSecReturnData as String] as? Bool) == true
+        let status = asksData
+            ? SecItemCopyMatching(query as CFDictionary, &value)
+            : SecItemCopyMatching(query as CFDictionary, nil)
+        return (status, value as? Data)
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    func update(_ query: [String: Any], _ attributesToUpdate: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// **One generic password of this app for each fleet**, kept in macOS's Data Protection Keychain when the app carries
+/// its Data Protection Keychain entitlement (`dataProtectionEntitled`: `kSecUseDataProtectionKeychain: true`,
+/// `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `kSecAttrSynchronizable: false`), where hardware key wrapping
+/// enforces `ThisDeviceOnly` so the item never travels in Time Machine backups, Migration Assistant or iCloud.
 ///
-/// **Only the app as its Developer ID signed it touches the item.** The keychain trusts the signature of the app that
-/// wrote it, and a copy signed ad hoc (`run.sh`, a test, a screenshot) has a new signature at each build, so macOS
-/// stops the owner for his login password at every copy that reads it, and "Always Allow" holds for that one copy
-/// only. So a copy holds, reads and keeps nothing here, and asks him nothing.
+/// **One-way atomic migration from `login.keychain-db`, and fix-forward once provisioned.** Earlier builds (and builds
+/// without an embedded provisioning profile) write to the file-based login keychain (`login.keychain-db`). When running
+/// with Data Protection Keychain available (`prefersDataProtection == true`) and Data Protection lookup answers
+/// `errSecItemNotFound` on macOS, `FleetKeychainItem` serializes under a process lock and advisory `flock` on
+/// `keychain-move.lock`, reads the legacy entry, adds it to the Data Protection Keychain, verifies byte-for-byte
+/// readback, atomically writes the coordinate digest to `keychain-move.ledger` (`O_EXCL` temp file + `fsync` +
+/// `rename`), and deletes the legacy `login.keychain-db` item only after `keychain-move.ledger` succeeds. Once any
+/// release is provisioned and migrates items on a Mac, later releases must stay provisioned (fix-forward only): an
+/// unprovisioned binary (`!prefersDataProtection` or `-34018` `errSecMissingEntitlement`) consults
+/// `keychain-move.ledger` and fails closed (`.notNow`) for moved items rather than reporting `.none` and minting a
+/// split-brain key, while cleanly using `login.keychain-db` before any item has moved on that Mac.
+///
+/// **Only the app as its Developer ID signed it touches the system keychain.** A copy signed ad hoc (`run.sh`, a test,
+/// a screenshot) holds, reads and keeps nothing in the real keychain, and asks the owner nothing.
 public struct FleetKeychainItem: Sendable {
+    /// Mac-wide Tailscale OAuth credential item (`NetworkCredentialStore` in `Founderizer`).
+    public static let privateNetwork = FleetKeychainItem(service: "com.founderizer.app.private-network",
+                                                         label: "your private network")
+    public static let privateNetworkAccount = "tailscale-oauth-client"
+
     public let service: String
     /// What the item is, in the owner's words, for the keychain's own list and for a refusal.
     public let label: String
+    let signed: Bool
+    let prefersDataProtection: Bool
+    let hasLegacyKeychain: Bool
+    let lockWaitNanoseconds: UInt64
+    let backend: any FleetKeychainBackend
+    private let state = MigrationState()
 
-    /// Whether this process is signed with a Developer ID, as every build that `release.sh` makes is. Read once.
+    private final class MigrationState: Sendable {
+        let swept = Mutex<Set<String>>([])
+        func isSwept(_ fleet: String) -> Bool { swept.withLock { $0.contains(fleet) } }
+        func markSwept(_ fleet: String) { swept.withLock { _ = $0.insert(fleet) } }
+        func unmarkSwept(_ fleet: String) { swept.withLock { _ = $0.remove(fleet) } }
+    }
+
+    func hasSweptLegacy(_ fleet: String) -> Bool { state.isSwept(fleet) }
+
+    private static let processLock = NSLock()
+    private static let maxLedgerBytes = 1 << 20
+    private static let maxLedgerEntries = 16_384
+
+    public init(service: String, label: String) {
+        self.init(service: service, label: label, signed: !AppFolders.build.isolated && Self.developerIDSigned,
+                  prefersDataProtection: Self.dataProtectionEntitled,
+                  hasLegacyKeychain: Self.hasLegacyFileKeychain,
+                  backend: SystemFleetKeychain())
+    }
+
+    init(service: String, label: String, signed: Bool = true, prefersDataProtection: Bool = true,
+         hasLegacyKeychain: Bool = true, lockWaitNanoseconds: UInt64 = 5_000_000_000,
+         backend: any FleetKeychainBackend) {
+        self.service = service
+        self.label = label
+        self.signed = signed
+        self.prefersDataProtection = prefersDataProtection
+        self.hasLegacyKeychain = hasLegacyKeychain
+        self.lockWaitNanoseconds = lockWaitNanoseconds
+        self.backend = backend
+    }
+
+    /// Whether this platform has a separate legacy file-based keychain (`login.keychain-db`) beside Data Protection.
+    public static var hasLegacyFileKeychain: Bool {
+        #if os(macOS)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Whether this process carries a provisioned application-identifier or keychain-access-groups entitlement that
+    /// macOS `secd` accepts for the Data Protection Keychain (always true on iOS).
+    public static let dataProtectionEntitled: Bool = {
+        #if os(macOS)
+        var me: SecCode?
+        var staticCode: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
+              SecCodeCopyStaticCode(me, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dict = info as? [String: Any],
+              let entitlements = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+        else { return false }
+        return hasDataProtectionEntitlement(entitlements)
+        #else
+        return true
+        #endif
+    }()
+
+    static func hasDataProtectionEntitlement(_ entitlements: [String: Any]) -> Bool {
+        if let appID = entitlements["com.apple.application-identifier"] as? String, !appID.isEmpty { return true }
+        if let appID = entitlements["application-identifier"] as? String, !appID.isEmpty { return true }
+        if let groups = entitlements["keychain-access-groups"] as? [String], groups.contains(where: { !$0.isEmpty }) {
+            return true
+        }
+        return false
+    }
+
+    /// Whether this process is signed with a Developer ID, as every build that `release.sh` makes is. Read once. The
+    /// build's state (`AppFolders.build`) reads the same requirement of the outermost app.
     public static let developerIDSigned: Bool = {
         #if os(macOS)
-        // Apple's mark of a Developer ID application on the leaf, and of the Developer ID authority on its issuer.
-        let developerID = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] "
-            + "and certificate leaf[field.1.2.840.113635.100.6.1.13]"
         var me: SecCode?
         var requirement: SecRequirement?
         guard SecCodeCopySelf([], &me) == errSecSuccess, let me,
-              SecRequirementCreateWithString(developerID as CFString, [], &requirement) == errSecSuccess, let requirement
+              SecRequirementCreateWithString(AppFolders.Build.developerIDRequirement as CFString, [], &requirement)
+                == errSecSuccess, let requirement
         else { return false }
         return SecCodeCheckValidity(me, [], requirement) == errSecSuccess
         #else
@@ -245,41 +390,91 @@ public struct FleetKeychainItem: Sendable {
         public var errorDescription: String? { String(l10n: "This Mac's keychain did not keep the \(label) (\(Int(status))).") }
     }
 
-    private func query(fleet: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: fleet]
+    func query(fleet: String, dataProtection: Bool) -> [String: Any] {
+        var request: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: fleet
+        ]
+        if dataProtection {
+            request[kSecUseDataProtectionKeychain as String] = true
+        }
+        return request
     }
 
-    /// Whether the item is there, without reading it, so that a reading every minute costs no prompt.
+    func writeValues(_ data: Data) -> [String: Any] {
+        [kSecValueData as String: data,
+         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+         kSecAttrSynchronizable as String: false,
+         kSecAttrLabel as String: "Founderizer · \(label)"]
+    }
+
+    /// Whether the item is there, without reading secret data or prompting, and without taking any lock on the caller's
+    /// thread (`@MainActor` safe): only `errSecItemNotFound` (in both stores, with no ledger record) means absent, so a
+    /// locked screen (`errSecInteractionNotAllowed`, `-25308`) stays `true` (`DeviceKey.has`).
     public func isHeld(fleet: String) -> Bool {
-        guard Self.developerIDSigned else { return false }
-        var request = query(fleet: fleet)
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        return SecItemCopyMatching(request as CFDictionary, nil) == errSecSuccess
+        guard signed else { return false }
+        if prefersDataProtection {
+            var dpRequest = query(fleet: fleet, dataProtection: true)
+            dpRequest[kSecMatchLimit as String] = kSecMatchLimitOne
+            dpRequest[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
+            let (status, _) = backend.copyMatching(dpRequest)
+            switch status {
+            case errSecItemNotFound:
+                guard hasLegacyKeychain else { return false }
+                var legacyRequest = query(fleet: fleet, dataProtection: false)
+                legacyRequest[kSecMatchLimit as String] = kSecMatchLimitOne
+                return backend.copyMatching(legacyRequest).0 != errSecItemNotFound
+            case errSecMissingEntitlement:
+                guard hasLegacyKeychain else { return true }
+                var legacyRequest = query(fleet: fleet, dataProtection: false)
+                legacyRequest[kSecMatchLimit as String] = kSecMatchLimitOne
+                if backend.copyMatching(legacyRequest).0 != errSecItemNotFound { return true }
+                return ledgerContainsFast(fleet: fleet)
+            default:
+                return true
+            }
+        }
+        var legacyRequest = query(fleet: fleet, dataProtection: false)
+        legacyRequest[kSecMatchLimit as String] = kSecMatchLimitOne
+        if backend.copyMatching(legacyRequest).0 != errSecItemNotFound { return true }
+        return hasLegacyKeychain ? ledgerContainsFast(fleet: fleet) : false
     }
 
     public func read(fleet: String) -> Data? {
-        guard Self.developerIDSigned else { return nil }
-        var request = query(fleet: fleet)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var value: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &value) == errSecSuccess else { return nil }
-        return value as? Data
+        if case .success(let data) = lookup(fleet: fleet) { return data }
+        return nil
     }
 
     /// **The item's data, or the keychain's status when it gives none**: `errSecItemNotFound` says that the item is not
     /// there; a locked keychain, a refusal, and a build with no Developer ID (`errSecInteractionNotAllowed`, which
-    /// touches nothing) give another status. `read` gives nil for all of them.
+    /// touches nothing) give another status. `read` gives nil for all of them. When Data Protection Keychain is active
+    /// and reports `errSecItemNotFound` on macOS, a legacy `login.keychain-db` item is atomically migrated, verified by
+    /// readback, recorded in `keychain-move.ledger` and deleted from the legacy keychain before returning.
     public func lookup(fleet: String) -> Result<Data, Failure> {
-        guard Self.developerIDSigned else { return .failure(Failure(label: label, status: errSecInteractionNotAllowed)) }
-        var request = query(fleet: fleet)
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var value: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &value)
-        guard status == errSecSuccess else { return .failure(Failure(label: label, status: status)) }
-        guard let data = value as? Data else { return .failure(Failure(label: label, status: errSecDecode)) }
-        return .success(data)
+        guard signed else { return .failure(Failure(label: label, status: errSecInteractionNotAllowed)) }
+        guard prefersDataProtection else {
+            return hasLegacyKeychain
+                ? lookupLegacyAfterMissingEntitlement(fleet: fleet)
+                : lookupRaw(fleet: fleet, dataProtection: false)
+        }
+        var dpQuery = query(fleet: fleet, dataProtection: true)
+        dpQuery[kSecReturnData as String] = true
+        dpQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        let (dpStatus, dpValue) = backend.copyMatching(dpQuery)
+        switch dpStatus {
+        case errSecSuccess:
+            guard let data = dpValue else { return .failure(Failure(label: label, status: errSecDecode)) }
+            sweepLegacyIfNeeded(fleet: fleet)
+            return .success(data)
+        case errSecItemNotFound:
+            guard hasLegacyKeychain else { return .failure(Failure(label: label, status: errSecItemNotFound)) }
+            return migrateFromLegacy(fleet: fleet, dpQuery: dpQuery)
+        case errSecMissingEntitlement where hasLegacyKeychain:
+            return lookupLegacyAfterMissingEntitlement(fleet: fleet)
+        default:
+            return .failure(Failure(label: label, status: dpStatus))
+        }
     }
 
     /// **A read of the item, told apart** (two Opus readers of the Windows owner key, and the Door area's read, 24
@@ -313,28 +508,411 @@ public struct FleetKeychainItem: Sendable {
         }
     }
 
+    /// Deletes the item from the active keychain (and any legacy copy on macOS), throwing on keychain refusal. An item
+    /// that is already absent (`errSecItemNotFound`) succeeds.
+    public func delete(fleet: String) throws {
+        guard signed else { throw Failure(label: label, status: errSecInteractionNotAllowed) }
+        guard prefersDataProtection else {
+            if hasLegacyKeychain, isRecordedMoved(fleet: fleet) {
+                throw Failure(label: label, status: errSecMissingEntitlement)
+            }
+            let status = backend.delete(query(fleet: fleet, dataProtection: false))
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw Failure(label: label, status: status)
+            }
+            return
+        }
+        switch try withMigrationLock({ () throws -> Void in
+            let dpStatus = backend.delete(query(fleet: fleet, dataProtection: true))
+            if dpStatus == errSecMissingEntitlement, hasLegacyKeychain {
+                if ledgerContainsUnderLock(fleet: fleet) {
+                    throw Failure(label: label, status: errSecMissingEntitlement)
+                }
+                let legacyStatus = backend.delete(query(fleet: fleet, dataProtection: false))
+                guard legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound else {
+                    throw Failure(label: label, status: legacyStatus)
+                }
+                return
+            }
+            guard dpStatus == errSecSuccess || dpStatus == errSecItemNotFound else {
+                throw Failure(label: label, status: dpStatus)
+            }
+            if hasLegacyKeychain {
+                _ = backend.delete(query(fleet: fleet, dataProtection: false))
+                _ = removeLedger(fleet: fleet)
+                state.unmarkSwept(fleet)
+            }
+        }) {
+        case .ran: return
+        case .lockFailed: throw Failure(label: label, status: errSecNotAvailable)
+        }
+    }
+
     /// Takes the item away. One that is not there is no failure.
     public func remove(fleet: String) {
-        guard Self.developerIDSigned else { return }
-        SecItemDelete(query(fleet: fleet) as CFDictionary)
+        try? delete(fleet: fleet)
     }
 
     /// Keeps `data` in place of anything this item held.
     public func keep(_ data: Data, fleet: String) throws {
-        guard Self.developerIDSigned else { throw Failure(label: label, status: errSecInteractionNotAllowed) }
-        let values: [String: Any] = [kSecValueData as String: data,
-                                     kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-                                     kSecAttrSynchronizable as String: false,
-                                     kSecAttrLabel as String: "Founderizer · \(label)"]
-        var add = query(fleet: fleet)
-        add.merge(values) { _, new in new }
-        let status = SecItemAdd(add as CFDictionary, nil)
+        guard signed else { throw Failure(label: label, status: errSecInteractionNotAllowed) }
+        let values = writeValues(data)
+        guard prefersDataProtection else {
+            if hasLegacyKeychain, isRecordedMoved(fleet: fleet) {
+                throw Failure(label: label, status: errSecMissingEntitlement)
+            }
+            try keepRaw(values, fleet: fleet, dataProtection: false)
+            return
+        }
+        switch try withMigrationLock({ () throws -> Void in
+            var addAttrs = query(fleet: fleet, dataProtection: true)
+            addAttrs.merge(values) { _, new in new }
+            let status = backend.add(addAttrs)
+            let addedNew = (status == errSecSuccess)
+            if status == errSecDuplicateItem {
+                let updated = backend.update(query(fleet: fleet, dataProtection: true), values)
+                guard updated == errSecSuccess else { throw Failure(label: label, status: updated) }
+            } else if status == errSecMissingEntitlement, hasLegacyKeychain {
+                if ledgerContainsUnderLock(fleet: fleet) {
+                    throw Failure(label: label, status: errSecMissingEntitlement)
+                }
+                try keepRaw(values, fleet: fleet, dataProtection: false)
+                return
+            } else if status != errSecSuccess {
+                throw Failure(label: label, status: status)
+            }
+            var verifyQuery = query(fleet: fleet, dataProtection: true)
+            verifyQuery[kSecReturnData as String] = true
+            verifyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            let (verifyStatus, verifyValue) = backend.copyMatching(verifyQuery)
+            guard verifyStatus == errSecSuccess, verifyValue == data else {
+                if addedNew {
+                    _ = backend.delete(query(fleet: fleet, dataProtection: true))
+                }
+                let code: OSStatus
+                if verifyStatus == errSecSuccess {
+                    code = errSecDecode
+                } else if verifyStatus == errSecItemNotFound {
+                    code = errSecIO
+                } else {
+                    code = verifyStatus
+                }
+                throw Failure(label: label, status: code)
+            }
+            if hasLegacyKeychain, recordLedger(fleet: fleet) {
+                let deleted = backend.delete(query(fleet: fleet, dataProtection: false))
+                if deleted == errSecSuccess || deleted == errSecItemNotFound {
+                    state.markSwept(fleet)
+                }
+            }
+        }) {
+        case .ran: return
+        case .lockFailed: throw Failure(label: label, status: errSecNotAvailable)
+        }
+    }
+
+    // MARK: - Legacy Keychain Migration & Crash-Atomic Ledger
+
+    private func lookupRaw(fleet: String, dataProtection: Bool) -> Result<Data, Failure> {
+        var request = query(fleet: fleet, dataProtection: dataProtection)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        let (status, value) = backend.copyMatching(request)
+        guard status == errSecSuccess else { return .failure(Failure(label: label, status: status)) }
+        guard let data = value else { return .failure(Failure(label: label, status: errSecDecode)) }
+        return .success(data)
+    }
+
+    private func keepRaw(_ values: [String: Any], fleet: String, dataProtection: Bool) throws {
+        var addAttrs = query(fleet: fleet, dataProtection: dataProtection)
+        addAttrs.merge(values) { _, new in new }
+        let status = backend.add(addAttrs)
         if status == errSecDuplicateItem {
-            let updated = SecItemUpdate(query(fleet: fleet) as CFDictionary, values as CFDictionary)
+            let updated = backend.update(query(fleet: fleet, dataProtection: dataProtection), values)
             guard updated == errSecSuccess else { throw Failure(label: label, status: updated) }
         } else if status != errSecSuccess {
             throw Failure(label: label, status: status)
         }
+    }
+
+    private func sweepLegacyIfNeeded(fleet: String) {
+        guard hasLegacyKeychain, !state.isSwept(fleet) else { return }
+        _ = withMigrationLock {
+            guard !state.isSwept(fleet) else { return }
+            guard recordLedger(fleet: fleet) else { return }
+            let deleted = backend.delete(query(fleet: fleet, dataProtection: false))
+            if deleted == errSecSuccess || deleted == errSecItemNotFound {
+                state.markSwept(fleet)
+            }
+        }
+    }
+
+    private func migrateFromLegacy(fleet: String, dpQuery: [String: Any]) -> Result<Data, Failure> {
+        switch withMigrationLock({ () -> Result<Data, Failure> in
+            let (recheckStatus, recheckValue) = backend.copyMatching(dpQuery)
+            if recheckStatus == errSecSuccess {
+                guard let data = recheckValue else { return .failure(Failure(label: label, status: errSecDecode)) }
+                if recordLedger(fleet: fleet) {
+                    let deleted = backend.delete(query(fleet: fleet, dataProtection: false))
+                    if deleted == errSecSuccess || deleted == errSecItemNotFound { state.markSwept(fleet) }
+                }
+                return .success(data)
+            }
+            guard recheckStatus == errSecItemNotFound else {
+                return .failure(Failure(label: label, status: recheckStatus))
+            }
+            var legacyQuery = query(fleet: fleet, dataProtection: false)
+            legacyQuery[kSecReturnData as String] = true
+            legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+            let (legacyStatus, legacyValue) = backend.copyMatching(legacyQuery)
+            if legacyStatus == errSecItemNotFound {
+                _ = removeLedger(fleet: fleet)
+                return .failure(Failure(label: label, status: errSecItemNotFound))
+            }
+            guard legacyStatus == errSecSuccess else {
+                return .failure(Failure(label: label, status: legacyStatus))
+            }
+            guard let legacyData = legacyValue else {
+                return .failure(Failure(label: label, status: errSecDecode))
+            }
+            var addAttrs = query(fleet: fleet, dataProtection: true)
+            addAttrs.merge(writeValues(legacyData)) { _, new in new }
+            let addStatus = backend.add(addAttrs)
+            if addStatus != errSecSuccess && addStatus != errSecDuplicateItem {
+                return .failure(Failure(label: label, status: addStatus))
+            }
+            let (verifyStatus, verifyValue) = backend.copyMatching(dpQuery)
+            guard verifyStatus == errSecSuccess, verifyValue == legacyData else {
+                if addStatus == errSecSuccess {
+                    _ = backend.delete(query(fleet: fleet, dataProtection: true))
+                }
+                let code: OSStatus
+                if verifyStatus == errSecSuccess {
+                    code = addStatus == errSecDuplicateItem ? errSecDuplicateItem : errSecDecode
+                } else if verifyStatus == errSecItemNotFound {
+                    code = errSecIO
+                } else {
+                    code = verifyStatus
+                }
+                return .failure(Failure(label: label, status: code))
+            }
+            if recordLedger(fleet: fleet) {
+                let deleted = backend.delete(query(fleet: fleet, dataProtection: false))
+                if deleted == errSecSuccess || deleted == errSecItemNotFound {
+                    state.markSwept(fleet)
+                }
+            }
+            return .success(legacyData)
+        }) {
+        case .ran(let result): return result
+        case .lockFailed: return .failure(Failure(label: label, status: errSecNotAvailable))
+        }
+    }
+
+    private func lookupLegacyAfterMissingEntitlement(fleet: String) -> Result<Data, Failure> {
+        let legacy = lookupRaw(fleet: fleet, dataProtection: false)
+        if case .failure(let failure) = legacy, failure.status == errSecItemNotFound, isRecordedMoved(fleet: fleet) {
+            return .failure(Failure(label: label, status: errSecMissingEntitlement))
+        }
+        return legacy
+    }
+
+    /// Non-creating, lock-free `O_RDONLY | O_NOFOLLOW` check for `isHeld` on `@MainActor`: `ENOENT` or unreadable
+    /// answers `false` immediately with zero directory creation, zero `O_CREAT` and zero `flock` wait.
+    private func ledgerContainsFast(fleet: String) -> Bool {
+        guard let ledger = backend.ledgerFile else { return false }
+        guard case .bytes(let data) = KeptFile.read(ledger, atMost: Self.maxLedgerBytes, followsLinks: false),
+              let entries = Self.parseLedgerData(data) else {
+            return false
+        }
+        return entries.contains(slot(fleet))
+    }
+
+    /// Ledger check for `lookup` / `keep` / `delete` when Data Protection is unavailable: short-circuits on `ENOENT`
+    /// (`false`) without creating directories or lock files (safe on read-only / translocated volumes), while failing
+    /// closed (`true`) if an existing ledger file is a symlink, unreadable or corrupted.
+    private func isRecordedMoved(fleet: String) -> Bool {
+        guard let ledger = backend.ledgerFile else { return false }
+        var info = stat()
+        let statOK = ledger.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return Darwin.lstat(path, &info) == 0
+        }
+        if !statOK {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR { return false }
+            return true
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == Darwin.getuid() else { return true }
+        guard case .bytes(let data) = KeptFile.read(ledger, atMost: Self.maxLedgerBytes, followsLinks: false),
+              let entries = Self.parseLedgerData(data) else {
+            return true
+        }
+        return entries.contains(slot(fleet))
+    }
+
+    private func ledgerContainsUnderLock(fleet: String) -> Bool {
+        guard let ledger = backend.ledgerFile else { return false }
+        guard let entries = Self.readLedgerStrict(ledger) else { return true }
+        return entries.contains(slot(fleet))
+    }
+
+    private func recordLedger(fleet: String) -> Bool {
+        guard let ledger = backend.ledgerFile else { return !hasLegacyKeychain }
+        guard var entries = Self.readLedgerStrict(ledger) else { return false }
+        let key = slot(fleet)
+        if entries.contains(key) { return true }
+        guard entries.count < Self.maxLedgerEntries else { return false }
+        entries.insert(key)
+        return Self.writeLedgerAtomically(entries, to: ledger)
+    }
+
+    @discardableResult
+    private func removeLedger(fleet: String) -> Bool {
+        guard let ledger = backend.ledgerFile else { return true }
+        guard var entries = Self.readLedgerStrict(ledger) else { return false }
+        guard entries.remove(slot(fleet)) != nil else { return true }
+        return Self.writeLedgerAtomically(entries, to: ledger)
+    }
+
+    private func slot(_ fleet: String) -> String {
+        OwnerStatement.checksum("\(service)\0\(fleet)")
+    }
+
+    private enum LockResult<T> {
+        case ran(T)
+        case lockFailed
+    }
+
+    private func withMigrationLock<T>(_ body: () throws -> T) rethrows -> LockResult<T> {
+        try Self.processLock.withLock {
+            guard let file = backend.lockFile else {
+                return .ran(try body())
+            }
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fd = file.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return Darwin.open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+            }
+            guard fd >= 0 else { return .lockFailed }
+            defer { _ = Darwin.close(fd) }
+            let deadline = DispatchTime.now().uptimeNanoseconds + lockWaitNanoseconds
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                let err = errno
+                if err == EINTR { continue }
+                guard (err == EWOULDBLOCK || err == EAGAIN),
+                      DispatchTime.now().uptimeNanoseconds < deadline else {
+                    return .lockFailed
+                }
+                usleep(5_000)
+            }
+            defer { _ = flock(fd, LOCK_UN) }
+            var opened = stat(), named = stat()
+            let samePath = file.withUnsafeFileSystemRepresentation { path -> Bool in
+                guard let path else { return false }
+                return Darwin.lstat(path, &named) == 0
+            }
+            guard Darwin.fstat(fd, &opened) == 0,
+                  (opened.st_mode & S_IFMT) == S_IFREG,
+                  opened.st_uid == Darwin.getuid(),
+                  samePath,
+                  opened.st_dev == named.st_dev,
+                  opened.st_ino == named.st_ino else {
+                return .lockFailed
+            }
+            return .ran(try body())
+        }
+    }
+
+    private static func parseLedgerData(_ data: Data) -> Set<String>? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var entries: Set<String> = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard line.count == 64, line.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else { return nil }
+            entries.insert(String(line))
+        }
+        return entries
+    }
+
+    private static func readLedgerStrict(_ ledger: URL) -> Set<String>? {
+        switch KeptFile.read(ledger, atMost: maxLedgerBytes, followsLinks: false) {
+        case .missing:
+            return []
+        case .refused:
+            return nil
+        case .bytes(let data):
+            return parseLedgerData(data)
+        }
+    }
+
+    private static func writeLedgerAtomically(_ entries: Set<String>, to ledger: URL) -> Bool {
+        guard entries.count <= maxLedgerEntries else { return false }
+        let folder = ledger.deletingLastPathComponent()
+        var folderInfo = stat()
+        let folderOK = folder.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return Darwin.lstat(path, &folderInfo) == 0
+        }
+        guard folderOK, (folderInfo.st_mode & S_IFMT) == S_IFDIR, folderInfo.st_uid == Darwin.getuid() else {
+            return false
+        }
+        var existing = stat()
+        let existingStat = ledger.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.lstat(path, &existing)
+        }
+        if existingStat == 0 && ((existing.st_mode & S_IFMT) != S_IFREG || existing.st_uid != Darwin.getuid()) {
+            return false
+        }
+        let text = entries.sorted().joined(separator: "\n") + (entries.isEmpty ? "" : "\n")
+        let bytes = [UInt8](text.utf8)
+        guard bytes.count <= maxLedgerBytes else { return false }
+        let temp = folder.appendingPathComponent(".keychain-move-\(UUID().uuidString).ledger", isDirectory: false)
+        let out = temp.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        }
+        guard out >= 0 else { return false }
+        var offset = 0
+        var writeOK = true
+        while offset < bytes.count {
+            let put = bytes.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(out, base.advanced(by: offset), bytes.count - offset)
+            }
+            if put < 0 {
+                if errno == EINTR { continue }
+                writeOK = false
+                break
+            }
+            offset += put
+        }
+        let synced = writeOK && Darwin.fsync(out) == 0
+        let closed = Darwin.close(out) == 0
+        guard synced, closed else {
+            _ = temp.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } }
+            return false
+        }
+        let renamed = temp.withUnsafeFileSystemRepresentation { from -> Bool in
+            guard let from else { return false }
+            return ledger.withUnsafeFileSystemRepresentation { to -> Bool in
+                guard let to else { return false }
+                return Darwin.rename(from, to) == 0
+            }
+        }
+        guard renamed else {
+            _ = temp.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } }
+            return false
+        }
+        let dirFD = folder.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        }
+        if dirFD >= 0 {
+            _ = Darwin.fsync(dirFD)
+            _ = Darwin.close(dirFD)
+        }
+        return true
     }
 }
 
@@ -368,8 +946,59 @@ public enum OwnerKeychain {
     /// for that same look, so a vault reading each minute holds one thread of the shared pool, never one more each minute.
     public static func look(fleet: String) async -> Bool {
         await look(fleet: fleet, in: looks) {
-            isHeld(there: item.isHeld(fleet: fleet), known: seen.withLock { $0.other[fleet] }) { lookup(fleet: fleet) }
+            migrateFleetStartup(fleet: fleet)
+            return isHeld(there: item.isHeld(fleet: fleet), known: seen.withLock { $0.other[fleet] }) { lookup(fleet: fleet) }
         }
+    }
+
+    private static let startupMigrated = Mutex<Set<String>>([])
+
+    /// All fleet-scoped and Mac-scoped `FleetKeychainItem` slots swept off `@MainActor` during startup so idle entries
+    /// (such as `RecoveryCode`, `OwnerAccessKey`, `ClaimKey`, Tailscale and cloud provider tokens) move out of
+    /// `login.keychain-db` on existing fleets without waiting for an interactive restore or settings view.
+    static func startupMigrationTargets(fleet: String) -> [(item: FleetKeychainItem, account: String)] {
+        var targets: [(item: FleetKeychainItem, account: String)] = [
+            (item, fleet),
+            (aside, fleet),
+            (RecoveryKeychain.item, fleet),
+            (OwnerAccessKeychain.item, fleet),
+            (ClaimKey.waiting, fleet),
+            (ClaimKey.waiting, "from-the-website"),
+            (TailscaleFleetKey.keychain.item, "fleet-client"),
+            (FleetKeychainItem.privateNetwork, FleetKeychainItem.privateNetworkAccount)
+        ]
+        for provider in CloudProvider.allCases {
+            targets.append((provider.keychain.item, "api-token"))
+        }
+        return targets
+    }
+
+    /// One-shot per-fleet startup migration sweep off `@MainActor`. Marks `fleet` settled once every target either
+    /// migrated/swept legacy or reported `errSecItemNotFound`, and retries on a later `look` if the keychain was locked.
+    public static func migrateFleetStartup(fleet: String) {
+        guard item.signed, item.prefersDataProtection, item.hasLegacyKeychain else { return }
+        if startupMigrated.withLock({ $0.contains(fleet) }) { return }
+        if runStartupMigration(startupMigrationTargets(fleet: fleet)) {
+            startupMigrated.withLock { _ = $0.insert(fleet) }
+        }
+    }
+
+    @discardableResult
+    static func runStartupMigration(_ targets: [(item: FleetKeychainItem, account: String)]) -> Bool {
+        var allSettled = true
+        for target in targets where target.item.signed && target.item.prefersDataProtection && target.item.hasLegacyKeychain {
+            switch target.item.lookup(fleet: target.account) {
+            case .success:
+                if !target.item.hasSweptLegacy(target.account) {
+                    allSettled = false
+                }
+            case .failure(let failure) where failure.status == errSecItemNotFound:
+                break
+            case .failure:
+                allSettled = false
+            }
+        }
+        return allSettled
     }
 
     /// The looks that run now, for each fleet (`look`), and how many callers wait for each: one record, so that a
@@ -418,10 +1047,10 @@ public enum OwnerKeychain {
         case key(any OwnerKey)
         case none
         /// **Held data that no chip of this Mac can ever use** (the supervisor's item of 24 November 2026): the wrapped
-        /// key of another Mac's enclave, which Migration Assistant or a Time Machine restore brings with the login
-        /// keychain (the item is in the file-based keychain, where "this device only" does not hold), or a damaged
-        /// item. Its key is lost on this Mac, so the owner's Set up makes this Mac's own key in its place: the path of
-        /// a new Mac (VAULT.md, "Know what a new Mac changes").
+        /// key of another Mac's enclave, brought from an earlier build whose item was still in the file-based login
+        /// keychain (before `FleetKeychainItem` moved items to the Data Protection Keychain), or a damaged item. Its
+        /// key is lost on this Mac, so the owner's Set up makes this Mac's own key in its place: the path of a new Mac
+        /// (VAULT.md, "Know what a new Mac changes").
         case otherMac
         case notNow(FleetKeychainItem.Failure)
     }
@@ -661,14 +1290,24 @@ public enum OwnerKeychain {
     public static let aside = FleetKeychainItem(service: "com.founderizer.owner-key.other-mac",
                                                 label: "owner key of another Mac")
 
+    /// True when `aside.lookup` confirms a copy is already held, false on `errSecItemNotFound`, and throws on any
+    /// other keychain status so a transient failure never silently skips backing up another Mac's key.
+    static func asideIsKept(_ lookup: Result<Data, FleetKeychainItem.Failure>) throws -> Bool {
+        switch lookup {
+        case .success: return true
+        case .failure(let failure) where failure.status == errSecItemNotFound: return false
+        case .failure(let failure): throw failure
+        }
+    }
+
     /// `make`'s copy of the held data before a new key takes its place: a read that fails now, or a keep that fails,
     /// throws, and the item stays as it is. A copy that is there already stays (`kept`): the first old form may be the
     /// key that the vault and the brokers still pin (the Door area's NIT of 25 November 2026).
     static func keepAside(_ read: Result<Data, FleetKeychainItem.Failure>, fleet: String,
-                          kept: (String) -> Bool = { aside.isHeld(fleet: $0) },
+                          kept: (String) throws -> Bool = { try asideIsKept(aside.lookup(fleet: $0)) },
                           keep: (Data, String) throws -> Void = { try aside.keep($0, fleet: $1) }) throws {
         switch read {
-        case .success(let data): if !kept(fleet) { try keep(data, fleet) }
+        case .success(let data): if !(try kept(fleet)) { try keep(data, fleet) }
         case .failure(let failure): throw failure
         }
     }

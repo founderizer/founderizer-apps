@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Compression
 import Foundation
+import FleetCore
 
 /// **The nine tools that write, as `owner_mcp.py` writes them** (slice A2): `save_profile` (`with_profile_base`),
 /// `attach_file`, `read_attachment`, `take_backup`, `grant_access` (with `_one_moved`, `_one_moved_map`,
@@ -51,7 +52,7 @@ extension OwnerTools {
         for key in ["recipient", "attachments", "replaces_request_id"] {
             if let value = args[key], !value.isNull { body[key] = value }
         }
-        return try hub.command("/ui/messages", body, "the message", requestID: args["request_id"])
+        return try hub.command(HubWireRoutes.message, body, "the message", requestID: args["request_id"])
     }
 
     /// `answer_needs_you`: `POST /ui/needs/<need>`, with the files of `attachments` beside an answer in words or
@@ -63,14 +64,14 @@ extension OwnerTools {
             if let value = args[key], !value.isNull { body[key] = value }
         }
         let need = try Self.wholeNumber(args, "need")
-        return try hub.command("/ui/needs/\(need)", body, "the answer", requestID: args["request_id"])
+        return try hub.command(HubWireRoutes.answer(need: String(need)), body, "the answer", requestID: args["request_id"])
     }
 
     /// `decline_secret_request`: `POST /ui/needs/<need>/secret` with the decline alone. No value comes in or goes out.
     func declineSecret(_ args: [String: JSONValue], on hub: OwnerHub) throws -> JSONValue? {
         let need = try Self.wholeNumber(args, "need")
         let reason = args["reason"].flatMap { $0.truthy ? $0 : nil } ?? .string("")
-        return try hub.command("/ui/needs/\(need)/secret", ["decline": reason], "the decline",
+        return try hub.command(HubWireRoutes.decline(need: String(need)), ["decline": reason], "the decline",
                                requestID: args["request_id"])
     }
 
@@ -83,22 +84,21 @@ extension OwnerTools {
     func saveProfile(_ args: [String: JSONValue], on hub: OwnerHub) throws -> JSONValue? {
         let agent = PyText.strip(Self.text(args["agent"]))
         guard !agent.isEmpty else { throw OwnerRefusal("agent must be the name of the agent whose profile this is.") }
-        try Self.onePart("agent", agent)
+        let operation = try HubWireRoutes.profile(agent: agent)
         guard let base = args["base_sha256"] else { throw OwnerRefusal(Self.profileBaseNeeded) }
-        let page = try hub.get("/ui/profiles", "the profiles").data
+        let page = try hub.get(HubWireRoutes.page_profiles, "the profiles").data
         let profiles = (page?["profiles"]).flatMap { $0.truthy ? $0.array : nil } ?? []
         guard profiles.contains(where: { PyText.same($0["agent"]?.string, agent) }) else {
             throw OwnerRefusal("There is no agent \(agent). Read fleet_read(page=\"profiles\") for the ones there are.")
         }
-        return try hub.command("/ui/profiles/\(OwnerHub.quote(agent, safe: ""))",
+        return try hub.command(operation,
                                ["sections": args["sections"] ?? .null, "base_sha256": base],
                                "the profile of \(agent)", requestID: args["request_id"])
     }
 
     // ------------------------------------------------------------ access
 
-    static let grantRoutes = ["repo": "/ui/team/repos", "tool": "/ui/team/tools", "secret": "/ui/secrets/grant",
-                              "drive": "/ui/team/google", "gmail": "/ui/team/google"]
+    static let grantKinds = ["repo", "tool", "secret", "drive", "gmail"]
 
     /// `grant_access`: one agent's hold of one resource that the fleet already has. Each kind is its own owner route,
     /// and the three that take a whole map are read from `GET /ui/team` first, so only the named agent moves. A give of
@@ -109,13 +109,14 @@ extension OwnerTools {
         let (kind, what) = PyText.partition(Self.text(resource), ":")
         if PyText.same(kind, "server") {
             throw OwnerRefusal("A server goes with its business: the owner's app gives each server that carries a "
-                               + "business's Tailscale tag to that business's DevOps agent (or the manager while it has "
-                               + "none), puts the host's parts in place and writes the door's access file. Nothing here "
-                               + "gives it.")
+                               + "business's Tailscale tag to that business's DevOps agent (the agent that runs alone on "
+                               + "a server of its own with that business's operator tag) and to no other agent, puts the "
+                               + "host's parts in place and writes the door's access file. A fleet with no door gives no "
+                               + "such server. Nothing here gives it.")
         }
-        guard Self.grantRoutes.keys.contains(where: { PyText.same($0, kind) }), !what.isEmpty else {
+        guard Self.grantKinds.contains(where: { PyText.same($0, kind) }), !what.isEmpty else {
             throw OwnerRefusal("resource must be <kind>:<what>, with a kind of "
-                               + Self.grantRoutes.keys.sorted(by: JSONValue.pythonOrder).joined(separator: ", ")
+                               + Self.grantKinds.sorted(by: JSONValue.pythonOrder).joined(separator: ", ")
                                + " — for example repo:acme/web, secret:bws://<uuid>, gmail:a@b.com or tool:github.")
         }
         guard case .string(let name) = agent, !name.isEmpty else {
@@ -129,12 +130,12 @@ extension OwnerTools {
             if !level.isNull, try !secretReaches(what, name, level, on: hub) {
                 throw OwnerRefusal(Self.grantNotSigned)
             }
-            return try hub.command("/ui/secrets/grant", ["login": .string(what), "agent": agent, "grant": level],
+            return try hub.command(HubWireRoutes.secret_grant, ["login": .string(what), "agent": agent, "grant": level],
                                    whatFor, requestID: args["request_id"])
         }
         // The map and the base come from this one read (`owner_mcp.py`'s grant_access), so a grant made after it is
         // the hub's 409 and not lost.
-        let page = try hub.get("/ui/team", "a read of the team").data
+        let page = try hub.get(HubWireRoutes.page_team, "a read of the team").data
         let lines = try Self.teamLines(page)
         func moved(_ map: [String: JSONValue]) -> [String: JSONValue] {
             var map = map
@@ -148,7 +149,7 @@ extension OwnerTools {
                 let repos = try Self.teamPart(line, "repos", object: true).object ?? [:]
                 if let found = repos.first(where: { PyText.same($0.key, what) }) { access[agentName] = found.value }
             }
-            return try teamCommand("/ui/team/repos", ["repo": .string(what), "access": .object(moved(access))],
+            return try teamCommand(HubWireRoutes.repo, ["repo": .string(what), "access": .object(moved(access))],
                                    whatFor, args, page: page, on: hub)
         }
         if PyText.same(kind, "tool") {
@@ -158,7 +159,7 @@ extension OwnerTools {
                 if tools.contains(where: { PyText.same($0.string, what) }) { names[agentName] = .string("use") }
             }
             let agents = moved(names).keys.sorted(by: JSONValue.pythonOrder).map(JSONValue.string)
-            return try teamCommand("/ui/team/tools", ["tool": .string(what), "agents": .array(agents)], whatFor, args,
+            return try teamCommand(HubWireRoutes.tool_grant, ["tool": .string(what), "agents": .array(agents)], whatFor, args,
                                    page: page, on: hub)
         }
         var access: [String: JSONValue] = [:]
@@ -170,7 +171,7 @@ extension OwnerTools {
                 access[agentName] = found
             }
         }
-        return try teamCommand("/ui/team/google", ["account": .string(what), "service": .string(kind),
+        return try teamCommand(HubWireRoutes.google_grant, ["account": .string(what), "service": .string(kind),
                                                    "access": .object(moved(access))], whatFor, args, page: page,
                                on: hub)
     }
@@ -189,7 +190,7 @@ extension OwnerTools {
         let folder = PyText.strip(raw)
         let found = folder.firstMatch(of: Self.folderIn.matchingSemantics(.unicodeScalar)).map { String($0.output.1) }
         let folderID = found ?? folder, account = PyText.asciiLower("drive:" + what)
-        let page = try hub.get("/ui/resources", "a read of the resources").data
+        let page = try hub.get(HubWireRoutes.page_resources, "a read of the resources").data
         var held: [String: JSONValue] = [:]
         for item in page?["resources"]?.array ?? [] {
             guard let map = item.object, PyText.asciiLower(Self.text(map["id"])) == account else { continue }
@@ -204,7 +205,7 @@ extension OwnerTools {
         held[name] = nil
         if !level.isNull { held[name] = level }
         // The base is the version of team.json that this page read, not of a second read (`owner_mcp.py`).
-        return try hub.command("/ui/team/google", ["account": .string(what), "service": .string("drive"),
+        return try hub.command(HubWireRoutes.google_grant, ["account": .string(what), "service": .string("drive"),
                                                    "folder": .string(folder), "access": .object(held),
                                                    "base_sha256": page?["sha256"] ?? .null],
                                "the grant of the Drive folder \(folder) to \(name)", requestID: args["request_id"])
@@ -314,7 +315,7 @@ extension OwnerTools {
     /// that does not answer, and a generation that moved two times, are this program's own errors, as for each of its
     /// reads: the caller sends nothing then.
     func vaultRead(on hub: OwnerHub) throws -> VaultReading? {
-        let answer = try hub.answered("/ui/vault")
+        let answer = try hub.answered(HubWireRoutes.page_vault)
         if hub.stale(answer) { throw hub.refusal(answer, "a read of the vault") }   // a second new generation
         return answer.status == 200 ? Self.vaultReading(answer.data) : nil
     }
@@ -373,7 +374,7 @@ extension OwnerTools {
         guard let reading = try vaultRead(on: hub) else { return true }                                    // 1
         let reference = PyText.asciiLower(what)
         if reading.pool.contains(where: { PyText.same($0, reference) }) { return true }     // 2: needs no machine
-        let page = try hub.get("/ui/team", "a read of the team").data
+        let page = try hub.get(HubWireRoutes.page_team, "a read of the team").data
         // 3a: the hub answers in its own words for a secret that the catalog does not have, and for a level that does
         // not fit it.
         let catalog = page?.object?["logins"]?.object
@@ -403,7 +404,7 @@ extension OwnerTools {
     /// `_team_command`: one command that moves `team.json`, with the SHA-256 of the file that it is built on: that of
     /// `page`, the read of the team that the command's map was made from. A second read would hold a grant that came
     /// after that read, and the map, which does not hold it, would go over it.
-    func teamCommand(_ route: String, _ body: [String: JSONValue], _ what: String, _ args: [String: JSONValue],
+    func teamCommand(_ route: HubWireOperation, _ body: [String: JSONValue], _ what: String, _ args: [String: JSONValue],
                      page: JSONValue?, on hub: OwnerHub) throws -> JSONValue? {
         var body = body
         body["base_sha256"] = try OwnerHub.teamSHA256(of: page)
@@ -495,11 +496,11 @@ extension OwnerTools {
                 reading = try vaultRead(on: hub)    // 1: nil when the page cannot judge, and then the standing is sent
             }
         }
-        let page = try hub.get("/ui/team", "a read of the team").data
+        let page = try hub.get(HubWireRoutes.page_team, "a read of the team").data
         if let reading, !Self.standingReaches(reading, page, what, most) {
             throw OwnerRefusal(Self.shareNotSigned)
         }
-        return try hub.command("/ui/resources", ["resource": resource, "policy": policy,
+        return try hub.command(HubWireRoutes.standing, ["resource": resource, "policy": policy,
                                                  "base_sha256": try OwnerHub.teamSHA256(of: page)],
                                "the standing of this resource", requestID: args["request_id"])
     }
@@ -537,8 +538,8 @@ extension OwnerTools {
         }))
         func once(_ db: String) throws -> HubAnswer {
             try CommandLock.holding(hub.lockFile) {
-                try hub.call("POST", "/ui/attachments?db=\(OwnerHub.quote(db, safe: "/"))",
-                             file: (data, mime, [("X-Fleet-Request-Id", rid), ("X-Fleet-Name", header)]),
+                try hub.call(HubWireRoutes.upload.method, HubWireRoutes.upload.path + "?db=\(OwnerHub.quote(db, safe: "/"))",
+                             file: (data, mime, HubWireRoutes.uploadHeaders(filename: header, request_id: rid)),
                              transfer: Transfer(limit: Transfer.call.limit, file: true))
             }
         }
@@ -559,7 +560,7 @@ extension OwnerTools {
         guard case .string(let given)? = args["path"], !PyText.strip(given).isEmpty
         else { throw OwnerRefusal("path must be where on this Mac the file is written.") }
         var place = try localPlace(given)
-        let answer = try hub.get("/ui/attachments/\(number)", "attachment A-\(number)", transfer: .attachment)
+        let answer = try hub.get(HubWireRoutes.download(attachment: String(number)), "attachment A-\(number)", transfer: .attachment)
         let digest = Self.sha256(answer.raw)
         if let said = answer.headers["x-fleet-sha256"], !said.isEmpty, !PyText.same(said, digest) {
             throw OwnerRefusal("the file did not arrive whole: the hub's SHA-256 is not the one of the bytes received.")
@@ -598,7 +599,7 @@ extension OwnerTools {
         let started = ProcessInfo.processInfo.systemUptime
         let answer: HubAnswer
         do {
-            answer = try hub.get("/ui/backup", "a copy of this fleet", transfer: .copy(into: coming))
+            answer = try hub.get(HubWireRoutes.backup, "a copy of this fleet", transfer: .copy(into: coming))
         } catch let refused as OwnerRefusal {
             if ProcessInfo.processInfo.systemUptime - started >= Transfer.copyTotal { throw OwnerRefusal(Self.copySlow) }
             throw refused
@@ -616,9 +617,10 @@ extension OwnerTools {
             place = try Self.intoFolder(folder, Self.hubFileName(answer, fallback: fallback))
         }
         try Self.keep(coming, as: place, newIn: folder)     // before the confirmation: a refusal confirms nothing
-        // This program never adds the fleet's access key (only the app keeps it), so the hub records a copy with no key
-        // (UI-API.md 1.346), as `owner_mcp.py`'s `take_backup` does.
-        let receipt = try hub.command("/ui/backups/confirm", ["sha256": .string(digest), "bytes": .int(Int64(bytes)),
+        // No copy holds the fleet's access key since Q-R01 (VAULT.md, limit 33). The hub counts only a Mac app's confirm
+        // (`keyed: true`) for "Your copy is old" (UI-API.md 1.346), so this program's copy is one of an owner command, as
+        // `owner_mcp.py`'s `take_backup` says.
+        let receipt = try hub.command(HubWireRoutes.confirm_backup, ["sha256": .string(digest), "bytes": .int(Int64(bytes)),
                                                               "keyed": .bool(false), "maker": .string("command")],
                                       "the confirmation of the copy", requestID: args["request_id"])
         var result = receipt?.object ?? [:]
@@ -631,8 +633,8 @@ extension OwnerTools {
     }
 
     /// `owner_mcp.py`'s COPY_NO_KEY: what `take_backup`'s result says of the key.
-    static let copyNoKey = "This copy has no access key of the fleet, so it cannot reach the fleet's servers from a new "
-        + "Mac: only a copy that the Founderizer app keeps has it."
+    static let copyNoKey = "This copy holds the fleet's records and its sealed vault, as each copy does, and no access "
+        + "key of the fleet. The hub's copy warnings count only a copy that the Founderizer app keeps."
 
     /// `owner_mcp.py`'s COPY_SLOW: a copy that did not arrive within one tool call's time.
     static let copySlow = "The copy did not arrive in \(Int(Transfer.copyTotal) / 60) minutes, the most that one tool "

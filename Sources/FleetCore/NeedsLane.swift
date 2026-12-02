@@ -82,11 +82,16 @@ public struct NeedsLane: Sendable {
     /// item, with his answer, and never with the hub's words of a replaced one.
     public static func chainEnd(of id: Int, in needs: [OwnerNeed]) -> Int? {
         let byID = Dictionary(needs.map { ($0.id, $0) }) { first, _ in first }
+        return chainEnd(of: id, row: { byID[$0] })
+    }
+
+    /// The same walk for a lane whose rows are read by ID from its SQLite cache.
+    public static func chainEnd(of id: Int, row: (Int) -> OwnerNeed?) -> Int? {
         var seen: Set<Int> = [id]
         var end: Int?
-        var next = byID[id]?.replaced_by
+        var next = row(id)?.replaced_by
         while let new = next {
-            guard seen.insert(new).inserted, let need = byID[new] else { return nil }
+            guard seen.insert(new).inserted, let need = row(new) else { return nil }
             end = new
             next = need.replaced_by
         }

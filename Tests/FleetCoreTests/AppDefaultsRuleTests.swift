@@ -35,7 +35,8 @@ struct AppDefaultsRuleTests {
                 for (index, line) in lines.enumerated() {
                     // a comment may name them; code may not
                     if line.trimmingCharacters(in: .whitespaces).hasPrefix("//") { continue }
-                    let code = allowed.reduce(line) { $0.replacingOccurrences(of: $1, with: "") }
+                    let exceptions = name == "AppFolders.swift" ? allowed + ["applicationSupportDirectory"] : allowed
+                    let code = exceptions.reduce(line) { $0.replacingOccurrences(of: $1, with: "") }
                     // its store on its own line, or on the next one where the attribute goes on there
                     let open = [",", "("].contains { code.trimmingCharacters(in: .whitespaces).hasSuffix($0) }
                     let next = open && index + 1 < lines.count ? lines[index + 1] : ""

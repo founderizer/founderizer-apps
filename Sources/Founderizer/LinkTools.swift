@@ -277,6 +277,9 @@ enum LinkTools {
                 do {
                     _ = try await vault.intake(hub: place.hub, database: place.database, client: place.client,
                                                login: reference, ciphertext: sealed)
+                    if let store = store() {
+                        await GrantSigning.afterIntake([reference], store: store, hub: place.hub, database: place.database)
+                    }
                 } catch {
                     throw failure(error)
                 }
@@ -345,7 +348,8 @@ enum LinkTools {
     /// signed statement and the hub's grant 20 and 30 each), so the writes of a call, which run without their
     /// caller, never wait without a bound. No closure writes anything of a request to the log, and none shows
     /// anything on the screen.
-    static func grantDesk(store: @escaping @MainActor () -> FleetStore?) -> GrantSecret.Desk<Place> {
+    static func grantDesk(store: @escaping @MainActor () -> FleetStore?,
+                          sign: @escaping GrantSigning.Sign = GrantSigning.withOwnerKey) -> GrantSecret.Desk<Place> {
         let vault = VaultClient(), lists = HubClient(), secrets = SecretsClient()
         return GrantSecret.Desk<Place>(
             // The condition under which the Secrets page lets the owner change a grant (`SecretsPage.canChange`
@@ -382,7 +386,7 @@ enum LinkTools {
                 do {
                     try await GrantSigning.send(grantOn: statement.machine, login: statement.login,
                                                 agent: statement.agent, fleet: statement.fleet,
-                                                client: place.client, hub: place.hub, database: place.database)
+                                                client: place.client, hub: place.hub, database: place.database, sign: sign)
                 } catch is GrantSigning.NotSigned {
                     throw GrantSecret.NotSigned()
                 } catch {
@@ -515,7 +519,8 @@ enum LinkTools {
     /// signed statement 20 and 30 each; the resources' read and the standing 60 and 90 each), so the writes of a
     /// call, which run without their caller, never wait without a bound. No closure writes anything of a request to
     /// the log, and none shows anything on the screen.
-    static func shareDesk(store: @escaping @MainActor () -> FleetStore?) -> ShareSecret.Desk<Place> {
+    static func shareDesk(store: @escaping @MainActor () -> FleetStore?,
+                          sign: @escaping GrantSigning.Sign = GrantSigning.withOwnerKey) -> ShareSecret.Desk<Place> {
         let vault = VaultClient(), lists = HubClient(), owned = ResourcesClient()
         return ShareSecret.Desk<Place>(
             // As `grantDesk`'s: a current reading with a database, and a hub that serves the Secrets page.
@@ -552,7 +557,7 @@ enum LinkTools {
             sign: { place, statement in
                 do {
                     try await GrantSigning.send(pool: statement.inPool, login: statement.login, fleet: statement.fleet,
-                                                client: place.client, hub: place.hub, database: place.database)
+                                                client: place.client, hub: place.hub, database: place.database, sign: sign)
                 } catch is GrantSigning.NotSigned {
                     throw ShareSecret.NotSigned()
                 } catch {
@@ -664,7 +669,7 @@ enum LinkTools {
                                              needID: need, choice: Int(press.rawValue),
                                              approval: (statement, signature), text: "")
                 do {
-                    _ = try await lists.send(request)
+                    _ = try await lists.sendSignedAnswer(request)
                 } catch HubError.refusal(let refused) where refused.status == 409 && refused.means(.requestAnswered) {
                     throw AnswerSecret.Answered()
                 } catch {

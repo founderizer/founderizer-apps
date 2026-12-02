@@ -41,6 +41,9 @@ struct MessageText: View, Equatable {
     /// **The owner's own words keep a role as he wrote it** (`OwnerBubble`; `RoleNames.Written`): an agent's words draw
     /// its name there.
     var asWritten = false
+    /// Drawn inside an `OwnerBubble`: quotes render as compact nested reference strips paired tightly with the reply
+    /// beneath them (`chat-quote-reply-2026-12-02`).
+    var inBubble = false
     /// **Each block of the text, and each cell of a table, is a row of this selection** (a long file in the knowledge
     /// reader): only the row under the pointer and the row whose words he pressed last can be selected, as only two
     /// rows of a chat can (`ChatSelection`), and a block or a cell longer than `keepsFields` can always be selected.
@@ -253,11 +256,31 @@ struct MessageText: View, Equatable {
                             .linkPresses(block.links, fold: fold, always: folded).cardValues(valued[index])
                     }.padding(.leading, 3 + CGFloat(block.level) * 21)
                 case .quote:
-                    HStack(spacing: 10) {
-                        Rectangle().fill(FleetStyle.muted.opacity(0.4)).frame(width: 2)
-                        let words = linked(block, chatWords: read[index])
-                        badged(words, block: index) { $0.foregroundStyle(FleetStyle.muted).lineSpacing(lines) }
+                    if inBubble {
+                        HStack(alignment: .top, spacing: 8) {
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(Color.white.opacity(0.35))
+                                .frame(width: 2)
+                            let words = linked(block, chatWords: read[index])
+                            badged(words, block: index) {
+                                $0.font(FormMetrics.detail)
+                                    .foregroundStyle(Color.white.opacity(0.72))
+                                    .lineSpacing(3)
+                                    .lineLimit(3)
+                            }
                             .linkPresses(block.links, fold: fold, always: folded).cardValues(valued[index])
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 9)
+                        .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        HStack(spacing: 10) {
+                            Rectangle().fill(FleetStyle.muted.opacity(0.4)).frame(width: 2)
+                            let words = linked(block, chatWords: read[index])
+                            badged(words, block: index) { $0.foregroundStyle(FleetStyle.muted).lineSpacing(lines) }
+                                .linkPresses(block.links, fold: fold, always: folded).cardValues(valued[index])
+                        }
                     }
                 case .code: CodeBlock(text: block.text, font: chat ? ChatStyle.code : step && !script ? Self.stepCode : FormMetrics.code,
                                       spacing: chat ? 5 : 4, fill: card ? FleetStyle.canvas : FleetStyle.surface,
@@ -283,8 +306,11 @@ struct MessageText: View, Equatable {
                     }.padding(.vertical, 2)
                 }
                 }
-                // In a chat, the reference's space between blocks, and less between two items of one list.
+                // In a chat, the reference's space between blocks, less between two items of one list, and tight
+                // pairing between a quote strip and its reply inside an owner bubble.
                 .padding(.top, !chat || index == 0 ? 0 :
+                            inBubble && blocks[index - 1].kind == .quote && block.kind != .quote ? 6 :
+                            inBubble && block.kind == .quote ? 12 :
                             block.kind == .item && blocks[index - 1].kind == .item ? ChatStyle.itemSpacing : ChatStyle.blockSpacing)
                 .modifier(BlockWords(selection: block.kind == .table || block.text.utf8.count > Self.keepsFields ? nil
                                         : selection, row: "block-\(index)"))
@@ -582,7 +608,7 @@ struct OwnerBubble: View {
             // under them reads, where the literal text ran them all together.
             if !text.isEmpty {
                 MessageText(text: text, chat: true, chatNames: names, mentions: mentions, asWritten: !theirs,
-                            fold: folded ? Self.foldedHeight : nil, lead: room ?? 0)
+                            inBubble: true, fold: folded ? Self.foldedHeight : nil, lead: room ?? 0)
                     .equatable()
                     .frame(maxHeight: folded ? Self.foldedHeight : nil, alignment: .top)
                     .mask {

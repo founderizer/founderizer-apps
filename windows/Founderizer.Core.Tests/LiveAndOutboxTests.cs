@@ -192,7 +192,7 @@ public sealed class OutboxTests
         var loaded = outbox.Load()!;
         Assert.IsTrue(loaded.SameRequest(first));
         Assert.AreEqual(first.CreatedAt.ToUnixTimeMilliseconds(), loaded.CreatedAt.ToUnixTimeMilliseconds());
-        var second = PendingRequest.New(Hub, "db", "pc", "another");
+        var second = PendingRequest.New(Hub, "db", "pc", "another", recipient: "vps");
         Assert.AreEqual(OutboxException.Problem.PendingRequest, Assert.ThrowsExactly<OutboxException>(() => outbox.Save(second)).Kind);
         Assert.ThrowsExactly<OutboxException>(() => outbox.Clear(second.RequestId));
         outbox.Clear(first.RequestId);
@@ -204,6 +204,115 @@ public sealed class OutboxTests
         Assert.AreEqual(OwnerCommand.Control(3, TaskControl.Stop), outbox.Load()!.Command);
         if (!OperatingSystem.IsWindows())
             Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(outbox.File));
+    }
+
+    /// <summary>An outbox file of the version before the scopes (one request) opens with every field of its request, and
+    /// the file is that same record again whenever one request is left in it, so that the version before still opens it
+    /// after a downgrade. The lanes keep each scope's order, and a 422 takes the refused request's words and its scope's
+    /// later requests, which never went, but never a request of another scope, which waits for its own receipt.</summary>
+    [TestMethod]
+    public void LegacySingleRecordUpgradesAndPartitionedScopesPreserveFifoAndScrubSecrets()
+    {
+        var path = Path.Combine(folder, "upgrade-outbox.json");
+        var legacy = PendingRequest.New(Hub, "db", "pc", "legacy answer", needId: 7, choices: [0, 2]);
+        File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(legacy.ToRecord(), CoreJson.Default.PendingRequestRecord));
+
+        var outbox = new Outbox(path);
+        CollectionAssert.AreEqual(legacy.Body(), outbox.Load()!.Body(), "the same request goes, its ticked options too");
+        Assert.AreEqual(OutboxScope.Need(7), outbox.Load()!.Scope);
+
+        var nova1 = PendingRequest.New(Hub, "db", "pc", "first hunter2", recipient: "nova");
+        var nova2 = PendingRequest.New(Hub, "db", "pc", "second hunter2", recipient: "nova");
+        var atlas = PendingRequest.New(Hub, "db", "pc", "safe atlas message", recipient: "atlas");
+        outbox.Enqueue(nova1);
+        outbox.Enqueue(nova2);
+        outbox.Enqueue(atlas);
+        CollectionAssert.AreEqual(new[] { nova1.RequestId, nova2.RequestId },
+                                  outbox.Load(OutboxScope.Chat("nova")).Select(r => r.RequestId).ToArray());
+
+        var draftsCleared = false;
+        var rejected = outbox.RejectSecret(nova1.RequestId, () => draftsCleared = true);
+        Assert.IsTrue(draftsCleared);
+        Assert.AreEqual("", rejected.Text);
+        Assert.IsFalse(File.ReadAllText(path).Contains("hunter2"));
+        var remaining = outbox.LoadAll();
+        CollectionAssert.AreEqual(new[] { legacy.RequestId, nova1.RequestId, atlas.RequestId },
+                                  remaining.Select(r => r.RequestId).ToArray(), "Nova's second message, which never went, left");
+        CollectionAssert.AreEqual(legacy.Body(), remaining[0].Body(), "another scope's request stays as it was");
+        CollectionAssert.AreEqual(atlas.Body(), remaining[2].Body(), "another scope's request stays as it was");
+        Assert.IsNull(remaining[0].Refusal ?? remaining[2].Refusal, "and is not refused: its receipt can still come");
+
+        outbox.Clear(nova1.RequestId);
+        outbox.Clear(atlas.RequestId);
+        var left = JsonSerializer.Deserialize(File.ReadAllBytes(path), CoreJson.Default.PendingRequestRecord)!;
+        CollectionAssert.AreEqual(legacy.Body(), PendingRequest.FromRecord(left).Body(), "one request left is the old record");
+    }
+
+    /// <summary>**A full disk never costs the other scopes their requests, nor leaves a refused word on it** (R23's readers
+    /// of round 4: a scrub whose new files all failed deleted the only file, and a restart found an empty outbox). No new
+    /// file can be written here; after a restart every request of another scope is there with its number and its body,
+    /// the refused scope's words are gone from the disk, and its follow-up that never went stays gone. A refused request
+    /// whose refusal does not fit in the bytes that its scope had leaves the file.</summary>
+    [TestMethod]
+    public void AScrubOnAFullDiskKeepsTheOtherScopesAcrossARestart()
+    {
+        const string secret = "hunter2-secret";
+        var atlas = PendingRequest.New(Hub, "db", "pc", "safe status ping", recipient: "atlas");
+        var cases = new[]
+        {
+            (Lane: new[] { PendingRequest.New(Hub, "db", "pc", "use " + secret + " now", recipient: "nova"),
+                           PendingRequest.New(Hub, "db", "pc", "and again " + secret, recipient: "nova") },
+             Others: new[] { PendingRequest.New(Hub, "db", "pc", "stalled answer", needId: 42), atlas }, KeepsRow: true),
+            (Lane: new[] { PendingRequest.New(Hub, "db", "pc", "pw " + secret, recipient: "orla") },
+             Others: new[] { atlas }, KeepsRow: false),
+        };
+        foreach (var (lane, others, keepsRow) in cases)
+        {
+            var path = Path.Combine(folder, Guid.NewGuid() + ".json");
+            var outbox = new Outbox(path);
+            foreach (var item in lane.Concat(others)) outbox.Enqueue(item);
+            Directory.CreateDirectory(path + ".new"); // no new file can be written
+            outbox.RejectSecret(lane[0].RequestId, () => { }, out var written);
+            var kept = new Outbox(path).LoadAll();
+            CollectionAssert.AreEqual(written.Select(r => r.RequestId).ToArray(), kept.Select(r => r.RequestId).ToArray());
+            var unrefused = kept.Where(r => r.Refusal is null).ToList();
+            CollectionAssert.AreEqual(others.Select(r => r.RequestId).ToArray(), unrefused.Select(r => r.RequestId).ToArray(),
+                                      "a request of another scope was lost");
+            for (var i = 0; i < others.Length; i++) CollectionAssert.AreEqual(others[i].Body(), unrefused[i].Body());
+            Assert.AreEqual(keepsRow, kept.Any(r => r.RequestId == lane[0].RequestId));
+            Assert.IsFalse(File.ReadAllText(path).Contains(secret), "a refused word stayed on the disk");
+        }
+    }
+
+    /// <summary>**A scrubbed queue that an earlier R23 build left beside the file joins it, and never takes its place**
+    /// (the second reader of round 4): after a rollback, a version before the scopes read no file and saved a new request;
+    /// the upgrade keeps it with the scrubbed queue. When the file beside it is the queue of before the scrub, the refused
+    /// scope's follow-up and its words never come back.</summary>
+    [TestMethod]
+    public void AScrubbedQueueBesideTheFileJoinsItAfterARollback()
+    {
+        var path = Path.Combine(folder, "pending.json");
+        var outbox = new Outbox(path);
+        var recovery = new Outbox(path + ".scrubbed");
+        var refused = PendingRequest.New(Hub, "db", "pc", "private hunter2", recipient: "nova");
+        var behind = PendingRequest.New(Hub, "db", "pc", "behind hunter2", recipient: "nova");
+        var atlas = PendingRequest.New(Hub, "db", "pc", "still waiting", recipient: "atlas");
+        var scrubbed = Outbox.WithoutSecret([refused, behind, atlas], refused.RequestId, out _);
+        foreach (var item in scrubbed) recovery.Enqueue(item);
+        // the version of before the scopes saved its own request alone, after the scrub
+        var later = PendingRequest.New(Hub, "db", "pc", "after the rollback", recipient: "nova");
+        File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(later.ToRecord(), CoreJson.Default.PendingRequestRecord));
+        var joined = outbox.LoadAll().Select(r => r.RequestId).ToArray();
+        CollectionAssert.AreEquivalent(scrubbed.Append(later).Select(r => r.RequestId).ToArray(), joined, "the later request was lost");
+        CollectionAssert.AreEqual(joined, new Outbox(path).LoadAll().Select(r => r.RequestId).ToArray());
+        Assert.IsFalse(File.Exists(recovery.File));
+
+        // a stop before the scrub's rename: the file of before it is beside the scrubbed queue
+        File.Delete(path);
+        foreach (var item in new[] { refused, behind, atlas }) outbox.Enqueue(item);
+        foreach (var item in scrubbed) recovery.Enqueue(item);
+        CollectionAssert.AreEqual(scrubbed.Select(r => r.RequestId).ToArray(), outbox.LoadAll().Select(r => r.RequestId).ToArray());
+        Assert.IsFalse(File.ReadAllText(path).Contains("hunter2"));
     }
 
     [TestMethod]
@@ -231,6 +340,32 @@ public sealed class OutboxTests
         Assert.ThrowsExactly<OutboxException>(() => outbox.Load());
         File.Delete(outbox.File);
         Assert.ThrowsExactly<OutboxException>(() => outbox.Save(PendingRequest.New(Hub, "db", "pc", new string('x', 70_000))));
+    }
+
+    /// <summary>A full outbox refuses the new request alone (R23, both readers of round 2): the requests that wait fill
+    /// the file to <see cref="Outbox.QueuedLimit"/>, and a new one throws QueueFull, which the store takes as no fault
+    /// of the outbox: the file keeps each request that waits, and each still leaves with its receipt. Before, the same
+    /// write threw InvalidRecord, and the store blocked every scope until the app started again.</summary>
+    [TestMethod]
+    public void AFullOutboxRefusesOnlyTheNewRequest()
+    {
+        var outbox = new Outbox(Path.Combine(folder, "outbox.json"));
+        var words = new string('x', 15_000);
+        var kept = new System.Collections.Generic.List<PendingRequest>();
+        while (true)
+        {
+            var next = PendingRequest.New(Hub, "db", "pc", words, recipient: "agent-" + kept.Count);
+            try { outbox.Enqueue(next); }
+            catch (OutboxException full) when (full.Kind == OutboxException.Problem.QueueFull) { break; }
+            kept.Add(next);
+            Assert.IsTrue(kept.Count < 64, "the outbox never fills");
+        }
+        Assert.IsTrue(kept.Count > 1);
+        CollectionAssert.AreEqual(kept.Select(r => r.RequestId).ToArray(), outbox.LoadAll().Select(r => r.RequestId).ToArray(),
+                                  "a refused request changed the requests that wait");
+        // each one that waits still leaves, and then a new request has room again
+        outbox.Clear(kept[0].RequestId);
+        outbox.Enqueue(PendingRequest.New(Hub, "db", "pc", words, recipient: "nova"));
     }
 
     [TestMethod]

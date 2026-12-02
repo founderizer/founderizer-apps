@@ -234,9 +234,20 @@ public sealed class MillisecondsConverter : JsonConverter<DateTimeOffset>
 public sealed partial class RecordsJson : JsonSerializerContext;
 
 /// <summary>**The two kinds of records of the first run**, in their folders under the app's own folder: the servers that
-/// this PC asked a provider to make (<c>builds</c>), and the installs that it ran (<c>installs</c>).</summary>
-public sealed class SetupRecords(string appFolder, string? launch = null)
+/// this PC asked a provider to make (<c>builds</c>), and the installs that it ran (<c>installs</c>); and the connections that
+/// the installs kept. <c>log</c>: where a fault of those connections goes (the window gives the app's log; none in a test
+/// that does not ask).</summary>
+public sealed class SetupRecords(string appFolder, string? launch = null, Action<string>? log = null)
 {
     public KeptRecords<BuildRecord> Builds { get; } = new(Path.Combine(appFolder, "records", "builds"), RecordsJson.Default.BuildRecord, launch);
     public KeptRecords<InstallRecord> Installs { get; } = new(Path.Combine(appFolder, "records", "installs"), RecordsJson.Default.InstallRecord, launch);
+    /// <summary>The connections that the hub's install and each join reached (<c>kept-connections.json</c> in this folder),
+    /// which the root jobs of a later start reach the servers with (piece U4b-1).</summary>
+    public Founderizer.Setup.RootJobs.KeptConnections Connections { get; } = new(appFolder, log);
+    /// <summary>The first run's own vault pins (the same file as the vault's round: <c>vault-pins.json</c>), which Start
+    /// again drops for a hub whose server it deleted.</summary>
+    public Founderizer.Owner.Vault.CentralVaultPinsFile Pins { get; } =
+        new(Path.Combine(appFolder, Founderizer.Setup.RootJobs.VaultRound.PinsFile));
+    /// <summary>The log of the first run's records, or null.</summary>
+    public Action<string>? Log { get; } = log;
 }

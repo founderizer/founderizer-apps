@@ -4,17 +4,15 @@ import Foundation
 import Testing
 @testable import Founderizer
 
-/// **A copy whose access key did not go in is kept, says so, and tells the hub** (the audit's finding 1, 24 November
-/// 2026; the validators' round 2 of 25 November 2026). Both savers kept the bare copy when the key's step failed and
-/// confirmed it as a whole one, so the hub cleared its warning and no screen said that no copy could give a new Mac its
-/// servers back. The stand-in hub serves the fixture copy of FleetCoreTests and answers each confirm with its copy.
+/// **Every copy that this Mac keeps is the hub's own, with no access key, and is confirmed as a whole one** (the owner's
+/// answer to Q-R01, 2 December 2026: "Remove owner-access.key from backups completely"). The automatic copy and Save
+/// copy put the fleet's root key into each copy that the owner kept, in iCloud Drive by default; now each keeps the hub's bytes
+/// as they came and confirms them with `keyed: true`, which the hub's copy warnings count (UI-API.md 1.346). The stand-in
+/// hub serves the fixture copy of FleetCoreTests and answers each confirm with its copy.
 @Suite(.serialized, .timeLimit(.minutes(10)))
 struct CopyKeyTests {
-    struct NoKeychain: Error {}
-
     static let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("FleetCoreTests/Fixtures/copy.zip")
-    static let key = OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 7 + 3) }))!
     static let fleet = "0f1e2d3c4b5a6978"
 
     /// One stand-in hub, a store that reads it, and a folder of the test's own for the copies; `body` runs on the main
@@ -49,7 +47,6 @@ struct CopyKeyTests {
                 return (status: 200, body: (try? JSONSerialization.data(withJSONObject: answer)) ?? Data())
             }
             store = FleetStore()
-            store.copies.accessKey = { _ in throw NoKeychain() }       // before any copy: never the Mac's keychain
         }
 
         func stop() {
@@ -92,97 +89,71 @@ struct CopyKeyTests {
     struct Seen: Sendable, Equatable {
         let keyed: [Bool?]
         let makers: [String?]
-        let keyMissing: [Bool]
-        let failures: [String?]
-        let causes: [Bool]
-        let carried: [Bool]
-        let recorded: [String: Bool]
+        let theHubs: [Bool]
+        let keyText: [Bool]
+        let failure: String?
+        let saved: Bool
     }
 
-    /// **The automatic copy.** The first time the key cannot be had: the copy is kept in his folder with no key, the
-    /// confirm says `keyed: false`, the row's failure is `CopySchedule.noKey` with its flag, the cause is kept for Report
-    /// a problem, and the record says that copy has no key. The second time, two days later, the key goes in: the
-    /// confirm says `keyed: true`, and the failure, its flag and its cause are gone. The bugs that it catches: a copy with
-    /// no key confirmed as a whole one; a copy with no key that no row names, or whose cause is lost; a copy with the
-    /// key that leaves the old failure on the row; a copy that retention does not know by its name.
-    @Test func anAutomaticCopyWithNoKeyIsKeptNamedAndConfirmedAsOne() async throws {
-        let names = ["founderizer-\(Self.fleet)-20261125T080000Z.zip", "founderizer-\(Self.fleet)-20261127T080000Z.zip"]
+    /// **The automatic copy, then Save copy**: each file in the owner's folder is the hub's copy byte for byte, with no member
+    /// of the key's name and no OpenSSH private key in it, each confirm says `keyed: true` from the Mac, and neither the
+    /// row nor Save copy says a failure. The bugs that it catches: a step that adds the fleet's root key to a copy again,
+    /// sealed or not; a copy confirmed with `keyed: false`, so that the hub says for ever that no copy holds the key to
+    /// the servers; a row that calls a whole copy a failure.
+    @Test func eachCopyIsTheHubsOwnAndConfirmedAsAWholeOne() async throws {
+        let names = ["founderizer-\(Self.fleet)-20261202T080000Z.zip", "founderizer-\(Self.fleet)-20261202T090000Z.zip"]
         let (seen, _) = try await ViewHost.onMainLoop(limit: 90) { () -> Seen in
             let rig = try Rig()
             defer { rig.stop() }
             rig.take(names[0], at: Date())
-            let first = (rig.store.copies.schedule.failureWords, rig.store.copies.schedule.keyMissing,
-                         rig.store.copies.keyCause != nil)
-            rig.store.copies.accessKey = { _ in Self.key }
-            rig.take(names[1], at: Date().addingTimeInterval(2 * 86_400))
-            return Seen(keyed: rig.confirms.map { $0["keyed"] as? Bool }, makers: rig.confirms.map { $0["maker"] as? String },
-                        keyMissing: [first.1, rig.store.copies.schedule.keyMissing],
-                        failures: [first.0, rig.store.copies.schedule.failureWords],
-                        causes: [first.2, rig.store.copies.keyCause != nil],
-                        carried: names.map { OwnerAccess.key(in: rig.folder.appendingPathComponent($0)) != nil },
-                        recorded: CopyKept.keyed(fleet: Self.fleet, in: AppDefaults.store))
-        }
-        #expect(seen == Seen(keyed: [false, true], makers: ["mac", "mac"], keyMissing: [true, false],
-                             failures: [CopySchedule.noKey, nil], causes: [true, false], carried: [false, true],
-                             recorded: [names[0]: false, names[1]: true]))
-    }
-
-    /// **Save copy** (the validators' round 2, S2, S3 and S5). An automatic copy with no key sets the row's "no key"
-    /// failure. Then Save copy, with no key either: its confirm says `keyed: false`, its line says so and sends him to
-    /// Report a problem, and its cause is kept. Then Save copy with the key: its confirm says `keyed: true`, it is saved
-    /// and confirmed, and the automatic copy's "no key" failure ends at once, since the newest copy carries the key. The
-    /// bugs that it catches: Save copy that says `keyed: true` for a copy with no key; a cause that is lost; a row that
-    /// still says "no key" for a day after a copy with the key.
-    @Test func aSaveCopySaysWhetherItsCopyHasTheKeyAndEndsTheNoKeyLine() async throws {
-        struct Saw: Sendable, Equatable {
-            let keyed: [Bool?]
-            let saidNoKey: Bool
-            let cause: Bool
-            let missingBefore: Bool
-            let savedAfter: Bool
-            let missingAfter: Bool
-            let rowAfter: String?
-            let recorded: [String: Bool]
-        }
-        let names = ["founderizer-\(Self.fleet)-20261125T080000Z.zip", "founderizer-\(Self.fleet)-20261125T090000Z.zip",
-                     "founderizer-\(Self.fleet)-20261125T100000Z.zip"]
-        let (saw, _) = try await ViewHost.onMainLoop(limit: 90) { () -> Saw in
-            let rig = try Rig()
-            defer { rig.stop() }
-            rig.take(names[0], at: Date())
-            let missingBefore = rig.store.copies.schedule.keyMissing
             let model = FleetCopyModel()
             rig.save(names[1], with: model)
-            let saidNoKey = model.failure?.contains("not the key that opens your servers") == true
-                && model.failure?.contains("report a problem") == true
-            let cause = model.cause?.hasPrefix("The access key did not go into the copy") == true
-            rig.store.copies.accessKey = { _ in Self.key }
-            rig.save(names[2], with: model)
-            return Saw(keyed: rig.confirms.map { $0["keyed"] as? Bool }, saidNoKey: saidNoKey, cause: cause,
-                       missingBefore: missingBefore, savedAfter: model.said != nil && model.failure == nil,
-                       missingAfter: rig.store.copies.schedule.keyMissing,
-                       rowAfter: rig.store.copies.schedule.warning(saved: model.failure, savedAt: model.failedAt),
-                       recorded: CopyKept.keyed(fleet: Self.fleet, in: AppDefaults.store))
+            let kept = names.map { (try? Data(contentsOf: rig.folder.appendingPathComponent($0))) ?? Data() }
+            return Seen(keyed: rig.confirms.map { $0["keyed"] as? Bool }, makers: rig.confirms.map { $0["maker"] as? String },
+                        theHubs: kept.map { $0 == rig.copy },
+                        keyText: kept.map { $0.range(of: Data("PRIVATE KEY-----".utf8)) != nil
+                            || $0.range(of: Data(OwnerAccess.member.utf8)) != nil },
+                        failure: rig.store.copies.schedule.failure ?? model.failure, saved: model.said != nil)
         }
-        #expect(saw == Saw(keyed: [false, false, true], saidNoKey: true, cause: true, missingBefore: true,
-                           savedAfter: true, missingAfter: false, rowAfter: nil,
-                           recorded: [names[0]: false, names[1]: false, names[2]: true]))
+        #expect(seen == Seen(keyed: [true, true], makers: ["mac", "mac"], theHubs: [true, true], keyText: [false, false],
+                             failure: nil, saved: true))
     }
 
-    /// **Retention's read of one copy** (`FleetCopyKeeper.carriesKey`): true for a copy with the key, false for a copy on
-    /// this Mac with none, and nil for an iCloud placeholder, whose bytes are not here and are never read. The bug that
-    /// it catches: false for a copy whose key nobody can read, which lets the copy with the key go.
-    @Test func retentionReadsAKeyOnlyFromBytesThatAreHere() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("carries-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let bare = folder.appendingPathComponent("founderizer-\(Self.fleet)-20261125T080000Z.zip")
-        try FileManager.default.copyItem(at: Self.fixture, to: bare)
-        let keyed = try #require(OwnerAccess.withKey(try OwnerAccess.checkHubForm(bare)) { _ in Self.key })
-        let placeholder = folder.appendingPathComponent(".founderizer-\(Self.fleet)-20261124T080000Z.zip.icloud")
-        try Data("<plist/>".utf8).write(to: placeholder)
-        #expect(FleetCopyKeeper.carriesKey(keyed) == true)
-        #expect(FleetCopyKeeper.carriesKey(bare) == false)
-        #expect(FleetCopyKeeper.carriesKey(placeholder) == nil)
+    /// **A copy that an older app kept with the key leaves the owner's folder in its turn** (Q-R01): the folder holds such a copy,
+    /// the oldest, with the fleet's key in plain text as `owner-access.key`, and the seven copies after it; one automatic
+    /// copy more, and the newest seven stay, so it goes. The bug that it catches: retention that still keeps the newest
+    /// copy with the key, which keeps a root key of every server in iCloud Drive for as long as the copies run.
+    @Test func anOlderCopyWithTheKeyGoesInItsTurn() async throws {
+        struct Left: Sendable, Equatable { let made: Int32; let older: Bool; let copies: Int }
+        let older = "founderizer-\(Self.fleet)-20261101T080000Z.zip"
+        let (left, _) = try await ViewHost.onMainLoop(limit: 90) { () -> Left in
+            let rig = try Rig()
+            defer { rig.stop() }
+            let now = Date()
+            let manager = FileManager.default
+            for day in 0..<7 {
+                let name = "founderizer-\(Self.fleet)-202611\(20 + day)T080000Z.zip"
+                try manager.copyItem(at: Self.fixture, to: rig.folder.appendingPathComponent(name))
+                try manager.setAttributes([.modificationDate: now.addingTimeInterval(Double(-(day + 1)) * 86_400)],
+                                          ofItemAtPath: rig.folder.appendingPathComponent(name).path)
+            }
+            let withKey = rig.folder.appendingPathComponent(older)
+            try manager.copyItem(at: Self.fixture, to: withKey)
+            let key = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 7 + 3) })))
+            let python = Process()
+            python.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+            python.arguments = ["-c", """
+                import sys, zipfile
+                with zipfile.ZipFile(sys.argv[1], "a") as z:
+                    z.writestr(sys.argv[2], sys.argv[3])
+                """, withKey.path, OwnerAccess.member, key.privateFile]
+            try python.run()
+            python.waitUntilExit()
+            try manager.setAttributes([.modificationDate: now.addingTimeInterval(-30 * 86_400)], ofItemAtPath: withKey.path)
+            rig.take("founderizer-\(Self.fleet)-20261202T080000Z.zip", at: now)
+            let names = try manager.contentsOfDirectory(atPath: rig.folder.path).filter { CopyFolder.isACopy(onDisk: $0) }
+            return Left(made: python.terminationStatus, older: names.contains(older), copies: names.count)
+        }
+        #expect(left == Left(made: 0, older: false, copies: 7))
     }
 }

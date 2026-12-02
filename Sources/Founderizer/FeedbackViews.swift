@@ -28,11 +28,15 @@ struct FeedbackBox: View {
 
     var body: some View {
         let words = Binding(get: { text }, set: { store.feedbackDrafts[key] = $0.isEmpty ? nil : $0 })
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let files = store.readyFiles(for: key)
-        let canSend = store.canWrite && store.canChat(with: feedback.recipient) && !store.filesAreWaiting(for: key)
-            && trimmed.count <= 16_000 && (!trimmed.isEmpty || !files.isEmpty)
+        let quotes = store.quotes(for: key)
+        let composed = ChatQuote.compose(quotes, message: text)
+        // (a file that a message of this box carries already is on its way with it; its chat's own lane: R23)
+        let away = store.filesOnTheirWay(in: key)
+        let files = store.readyFiles(for: key).filter { !away.contains($0) }
+        let canSend = store.canWrite(in: store.chatScope(for: feedback.recipient)) && store.canChat(with: feedback.recipient)
+            && !store.filesAreWaiting(for: key) && composed.count <= 16_000 && (!composed.isEmpty || !files.isEmpty)
         return ComposerCapsule(focus: $focused) {
+            QuotedChipsStrip(store: store, composer: key)
             // The files that wait, and what is wrong with the text or a file, over the line, as in the chat's composer.
             StagedFilesStrip(store: store, composer: key)
             if let held = store.heldKey, held.composer == key {
@@ -40,7 +44,7 @@ struct FeedbackBox: View {
                     keepHeldKey(held, words: words)
                 }
             }
-            if trimmed.count > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
+            if composed.count > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
             if let line = store.fileError(for: key) {
                 Text(line).font(ChatStyle.detail).foregroundStyle(.orange).help(store.fileCause(for: key) ?? "")
             }
@@ -57,7 +61,11 @@ struct FeedbackBox: View {
                     return .handled
                 }
                 .composerField(alone: !store.supportsAttachments)
-                .onChange(of: text) { _, now in heldKeyCheck(now) }
+                .onChange(of: text) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(quotes, message: now)) }
+                .onChange(of: quotes) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(now, message: text)) }
+                .onChange(of: store.quoteFocusComposer) { _, target in
+                    if target == key { focused = true; store.quoteFocusComposer = nil }
+                }
             SendSlot(shows: canSend) {
                 Button { send() } label: { SendMark(agent: feedback.recipient) }
                     .buttonStyle(FleetIconButtonStyle(filled: true)).keyboardShortcut(.return, modifiers: .command)
@@ -78,7 +86,8 @@ struct FeedbackBox: View {
 
     /// Sends his feedback, unless it holds what looks like a key that he did not choose to keep.
     private func send() {
-        if SecretEntryView.isOffered(by: store) && !keyAllowed && KeyInText.contains(text) {
+        let typed = ChatQuote.ownerTypedText(store.quotes(for: key), message: text)
+        if SecretEntryView.isOffered(by: store) && !keyAllowed && KeyInText.contains(typed) {
             store.heldKey = HeldKey(composer: key, hold: .text)
             return
         }
@@ -195,8 +204,16 @@ struct FeedbackRows: View {
 extension FleetStore {
     /// **His feedback on its way**: his message to the feedback's agent on its way (`messageOnItsWay`) when it names
     /// what the card names, or `kept`, the one that a card saw go, once the hub confirmed it.
+    /// From its chat's own lane: this card's message there, also behind another message of that chat (R23).
     func feedbackOnItsWay(_ feedback: Feedback, kept: PendingRequest? = nil) -> PendingRequest? {
-        messageOnItsWay(to: feedback.recipient, kept: kept).flatMap { $0.about == feedback.about ? $0 : nil }
+        let lane = chatScope(for: feedback.recipient)
+        let mine = outboxQueue.requests(in: lane).first {
+            $0.needID == nil && $0.command == nil && $0.replacesRequestID == nil && $0.about == feedback.about
+                && ($0.recipient ?? "manager") == feedback.recipient
+        }
+        return WordsOnTheirWay.message(to: feedback.recipient, pending: mine, kept: kept, receipt: lastReceipt(in: lane),
+                                       hub: hub, database: state?.db, messages: state?.messages ?? [])
+            .flatMap { $0.about == feedback.about ? $0 : nil }
     }
 }
 
@@ -205,7 +222,7 @@ extension View {
     /// copy, as a chat keeps its own (`ManagerView.sent`): the store lets the request go with its receipt, a round trip
     /// before that reading, and his bubble would leave the card for that round trip.
     func keepsFeedbackSent(_ sent: Binding<PendingRequest?>, store: FleetStore, feedback: Feedback?) -> some View {
-        onChange(of: store.pending?.requestID, initial: true) { _, _ in
+        onChange(of: store.outboxRequests.map(\.requestID), initial: true) { _, _ in
             if let feedback, let request = store.feedbackOnItsWay(feedback) { sent.wrappedValue = request }
         }
     }

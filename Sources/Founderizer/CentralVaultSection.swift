@@ -3,26 +3,19 @@ import Observation
 import os
 import SwiftUI
 
-/// **The fleet's central vault, kept by this Mac by itself** (owner feature `central_vault`).
+/// **The fleet's central vault, kept by this Mac by itself** (owner feature `central_vault`; the owner, 24 October
+/// 2026: "this should be automatically setup, even under the hood if we dont need anything!").
 ///
-/// The owner, 24 October 2026: "this should be automatically setup, even under the hood if we dont need anything!"
-/// So nothing here waits for a page or a button. The store's own poll ticks this model on every page, and about once
-/// a minute it reads `GET /ui/vault` and does what `VaultPlan` decides: it installs the central vault on the hub's
-/// machine over this Mac's SSH connection with this Mac's owner key, from root's own clone at its one fixed place
-/// (`CentralVaultRemote.rootKit`), and pins the key that the install printed there, so that the hub's word is never the
-/// only word about it; it makes a recovery code, keeps it in this Mac's keychain and nowhere else, and sends its key,
-/// signed; and it pins each server whose vault key it reads over SSH, at an address that this Mac's own Tailscale says
-/// is that server, and finds equal to the key the hub reports. When the vault runs another program than the hub's
-/// release, it runs the install's root step again, which brings the vault up to date and keeps everything it holds.
-/// A step that fails is tried again after 10 minutes, at most 6 times in a row, and then the Secrets page has a row for
-/// it with Retry; the update has no row, and the next release's program starts its tries again.
-///
-/// At the end of a round it also keeps the hub's TCP window (`HubTCP`, the owner, 10 November 2026: "Yes, every
-/// hub"): once for each hub, it runs `hubsetup.py tcp` from the same clone on the hub's machine, because a hub
-/// installed before release 2026.11.293 gets that value from root only. That run is not a step of the plan and has no
-/// row. The round waits for it, as it waits for the vault's own steps, and its outcome changes none of their tries.
-///
-/// It lives in the store, one for each hub address, so that a step that takes minutes goes on whatever page shows.
+/// A pass (`background`) reads `GET /ui/vault` and does what `VaultPlan` decides, over this Mac's SSH connection and
+/// with this Mac's owner key, which never leaves it: the install, the recovery key, the pin of each server's vault key
+/// and its re-sign before it grows old, the pool statements that the hub's default owes (`standing.due`), and the
+/// hub's TCP, port, seed and key-swap steps. It runs on an event of `OwnerSigningCoordinator` (the app's start, a
+/// Connect, a new mark of the hub's vault or servers, a retry that a failed step set, and the hourly pass), never on
+/// the window's poll. The vault's program also takes each signed release from root's own timer on the hub's machine
+/// (`hubsetup.maintain_central_vault`), with no Mac open; the update step here is for a hub whose timer cannot. A step
+/// that fails is tried again after 10 minutes, at most 6 times in a row, and then the Secrets page has a row for it
+/// with Retry. The model also gives the vault's pages their reading (`refreshReading`) and runs the owner's own
+/// install, removal and repair.
 @MainActor @Observable
 final class CentralVaultModel {
     private static let log = Logger(subsystem: "com.founderizer.app", category: "vault")
@@ -131,32 +124,63 @@ final class CentralVaultModel {
         return own + (isHub ? [install?.reason, update?.reason].compactMap { $0 } : [])
     }
 
-    // MARK: the poll
-
-    /// Called from the store's poll, every few seconds on every page: it reads the vault once a minute (a hub without
-    /// one every 5 minutes), and does nothing else in between. A wake of the hub's change signal (`woken`) reads it at
-    /// once on a hub that has one, because the vault's state is one of the changes the hub announces.
-    func tick(store: FleetStore, now: Date = Date(), woken: Bool = false) {
-        guard !working, store.hub == hub, store.isFresh, store.state?.db != nil else { return }
-        guard (woken && served == true)
-                || lastRead.map({ now.timeIntervalSince($0) >= (served == false ? 300 : 60) }) ?? true else { return }
-        lastRead = now
+    /// Update the visible page's reading. This never starts any infrastructure work.
+    func refreshReading(_ store: FleetStore) async {
+        guard !working, store.hub == hub, store.isFresh, let generation = store.state?.db else { return }
+        if database == generation, let lastRead, Date().timeIntervalSince(lastRead) < 15 { return }
         working = true
-        Task {
-            await rounds(store)
-            working = false
+        defer { working = false }
+        if await read(store) { lastRead = Date() }
+    }
+
+    /// One pass of the vault's own work (`rounds`), from `OwnerSigningCoordinator`. It waits for a page's read or an
+    /// install of the owner's that runs now. Gives when a step of the plan that failed in it is due again, or none: a
+    /// step that gave up waits for the owner's Retry, and an update or a re-sign that gave up for the hourly pass. A
+    /// pass whose reading was not fresh, or whose first read of the vault failed, did not run.
+    func background(store: FleetStore) async -> OwnerSigningPass {
+        while working {
+            guard !Task.isCancelled, store.hub == hub else { return .ran(retry: nil) }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return .ran(retry: nil) }
         }
+        guard !Task.isCancelled, store.hub == hub else { return .ran(retry: nil) }
+        guard store.isFresh, store.state?.db != nil else { return .notRun }
+        working = true
+        defer { working = false }
+        guard await rounds(store) else { return .notRun }
+        lastRead = Date()
+        let tries = VaultOwedTries(install: install, recovery: recovery, update: update, servers: servers)
+        return .ran(retry: OwnerSigningTriggers.retry(after: tries.all, now: Date().timeIntervalSince1970))
+    }
+
+    /// Initialize trust as part of the install that the owner requested. Root and owner keys stay on their devices.
+    func installedServer(_ machine: String, store: FleetStore) async {
+        while working {
+            guard !Task.isCancelled, store.hub == hub else { return }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+        }
+        guard !Task.isCancelled, store.hub == hub, store.isFresh else { return }
+        working = true
+        defer { working = false }
+        added(machine)
+        await rounds(store)
+        store.serverStatements.forHub(hub).submit(store: store)
+        await OwnerAccessModel.install(on: machine, hub: hub, store: store)
+        if let database = store.state?.db {
+            BrowserProvisioning.apply(on: machine, store: store, hub: hub, database: database)
+        }
+        if store.hub == hub { await DoorSyncModel.forActions(in: store).provision(store: store) }
     }
 
     /// Read, decide, act, and again: an install goes on to its recovery key and its servers in one go. Each step leaves
     /// the facts changed, by its success or by its try, so the rounds end; five is more than one install needs. The two
     /// record files are read once at the start (`RecordKeeper.reread`): a change of this app goes through their one
-    /// keeper, and it reads the file itself.
-    private func rounds(_ store: FleetStore) async {
+    /// keeper, and it reads the file itself. Gives false when its first read failed, so nothing was decided.
+    @discardableResult
+    private func rounds(_ store: FleetStore) async -> Bool {
         note(removals.reread())
         note(keySwap.reread())
-        for _ in 0..<5 {
-            guard await read(store) else { return }
+        for round in 0..<5 {
+            guard await read(store) else { return round > 0 }
             await unpinRemoved(store)
             switch plan.step {
             case .install: await installOwn(store, pressed: false)
@@ -171,10 +195,11 @@ final class CentralVaultModel {
                     await poolRound(store)
                 }
                 await keepPortsRule(store)      // last: its run can wait up to an hour for apt's lock
-                return
+                return true
             }
         }
         _ = await read(store)
+        return true
     }
 
     /// At most this many pool statements a round (`poolRound`): the rest wait for the next round, which reads the hub's
@@ -197,6 +222,9 @@ final class CentralVaultModel {
         let fresh: VaultReading?
         do { fresh = try await VaultClient().reading(hub: hub, database: database) } catch { return false }
         guard store.hub == hub, store.state?.db == database else { return false }
+        // A hub that started seconds ago has not read its vault yet: its reading says nothing of a vault, so it decides
+        // nothing, as a read that failed, and no install runs on it.
+        if let fresh, !fresh.vaultRead { return false }
         if self.database != database {        // another generation starts clean
             install = nil; recovery = nil; otherOwner = false; takeOverProblem = nil
             confirmedRecovery = nil; confirmedPins = [:]; update = nil; updateFor = nil; tcpWindow = nil; tcpWindowFor = nil
@@ -215,6 +243,12 @@ final class CentralVaultModel {
         self.database = database
         served = fresh != nil
         reading = fresh
+        if let fresh {
+            // a try of a step that this reading's plan no longer takes ends here (`VaultOwedTries`)
+            let owed = VaultOwedTries(install: install, recovery: recovery, update: update, servers: servers)
+                .owed(after: fresh)
+            (install, recovery, update, servers) = (owed.install, owed.recovery, owed.update, owed.servers)
+        }
         if let fleet = fresh?.fleetID, !removedHere.isEmpty || !addedHere.isEmpty {
             let (marked, joined) = (removedHere, addedHere)
             changeRemovals { record in
@@ -283,7 +317,10 @@ final class CentralVaultModel {
             removedHere[machine] = at
         }
         unpins[machine] = nil; servers[machine] = nil
-        tick(store: store, woken: true)
+        Task {
+            guard await read(store) else { return }
+            await unpinRemoved(store)
+        }
     }
 
     /// True when the owner removed `machine` on this Mac: also during a step that was on its way when he did.
@@ -537,6 +574,8 @@ final class CentralVaultModel {
         defer { working = false }
         guard store.hub == hub, let database = store.state?.db else { throw Stop(String(l10n: "Founderizer has no current status of the hub.")) }
         pressed()                       // the owner's own press
+        _ = await read(store)
+        guard store.hub == hub, store.state?.db == database else { throw CancellationError() }
         let machine: String
         if let own = reading?.hub?.machine {
             machine = own

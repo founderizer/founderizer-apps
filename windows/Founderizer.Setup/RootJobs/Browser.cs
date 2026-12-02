@@ -55,7 +55,8 @@ public sealed record AgentUsers(IReadOnlyDictionary<string, AgentUsers.Entry> Us
 /// whether the service could keep the live proof for the agents' helpers. A field that does not read is none.</summary>
 public sealed record BrowserParts(
     string? State, IReadOnlyList<string> Missing, IReadOnlyDictionary<string, string> Files, string? Unit,
-    IReadOnlyList<BrowserPorts>? Ports, bool Added, long? Broker, long? Worker, bool? ProofKept)
+    IReadOnlyList<BrowserPorts>? Ports, bool Added, long? Broker, long? Worker, bool? ProofKept,
+    IReadOnlyDictionary<string, long> VerifiedScreens)
 {
     /// <summary>The value of a reading's <c>browser</c>: null for a reading with none.</summary>
     public static BrowserParts? Read(JsonElement? value)
@@ -65,7 +66,7 @@ public sealed record BrowserParts(
         return new BrowserParts(
             Text(Member("state")), Strings(Member("missing")) ?? [], FilesOf(Member("files")), Text(Member("unit")),
             PortsOf(Member("ports")), Flag(Member("added")) == true, Whole(Member("broker")), Whole(Member("worker")),
-            Flag(Member("proof_kept")));
+            Flag(Member("proof_kept")), ScreensOf(Member("verified_screens")));
     }
 
     internal static string? Text(JsonElement? value) => value is { ValueKind: JsonValueKind.String } text ? text.GetString() : null;
@@ -77,6 +78,18 @@ public sealed record BrowserParts(
 
     private static bool? Flag(JsonElement? value) =>
         value is { ValueKind: JsonValueKind.True or JsonValueKind.False } flag ? flag.GetBoolean() : null;
+
+    private static Dictionary<string, long> ScreensOf(JsonElement? value)
+    {
+        var screens = new Dictionary<string, long>(StringComparer.Ordinal);
+        if (value is { ValueKind: JsonValueKind.Object } map)
+            foreach (var member in map.EnumerateObject())
+            {
+                if (Whole(member.Value) is not { } port) return new(StringComparer.Ordinal);
+                screens[member.Name] = port;
+            }
+        return screens;
+    }
 
     private static IReadOnlyList<string>? Strings(JsonElement? value)
     {
@@ -518,14 +531,16 @@ public static partial class Browser
         static string N(long value) => BrowserWant.Number(value);
         foreach (var row in rows)
         {
-            if (!uids.TryGetValue(row.User, out var uid) || !IsDevtools(row.Devtools) || !IsScreen(row.Screen)) return null;
+            if (!uids.ContainsKey(row.User) || !Regex.IsMatch(row.User, "^fleet-[a-z][a-z0-9-]{1,25}$") || !IsDevtools(row.Devtools) || !IsScreen(row.Screen)) return null;
             var users = new List<long> { 0 };
             if (broker is { } known) users.Add(known);
-            users.Add(uid);
+            var suffix = row.User[6..];
+            var fullName = "fleet-browser-" + suffix;
+            var listener = fullName.Length <= 32 ? fullName : "fbr-" + suffix;
             var allowed = string.Join(", ", users.Select(N));
             lines.Add($"\t\toifname \"lo\" tcp dport {N(row.Devtools)} meta skuid != {{ {allowed} }} reject with tcp reset");
-            lines.Add($"\t\toifname \"lo\" tcp dport {N(row.Screen)} meta skuid != {{ 0, {N(worker)} }} reject with tcp reset");
-            lines.Add($"\t\toifname \"lo\" tcp sport {{ {N(row.Devtools)}, {N(row.Screen)} }} meta skuid != {N(uid)} drop");
+            lines.Add($"\t\toifname \"lo\" tcp dport {N(row.Screen)} meta skuid != {{ {allowed} }} reject with tcp reset");
+            lines.Add($"\t\toifname \"lo\" tcp sport {{ {N(row.Devtools)}, {N(row.Screen)} }} meta skuid != \"{listener}\" drop");
             lines.Add($"\t\toifname \"lo\" tcp dport {{ {N(row.Devtools)}, {N(row.Screen)} }} accept");
         }
         lines.Add($"\t\toifname \"lo\" tcp flags & (syn | ack) == syn tcp dport {{ {N(ScreenFirst)}-{N(ScreenLast)}, {N(DevtoolsFirst)}-{N(DevtoolsLast)} }} reject with tcp reset");
@@ -660,6 +675,7 @@ public static partial class Browser
         };
         var inPlace = state == "ready" && parts.Missing.Count == 0 && parts.Unit == "active"
                       && expected.All(e => parts.Files.TryGetValue(e.Key, out var there) && there == e.Value)
+                      && rows.All(r => parts.VerifiedScreens.TryGetValue(r.User, out var port) && port == r.Screen)
                       && parts.Files.ContainsKey("source") && parts.Files.ContainsKey("key") && parts.ProofKept != false;
         return inPlace ? new BrowserWork.Nothing() : new BrowserWork.Install(want);
     }
@@ -850,6 +866,18 @@ public static partial class Browser
             + $"  put {PortsPath} \"\" text \"$P\" && put {TablePath} \"\" text \"$T\" || {{ say write-failed; exit 0; }}\n"
             + $"  systemctl reload-or-restart fleet-browser-ports.service >/dev/null 2>&1   || nft -f \"$r{TablePath}\" >/dev/null 2>&1 || {{ say table-failed; exit 0; }}\n"
             + $"fi\n"
+            + "# Finish pending provisioning before the pass over the system units.\n"
+            + "( flock -w 60 8 ) 8>\"$r/run/fleet-browser-install.lock\" || { say lock-busy; exit 0; }\n"
+            + "for account in $(getent group fleet-browsers | cut -d: -f4 | tr ',' ' '); do\n"
+            + "  case \"$account\" in fleet-browser-*) agent=${account#fleet-browser-};; fbr-*) agent=${account#fbr-};; *) continue;; esac\n"
+            + "  \"$r/usr/local/sbin/fleet-agent-user\" \"--remove-browser=fleet-$agent\" || { say remove-failed; exit 0; }\n"
+            + "done\n"
+            + "for assignment in \"$r\"/etc/systemd/system/fleet-browser@*.service \"$r\"/etc/systemd/system/fleet-vnc@*.service \"$r\"/etc/systemd/system/fleet-browser-downloads@*.* \"$r\"/etc/systemd/system/fleet-browser-uploads@*.* \"$r\"/etc/tmpfiles.d/fleet-browser-*.conf \"$r\"/etc/sudoers.d/fleet-browser-*; do\n"
+            + "  [ -f \"$assignment\" ] || continue\n"
+            + "  base=${assignment##*/}\n"
+            + "  case \"$base\" in *@*.*) agent=${base#*@}; agent=${agent%.*};; fleet-browser-*.conf) agent=${base#fleet-browser-}; agent=${agent%.conf};; *) agent=${base#fleet-browser-};; esac\n"
+            + "  \"$r/usr/local/sbin/fleet-agent-user\" \"--remove-browser=fleet-$agent\" || { say remove-failed; exit 0; }\n"
+            + "done\n"
             + $"for u in $(getent passwd | awk -F: '$1 ~ /^fleet-[a-z][a-z0-9-]*$/ {{print $1}}'); do\n"
             + $"  systemctl is-active --quiet \"user@$(id -u \"$u\").service\" 2>/dev/null || continue\n"
             + $"  systemctl --user --machine=\"$u@.host\" stop fleet_browser.service fleet_vnc.service >/dev/null 2>&1\n"
@@ -859,6 +887,17 @@ public static partial class Browser
             + $"  p >= {ScreenFirst} && p <= {ScreenLast} || p >= {DevtoolsFirst} && p <= {DevtoolsLast} {{print p}}'   \"$s/listening\" | sort -nu | head -n 5 | tr '\n"
             + $"' ' '); rm -f \"$s/listening\"\n"
             + $"[ -z \"$l\" ] || {{ say \"units-running ${{l% }}\"; exit 0; }}\n"
+            + "rm -f \"$r/etc/systemd/system/nftables.service.d/zz-fleet-browser-uid.conf\" \"$r/etc/systemd/system/fleet-browser-ports.service.d/uid.conf\" \"$r/etc/systemd/system/fleet-vault.service.d/browser-runtime.conf\" \"$r/etc/tmpfiles.d/fleet-browser.conf\" || { say remove-failed; exit 0; }\n"
+            + "for link in bind4 bind6 connect4 connect6; do\n"
+            + "  rm -f \"$r/sys/fs/bpf/founderizer-browser/$link\" || { say remove-failed; exit 0; }\n"
+            + "done\n"
+            + "rmdir \"$r/sys/fs/bpf/founderizer-browser\" 2>/dev/null || :\n"
+            + "rights=\"$r/etc/sudoers.d/fleet-agents\"\n"
+            + "if [ -f \"$rights\" ] && grep -q ' ALL=(%fleet-browsers) NOSETENV: NOPASSWD: .*browser-proof' \"$rights\"; then\n"
+            + "  tmp=$(mktemp \"$r/etc/sudoers.d/.browser-XXXXXX\") && sed '/ ALL=(%fleet-browsers) NOSETENV: NOPASSWD: .*browser-proof/d' \"$rights\" > \"$tmp\" && chmod 440 \"$tmp\" && visudo -cqf \"$tmp\" && mv -f \"$tmp\" \"$rights\" || { rm -f \"$tmp\"; say remove-failed; exit 0; }\n"
+            + "fi\n"
+            + "rm -f \"$r/usr/local/lib/fleet-vault/browser-ports.py\" || { say remove-failed; exit 0; }\n"
+            + "rm -f \"$r/usr/local/lib/fleet-browser\" && rm -rf \"$r/usr/local/lib/fleet-browser-releases\" || { say remove-failed; exit 0; }\n"
             + $"rm -f \"$r{DropinPath}\"\n"
             + $"rmdir \"$r{DropinFolder}\" 2>/dev/null\n"
             + $"systemctl daemon-reload >/dev/null 2>&1\n"
@@ -950,6 +989,13 @@ public static partial class Browser
             + $"worker || {{ say worker-refused; exit 0; }}\n"
             + $"put {PortsPath} \"\" text \"$P\" && put {TablePath} \"\" text \"$T\" && put {UnitPath} \"\" text {unitText} && put {DropinPath} \"\" text {dropinText} || {{ say write-failed; exit 0; }}\n"
             + $"systemctl daemon-reload >/dev/null 2>&1 || {{ say table-failed; exit 0; }}\n"
+            + "vlib=\"$r/usr/local/lib/fleet-vault\"\n"
+            + "rev=$(cat \"$vlib/release-floor\") && printf '%s' \"$rev\" | grep -qxE '[0-9a-f]{40,64}' || { say write-failed; exit 0; }\n"
+            + "ops=\"$s/browser-upgrade\"\n"
+            + "env -i PATH=\"$PATH\" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -C \"$vlib/source.git\" cat-file blob \"$rev:host/ops-root\" > \"$ops\" && python3 -IS \"$ops\" --browser-upgrade || { say write-failed; exit 0; }\n"
+            + "while read -r agent port screen; do\n"
+            + "  [ \"$port\" = step ] || \"$r/usr/local/sbin/fleet-agent-user\" \"--browser=$agent\" || { say write-failed; exit 0; }\n"
+            + "done < \"$r/etc/fleet-browser/ports\"\n"
             + $"systemctl enable fleet-browser-ports.service >/dev/null 2>&1 && systemctl reload-or-restart fleet-browser-ports.service >/dev/null 2>&1 || {{ say table-failed; exit 0; }}\n"
             + $"say ok\n";
             }

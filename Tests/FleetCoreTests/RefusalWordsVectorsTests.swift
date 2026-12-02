@@ -57,12 +57,14 @@ struct RefusalWordsVectorsTests {
     /// wait for their Spanish.
     /// `steps_newest_app` (the press of an app that shows no steps, of an option that goes on to the next question of
     /// a card with steps, owner API 1.404) waits for its Spanish; an app that draws steps sends the whole press.
+    /// `hub_busy` (a request that finds each place of its kind taken: a 503 with Retry-After of a full hub, of its
+    /// long waits or of its uploads, 1 December 2026) waits for its Spanish.
     private static let waiting: Set<String> = ["about_unreadable", "bot_not_confirmed", "card_words_from_tool",
                                                "chat_account_from_tool", "copy_no_room", "copy_over_format",
-                                               "handle_from_tool", "handle_owner", "handle_taken", "invite_from_tool",
-                                               "join_file", "join_no_code", "join_two", "knowledge_key",
-                                               "knowledge_unread", "link_active", "link_channel", "link_file",
-                                               "link_from_tool", "link_key", "link_most", "link_no_agent",
+                                               "handle_from_tool", "handle_owner", "handle_taken", "hub_busy",
+                                               "invite_from_tool", "join_file", "join_no_code", "join_two",
+                                               "knowledge_key", "knowledge_unread", "link_active", "link_channel",
+                                               "link_file", "link_from_tool", "link_key", "link_most", "link_no_agent",
                                                "owner_code_from_tool", "people_most", "profile_unread",
                                                "restore_no_room", "role_from_tool", "role_no_set",
                                                "role_sets_contacts_off", "secret_app_setting", "secret_value_asked",

@@ -24,7 +24,7 @@ import Vision
         return try JSONSerialization.data(withJSONObject: [
             "schema_version": 1, "db": "undo-\(UUID().uuidString)", "time": now, "agents": agents, "tasks": tasks,
             "holds": holds, "outcomes": [], "notes": [], "needs": needs, "permissions": [], "messages": [], "reports": [],
-            "ui_features": [AnsweredMark.feature, "task_controls"]] as [String: Any])
+            "ui_features": [AnsweredMark.feature, "task_controls", NeedClarify.feature]] as [String: Any])
     }
 
     private static func need(_ id: Int, _ extra: [String: Any] = [:]) -> [String: Any] {
@@ -408,10 +408,10 @@ import Vision
             })
             ViewHost.turn(5) { holds.held[56] != nil }
             let held = holds.held[56]?.shown.choices == [0, 2]
-            // before their wait ends another request blocks the store: the hub refuses it, and it waits for his Discard
-            Task { _ = await store.command(.control(task: 41, action: .pause)) }
+            // before their wait ends another request in need 56's own scope blocks `.need(56)` while leaving `.task(41)` free
+            Task { _ = await store.command(.needTalk(need: 56), note: "Wait") }
             ViewHost.turn(10) { store.pending?.refusal != nil }
-            let blocked = !store.canWrite
+            let blocked = !store.canWrite(in: .need(56)) && store.canWrite(in: .task(41))
             ViewHost.turn(10) { holds.held[56] == nil }        // the wait ended
             ViewHost.turn(1)
             let posts = { hub.requests.filter { $0.method == "POST" && $0.path == "/ui/needs/56" } }

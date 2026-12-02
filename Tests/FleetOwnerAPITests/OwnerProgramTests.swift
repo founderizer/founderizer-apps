@@ -162,8 +162,12 @@ final class OwnerCLITests {
         #expect(started == 0 && out == [#"{"id": 1, "jsonrpc": "2.0", "result": {}}"#])
     }
 
-    @Test func noTableIsRefusedInWords() throws {
-        let (status, _, said) = run(["tools"], executable: try program(table: false))
+    @Test func standaloneProgramHasItsToolsAndABundleNeedsItsTable() throws {
+        let standalone = try program(table: false)
+        let (listed, words, _) = run(["tools"], executable: standalone)
+        #expect(listed == 0 && words.joined().contains("fleet_read"))
+        let bundle = home.appendingPathComponent("Example.app/Contents/MacOS/founderizer-cli")
+        let (status, _, said) = run(["tools"], executable: bundle)
         #expect(status == 1 && said.first?.hasPrefix("This program found no table of its tools") == true)
     }
 

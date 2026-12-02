@@ -1,8 +1,7 @@
 import Foundation
+import FleetCore
 
-/// **The table of the owner's tools**, as `owner_mcp.py --dump-tools` prints it and as the app carries it in
-/// `Contents/Resources/owner-tools.json`. It is made from the same objects that the Python server's own tools are, so
-/// the names, the words, the fields and the routes here are that server's, and the program keeps no copy of them.
+/// The owner tool catalog from `api/owner_schema.py`. The app and the Python server load the same released JSON.
 public struct OwnerTable: Sendable {
     /// What the program does with a tool of the table.
     public enum Kind: String, Sendable {
@@ -124,6 +123,16 @@ public struct OwnerTable: Sendable {
         public let text: String
     }
 
+    static func programTool(_ name: String) -> Tool {
+        // Both the named handler and its definition ship in this executable.
+        guard let source = HubWireCatalog.programTools[name], let row = JSONValue.parse(source),
+              let words = row["description"]?.string, let input = row["inputSchema"],
+              let annotations = row["annotations"] else { preconditionFailure("Missing owner tool: \(name)") }
+        return Tool(name: name, description: words, inputSchema: input, annotations: annotations,
+                    kind: .swift, route: "", fields: [], what: name, revisionPage: nil,
+                    requestIDFromArguments: false, feature: nil)
+    }
+
     public static func load(from file: URL) throws -> OwnerTable {
         guard let data = try? Data(contentsOf: file) else {
             throw Unreadable(text: "This program found no table of its tools at \(file.path). The Founderizer app "
@@ -154,7 +163,7 @@ public struct OwnerTable: Sendable {
             if kind.built {
                 guard let found = item["route"]?.string, let names = item["fields"]?.array,
                       let said = item["what"]?.string else { throw broken }
-                route = found
+                route = root["operations"]?[name]?["path"]?.string ?? found
                 fields = try names.map { guard let text = $0.string else { throw broken }; return text }
                 what = said
                 page = item["revision_page"]?.string
@@ -190,7 +199,7 @@ public struct OwnerTable: Sendable {
         for (name, value) in pageMap {
             guard let pair = value.array, pair.count == 2, let route = pair[0].string, let what = pair[1].string
             else { throw broken }
-            pages[name] = (route, what)
+            pages[name] = (root["operations"]?["page_" + name]?["path"]?.string ?? route, what)
         }
         guard let takesMap = root["PAGE_TAKES"]?.object else { throw broken }
         var takes: [String: [String]] = [:]

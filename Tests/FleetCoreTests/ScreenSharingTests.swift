@@ -9,13 +9,15 @@ struct ScreenSharingTests {
     private let mac = ScreenSharingConnection(address: "100.64.0.3", user: "owner-example", port: 22)
 
     /// A server's entry of `GET /ui/servers` whose reading names its parts and two agents' users and ports.
-    private func server(state: String = "ready", users: [String: Any]? = nil, kind: String = "linux") throws -> ServerEntry {
+    private func server(state: String = "ready", users: [String: Any]? = nil, kind: String = "linux",
+                        verified: [String: Int] = ["fleet-alpha": 5911, "fleet-beta": 5912],
+                        reportedAt: Double = Date().timeIntervalSince1970) throws -> ServerEntry {
         let reading: [String: Any] = [
-            "source": "server", "os": ["name": "Ubuntu 24.04"], "runtimes": [:], "reported_at": 1_000_000.0,
+            "source": "server", "os": ["name": "Ubuntu 24.04"], "runtimes": [:], "reported_at": reportedAt,
             "stale": false, "user": "fleet",
             "agents": users ?? ["alpha": ["user": "fleet-alpha", "uid": 1002], "beta": ["user": "fleet-beta", "uid": 1003]],
             "browser": ["state": state, "missing": [], "files": [:], "unit": "active", "added": true, "worker": 1000,
-                        "ports": [["user": "fleet-alpha", "devtools": 9301, "screen": 5911],
+                        "verified_screens": verified, "ports": [["user": "fleet-alpha", "devtools": 9301, "screen": 5911],
                                   ["user": "fleet-beta", "devtools": 9302, "screen": 5912]]]]
         let entry: [String: Any] = ["name": "app-1", "hub": false, "joined": true, "kind": kind, "agents": ["alpha", "beta"],
                                     "address": "100.80.1.7", "available": true, "why": [], "reading": reading]
@@ -116,6 +118,9 @@ struct ScreenSharingTests {
         #expect(try server().screenPort(of: "alpha") == 5911)
         #expect(try server().screenPort(of: "beta") == 5912)
         #expect(try server().screenPort(of: "gamma") == nil)
+        #expect(try server(reportedAt: 100).screenPort(of: "alpha", at: 700) == nil)
+        #expect(try server(verified: [:]).screenPort(of: "alpha") == nil)
+        #expect(try server(verified: ["fleet-alpha": 5912]).screenPort(of: "alpha") == nil)
         #expect(try server(state: "missing").screenPort(of: "alpha") == nil)
         #expect(try server(kind: "mac").screenPort(of: "alpha") == nil)
         #expect(try server(users: ["alpha": ["user": "fleet-other", "uid": 1009]]).screenPort(of: "alpha") == nil)

@@ -190,7 +190,7 @@ private func receiptRow(_ request: PendingRequest) -> [String: Any] {
     defaults.set(pending.text, forKey: "managerDraft")
     defaults.set(["13": "An answer with \(canary)"], forKey: "answerDrafts")
     defaults.set(["vps": canary, "studio": canary], forKey: "agentDrafts")
-    let redacted = try outbox.rejectSecret(matching: pending.requestID, drafts: defaults)
+    let redacted = try outbox.rejectSecret(matching: pending.requestID, drafts: defaults).rejected
     #expect(redacted.text.isEmpty)
     #expect(redacted.requestID == pending.requestID)
     #expect(redacted.refusal != nil)

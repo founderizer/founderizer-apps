@@ -1,5 +1,7 @@
+import FleetClientPaths
 import Darwin
 import Foundation
+import FleetCore
 
 /// Something the agent must be told instead of a result. Its text is the whole answer and holds no secret.
 public struct OwnerRefusal: Error, Sendable, Equatable {
@@ -129,7 +131,8 @@ public enum OwnerComputerKey {
     public static func find(base: String, home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
                             lookup: (String) -> String? = systemLookup) -> (key: String, address: String)? {
         guard let (host, port) = parts(base) else { return nil }
-        let folder = home.appendingPathComponent(".founderizer/owner-keys", isDirectory: true)
+        let folder = FleetClientBuild.current.clientDirectory(in: home)
+            .appendingPathComponent("owner-keys", isDirectory: true)
         var address = canonical(host) ?? ""
         if address.isEmpty {
             let tail = "_\(port)"
@@ -196,18 +199,22 @@ public struct Transfer: Sendable, Equatable {
     /// 1,400 tasks answered 57 KB more than a call reads, and from that minute each tool refused. Every other answer
     /// that is no file keeps `call`.
     public static let state = Transfer(limit: 64 * 1024 * 1024, file: false)
-    static let stateRoute = "/ui/state"
+    static var stateRoute: String { HubWireRoutes.head.path }
     /// The read of the state that the program makes for itself where it reads the state's lists (`fleet_overview`,
     /// and the item before an answer with a choice: `state()`), `owner_mcp.py` STATE_READ: with the window of the
     /// tasks (owner API 1.254), so that it does not grow with the
     /// fleet's history. A hub from before 1.254 reads no such word and gives the whole answer. `fleet_read` with the
     /// page `state` stays the whole snapshot.
-    static let stateRead = stateRoute + "?tasks=window"
+    static var stateRead: String { statePath(HubWireRoutes.state_window) }
     /// The read for the hub's generation and its features alone, `owner_mcp.py` STATE_HEAD (owner API 1.256): the head
     /// of the state, which holds `db`, `ui_features` and no list, so a process of one call reads no task before that
     /// call. A hub from before 1.256 does not know `head` and answers the state: with the window of `stateRead` from
     /// 1.254 on, and whole before. Each of those answers holds both values too.
-    static let stateHead = stateRoute + "?head=1&tasks=window"
+    static var stateHead: String { statePath(HubWireRoutes.head) }
+
+    private static func statePath(_ op: HubWireOperation) -> String {
+        op.path + "?" + OwnerHub.urlencode(op.fixedQuery.map { ($0.name, $0.value!) })
+    }
     /// `hub.py` ATTACH_MAX: the largest file that the owner attaches.
     public static let attachment = Transfer(limit: 25 * 1024 * 1024, file: true)
     /// A copy of the fleet into the file at `path` (`take_backup`), with no limit of size: the hub's copy has none
@@ -612,7 +619,7 @@ public final class OwnerHub: @unchecked Sendable {
     /// database answers 409 to the old one, and this reads it again once, as the app does on that refusal.
     @discardableResult
     public func generation(fresh: Bool = false) throws -> String {
-        if fresh || generationValue == nil { _ = try read(Transfer.stateHead) }
+        if fresh || generationValue == nil { _ = try read(HubWireRoutes.head.method, Transfer.stateHead) }
         return generationValue!
     }
 
@@ -621,13 +628,13 @@ public final class OwnerHub: @unchecked Sendable {
     /// `answer_needs_you` reads an item of it before a choice of 0 or 1 (`AnswerDoor.press`), so that the command
     /// after it, if one goes, makes no second read.
     func state() throws -> JSONValue {
-        try read(Transfer.stateRead)
+        try read(HubWireRoutes.state_window.method, Transfer.stateRead)
     }
 
     /// One read of the state by `path` (`stateHead` for the generation, `stateRead` for the lists): the generation and
     /// the features of its answer are kept, whichever of the two it is.
-    private func read(_ path: String) throws -> JSONValue {
-        let answer = try call("GET", path)
+    private func read(_ method: String, _ path: String) throws -> JSONValue {
+        let answer = try call(method, path)
         guard answer.status == 200, let db = answer.data?["db"], db.truthy else {
             throw refusal(answer, "a read of the fleet")
         }
@@ -657,7 +664,7 @@ public final class OwnerHub: @unchecked Sendable {
     /// the route's own words, in their order; a null is left out.
     func answered(_ route: String, query: [(String, JSONValue)] = [], transfer: Transfer = .call) throws -> HubAnswer {
         func once() throws -> HubAnswer {
-            var words: [(String, String)] = route == "/ui/state" ? [] : [("db", try generation())]
+            var words: [(String, String)] = route == Transfer.stateRoute ? [] : [("db", try generation())]
             words += query.filter { !$0.1.isNull }.map { ($0.0, $0.1.pythonText) }
             let path = route + (words.isEmpty ? "" : "?" + Self.urlencode(words))
             return try call("GET", path, transfer: transfer)
@@ -675,8 +682,29 @@ public final class OwnerHub: @unchecked Sendable {
                     transfer: Transfer = .call) throws -> HubAnswer {
         let answer = try answered(route, query: query, transfer: transfer)
         guard answer.status == 200 else { throw refusal(answer, what) }
-        if route == "/ui/state" { noteFeatures(answer.data) }
+        if route == Transfer.stateRoute { noteFeatures(answer.data) }
         return answer
+    }
+
+    func answered(_ op: HubWireOperation) throws -> HubAnswer {
+        guard op.method == "GET" else { throw OwnerRefusal("Invalid owner read contract for " + op.path) }
+        return try answered(op.path)
+    }
+
+    func get(_ op: HubWireOperation, _ what: String, query: [(String, JSONValue)] = [],
+             transfer: Transfer = .call) throws -> HubAnswer {
+        guard op.method == "GET", query.allSatisfy({ op.query.contains($0.0) }) else {
+            throw OwnerRefusal("Invalid owner read contract for " + op.path)
+        }
+        return try get(op.path, what, query: query, transfer: transfer)
+    }
+
+    func command(_ op: HubWireOperation, _ body: [String: JSONValue], _ what: String,
+                 requestID: JSONValue?) throws -> JSONValue? {
+        guard op.method == "POST", Set(body.keys).isSubset(of: op.body) else {
+            throw OwnerRefusal("Invalid owner command contract for " + op.path)
+        }
+        return try command(op.path, body, what, requestID: requestID)
     }
 
     /// The agent's own `request_id` of a command, checked as `owner_mcp.py`'s `command` checks it before any request:
@@ -729,7 +757,7 @@ public final class OwnerHub: @unchecked Sendable {
 
     /// `GET /ui/team`'s SHA-256 of `team.json`, which every command that moves it carries.
     func teamSHA256() throws -> JSONValue {
-        try Self.teamSHA256(of: get("/ui/team", "a read of the team").data)
+        try Self.teamSHA256(of: get(HubWireRoutes.page_team, "a read of the team").data)
     }
 
     /// The same of a read of the team that the caller made already (`share_resource`, whose one read also serves its
@@ -862,7 +890,7 @@ public enum ClientLabel {
     }
 
     public static func read(home: URL) -> String {
-        let folder = home.appendingPathComponent(".founderizer", isDirectory: true)
+        let folder = FleetClientBuild.current.clientDirectory(in: home)
         let file = folder.appendingPathComponent("cli-client")
         if let saved = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
            isOwn(saved) {

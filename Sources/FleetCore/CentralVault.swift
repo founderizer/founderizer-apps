@@ -170,6 +170,11 @@ public struct VaultMachine: Decodable, Equatable, Identifiable, Sendable {
 public struct VaultPoolDue: Decodable, Sendable, Equatable {
     public let login: String
     public let `in`: Bool
+
+    public init(login: String, in inPool: Bool) {
+        self.login = login
+        self.in = inPool
+    }
 }
 
 /// `GET /ui/vault`: the central vault's status (nil while there is none), the hub's last word about reading it,
@@ -223,6 +228,10 @@ public struct VaultReading: Decodable, Sendable {
 
     /// The fleet this reading is about: the hub's own word, else the vault's.
     public var fleetID: String? { fleet ?? central?.fleet }
+
+    /// The hub has read its vault since it started: it has a status or an error. In its first seconds it has neither,
+    /// and its reading says nothing of a vault, so the app plans no install on it (`CentralVaultModel`, R22).
+    public var vaultRead: Bool { central != nil || error != nil }
 
     /// The central vault's key, only while the vault answers and the key is the one this Mac pinned at Set up: the
     /// one key Add secret seals to. Any other key, or none, leaves Add secret as it was.
@@ -312,9 +321,7 @@ public final class VaultClient: Sendable {
     /// `GET /ui/vault`, or nil from a hub that does not serve it (404): that hub has no central vault, and the app
     /// shows nothing new.
     public func reading(hub: URL, database: String) async throws -> VaultReading? {
-        var parts = URLComponents(url: hub.appendingPathComponent("ui/vault"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [.init(name: "db", value: database)]
-        var request = URLRequest(url: parts.url!)
+        var request = try HubWireRoutes.page_vault.read(at: hub, queryItems: [.init(name: "db", value: database)])
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (data, response) = try await session.hubData(for: request)
         guard let response = response as? HTTPURLResponse else { throw HubError.invalidResponse }
@@ -335,7 +342,7 @@ public final class VaultClient: Sendable {
                        requestID: UUID = UUID()) async throws -> VaultIntakeReceipt {
         let body = try VaultCommand.intake(requestID: requestID, database: database, login: login, ciphertext: ciphertext,
                                            statement: statement, signature: signature)
-        let receipt = try JSONDecoder().decode(VaultIntakeReceipt.self, from: await command("ui/vault/intake", hub: hub, client: client, body: body))
+        let receipt = try JSONDecoder().decode(VaultIntakeReceipt.self, from: await command(HubWireRoutes.intake.command(at: hub, client: client, data: body)))
         guard receipt.ok, receipt.request_id == requestID.uuidString.lowercased(), receipt.client == client, receipt.login == login else {
             throw HubError.invalidResponse
         }
@@ -360,8 +367,9 @@ public final class VaultClient: Sendable {
     /// owner (owner feature `signed_grants`): the vault seals a copy only for what the owner signed.
     public func grant(hub: URL, database: String, client: String, statement: String, signature: String,
                       requestID: UUID = UUID()) async throws -> VaultStatementReceipt {
-        try await signed("ui/vault/grant", hub: hub, database: database, client: client, statement: statement, signature: signature,
-                         requestID: requestID)
+        let body = try VaultCommand.signed(requestID: requestID, database: database, statement: statement, signature: signature)
+        let request = try HubWireRoutes.signed_grant.command(at: hub, client: client, data: body)
+        return try await statementReceipt(command(request), client: client, requestID: requestID)
     }
 
     /// The owner key's certificate of a phone's signing key (owner feature `door_calls`): `POST
@@ -409,7 +417,11 @@ public final class VaultClient: Sendable {
     private func signed(_ route: String, hub: URL, database: String, client: String, statement: String, signature: String,
                         requestID: UUID) async throws -> VaultStatementReceipt {
         let body = try VaultCommand.signed(requestID: requestID, database: database, statement: statement, signature: signature)
-        let receipt = try JSONDecoder().decode(VaultStatementReceipt.self, from: await command(route, hub: hub, client: client, body: body))
+        return try await statementReceipt(command(route, hub: hub, client: client, body: body), client: client, requestID: requestID)
+    }
+
+    private func statementReceipt(_ data: Data, client: String, requestID: UUID) throws -> VaultStatementReceipt {
+        let receipt = try JSONDecoder().decode(VaultStatementReceipt.self, from: data)
         guard receipt.ok, receipt.request_id == requestID.uuidString.lowercased(), receipt.client == client else { throw HubError.invalidResponse }
         return receipt
     }
@@ -420,6 +432,10 @@ public final class VaultClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(client, forHTTPHeaderField: "X-Fleet-Client")
         request.httpBody = body
+        return try await command(request)
+    }
+
+    private func command(_ request: URLRequest) async throws -> Data {
         let (data, response) = try await session.hubData(for: request)
         HubWrites.note(request)
         guard let response = response as? HTTPURLResponse else { throw HubError.invalidResponse }

@@ -134,6 +134,9 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         // Words that look like a key wait for his choice (KeyHold): they stay in the field, and "Keep it" lets them go.
         composer.HoldsKey = text => source.State.HoldsKey(KeyHold.Chat(agent), text);
         composer.KeepPressed += () => source.KeepKey(KeyHold.Chat(agent));
+        // A key that he pastes here waits for his choice too, and "Save it as a secret" puts it into Save a secret (U5d).
+        composer.PasteHold = () => KeyHold.Pasted(source.State, agent);
+        composer.SaveKey = key => Cards.SecretSheet.Save(this, source, agent, key);
         composer.SizeChanged += (_, _) => Lift();
         composer.PlusPressed += AddFiles;
         composer.Sent += () =>
@@ -347,16 +350,25 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     public void ShowEarlier()
     {
         shown += Screens.EarlierStep;
-        Show(state, DateTimeOffset.UtcNow, false);
+        source.ShowChatItems(agent, shown);
+        Show(source.State, DateTimeOffset.UtcNow, false);
     }
 
     public bool CanSendAnswer(RequestCard card) =>
-        AnswerBoxModel.CanSend(state, now, card.Answer.Draft, card.Answer.Files.Count, held: card.Answer.KeyHold is not null,
-                               wordsOnly: card.Answer.WordsOnly);
+        AnswerBoxModel.CanSend(state, now, card.Id, card.Answer.Draft, card.Answer.Files.Count,
+                               held: card.Answer.KeyHold is not null, wordsOnly: card.Answer.WordsOnly);
 
     public bool HoldsKey(string box, string text) => source.State.HoldsKey(box, text);
 
     public void KeepKey(string box) => source.KeepKey(box);
+
+    public (IKeyForms Forms, StoreState State)? KeyForms => source is IKeyForms forms ? (forms, state) : null;
+
+    public KeyHoldModel? PasteHold(long need) =>
+        source.State.Fleet?.Needs.FirstOrDefault(n => n.Id == need) is { } item ? KeyHold.Pasted(source.State, item.By) : null;
+
+    public bool SaveKey(long need, string? key) =>
+        source.State.Fleet?.Needs.FirstOrDefault(n => n.Id == need) is { } item && Cards.SecretSheet.Save(this, source, item.By, key);
 
     /// <summary>This chat as the page of an answer given here (HeldAnswer.Place): its Undo stands on the card's line here,
     /// and the pane's badge has it on every other page.</summary>
@@ -403,7 +415,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
 
 
 
-    public bool CanSendTicks(int ticked) => OptionsModel.CanSendTicks(state, DateTimeOffset.UtcNow, ticked);
+    public bool CanSendTicks(long need, int ticked) => OptionsModel.CanSendTicks(state, DateTimeOffset.UtcNow, need, ticked);
 
     public async void AddFiles(long need)
     {

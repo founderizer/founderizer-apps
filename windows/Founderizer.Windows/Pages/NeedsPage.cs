@@ -19,6 +19,7 @@ namespace Founderizer.Windows.Pages;
 internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
 {
     private readonly IFleetSource source;
+    private int limit = 60;
     private readonly PageServices services;
     private readonly Action<Page> go;
     private readonly LaneView lane;
@@ -74,7 +75,7 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         var lanes = new Grid { ColumnSpacing = 24 };
         lanes.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(341) });
         lanes.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        lane = new LaneView(this);
+        lane = new LaneView(this) { MoreRows = () => { limit += 60; Show(state, now, reduceMotion); } };
         lane.Footer(ended);
         lanes.Children.Add(lane);
         // at the top of its column, so that its height is its own and not the column's, which a scroll gives to what
@@ -125,11 +126,12 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         reduceMotion = reduce;
         // A new hub or generation: its files' ids can name other files.
         reads.Keep(next);
-        var model = Screens.Needs(next, chosen, order, at, ScreenContext.Local);
+        var model = Screens.Needs(next, chosen, order, at, ScreenContext.Local, limit);
         order = model.Order;
         // a request that his answer here sent away gives its place to the one at hand now (NeedsModel.Choice), so that it
         // does not come back to hand when the reading folds it
         chosen = model.Choice;
+        source.ObserveNeeds(chosen, limit);
         lane.Show(model.LaneHeading, model.OpenCount, model.Cards.Select(LaneCard.Of).ToList());
         ended.Show([], model.EndedCount == 0 ? null : model.EndedWords,
                    model.Ended.Select(day => (day.Day, (IReadOnlyList<EndedLine>)day.Rows
@@ -139,7 +141,7 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
             step.Visibility = Visibility.Visible;
             // The pictures of its options, as a message's: the request draws again when one came.
             step.Show(hand with { Options = reads.Mark(hand.Options) },
-                      AnswerBoxModel.CanSend(next, at, hand.Answer.Draft, hand.Answer.Files.Count,
+                      AnswerBoxModel.CanSend(next, at, hand.Id, hand.Answer.Draft, hand.Answer.Files.Count,
                                             held: hand.Answer.KeyHold is not null, wordsOnly: hand.Answer.WordsOnly));
             // **A request that comes to hand stands at its top** (the Mac's stage: a new scroll view for each request at
             // hand): the stage kept the place of the request before it, so after his answer at the foot of a long
@@ -221,7 +223,7 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         var s = source.State;
         if (s.HeldOnAPage() is not { Place.Kind: PageKind.Needs } held || held.Need != need || AnswerBadgeModel.Of(s, held) is not { } said)
             return;
-        var model = Screens.Needs(s, chosen, order, DateTimeOffset.UtcNow, ScreenContext.Local);
+        var model = Screens.Needs(s, chosen, order, DateTimeOffset.UtcNow, ScreenContext.Local, limit);
         var heard = said.Announced + (model.AtHand is { } next ? "\n" + next.Title : model.Empty ? "\n" + model.EmptyWords : "");
         var peer = Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.FromElement(this)
                    ?? Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(this);
@@ -260,13 +262,21 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
 
     public void KeepKey(string box) => source.KeepKey(box);
 
+    public (IKeyForms Forms, StoreState State)? KeyForms => source is IKeyForms forms ? (forms, state) : null;
+
+    public KeyHoldModel? PasteHold(long need) =>
+        source.State.Fleet?.Needs.FirstOrDefault(n => n.Id == need) is { } item ? KeyHold.Pasted(source.State, item.By) : null;
+
+    public bool SaveKey(long need, string? key) =>
+        source.State.Fleet?.Needs.FirstOrDefault(n => n.Id == need) is { } item && Cards.SecretSheet.Save(this, source, item.By, key);
+
     private readonly HashSet<(long, string)> openParts = new();
 
     public void Tick(long need, IReadOnlyCollection<int> choices) => Answered(need, () => source.Hold(need, CardAnswer.Ticked(choices), Page.Needs));
 
 
 
-    public bool CanSendTicks(int ticked) => OptionsModel.CanSendTicks(state, DateTimeOffset.UtcNow, ticked);
+    public bool CanSendTicks(long need, int ticked) => OptionsModel.CanSendTicks(state, DateTimeOffset.UtcNow, need, ticked);
 
     public async void AddFiles(long need)
     {

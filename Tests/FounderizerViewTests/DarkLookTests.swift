@@ -82,6 +82,7 @@ import Testing
         }
         #expect(found == [
             "AnsweredMarkView.swift: TagPanel",         // an answered mark's hover tag (`HoverTag`)
+            "ChatQuoteUI.swift: QuotePanel",            // the Quote selection pill and inline reply popover (`QuoteController`)
             "FleetMenu.swift: FleetMenuPanel",          // every list and right-click menu (`FleetMenu`)
             "FormRows.swift: ModalPanel",               // the card over the window (`fleetModal`)
             "NeedWindow.swift: NeedPanel",              // a request's own window (`NeedWindows`)

@@ -484,6 +484,7 @@ public sealed partial class SampleSource
                 Agent("manager")["last"] = new JsonObject { ["preview"] = AiSessionReply, ["side"] = "agent", ["ts"] = now - 180 };
                 break;
         }
+        KeyPictureMobile(mobile);   // the key card's states (PC piece U5d, SampleKeyForms.cs)
     }
 
     /// <summary>The message that the owner's AI session (Claude Code) sent to the manager in the state "ai-session", and

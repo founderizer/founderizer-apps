@@ -43,6 +43,33 @@ struct NeedsLaneTests {
             "outcomes": [], "notes": [], "needs": needs, "permissions": [], "messages": [], "reports": []]))
     }
 
+    @Test("The folded lane counts history and the expanded lane pages ended cards by answer time")
+    func aHistoricalCardThatReopenedAppearsOnlyAmongTheOpenCards() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cache = try ClientStateDB(file: folder.appendingPathComponent("needs.sqlite"))
+        let cursor = ClientStateDB.Cursor(db: "test-db", seq: 4)
+        let rows = [row(3, question: 25), row(4, answered: Self.at(10, 10))]
+        let tasks = [task(8, "working", owner: "leo", waitingOn: "Q-25"), task(9, "completed", owner: "mia")]
+        try cache.applySnapshot(JSONSerialization.data(withJSONObject: ["db": "test-db", "seq": 4,
+                                                                       "needs": rows, "tasks": tasks]))
+        var replaced = row(1, answered: Self.at(10, 15))
+        replaced["replaced_by"] = 3
+        let history = [replaced, row(2, answered: Self.at(10, 12)), row(3, answered: Self.at(9, 8))]
+        try cache.putBlock(JSONSerialization.data(withJSONObject: ["db": "test-db", "from": 0,
+                                                                    "mark": "a", "needs": history]),
+                           db: "test-db", list: "needs", from: 0, mark: "a")
+        let folded = try cache.needListIndex(endedLimit: 0, at: cursor)
+        let expanded = try cache.needListIndex(endedLimit: 1, at: cursor)
+        #expect(folded.open == [3] && folded.endedCount == 2 && folded.ended.isEmpty)
+        #expect(expanded.ended.map(\.id) == [2] && expanded.endedCount == 2)
+        #expect(try cache.needForCard(3, at: cursor)?.isOpen == true)
+        #expect(try cache.needForCard(1, at: cursor)?.replaced_by == 3)
+        let full = try hub(tasks: tasks, needs: rows)
+        let taskReading = try cache.needsTaskReading(full, at: cursor)
+        #expect(taskReading.tasks.map(\.id) == [8] && taskReading.needWaits == full.needWaits)
+    }
+
     @Test("The lane holds the requests that wait, the newest first, and not one whose answer is on its way")
     func theOpenRequests() throws {
         let needs = [try need(2), try need(7), try need(5, answered: Self.at(10, 16)), try need(9), try need(4)]

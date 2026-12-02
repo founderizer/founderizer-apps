@@ -338,29 +338,22 @@ public enum ServerBrowser {
         rows.map { "\($0.user) \($0.devtools) \($0.screen)\n" }.joined()
     }
 
-    /// **The table of these rows**, byte for byte as the contract gives it. Each rule holds only for a packet to this
-    /// server itself (`oifname "lo"`: also one to its own public address), so a connection to another host on a port of
-    /// these ranges, and a reply to a remote client's port, are left alone. Each DevTools port refuses every user but
-    /// root, the broker and the agent with a reset; each screen-sharing port every user but root and the worker user; a
-    /// packet from either port whose socket is not the agent's is dropped; and what is left for the agent's two ports
-    /// passes (`accept`). The last rule refuses each new connection to every other port of both ranges, to every user
-    /// (a SYN without its ACK: a packet of a connection that the rules let in before, or one with no socket, is left
-    /// alone), so a port whose row went
-    /// is closed, never open: a Browser or Shell box that goes off takes the row away at the next round, while the
-    /// agent's Chrome can still run for an open task (the S3b review, rounds 3 and 4). So both ranges are reserved
-    /// for the agents' browsers on this server. nil where a row's user has no uid, and where a row's DevTools port is
-    /// not in `devtoolsPorts` or its screen port not in `screenPorts`: `assign` keeps no such row, and this second guard
-    /// makes sure that no caller makes a rule for another port of the server (port 22, say).
+    /// Root and Vault can connect. Only the dedicated account can answer from a browser port.
+    /// The installed guard resolves the same names to kernel UIDs when it loads the live nft and BPF rules.
     public static func table(_ rows: [Ports], uids: [String: Int], broker: Int?, worker: Int) -> String? {
         var lines = [tableComment, "table inet fleet_browser", "delete table inet fleet_browser",
                      "table inet fleet_browser {", "\tchain out {", "\t\ttype filter hook output priority 0; policy accept;"]
         for row in rows {
-            guard let uid = uids[row.user], devtoolsPorts.contains(row.devtools), screenPorts.contains(row.screen)
+            guard uids[row.user] != nil, row.user.range(of: "^fleet-[a-z][a-z0-9-]{1,25}$", options: .regularExpression) != nil,
+                  devtoolsPorts.contains(row.devtools), screenPorts.contains(row.screen)
             else { return nil }
-            let allowed = ([0] + (broker.map { [$0] } ?? []) + [uid]).map(String.init).joined(separator: ", ")
+            let suffix = row.user.dropFirst(6)
+            let fullName = "fleet-browser-" + suffix
+            let listener = fullName.count <= 32 ? fullName : "fbr-" + suffix
+            let allowed = ([0] + (broker.map { [$0] } ?? [])).map(String.init).joined(separator: ", ")
             lines += ["\t\toifname \"lo\" tcp dport \(row.devtools) meta skuid != { \(allowed) } reject with tcp reset",
-                      "\t\toifname \"lo\" tcp dport \(row.screen) meta skuid != { 0, \(worker) } reject with tcp reset",
-                      "\t\toifname \"lo\" tcp sport { \(row.devtools), \(row.screen) } meta skuid != \(uid) drop",
+                      "\t\toifname \"lo\" tcp dport \(row.screen) meta skuid != { \(allowed) } reject with tcp reset",
+                      "\t\toifname \"lo\" tcp sport { \(row.devtools), \(row.screen) } meta skuid != \"\(listener)\" drop",
                       "\t\toifname \"lo\" tcp dport { \(row.devtools), \(row.screen) } accept"]
         }
         lines.append("\t\toifname \"lo\" tcp flags & (syn | ack) == syn tcp dport { \(screenPorts.lowerBound)-\(screenPorts.upperBound), "
@@ -522,6 +515,7 @@ public enum ServerBrowser {
                         "table": hash(table)]
         let inPlace = state == "ready" && parts.missing.isEmpty && parts.unit == "active"
             && expected.allSatisfy { parts.files[$0.key] == $0.value }
+            && rows.allSatisfy { parts.verifiedScreens[$0.user] == $0.screen }
             && parts.files["source"] != nil && parts.files["key"] != nil && parts.proofKept != false
         return inPlace ? .nothing : .install(want)
     }
@@ -785,6 +779,18 @@ public enum ServerBrowser {
                   systemctl reload-or-restart fleet-browser-ports.service >/dev/null 2>&1 \
                   || nft -f "$r\(tablePath)" >/dev/null 2>&1 || { say table-failed; exit 0; }
                 fi
+                # Finish pending provisioning before the pass over the system units.
+                ( flock -w 60 8 ) 8>"$r/run/fleet-browser-install.lock" || { say lock-busy; exit 0; }
+                for account in $(getent group fleet-browsers | cut -d: -f4 | tr ',' ' '); do
+                  case "$account" in fleet-browser-*) agent=${account#fleet-browser-};; fbr-*) agent=${account#fbr-};; *) continue;; esac
+                  "$r/usr/local/sbin/fleet-agent-user" "--remove-browser=fleet-$agent" || { say remove-failed; exit 0; }
+                done
+                for assignment in "$r"/etc/systemd/system/fleet-browser@*.service "$r"/etc/systemd/system/fleet-vnc@*.service "$r"/etc/systemd/system/fleet-browser-downloads@*.* "$r"/etc/systemd/system/fleet-browser-uploads@*.* "$r"/etc/tmpfiles.d/fleet-browser-*.conf "$r"/etc/sudoers.d/fleet-browser-*; do
+                  [ -f "$assignment" ] || continue
+                  base=${assignment##*/}
+                  case "$base" in *@*.*) agent=${base#*@}; agent=${agent%.*};; fleet-browser-*.conf) agent=${base#fleet-browser-}; agent=${agent%.conf};; *) agent=${base#fleet-browser-};; esac
+                  "$r/usr/local/sbin/fleet-agent-user" "--remove-browser=fleet-$agent" || { say remove-failed; exit 0; }
+                done
                 for u in $(getent passwd | awk -F: '$1 ~ /^fleet-[a-z][a-z0-9-]*$/ {print $1}'); do
                   systemctl is-active --quiet "user@$(id -u "$u").service" 2>/dev/null || continue
                   systemctl --user --machine="$u@.host" stop fleet_browser.service fleet_vnc.service >/dev/null 2>&1
@@ -794,6 +800,17 @@ public enum ServerBrowser {
                   p >= \(screenPorts.lowerBound) && p <= \(screenPorts.upperBound) || p >= \(devtoolsPorts.lowerBound) && p <= \(devtoolsPorts.upperBound) {print p}' \
                   "$s/listening" | sort -nu | head -n 5 | tr '\n' ' '); rm -f "$s/listening"
                 [ -z "$l" ] || { say "units-running ${l% }"; exit 0; }
+                rm -f "$r/etc/systemd/system/nftables.service.d/zz-fleet-browser-uid.conf" "$r/etc/systemd/system/fleet-browser-ports.service.d/uid.conf" "$r/etc/systemd/system/fleet-vault.service.d/browser-runtime.conf" "$r/etc/tmpfiles.d/fleet-browser.conf" || { say remove-failed; exit 0; }
+                for link in bind4 bind6 connect4 connect6; do
+                  rm -f "$r/sys/fs/bpf/founderizer-browser/$link" || { say remove-failed; exit 0; }
+                done
+                rmdir "$r/sys/fs/bpf/founderizer-browser" 2>/dev/null || :
+                rights="$r/etc/sudoers.d/fleet-agents"
+                if [ -f "$rights" ] && grep -q ' ALL=(%fleet-browsers) NOSETENV: NOPASSWD: .*browser-proof' "$rights"; then
+                  tmp=$(mktemp "$r/etc/sudoers.d/.browser-XXXXXX") && sed '/ ALL=(%fleet-browsers) NOSETENV: NOPASSWD: .*browser-proof/d' "$rights" > "$tmp" && chmod 440 "$tmp" && visudo -cqf "$tmp" && mv -f "$tmp" "$rights" || { rm -f "$tmp"; say remove-failed; exit 0; }
+                fi
+                rm -f "$r/usr/local/lib/fleet-vault/browser-ports.py" || { say remove-failed; exit 0; }
+                rm -f "$r/usr/local/lib/fleet-browser" && rm -rf "$r/usr/local/lib/fleet-browser-releases" || { say remove-failed; exit 0; }
                 rm -f "$r\(dropinPath)"
                 rmdir "$r\((dropinPath as NSString).deletingLastPathComponent)" 2>/dev/null
                 systemctl daemon-reload >/dev/null 2>&1
@@ -886,6 +903,13 @@ public enum ServerBrowser {
                 && put \(unitPath) "" text \(q(unitText)) && put \(dropinPath) "" text \(q(dropinText)) \
                 || { say write-failed; exit 0; }
                 systemctl daemon-reload >/dev/null 2>&1 || { say table-failed; exit 0; }
+                vlib="$r/usr/local/lib/fleet-vault"
+                rev=$(cat "$vlib/release-floor") && printf '%s' "$rev" | grep -qxE '[0-9a-f]{40,64}' || { say write-failed; exit 0; }
+                ops="$s/browser-upgrade"
+                env -i PATH="$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 git -C "$vlib/source.git" cat-file blob "$rev:host/ops-root" > "$ops" && python3 -IS "$ops" --browser-upgrade || { say write-failed; exit 0; }
+                while read -r agent port screen; do
+                  [ "$port" = step ] || "$r/usr/local/sbin/fleet-agent-user" "--browser=$agent" || { say write-failed; exit 0; }
+                done < "$r/etc/fleet-browser/ports"
                 systemctl enable fleet-browser-ports.service >/dev/null 2>&1 \
                 && systemctl reload-or-restart fleet-browser-ports.service >/dev/null 2>&1 || { say table-failed; exit 0; }
                 say ok
@@ -966,18 +990,20 @@ public struct ServerBrowserReading: Decodable, Equatable, Sendable {
     public let broker: Int?
     public let worker: Int?
     public let proof: [String: Int]?
+    public let verifiedScreens: [String: Int]
     public let proofKept: Bool?
 
     public init(state: String?, chrome: String? = nil, missing: [String] = [], files: [String: String] = [:],
                 unit: String? = nil, ports: [ServerBrowser.Ports]? = [], added: Bool = false, broker: Int? = nil,
-                worker: Int? = nil, proof: [String: Int]? = nil, proofKept: Bool? = nil) {
+                worker: Int? = nil, proof: [String: Int]? = nil, proofKept: Bool? = nil, verifiedScreens: [String: Int] = [:]) {
         self.state = state; self.chrome = chrome; self.missing = missing; self.files = files; self.unit = unit
         self.ports = ports; self.added = added; self.broker = broker; self.worker = worker; self.proof = proof
+        self.verifiedScreens = verifiedScreens
         self.proofKept = proofKept
     }
 
     private enum Keys: String, CodingKey {
-        case state, chrome, missing, files, unit, ports, added, broker, worker, proof, proof_kept
+        case state, chrome, missing, files, unit, ports, added, broker, worker, proof, proof_kept, verified_screens
     }
     public init(from decoder: Decoder) throws {
         let keys = try? decoder.container(keyedBy: Keys.self)
@@ -991,6 +1017,7 @@ public struct ServerBrowserReading: Decodable, Equatable, Sendable {
                   added: ((try? keys?.decodeIfPresent(Bool.self, forKey: .added)) ?? nil) ?? false,
                   broker: number(.broker), worker: number(.worker),
                   proof: (try? keys?.decodeIfPresent([String: Int].self, forKey: .proof)) ?? nil,
-                  proofKept: (try? keys?.decodeIfPresent(Bool.self, forKey: .proof_kept)) ?? nil)
+                  proofKept: (try? keys?.decodeIfPresent(Bool.self, forKey: .proof_kept)) ?? nil,
+                  verifiedScreens: (try? keys?.decode([String: Int].self, forKey: .verified_screens)) ?? [:])
     }
 }

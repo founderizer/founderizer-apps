@@ -83,8 +83,9 @@ struct StagedFilesStrip: View {
     var sending: [Int]?
 
     private var files: [FleetStore.StagedFile] {
-        // a skill's ZIP that a message gives is on its way too (`PendingRequest.givenFiles`)
-        let onItsWay = (store.pending?.attachments ?? []) + (store.pending?.givenFiles ?? [])
+        // a skill's ZIP that a message gives is on its way too (`PendingRequest.givenFiles`), from every request of
+        // this box in the Outbox (R23)
+        let onItsWay = store.filesOnTheirWay(in: composer)
         return store.stagedFiles(for: composer).filter { file in
             guard let id = file.attachmentID else { return sending == nil }
             return sending.map { $0.contains(id) } ?? !onItsWay.contains(id)

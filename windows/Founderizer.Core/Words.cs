@@ -435,8 +435,8 @@ public static partial class InlineMarks
     }
 
     /// <summary>The text's runs, each with its marks (the Mac's MessageText draws MessageBlock.inline's runs): bold,
-    /// italic, struck, inline code, and a link, whose address is only http, https or mailto (any other is its words with
-    /// no link). The same steps as <see cref="Plain"/>, so the runs' words joined are always <c>Plain(text)</c>; in the
+    /// italic, struck, inline code, and a link, whose address is only one that <see cref="LinkRule.Opens"/> takes (any
+    /// other is its words with no link). The same steps as <see cref="Plain"/>, so the runs' words joined are always <c>Plain(text)</c>; in the
     /// rare text where a mark changes what a later step reads, the text is one run with no mark.</summary>
     public static IReadOnlyList<InlineRun> Runs(string text)
     {
@@ -505,7 +505,7 @@ public static partial class InlineMarks
                     Emit();
                     var end = marked.IndexOf('\uE019', i);
                     var address = links[int.Parse(marked.AsSpan(i + 1, end - i - 1), CultureInfo.InvariantCulture)];
-                    open.Push(OpensInBrowser(address) ? address : null);
+                    open.Push(LinkRule.Opens(address) is null ? null : address);
                     i = end;
                     break;
                 case '\uE01A': Emit(); if (open.Count > 0) open.Pop(); break;
@@ -518,11 +518,6 @@ public static partial class InlineMarks
             return plain.Length == 0 ? [] : [new InlineRun(plain, false, false, false, false, null)];
         return runs;
     }
-
-    /// <summary>A link's address that the PC's browser may open: http, https or mailto, with something after it.</summary>
-    public static bool OpensInBrowser(string address) =>
-        Uri.TryCreate(address, UriKind.Absolute, out var uri) &&
-        (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeMailto);
 
     /// <summary>The words of a bare address, kept out of the emphasis and the entities: the reader takes them as they
     /// are written, so `https://example.com/**x**` is no bold and `&amp;` in it stays `&amp;`.</summary>
@@ -803,8 +798,10 @@ public static partial class ChatLine
         var open = tasks.Where(t => t.Owner == agent && !t.IsTerminal).ToList();
         if (open.Count == 0) return null;
         var last = open.OrderByDescending(Moved).First();
-        return open.Count == 1 ? last.Title : $"{last.Title} \u00b7 +{open.Count - 1}";
+        return DoingWords(last.Title, open.Count);
     }
+
+    internal static string DoingWords(string title, long count) => count == 1 ? title : $"{title} \u00b7 +{count - 1}";
 
     private static double Moved(MobileTaskHead task) => task.LastActivity ?? task.Started ?? task.Created;
 
@@ -832,8 +829,12 @@ public static partial class ChatLine
                                   IReadOnlyList<string>? features = null)
     {
         var heads = tasks as IReadOnlyCollection<MobileTaskHead> ?? tasks.ToList();
-        if (DoingNow(agent, heads) is { } doing && MovedAt(agent, heads) is { } moved && moved >= (last?.Ts ?? 0))
-            return doing;
+        return Preview(DoingNow(agent, heads), MovedAt(agent, heads), last, features);
+    }
+
+    internal static string? Preview(string? doing, double? moved, MobilePreview? last, IReadOnlyList<string>? features)
+    {
+        if (doing is not null && moved >= (last?.Ts ?? 0)) return doing;
         if (last is null) return null;
         var words = Plain(last.Preview);
         if (words is null) return null;

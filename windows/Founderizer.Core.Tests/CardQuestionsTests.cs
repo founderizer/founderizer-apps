@@ -165,8 +165,8 @@ public sealed class CardQuestionsTests
         var plain = State(Decode(Fleet(Steps(), feature: false)), Clock);
         Assert.AreEqual((0, -1, (int?)null), (CardOf(plain).Questions.Count, CardOf(plain).Options.Question, CardOf(plain).Options.Recommended),
                         "a hub that does not name the feature: the card of before, with no badge");
-        Assert.IsFalse(AnswerBoxModel.CanSend(state, Clock, "", 1, wordsOnly: CardOf(state).Answer.WordsOnly), "a file alone does not go on a card with steps");
-        Assert.IsTrue(AnswerBoxModel.CanSend(plain, Clock, "", 1, wordsOnly: CardOf(plain).Answer.WordsOnly), "a file alone goes on the card of before");
+        Assert.IsFalse(AnswerBoxModel.CanSend(state, Clock, Card, "", 1, wordsOnly: CardOf(state).Answer.WordsOnly), "a file alone does not go on a card with steps");
+        Assert.IsTrue(AnswerBoxModel.CanSend(plain, Clock, Card, "", 1, wordsOnly: CardOf(plain).Answer.WordsOnly), "a file alone goes on the card of before");
         var other = state with { Presses = state.Presses.SetItem(Card, new QuestionPresses(state.Hub!, "gen0", ValueList.Of(new[] { 0 }))) };
         Assert.AreEqual(0, CardOf(other).QuestionAtHand, "presses of another database show nowhere");
     }

@@ -931,6 +931,7 @@ public sealed class SetupStore
                         if (progress is { Step: "claim", State: ProgressState.Done } && installer.ClaimedHub is { } hub) Claimed(hub, log, Keep);
                     }, cancel).ConfigureAwait(false);
                     if (log.Done(settings.Now())) Keep();
+                    KeepConnection(installer.Reached, Founderizer.Setup.RootJobs.KeptConnections.HubMark, installer.ClaimedHub);
                     Set(x => x with { Install = x.Install with { Running = false, Checklist = checklist } });
                     return;
                 }
@@ -1071,12 +1072,14 @@ public sealed class SetupStore
             log.Hide(plan.Redactions);
             Set(s => s with { ManagerInstall = s.ManagerInstall with { Planned = plan.Steps.Select(p => p.Id).ToList() } });
             // The plan's key step sends the installer's key: the same key, or the server never reaches the private network.
-            var checklist = await new Installer(plan, authKey, clock: settings.JoinClock).RunAsync(settings.Remote, progress =>
+            var installer = new Installer(plan, authKey, clock: settings.JoinClock);
+            var checklist = await installer.RunAsync(settings.Remote, progress =>
             {
                 if (log.Note(progress.Step, Recorded(progress.State), settings.Now())) Keep();
                 Set(s => s with { ManagerInstall = s.ManagerInstall.Reported(progress, settings.Now()) });
             }, cancel).ConfigureAwait(false);
             if (log.Done(settings.Now())) Keep();
+            KeepConnection(installer.Reached, name, Uri.TryCreate(hub, UriKind.Absolute, out var joined) ? joined : null);
             Set(s => s with { ManagerInstall = s.ManagerInstall with { Running = false, Checklist = checklist } });
         }
         catch (OperationCanceledException) { throw; }
@@ -1086,6 +1089,19 @@ public sealed class SetupStore
             if (log.Stop(stopped.Stop, InstallRecord.WordsOf(error, target.Host), stopped.Cause, false, settings.Now())) Keep();
             Set(s => s with { ManagerInstall = s.ManagerInstall with { Running = false, Failure = error is InstallError e ? e.Plain(target.Host) : error.Message } });
         }
+    }
+
+    // ---------------------------------------------------------------- the kept connections (piece U4b-1)
+
+    /// <summary>**The connection that an install or a join reached, kept for the root jobs of a later start** (the Mac's
+    /// <c>InstallTargets.remember</c>): its host, user, port and the host of the owner's port, never a password or a key.
+    /// The hub's own install goes under <see cref="Founderizer.Setup.RootJobs.KeptConnections.HubMark"/>, because its
+    /// server's name is not known yet. A fault of the file stops nothing: the install has ended well.</summary>
+    private void KeepConnection(InstallTarget reached, string machine, Uri? hub)
+    {
+        if (hub is null) return;
+        try { settings.Records.Connections.Remember(reached, machine, hub); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 
     // ---------------------------------------------------------------- the hand-over
@@ -1379,11 +1395,29 @@ public sealed class SetupStore
         public void ForgetDeleted(CloudProvider provider, string id) { lock (store.deletedHere) store.deletedHere.Remove(provider.Raw() + "|" + id); }
         public bool DeletedBefore(CloudProvider provider, string id) { lock (store.deletedHere) return store.deletedHere.Contains(provider.Raw() + "|" + id); }
 
-        public Task ClearAppAsync(bool hubServerDeleted, CancellationToken cancel)
+        public async Task ClearAppAsync(bool hubServerDeleted, CancellationToken cancel)
         {
             S.HostKeys.ForgetAll();
             S.Records.Builds.Remove(r => r.Hub == hub);
             S.Records.Installs.Remove(r => r.Hub == hub);
+            // The connections that this hub's installs kept (piece U4b-1; the Mac's StartAgain forgets them too): a new
+            // install at the same address is then the one that the root jobs use. With the hub's server deleted, its pins
+            // of the central vault go too (the Mac's centralVaultPins). A fault here stops nothing of Start again.
+            // Off the window's thread: the connections' file waits for its lock with short sleeps (KeptConnections' retries).
+            if (Uri.TryCreate(hub, UriKind.Absolute, out var ended))
+                await Task.Run(() =>
+                {
+                    try
+                    {
+                        S.Records.Connections.Forget(ended);
+                        if (hubServerDeleted) S.Records.Pins.Forget(ended);
+                    }
+                    catch (Exception e) when (e is not OutOfMemoryException)
+                    {
+                        try { S.Records.Log?.Invoke($"Start again kept the old hub's connections or pins ({e.GetType().Name} 0x{e.HResult:X8})"); }
+                        catch (Exception) { }
+                    }
+                }, CancellationToken.None).ConfigureAwait(true);
             S.Choices.Set(SetupChoiceNames.ReportsWaiting, null);
             // The manager's first setup of the hub that goes, which no window shows again; and no change of this run
             // keeps it again until the run starts as a first one.
@@ -1409,7 +1443,6 @@ public sealed class SetupStore
             }
             store.Set(_ => new SetupState { HoldsFleetKey = S.Tailscale.IsHeld, Cloud = store.hubCloud.Now, ManagersCloud = store.managersCloud.Now });
             lock (store.markGate) store.marksEnded = false;
-            return Task.CompletedTask;
         }
     }
 

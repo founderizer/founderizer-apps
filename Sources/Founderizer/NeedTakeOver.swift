@@ -166,22 +166,25 @@ extension FleetStore {
     /// took his words' place): "Done" goes as its own words (`send(needID:words:)`). A press that comes while the hub
     /// cannot take it waits until it can, or until the request leaves (`waiting` tells the card at once that it waits).
     /// Nil once the hub has the answer, or once the request left meanwhile (its card then closes by the reading);
-    /// otherwise the words of the card's line.
+    /// otherwise the words of the card's line. **Its own lane and its own request decide** (R23): a message to another
+    /// agent that waits or goes meanwhile neither holds the press nor says that the answer did not go.
     func answerTakeOver(_ id: Int, waiting: () -> Void) async -> String? {
         if filesAreWaiting(for: Self.stageKey(need: id)) {
             return String(l10n: "A file waits in the request's answer box: answer it there.")
         }
-        let hub = hub, database = state?.db
-        if !canWrite { waiting() }
-        while !canWrite {
+        let hub = hub, database = state?.db, scope = OutboxScope.need(id)
+        if !canWrite(in: scope) { waiting() }
+        while !canWrite(in: scope) {
             if let storageError { return storageError }
             guard self.hub == hub, state?.db == database, openNeeds.contains(where: { $0.id == id }) else { return nil }
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return nil }
         }
         guard self.hub == hub, state?.db == database else { return nil }
-        await send(needID: id, words: "Done")
-        if pending == nil, sendError == nil, storageError == nil { return nil }
-        return sendError ?? storageError ?? String(l10n: "The answer did not reach the hub.")
+        let sent = await send(needID: id, words: "Done")
+        if sent == true { return nil }
+        // nothing was saved because the request left meanwhile: its card closes by the reading
+        if sent == nil, !openNeeds.contains(where: { $0.id == id }) { return nil }
+        return pending(in: scope)?.refusalLine ?? storageError ?? String(l10n: "The answer did not reach the hub.")
     }
 
     /// Closes the card of this request, and no other.

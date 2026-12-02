@@ -248,9 +248,10 @@ struct RootVectorsTests {
                               broker: Int? = 1001, job: String? = nil, hub: Bool = false, source: String = "server",
                               reportedAt: Double = time - 60, users: [String: Any]? = nil, browser: Bool = true,
                               kept: Bool? = nil, chrome: String? = nil, worker: String = "fleet",
-                              workerID: Int = 1000) -> [String: Any] {
+                              workerID: Int = 1000, verified: [String: Int]? = nil) -> [String: Any] {
         var parts: [String: Any] = ["state": orNull(state), "missing": missing, "files": files, "unit": orNull(unit),
                                     "ports": ports, "added": added, "worker": workerID, "chrome": orNull(chrome)]
+        if let verified { parts["verified_screens"] = verified }
         if let broker { parts["broker"] = broker }
         if let kept { parts["proof_kept"] = kept }
         var reading: [String: Any] = ["source": source, "os": ["name": "Ubuntu 24.04"], "runtimes": [:],
@@ -309,7 +310,7 @@ struct RootVectorsTests {
         let cases: [(String, [String: Any], [[String: Any]], [[String: Any]], [String: Any]?)] = [
             ("alpha wants the parts, and none is there", browserServer(), both, [], nil),
             ("the parts in place", browserServer(state: "ready", ports: [row], files: inPlace, missing: [], unit: "active",
-                                                  added: true, kept: true), both, [], nil),
+                                                  added: true, kept: true, verified: ["fleet-alpha": 5910]), both, [], nil),
             ("a live proof that no helper can read", browserServer(state: "ready", ports: [row], files: inPlace, missing: [],
                                                                    unit: "active", added: true, kept: false), both, [], nil),
             ("the table gone", browserServer(state: "table_missing", ports: [row], files: inPlace, missing: [],

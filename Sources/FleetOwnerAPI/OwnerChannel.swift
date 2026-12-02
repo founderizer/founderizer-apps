@@ -1,3 +1,4 @@
+import FleetClientPaths
 import Darwin
 import Foundation
 import Security
@@ -56,7 +57,8 @@ public enum OwnerChannel {
     /// **The socket's place**: the app's own folder of the user's Library (`~/Library/Application Support/Founderizer`,
     /// where the app keeps its other files), mode 700, and the socket in it with mode 600.
     public static func place(home: String) -> String {
-        (home.hasSuffix("/") ? String(home.dropLast()) : home) + "/Library/Application Support/Founderizer/app.sock"
+        let support = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("Library/Application Support")
+        return FleetClientBuild.current.appDirectory(in: support).appendingPathComponent("app.sock").path
     }
 
     /// The home folder of this process's user, from the user database and not from `HOME`, so that the app and the

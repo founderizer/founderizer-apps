@@ -4,7 +4,9 @@ using System.Linq;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Founderizer.Core;
+using Founderizer.Owner.Vault;
 using Founderizer.Windows.Marks;
+using Founderizer.Windows.Pages.Cards;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -34,7 +36,7 @@ internal interface IAnswers
     void Tick(long need, IReadOnlyCollection<int> choices);
     void Type(long need, string text);
     void Answer(long need);
-    bool CanSendTicks(int ticked);
+    bool CanSendTicks(long need, int ticked);
     /// <summary>The plus of a request's answer box: Windows' picker, and the files go to its composer ("need:&lt;id&gt;").</summary>
     void AddFiles(long need) { }
     /// <summary>A chip of the answer box: its cross (false) or Send it up again (true).</summary>
@@ -59,6 +61,15 @@ internal interface IAnswers
     /// store's StoreState.HoldsKey), and its "Keep it" (OwnerStore.KeepKey).</summary>
     bool HoldsKey(string box, string text) => false;
     void KeepKey(string box) { }
+
+    /// <summary>The guard of a pasted key in a request's box (PC piece U5d): the hold of a paste where the hub keeps secrets
+    /// (<see cref="KeyHold.Pasted"/>), else null; and "Save it as a secret" of a hold there, with the key that it took: true
+    /// once the card opened with it.</summary>
+    KeyHoldModel? PasteHold(long need) => null;
+    bool SaveKey(long need, string? key) => false;
+
+    /// <summary>The key card's forms and the state that the page shows (PC piece U5d), or null where the page has none.</summary>
+    (IKeyForms Forms, StoreState State)? KeyForms => null;
 
     /// <summary>Undo at the end of a folded card's answer line while his answer waits (OwnerStore.Undo), the mark that
     /// opens its task's page, and the task's Pause at the end of the line (OwnerStore.ControlAsync).</summary>
@@ -153,6 +164,8 @@ internal sealed class AnswerParts
         // words that look like a key stay in the box until "Keep it" (KeyHold), and do not fold the card
         answerBox.HoldsKey = text => answers.HoldsKey(KeyHold.Answer(need), text);
         answerBox.KeepPressed += () => answers.KeepKey(KeyHold.Answer(need));
+        answerBox.PasteHold = () => answers.PasteHold(need);
+        answerBox.SaveKey = key => answers.SaveKey(need, key);
         answerBox.PlusPressed += () => answers.AddFiles(need);
         Watch(answerBox.SendButton);
         answerBox.Sent += () =>
@@ -196,7 +209,10 @@ internal sealed class AnswerParts
             if (SecondClick()) return;
             // the cursor only for a field that the store opened (ClarifyField.Opened)
             var id = clarifyNeed;
-            if (answers.OpenClarify(id)) clarifyField.Opened(id);
+            if (!answers.OpenClarify(id)) return;
+            clarifyField.Opened(id);
+            // the store draws the field on the window's next turn (MainWindow's Changed): the thread hears of it first
+            ClarifyOpens?.Invoke();
         };
         clarifyBox = new Field(step ? 44 : 40, step ? 15 : 14, 16);
         // a text box reports a text that this view set as a change too: only his own words go to the store
@@ -206,6 +222,8 @@ internal sealed class AnswerParts
         };
         clarifyBox.HoldsKey = text => answers.HoldsKey(KeyHold.Talk(clarifyNeed), text);
         clarifyBox.KeepPressed += () => answers.KeepKey(KeyHold.Talk(clarifyNeed));
+        clarifyBox.PasteHold = () => answers.PasteHold(clarifyNeed);
+        clarifyBox.SaveKey = key => answers.SaveKey(clarifyNeed, key);
         Watch(clarifyBox.SendButton);
         clarifyBox.Sent += () =>
         {
@@ -223,6 +241,8 @@ internal sealed class AnswerParts
     public StackPanel Talk => talk;
     /// <summary>The link Needs clarification, or its field, which stands under the answer box.</summary>
     public FrameworkElement Clarify => clarifyPlace;
+    /// <summary>His press on the link opened the field, which the next model draws: the card grows (RequestCardView.Grows).</summary>
+    public event Action? ClarifyOpens;
 
     /// <summary>The talk of the request <paramref name="id"/>, and its link or field (null: the card takes no message).
     /// The field's words are loaded only as <see cref="ClarifyField.Show"/> says: when it comes to stand, when another
@@ -469,7 +489,7 @@ internal sealed class AnswerParts
         sendTicksWords.Text = OptionsModel.SendWords(ticked.Count);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(sendTicks, sendTicksWords.Text);
         sendTicks.Visibility = shown.Kind == OptionsKind.Ticks && ticked.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        sendTicks.IsEnabled = answers.CanSendTicks(ticked.Count);
+        sendTicks.IsEnabled = answers.CanSendTicks(need, ticked.Count);
     }
 
     private void DrawSending(bool on)
@@ -1120,7 +1140,7 @@ internal sealed class RequestCardView : Grid
     /// <summary>The marks of a card with steps, over its title (owner feature `need_steps`).</summary>
     private readonly QuestionMarks marks;
     /// <summary>The place of a key request's form (RequestAnswers.KeyForm; piece U5d).</summary>
-    private readonly KeyFormPlace keyForm = new();
+    private readonly KeyFormPlace keyForm;
     private RequestCard? card;
     private bool canSend;
     private string shownWhy = "", shownTask = "", shownTodo = "", shownDetails = "";
@@ -1131,6 +1151,9 @@ internal sealed class RequestCardView : Grid
         this.answers = answers;
         parts = new AnswerParts(answers, step: false);
         marks = new QuestionMarks(answers, step: false);
+        keyForm = new KeyFormPlace(answers, KeyFormAt.Card);
+        // his save's look changed: the card draws again (its head, its fold)
+        keyForm.Changed += () => { if (card is { } c) Show(c, canSend); };
 
         moreButton = new Button
         {
@@ -1142,9 +1165,13 @@ internal sealed class RequestCardView : Grid
         moreButton.Click += (_, _) =>
         {
             if (card is not { } c) return;
-            answers.SetOpen(c.Id, "more", !answers.IsOpen(c.Id, "more"));
+            bool opens = !answers.IsOpen(c.Id, "more");
+            answers.SetOpen(c.Id, "more", opens);
+            // Show all makes the card taller: in a thread, nothing over it moves (ThreadList.Grows)
+            if (opens) Grows?.Invoke();
             Show(c, canSend);
         };
+        parts.ClarifyOpens += () => Grows?.Invoke();
         links.Children.Add(moreButton);
         from.Children.Add(fromMark);
         from.Children.Add(fromWords);
@@ -1172,6 +1199,7 @@ internal sealed class RequestCardView : Grid
 
         stack.Children.Add(marks);
         stack.Children.Add(title);
+        stack.Children.Add(keyForm.Head);
         stack.Children.Add(answered);
         stack.Children.Add(why);
         stack.Children.Add(task);
@@ -1196,12 +1224,20 @@ internal sealed class RequestCardView : Grid
         });
     }
 
+    /// <summary>His press inside the card makes it taller (Show all, the field of Needs clarification), before the layout
+    /// that draws it: the thread keeps its top (ThreadList.Grows).</summary>
+    public event Action? Grows;
+
     public void Show(RequestCard next, bool sendable)
     {
         card = next;
         canSend = sendable;
         title.Text = next.Title;
-        bool folded = next.Folded;
+        // The key card (U5d): its form and its save, found first, because a save that runs, a step that failed or a check
+        // that still draws holds the card open over his answer (the Mac's KeySaveCard.folds).
+        bool keyCard = next.Answers == RequestAnswers.KeyForm;
+        if (keyCard) keyForm.Find(next.Id);
+        bool folded = next.Folded && !(keyCard && keyForm.Holds);
         // A card with steps (page P, part 4): its marks over the title; a later question shows its question, who asks,
         // its options and the answer box only (the model gives no reason, task, details or talk there).
         marks.Show(next.Id, folded ? ValueList<QuestionMark>.Empty : next.Questions);
@@ -1271,14 +1307,22 @@ internal sealed class RequestCardView : Grid
         fromMark.Mark = next.Mark;
         fromMark.Visibility = next.Mark is null ? Visibility.Collapsed : Visibility.Visible;
         fromWords.Text = next.From;
-        // the card's dispatch (RequestAnswers): its options and box, or a key's form, which stays empty until U5d, so a key
-        // card shows its words and no action
+        // the card's dispatch (RequestAnswers): its options and box, or a key's form (U5d)
         bool options = !folded && next.Answers == RequestAnswers.Options;
         parts.Options.Visibility = parts.Box.Visibility = options ? Visibility.Visible : Visibility.Collapsed;
         if (options) parts.Show(next.Id, next.Options, next.Answer, sendable);
-        keyForm.Show(next.Id, !folded && next.Answers == RequestAnswers.KeyForm);
+        // **A key request goes to its title and a mark when he saves** (the Mac's keyHead): while his save runs and its check
+        // draws, and folded once a saved key answered it, the card is its title and the mark, with no words
+        bool expanded = answers.IsOpen(next.Id, "more");
+        bool keyHead = keyCard && (folded ? next.SavedKey : keyForm.Collapsed(expanded));
+        if (keyCard) keyForm.Show(next.Id, keyForm.ShowsForm(!next.Folded), expanded, keyHead);
+        else keyForm.Visibility = keyForm.Head.Visibility = Visibility.Collapsed;
         // a folded card's model has no talk and no link
         parts.ShowClarify(next.Id, next.Talk, next.Clarify);
+        title.Visibility = keyHead ? Visibility.Collapsed : Visibility.Visible;
+        if (keyHead)
+            foreach (var part in new UIElement[] { answered, why, task, details, todoLabel, todo, links, from, parts.Talk })
+                part.Visibility = Visibility.Collapsed;
     }
 
     /// <summary>The mark stands in its press while it opens a task, else alone, as before: a mark that opens nothing has
@@ -1319,21 +1363,59 @@ internal sealed class RequestCardView : Grid
 
 /// <summary>**The place of a key request's form** (U5b's card dispatch: <see cref="RequestAnswers.KeyForm"/>; the Mac's
 /// SecretRequestForm in NeedRequestCard.whole and NeedStep): the chat's card and the request at hand draw it where every
-/// other request has its options and box, and piece U5d puts the key card's form here (its fields, its saved state, its
-/// paste guard, over L5's SecretForm). Until then it stays empty and a key card shows its words and no action
-/// (windows-app-plan-v2.md, U5's rule): the hub refuses every other answer to a key request, so a quick reply or a box
-/// there would do nothing.</summary>
+/// other request has its options and box. It holds the key card (PC piece U5d, <see cref="KeyCardPart"/>): the secure form
+/// over L5's SecretForm, its saved state and its Needs clarification; the hub refuses every other answer to a key request.
+/// The card's view asks it whether a save holds the card (<see cref="Holds"/>) and whether the card is its head
+/// (<see cref="Collapsed"/>), and puts its <see cref="Head"/> in the title's place.</summary>
 internal sealed class KeyFormPlace : ContentControl
 {
-    public KeyFormPlace()
+    private readonly IAnswers answers;
+    private readonly KeyCardPart part;
+    private OwnerNeed? need;
+
+    /// <summary>His save's look changed, or the form ended: the card draws again.</summary>
+    public event Action? Changed;
+
+    public KeyFormPlace(IAnswers answers, KeyFormAt at)
     {
+        this.answers = answers;
+        part = new KeyCardPart(at);
         IsTabStop = false;
         HorizontalContentAlignment = HorizontalAlignment.Stretch;
         Visibility = Visibility.Collapsed;
+        Content = part.View;
+        // after the draw that saw the change, never inside it: the card draws again from its own Show
+        part.Changed += () => DispatcherQueue?.Enqueue(() => Changed?.Invoke());
+        // a save that starts closes the card's long part, so the card has nothing open under the ring (the Mac's took)
+        part.Goes += () => { if (need is { } n) answers.SetOpen(n.Id, "more", false); };
     }
 
-    /// <summary>The form of key request <paramref name="need"/>, where <paramref name="shows"/>: none on this PC yet (U5d).</summary>
-    public void Show(long need, bool shows) => Visibility = Visibility.Collapsed;
+    /// <summary>The title and the mark of his save, in the card's title's place.</summary>
+    public FrameworkElement Head => part.Head;
+
+    public bool Holds => part.Holds;
+
+    public bool Collapsed(bool expanded) => part.Collapsed(expanded);
+
+    public bool ShowsForm(bool open) => part.ShowsForm(open);
+
+    /// <summary>The form of key request <paramref name="id"/> and its save, found before the card decides what it draws.</summary>
+    public void Find(long id)
+    {
+        var keys = answers.KeyForms;
+        need = keys?.State.Fleet is { } fleet ? fleet.Needs.Concat(fleet.AnsweredNeeds ?? []).FirstOrDefault(n => n.Id == id) : null;
+        part.Find(keys?.Forms, keys?.State, need);
+    }
+
+    /// <summary>The form, where <paramref name="shows"/>, and the head, where <paramref name="headShows"/>.
+    /// <paramref name="expanded"/>: the card's long part is open, which shows the request's note.</summary>
+    public void Show(long id, bool shows, bool expanded, bool headShows)
+    {
+        var keys = answers.KeyForms;
+        Visibility = shows ? Visibility.Visible : Visibility.Collapsed;
+        if (need is { } n && n.Id == id && keys is { } k) part.Show(k.Forms, k.State, n, expanded, shows, headShows);
+        else Head.Visibility = Visibility.Collapsed;
+    }
 }
 
 /// <summary>A button with the hand under the pointer.</summary>
@@ -1392,7 +1474,7 @@ internal sealed class RequestStepView : StackPanel
     /// <summary>The marks of a card with steps, between who asks and the title (owner feature `need_steps`).</summary>
     private readonly QuestionMarks marks;
     /// <summary>The place of a key request's form (RequestAnswers.KeyForm; piece U5d).</summary>
-    private readonly KeyFormPlace keyForm = new() { Margin = new Thickness(0, 24, 0, 0) };
+    private readonly KeyFormPlace keyForm;
     private RequestStep? step;
     private bool canSend;
     private string shownWhy = "", shownTask = "";
@@ -1403,6 +1485,8 @@ internal sealed class RequestStepView : StackPanel
         Width = 540;
         HorizontalAlignment = HorizontalAlignment.Center;
         parts = new AnswerParts(answers, step: true);
+        keyForm = new KeyFormPlace(answers, KeyFormAt.Step) { Margin = new Thickness(0, 24, 0, 0) };
+        keyForm.Changed += () => { if (step is { } s) Show(s, canSend); };
         marks = new QuestionMarks(answers, step: true) { Margin = new Thickness(0, 16, 0, 0) };
         title.FontFamily = Look.Display;
         title.TextAlignment = TextAlignment.Center;
@@ -1536,7 +1620,13 @@ internal sealed class RequestStepView : StackPanel
         bool options = !next.Ended && next.Answers == RequestAnswers.Options;
         parts.Options.Visibility = parts.Box.Visibility = options ? Visibility.Visible : Visibility.Collapsed;
         if (options) parts.Show(next.Id, next.Options, next.Answer, sendable);
-        keyForm.Show(next.Id, !next.Ended && next.Answers == RequestAnswers.KeyForm);
+        // the key's form at hand (U5d): its fields, or the ring and the check of his save in their place
+        if (next.Answers == RequestAnswers.KeyForm)
+        {
+            keyForm.Find(next.Id);
+            keyForm.Show(next.Id, keyForm.ShowsForm(!next.Ended), expanded: false, headShows: false);
+        }
+        else keyForm.Visibility = Visibility.Collapsed;
         // His talk keeps its place over the answers, and over his answer once it ended (the Mac's NeedStep.answers): what
         // stands under it comes 10 under it, as the Mac's answers do.
         parts.ShowClarify(next.Id, next.Talk, next.Clarify);

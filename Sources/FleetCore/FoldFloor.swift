@@ -62,10 +62,14 @@ public struct FoldFloor: Equatable, Sendable {
     /// `shown`, the height that it showed, as for a fold, and the rows under the card come up into the room; when it
     /// stands out of the view (he closed Details at the foot of a long card), the room goes, and the card gets smaller
     /// as before, toward the rows under it, so that with no room its foot stays under his finger (a room that stood goes
-    /// with it, as at a fold over the view). True when `least` changed.
+    /// with it, as at a fold over the view). **A press that stands over all that goes keeps the room also with the
+    /// card's top over the view** (`pressedOver`; the Mac's rule, 1 December 2026): Details closed on a card whose reason
+    /// stands whole takes away only what stands under the link, so with the room nothing over the link moves and the link
+    /// stays under his finger; with no room the chat at its end moved the link down by all that went. True when `least`
+    /// changed.
     @discardableResult
-    public mutating func shrinks(topInView: Bool, shown: Double) -> Bool {
-        guard topInView else { return clear() }
+    public mutating func shrinks(topInView: Bool, shown: Double, pressedOver: Bool = false) -> Bool {
+        guard topInView || pressedOver else { return clear() }
         let held = max(least, shown)
         guard held != least else { return false }
         least = held
@@ -164,4 +168,54 @@ public struct CardHeights: Equatable, Sendable {
 
     /// A new view of the chat: its cards start again.
     public mutating func reset() { cards = [:] }
+}
+
+/// **A card that a press makes taller keeps the chat's top** (the owner, 1 December 2026: "ALL cards need to be super
+/// responsive and smooth"; the Mac's chat, which keeps its top on a size change). The iPhone's chat at its end keeps its
+/// end on the composer when its content changes (`defaultScrollAnchor(.bottom, for: .sizeChanges)`): Details opened on
+/// a card there moved the card's title and the link up by all that it opened, under his finger, over the link's 0.2 s
+/// (measured in the simulator with the sample fleet: about 30 points).
+///
+/// **From the press on, the chat keeps its top** (`keeps`): the card grows under the link, toward the composer, in each
+/// frame of the press's motion, and nothing over it moves; the chat does not go to its end for a later change of its
+/// content alone, which took the opened card up a moment after. **A touch that ends with no drag leaves the chat's
+/// following as it was at the touch** (`touched`): counted from where the view stands, the growth under it ended the
+/// following of a reply at his next tap (the second reading of 1 December 2026). **The chat's following stays as it
+/// was for the rest**: a change of its room for rows (the keyboard, the composer, a bar) brings its end over the composer
+/// again, and its move to its newest row (a reply, his message, his answer in words or one that went, a row that comes
+/// at its end) goes there as before; each of those, and his own drag, ends the keep. A growth into the room of a card
+/// that folded or got smaller (`FoldFloor`) changes no height: the room takes it.
+///
+/// **Known limit** (measured in the simulator): while the keep stands, a change of height over the pressed card (a
+/// picture that takes its place, a card answered on another device that folds) moves the rows that show by that change.
+/// Once the chat's end stands under the view, its bottom anchor holds nothing either (a field that came in a card over
+/// the pressed one moved it down 92 px with the bottom anchor in place); at the chat's end it held them.
+public struct TopKeep: Equatable, Sendable {
+    /// The chat keeps its top now: its anchor for a change of its size is its top, and it does not go to its end for a
+    /// change of its content alone.
+    public private(set) var keeps = false
+
+    public init() {}
+
+    /// A press inside a card makes it taller in this update: Details opened, the field of Needs clarification opened.
+    public mutating func grows() { keeps = true }
+
+    /// The chat's geometry changed: its room for rows (`room`: the keyboard, the composer, a bar), or its content alone.
+    /// True when the chat, if it follows its end, goes there now: at a change of its room always, which ends the keep; at
+    /// a change of its content alone only while nothing keeps its top.
+    public mutating func changed(room: Bool) -> Bool {
+        if room { keeps = false }
+        return !keeps
+    }
+
+    /// A touch of his on the chat ended with no drag (a drag ends the keep): it follows its end when it stands there now
+    /// (`atEnd`), or, while a press keeps its top, when it followed its end as the touch began (`followed`).
+    public func touched(atEnd: Bool, followed: Bool) -> Bool { atEnd || (keeps && followed) }
+
+    /// The chat moves to its newest row by itself, or his drag takes it: the keep ends. True when it kept.
+    @discardableResult
+    public mutating func end() -> Bool {
+        defer { keeps = false }
+        return keeps
+    }
 }

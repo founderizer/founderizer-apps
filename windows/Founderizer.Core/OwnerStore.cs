@@ -26,9 +26,24 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private readonly HubClient client;
     private readonly IStoreClock clock;
     private readonly Outbox outbox;
-    /// <summary>The writes that wait for their turn, by the order of their presses.</summary>
-    private readonly SortedSet<long> waitingWrites = new();
+    /// <summary>The writes that wait for their turn in each scope, by the order of their presses, under
+    /// <see cref="gate"/>: a write leaves its scope's line once its request is in the outbox, so a write of another scope
+    /// never waits for it, and the next write of its scope follows it while it goes.</summary>
+    private readonly Dictionary<OutboxScope, SortedSet<long>> waitingWrites = new();
+    /// <summary>The scope of each write's place in <see cref="waitingWrites"/>, by its number.</summary>
+    private readonly Dictionary<long, OutboxScope> turns = new();
     private long writeTickets;
+    /// <summary>The send that holds each scope, by its claim's number, under <see cref="gate"/>: only that send takes the
+    /// scope's requests and lets the scope go (<see cref="StoreState.SendingScopes"/> shows them).</summary>
+    private readonly Dictionary<OutboxScope, long> claims = new();
+    /// <summary>**The scopes whose head, never sent, goes by itself at the next free slot**, in the order in which they
+    /// began to wait, under <see cref="gate"/>: the successor of a head that a read confirmed, and a scope that gave its
+    /// slot up for one that waited (<see cref="YieldLocked"/>). <see cref="StoreState.SendingScopes"/> shows them as on
+    /// their way, and <see cref="SendNextReady"/> claims them in line.</summary>
+    private readonly List<(OutboxScope Scope, Guid Id)> readyLine = [];
+    private long claimNumbers;
+    /// <summary>Each write that waits for what came of its request, by request, under <see cref="gate"/>.</summary>
+    private readonly Dictionary<Guid, (OutboxScope Scope, TaskCompletionSource<string?> Done)> requestWaiters = new();
     private CancellationTokenSource? ageWatch;
     private readonly object gate = new();
     private readonly object raising = new();
@@ -40,6 +55,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private CancellationTokenSource? watcher;
     private (Uri Hub, string Database, int Id)? watched;
     private int watches;
+    private bool watchesStream;
     private readonly WakeCap cap = new();
     private CancellationTokenSource? heldWake;
     private Task? chatsReading;
@@ -239,36 +255,50 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// secret box, or while it has none the key that waits for the hub's answer to its claim.</summary>
     public void Unlock()
     {
-        if (key is not null) return;
+        StoreState s;
+        lock (gate)
+        {
+            if (key is not null) return;
+            s = state;
+        }
+        bool Same(StoreState x) => x.Hub == s.Hub && x.Fleet?.Db == s.Fleet?.Db && x.Role == s.Role && key is null;
+        string? loaded;
+        string? waiting = null;
         try
         {
-            var s = State;
             if (s.Role == HubRole.Owner)
             {
                 var box = settings.Box;
-                var kept = box is null || s.Hub is null ? null : OwnerPcKey.Read(box, s.Hub);
-                var waits = kept is null && box is not null && s.Hub is not null ? OwnerPcKey.Waiting(box, s.Hub) : null;
-                key = kept ?? waits;
-                keyWaits = waits is not null;
+                loaded = box is null || s.Hub is null ? null : OwnerPcKey.Read(box, s.Hub);
+                if (loaded is null && box is not null && s.Hub is not null) waiting = OwnerPcKey.Waiting(box, s.Hub);
             }
-            else
-            {
-                key = settings.Keys.Read();
-                keyWaits = false;
-            }
-            Update(x => x with { Key = key is null ? KeyState.None : KeyState.InHand, KeyDetail = null });
+            else loaded = settings.Keys.Read();
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            key = null;
-            Update(x => x with { Key = KeyState.Failed, KeyDetail = e.Message });
+            Update(x => Same(x) ? x with { Key = KeyState.Failed, KeyDetail = e.Message } : x);
+            return;
         }
+        Update(x =>
+        {
+            if (!Same(x)) return x;
+            key = loaded ?? waiting;
+            keyWaits = waiting is not null;
+            return x with { Key = key is null ? KeyState.None : KeyState.InHand, KeyDetail = null };
+        });
+        // the scopes that waited in line while the key was locked go now
+        SendNextReady();
     }
 
     /// <summary>The chat that a screen shows now, or null: the store reads it first on each pass, and its replies are
     /// seen.</summary>
     public void OpenChat(string? agent)
     {
+        lock (stateGate)
+        {
+            if (agent != windowAgent) windowSize = Screens.EarlierStep;
+            windowAgent = agent;
+        }
         Update(x => x with { OpenChat = agent });
         MarkRepliesSeen();
     }
@@ -306,19 +336,23 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 var early = s.Fleet?.Db;
                 if (early is not null)
                 {
-                    if (!behind && s.OpenChat is { } chat) await Holding(requested, () => ReadChatAsync(chat, requested, early));
+                    if (!behind && s.OpenChat is { } chat && !HoldsIndexedChat(chat)) await Holding(requested, () => ReadChatAsync(chat, requested, early));
                     if (!behind && s.OpenTask is { } task) await Holding(requested, () => ReadTaskAsync(task, requested, early));
                 }
                 await Holding(requested, () => ReadSnapshotAsync(requested));
                 if (State.Hub != requested || State.Fleet?.Db is not { } database) return;
+                DropOtherConnections(requested, database);
                 KeyTaken(requested);
                 await SayComputerIfDueAsync(requested, database);
                 Follow();
                 if (!behind) await ReadEndedAsync(requested, database);
-                if (early != database && !behind)
+                if (!behind)
                 {
-                    if (State.OpenChat is { } chat) await Holding(requested, () => ReadChatAsync(chat, requested, database));
-                    if (State.OpenTask is { } task) await Holding(requested, () => ReadTaskAsync(task, requested, database));
+                    var current = State;
+                    if (current.OpenChat is { } chat && (early != database || !current.Chats.ContainsKey(chat) || ReadsChatAgain(chat)))
+                        await Holding(requested, () => ReadChatAsync(chat, requested, database));
+                    if (current.OpenTask is { } task && (early != database || !current.TaskPages.ContainsKey(task)))
+                        await Holding(requested, () => ReadTaskAsync(task, requested, database));
                 }
                 if (!behind) ReadChangedChats(requested, database);
                 await Holding(requested, () => ConfirmPendingAsync(requested, database));
@@ -419,20 +453,36 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var s = State;
         var database = s.LastRead is null ? null : s.Fleet?.Db;
-        var reading = await client.SnapshotAsync(requested, key, database, etag);
+        var reading = await StateReadingAsync(requested, s.Fleet, database, etag);
         if (reading is null)
         {
             Update(x => x with { LastRead = clock.Now, ReadError = null, ReadWasRefused = false, AuthProblem = null });
             return;
         }
-        if (State.Hub != requested) return;
-        if ((State.Fleet?.Db ?? keptDatabase) != reading.Snapshot.Db) ForgetGeneration(keepSnapshot: true);
+        if (disposed || State.Hub != requested) return;
+        bool generation = (State.Fleet?.Db ?? keptDatabase) != reading.Snapshot.Db;
+        if (generation) ForgetGeneration(keepSnapshot: true);
+        var (kept, opened) = reading.Body.Length > 0 ? SaveStateSnapshot(requested, reading) : (KeptRows.Kept, false);
+        // New registered logins, or logins that no `mask` compares (Unknown): the ended heads and their kept blocks can be
+        // masked with the logins of before, so they go with the file's rows and are read again (ReadEndedAsync), as are
+        // the chats (feature ui_state_stream).
+        if (kept != KeptRows.Kept)
+        {
+            Update(x => x.Ended is null ? x : x with { Ended = null });
+            ForgetEndedBlocks();
+        }
+        // A reset under the same logins keeps what the window shows, and reads the chats' pages again: also the file that
+        // opened at this reading, which holds none of the chats that the store read with no file.
+        if (!generation && kept != KeptRows.Kept) ResetCursorPages();
+        else if (!generation && (reading.ResetsCursor || opened)) ReadPagesAgain();
         keptDatabase = reading.Snapshot.Db;
         etag = reading.ETag;
         var now = clock.Now;
         Update(x => x with
         {
             Fleet = reading.Snapshot,
+            ScreenDB = stateDB,
+            Chats = ApplyChatWindows(x, reading.ChatWindows),
             SnapshotAt = now,
             // owner feature need_clarify: the field of a card that is no longer open goes with its words; the receipt's
             // talk of a card goes once the reading has as many lines, or the card is no longer open (an item that
@@ -448,11 +498,14 @@ public sealed partial class OwnerStore : IAsyncDisposable
             TalkTaken = x.TalkTaken.RemoveRange(x.TalkTaken.Where(t => reading.Snapshot.Needs.FirstOrDefault(n => n.Id == t.Key && n.IsOpen)
                 is not { } open || (open.Talk ?? []).Count >= t.Value.Count).Select(t => t.Key)),
         });
+        if (reading.ChatWindows?.Count > 0) KeepChats();
+        if (reading.Body.Length > 0) lock (stateGate) stateDB?.Settle();     // the log of a snapshot's old rows, once free
         Notify(requested, reading.Snapshot);
         LogLeftOut(reading.Snapshot);
-        Keep("snapshot.json", JsonSerializer.SerializeToUtf8Bytes(
-            new KeptSnapshot(requested.ToString(), reading.ETag, now.ToUnixTimeMilliseconds() / 1000.0,
-                             Convert.ToBase64String(reading.Body)), CoreJson.Default.KeptSnapshot));
+        if (reading.Body.Length > 0)
+            Keep("snapshot.json", JsonSerializer.SerializeToUtf8Bytes(
+                new KeptSnapshot(requested.ToString(), reading.ETag, now.ToUnixTimeMilliseconds() / 1000.0,
+                                 Convert.ToBase64String(reading.Body)), CoreJson.Default.KeptSnapshot));
         MarkRepliesSeen();
     }
 
@@ -484,10 +537,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private void ForgetGeneration(bool keepSnapshot)
     {
         StopWatching();
+        CloseStateDB();
         etag = null;
         chatsCancel?.Cancel();
         chatsReadAt.Clear();
-        chatCursor.Clear();
+        lock (stateGate) chatCursor.Clear();
         taskCursor.Clear();
         Update(x => x.Ended is null ? x : x with { Ended = null });
         ForgetEndedBlocks();
@@ -499,6 +553,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         Update(x => x with
         {
             Fleet = keepSnapshot ? x.Fleet : null,
+            ScreenDB = null,
             SnapshotAt = keepSnapshot ? x.SnapshotAt : null,
             Chats = ImmutableDictionary<string, ChatPageState>.Empty,
             TaskPages = ImmutableDictionary<long, TaskPageState>.Empty,
@@ -522,11 +577,21 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     private async Task ReadChatAsync(string agent, Uri requested, string database)
     {
-        chatCursor.TryGetValue(agent, out var cursor);
-        double? since = chatCursor.ContainsKey(agent) ? cursor : null;
+        int epoch;
+        double? since;
+        lock (stateGate)
+        {
+            epoch = pageEpoch;
+            since = chatCursor.TryGetValue(agent, out var cursor) ? cursor : null;
+        }
         var page = await client.ChatAsync(requested, key, database, agent, since);
-        if (State.Hub != requested || State.Fleet?.Db != database) return;
-        chatCursor[agent] = Math.Max(page.Cursor, chatCursor.GetValueOrDefault(agent));
+        if (epoch != Volatile.Read(ref pageEpoch) || State.Hub != requested || State.Fleet?.Db != database) return;
+        var window = RememberChatWindow(requested, database, agent, since, page, epoch);
+        lock (stateGate)
+        {
+            if (epoch != pageEpoch) return;     // a reset took the chat rows out, or let them give way, meanwhile
+            chatCursor[agent] = Math.Max(page.Cursor, chatCursor.GetValueOrDefault(agent));
+        }
         var changed = false;
         Update(x =>
         {
@@ -540,7 +605,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             var items = held.Select(i => latest.TryGetValue(i.Id, out var newer) ? newer : i).ToList();
             var known = items.Select(i => i.Id).ToHashSet();
             items.AddRange(page.Items.Where(i => !known.Contains(i.Id)));
-            var read = items.OrderBy(i => i.Ts).ThenBy(i => i.Id, StringComparer.Ordinal).ToList();
+            var read = window ?? items.OrderBy(i => i.Ts).ThenBy(i => i.Id, StringComparer.Ordinal).ToList();
             var delivered = x.Delivered;
             if (delivered is not null && (delivered.Recipient ?? "manager") == agent && Holds(delivered, read)) delivered = null;
             var list = ValueList.Of(read);
@@ -557,8 +622,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     private async Task ReadTaskAsync(long id, Uri requested, string database)
     {
+        var epoch = Volatile.Read(ref pageEpoch);
         var page = await client.TaskAsync(requested, key, database, id, taskCursor.GetValueOrDefault(id));
-        if (State.Hub != requested || State.Fleet?.Db != database) return;
+        if (epoch != Volatile.Read(ref pageEpoch) || State.Hub != requested || State.Fleet?.Db != database) return;
         taskCursor[id] = Math.Max(page.Cursor, taskCursor.GetValueOrDefault(id));
         Update(x =>
         {
@@ -584,16 +650,17 @@ public sealed partial class OwnerStore : IAsyncDisposable
         });
     }
 
-    /// <summary>The other chats whose newest line is newer than what this device holds, one after another in the
-    /// background, so that a chat opens already drawn. A failure is quiet: the next pass tries again.</summary>
+    /// <summary>The other chats whose newest line is newer than what this device holds, and those that a reset under the
+    /// same logins left to read again (<see cref="ReadPagesAgain"/>), one after another in the background, so that a
+    /// chat opens already drawn. A failure is quiet: the next pass tries again.</summary>
     private void ReadChangedChats(Uri requested, string database)
     {
         if (chatsReading is { IsCompleted: false }) return;
         var s = State;
-        var changed = (s.Fleet?.Agents ?? []).Where(a => a.Last is not null && a.Name != s.OpenChat &&
-                                                        chatsReadAt.GetValueOrDefault(a.Name, double.NaN) != a.Last!.Ts &&
-                                                        a.Last!.Ts > (s.Items(a.Name).LastOrDefault()?.Ts ?? 0))
-            .Select(a => (a.Name, a.Last!.Ts)).ToList();
+        bool Newer(MobileAgent a) => a.Last is not null && chatsReadAt.GetValueOrDefault(a.Name, double.NaN) != a.Last.Ts &&
+                                     a.Last.Ts > (s.Items(a.Name).LastOrDefault()?.Ts ?? 0);
+        var changed = (s.Fleet?.Agents ?? []).Where(a => a.Name != s.OpenChat && (Newer(a) || ChatAgain(a.Name)))
+            .Select(a => (a.Name, a.Last?.Ts ?? double.NaN)).ToList();
         if (changed.Count == 0) return;
         var cancel = chatsCancel = new CancellationTokenSource();
         chatsReading = Task.Run(async () =>
@@ -956,7 +1023,10 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var s = State;
         var token = s.Offers(LiveChanges.Feature) ? LiveToken.Parse(s.Fleet?.Token) : null;
-        if (watched is { } w && w.Hub == s.Hub && w.Database == s.Fleet?.Db && token is not null) return;
+        StateCursor? cursor;
+        lock (stateGate) cursor = stateDB?.Cursor;
+        bool stream = s.Offers(StateStreamFeature) && cursor is not null;
+        if (watched is { } w && w.Hub == s.Hub && w.Database == s.Fleet?.Db && token is not null && watchesStream == stream) return;
         if (watched is null && token is null) return;
         StopWatching();
         if (token is null || s.Fleet?.Db is not { } database || s.Hub is not { } hub) return;
@@ -964,7 +1034,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
         var now = (hub, database, watches);
         watched = now;
         var cancel = watcher = new CancellationTokenSource();
-        _ = WatchAsync(now, token, cancel.Token);
+        watchesStream = stream;
+        _ = stream ? WatchStateAsync(now, cursor!, cancel.Token) : WatchAsync(now, token, cancel.Token);
     }
 
     private void StopWatching()
@@ -1352,12 +1423,18 @@ public sealed partial class OwnerStore : IAsyncDisposable
         stream.Write(bytes);
     }
 
+    /// <summary>The staged files' file. **Its look at the state and its write go in one step under <see cref="gate"/>**, as
+    /// the drafts' do (R23's readers of round 4): two receipts that wrote it one after the other in the other order left
+    /// the older list on disk, and the next start brought back a file that a later receipt took.</summary>
     private void KeepStaged()
     {
-        var s = State;
-        Keep("staged.json", JsonSerializer.SerializeToUtf8Bytes(
-            new KeptStaged(s.Staged.ToDictionary(p => p.Key, p => p.Value.Select(f => new KeptFile(f.RequestId, f.Name, f.Mime, f.Size, f.File, f.Failure, f.AppZip, f.Place)).ToList())),
-            CoreJson.Default.KeptStaged));
+        lock (gate)
+        {
+            var s = state;
+            Keep("staged.json", JsonSerializer.SerializeToUtf8Bytes(
+                new KeptStaged(s.Staged.ToDictionary(p => p.Key, p => p.Value.Select(f => new KeptFile(f.RequestId, f.Name, f.Mime, f.Size, f.File, f.Failure, f.AppZip, f.Place)).ToList())),
+                CoreJson.Default.KeptStaged));
+        }
     }
 
     // ---------------------------------------------------------------- the writes
@@ -1381,6 +1458,23 @@ public sealed partial class OwnerStore : IAsyncDisposable
         return await WriteAsync(words, recipient: agent, files: files, places: places);
     }
 
+    /// <summary>**A message of the owner's that the app writes for him** (the Mac's <c>FleetStore.say</c>): the line that names
+    /// a secret he saved from this chat, its reference and who holds it, never its value (the secure form's <c>say</c>). It
+    /// goes the way of every message (the outbox, its receipt and its retry), with no file of the chat's composer, and the
+    /// chat's draft stays as it is. True once the hub confirmed it, **and also while it waits in the outbox with no refusal**
+    /// (the readers of PC piece U5d): the outbox sends it again by itself, with the same request number, so the form must not
+    /// send its line a second time. The Mac's <c>say</c> is false while it waits, and its Try again then sends the line
+    /// twice.</summary>
+    public async Task<bool> SayAsync(string agent, string text)
+    {
+        if (State.Fleet?.CanChat(agent) != true || text.Trim().Length == 0) return false;
+        var refused = await WriteAsync(text, recipient: agent);
+        var s = State;
+        if (s.StorageError is not null) return false;
+        if (refused is null) return s.Pending is null && s.SendError is null;
+        return s.Pending is { Refusal: null, NeedId: null, Command: null } waiting && waiting.Recipient == agent && waiting.Text == text.Trim();
+    }
+
     /// <summary>Sends the typed answer of an open request (its draft, or <paramref name="text"/>) with its files.</summary>
     public Task<string?> AnswerAsync(long need, string? text = null)
     {
@@ -1392,7 +1486,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     /// <summary>His words as the answer, with the box's files; on a card with steps after <paramref name="pressed"/>, his
     /// presses of the questions before the one at hand (owner feature `need_steps`: `steps` with `answer`).</summary>
-    private async Task<string?> Answer(long need, string? text, Func<StoreState, bool>? still, IReadOnlyList<int>? pressed = null)
+    private async Task<string?> Answer(long need, string? text, Func<StoreState, bool>? still, IReadOnlyList<int>? pressed = null,
+                                       long? scrub = null)
     {
         var item = State.Fleet?.Needs.FirstOrDefault(n => n.Id == need);
         if (item is null) return null;
@@ -1401,7 +1496,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         var (files, places) = FilesWithPlaces(State, composer);
         return await WriteAsync(text ?? State.AnswerDrafts.GetValueOrDefault(need, ""), needId: need, recipient: item.By,
                                 files: files, places: places, still: still,
-                                steps: pressed is { Count: > 0 } ? pressed.Select(i => (long)i).ToList() : null);
+                                steps: pressed is { Count: > 0 } ? pressed.Select(i => (long)i).ToList() : null, scrub: scrub);
     }
 
     /// <summary>**A file whose number may name another file goes up again before its message** (the Mac's freshFiles
@@ -1421,9 +1516,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var s = State;
         if (s.FilesPlace is not { } here || s.Fleet is not { } fleet) return null;
+        // (a file that a request of the outbox carries goes with it, under its number, and never up again for another)
+        var away = FilesOnTheirWay(s, composer);
         foreach (var file in s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty)
         {
-            if (file.File is not { } on || s.Uploading.Contains(file.RequestId)) continue;
+            if (file.File is not { } on || s.Uploading.Contains(file.RequestId) ||
+                file.Id is { } carried && away.Contains(carried))
+                continue;
             if (file.Place == here && fleet.Time - on.Created <= StoreState.UploadStaysFor) continue;
             if (State.FilesPlace != here) return StoreState.ConnectionChanged;
             Update(x => Change(x, composer, file.RequestId, f => f with { File = null, Place = null }));
@@ -1432,16 +1531,31 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         var now = State;
         if (now.FilesWait(composer)) return now.FileWaitWords(composer)?.Words;
-        return now.Staged.GetValueOrDefault(composer)?.Any(f => f.Place != now.FilesPlace) == true ? StoreState.ConnectionChanged : null;
+        var still = FilesOnTheirWay(now, composer);
+        return now.Staged.GetValueOrDefault(composer)?.Any(f => f.Place != now.FilesPlace &&
+                                                                 !(f.Id is { } id && still.Contains(id))) == true
+            ? StoreState.ConnectionChanged : null;
     }
 
     /// <summary>The numbers of a composer's files that are on a hub, in the order he picked them, and the place of each
-    /// (<see cref="StagedFile.Place"/>), which the write holds against the place that it goes to.</summary>
+    /// (<see cref="StagedFile.Place"/>), which the write holds against the place that it goes to. **Not the files that
+    /// a request of the outbox carries** (<see cref="FilesOnTheirWay"/>): they are on their way with it.</summary>
     private static (IReadOnlyList<long> Files, IReadOnlyList<string?> Places) FilesWithPlaces(StoreState s, string composer)
     {
-        var on = (s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty).Where(f => f.IsOnHub).ToList();
+        var away = FilesOnTheirWay(s, composer);
+        var on = (s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty)
+            .Where(f => f.IsOnHub && !away.Contains(f.Id!.Value)).ToList();
         return (on.Select(f => f.Id!.Value).ToList(), on.Select(f => f.Place).ToList());
     }
+
+    /// <summary>**The files of a composer that a request of the outbox carries** (R23, the Mac's filesOnTheirWay): they
+    /// are on their way with it, so a later message of the same box never carries them a second time, and they leave
+    /// the box with that request's receipt (<see cref="Finish"/>). The composer shows them in the request line, not in
+    /// the box.</summary>
+    private static HashSet<long> FilesOnTheirWay(StoreState s, string composer) =>
+        s.OutboxRequests
+            .Where(p => p.Command is null && (p.NeedId is { } need ? "need:" + need : "agent:" + (p.Recipient ?? "manager")) == composer)
+            .SelectMany(p => p.Attachments).ToHashSet();
 
     /// <summary>A press on one of a request's options. It is never refused: while the store cannot write, the newest
     /// press of the request waits, and goes when it can, unless the request, the hub or the generation changes.
@@ -1457,7 +1571,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         // an option that has no action on this PC is no answer of this app (OwnerNeed.NoAction): dropped
         if (State.Fleet?.Needs.FirstOrDefault(n => n.Id == need)?.NoAction(choice) == true) return Task.CompletedTask;
-        if (State.CanWrite(clock.Now))
+        if (State.CanWrite(OutboxScope.Need(need), clock.Now))
         {
             Update(x => x with { WaitingPresses = x.WaitingPresses.Remove(need) });
             return SendChoiceAsync(need, choice);
@@ -1500,7 +1614,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
                             s.Fleet?.Needs.Any(n => n.Id == need && n.IsOpen) != true || s.WaitsUnsent(need) ||
                             !s.WaitingPresses.TryGetValue(need, out var waiting))
                             break;
-                        if (s.CanWrite(clock.Now))
+                        if (s.CanWrite(OutboxScope.Need(need), clock.Now))
                         {
                             if (!Mine()) return;
                             Update(x => x with { WaitingPresses = x.WaitingPresses.Remove(need) });
@@ -1569,7 +1683,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
                     replyWaits.Remove(need);
                     return;
                 }
-                goes = s.CanWrite(clock.Now);
+                goes = s.CanWrite(OutboxScope.Need(need), clock.Now);
                 if (goes) replyWaits.Remove(need);
             }
             if (goes)
@@ -1640,28 +1754,61 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     private static readonly Task<string?> NoWrite = Task.FromResult<string?>(null);
 
-    /// <summary>Sends the waiting write again, with the same number: the hub answers the first event again.</summary>
-    public Task RetryAsync()
+    /// <summary>Sends the waiting write again, with the same number: the hub answers the first event again. Only the
+    /// write that the request line shows (<see cref="StoreState.Pending"/>), while no send of its scope runs.</summary>
+    public Task RetryAsync() => Retry(s => s.Pending);
+
+    /// <summary>**The Try again of the request that the line showed** (R23), by its number: that request while it is
+    /// still the head of its scope and no send of the scope runs, and its scope after it. A request of another scope
+    /// that took the line's place meanwhile changes nothing of it.</summary>
+    public Task RetryAsync(Guid requestId) => Retry(s => FindRequest(s, requestId));
+
+    private Task Retry(Func<StoreState, PendingRequest?> pick)
     {
-        var s = State;
-        return s.CanRetry(clock.Now) && s.Pending is { } pending ? TransmitAsync(pending) : Task.CompletedTask;
+        long claim = 0;
+        OutboxScope scope = default;
+        lock (gate)
+        {
+            if (pick(state) is { } pending && state.PendingIn(pending.Scope)?.RequestId == pending.RequestId &&
+                state.CanRetry(pending, clock.Now) && (claim = ClaimLocked(pending.Scope)) != 0)
+            {
+                scope = pending.Scope;
+                state = WithClaims(state) with { Version = state.Version + 1 };
+            }
+        }
+        if (claim == 0) return Task.CompletedTask;
+        Raise();
+        return DrainScopeAsync(scope, claim);
     }
 
     /// <summary>Lets a refused write go, and gives its words back to the draft when the draft is empty.</summary>
-    public void DiscardRefused()
+    public void DiscardRefused() => Discard(s => s.Pending);
+
+    /// <summary>**The Discard of the request that the line showed** (R23), by its number: that refused request only,
+    /// also when another scope's request took the line's place meanwhile.</summary>
+    public void DiscardRefused(Guid requestId) => Discard(s => FindRequest(s, requestId));
+
+    private void Discard(Func<StoreState, PendingRequest?> pick)
     {
-        var s = State;
-        if (s.Sending || s.Pending is not { Refusal: not null } pending) return;
+        PendingRequest? pending = null;
         try
         {
-            outbox.Clear(pending.RequestId);
+            // the file and the state in one step: no other change of the outbox comes between them
+            Update(x =>
+            {
+                if (pick(x) is not { Refusal: not null } refused || x.IsSendingIn(refused.Scope)) return x;
+                outbox.Clear(refused.RequestId);
+                pending = refused;
+                var after = RemoveFromOutbox(x, refused.RequestId);
+                return after with { SendError = HasStalledRequests(after) ? after.Pending?.Refusal ?? after.SendError : null };
+            });
         }
         catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
         {
             Update(x => x with { StorageError = "Cannot clear the refused request. Sending is blocked.", StorageErrorDetail = e.Message });
             return;
         }
-        Update(x => x with { Pending = null, SendError = null });
+        if (pending is null) return;
         if (pending.TalkNeed is { } card)
         {
             // His message under a card goes back to that card's field, never to a chat's: while the card takes a
@@ -1687,14 +1834,22 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
     }
 
+    private static OutboxScope TargetScope(StoreState s, long? needId, string? recipient, OwnerCommand? command) =>
+        command is not null ? command.OutboxScope
+        : needId is { } id ? OutboxScope.Need(id)
+        : s.ChatScope(recipient ?? "manager");
+
     private async Task<string?> WriteAsync(string value, long? needId = null, string? recipient = null, int? choice = null,
                                            IReadOnlyList<long>? choices = null, IReadOnlyList<long>? files = null,
                                            OwnerCommand? command = null, string? feature = null,
                                            Func<StoreState, bool>? still = null, IReadOnlyList<string?>? places = null,
-                                           IReadOnlyList<long>? steps = null)
+                                           IReadOnlyList<long>? steps = null, long? scrub = null)
     {
         var ticket = Interlocked.Increment(ref writeTickets);
-        lock (waitingWrites) waitingWrites.Add(ticket);
+        // **His words of before a refusal of login text never reach the outbox after it** (R23's readers of round 4): the
+        // refusal's count when he pressed (a held answer's, at its hold), which the locked enqueue reads again (Enqueue)
+        long epoch;
+        lock (gate) epoch = scrub ?? draftScrubs;
         try
         {
             (Uri Hub, string Database)? first = null;
@@ -1713,15 +1868,20 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 }
                 // A write whose reason to go ended while it waited for its turn goes nowhere (a quick reply: Reply).
                 if (still is not null && !still(s)) return null;
-                var hold = s.HoldsWrites(now);
+                var scope = TargetScope(s, needId, recipient, command);
+                // its place in its scope's line, by the order of the presses; a write of another scope never waits for it
+                TakeTurn(ticket, scope);
+                var hold = s.HoldsWrites(scope, now);
                 if (hold is { Waits: false } refused) return refused.Words;
                 if (hold is null)
                 {
                     if (Request(s, value, needId, recipient, choice, choices, files ?? [], command, feature, steps) is not { } request)
                         return null;
-                    if (TryClaim(ticket, now)) return await GoAsync(request, needId, recipient, command);
+                    var draft = needId is null && command is null ? recipient ?? "manager" : null;
+                    if (Enqueue(ticket, now, request, draft, epoch) is { } queued)
+                        return queued.Failure ?? await GoAsync(scope, draft, queued.Claim, queued.Done!);
                 }
-                else if (!s.Sending && !s.Refreshing && !askedRead)
+                else if (s.ActiveScopeCount == 0 && !s.Refreshing && !askedRead)
                 {
                     // The reading waits for a read: it comes now, not on the clock.
                     askedRead = true;
@@ -1733,7 +1893,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         finally
         {
-            lock (waitingWrites) waitingWrites.Remove(ticket);
+            LeaveTurn(ticket);
         }
     }
 
@@ -1753,7 +1913,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
         var text = value.Trim();
         if (command is { Kind: "control" }) text = "";
         else if ((text.Length == 0 && files.Count == 0) || new StringInfo(text).LengthInTextElements > StoreState.TextLimit) return null;
-        if (needId is { } n && !fleet.Needs.Any(x => x.Id == n && x.IsOpen)) return null;
+        if (needId is { } n && (!fleet.Needs.Any(x => x.Id == n && x.IsOpen) || s.HasPendingAnswer(n))) return null;
+        // **A key request takes no answer by its route** (owner feature `secret_requests`; the hub's SECRET_NO_WORDS, 409):
+        // no words, no press and no ticks, on every route. A key typed there would be in the asking agent's conversation
+        // before anything could mask it; its secure form answers it (PC piece U5d, the key card).
+        if (needId is { } secret && fleet.Needs.FirstOrDefault(x => x.Id == secret)?.AsksForSecret == true) return null;
         // on a card with steps files go only with words (steps-build-design.md, section 5)
         if (needId is { } worded && text.Length == 0 && command is null &&
             fleet.Needs.FirstOrDefault(x => x.Id == worded) is { } asked && CardQuestions.Drawn(s, asked).Count > 0)
@@ -1788,155 +1952,634 @@ public sealed partial class OwnerStore : IAsyncDisposable
                                   command: command, attachments: files, steps: steps, stepsWithWords: withWords);
     }
 
-    /// <summary>The write whose turn it is takes the store, in one step with the check: nothing else can write until it
-    /// ends. A write that came earlier and still waits goes first.</summary>
-    private bool TryClaim(long ticket, DateTimeOffset now)
+    private static StoreState WithOutbox(
+        StoreState s,
+        ValueList<OutboxScope> order,
+        ImmutableDictionary<OutboxScope, ValueList<PendingRequest>> lanes,
+        ImmutableHashSet<OutboxScope> sendingScopes)
+    {
+        PendingRequest? pending = null;
+        foreach (var scope in order)
+        {
+            if (!sendingScopes.Contains(scope) && lanes.TryGetValue(scope, out var stalled) && stalled.Count > 0)
+            {
+                pending = stalled[0];
+                break;
+            }
+        }
+        if (pending is null)
+        {
+            foreach (var scope in order)
+            {
+                if (lanes.TryGetValue(scope, out var active) && active.Count > 0)
+                {
+                    pending = active[0];
+                    break;
+                }
+            }
+        }
+        return s with
+        {
+            OutboxOrder = order,
+            OutboxLanes = lanes,
+            SendingScopes = sendingScopes,
+            Pending = pending,
+            Sending = !sendingScopes.IsEmpty,
+        };
+    }
+
+    /// <summary>The state with the scopes that a send holds now (<see cref="claims"/>), and the scopes whose head waits in
+    /// line for a slot (<see cref="readyLine"/>), which go by themselves, under <see cref="gate"/>.</summary>
+    private StoreState WithClaims(StoreState s) =>
+        WithOutbox(s, s.OutboxOrder, s.OutboxLanes,
+                   claims.Keys.Concat(readyLine.Where(r => Ready(s, r)).Select(r => r.Scope)).ToImmutableHashSet());
+
+    /// <summary>The outbox's requests as the state's lanes; the scopes that a send holds stay its own until it lets them
+    /// go (<see cref="ReleaseLocked"/>), also when their last request left.</summary>
+    private static StoreState ApplyLoadedOutbox(StoreState s, IReadOnlyList<PendingRequest> loaded)
+    {
+        var order = new List<OutboxScope>();
+        var grouped = new Dictionary<OutboxScope, List<PendingRequest>>();
+        foreach (var item in loaded)
+        {
+            if (!grouped.TryGetValue(item.Scope, out var list))
+            {
+                list = [];
+                grouped[item.Scope] = list;
+                order.Add(item.Scope);
+            }
+            list.Add(item);
+        }
+        var lanes = ImmutableDictionary.CreateBuilder<OutboxScope, ValueList<PendingRequest>>();
+        foreach (var scope in order) lanes[scope] = ValueList.Of(grouped[scope]);
+        return WithOutbox(s, ValueList.Of(order), lanes.ToImmutable(), s.SendingScopes);
+    }
+
+    private static StoreState AppendToOutbox(StoreState s, PendingRequest request)
+    {
+        var scope = request.Scope;
+        var existing = s.OutboxLanes.GetValueOrDefault(scope) ?? ValueList<PendingRequest>.Empty;
+        var updatedList = existing.Any(x => x.RequestId == request.RequestId)
+            ? ValueList.Of(existing.Select(x => x.RequestId == request.RequestId ? request : x))
+            : ValueList.Of(existing.Append(request));
+        var order = s.OutboxOrder.Contains(scope) ? s.OutboxOrder : ValueList.Of(s.OutboxOrder.Append(scope));
+        return WithOutbox(s, order, s.OutboxLanes.SetItem(scope, updatedList), s.SendingScopes);
+    }
+
+    private static StoreState UpdateInOutbox(StoreState s, PendingRequest request)
+    {
+        var scope = request.Scope;
+        if (!s.OutboxLanes.TryGetValue(scope, out var existing) || !existing.Any(x => x.RequestId == request.RequestId))
+            return s;
+        var lanes = s.OutboxLanes.SetItem(scope, ValueList.Of(existing.Select(x => x.RequestId == request.RequestId ? request : x)));
+        return WithOutbox(s, s.OutboxOrder, lanes, s.SendingScopes);
+    }
+
+    /// <summary>The state without the request: its scope's lane goes with its last request, and a send that holds the
+    /// scope still holds it (it lets it go itself, <see cref="ReleaseLocked"/>).</summary>
+    private static StoreState RemoveFromOutbox(StoreState s, Guid requestId) =>
+        ApplyLoadedOutbox(s, s.OutboxRequests.Where(r => r.RequestId != requestId).ToList());
+
+    private static PendingRequest? FindRequest(StoreState s, Guid requestId)
+    {
+        foreach (var lane in s.OutboxLanes.Values)
+            foreach (var item in lane)
+                if (item.RequestId == requestId) return item;
+        return null;
+    }
+
+    private static bool HasStalledRequests(StoreState s)
+    {
+        foreach (var scope in s.OutboxOrder)
+            if (!s.SendingScopes.Contains(scope) && s.OutboxLanes.TryGetValue(scope, out var lane) && lane.Count > 0)
+                return true;
+        return false;
+    }
+
+    /// <summary>A write in its scope's line (<see cref="waitingWrites"/>): its place moves with its scope (a hub that
+    /// takes direct chat from one reading to the next), and keeps the number of its press.</summary>
+    private void TakeTurn(long ticket, OutboxScope scope)
     {
         lock (gate)
         {
-            if (!state.CanWrite(now)) return false;
-            lock (waitingWrites) if (waitingWrites.Min != ticket) return false;
-            state = state with { Sending = true, Version = state.Version + 1 };
+            if (turns.TryGetValue(ticket, out var held))
+            {
+                if (held == scope) return;
+                Leave(ticket, held);
+            }
+            if (!waitingWrites.TryGetValue(scope, out var line)) waitingWrites[scope] = line = new SortedSet<long>();
+            line.Add(ticket);
+            turns[ticket] = scope;
         }
-        Raise();
-        return true;
     }
 
-    private async Task<string?> GoAsync(PendingRequest request, long? needId, string? recipient, OwnerCommand? command)
+    /// <summary>The write leaves its scope's line: its request is in the outbox, or it goes nowhere.</summary>
+    private void LeaveTurn(long ticket)
     {
-        try
+        lock (gate)
         {
-            outbox.Save(request);
+            if (turns.TryGetValue(ticket, out var scope)) Leave(ticket, scope);
         }
-        catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+    }
+
+    private void Leave(long ticket, OutboxScope scope)
+    {
+        turns.Remove(ticket);
+        if (waitingWrites.TryGetValue(scope, out var line) && line.Remove(ticket) && line.Count == 0) waitingWrites.Remove(scope);
+    }
+
+    /// <summary>What came of a write's enqueue: the claim of the send that it starts (0 when a send of its scope runs and
+    /// takes it after the requests before it, or when its scope waits in line for a slot), and the end of its own request;
+    /// or the words of a failure to save it.</summary>
+    private readonly record struct Queued(long Claim, Task<string?>? Done, string? Failure);
+
+    /// <summary>Saves <paramref name="request"/> in the outbox and puts it at the end of its scope's lane, in one step with
+    /// the state under the store's lock, and only at its write's turn in its scope (<see cref="TakeTurn"/>). Its place in
+    /// the line ends here, so the next write of the scope follows it while it goes, and a write of another scope never
+    /// waited for it. The words leave their field as the request takes their place; words typed while it waited stay.
+    /// **A scope that no send holds takes it also while every slot is taken** (R23's first reader of round 5): its head
+    /// waits in line for a slot (<see cref="ClaimOrWaitLocked"/>), and a write to a scope in line goes behind its head.
+    /// Null when it is not its turn, or when the state no longer takes it: the write looks again.</summary>
+    private Queued? Enqueue(long ticket, DateTimeOffset now, PendingRequest request, string? draft, long scrub)
+    {
+        var scope = request.Scope;
+        Queued queued;
+        var waits = false;
+        lock (gate)
         {
-            const string words = "Cannot save this request. Nothing was sent.";
-            Update(x => x with { Sending = false, StorageError = words, StorageErrorDetail = e.Message });
-            return words;
+            if (!state.CanWrite(scope, now) || !waitingWrites.TryGetValue(scope, out var line) || line.Min != ticket)
+                return null;
+            // words that a refusal of login text took from their box while this write waited go nowhere (RejectSecret)
+            if (request.Text.Length > 0 && scrub != draftScrubs) return new Queued(0, null, SecretRefused);
+            if (request.Hub != state.Hub || request.Database != state.Fleet?.Db)
+                return new Queued(0, null, StoreState.ConnectionChanged);
+            if (request.Attachments.Count > 0)
+            {
+                var composer = request.NeedId is { } need ? "need:" + need : "agent:" + draft;
+                var (available, _) = FilesWithPlaces(state, composer);
+                var files = request.Attachments.Where(id => available.Contains(id)).ToArray();
+                if (files.Length == 0 && request.Text.Length == 0) return new Queued(0, NoWrite, null);
+                request = request with { Attachments = files };
+            }
+            // the send that holds the scope carries it, or the one that takes the scope from the line
+            var joins = claims.ContainsKey(scope) || readyLine.Any(r => r.Scope == scope && Ready(state, r));
+            // (a head of the scope that waits with no send: the state takes the write no more, and it looks again)
+            if (!joins && state.PendingIn(scope) is not null) return null;
+            Leave(ticket, scope);
+            try
+            {
+                outbox.Enqueue(request);
+                var claim = joins ? 0 : ClaimOrWaitLocked(scope, request.RequestId);
+                waits = !joins && claim == 0;
+                queued = new(claim, Queue(request, draft), null);
+            }
+            catch (OutboxException full) when (full.Kind == OutboxException.Problem.QueueFull)
+            {
+                // the requests that wait fill the outbox: only this one is not saved, and they go on as they were (R23)
+                queued = new(0, null, full.Message);
+            }
+            catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+            {
+                const string words = "Cannot save this request. Nothing was sent.";
+                state = state with { StorageError = words, StorageErrorDetail = e.Message, Version = state.Version + 1 };
+                queued = new(0, null, words);
+            }
         }
-        var name = recipient ?? "manager";
+        Raise();
+        // a slot that a send let go just now goes to the line, in its order (SendNextReady comes after that send's lock)
+        if (waits) SendNextReady();
+        return queued;
+    }
+
+    /// <summary>The saved request in the state, under <see cref="gate"/>: at the end of its scope's lane, with its write's
+    /// wait for what comes of it, and its words out of their field.</summary>
+    private Task<string?> Queue(PendingRequest request, string? draft)
+    {
+        var done = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        requestWaiters[request.RequestId] = (request.Scope, done);
         if (request.TalkNeed is { } card)
         {
             // how many of his lines with these words the card shows now: only a reading with more of them has this
             // message (ReplayTakenTalk)
-            var shown = State.Fleet?.Needs.FirstOrDefault(n => n.Id == card) is { } item ? State.TalkOf(item) : [];
+            var shown = state.Fleet?.Needs.FirstOrDefault(n => n.Id == card) is { } item ? state.TalkOf(item) : [];
             lock (talkSends) talkSends[request.RequestId] = shown.Count(m => m.FromOwner && m.Text == request.Text);
         }
-        Update(x => x with
+        var x = WithClaims(AppendToOutbox(state, request));
+        x = x with
         {
-            Pending = request,
-            AnswersTaken = needId is { } id ? x.AnswersTaken.Remove(id) : x.AnswersTaken,
-            // The words leave the field as the request takes their place; words typed while it waited stay.
-            Drafts = needId is null && command is null && x.Drafts.GetValueOrDefault(name, "").Trim() == request.Text
-                ? x.Drafts.Remove(name) : x.Drafts,
+            AnswersTaken = request.NeedId is { } id ? x.AnswersTaken.Remove(id) : x.AnswersTaken,
+            Drafts = draft is not null && x.Drafts.GetValueOrDefault(draft, "").Trim() == request.Text
+                ? x.Drafts.Remove(draft) : x.Drafts,
             // **Gone from the card's field once the outbox has his message, and the link comes back** (the Mac's
             // sendClarify): a request that the hub did not confirm goes again from the outbox, and words left in the
             // field would go a second time with a second Send. A refused one gives them back at its Discard.
             ClarifyDrafts = request.TalkNeed is { } talk && x.ClarifyDrafts.GetValueOrDefault(talk, "").Trim() == request.Text
                 ? x.ClarifyDrafts.Remove(talk) : x.ClarifyDrafts,
-        });
-        if (needId is null && command is null) KeepDrafts();
-        await TransmitAsync(request);
-        var s = State;
-        return s.Pending?.RequestId == request.RequestId ? s.Pending.Refusal ?? s.SendError ?? StoreState.SavedRequestWaits : null;
+        };
+        state = KeyHold.Tidy(x) with { Version = state.Version + 1 };
+        return done.Task;
     }
 
-    private async Task TransmitAsync(PendingRequest request)
+    private async Task<string?> GoAsync(OutboxScope scope, string? draft, long claim, Task<string?> done)
     {
-        Update(x => x with { Sending = true, SendError = null });
+        if (draft is not null) KeepDrafts();
+        if (claim != 0) await DrainScopeAsync(scope, claim);
+        return await done;
+    }
+
+    /// <summary>The scope for one send, under <see cref="gate"/>: its claim's number, or 0 while another send holds the
+    /// scope or <see cref="Outbox.MaxConcurrentScopes"/> scopes go. The caller puts it in the state
+    /// (<see cref="WithClaims"/>).</summary>
+    private long ClaimLocked(OutboxScope scope)
+    {
+        if (claims.ContainsKey(scope) || claims.Count >= Outbox.MaxConcurrentScopes) return 0;
+        var claim = ++claimNumbers;
+        readyLine.RemoveAll(r => r.Scope == scope);
+        claims[scope] = claim;
+        return claim;
+    }
+
+    /// <summary>**A scope that no send holds goes now, or waits in line for a slot** (R23's first reader of round 5), under
+    /// <see cref="gate"/>: it takes a free slot only while no other scope waits in line for one; else, as while every slot
+    /// is taken, its head <paramref name="head"/> waits in line behind them, and the next send that gives its slot up gives
+    /// it there (<see cref="YieldLocked"/>), before a later request of that send's own scope. The claim's number, or 0
+    /// when it waits in line. The caller puts it in the state (<see cref="WithClaims"/>).</summary>
+    private long ClaimOrWaitLocked(OutboxScope scope, Guid head)
+    {
+        var claim = readyLine.Any(r => r.Scope != scope && !claims.ContainsKey(r.Scope) && Ready(state, r))
+            ? 0 : ClaimLocked(scope);
+        // (an entry of the scope whose head no longer waits, as one of a generation that went, keeps no new head out)
+        readyLine.RemoveAll(r => r.Scope == scope && !Ready(state, r));
+        if (claim == 0 && !claims.ContainsKey(scope) && readyLine.All(r => r.Scope != scope)) readyLine.Add((scope, head));
+        return claim;
+    }
+
+    /// <summary>The send <paramref name="claim"/> lets its scope go, under <see cref="gate"/>: once, and only its own (a
+    /// send that ended late lets no later send's scope go). Each write of the scope that still waits is told what came of
+    /// it, with <paramref name="words"/>: this send's own words of why it stopped; the caller completes them after the
+    /// lock.</summary>
+    private List<(TaskCompletionSource<string?> Done, string? Words)> ReleaseLocked(OutboxScope scope, long claim, string? words = null)
+    {
+        var woken = new List<(TaskCompletionSource<string?>, string?)>();
+        if (!claims.TryGetValue(scope, out var holder) || holder != claim) return woken;
+        claims.Remove(scope);
+        state = WithClaims(state) with { Version = state.Version + 1 };
+        foreach (var (id, waiter) in requestWaiters.ToArray())
+        {
+            if (waiter.Scope != scope) continue;
+            requestWaiters.Remove(id);
+            woken.Add((waiter.Done, Remaining(state, id, words)));
+        }
+        return woken;
+    }
+
+    /// <summary>What a write's caller hears of a request that is still in the outbox: its refusal, or the words of its own
+    /// scope's send (<paramref name="words"/>), **never another scope's line** (<see cref="StoreState.SendError"/>, which
+    /// the last refusal of any scope wrote: R23's readers of round 4); null for one that left it with its receipt.</summary>
+    private static string? Remaining(StoreState s, Guid id, string? words) =>
+        FindRequest(s, id) is { } remaining ? remaining.Refusal ?? words ?? StoreState.SavedRequestWaits : null;
+
+    /// <summary>**The send <paramref name="claim"/> gives its slot up after a request that went, while another scope's head
+    /// waits for a slot** (R23's readers of round 4: four scopes that never empty kept a fifth waiting for ever), under
+    /// <see cref="gate"/>: its scope's next head goes in line behind the heads that wait, and its writes keep waiting,
+    /// for the send that takes it next (<see cref="SendNextReady"/>). True when it gave the slot up.</summary>
+    private bool YieldLocked(OutboxScope scope, long claim)
+    {
+        if (!claims.TryGetValue(scope, out var holder) || holder != claim ||
+            state.PendingIn(scope) is not { Refusal: null } next || !Current(state, next) ||
+            !readyLine.Any(r => r.Scope != scope && !claims.ContainsKey(r.Scope) && Ready(state, r)))
+            return false;
+        claims.Remove(scope);
+        readyLine.Add((scope, next.RequestId));
+        state = WithClaims(state) with { Version = state.Version + 1 };
+        return true;
+    }
+
+    /// <summary>A head in line that still waits there: the head of its scope, unrefused, of the hub and generation that
+    /// the PC reads.</summary>
+    private static bool Ready(StoreState s, (OutboxScope Scope, Guid Id) r) =>
+        s.PendingIn(r.Scope) is { Refusal: null } head && head.RequestId == r.Id && Current(s, head);
+
+    private static bool Current(StoreState s, PendingRequest request) =>
+        request.Hub == s.Hub && request.Database == s.Fleet?.Db;
+
+    /// <summary>The write's caller hears what came of its request: null for its receipt, else the owner's words.</summary>
+    private void Settle(Guid id, string? words)
+    {
+        TaskCompletionSource<string?>? done = null;
+        lock (gate) if (requestWaiters.Remove(id, out var waiter)) done = waiter.Done;
+        done?.TrySetResult(words);
+    }
+
+    /// <summary>**The same, under <see cref="gate"/>, in the step that takes the request out of the outbox** (R23): a
+    /// send that lets its scope go in between (<see cref="ReleaseLocked"/>) would find the request gone and tell its
+    /// caller that it went (<see cref="Remaining"/>'s null). Its continuation runs after the lock
+    /// (<see cref="TaskCreationOptions.RunContinuationsAsynchronously"/>).</summary>
+    private void SettleLocked(Guid id, string? words)
+    {
+        if (requestWaiters.Remove(id, out var waiter)) waiter.Done.TrySetResult(words);
+    }
+
+    private static void Wake(List<(TaskCompletionSource<string?> Done, string? Words)>? woken)
+    {
+        if (woken is null) return;
+        foreach (var (done, words) in woken) done.TrySetResult(words);
+    }
+
+    /// <summary>**One send of a scope** (its claim): the scope's requests one after the other, each only to the hub and
+    /// generation that the PC reads now and with the key of that connection, so no request of another hub ever goes, and
+    /// none with another hub's key. It ends at a request that it cannot send (refused, of another connection, or with no
+    /// receipt) or with the lane, and lets the scope go in the same step as its last look, before its read: a write that
+    /// comes after that step starts a send of its own.</summary>
+    private async Task DrainScopeAsync(OutboxScope scope, long claim)
+    {
+        List<(TaskCompletionSource<string?> Done, string? Words)>? woken = null;
         try
         {
-            try
+            while (true)
             {
-                if (request.Command is null)
+                PendingRequest head;
+                string? withKey;
+                lock (gate)
                 {
-                    var receipt = await client.SendAsync(request, key);
-                    Finish(request, receipt.Edited == true ? receipt.MessageRequestId ?? request.ReplacesRequestId : null);
+                    if (!claims.TryGetValue(scope, out var holder) || holder != claim)
+                    {
+                        woken = [];
+                        break;
+                    }
+                    if (disposed || state.StorageError is not null ||
+                        !state.OutboxLanes.TryGetValue(scope, out var lane) || lane.Count == 0 ||
+                        lane[0].Refusal is not null || lane[0].Hub != state.Hub || lane[0].Database != state.Fleet?.Db)
+                    {
+                        woken = ReleaseLocked(scope, claim, state.StorageError);
+                        break;
+                    }
+                    head = lane[0];
+                    withKey = key;
                 }
-                else
+                var (went, words) = await TransmitHeadAsync(head, withKey);
+                if (!went)
                 {
-                    // a command's receipt; his message under a card's carries the card's talk
-                    var receipt = await client.CommandAsync(request, key);
-                    Finish(request, null, receipt.Talk);
+                    lock (gate) woken = ReleaseLocked(scope, claim, words);
+                    break;
+                }
+                // a scope that waits for a slot goes first, and this one's next request after it (YieldLocked)
+                lock (gate)
+                {
+                    if (YieldLocked(scope, claim))
+                    {
+                        woken = [];
+                        break;
+                    }
                 }
             }
-            catch (Exception e) when (e is HubException or IOException or OutboxException or UnauthorizedAccessException)
-            {
-                if (State.Pending?.RequestId != request.RequestId) return;
-                if (e is HubException { Kind: HubErrorKind.Refusal, Status: 422 })
-                {
-                    try
-                    {
-                        var refused = outbox.RejectSecret(request.RequestId, () => { });
-                        Update(x => x with
-                        {
-                            Pending = refused,
-                            Drafts = ImmutableDictionary<string, string>.Empty,
-                            AnswerDrafts = ImmutableDictionary<long, string>.Empty,
-                            ClarifyDrafts = ImmutableDictionary<long, string>.Empty,
-                            SendError = "The hub refused registered login text. The text and the drafts are gone from this PC.",
-                        });
-                        KeepDrafts();
-                    }
-                    catch (Exception storage) when (storage is IOException or OutboxException or UnauthorizedAccessException)
-                    {
-                        Update(x => x with
-                        {
-                            StorageError = "Cannot remove the refused text from this PC. Sending is blocked.",
-                            StorageErrorDetail = storage.Message,
-                        });
-                    }
-                }
-                else if (e is HubException { IsDefinitive: true } refusal)
-                {
-                    var refused = request with { Refusal = StoreState.PcWords(refusal.NotSentWords) };
-                    try
-                    {
-                        outbox.Save(refused);
-                        Update(x => x with { Pending = refused, SendError = refused.Refusal, AuthProblem = refusal.Auth ?? x.AuthProblem });
-                    }
-                    catch (Exception storage) when (storage is IOException or OutboxException or UnauthorizedAccessException)
-                    {
-                        Update(x => x with
-                        {
-                            StorageError = "Cannot save the refusal. The request is kept as it was.",
-                            StorageErrorDetail = storage.Message,
-                        });
-                    }
-                }
-                else
-                {
-                    Update(x => x with { SendError = "Your hub did not confirm it. Sending it again does not send it twice." });
-                }
-            }
-            await RefreshAsync();
-            if (request.NeedId is { } need && State.AnswersTaken.ContainsKey(need) &&
-                State.Fleet?.Needs.Any(n => n.Id == need && n.IsOpen) == true)
-                Update(x => x with { AnswersTaken = x.AnswersTaken.Remove(need) });
         }
         finally
         {
-            Update(x => x with { Sending = false });
+            lock (gate) woken ??= ReleaseLocked(scope, claim);
+            Raise();
+            Wake(woken);
+            SendNextReady();
+        }
+        await RefreshAsync();
+    }
+
+    /// <summary>Sends the head of its scope with the key of the connection that it belongs to. Went: the hub took it and the
+    /// send may go on to the next request; else the words of why it stopped, for the writes of its scope
+    /// (<see cref="ReleaseLocked"/>).</summary>
+    private async Task<(bool Went, string? Words)> TransmitHeadAsync(PendingRequest request, string? withKey)
+    {
+        Update(x => HasStalledRequests(x) ? x : x with { SendError = null });
+        var confirmed = false;
+        string? stopped = null;
+        try
+        {
+            if (request.Command is null)
+            {
+                var receipt = await client.SendAsync(request, withKey);
+                confirmed = Finish(request, receipt.Edited == true ? receipt.MessageRequestId ?? request.ReplacesRequestId : null);
+            }
+            else
+            {
+                // a command's receipt; his message under a card's carries the card's talk
+                var receipt = await client.CommandAsync(request, withKey);
+                confirmed = Finish(request, null, receipt.Talk);
+            }
+        }
+        catch (Exception e) when (e is HubException or IOException or OutboxException or UnauthorizedAccessException)
+        {
+            // the hub or its generation changed while it went: it leaves, and nothing of this reading changes
+            if (Retire(request)) return (false, null);
+            if (State.PendingIn(request.Scope)?.RequestId != request.RequestId)
+                return (FindRequest(State, request.RequestId) is null, null);
+            if (e is HubException { Kind: HubErrorKind.Refusal, Status: 422 })
+                RejectSecret(request);
+            else if (e is HubException { IsDefinitive: true } refusal)
+            {
+                var refused = request with { Refusal = StoreState.PcWords(refusal.NotSentWords) };
+                try
+                {
+                    Update(x =>
+                    {
+                        if (FindRequest(x, request.RequestId) is null) return x;
+                        outbox.Save(refused);
+                        return UpdateInOutbox(x, refused) with { SendError = refused.Refusal, AuthProblem = refusal.Auth ?? x.AuthProblem };
+                    });
+                }
+                catch (Exception storage) when (storage is IOException or OutboxException or UnauthorizedAccessException)
+                {
+                    stopped = "Cannot save the refusal. The request is kept as it was.";
+                    Update(x => x with { StorageError = stopped, StorageErrorDetail = storage.Message });
+                }
+            }
+            else
+            {
+                stopped = "Your hub did not confirm it. Sending it again does not send it twice.";
+                Update(x => x with { SendError = stopped });
+            }
+        }
+        if (confirmed && request.NeedId is { } need)
+        {
+            await RefreshAsync();
+            if (State.AnswersTaken.ContainsKey(need) && State.Fleet?.Needs.Any(n => n.Id == need && n.IsOpen) == true)
+                Update(x => x with { AnswersTaken = x.AnswersTaken.Remove(need) });
+        }
+        return (confirmed, stopped);
+    }
+
+    /// <summary>**The hub refused registered login text (422)**: the request stays, with no words, as a refusal for the
+    /// owner to see, and every draft goes, because the hub does not say which part was the secret. Its scope's requests
+    /// behind it never went: they leave with their words, and each one's write hears that it was not sent. Every other
+    /// scope's requests stay as they are, with the receipts that they wait for. The file and the state change in one
+    /// step; a file that cannot be written again blocks sending, and the state never takes the file's old words
+    /// back. **The drafts' file goes first** (<see cref="DropDrafts"/>), so no start after a stop, and no failed write of
+    /// it later, brings a draft of before the refusal back.</summary>
+    private void RejectSecret(PendingRequest request)
+    {
+        List<PendingRequest> dropped = [];
+        List<HeldAnswer> heldWords = [];
+        Update(x =>
+        {
+            var all = x.OutboxRequests.ToList();
+            if (all.All(r => r.RequestId != request.RequestId)) return x;
+            draftScrubs++;
+            IReadOnlyList<PendingRequest> kept = Outbox.WithoutSecret(all, request.RequestId, out _);
+            dropped = all.Where(r => kept.All(k => k.RequestId != r.RequestId)).ToList();
+            string? failure = null;
+            try
+            {
+                outbox.RejectSecret(request.RequestId, () => failure = DropDrafts(), out var written);
+                // (a full disk can leave the refused request out of the file: then memory holds it no more either)
+                if (written.All(w => w.RequestId != request.RequestId))
+                    kept = kept.Where(k => k.RequestId != request.RequestId).ToList();
+            }
+            catch (Exception storage) when (storage is IOException or OutboxException or UnauthorizedAccessException)
+            {
+                failure ??= storage.Message;
+            }
+            foreach (var gone in dropped) SettleLocked(gone.RequestId, SecretRefused);
+            // **No copy of words that could come back** (R23, the iPhone's forgetHeldWords): his typed answer that
+            // waits with Undo goes, so an Undo cannot put its words back into the box that this refusal emptied; so does
+            // one whose wait ended and that waits for a slot (Leaving), which the locked enqueue refuses now (Enqueue)
+            heldWords = x.HeldAnswers.Values.Where(h => h.Answer.Kind == CardAnswerKind.Words).ToList();
+            var y = ApplyLoadedOutbox(x, kept) with
+            {
+                Drafts = ImmutableDictionary<string, string>.Empty,
+                AnswerDrafts = ImmutableDictionary<long, string>.Empty,
+                ClarifyDrafts = ImmutableDictionary<long, string>.Empty,
+                HeldAnswers = x.HeldAnswers.RemoveRange(heldWords.Select(h => h.Need)),
+                SendError = SecretRefused,
+            };
+            return failure is null ? y : y with
+            {
+                StorageError = "Cannot remove the refused text from this PC. Sending is blocked.",
+                StorageErrorDetail = failure,
+            };
+        });
+        KeepDrafts();
+        foreach (var gone in dropped)
+            lock (talkSends) talkSends.Remove(gone.RequestId);
+        foreach (var held in heldWords)
+            lock (answerWaits)
+                if (answerWaits.TryGetValue(held.Need, out var wait) && wait.Number == held.Number)
+                {
+                    answerWaits.Remove(held.Need);
+                    wait.Cancel.Cancel();
+                }
+    }
+
+    /// <summary>The words of a refusal of login text (422), for the line and for each write that it ended.</summary>
+    private const string SecretRefused = "The hub refused registered login text. The text and the drafts are gone from this PC.";
+
+    /// <summary>**The drafts' file goes before the outbox's scrub** (R23's readers of round 4), under <see cref="gate"/>, so
+    /// no write of it comes between: a stop between the two, or a write of it that fails after the scrub, never brings a
+    /// draft of before the refusal back at the next start. Null when it went (or was not there), else the system's
+    /// words, and sending stays blocked.</summary>
+    private string? DropDrafts()
+    {
+        try
+        {
+            foreach (var name in new[] { "drafts.json", "drafts.json.new" })
+            {
+                var path = Path.Combine(settings.Folder, name);
+                if (File.Exists(path)) File.Delete(path);
+            }
+            return null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return e.Message;
         }
     }
 
-    private void Finish(PendingRequest request, string? editedInPlace, IReadOnlyList<NeedMessage>? talk = null)
+    /// <summary>**A send that ended after its hub or generation stopped being the PC's** (another hub, a new generation):
+    /// its request leaves the outbox, with no change to this reading's drafts, files and cards, and its write hears that
+    /// the connection changed. False for a request of the connection that the PC reads now.</summary>
+    private bool Retire(PendingRequest request)
     {
-        outbox.Clear(request.RequestId);
+        var retired = false;
+        try
+        {
+            Update(x =>
+            {
+                if (request.Hub == x.Hub && request.Database == x.Fleet?.Db || FindRequest(x, request.RequestId) is null) return x;
+                outbox.Clear(request.RequestId);
+                retired = true;
+                SettleLocked(request.RequestId, StoreState.ConnectionChanged);
+                return RemoveFromOutbox(x, request.RequestId);
+            });
+        }
+        catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+        {
+            // (an outbox that cannot clear it keeps it, and the next read of the PC's own hub tries again)
+            return true;
+        }
+        if (retired)
+            lock (talkSends) talkSends.Remove(request.RequestId);
+        return retired || request.Hub != State.Hub || request.Database != State.Fleet?.Db;
+    }
+
+    /// <summary>**A read of <paramref name="hub"/> at <paramref name="database"/>**: the requests of another hub or
+    /// generation leave the outbox, in every scope, as the iPhone's leave: none of them ever goes again (a send takes only
+    /// the hub and generation that the PC reads), and one would hold its scope's later writes with no end. One that a send
+    /// carries now leaves when its send ends (<see cref="Retire"/>). Each one's write hears that the connection
+    /// changed, in the same step as its request leaves (<see cref="SettleLocked"/>).</summary>
+    private void DropOtherConnections(Uri hub, string database)
+    {
+        List<PendingRequest> gone = [];
+        try
+        {
+            Update(x =>
+            {
+                var going = claims.Keys.Select(x.PendingIn).Where(r => r is not null).Select(r => r!.RequestId).ToHashSet();
+                gone = x.OutboxRequests.Where(r => (r.Hub != hub || r.Database != database) && !going.Contains(r.RequestId)).ToList();
+                if (gone.Count == 0) return x;
+                var ids = gone.Select(r => r.RequestId).ToHashSet();
+                outbox.Clear(ids);
+                foreach (var id in ids) SettleLocked(id, StoreState.ConnectionChanged);
+                var after = ApplyLoadedOutbox(x, x.OutboxRequests.Where(r => !ids.Contains(r.RequestId)).ToList());
+                return after with { SendError = HasStalledRequests(after) ? after.SendError : null };
+            });
+        }
+        catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+        {
+            // (an outbox that cannot clear them keeps them, and the next read tries again)
+            return;
+        }
+        foreach (var request in gone)
+            lock (talkSends) talkSends.Remove(request.RequestId);
+    }
+
+    /// <summary>The hub took the request: it leaves the outbox, and its drafts, files and card change as it says, only on
+    /// the hub and generation that it belongs to. A receipt that comes after the PC moved to another hub or generation
+    /// changes nothing of the new one (false: its send stops). Its write hears that it went.</summary>
+    private bool Finish(PendingRequest request, string? editedInPlace, IReadOnlyList<NeedMessage>? talk = null, bool fromRead = false)
+    {
         lock (talkSends) talkSends.Remove(request.RequestId);
         var before = State;
+        var here = true;
+        // the file and the state in one step: no other change of the outbox comes between them
         Update(x =>
         {
+            if (fromRead && (x.IsSendingIn(request.Scope) || x.PendingIn(request.Scope)?.RequestId != request.RequestId ||
+                             x.Hub != request.Hub || x.Fleet?.Db != request.Database))
+            {
+                here = false;
+                return x;
+            }
+            if (FindRequest(x, request.RequestId) is null) return x;
+            outbox.Clear(request.RequestId);
+            here = request.Hub == x.Hub && request.Database == x.Fleet?.Db;
+            if (!here) return RemoveFromOutbox(x, request.RequestId);
             var name = request.Recipient ?? "manager";
             var y = x;
             if (request.TalkNeed is { } card)
             {
                 // **His message under a card**: it stands in the card's talk from the receipt, until a reading has it. It
                 // is no answer and no message of a chat: the card stays open, and no bubble waits for it anywhere. A
-                // receipt of another hub or generation changes none of this reading's cards: their numbers are others'.
-                // A late Try again gets the hub's first result, whose talk can be shorter than the reading's.
+                // late Try again gets the hub's first result, whose talk can be shorter than the reading's.
                 var read = (y.Fleet?.Needs ?? []).Concat(y.Fleet?.AnsweredNeeds ?? []).FirstOrDefault(n => n.Id == card)?.Talk ?? [];
-                if (request.Hub == y.Hub && request.Database == y.Fleet?.Db && talk is not null && talk.Count > read.Count)
+                if (talk is not null && talk.Count > read.Count)
                     y = y with { TalkTaken = y.TalkTaken.SetItem(card, ValueList.Of(talk)) };
             }
             else if (request.NeedId is { } need)
@@ -1951,18 +2594,28 @@ public sealed partial class OwnerStore : IAsyncDisposable
             }
             else if (request.Command is null)
             {
-                if (y.Drafts.GetValueOrDefault(name, "").Trim() == request.Text) y = y with { Drafts = y.Drafts.Remove(name) };
                 y = y with { Staged = Unstage(y.Staged, "agent:" + name, request) };
                 if (editedInPlace is not null && y.Chats.TryGetValue(name, out var chat))
                     y = y with { Chats = y.Chats.SetItem(name, chat with { Items = ValueList.Of(Edit(chat.Items, editedInPlace, request.Text)) }) };
                 else if (!Holds(request, y.Items(name)))
                     y = y with { Delivered = request };
             }
-            return y with { Pending = null, SendError = null };
+            var after = RemoveFromOutbox(y, request.RequestId);
+            if (fromRead && after.PendingIn(request.Scope) is { Refusal: null } next)
+            {
+                readyLine.RemoveAll(r => r.Scope == request.Scope);
+                readyLine.Add((request.Scope, next.RequestId));
+                after = WithClaims(after);
+            }
+            return after with { SendError = HasStalledRequests(after) ? after.Pending?.Refusal ?? after.SendError : null };
         });
+        if (!here && fromRead) return false;
+        Settle(request.RequestId, null);
+        if (!here) return false;
         KeepDrafts();
         DropUnstaged(before);
         KeepStaged();
+        return true;
     }
 
     /// <summary>The files that the hub took with a message leave their composer; one that he picked while the message
@@ -1999,66 +2652,152 @@ public sealed partial class OwnerStore : IAsyncDisposable
     internal static bool Holds(PendingRequest request, IEnumerable<MobileChatItem> items) =>
         items.Any(i => i.Kind == "message" && string.Equals(i.Key, request.RequestIdText, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>The receipt that never came: the chat's last page shows the message, so the write is done.</summary>
+    /// <summary>The receipt that never came: the chat's last page shows the message, so the write is done. **One
+    /// connection for the whole check** (R23): its hub, its generation and the PC's key for them, taken together in one
+    /// step and checked again before and after each read, so no read goes to one hub with another's key; a change of
+    /// any of them ends the check. **The scope goes on after a head that it confirmed** (<see cref="SendNextReady"/>): a
+    /// write that waited behind it never went.</summary>
     private async Task ConfirmPendingAsync(Uri requested, string database)
     {
-        var s = State;
-        if (s.Pending is not { Refusal: null, NeedId: null, Command: null } request || request.Hub != requested ||
-            request.Database != database || s.Sending)
-            return;
-        var agent = request.Recipient ?? "manager";
-        var page = await client.ChatAsync(requested, key, database, agent);
-        if (State.Hub != requested || State.Pending?.RequestId != request.RequestId) return;
-        var found = Holds(request, page.Items) ? (true, (string?)null)
-            : request.ReplacesRequestId is { } original && page.Items.Any(i => i.Kind == "message" &&
-                string.Equals(i.Key, original, StringComparison.OrdinalIgnoreCase) && i.Text == request.Text)
-                ? (true, original) : (false, null);
-        if (!found.Item1) return;
-        try
+        StoreState s;
+        string? withKey;
+        lock (gate)
         {
-            Finish(request, found.Item2);
+            s = state;
+            withKey = key;
         }
-        catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+        if (s.Hub != requested || s.Fleet?.Db != database) return;
+        bool Same()
         {
-            Update(x => x with { StorageError = "Cannot clear the confirmed request. Sending is blocked.", StorageErrorDetail = e.Message });
+            lock (gate) return state.Hub == requested && state.Fleet?.Db == database && key == withKey;
+        }
+        var candidates = s.OutboxOrder
+            .Where(sc => !s.SendingScopes.Contains(sc))
+            .Select(sc => s.PendingIn(sc))
+            .Where(r => r is { Refusal: null, NeedId: null, Command: null } && r.Hub == requested && r.Database == database)
+            .Select(r => r!)
+            .ToList();
+        foreach (var request in candidates)
+        {
+            if (!Same()) return;
+            var agent = request.Recipient ?? "manager";
+            var page = await client.ChatAsync(requested, withKey, database, agent);
+            if (!Same()) return;
+            if (State.PendingIn(request.Scope)?.RequestId != request.RequestId || State.IsSendingIn(request.Scope))
+                continue;
+            var found = Holds(request, page.Items) ? (true, (string?)null)
+                : request.ReplacesRequestId is { } original && page.Items.Any(i => i.Kind == "message" &&
+                    string.Equals(i.Key, original, StringComparison.OrdinalIgnoreCase) && i.Text == request.Text)
+                    ? (true, original) : (false, null);
+            if (!found.Item1) continue;
+            try
+            {
+                if (Finish(request, found.Item2, fromRead: true)) SendNextReady();
+            }
+            catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+            {
+                Update(x => x with { StorageError = "Cannot clear the confirmed request. Sending is blocked.", StorageErrorDetail = e.Message });
+                return;
+            }
         }
     }
 
+    /// <summary>**The writes that waited behind a head that a read confirmed never went: their scope goes on** (R23, as
+    /// the Mac's read), in a send of its own, which the read does not wait for (the send's own read comes after this
+    /// one).</summary>
+    private void SendNextReady()
+    {
+        List<(OutboxScope Scope, long Claim)> started = [];
+        List<(TaskCompletionSource<string?> Done, string? Words)> stranded = [];
+        lock (gate)
+        {
+            if (disposed || state.StorageError is not null || state.KeyIsHeldBack)
+            {
+                // no scope goes by itself now: each write that waits in one that no send holds hears it, as at a send's
+                // end, and its head keeps its place in line for the unlock (Unlock)
+                foreach (var (id, waiter) in requestWaiters.ToArray())
+                {
+                    if (claims.ContainsKey(waiter.Scope)) continue;
+                    requestWaiters.Remove(id);
+                    stranded.Add((waiter.Done, Remaining(state, id, state.StorageError)));
+                }
+            }
+            else
+            {
+                // in line: the head that waited longest takes the first free slot
+                foreach (var entry in readyLine.ToArray())
+                {
+                    if (!Ready(state, entry))
+                    {
+                        readyLine.Remove(entry);
+                        continue;
+                    }
+                    var claim = ClaimLocked(entry.Scope);
+                    if (claim != 0) started.Add((entry.Scope, claim));
+                }
+            }
+            var shown = WithClaims(state);
+            if (!shown.SendingScopes.SetEquals(state.SendingScopes)) state = shown with { Version = state.Version + 1 };
+        }
+        Raise();
+        Wake(stranded);
+        foreach (var (scope, claim) in started) _ = Task.Run(() => DrainScopeAsync(scope, claim));
+    }
+
     /// <summary>**His message under a card whose receipt never came, while the card's talk has it already** (the iPhone's
-    /// replayTakenTalk, review A of 20 November 2026): the hub took it and its answer was lost, so the card showed his
-    /// message in its talk while the request line said "Not sent", and every write of this PC waited behind it. The talk
-    /// names no request, so a read cannot finish it as it finishes a chat's message by its number
-    /// (<see cref="ConfirmPendingAsync"/>): the same request goes again, once, as his Try again would send it, and the hub
-    /// answers with its first result, which confirms it. Only a talk with more of his lines with those words than the card
-    /// showed at his send has it: an older message of his with the same words is no sign, and after a start of the app,
-    /// which forgets that number, only his Try again sends it. Never without this PC's key: the hub would refuse the PC
-    /// itself; a read after the key comes back sends it.</summary>
+    /// replayTakenTalk, review A of 20 November 2026).</summary>
     private void ReplayTakenTalk()
     {
         var s = State;
-        // (an answered card's too: he can answer it on another device before the next read, and its talk keeps his line)
-        if (s.Pending is not { Refusal: null, TalkNeed: { } card } request || request.Hub != s.Hub ||
-            s.Fleet is not { } fleet || request.Database != fleet.Db ||
-            fleet.Needs.Concat(fleet.AnsweredNeeds ?? []).FirstOrDefault(n => n.Id == card) is not { } item)
-            return;
-        int before;
-        lock (talkSends)
+        if (s.Fleet is not { } fleet || s.Hub is not { } hub) return;
+        PendingRequest? target = null;
+        foreach (var scope in s.OutboxOrder)
         {
-            if (talkReplayed == request.RequestId || !talkSends.TryGetValue(request.RequestId, out before)) return;
-            if (item.ShownTalk(fleet).Count(m => m.FromOwner && m.Text == request.Text) <= before) return;
-            talkReplayed = request.RequestId;
+            if (s.SendingScopes.Contains(scope) || s.PendingIn(scope) is not { Refusal: null, TalkNeed: { } card } candidate ||
+                candidate.Hub != hub || candidate.Database != fleet.Db ||
+                fleet.Needs.Concat(fleet.AnsweredNeeds ?? []).FirstOrDefault(n => n.Id == card) is not { } item)
+                continue;
+            lock (talkSends)
+            {
+                if (talkReplayed == candidate.RequestId || !talkSends.TryGetValue(candidate.RequestId, out var before)) continue;
+                if (item.ShownTalk(fleet).Count(m => m.FromOwner && m.Text == candidate.Text) <= before) continue;
+                talkReplayed = candidate.RequestId;
+                target = candidate;
+                break;
+            }
         }
+        if (target is not { } request) return;
         _ = Task.Run(async () =>
         {
-            // the read that a failed send makes at its end is the first to see it: the request goes once that send ended
-            while (State.Sending && !disposed) await clock.Delay(TimeSpan.FromMilliseconds(50), CancellationToken.None);
-            if (disposed || State.Pending?.RequestId != request.RequestId) return;
+            // (its scope's own send first; a wait for a free slot outside the line never ends while four scopes stay busy:
+            // it waits in line for one, ClaimOrWaitLocked)
+            while (State.IsSendingIn(request.Scope) && !disposed)
+                await clock.Delay(TimeSpan.FromMilliseconds(50), CancellationToken.None);
+            if (disposed || State.PendingIn(request.Scope)?.RequestId != request.RequestId) return;
             if (State.KeyIsHeldBack)
             {
                 lock (talkSends) talkReplayed = null;
                 return;
             }
-            await RetryAsync();
+            long claim = 0;
+            var queued = false;
+            lock (gate)
+            {
+                if (state.PendingIn(request.Scope)?.RequestId == request.RequestId && !claims.ContainsKey(request.Scope))
+                {
+                    claim = ClaimOrWaitLocked(request.Scope, request.RequestId);
+                    queued = true;
+                    state = WithClaims(state) with { Version = state.Version + 1 };
+                }
+            }
+            if (!queued) return;
+            Raise();
+            if (claim == 0)
+            {
+                SendNextReady();
+                return;
+            }
+            await DrainScopeAsync(request.Scope, claim);
         });
     }
 
@@ -2248,10 +2987,24 @@ public sealed partial class OwnerStore : IAsyncDisposable
         var s = State;
         if (s.Hub is not { } now || now != HubClient.Address(hub.ToString()) || s.Role != HubRole.Owner) return;
         ForgetGeneration(keepSnapshot: false);
-        if (s.Pending is { } waiting && waiting.Hub == now && !s.Sending)
+        RemoveStateFolder(now);
+        // its writes that wait leave, in every scope, the file, the state and each one's caller in one step; one on its
+        // way leaves when its send ends (Retire)
+        try
         {
-            try { outbox.Clear(waiting.RequestId); }
-            catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException) { }
+            Update(x =>
+            {
+                var gone = x.OutboxRequests.Where(w => w.Hub == now && !claims.ContainsKey(w.Scope)).ToList();
+                if (gone.Count == 0) return x;
+                var ids = gone.Select(w => w.RequestId).ToHashSet();
+                outbox.Clear(ids);
+                foreach (var id in ids) SettleLocked(id, StoreState.ConnectionChanged);
+                return ApplyLoadedOutbox(x, x.OutboxRequests.Where(w => !ids.Contains(w.RequestId)).ToList());
+            });
+        }
+        catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+        {
+            // (an outbox that cannot clear them keeps them, as before)
         }
         foreach (var name in new[] { "hub.json", "snapshot.json", "chats.json", "seen.json", "drafts.json" }) Remove(name);
         if (hubServerDeleted && settings.Box is { } box && OwnerPcKey.Name(now) is { } keyName)
@@ -2261,22 +3014,25 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         ForgetOwnerKeyInHand();
         lastRequestTook = 0;
-        Update(x => new StoreState
+        // (the writes of other hubs, and the ones on their way, stay in the outbox and in the state, as the file holds them)
+        Update(x => WithOutbox(new StoreState
         {
             HasWelcome = settings.Welcome, Key = settings.Keys.Has ? KeyState.Locked : KeyState.None, Front = x.Front,
             Staged = x.Staged, Version = x.Version + 1,
-        });
+        }, x.OutboxOrder, x.OutboxLanes, x.SendingScopes));
     }
 
     /// <summary>The owner's computer key in hand goes, so that the next <see cref="Unlock"/> reads the box again: after a
     /// claim, a new key, or another hub.</summary>
-    private void ForgetOwnerKeyInHand()
+    private void ForgetOwnerKeyInHand() => Update(WithoutOwnerKey);
+
+    private StoreState WithoutOwnerKey(StoreState x)
     {
         key = null;
         keyWaits = false;
         waitsRefused = null;
         saidComputer = null;
-        Update(x => x with { Key = KeyState.Locked, KeyDetail = null });
+        return x with { Key = KeyState.Locked, KeyDetail = null };
     }
 
     /// <summary>The key that waited for the hub's answer to its claim went with a read, and the hub took that read: the
@@ -2310,10 +3066,25 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// computer, and a key waits beside it, so the hub can hold the key that waits (a second claim whose answer was
     /// lost). Then the key that waits goes with the next read, and a read that the hub takes with it makes it the key
     /// (<see cref="KeyTaken"/>). When the hub refuses that one too, the kept key goes again, and the one that waits only
-    /// after <see cref="WaitsRetry"/>. True when the next read carries the key that waits.</summary>
+    /// after <see cref="WaitsRetry"/>. True when the next read carries the key that waits.
+    ///
+    /// **Each key only to the connection that the box was read for** (R23's readers of round 4, as <see cref="Unlock"/>):
+    /// the hub, the generation, the role and the key in hand are taken before the read of the box and checked again under
+    /// <see cref="gate"/> with each change of the key, so a Use of another hub while the box was read never pairs that
+    /// hub with this one's key.</summary>
     private bool OtherOwnerKey(HubException e, Uri hub)
     {
-        if (State.Role != HubRole.Owner || settings.Box is not { } box || e.Auth is not (OwnerPcKey.Required or OwnerPcKey.Mismatch))
+        StoreState s;
+        string? before;
+        bool waitedBefore;
+        lock (gate)
+        {
+            s = state;
+            before = key;
+            waitedBefore = keyWaits;
+        }
+        if (s.Hub != hub || s.Role != HubRole.Owner || settings.Box is not { } box ||
+            e.Auth is not (OwnerPcKey.Required or OwnerPcKey.Mismatch))
             return false;
         string? kept, waits;
         try
@@ -2325,21 +3096,27 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             return false;
         }
-        if (keyWaits)
+        lock (gate)
         {
-            if (key is { } carried) waitsRefused = (carried, clock.Uptime);
-            if (kept is not null && kept != key)
+            if (state.Hub != hub || state.Fleet?.Db != s.Fleet?.Db || state.Role != HubRole.Owner || key != before ||
+                keyWaits != waitedBefore)
+                return false;
+            if (keyWaits)
             {
-                key = kept;
-                keyWaits = false;
+                if (key is { } carried) waitsRefused = (carried, clock.Uptime);
+                if (kept is not null && kept != key)
+                {
+                    key = kept;
+                    keyWaits = false;
+                }
+                return false;
             }
-            return false;
+            if (waits is null || waits == key) return false;
+            if (waitsRefused is { } refused && refused.Key == waits && clock.Uptime - refused.At < WaitsRetry.TotalSeconds) return false;
+            key = waits;
+            keyWaits = true;
+            return true;
         }
-        if (waits is null || waits == key) return false;
-        if (waitsRefused is { } refused && refused.Key == waits && clock.Uptime - refused.At < WaitsRetry.TotalSeconds) return false;
-        key = waits;
-        keyWaits = true;
-        return true;
     }
 
     // ---------------------------------------------------------------- the owner's computer
@@ -2444,20 +3221,21 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     private void Use(Uri next, HubRole role)
     {
-        var before = State;
-        // The reading's time goes with the hub, in this first update: each state raised while the change runs (the key,
-        // the generation) still holds the old hub's fleet, and with the time it would read as a current reading of the
-        // new hub (IsFresh), which the rules that act on a current reading of their hub would take for one (the spelling
-        // notes of the new hub as notes of another generation, for one).
-        Update(x => x with { Hub = next, Role = role, LastRead = null, ReadError = null });
-        // The key of the owner's computer belongs to one hub, and a device's key to this PC: a change of either role
-        // or, as the owner's computer, of the hub, reads the key of the new place.
-        if (before.Role != role || role == HubRole.Owner)
+        var before = State.Hub;
+        var unlock = false;
+        Update(x =>
         {
-            ForgetOwnerKeyInHand();
-            if (State.Front || role == HubRole.Device) Unlock();
-        }
+            // Publish the new hub and release the old role's key in the same step.
+            if (x.Role != role || role == HubRole.Owner)
+            {
+                x = WithoutOwnerKey(x);
+                unlock = x.Front || role == HubRole.Device;
+            }
+            return x with { Hub = next, Role = role, LastRead = null, ReadError = null };
+        });
         ForgetGeneration(keepSnapshot: false);
+        if (before is { } oldHub) RemoveStateFolder(oldHub);
+        if (unlock) Unlock();
         lastRequestTook = 0;
         Remove("snapshot.json");
         Update(x => x with
@@ -2542,11 +3320,16 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             try
             {
-                var snapshot = HubDecode.Snapshot(Convert.FromBase64String(kept.Body));
+                var body = Convert.FromBase64String(kept.Body);
+                var snapshot = HubDecode.Snapshot(body);
                 etag = kept.ETag;
-                initial = initial with { Fleet = snapshot, SnapshotAt = DateTimeOffset.FromUnixTimeMilliseconds((long)(kept.At * 1000)) };
+                // The logins that the kept chats were read under: the first reading compares its own with them (Logins).
+                if (snapshot.Seq is not null && ClientStateDB.SnapshotHead(body) is (string database, var mask))
+                    readingMask = (database, mask);
+                snapshot = RestoreState(address, snapshot);
+                initial = initial with { Fleet = snapshot, ScreenDB = stateDB, SnapshotAt = DateTimeOffset.FromUnixTimeMilliseconds((long)(kept.At * 1000)) };
             }
-            catch (Exception e) when (e is HubException or FormatException) { }
+            catch (Exception e) when (e is HubException or FormatException or JsonException) { }
         }
         // Owner API 1.270: the blocks of ended heads of the kept reading's hub and generation, so that the first read of
         // this start reads only the blocks that changed.
@@ -2571,7 +3354,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         try
         {
-            initial = initial with { Pending = outbox.Load() };
+            initial = ApplyLoadedOutbox(initial, outbox.LoadAll());
         }
         catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
         {
@@ -2596,16 +3379,20 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// went.</summary>
     private void KeepDrafts()
     {
-        var s = State;
-        Keep("drafts.json", JsonSerializer.SerializeToUtf8Bytes(
-            new KeptDrafts(s.Drafts.Where(p => !s.KeyDrafts.Contains(KeyHold.Chat(p.Key)) && !KeyInText.Contains(p.Value))
-                               .ToDictionary(p => p.Key, p => p.Value),
-                           // (and no words of a card with steps at a later question: its presses are in memory only, so
-                           // after a start the words would stand at the first question and go as its answer)
-                           s.AnswerDrafts.Where(p => !s.KeyDrafts.Contains(KeyHold.Answer(p.Key)) && !KeyInText.Contains(p.Value) &&
-                                                     !(s.Presses.TryGetValue(p.Key, out var presses) && presses.Pressed.Count > 0))
-                               .ToDictionary(p => p.Key.ToString(CultureInfo.InvariantCulture), p => p.Value)),
-            CoreJson.Default.KeptDrafts));
+        // A 422 and Undo can both save drafts. Serialize the snapshot and the write together.
+        lock (gate)
+        {
+            var s = state;
+            Keep("drafts.json", JsonSerializer.SerializeToUtf8Bytes(
+                new KeptDrafts(s.Drafts.Where(p => !s.KeyDrafts.Contains(KeyHold.Chat(p.Key)) && !KeyInText.Contains(p.Value))
+                                   .ToDictionary(p => p.Key, p => p.Value),
+                               // (and no words of a card with steps at a later question: its presses are in memory only, so
+                               // after a start the words would stand at the first question and go as its answer)
+                               s.AnswerDrafts.Where(p => !s.KeyDrafts.Contains(KeyHold.Answer(p.Key)) && !KeyInText.Contains(p.Value) &&
+                                                         !(s.Presses.TryGetValue(p.Key, out var presses) && presses.Pressed.Count > 0))
+                                   .ToDictionary(p => p.Key.ToString(CultureInfo.InvariantCulture), p => p.Value)),
+                CoreJson.Default.KeptDrafts));
+        }
     }
 
     private T? Read<T>(string name, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type) where T : class
@@ -2714,6 +3501,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         Step(StopEvents);
         Step(() => EndOutputs(null));
         Step(StopWatching);
+        Step(CloseStateDB);
         Step(() => { lock (pressWaits) foreach (var wait in pressWaits.Values) wait.Cancel.Cancel(); });
         Step(() => { lock (answerWaits) foreach (var wait in answerWaits.Values) wait.Cancel.Cancel(); });
         var reading = chatsReading;

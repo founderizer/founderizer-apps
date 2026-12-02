@@ -484,7 +484,10 @@ final class MachineInstallModel {
                         let named = asks ? machine : await joinedName(store: store)
                         server = named
                         // Add server for that machine on this Mac: a removal mark of it goes (package 4 of the vault's gates).
-                        if let named { store.vaultModel().added(named) }
+                        if let named {
+                            let vault = store.vaultModel()
+                            Task { await vault.installedServer(named, store: store) }
+                        }
                         checklist = state.checklist
                         running = false
                         log?.place(server: named)
@@ -551,9 +554,6 @@ final class MachineInstallModel {
         guard let machine else { return }
         // The hub of a join, which the store may not read yet (`JoinHub`); the store's own for a hub's install.
         let fleet = plan.job == .join ? joinHub?.url ?? store.hub : store.hub
-        // Add server for that machine on this Mac: a removal mark of it goes (package 4 of the vault's gates). The
-        // vault's marks are the store's hub's.
-        if fleet == store.hub { store.vaultModel().added(machine) }
         InstallTargets.remember(reached, machine: machine, hub: fleet)
         MachineChecks.remember(answer, machine: machine, hub: fleet)
         // A server's install ran to its last step from this Mac (`InstallEnds`).
@@ -595,6 +595,11 @@ final class MachineInstallModel {
             if let proven = provenServer {
                 BuildRecords.shared.noteJoined(serverID: proven.id, provider: proven.provider, hub: store.hub.absoluteString)
             }
+        }
+        let installedFleet = plan.job == .hub ? claimedHubURL : fleet
+        if installedFleet == store.hub {
+            let vault = store.vaultModel()
+            Task { await vault.installedServer(machine, store: store) }
         }
     }
 

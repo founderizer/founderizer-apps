@@ -55,8 +55,7 @@ public struct VaultRemovals: Codable, Equatable, Sendable {
 
     /// The file of this Mac's record: in the app's own folder, beside its other files.
     public static var file: URL {
-        AppFolders.support
-            .appendingPathComponent("Founderizer/vault-removals.json")
+        AppFolders.app.appendingPathComponent("vault-removals.json")
     }
 
     /// The record in `file`, or an empty one when there is none or it cannot be read: the same as a new Mac's.

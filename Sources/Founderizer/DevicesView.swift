@@ -394,8 +394,8 @@ struct DevicesSection: View {
         }
         busy = true
         defer { busy = false }
-        let saved = await store.command(.ownerDevice(device: value.device, sha256: sha, delete: false), note: payload)
-        if saved { draft = nil; problem = nil } else { problem = refusal(String(l10n: "Founderizer did not save the device.")) }
+        let saved = await store.submitCommand(.ownerDevice(device: value.device, sha256: sha, delete: false), note: payload)
+        if saved.confirmed { draft = nil; problem = nil } else { problem = refusal(saved, String(l10n: "Founderizer did not save the device.")) }
         await read()
     }
 
@@ -404,8 +404,8 @@ struct DevicesSection: View {
         guard let sha = team?.sha256 else { problem = String(l10n: "Founderizer has no current team.json. Try again."); return }
         busy = true; working = (device.device, String(l10n: "Removing \(device.label)…"))
         defer { busy = false; working = nil }
-        let removed = await store.command(.ownerDevice(device: device.device, sha256: sha, delete: true), note: "")
-        if removed { confirming = nil; made = nil; problem = nil } else { problem = refusal(String(l10n: "Founderizer did not remove the device.")) }
+        let removed = await store.submitCommand(.ownerDevice(device: device.device, sha256: sha, delete: true), note: "")
+        if removed.confirmed { confirming = nil; made = nil; problem = nil } else { problem = refusal(removed, String(l10n: "Founderizer did not remove the device.")) }
         await read()
     }
 
@@ -415,13 +415,15 @@ struct DevicesSection: View {
         defer { busy = false }
         confirming = nil
         let known = devices.map(\.device)
-        if await store.command(.newDeviceCode) {
-            let receipt = store.lastControlReceipt
+        // the receipt of this request, never another command's that went meanwhile (R23)
+        let sent = await store.submitCommand(.newDeviceCode)
+        if sent.confirmed {
+            let receipt = sent.receipt
             made = MadeCode(device: "", code: receipt?.code, expires: receipt?.expires ?? 0, known: known)
             if let made { DeviceBinds.remember(made.bind, until: made.expires + 3600) }
             problem = nil
         } else {
-            problem = refusal(String(l10n: "The hub made no code."))
+            problem = refusal(sent, String(l10n: "The hub made no code."))
         }
     }
 
@@ -430,34 +432,28 @@ struct DevicesSection: View {
         defer { busy = false; working = nil }
         made = nil
         confirming = nil
-        if await store.command(.ownerDeviceCode(device: device.device)) {
-            let receipt = store.lastControlReceipt
+        let sent = await store.submitCommand(.ownerDeviceCode(device: device.device))
+        if sent.confirmed {
+            let receipt = sent.receipt
             if receipt?.device == device.device {
                 made = MadeCode(device: device.device, code: receipt?.code, expires: receipt?.expires ?? 0)
                 if let made { DeviceBinds.remember(made.bind, until: made.expires + 3600) }
             }
             problem = nil
         } else {
-            problem = refusal(String(l10n: "The hub made no code."))
+            problem = refusal(sent, String(l10n: "The hub made no code."))
         }
         await read()
     }
 
     /// The hub's own words about a refused write, and the refused request leaves the outbox, so the window's request
     /// line does not repeat it. A request without an answer stays there, with its Retry.
-    private func refusal(_ fallback: String) -> String {
-        let words = store.sendError ?? store.storageError ?? fallback
-        discardMine()
+    private func refusal(_ result: FleetStore.Submission, _ fallback: String) -> String {
+        guard let id = result.id, let request = store.outboxRequests.first(where: { $0.requestID == id && $0.refusal != nil })
+        else { return result.failure ?? store.storageError ?? fallback }
+        let words = request.refusalLine ?? fallback
+        store.discard(request)
         return words
-    }
-
-    /// Discard the refused request of this page only. Another page's request is never discarded here.
-    private func discardMine() {
-        guard let pending = store.pending, pending.refusal != nil, let command = pending.command else { return }
-        switch command {
-        case .ownerDevice, .ownerDeviceCode, .newDeviceCode: store.discardRefused()
-        default: break
-        }
     }
 }
 

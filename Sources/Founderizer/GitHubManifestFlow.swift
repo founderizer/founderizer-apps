@@ -94,7 +94,7 @@ enum GitHubManifestFlow {
             return
         }
         guard await tries({ () async throws -> Bool in
-            if let problem = await store.doorModel().addGitHubApp(owner: owner, login: reference, appID: appID) {
+            if let problem = await DoorSyncModel.forActions(in: store).addGitHubApp(owner: owner, login: reference, appID: appID) {
                 throw DoorKeys.Stop(problem)
             }
             return true

@@ -112,7 +112,7 @@ final class AppAutoUpdate {
         if active, awaySince != nil { cameBack = true }
         awaySince = active ? nil : (awaySince ?? now)
         let published = installer.team != nil
-        guard !working, published else { return }
+        guard !working, published, !AppFolders.build.isolated else { return }
         // **Before any hub answered this Mac** (the first run): the read goes to our channel, as for a Mac that has just
         // downloaded the app (the owner's yes of 14 November 2026). When a hub answers, what that read found waits for the
         // hub's own read, which has the fleet's channel, its track and its switch.

@@ -1,3 +1,4 @@
+import FleetClientPaths
 import Foundation
 
 /// **The guide that the owner's own agent follows to set up a fleet** (`founderizer-cli guide`), and the sign that the
@@ -1074,7 +1075,7 @@ public enum OwnerGuide {
     /// The name of the distributed notification that says an agent started the guide. It has no content, and any
     /// process of the user can send it, so the app's only answer to it is to go to "Help improve Founderizer" and come to the front,
     /// and only while its first run shows the welcome page or the page after it (`WelcomeRules.guideTakesTheApp`).
-    public static let started = "com.founderizer.app.guide-started"
+    public static let started = FleetClientBuild.current.defaultsDomain + ".guide-started"
 
     /// Tells the running app that an agent started the guide. Nothing answers, and with no app running nothing happens.
     public static func announce() {

@@ -45,6 +45,7 @@ public sealed record CardAnswer
 public sealed record HeldAnswer(long Need, Uri Hub, string Database, CardAnswer Answer, PendingRequest Shown, long Number)
 {
     public bool Leaving { get; init; }
+    internal long DraftScrub { get; init; }
     /// <summary>**Where he gave it** (the Mac's AnswerHolds.Place, F12 and the owner's words of 26 November 2026): the page
     /// of the window, Needs you or an agent's chat, or null for a card on no page. Its one Undo stands there: under the
     /// request at hand on Needs you, at the end of the folded card's line in that chat; on every other page the pane's
@@ -97,6 +98,7 @@ public sealed partial class OwnerStore
 
     /// <summary>The wait of each answer that waits, by request: its hold's number and its cancel.</summary>
     private readonly Dictionary<long, (long Number, CancellationTokenSource Cancel)> answerWaits = new();
+    private long draftScrubs; // under gate, increased when a 422 clears the drafts
     private long holdNumbers;
     private long undoNumbers;
 
@@ -128,14 +130,19 @@ public sealed partial class OwnerStore
     /// presses are in memory only: a crash or a kill in the 5 seconds loses them, and the app's normal end still sends
     /// them (<see cref="ReleaseHeld"/>).</summary>
     /// <returns>The words that the card's box shows now, where the store put them into its draft at once: a quick reply
-    /// that waits for nothing (a key request, a card whose own request waits unsent, a file of its box that goes up), whose
+    /// that waits for nothing (a card whose own request waits unsent, a file of its box that goes up), whose
     /// words stand in the box as before. Null where the box keeps what it shows.</returns>
     public string? Hold(long need, CardAnswer answer, Page? place = null)
     {
-        var s = State;
+        StoreState s;
+        long scrub;
+        lock (gate) { scrub = draftScrubs; s = state; }
         if (s.Hub is not { } hub || s.Fleet is not { } fleet || fleet.Needs.FirstOrDefault(n => n.Id == need && n.IsOpen) is not { } item)
             return null;
         if (s.HeldOn(need) is { Leaving: true }) return null;
+        // **a key request takes no answer by its route** (PC piece U5d; the hub's SECRET_NO_WORDS): its secure form answers
+        // it, so nothing of it waits and nothing goes, also before the store's last wall (OwnerStore.Request)
+        if (item.AsksForSecret) return null;
         // an option that has no action on this PC (OwnerNeed.NoAction) is no answer of this app: nothing waits, and the
         // card stays open
         if (answer.Kind == CardAnswerKind.Option && item.NoAction(answer.Choice) ||
@@ -163,31 +170,38 @@ public sealed partial class OwnerStore
             answer = answer with { Pressed = s.PressedOn(need) };
         }
         // a press behind this card's own request that waits unsent is dropped at once, as before (Press)
-        if (item.AsksForSecret || s.WaitsUnsent(need) || answer.Kind == CardAnswerKind.Reply && s.FilesWait("need:" + need))
+        if (s.WaitsUnsent(need) || answer.Kind == CardAnswerKind.Reply && s.FilesWait("need:" + need))
         {
             // an answer that goes at once is his next answer too (the Mac's 1bf823237); a press that is dropped is none,
             // and neither is a reply whose words wait in the box for its files
             if (!s.WaitsUnsent(need) && !(answer.Kind == CardAnswerKind.Reply && s.FilesWait("need:" + need))) SendOthers(need);
-            _ = Go(need, answer, hub, fleet.Db);
+            _ = Go(need, answer, hub, fleet.Db, scrub);
             return answer.Kind == CardAnswerKind.Reply ? answer.Words : null;
         }
         if (Shown(s, hub, fleet.Db, item, answer) is not { } shown) return null;
         SendOthers(need);
         var number = Interlocked.Increment(ref holdNumbers);
-        var held = new HeldAnswer(need, hub, fleet.Db, answer, shown, number) { Place = place };
+        var held = new HeldAnswer(need, hub, fleet.Db, answer, shown, number) { Place = place, DraftScrub = scrub };
         lock (pressWaits)
         {
             if (pressWaits.Remove(need, out var press)) press.Cancel.Cancel();
         }
         lock (replyWaits) replyWaits.Remove(need);
         var wait = new CancellationTokenSource();
-        lock (answerWaits)
+        var inserted = false;
+        Update(x =>
         {
-            if (answerWaits.Remove(need, out var before)) before.Cancel.Cancel();
-            answerWaits[need] = (number, wait);
-        }
-        Update(x => x with { HeldAnswers = x.HeldAnswers.SetItem(need, held), WaitingPresses = x.WaitingPresses.Remove(need) });
-        _ = WaitAsync(need, number, wait.Token);
+            if (answer.Kind == CardAnswerKind.Words && draftScrubs != scrub) return x;
+            lock (answerWaits)
+            {
+                if (answerWaits.Remove(need, out var before)) before.Cancel.Cancel();
+                answerWaits[need] = (number, wait);
+            }
+            inserted = true;
+            return x with { HeldAnswers = x.HeldAnswers.SetItem(need, held), WaitingPresses = x.WaitingPresses.Remove(need) };
+        });
+        if (inserted) _ = WaitAsync(need, number, wait.Token);
+        else wait.Dispose();
         return null;
     }
 
@@ -224,7 +238,8 @@ public sealed partial class OwnerStore
         var number = Interlocked.Increment(ref undoNumbers);
         Update(x =>
         {
-            if (x.HeldOn(need) is not { Leaving: false } held) return x;
+            if (x.HeldOn(need) is not { Leaving: false } held ||
+                held.Answer.Kind == CardAnswerKind.Words && held.DraftScrub != draftScrubs) return x;
             taken = held;
             var words = held.Answer.Kind == CardAnswerKind.Words ? held.Answer.Words : "";
             var givesBack = words.Length > 0 && x.AnswerDrafts.GetValueOrDefault(need, "").Length == 0;
@@ -328,7 +343,8 @@ public sealed partial class OwnerStore
             if (answerWaits.TryGetValue(need, out var wait) && wait.Number == taken.Number) answerWaits.Remove(need);
         }
         var s = State;
-        var going = s.Hub == taken.Hub && s.Fleet?.Db == taken.Database ? Go(need, taken.Answer, taken.Hub, taken.Database) : Task.CompletedTask;
+        var going = s.Hub == taken.Hub && s.Fleet?.Db == taken.Database
+            ? Go(need, taken.Answer, taken.Hub, taken.Database, taken.DraftScrub) : Task.CompletedTask;
         _ = LeftAsync(taken, going);
     }
 
@@ -352,7 +368,7 @@ public sealed partial class OwnerStore
                 x = x with { HeldAnswers = x.HeldAnswers.Remove(held.Need) };
                 var stays = !disposed && held.Answer.Kind is not (CardAnswerKind.Option or CardAnswerKind.Questions) && x.Hub == held.Hub &&
                             x.Fleet is { } fleet && fleet.Db == held.Database && fleet.Needs.Any(n => n.Id == held.Need && n.IsOpen) &&
-                            x.Pending?.NeedId != held.Need && !x.AnswersTaken.ContainsKey(held.Need);
+                            !x.HasPendingAnswer(held.Need) && !x.AnswersTaken.ContainsKey(held.Need);
                 return stays ? x with { Undone = x.Undone.SetItem(held.Need, new UndoneAnswer(number, held.Answer.Ticks)) } : x;
             });
         }
@@ -397,14 +413,18 @@ public sealed partial class OwnerStore
     }
 
     /// <summary>The press of an answer, on the path that it took before the hold; the ticks and his typed words wait for
-    /// the store as an option's press and a quick reply do (<see cref="WritableAsync"/>).</summary>
-    private Task Go(long need, CardAnswer answer, Uri hub, string database) => answer.Kind switch
+    /// the store as an option's press and a quick reply do (<see cref="WritableAsync"/>). **His typed words carry the
+    /// count of the refusals of login text at his press** (<paramref name="scrub"/>, R23's readers of round 4): a refusal
+    /// that came while they waited for a slot, after their hold ended, ends their wait, and the locked enqueue never
+    /// saves them (OwnerStore.Enqueue).</summary>
+    private Task Go(long need, CardAnswer answer, Uri hub, string database, long scrub) => answer.Kind switch
     {
         CardAnswerKind.Option => PressAsync(need, answer.Choice),
         CardAnswerKind.Ticks => WritableAsync(need, hub, database, () => TickAsync(need, answer.Ticks)),
         CardAnswerKind.Reply => ReplyGoes(need, answer.Words),
         CardAnswerKind.Questions => WritableAsync(need, hub, database, () => SendQuestionsAsync(need, answer.Pressed)),
-        _ => WritableAsync(need, hub, database, () => Answer(need, answer.Words, still: null, pressed: answer.Pressed)),
+        _ => WritableAsync(need, hub, database, () => Answer(need, answer.Words, still: null, pressed: answer.Pressed, scrub: scrub),
+                           scrub),
     };
 
     /// <summary>**Held ticks and typed words wait until the store can write, as an option's press does** (PressAsync; the
@@ -413,16 +433,21 @@ public sealed partial class OwnerStore
     /// current), and then they went nowhere. They go once it can write, only to the hub and generation of the press,
     /// while the request is open, the outbox can be used and the card's own request does not wait unsent; no clock ends
     /// the wait. A write that another write took the turn from in the meantime tries again: one that the outbox saved is
-    /// the card's own request then, and ends the wait.</summary>
-    private async Task WritableAsync(long need, Uri hub, string database, Func<Task<string?>> write)
+    /// the card's own request then, and ends the wait. **They wait for the card's own scope only** (R23's first reader of
+    /// round 5): while every send slot is taken their request waits in line for one in the outbox, which a wait for a free
+    /// slot never did while four scopes stayed busy.</summary>
+    private async Task WritableAsync(long need, Uri hub, string database, Func<Task<string?>> write, long? scrub = null)
     {
         while (!disposed)
         {
+            if (scrub is { } epoch)
+                lock (gate)
+                    if (draftScrubs != epoch) return;
             var s = State;
             if (s.Hub != hub || s.Fleet?.Db != database || s.StorageError is not null || s.WaitsUnsent(need) ||
                 s.Fleet?.Needs.Any(n => n.Id == need && n.IsOpen) != true)
                 return;
-            if (s.CanWrite(clock.Now) && await write() is null) return;
+            if (s.CanWrite(OutboxScope.Need(need), clock.Now) && await write() is null) return;
             await clock.Delay(TimeSpan.FromMilliseconds(250), CancellationToken.None);
         }
     }

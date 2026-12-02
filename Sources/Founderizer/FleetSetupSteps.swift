@@ -502,7 +502,6 @@ final class FleetCloudModel {
             let server = try await outside.servers(provider).createServer(
                 name: name, use: use, publicKey: publicKey, authKey: authKey, offer: offer,
                 rekey: Self.rekey(provider, name: name, since: started, outside: outside), bought: bought)
-            made?(name, server.id)
             kept?.made(id: server.id, type: server.type, monthlyPrice: server.monthlyPrice, currency: server.currency)
             keep()
             // F17's SP1: the hub's signed record of this server comes from this answer in memory, never from a file
@@ -510,6 +509,7 @@ final class FleetCloudModel {
             if let hub, let record = ServerMade.Fields(machine: name.lowercased(), provider: provider, id: server.id, use: use) {
                 ServerMade.Fresh.add(record, hub: hub)
             }
+            made?(name, server.id)
             stage = .joining
             reached = .joining
             let joinEnd = try await CloudServers.joined(name, since: Date(), status: outside.network,

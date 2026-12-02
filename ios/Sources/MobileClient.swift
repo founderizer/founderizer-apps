@@ -331,6 +331,19 @@ final class MobileClient: Sendable {
         return (try MobileSnapshot.decode(data), response.value(forHTTPHeaderField: "ETag"), data)
     }
 
+    func cursorData(at hub: URL, key: String?, from cursor: ClientStateDB.Cursor?) async throws -> Data {
+        var request = try HubClient.cursorRequest(hub: hub, cursor: cursor, view: .mobile, stream: false, key: key)
+        request.setValue(key == nil ? nil : Self.draws.joined(separator: ","), forHTTPHeaderField: AppDraws.header)
+        return try await perform(request).0
+    }
+
+    func stream(at hub: URL, key: String?, from cursor: ClientStateDB.Cursor,
+                receive: @Sendable (Data) async throws -> Void) async throws {
+        if Self.hostsTests && !Self.isLoopback(hub) { throw OffThisMac() }
+        try await HubClient().stream(at: hub, cursor: cursor, view: .mobile, key: key,
+                                    draws: key == nil ? nil : Self.draws.joined(separator: ","), receive: receive)
+    }
+
     /// `GET /ui/mobile/chat/<agent>`. Without `since` it gives the last page; with it, the page after that cursor.
     func chat(at hub: URL, key: String?, database: String, agent: String, since: Double?) async throws -> MobileChatPage {
         guard agent.range(of: "^[a-z][a-z0-9_-]{0,63}$", options: .regularExpression) != nil else {

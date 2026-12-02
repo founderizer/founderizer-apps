@@ -78,17 +78,21 @@ public static partial class Screens
         // back after Undo; the hub's own count goes down once its reading has the answer.
         var sent = s.AnswersOnTheirWay();
         var answering = fleet is null ? 0 : fleet.Needs.Count(n => n.IsOpen && sent.Contains(n.Id));
-        var count = fleet is null ? 0 : Math.Max(0, Activity.NeedsYouCount(fleet, s.EndedTasks) - answering);
+        var relevant = s.ScreenDB?.TasksForNeeds(s);
+        var needFleet = fleet is not null && relevant is not null ? fleet with { Tasks = relevant, Recent = [] } : fleet;
+        var count = needFleet is null ? 0 : Math.Max(0, Activity.NeedsYouCount(needFleet, relevant is null ? s.EndedTasks : null) - answering);
         var hubNow = fleet?.Time ?? s.HubNow(now);
         var rows = new List<AgentRow>();
         foreach (var agent in fleet?.Agents ?? [])
         {
             var status = s.StatusOf(agent.Name, now);
             var (request, newest) = WaitingRequest(s, agent);
-            var preview = request?.Title ?? ChatLine.Preview(agent.Name, agent.Last, fleet!.Tasks, fleet!.UiFeatures);
+            var summary = s.ScreenDB?.SidebarAgent(s, agent.Name);
+            var preview = request?.Title ?? (summary is null ? ChatLine.Preview(agent.Name, agent.Last, fleet!.Tasks, fleet.UiFeatures)
+                : ChatLine.Preview(summary.Doing, summary.Moved, agent.Last, fleet!.UiFeatures));
             var at = request is not null ? ChatLine.RequestTime(request, newest) : ChatLine.LastTime(agent.Last);
             // While it works, its line says what it does now (hub 1.148), as on the Mac and the iPhone.
-            var action = status is { State: AgentState.Working, Old: false } ? ChatLine.ActionNow(agent.Name, fleet!.Tasks) : null;
+            var action = status is { State: AgentState.Working, Old: false } ? (summary is null ? ChatLine.ActionNow(agent.Name, fleet!.Tasks) : summary.Action) : null;
             var line = action ?? preview;
             var needsYou = action is null && request is not null;
             var more = line is null || needsYou ? null : System.Text.RegularExpressions.Regex.Match(line, " \u00b7 \\+[0-9]+\\z");
@@ -156,7 +160,7 @@ public static partial class Screens
         // their places in time, so that no gap stands for it: the new item's card stands in the chat. One whose answer of
         // his is on its way or was refused keeps its card while the outbox holds it, so that the refusal has its place.
         var requests = open.Concat((fleet?.AnsweredNeeds ?? []).Where(n => n.By == agent && !ids.Contains(n.Id)))
-            .Drawn(holding: s.Pending?.NeedId).ToList();
+            .Drawn(holding: s.OutboxRequests.Where(r => r.NeedId is not null).Select(r => r.NeedId!.Value).ToHashSet()).ToList();
         var lines = items.ToList();
         if (waiting is not null && !OwnerStore.Holds(waiting, items)) lines.Add(OnItsWay(waiting));
         // His answer in his own words on its way is his message in the chat from the moment it goes (WordsOnTheirWay.
@@ -219,7 +223,7 @@ public static partial class Screens
     {
         bool Here(PendingRequest r) => r.Hub == s.Hub && r.Database == s.Fleet?.Db && r.Command is null &&
                                        r.ReplacesRequestId is null && r.NeedId is null && (r.Recipient ?? "manager") == agent;
-        if (s.Pending is { Refusal: null } pending && Here(pending)) return pending;
+        if (s.PendingIn(s.ChatScope(agent)) is { Refusal: null } pending && Here(pending)) return pending;
         return s.Delivered is { } delivered && Here(delivered) ? delivered : null;
     }
 
@@ -244,9 +248,15 @@ public static partial class Screens
         var asked = requests.Select(n => n.Id).ToHashSet();
         bool Here(PendingRequest r) => r.AnswersInWords && r.NeedId is { } need && asked.Contains(need) && r.Hub == s.Hub &&
                                        r.Database == s.Fleet?.Db && !OwnerStore.Holds(r, items);
-        if (s.Pending is { Refusal: null } pending && Here(pending)) yield return pending;
+        var waiting = new HashSet<Guid>();
+        foreach (var need in asked)
+        {
+            if (s.AnswerOnItsWay(need) is not { } pending || !Here(pending)) continue;
+            waiting.Add(pending.RequestId);
+            yield return pending;
+        }
         foreach (var taken in s.AnswersTaken.Values)
-            if (taken.RequestId != s.Pending?.RequestId && Here(taken)) yield return taken;
+            if (!waiting.Contains(taken.RequestId) && Here(taken)) yield return taken;
     }
 
     private static double Unix(DateTimeOffset time) => time.ToUnixTimeMilliseconds() / 1000.0;
@@ -288,7 +298,7 @@ public static partial class Screens
         if (mine && waiting is not null)
         {
             if (s.Delivered?.RequestId == waiting.RequestId) slot = MessageTime(item.Ts, Unix(now), context);
-            else if (s.Sending) { slot = "Sending…"; sending = true; }
+            else if (s.IsSendingIn(waiting.Scope)) { slot = "Sending…"; sending = true; }
             else unconfirmed = true;
         }
         string? hover = null;
@@ -309,7 +319,7 @@ public static partial class Screens
             AgeHover = item.Kind == "report" ? TimeWords.DateAndTime(item.Ts, context) : hover,
             SlotIsWarning = false,
             SlotAction = WriteAction.None,
-            SlotHoldsBack = mine && s.Sending && s.Delivered?.RequestId != waiting!.RequestId,
+            SlotHoldsBack = mine && s.IsSendingIn(waiting!.Scope) && s.Delivered?.RequestId != waiting.RequestId,
             Correction = item.Replaces is not null,
             Read = item.ReadAt is not null,
             Files = ValueList.Of(item.Attachments),
@@ -335,7 +345,7 @@ public static partial class Screens
         var taken = s.AnswersTaken.GetValueOrDefault(need.Id);
         // his answer that waits with Undo shows as an answer on its way (OwnerStore.Hold)
         var held = s.HeldOn(need.Id);
-        var onItsWay = held?.Shown ?? (s.Pending is { NeedId: { } id } p && id == need.Id && p.Refusal is null ? p : taken);
+        var onItsWay = held?.Shown ?? s.AnswerOnItsWay(need.Id) ?? taken;
         var inWords = onItsWay?.AnswersInWords ?? need.AnsweredInWords;
         var ended = !need.IsOpen || onItsWay is not null;
         var todo = need.AsksForSecret || need.Gives ? "" : need.Todo;
@@ -345,6 +355,7 @@ public static partial class Screens
         var inHub = s.Agent(need.By) is not null;
         var mark = AnsweredMark(s, need, inWords, now);
         var opens = onItsWay is null ? MarkOpens(need, mark) : null;
+        var pause = Pausable(s, mark, opens);
         // a card with steps (owner feature need_steps): the question at hand; a later one shows its question, who asks,
         // its options and the answer box only (steps-build-design.md, section 5)
         var (questions, at) = Asked(s, need, ended);
@@ -365,8 +376,8 @@ public static partial class Screens
             // with its check, and its Undo is the badge of that page or of the pane
             Holds = held is { Leaving: false, Place: { Kind: PageKind.Chat } place } && place.Agent == need.By,
             OpensTask = opens,
-            Pause = Pausable(s, mark, opens),
-            PauseEnabled = s.CanWrite(now),
+            Pause = pause,
+            PauseEnabled = pause is { } task && s.CanWrite(OutboxScope.Task(task), now),
             Spoken = spoken,
             Answered = !need.IsOpen,
             Why = later ? "" : need.Why,
@@ -386,6 +397,7 @@ public static partial class Screens
             Answer = AnswerBox(s, need),
             AsksForSecret = need.AsksForSecret,
             Answers = need.AsksForSecret ? RequestAnswers.KeyForm : RequestAnswers.Options,
+            SavedKey = need.AsksForSecret && !need.IsOpen && need.Secret?.Saved is not null,
             AnswerFiles = ValueList.Of(items.LastOrDefault(i => i.AnswerTo == need.Id)?.Attachments ?? []),
             Body = later ? new RequestBody { Short = true } : BodyOf(need, step: false),
             // owner feature need_clarify: the talk over the answers of an open card, and the link under them; a folded
@@ -431,7 +443,7 @@ public static partial class Screens
             Given = s.ClarifyGiven.GetValueOrDefault(need.Id),
             Placeholder = "Message to " + s.Names.Label(need.By),
             KeyHold = hold,
-            CanSend = stands && s.CanWrite(now) && words.Length > 0 && NeedClarify.Length(words) <= NeedClarify.Most &&
+            CanSend = stands && s.CanWrite(OutboxScope.Need(need.Id), now) && words.Length > 0 && NeedClarify.Length(words) <= NeedClarify.Most &&
                       !s.AnswersTaken.ContainsKey(need.Id) && hold is null,
         };
     }
@@ -570,7 +582,7 @@ public static partial class Screens
         if (waiting is not null)
         {
             if (s.Delivered?.RequestId == waiting.RequestId) pending = ChatPending.Waiting;
-            else if (waiting.Refusal is null && s.Sending)
+            else if (waiting.Refusal is null && s.IsSendingIn(waiting.Scope))
             {
                 pending = ChatPending.Waiting;
                 shows = shows && ChatWaiting.Pending(items, entry.TurnEndedAfter, answers) == ChatPending.Waiting;
@@ -628,7 +640,7 @@ public static partial class Screens
             NoteIsWarning = warning,
             // A file on its way, or one that did not go, holds the message back (filesAreWaiting), and so do words that
             // look like a key until he chose to keep them (KeyHold).
-            CanSend = canChat && s.CanWrite(now) && !waits && count <= StoreState.TextLimit && (count > 0 || files.Count > 0) &&
+            CanSend = canChat && s.CanWrite(s.ChatScope(agent), now) && !waits && count <= StoreState.TextLimit && (count > 0 || files.Count > 0) &&
                       hold is null,
             SendHover = "Send this message to " + s.Names.Label(agent),
         };
@@ -638,7 +650,8 @@ public static partial class Screens
     /// request line, not in the composer (StagedFilesStrip).</summary>
     private static ValueList<StagedFile> Unsent(StoreState s, ValueList<StagedFile>? files) =>
         files is null ? ValueList<StagedFile>.Empty
-        : s.Pending is { } p && p.Attachments.Count > 0 ? ValueList.Of(files.Where(f => f.Id is not { } id || !p.Attachments.Contains(id)))
+        : s.OutboxRequests.SelectMany(p => p.Attachments).ToHashSet() is { Count: > 0 } carried
+            ? ValueList.Of(files.Where(f => f.Id is not { } id || !carried.Contains(id)))
         : files;
 
     /// <summary>Why a chat takes no message, in the owner's words (chatUnavailableWords), or null.</summary>
@@ -742,7 +755,7 @@ public static partial class Screens
     /// <summary>Needs you: the lane (the open requests by the hub's number, highest first, then the tasks that only he can
     /// move), the row of the answered ones, and the request at hand. <paramref name="chosen"/>: the request he chose;
     /// <paramref name="order"/>: the lane as it stood before (for the request that comes to hand when one leaves).</summary>
-    public static NeedsModel Needs(StoreState s, long? chosen, IReadOnlyList<long>? order, DateTimeOffset now, ScreenContext context)
+    public static NeedsModel Needs(StoreState s, long? chosen, IReadOnlyList<long>? order, DateTimeOffset now, ScreenContext context, int limit = int.MaxValue)
     {
         var fleet = s.Fleet;
         var hubNow = fleet?.Time ?? s.HubNow(now);
@@ -750,16 +763,21 @@ public static partial class Screens
         // that waits with Undo leaves the lane as an answer on its way does, and the next request comes to hand; the
         // badge under it holds the Undo (AnswerBadgeModel). The Mac of 0.1.435 kept it at hand for its 5 seconds.
         var sent = s.AnswersOnTheirWay();
-        var all = (fleet?.Needs ?? []).Concat((fleet?.AnsweredNeeds ?? []).Where(a => fleet!.Needs.All(n => n.Id != a.Id))).ToList();
+        var window = s.ScreenDB?.VisibleNeeds(s, sent, chosen, order, limit);
+        var needs = window?.Rows ?? fleet?.Needs ?? [];
+        var all = needs.Concat((fleet?.AnsweredNeeds ?? []).Where(a => needs.All(n => n.Id != a.Id))).ToList();
         var lane = new NeedsLane(all, hubNow, context, sent);
-        var openIds = lane.Open.Select(n => n.Id).ToList();
+        var openIds = window?.Order ?? lane.Open.Select(n => n.Id).ToList();
         var hand = NeedsLane.AtHand(chosen, order ?? openIds, openIds);
-        var waits = fleet is null ? new Dictionary<long, IReadOnlyList<string>>() : Activity.NeedWaits(fleet);
-        var ownerWaits = fleet is null ? new Dictionary<long, OwnerWait>() : Activity.OwnerWaits(fleet, s.EndedTasks);
-        var owner = fleet is null ? new HashSet<long>() : Activity.OwnerOnly(fleet, s.EndedTasks);
-        var ownerTasks = s.AllTasks().Where(t => owner.Contains(t.Id)).OrderByDescending(t => t.Id).ToList();
+        var slice = s.ScreenDB?.TasksForNeeds(s);
+        var relevant = fleet is not null && slice is not null ? fleet with { Tasks = slice, Recent = [] } : fleet;
+        var endedTasks = slice is null ? s.EndedTasks : null;
+        var waits = relevant is null ? new Dictionary<long, IReadOnlyList<string>>() : Activity.NeedWaits(relevant);
+        var ownerWaits = relevant is null ? new Dictionary<long, OwnerWait>() : Activity.OwnerWaits(relevant, endedTasks);
+        var owner = relevant is null ? new HashSet<long>() : Activity.OwnerOnly(relevant, endedTasks);
+        var ownerTasks = (slice ?? s.AllTasks()).Where(t => owner.Contains(t.Id)).OrderByDescending(t => t.Id).ToList();
         var cards = new List<NeedCardRow>();
-        foreach (var need in lane.Open)
+        foreach (var need in lane.Open.Take(limit))
         {
             var agents = waits.GetValueOrDefault(need.Id) ?? [];
             var words = NeedsLane.WaitWords(agents, s.Names);
@@ -777,7 +795,7 @@ public static partial class Screens
                 Selected = need.Id == hand,
             });
         }
-        foreach (var task in ownerTasks)
+        foreach (var task in ownerTasks.Take(Math.Max(0, limit - cards.Count)))
         {
             var line = ownerWaits.GetValueOrDefault(task.Id)?.Words;
             cards.Add(new NeedCardRow
@@ -811,7 +829,7 @@ public static partial class Screens
         {
             Choice = sentAway ? hand : chosen,
             Badge = badge,
-            OpenCount = lane.Open.Count + ownerTasks.Count,
+            OpenCount = openIds.Count + ownerTasks.Count,
             Cards = ValueList.Of(cards),
             Order = ValueList.Of(openIds),
             EndedCount = lane.EndedCount,
@@ -828,7 +846,7 @@ public static partial class Screens
         var hubNow = s.Fleet?.Time ?? s.HubNow(now);
         var taken = s.AnswersTaken.GetValueOrDefault(need.Id);
         var held = s.HeldOn(need.Id);
-        var onItsWay = held?.Shown ?? (s.Pending is { NeedId: { } id } p && id == need.Id && p.Refusal is null ? p : taken);
+        var onItsWay = held?.Shown ?? s.AnswerOnItsWay(need.Id) ?? taken;
         var ended = !need.IsOpen || onItsWay is not null;
         var todo = need.AsksForSecret || need.Gives ? "" : need.Todo;
         var isShort = need.Details is not null || Characters(need.Why) <= NeedTalkWhy;
@@ -949,36 +967,46 @@ public static partial class Screens
     // ---------------------------------------------------------------- Tasks
 
     /// <summary>The board: the period and the agent, the three lanes with their counts and cards, and the Ended rule.</summary>
-    public static TaskBoardModel Board(StoreState s, ActivityPeriod period, string? agent, DateTimeOffset now, ScreenContext context)
+    public static TaskBoardModel Board(StoreState s, ActivityPeriod period, string? agent, DateTimeOffset now, ScreenContext context,
+                                      int limit = int.MaxValue, bool endedOpen = true)
     {
         var fleet = s.Fleet;
+        var slice = fleet is null ? null : s.ScreenDB?.VisibleBoard(s, agent, period.Start(fleet.Time, context), limit, endedOpen);
+        var history = s.EndedTasks;
         var periods = Enum.GetValues<ActivityPeriod>().Select(p => new Choice<ActivityPeriod>(p, p.Title())).ToList();
         var agents = new List<AgentChoice> { new(null, "All agents", null) };
         if (fleet is not null)
-            agents.AddRange(Activity.Agents(fleet, agent, s.EndedTasks).Select(a => new AgentChoice(a, s.Names.Label(a),
+        {
+            var names = slice is null ? Activity.Agents(fleet, agent, history) :
+                Activity.AgentChoices(fleet, agent, slice.Owners);
+            agents.AddRange(names.Select(a => new AgentChoice(a, s.Names.Label(a),
                 MarkLook.Of(s.MarkOf(a), s.StatusOf(a, now).MarkState, moves: false))));
+        }
         var lanes = new List<LaneModel>();
         var any = false;
         if (fleet is not null)
         {
-            var columns = Activity.Lanes(fleet, agent, period, context, s.EndedTasks);
-            var waits = Activity.OwnerWaits(fleet, s.EndedTasks);
+            var columns = slice?.Columns ?? Activity.Lanes(fleet, agent, period, context, history);
+            var waits = slice?.Waits ?? Activity.OwnerWaits(fleet, history);
+            var subtasks = slice?.Subtasks ?? Activity.SubtaskWaits(fleet);
             foreach (var column in Enum.GetValues<ActivityColumn>())
             {
                 var tasks = columns[column];
-                any |= tasks.Count > 0;
+                var count = slice?.Counts[column] ?? tasks.Count;
+                any |= count > 0;
                 lanes.Add(new LaneModel
                 {
                     Column = column,
                     Title = column.Title(),
-                    Count = tasks.Count,
+                    Count = count,
                     Cards = column == ActivityColumn.Done ? ValueList<TaskCardRow>.Empty
-                        : ValueList.Of(tasks.Select(t => TaskCard(s, fleet, t, column, waits, now, context))),
-                    Ended = column == ActivityColumn.Done ? Ended(s, fleet, tasks, now, context) : null,
+                        : ValueList.Of(tasks.Take(limit).Select(t => TaskCard(s, fleet, t, column, waits, subtasks, now, context))),
+                    Ended = column == ActivityColumn.Done ? Ended(s, fleet, tasks, now, context, endedOpen, slice?.EndedRest) : null,
                 });
             }
         }
-        var hasTasks = fleet is not null && s.AllTasks().Any(t => agent is null || t.Owner == agent);
+        var hasTasks = slice is null ? fleet is not null && s.AllTasks().Any(t => agent is null || t.Owner == agent)
+            : agent is null ? slice.Owners.Count > 0 : slice.Owners.Contains(agent);
         return new TaskBoardModel
         {
             Waiting = fleet is null,
@@ -1000,13 +1028,14 @@ public static partial class Screens
             ? $"Until {ComingTime(until, s.HubNow(now), context)}" : null;
 
     private static TaskCardRow TaskCard(StoreState s, MobileSnapshot fleet, MobileTaskHead task, ActivityColumn column,
-                                        IReadOnlyDictionary<long, OwnerWait> waits, DateTimeOffset now, ScreenContext context)
+                                        IReadOnlyDictionary<long, OwnerWait> waits, IReadOnlyDictionary<long, IReadOnlyList<string>> children,
+                                        DateTimeOffset now, ScreenContext context)
     {
         var wait = waits.GetValueOrDefault(task.Id);
         var word = TaskWords.State(task, fleet, s.Names);
         // A task that waits for its subtasks names their agents where its state word would say "Working" (the Mac's
         // ActivityBoard.why of 14 November 2026), and its hover says the same.
-        var waitsFor = column == ActivityColumn.Waiting && Activity.SubtaskWaits(fleet).TryGetValue(task.Id, out var agents) ? agents : null;
+        var waitsFor = column == ActivityColumn.Waiting && children.TryGetValue(task.Id, out var agents) ? agents : null;
         var subtasks = waitsFor is not null && word == "Working" ? Activity.SubtaskWords(waitsFor, s.Names) : null;
         string? why = column switch
         {
@@ -1030,15 +1059,16 @@ public static partial class Screens
     }
 
     private static EndedModel Ended(StoreState s, MobileSnapshot fleet, IReadOnlyList<MobileTaskHead> tasks, DateTimeOffset now,
-                                    ScreenContext context)
+                                    ScreenContext context, bool expanded, int? restCount)
     {
-        var ended = new EndedTasks(tasks, context);
+        var ended = new EndedTasks(tasks, context, expanded);
+        int rest = restCount ?? ended.Rest;
         return new EndedModel
         {
             Failed = ValueList.Of(ended.Failed.Select(t => new EndedRowModel("task-" + t.Id, t.Id, t.Title, t.Owner,
                 s.Names.Label(t.Owner), MarkLook.Of(s.MarkOf(t.Owner), s.StatusOf(t.Owner, now).MarkState, false), t.FailedResult()))),
-            Rest = ended.Rest,
-            RestWords = ended.Rest == 0 ? null : ended.Failed.Count == 0 ? "Show all" : $"{ended.Rest} more",
+            Rest = rest,
+            RestWords = rest == 0 ? null : ended.Failed.Count == 0 ? "Show all" : $"{rest} more",
             Days = ValueList.Of(ended.Days.Select(day => new EndedTaskDay(DayWords(day.Start, fleet.Time, context),
                 ValueList.Of(day.Groups.Select(g => new EndedGroup(
                     "group-" + g.Id, g.Title, g.Owner, s.Names.Label(g.Owner),
@@ -1100,7 +1130,7 @@ public static partial class Screens
                 ShowsStop = hold is null || hold.State == "not_confirmed" || hold.Kind == "pause" || agentStop,
                 ShowsResume = hold?.State == "stopped",
                 ResumeAction = unknown ? TaskControl.ResumeCheck : TaskControl.Resume,
-                Enabled = s.CanWrite(now),
+                Enabled = s.CanWrite(OutboxScope.Task(task.Id), now),
             };
         }
         GuidanceModel? guidance = null;
@@ -1682,8 +1712,10 @@ public sealed record OptionsModel
     public int? WaitingPress { get; init; }
     public string SendingWords => "Sending\u2026";
     public static string SendWords(int ticked) => $"Send {ticked}";
-    /// <summary>Send of ticked options is on with one tick at least while the store can write.</summary>
-    public static bool CanSendTicks(StoreState s, DateTimeOffset now, int ticked) => ticked > 0 && s.CanWrite(now);
+    /// <summary>Send of ticked options is on with one tick at least while the store can write in the request's scope
+    /// (R23: four other scopes that hold every slot hold none of it, as on the Mac).</summary>
+    public static bool CanSendTicks(StoreState s, DateTimeOffset now, long need, int ticked) =>
+        ticked > 0 && s.CanWrite(OutboxScope.Need(need), now);
 
     /// <summary>One picture over each option, in their order (owner feature `need_pictures`), each as a file of a message
     /// is: <see cref="NeedPictures.Columns"/> in a row, the option's words under each. Empty: the options of before.</summary>
@@ -1799,13 +1831,14 @@ public sealed record AnswerBoxModel
     /// (steps-build-design.md, section 5, as the Mac's rule).</summary>
     public bool WordsOnly { get; init; }
 
-    /// <summary>Send shows while the store can write, no file of the box waits, no hold of a key stands over it
-    /// (<paramref name="held"/>), and the box holds words or files, within the limit; words alone where
+    /// <summary>Send shows while the store can write in the scope of request <paramref name="need"/> (R23: four other
+    /// scopes that hold every slot hold none of it, as on the Mac), no file of the box waits, no hold of a key stands
+    /// over it (<paramref name="held"/>), and the box holds words or files, within the limit; words alone where
     /// <paramref name="wordsOnly"/> (<see cref="WordsOnly"/>). <paramref name="files"/>: the box's files that the hub
     /// holds.</summary>
-    public static bool CanSend(StoreState s, DateTimeOffset now, string text, int files, bool filesWait = false, bool held = false,
-                               bool wordsOnly = false) =>
-        s.CanWrite(now) && !filesWait && !held && new StringInfo(text.Trim()).LengthInTextElements is var n && n <= StoreState.TextLimit &&
+    public static bool CanSend(StoreState s, DateTimeOffset now, long need, string text, int files, bool filesWait = false,
+                               bool held = false, bool wordsOnly = false) =>
+        s.CanWrite(OutboxScope.Need(need), now) && !filesWait && !held && new StringInfo(text.Trim()).LengthInTextElements is var n && n <= StoreState.TextLimit &&
         (n > 0 || files > 0 && !wordsOnly);
 }
 
@@ -1854,7 +1887,7 @@ public sealed record RequestCard
     /// <summary>The task whose Pause stands at the end of the answer line while the mark is its work, with no hold;
     /// null for none. It sends the task page's Pause (<see cref="OwnerStore.ControlAsync"/>).</summary>
     public long? Pause { get; init; }
-    /// <summary>Pause is on while the store can write, as the task page's controls are.</summary>
+    /// <summary>Pause is on while the store can write in the task's scope, as the task page's controls are.</summary>
     public bool PauseEnabled { get; init; }
     public string PauseWords => "Pause";
     /// <summary>What an assistive app says that the mark does, as the Mac's card action.</summary>
@@ -1887,6 +1920,9 @@ public sealed record RequestCard
     public bool AsksForSecret { get; init; }
     /// <summary>What answers it on this PC (<see cref="RequestAnswers"/>): its options and box, or a key's form.</summary>
     public RequestAnswers Answers { get; init; }
+    /// <summary>A key that he saved answered it (the Mac's <c>answeredWithKey</c>): its folded card is its title and the
+    /// check, with no words (PC piece U5d).</summary>
+    public bool SavedKey { get; init; }
     public ValueList<MessageAttachment> AnswerFiles { get; init; } = ValueList<MessageAttachment>.Empty;
     /// <summary>The body as the Mac's card of Founderizer 0.1.239 draws it (<see cref="RequestBody"/>), beside the
     /// fields above, which keep the look of the approved pictures until the window draws this one.</summary>
@@ -2515,9 +2551,10 @@ public sealed record GuidanceModel
     public string Placeholder { get; init; } = "";
     public string SendHover { get; init; } = "";
 
-    /// <summary>Send shows while the store can write and the box holds words, at most 4000 characters.</summary>
-    public static bool CanSend(StoreState s, DateTimeOffset now, string text) =>
-        s.CanWrite(now) && text.Trim().Length > 0 && text.Length <= 4000;
+    /// <summary>Send shows while the store can write in the scope of <paramref name="task"/> (R23, as on the Mac) and
+    /// the box holds words, at most 4000 characters.</summary>
+    public static bool CanSend(StoreState s, DateTimeOffset now, long task, string text) =>
+        s.CanWrite(OutboxScope.Task(task), now) && text.Trim().Length > 0 && text.Length <= 4000;
 }
 
 public sealed record Fact(string Label, string Value, string? Agent = null)

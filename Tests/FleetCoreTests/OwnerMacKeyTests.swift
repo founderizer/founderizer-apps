@@ -1029,6 +1029,24 @@ struct OwnerMacKeyTests {
         #expect(step(refused: true, registered: 10_000, now: 10_000 + VaultTries.wait) == .register)
     }
 
+    /// The key job runs again only for a step that its plan takes then, at the end of the wait. A bug here (R22 round
+    /// 2, second read B1): a registration fails once, then the hub stops answering and refuses nothing, and the key job
+    /// runs each second.
+    @Test func theKeyJobRunsAgainOnlyForAStepThatWaits() {
+        func retry(held: Bool = false, refused: Bool = false, fresh: Bool = true, tries: VaultTries?,
+                   registered: Double? = nil, now: Double) -> Double? {
+            OwnerKeyPlan.retry(held: held, refused: refused, takesKeys: true, fresh: fresh, tries: tries,
+                               registered: registered, now: now)
+        }
+        let failed = VaultTries.failed(after: nil, at: 10_000, reason: "x"), due = 10_000 + VaultTries.wait
+        #expect(retry(tries: failed, now: 10_100) == due)
+        #expect(retry(refused: true, fresh: false, tries: failed, registered: 10_300, now: 10_400) == 10_300 + VaultTries.wait)
+        #expect(retry(fresh: false, tries: failed, now: 10_100) == nil)     // the hub neither answers nor refuses
+        #expect(retry(held: true, tries: failed, now: 10_100) == nil)       // the hub takes this Mac's key
+        #expect(retry(tries: failed, now: due) == nil)                      // due now: the pass took its step
+        #expect(retry(tries: VaultTries(failures: VaultTries.most, last: 10_000, reason: "x"), now: 10_100) == nil)
+    }
+
     @Test func theBlockShowsAtOnceOnlyWhenNoConnectionIsOnRecord() {
         let target = OwnerKeyPlan.Reach.target(InstallTarget(host: "100.64.0.9"))
         #expect(OwnerKeyPlan.cannot(reach: .none, failures: 1))         // the record is known: another try changes nothing

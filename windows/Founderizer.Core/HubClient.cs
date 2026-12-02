@@ -51,7 +51,12 @@ public sealed record OwnerAnswer<T>(T? Value) where T : class
 }
 
 /// <summary>What GET /ui/mobile gave: the snapshot, its ETag, and the bytes as the hub sent them, for the next start.</summary>
-public sealed record SnapshotReading(MobileSnapshot Snapshot, string? ETag, byte[] Body);
+public sealed record SnapshotReading(MobileSnapshot Snapshot, string? ETag, byte[] Body)
+{
+    internal bool ResetsCursor { get; init; }
+    internal IReadOnlyDictionary<string, ValueList<MobileChatItem>>? ChatWindows { get; init; }
+}
+
 
 /// <summary>Everything that the Windows app sends to the hub, on the routes that an owner device reaches (hub.py
 /// DEVICE_PATHS): the iPhone's MobileClient, with the Mac's hardening. No redirect (the hub is one address inside the

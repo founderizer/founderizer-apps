@@ -82,6 +82,67 @@ public sealed class WindowRulesTests
         Assert.Contains("if (closed) return;", undo, "and no page opens after the close");
     }
 
+    /// <summary>**A second start of the app on the same store ends before the app is made, and the launcher counts its end
+    /// as no failure** (AppStart, OneCopyGate, LaunchPlan; one copy for each store folder, as the Mac app runs once). The
+    /// bugs that this catches: the decision after Application.Start, so a second copy makes its App, its store and its
+    /// outbox on the same folder before it ends; WinUI's generated Main in the place of the app's own
+    /// (DISABLE_XAML_GENERATED_MAIN gone, or a command line that replaces the defines), so no decision runs at all; a start
+    /// that ends with 0, which the launcher keeps as a failed update; a notification's press whose activation is read
+    /// before this process registered its activator (the SDK ends the process at once, and the press is lost with no
+    /// line); the update's restart that goes on beside a copy with a window (a second writer of the store); a start that
+    /// goes on after a wait that ran out, beside the copy that took the gate first or that holds the key (two starts at
+    /// a slow close); a start on a free gate beside a copy that went on without it; a later start that ends with no
+    /// window to the front; the copy's close that says "it ends" after a handler of the close pumped; and a launcher that
+    /// tries the waiting build while a copy of the one copy runs, counts an app from before it, asks at the update's own
+    /// restart, or counts a hand-over as a failure.</summary>
+    [TestMethod]
+    public void ASecondStartEndsBeforeTheAppIsMade()
+    {
+        int At(string text, string part) => text.IndexOf(part, StringComparison.Ordinal);
+        var start = Source("AppStart.cs");
+        var main = Method(start, "private static int Main(string[] args)");
+        Assert.IsGreaterThanOrEqualTo(0, At(main, "one = OneCopyGate.Decide(args);"), "Main decides");
+        Assert.IsGreaterThan(At(main, "one = OneCopyGate.Decide(args);"), At(main, "if (!one) return OneCopy.HandedOver;"), "and ends with the hand-over's code");
+        Assert.IsGreaterThan(At(main, "if (!one) return OneCopy.HandedOver;"), At(main, "Microsoft.UI.Xaml.Application.Start("), "before Application.Start");
+        var project = Source("Founderizer.Windows.csproj");
+        Assert.Contains("<StartupObject>Founderizer.Windows.AppStart</StartupObject>", project);
+        Assert.Contains("DISABLE_XAML_GENERATED_MAIN", project);
+        var gate = Method(start, "public static bool Decide(string[] args)");
+        // the one go-on: this process holds the key (or the SDK gives none); a live copy that holds it has the start (a press:
+        // only its front), and the gate goes back
+        Assert.AreEqual(1, System.Text.RegularExpressions.Regex.Count(start, @"return Go\("), "one place where a start goes on");
+        var take = Method(start, "private static bool TakeKeyOrHandOver(string keyName, bool press, bool tookGate, string why)");
+        Assert.Contains("if (found is null || found.IsCurrent) return Go(why);", take);
+        Assert.Contains("if (press) FrontOf((int)found.ProcessId);\n        else Redirect(found);\n        if (tookGate) gate!.ReleaseMutex();", take,
+                        "a live copy that holds the key has the start, a press is not read, and the gate goes back");
+        Assert.AreEqual(0, System.Text.RegularExpressions.Regex.Count(gate, @"Register\("), "no start registers its key apart from it");
+        var waits = gate[At(gate, "bool ends = Ends(name);")..At(gate, "var holder = Holder(keyName);")];
+        Assert.Contains("if (ends || press)", waits, "a copy that ends, and a press, wait first");
+        Assert.DoesNotContain("Redirect(", waits, "and read no press");
+        var hands = Method(start, "private static bool HandOverOrGo(string keyName, bool press, string why)");
+        Assert.Contains("if (press) FrontOf((int)holder.ProcessId);\n            else Redirect(holder);", hands, "a press after the wait: only the front");
+        // after a wait that ran out, the copy that holds the key, then a window, and only then a go-on
+        Assert.IsTrue(At(hands, "if (Holder(keyName) is { } holder)") is var key and >= 0 && key < At(hands, "if (FrontOfAnother()) return End(") &&
+                      At(hands, "if (FrontOfAnother()) return End(") < At(hands, "return TakeKeyOrHandOver("), "no go-on beside a copy that holds the key or shows a window");
+        var front = At(gate, "var front = holder is not null ? Redirect(holder) : FrontOfAnother();");
+        Assert.IsGreaterThanOrEqualTo(0, front, "every start that meets a copy, the update's restart too, gives it the start");
+        Assert.IsGreaterThan(front, At(gate, "if (Wait(afterUpdate ? UpdateWait : EndWait, keyName, stopAtKey: holder is null))"), "before it waits");
+        Assert.Contains("FrontOfAnother();\n        return End(\"the copy that holds the gate shows no window yet\");", gate, "a window to the front at the end");
+        // the close says "it ends" in the window's first Closed handler, after the exit began and before the dispose
+        var window = Source("MainWindow.xaml.cs");
+        var close = window[At(window, "Closed += ")..];
+        Assert.IsTrue(At(close, "beginExit();") is var begun and >= 0 && begun < At(close, "OneCopyGate.Leave();") &&
+                      At(close, "OneCopyGate.Leave();") < At(close, "ending = source.DisposeAsync();"), "Leave in the first Closed handler");
+        var launcher = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "launcher", "Program.cs")).Replace("\r\n", "\n");
+        Assert.Contains("var appRuns = !restart && OneCopy.GateHeld(OneCopy.UserStore);", launcher, "an app runs: a copy that holds the store's gate, also one that ends");
+        Assert.Contains("return Choose(folder, passOn, restart: after is not null);", launcher, "the update's restart never asks");
+        Assert.Contains("if (LaunchPlan.TriesNext(folder, appRuns) is { } next)", launcher, "no waiting build while the app runs");
+        Assert.IsGreaterThanOrEqualTo(0, At(launcher, "if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))"));
+        Assert.IsGreaterThan(At(launcher, "if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))"),
+                             launcher.LastIndexOf("folder.MarkFailed(next);", StringComparison.Ordinal), "a hand-over is not marked failed");
+        Assert.Contains("public static string Store => OneCopy.UserStore;", Source("Fleet/WindowsParts.cs"), "the launcher reads the window's own store");
+    }
+
     /// <summary>An icon button has no grey ground at rest, as on the Mac (the owner, 23 November 2026: "dont add the grey
     /// backgroundto the icon buttons unless on hover"); Windows' subtle fill comes under the pointer. The bug that this
     /// catches: the button's face, its fill and its edge, comes back.</summary>
@@ -265,6 +326,70 @@ public sealed class WindowRulesTests
                         sources.Single(s => s.Name == "Fleet/TailscaleSetup.cs").Text);
         Assert.Contains("public static void Open(MessageAttachment file, byte[] bytes) => ChatFileCopy.Open(file, bytes);",
                         sources.Single(s => s.Name == "Pages/States.cs").Text);
+    }
+
+    /// <summary>**Every address that the window opens comes from the link rule or from a fixed or host-checked source**
+    /// (<see cref="LinkRule"/>; Door's finding of 1 December 2026). A link of a message, a card or a request's text (an
+    /// agent's, or a stranger's through a chat app) opens only what <c>LinkRule.Opens</c> gives; each other open takes a
+    /// fixed address (a provider's guide, the privacy page, the credit) or one that its own model checked for its host
+    /// (<c>NetworkSignIn.Found</c>, <c>SignInLinks.Of</c>; Tailscale's <c>LoginLink</c> goes to the shell, which
+    /// <see cref="AChatsFileGoesToTheShellOnlyThroughItsMarkedCopy"/> counts). So each <c>LaunchUri</c> and
+    /// <c>NavigateUri</c> of the window is one of the lines below, and the line that gives its address stands a few lines
+    /// before it, with no other binding of that name between. The bugs that this catches: the old line of Blocks.cs, which
+    /// opened any absolute address of the text (<c>vnc:</c>, <c>search-ms:</c>, a UNC path); a check of the rule after the
+    /// launch, or a launch of another address than the rule's; a new open of an address that no rule checks, also in a
+    /// XAML file; a press whose address Windows' own Uri refuses, which would end the app.</summary>
+    [TestMethod]
+    public void EveryAddressThatTheWindowOpensComesFromTheLinkRuleOrAFixedSource()
+    {
+        (string File, string Open, string Source, string Name)[] opens =
+        [
+            ("Pages/Blocks.cs", "try { _ = global::Windows.System.Launcher.LaunchUriAsync(address); }",
+             "if (run.Link is { } link && LinkRule.Opens(link) is { } address)", "address"),
+            ("Pages/FirstRun/SetupParts.cs", "hyperlink.NavigateUri = address;",
+             "else if (global::Founderizer.Core.LinkRule.Opens(link.Groups[2].Value) is { } address)", "address"),
+            ("Pages/FirstRun/SetupParts.cs", "link.Click += (_, _) => _ = global::Windows.System.Launcher.LaunchUriAsync(page);",
+             "var page = provider.Guide();", "page"),
+            ("Pages/FirstRun/InstallPage.cs", "_ = global::Windows.System.Launcher.LaunchUriAsync(link);",
+             "if ((now.Install.NetworkSignIn ?? now.ManagerInstall.NetworkSignIn)?.Url is { } link)", "link"),
+            ("Pages/Agents/Setup/ManagerSetupPage.cs", "_ = global::Windows.System.Launcher.LaunchUriAsync(link);",
+             "private static void OpenSignIn(Uri link, string? code)", "link"),
+            ("Pages/FirstRun/ReportsPage.cs", "var privacy = new Hyperlink { NavigateUri = SetupScreens.PrivacyPage, Foreground = Look.Link };",
+             "var privacy = new Hyperlink { NavigateUri = SetupScreens.PrivacyPage, Foreground = Look.Link };", "privacy"),
+            ("Pages/SettingsPages.cs", "creditLink.NavigateUri = c.Profile;", "if (model.Credit is { } c)", "c"),
+        ];
+        var found = new[] { "*.cs", "*.xaml" }.SelectMany(kind => Directory.EnumerateFiles(Root, kind, SearchOption.AllDirectories))
+            .Select(f => Path.GetRelativePath(Root, f).Replace('\\', '/'))
+            .SelectMany(file => Source(file).Split('\n').Select(line => (File: file, Line: line.Trim())))
+            .Where(l => !l.Line.StartsWith("//", StringComparison.Ordinal) &&
+                        System.Text.RegularExpressions.Regex.IsMatch(l.Line, @"\bLaunchUri|\bNavigateUri\b"))
+            .Select(l => l.File + ": " + l.Line).ToArray();
+        CollectionAssert.AreEquivalent(opens.Select(o => o.File + ": " + o.Open).ToArray(), found, string.Join(" | ", found));
+        foreach (var (file, open, source, name) in opens)
+        {
+            var lines = Source(file).Split('\n').Select(l => l.Trim()).ToList();
+            var at = lines.IndexOf(open);
+            Assert.IsGreaterThanOrEqualTo(0, at, $"{file}: {open}");
+            var from = lines.LastIndexOf(source, at);
+            Assert.IsGreaterThanOrEqualTo(0, from, $"{file}: {open} takes its address from {source}");
+            // At most 6 lines apart: Blocks.cs's press is exactly 6 lines after its rule (its comment stands above the rule's
+            // line for that), so a longer press handler moves its words out, and never this limit up.
+            Assert.IsGreaterThanOrEqualTo(at - 6, from, $"{file}: {source} stands just before {open}");
+            for (var i = from + 1; i < at; i++)
+                Assert.IsFalse(!lines[i].StartsWith("//", StringComparison.Ordinal) && System.Text.RegularExpressions.Regex.IsMatch(
+                                   lines[i], $@"(\bvar|\bout var|\{{ \}}|[(,]\s*\w+\??)\s+{name}\b|\b{name}\s*=[^=>]"),
+                               $"{file}: {lines[i]} binds {name} again");
+        }
+        // A press of a text's link that Windows' own Uri refuses opens nothing, and does not end the app.
+        var blocks = Source("Pages/Blocks.cs").Split('\n').Select(l => l.Trim()).ToList();
+        Assert.AreEqual("catch (Exception) { }", blocks[blocks.IndexOf(opens[0].Open) + 1], "the press's launch is in its own try");
+        // The sign-in's own link (SignInLinks.Of, only ever of the provider's own hosts): the two-argument OpenSignIn is
+        // declared once and called from these two places.
+        var setup = Source("Pages/Agents/Setup/ManagerSetupPage.cs");
+        Assert.AreEqual(3, System.Text.RegularExpressions.Regex.Count(setup, @"\bOpenSignIn\([^)]"), "its declaration and its two calls");
+        Assert.Contains("if (setup.TakeOpening() is { } opening) OpenSignIn(opening.Link, opening.Code);", setup);
+        Assert.Contains("if (setup.View.SignIn is not { Link: { } link } page) return;", setup);
+        Assert.Contains("OpenSignIn(link, page.ShownCode);", setup);
     }
 
     /// <summary>No program of the app, and no library that runs in its process, turns on a crash dump of its own process or
@@ -455,5 +580,182 @@ public sealed class WindowRulesTests
         var keeps = apply.IndexOf("if (next.Version < state.Version) next = state;", StringComparison.Ordinal);
         Assert.IsGreaterThanOrEqualTo(0, keeps, "the version's compare");
         Assert.IsGreaterThan(keeps, apply.IndexOf("state = next;", StringComparison.Ordinal), "before the window takes the state");
+    }
+
+    /// <summary>**The key card's probe is the proofs' alone, and it writes no key** (PC piece U5d; the area session's
+    /// condition of 30 November 2026): every line of the probe of the key's field (FOUNDERIZER_KEY_PROBE) stands between
+    /// <c>#if PROOFS</c> and its <c>#endif</c>, so a release build has none of it, also when the variable is set; and its
+    /// line writes lengths, never the box's or the form's words; and each <c>#if PROOFS</c> block holds whole members, so the
+    /// file without them has as many <c>{</c> as <c>}</c>. The bugs that this catches: a probe that a customer's build
+    /// compiles and runs on a variable, a line that carries the key into a file, and an <c>#endif</c> before the end of
+    /// the probe's method, which left a release build with one <c>}</c> too many (the Vault area, 30 November 2026).</summary>
+    [TestMethod]
+    public void TheKeyCardsProbeIsTheProofsAloneAndWritesNoKey()
+    {
+        var source = Source("Pages/Cards/KeyCard.cs");
+        var outside = System.Text.RegularExpressions.Regex.Replace(source, @"#if PROOFS\n.*?#endif\n", "", System.Text.RegularExpressions.RegexOptions.Singleline);
+        foreach (var word in new[] { "FOUNDERIZER_KEY_PROBE", "Probe(", "AppendAllText", ".Mode" })
+            Assert.DoesNotContain(word, outside, $"{word} outside #if PROOFS");
+        Assert.AreEqual(outside.Count(c => c == '{'), outside.Count(c => c == '}'), "a release build has as many { as }");
+        var probe = Method(source, "private void Probe(");
+        Assert.Contains("FOUNDERIZER_KEY_PROBE", probe);
+        Assert.Contains("Password.Length", probe, "a length of the key");
+        Assert.DoesNotContain("{field?.Secret?.Password}", probe);
+        foreach (var value in new[] { "Password}", "Text.Text}", "Login.Password}", "Password ", "Login.Password," })
+            Assert.DoesNotContain(value, probe.Replace("Password.Length", "LENGTH").Replace("Text.Length", "LENGTH"), "no words of the key, only lengths");
+    }
+
+    /// <summary>**No box of the key card keeps a key that its form let go** (the readers of PC piece U5d, MUST 2): each draw
+    /// sets every kept field from the form's words in every phase, at the draw's own level and not in the branch of the
+    /// form's phase; a new form's boxes are made only after the old ones are emptied; and the sheet's close and a card that
+    /// lets its form go empty the view's boxes. The bugs that this catches: the whole key kept in a collapsed PasswordBox for
+    /// the card's life after a save, after "Answer with it", after the sheet closed, or after another request took the
+    /// card.</summary>
+    [TestMethod]
+    public void NoBoxOfTheKeyCardKeepsAKeyThatItsFormLetGo()
+    {
+        var card = Source("Pages/Cards/KeyCard.cs");
+        var draw = Method(card, "private void Draw()");
+        const string every = "if (presence.OnScreen) field.Take(ValueOf(id, h.Form));";
+        var at = draw.IndexOf(every, StringComparison.Ordinal);
+        Assert.IsGreaterThanOrEqualTo(0, at, "each draw sets every box from the form");
+        Assert.AreEqual(2, draw[..at].Count(c => c == '{') - draw[..at].Count(c => c == '}'), "at the draw's own level, in every phase");
+        Assert.DoesNotContain("field.Set(", Method(card, "private void DrawRows("), "not only for the rows of the form's phase");
+        var show = Method(card, "public void Show(KeyFormShelf.Hold next");
+        Before(show, "old.LetGo();", "fields.Clear();", "the old boxes empty before they go");
+        Assert.Contains("field.LetGo();", Method(card, "public void Release()"));
+        Assert.Contains("form.Release();", Method(card, "public void Find(IKeyForms? forms"));
+        Assert.Contains("view.Release();", Method(Source("Pages/Cards/PasteGuard.cs"), "void Close()"));
+    }
+
+    /// <summary><paramref name="first"/> and then <paramref name="second"/>, both in <paramref name="text"/>.</summary>
+    private static void Before(string text, string first, string second, string why)
+    {
+        var a = text.IndexOf(first, StringComparison.Ordinal);
+        var b = text.IndexOf(second, StringComparison.Ordinal);
+        Assert.IsTrue(a >= 0 && b > a, $"{why}: \"{first}\" before \"{second}\"");
+    }
+
+    /// <summary>**A box that the key card lets go empties no open form** (the readers of PC piece U5d, round 2, MUST 1): a
+    /// field's changes stop before its box empties (a TextBox raises TextChanged after the call that set it), the box is the
+    /// form's again only once it holds the form's words, and every way that the view lets a box go is that one way. The bug
+    /// that this catches: on Needs you, a user name and a password typed in one login request, another request opened, and
+    /// the first one back with its user name emptied by the late change of its emptied box.</summary>
+    [TestMethod]
+    public void ABoxThatTheKeyCardLetsGoEmptiesNoOpenForm()
+    {
+        var card = Source("Pages/Cards/KeyCard.cs");
+        foreach (var handler in new[] { "Secret.PasswordChanged += (_, _) => { if (!setting && !letGo) Changed?.Invoke(given = Secret.Password); };",
+                                        "Text.TextChanged += (_, _) => { if (!setting && !letGo) Changed?.Invoke(given = Text.Text); };" })
+            Assert.Contains(handler, card);
+        Before(Method(card, "public void LetGo()"), "letGo = true;", "Set(\"\");", "the changes stop before the box empties");
+        Before(Method(card, "public void Take(string words)"), "Set(words);", "letGo = false;", "the box is the form's again only once it holds the form's words");
+        Assert.DoesNotContain(".Blank()", card, "one way to let a box go");
+    }
+
+    /// <summary>**A key press that a draw meets is not lost** (the readers of PC piece U5d, round 2, CHECK 2): a draw sets a box
+    /// from the form only when the form's words are not the ones that this box gave it last, so the box keeps its own newer
+    /// words. The bug that this catches: fast typing that loses its last character, when a draw comes between a key press
+    /// and its change event and puts the form's older words back in the box.</summary>
+    [TestMethod]
+    public void AKeyPressThatADrawMeetsIsNotLost()
+    {
+        var card = Source("Pages/Cards/KeyCard.cs");
+        Assert.Contains("if (letGo || words != given) Set(words);", Method(card, "public void Take(string words)"));
+        foreach (var handler in new[] { "Changed?.Invoke(given = Secret.Password);", "Changed?.Invoke(given = Text.Text);" })
+            Assert.Contains(handler, card, "each change keeps the words that the box gave");
+    }
+
+    /// <summary>**A field's memory of its words keeps no key that the field let go** (the coordinator's read of PC piece U5d,
+    /// after round 2): LetGo forgets the words that the box gave, and Take keeps the form's words that it drew. The bugs that
+    /// this catches: the typed key kept in the field's memory for the view's whole life after a save (a PasswordBox raises
+    /// its change inside the call that empties it, so no change reports the empty box); and a memory that goes stale, so
+    /// that a form that goes to "" and back to the same words is never drawn in the box.</summary>
+    [TestMethod]
+    public void AFieldsMemoryOfItsWordsKeepsNoKeyThatItLetGo()
+    {
+        var card = Source("Pages/Cards/KeyCard.cs");
+        Before(Method(card, "public void LetGo()"), "given = null;", "Set(\"\");", "the memory goes with the words");
+        Before(Method(card, "public void Take(string words)"), "if (letGo || words != given) Set(words);", "given = words;", "the memory is the form's drawn words");
+    }
+
+    /// <summary>**The window's grant of a key again is the library's read grant, held to its place** (PC piece U5f; the
+    /// readers of round 2 and the Vault area): the setup of an agent on a key gives its key again through
+    /// <c>ModelKeyGrant.GiveAsync</c> (Read, signed first; VaultSaveTests holds it), with the store's calls held to the hub
+    /// and generation of now, as each form's are. The bugs that this catches: a grant of its own in the window, of another
+    /// level or order; and a grant that goes to another hub or generation that the store moved to between the press and
+    /// the send.</summary>
+    [TestMethod]
+    public void TheKeysGrantAgainIsAReadGrantHeldToItsPlace()
+    {
+        var grant = Method(Source("Fleet/KeyForms.cs"), "public Task<bool> GrantReadAsync(");
+        Assert.Contains("var calls = VaultCalls.Of(store).Held();", grant);
+        Assert.Contains("return ModelKeyGrant.GiveAsync(calls, new VaultSigning(calls, OwnerKey, clock), reference, agent,", grant);
+        Assert.DoesNotContain("SecretGrant.", grant);
+    }
+
+    /// <summary>**A key card off the window keeps no key** (the readers of PC piece U5d, round 2, SHOULD 2): the view's last
+    /// Unloaded lets its boxes go, while its form keeps the words for its next Loaded. The bug that this catches: a page that
+    /// the window left, or a card scrolled away, whose PasswordBox keeps the whole key until its next Loaded or the GC, and
+    /// never hears the form's close or its save.</summary>
+    [TestMethod]
+    public void AKeyCardOffTheWindowKeepsNoKey()
+    {
+        var card = Source("Pages/Cards/KeyCard.cs");
+        var unloaded = card[card.IndexOf("Unloaded += (_, _) =>", card.IndexOf("internal sealed class KeyFormView", StringComparison.Ordinal), StringComparison.Ordinal)..];
+        unloaded = unloaded[..unloaded.IndexOf("};", StringComparison.Ordinal)];
+        Before(unloaded, "if (!presence.Unloaded()) return;", "foreach (var field in fields.Values) field.LetGo();", "a view off the window lets its boxes go");
+    }
+
+    /// <summary>**"Paste it anyway" pastes the whole text** (the readers of PC piece U5d, round 2, SHOULD 3): its read of the
+    /// clipboard has no cap but the block's own size and its first NUL, while the guard's own read keeps one character over
+    /// the Mac's 100,000. The bug that this catches: a clipboard that took a text over 100,000 characters before the press,
+    /// pasted cut with no sign.</summary>
+    [TestMethod]
+    public void PasteItAnywayPastesTheWholeText()
+    {
+        var guard = Source("Pages/Cards/PasteGuard.cs");
+        Assert.Contains("if (Clipboard(int.MaxValue) is { } text) Insert(box, text);", Method(guard, "public void PasteAnyway()"));
+        Assert.Contains("internal static string? Clipboard(int most = KeyCut.Most + 1)", guard, "the guard's own read keeps its cap");
+    }
+
+    /// <summary>**A new set of the key card's rows moves no field** (the readers of PC piece U5d, SHOULD 6; the 960 fault of
+    /// run 3): the rows of a set are placed with no panel emptied, and only the rows with no field leave the grid. The bug
+    /// that this catches: Details that open the note's row, or a key found in the note at Save, make the rows again and move
+    /// the live PasswordBox to a new parent, which ended the app with 0xc000027b.</summary>
+    [TestMethod]
+    public void ANewSetOfTheKeyCardsRowsMovesNoField()
+    {
+        var card = Source("Pages/Cards/KeyCard.cs");
+        foreach (var head in new[] { "private void DrawRows(", "private void PlaceRows(", "private void PlaceAlone(" })
+            Assert.DoesNotContain("Children.Clear()", Method(card, head), head);
+        var rows = Method(card, "private void PlaceRows(");
+        Assert.Contains("foreach (var made in rowViews.Where(v => !v.HoldsField)) rowsPanel.Children.Remove(made);", rows);
+        Assert.AreEqual(1, System.Text.RegularExpressions.Regex.Count(rows, @"Children\.Remove\("), "no other row leaves the grid");
+        Assert.DoesNotContain("Children.Remove(", Method(card, "private void PlaceAlone("));
+    }
+
+    /// <summary>**A held key goes only where the owner chose** (the readers of PC piece U5d, SHOULDs 5, 7 and 8): "Save it as a
+    /// secret" takes the key out of his words only once the card opened with it, then the box forgets its undo; "Paste it
+    /// anyway" gives the store the words with the key before his choice; and the clipboard is read within its block. The
+    /// bugs that this catches: a key cut out of his words for a card that never opened, and brought back by Ctrl+Z; the
+    /// hold that asks a second time after "Paste it anyway"; and a read past the clipboard's block that ends the app.</summary>
+    [TestMethod]
+    public void AHeldKeyGoesOnlyWhereTheOwnerChose()
+    {
+        var field = Source("Pages/Field.cs");
+        var saved = Method(field, "private void Saved()");
+        Before(saved, "if (SaveKey?.Invoke(cut.Key) != true) return;", "box.Text = cut.Words;", "the card opened first");
+        Before(saved, "box.Text = cut.Words;", "box.ClearUndoRedoHistory();", "then the undo forgets the key");
+        Assert.Contains("pasteGuard.TakeKey(key => SaveKey?.Invoke(key) == true);", saved);
+        var guard = Source("Pages/Cards/PasteGuard.cs");
+        var take = Method(guard, "public bool TakeKey(");
+        Before(take, "if (!save(", "Held = null;", "the hold stays for a card that did not open");
+        var kept = Method(field, "private void Kept()");
+        Before(kept, "Typed?.Invoke(box.Text);", "KeepPressed?.Invoke();", "the store has the words before his choice");
+        var clipboard = Method(guard, "internal static string? Clipboard(");
+        Assert.Contains("GlobalSize(data)", clipboard);
+        Assert.Contains("Marshal.PtrToStringUni(at, length)", clipboard);
+        Assert.DoesNotContain("Marshal.PtrToStringUni(at)", clipboard);
     }
 }

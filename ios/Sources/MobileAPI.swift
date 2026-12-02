@@ -20,6 +20,7 @@ extension MobileSnapshot {
 
 struct MobileSnapshot: Decodable, Sendable {
     let schema_version: Int
+    var seq: Int64?
     let db: String
     /// The hub's own clock when it made this answer.
     let time: Double

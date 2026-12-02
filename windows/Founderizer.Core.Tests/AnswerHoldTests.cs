@@ -406,28 +406,27 @@ public sealed class AnswerHoldTests
         Assert.IsTrue(back.Load == "Refund half of it" && back.Ticks is null, "his words, and the view keeps its ticks");
     }
 
-    /// <summary>Bug that this catches (the review of round 1): a quick reply that waits for nothing (here on a key
-    /// request) puts its words into the store's draft, and the box kept its old words, so a later Send sent words that the
-    /// box did not show. So the store says which words the box shows now; a held reply leaves his own words in both.</summary>
+    /// <summary>Bug that this catches (the review of round 1): a quick reply that waits for nothing (here on a card whose
+    /// file did not go up; it was a key request's before PC piece U5d, which takes no answer by its route now) puts its words
+    /// into the store's draft, and the box kept its old words, so a later Send sent words that the box did not show. So the
+    /// store says which words the box shows now; a held reply leaves his own words in both.</summary>
     [TestMethod]
     public async Task AQuickReplyThatIsNotHeldStandsInTheBoxAsInTheDraft()
     {
         var needs = hub.Snapshot["needs"]!.AsArray();
         needs.Add(Need(3, "Is the deploy done?", "The release waits on it.", "manager", Now - 600));
-        var key = Need(4, "The API key of the example shop", "For the price import.", "manager", Now - 500);
-        key["kind"] = "secret";
-        needs.Add(key);
+        needs.Add(Need(4, "Is the price list final?", "The import reads it tonight.", "manager", Now - 500));
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         await using var store = await Store(clock);
         store.SetAnswerDraft(3, "It looks");
         Assert.IsNull(store.Hold(3, CardAnswer.Reply("Done")), "held: the box keeps what it shows");
         Assert.AreEqual("It looks", store.State.AnswerDrafts.GetValueOrDefault(3));
         store.SetAnswerDraft(4, "It looks");
-        hub.Hold = new ManualResetEventSlim(false);
+        hub.RefuseUpload = (503, """{"error": "the hub is busy"}""");
+        Assert.IsNotNull(await store.AddFileAsync("need:4", "plan.md", "# Plan"u8.ToArray()), "the file did not go up");
         Assert.AreEqual("Not now", store.Hold(4, CardAnswer.Reply("Not now")), "not held: the box shows the reply's words");
         Assert.AreEqual("Not now", store.State.AnswerDrafts.GetValueOrDefault(4), "the draft that a Send sends");
-        hub.Hold.Set();
-        await Until(() => store.State is { Pending: null, Sending: false }, "its write ended");
+        await Until(() => store.State is { Pending: null, Sending: false }, "no write waits");
     }
 
     /// <summary>Bug that this catches: an answer that waits is lost when the app ends (the window closes, or an update's

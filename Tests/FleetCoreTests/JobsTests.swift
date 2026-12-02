@@ -24,14 +24,40 @@ struct JobsTests {
         return row
     }
 
-    private func hub(_ tasks: [[String: Any]], duties: [[String: Any]] = [], messages: [[String: Any]] = []) throws -> HubState {
+    private func hub(_ tasks: [[String: Any]], duties: [[String: Any]] = [], messages: [[String: Any]] = [],
+                     cache: ClientStateDB? = nil) throws -> HubState {
         let agents: [[String: Any]] = ["manager", "lead", "dev", "ops"].map {
             ["name": $0, "role": $0 == "manager" ? "manager" : $0 == "lead" ? "lead" : "worker", "runtime": "codex", "can": []]
         }
-        return try HubState.decode(JSONSerialization.data(withJSONObject: [
-            "schema_version": 1, "db": "test-db", "time": Self.now, "agents": agents, "tasks": tasks, "holds": [],
+        let data = try JSONSerialization.data(withJSONObject: [
+            "schema_version": 1, "db": "test-db", "seq": 9, "time": Self.now, "agents": agents, "tasks": tasks, "holds": [],
             "outcomes": [], "notes": [], "needs": [], "permissions": [], "messages": messages, "reports": [],
-            "responsibilities": duties]))
+            "responsibilities": duties])
+        try cache?.applySnapshot(data)
+        return try HubState.decode(data)
+    }
+
+    @Test func boardPageKeepsJobRootsAndCountsEachFoldedResultOnce() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cache = try ClientStateDB(file: folder.appendingPathComponent("board.sqlite"))
+        let queued = (10...18).map { task($0, "submitted") }
+        let state = try hub([
+            task(1, "completed", title: "Work in two parts", ["accepted": 1]),
+            task(2, "working", ["job": 1]),
+            task(3, "completed", ["accepted": 1]), task(4, "failed"), task(5, "canceled")
+        ] + queued, cache: cache)
+        let full = state.board(period: .all)
+        let page = try cache.boardReading(state, limits: [.waiting: 3, .inProgress: 3])
+        let columns = page.state.board(period: .all)
+        #expect(columns[.inProgress]?.first?.tasks.map(\.id).sorted() == [1, 2])
+        #expect(columns[.waiting]?.map(\.id) == Array((full[.waiting] ?? []).prefix(3)).map(\.id))
+        #expect(page.deferred[.waiting] == 6)
+        #expect(page.folded == 2)
+        #expect(columns[.done]?.map(\.id) == ["task 4"])
+        let expanded = try cache.boardReading(state, includeFolded: true)
+        #expect(expanded.folded == 0)
+        #expect(expanded.state.board(period: .all)[.done]?.map(\.id) == full[.done]?.map(\.id))
     }
 
     /// The bug that this catches: three tasks of one update that are three cards, a job under the title of a later

@@ -145,7 +145,8 @@ struct AttachmentStrip: View {
 
     private var files: [MobileStore.StagedFile] {
         if let held { return held }
-        let onItsWay = store.pending?.attachments ?? []
+        // (every request of the Outbox that this composer's files go with, in any lane: R23)
+        let onItsWay = store.filesOnTheirWay(in: composer)
         return store.stagedFiles(for: composer).filter { file in
             guard let id = file.attachmentID else { return sending == nil }
             return sending.map { $0.contains(id) } ?? !onItsWay.contains(id)

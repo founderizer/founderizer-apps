@@ -13,10 +13,11 @@ import os
 /// another key took its place.
 ///
 /// **Nothing of it is on a page while it works** (the owner, 24 October 2026: "this should be automatically setup,
-/// even under the hood if we dont need anything!"). When it runs is `OwnerKeyPlan.step`, with no reads of its own: a
-/// try that failed comes again after ten minutes, six times at most (`VaultTries`), and a registration that went
-/// through is not made again for ten minutes. A Mac that has no SSH connection to the hub's server, or whose second
-/// try in a row failed, says so in one block of System status (`cannot`), with the line to run on the hub's server.
+/// even under the hood if we dont need anything!"). A pass runs on an event (`OwnerSigningCoordinator`), and what it
+/// does is `OwnerKeyPlan.step`, with no reads of its own: a try that failed comes again after ten minutes, six times at
+/// most (`VaultTries`), and a registration that went through is not made again for ten minutes. A Mac that has no SSH
+/// connection to the hub's server, or whose second try in a row failed, says so in one block of System status
+/// (`cannot`), with the line to run on the hub's server.
 @MainActor @Observable
 final class OwnerKeyModel {
     let hub: URL
@@ -34,15 +35,24 @@ final class OwnerKeyModel {
 
     init(hub: URL) { self.hub = hub }
 
-    /// Called from the fleet's own poll. While the hub takes this Mac's key it is one small file read, off the main
-    /// actor (`OwnerMacKey.holding`).
-    func tick(store: FleetStore, now: Date = Date()) {
-        guard !working, store.hub == hub, !store.hubIsUnset else { return }
+    /// One pass, from `OwnerSigningCoordinator`: at the app's start, on Connect, when the hub refused this Mac's key,
+    /// at the retry that a failed try set, and once an hour; never on the window's poll. While the hub takes this Mac's
+    /// key it is one small file read, off the main actor (`OwnerMacKey.holding`). Returns when the plan takes a step
+    /// again that waits now (`OwnerKeyPlan.retry`: a failed try, a registration; or a read of the connection that
+    /// failed), or nil.
+    func pass(store: FleetStore, now: Date = Date()) async -> Double? {
+        guard !working, store.hub == hub, !store.hubIsUnset else { return nil }
         working = true
-        Task {
-            await step(store, holding: await OwnerMacKey.holding(hub: hub), now: now)
-            working = false
-        }
+        defer { working = false }
+        await step(store, holding: await OwnerMacKey.holding(hub: hub), now: now)
+        guard store.hub == hub else { return nil }
+        let holding = await OwnerMacKey.holding(hub: hub), after = Date().timeIntervalSince1970
+        let refused = OwnerMacKey.refused(hub: hub) != nil, held = holding == .key
+        let remember = held && !refused && !remembered && rememberAfter > after ? rememberAfter : nil
+        let register = OwnerKeyPlan.retry(held: held, known: holding != .unknown, refused: refused,
+                                          takesKeys: store.state?.ui_features?.contains(OwnerMacKey.feature) == true,
+                                          fresh: store.isFresh, tries: tries, registered: registered, now: after)
+        return [register, remember].compactMap { $0 }.min()
     }
 
     private func step(_ store: FleetStore, holding: OwnerMacKey.Holding, now: Date) async {

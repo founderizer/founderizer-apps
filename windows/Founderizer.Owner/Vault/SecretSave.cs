@@ -233,6 +233,16 @@ public sealed class SecretForm
     public string Note => note;
     /// <summary>The request takes his words about it.</summary>
     public bool Clarifies => IsRequest && calls.Features.Contains(VaultRoutes.ClarifyFeature);
+    /// <summary>The agents that can hold a secret, in the hub's order: the rows of "Who can use it".</summary>
+    public IReadOnlyList<string> Holders => calls.Holders;
+    /// <summary>The store still shows the hub and the generation of this form, and its reading is current: a press of the
+    /// form writes now (the Mac's <c>context</c>).</summary>
+    public bool Writes => HasContext;
+    /// <summary>Save can go: the vault's key is known, what he typed is a login or a key, and the form writes now (the Mac's
+    /// <c>canSave</c>).</summary>
+    public bool CanSave => !Busy && Central is not null && login.Problem is null && HasContext;
+    /// <summary>The agent that asked, while its request stands in the reading; null for a form that no request opened.</summary>
+    public string? Asker => Preset.Need is { } id ? calls.Needs.FirstOrDefault(n => n.Id == id)?.By : null;
 
     /// <summary>The form changed.</summary>
     public event Action? Changed;
@@ -736,8 +746,26 @@ public sealed class SecretForm
         }
     }
 
-    /// <summary>The form goes away: its fields are empty from here.</summary>
-    public void Close() => Clear();
+    /// <summary>His words of Needs clarification changed (the Mac's <c>clarifyBox</c>'s change): the line about a key in
+    /// them leaves once they hold none.</summary>
+    public void WordsChanged(string words)
+    {
+        if (Message != VaultWords.KeyInWords || HoldsKey(words)) return;
+        Message = null;
+        Notify();
+    }
+
+    /// <summary>The words hold what looks like a key, or the value of the form's own Key or Password field as a word of its
+    /// own (the Mac's <c>holdsKey</c>): such words are never kept, not even in memory.</summary>
+    public bool HoldsKeyIn(string words) => HoldsKey(words);
+
+    /// <summary>The form goes away: its fields are empty from here, and a view that still draws it hears so, so that its
+    /// boxes let the words go too (the readers of PC piece U5d).</summary>
+    public void Close()
+    {
+        Clear();
+        Notify();
+    }
 
     /// <summary>The owner's message in the chat that the form was opened from: the secret's name and reference, and who
     /// holds it. It names no value, because the app has none to name. English, as the Mac's: an agent reads it.</summary>

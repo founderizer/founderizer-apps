@@ -23,6 +23,13 @@ public sealed partial record TeamReading(
 
     public TeamLine? Manager => Lines.FirstOrDefault(l => l.Role == "manager");
 
+    /// <summary>**The account with a kind of this agent** (PC piece U5f; the Mac's <c>modelAccount(of:)</c>): the account
+    /// of its line, as team.json <c>accounts</c> has it (<see cref="ModelAccount"/>), or null for an agent on a plan.</summary>
+    public ModelAccount? ModelAccountOf(string agent) =>
+        LineOf(agent)?.AccountId is { } id && Accounts is { ValueKind: JsonValueKind.Object } accounts && accounts.TryGetProperty(id, out var entry)
+            ? ModelAccount.Of(id, entry)
+            : null;
+
     /// <summary>The Mac's <c>validate(database:)</c>: this generation, a revision of 40 and a SHA-256 of 64 small hex
     /// digits, lines that are a team (<see cref="LinesProblem"/>), accounts of an object, open tasks of no negative count
     /// and of agents of the lines only.</summary>
@@ -78,7 +85,8 @@ public sealed partial record TeamReading(
 }
 
 /// <summary>One line of the team (the Mac's ReportingLine and TeamMember): its agent, role and whom it reports to,
-/// whether it is active (false while it is in setup), its Tools boxes, and where it runs.</summary>
+/// whether it is active (false while it is in setup), its Tools boxes, where it runs, and the id of its account in
+/// team.json <c>accounts</c> (PC piece U5f), which is read apart: a value of another type is none.</summary>
 public sealed record TeamLine(
     string Agent,
     string Role,
@@ -87,7 +95,13 @@ public sealed record TeamLine(
     IReadOnlyList<string>? Can = null,
     bool? SettingsPending = null,
     string? Title = null,
-    TeamPlacement? Placement = null);
+    TeamPlacement? Placement = null,
+    JsonElement? Account = null)
+{
+    /// <summary>The id of its account, or null.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? AccountId => Lenient.Text(Account);
+}
 
 /// <summary>Where an agent runs (owner API 1.12): its machine, that machine's address, its runtime, and the other agents
 /// of that machine.</summary>

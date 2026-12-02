@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Founderizer.Core;
+using Founderizer.Setup.RootJobs;
 using Founderizer.Windows.Fleet;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -57,6 +58,9 @@ public sealed class TpmOwnerKeyTests
         try { if (Directory.Exists(folder)) foreach (var each in Fleets()) new OwnerKeys(Box()).Remove(each); }
         finally { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); }
     }
+
+    /// <summary>The owner keys as the vault's round looks a fleet up (piece U4b-1, <see cref="IOwnerKeyStore"/>).</summary>
+    private OwnerKeyLook Look(string which) => ((IOwnerKeyStore)new OwnerKeys(Box())).Look(which);
 
     /// <summary>What FOUNDERIZER_TPM_TESTS says the machine has: true, a TPM; false, none. Not set, the test fails.</summary>
     private static bool MachineHasTpm()
@@ -153,6 +157,7 @@ public sealed class TpmOwnerKeyTests
     public void APcWithNoTpmGetsTheSoftwareKey()
     {
         var keys = NoTpmHere();
+        Assert.AreEqual(OwnerKeyFound.None, Look(fleet).Found, "no value: the one state in which the vault's round makes a key");
         var made = keys.Make(fleet);
         Assert.IsInstanceOfType<SoftwareOwnerKey>(made);
         Assert.AreEqual(TpmNotFound, keys.SoftwareBecause);
@@ -165,6 +170,10 @@ public sealed class TpmOwnerKeyTests
         Assert.AreEqual(publicKey, again.Key!.PublicKey);
         Assert.IsTrue(OwnerSignature.Verify(publicKey, Statement, again.Key.Sign(Statement)));
         ((IDisposable)again.Key).Dispose();
+        var looked = Look(fleet);
+        Assert.AreEqual(OwnerKeyFound.Held, looked.Found, looked.Why);
+        Assert.AreEqual(publicKey, looked.Key!.PublicKey);
+        ((IDisposable)looked.Key).Dispose();
     }
 
     /// <summary>Bug: a PC whose TPM gives no P-256 key is not seen as one, so it gets no owner key. Each case of the rule
@@ -272,6 +281,7 @@ public sealed class TpmOwnerKeyTests
         File.WriteAllBytes(Path.Combine(folder, "owner-key", fleet), RandomNumberGenerator.GetBytes(64));
         var unopened = new OwnerKeys(Box()).Key(fleet);
         Assert.AreEqual(OwnerKeyState.Unavailable, unopened.State);
+        Assert.AreEqual(OwnerKeyFound.NotNow, Look(fleet).Found, "the vault's round makes no key over a value that does not open");
         Assert.ThrowsExactly<InvalidOperationException>(() => new OwnerKeys(Box()).Make(fleet));
 
         // A value that names a key of the TPM, read where that storage does not answer.
@@ -281,6 +291,7 @@ public sealed class TpmOwnerKeyTests
             $"tpm\nFounderizer owner key {other} 00000000\n{OwnerKeys.Point(point.ExportParameters(false))}\n"));
         var silent = new OwnerKeys(Box(), NoProvider).Key(other);
         Assert.AreEqual(OwnerKeyState.Unavailable, silent.State, $"code 0x{silent.Code:x8}");
+        Assert.AreEqual(OwnerKeyFound.NotNow, ((IOwnerKeyStore)new OwnerKeys(Box(), NoProvider)).Look(other).Found);
         Assert.ThrowsExactly<InvalidOperationException>(() => new OwnerKeys(Box(), NoProvider).Make(other));
         Box().Remove(OwnerKeys.Name(other));
     }
@@ -300,6 +311,7 @@ public sealed class TpmOwnerKeyTests
         }
         var gone = new OwnerKeys(Box()).Key(fleet);
         Assert.AreEqual(OwnerKeyState.Gone, gone.State, gone.Why);
+        Assert.AreEqual(OwnerKeyFound.OtherPc, Look(fleet).Found, "a key that is gone waits for the owner's Set up");
         Assert.ThrowsExactly<InvalidOperationException>(() => new OwnerKeys(Box()).Make(fleet));
     }
 

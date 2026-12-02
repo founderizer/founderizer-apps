@@ -49,6 +49,8 @@ struct ChatPage: View {
     /// those exact words. It belongs to these words of this send, in this mode: an edit of the box, or a correction
     /// that opens or ends, ends it, and the next Send asks again.
     @State private var keyHold: MobileStore.ChatKeyHold?
+    /// His presses of Send and Keep it, counted: the end of a send knows by its number whether a later press came.
+    @State private var keyPresses = 0
     /// **The talk with this agent, while its screen is up** (elements 6 and 7; `TalkSession`).
     @State private var talk: TalkSession?
     /// **A card that folds keeps its top edge where it stands** (`FoldFloor`, FleetCore; the owner, 1 December 2026:
@@ -75,7 +77,8 @@ struct ChatPage: View {
     /// The request that waits for its receipt, when it belongs to this chat. It stays on screen until the hub
     /// confirms it or refuses it definitively, and a confirmed one until the chat's read brings the message itself.
     private var waiting: PendingRequest? {
-        for request in [store.pending, store.delivered] {
+        // (this chat's own lane: a request of another chat or a card that waits meanwhile hides nothing of it, R23)
+        for request in [store.messageRequest(to: agent), store.delivered] {
             // (his message under a card is no message of the chat: its card shows it, with the lines under the card)
             if let request, request.needID == nil, request.command == nil, (request.recipient ?? "manager") == agent {
                 return request
@@ -91,10 +94,12 @@ struct ChatPage: View {
     private var waitingAnswers: [PendingRequest] {
         let asked = Set(requests.map(\.id))
         var going = store.deliveredAnswers.filter { $0.needID.map(asked.contains) == true }
-        if let request = store.pending, request.answersInWords, !request.text.isEmpty, let need = request.needID,
-           asked.contains(need), store.givenAnswer(to: need) != nil,
-           !going.contains(where: { $0.requestID == request.requestID }) {
-            going.append(request)
+        // (each card's own answer in its lane, R23)
+        for need in requests.map(\.id) {
+            if let request = store.answerRequest(for: need), request.answersInWords, !request.text.isEmpty,
+               store.givenAnswer(to: need) != nil, !going.contains(where: { $0.requestID == request.requestID }) {
+                going.append(request)
+            }
         }
         return going
     }
@@ -109,9 +114,15 @@ struct ChatPage: View {
     private var composerKey: String { MobileStore.stageKey(agent: agent) }
     /// The files of this composer that the hub already holds. A correction carries none: it replaces the words of
     /// one message, and the files of that message stay with it.
-    private var files: [Int] { isCorrecting ? [] : store.readyFiles(for: composerKey) }
+    private var files: [Int] {
+        // (a file that a message of this chat carries already is on its way with it: `filesOnTheirWay`)
+        let away = store.filesOnTheirWay(in: composerKey)
+        return isCorrecting ? [] : store.readyFiles(for: composerKey).filter { !away.contains($0) }
+    }
     private var canSend: Bool {
-        guard store.canWrite, store.canChat(with: agent), trimmed.count <= MobileStore.textLimit else { return false }
+        // (this chat's own lane, R23: a send of another chat, a card or a task holds nothing here)
+        guard store.canWrite(in: store.chatScope(for: agent)), store.canChat(with: agent),
+              trimmed.count <= MobileStore.textLimit else { return false }
         guard !isCorrecting else { return !trimmed.isEmpty }
         if store.filesAreWaiting(for: composerKey) { return false }
         return !trimmed.isEmpty || !files.isEmpty
@@ -125,13 +136,13 @@ struct ChatPage: View {
         // again, with the `least` of before): a tick of the box draws the chat, so `least` follows the box's
         // (`ChatFoldBox.tick`), and every count lays the rows out again (`LeastHeight.draw`).
         let draw = foldDraw &+ foldBox.tick.count
+        // **One plain stack, not a lazy one** (fix round 1): a lazy stack measures the rows it has not drawn by guess, so
+        // the end the chat opened at was a guess too — Nova's newest message stood under the composer and Manager's at
+        // the largest text size stopped before its end. A chat holds its last pages, tens of items, and every one of
+        // them is measured before the first frame.
+        let rows = self.rows
         ScrollViewReader { proxy in
             ScrollView {
-                // **One plain stack, not a lazy one** (fix round 1): a lazy stack measures the rows it has not drawn
-                // by guess, so the end the chat opened at was a guess too — Nova's newest message stood under the
-                // composer and Manager's at the largest text size stopped before its end. A chat holds its last
-                // pages, tens of items, and every one of them is measured before the first frame.
-                let rows = self.rows
                 // His time stands under the newest run, also when a card follows it.
                 let newest = rows.last { $0.isRun }?.id
                 // The chat's last row for a reply's arrival: the row of what he asked for, which comes with the reply
@@ -175,6 +186,9 @@ struct ChatPage: View {
                                         NeedCard(store: store, need: need,
                                                  answerFiles: items.last { $0.answer_to == need.id }?.attachments ?? [],
                                                  spoken: spoken)
+                                            // its presses that make it taller or shorter tell the chat in their own
+                                            // update (`ChatFoldBox.grows`, `shrinks`)
+                                            .environment(\.chatFolds, foldBox)
                                             // its top in the chat's content: only a card whose top shows keeps it as it
                                             // folds or gets smaller
                                             .onGeometryChange(for: CGFloat.self) {
@@ -243,7 +257,8 @@ struct ChatPage: View {
             // the keyboard — keeps the end in view while he is there and keeps his place while he reads above.
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.bottom, for: .alignment)
-            .defaultScrollAnchor(followsLatest ? .bottom : .top, for: .sizeChanges)
+            // **A card that a press made taller grows under the view, and nothing over it moves** (`TopKeep`, `SizeAnchor`)
+            .modifier(SizeAnchor(follows: followsLatest, anchor: foldBox.anchor))
             .scrollDismissesKeyboard(.interactively)
             // **Nothing reads sharp under the composer** (fix round 2, items 52 and 91): the system's soft edge fades
             // the conversation where it runs under the glass and in the band below it.
@@ -254,7 +269,11 @@ struct ChatPage: View {
                     if oldPhase == .idle {
                         endAtDrag = followsLatest && context.geometry.contentInsets.bottom > 200
                         repinned = false
+                        foldBox.touchFollowed = followsLatest
                     }
+                    // his own drag: the chat's top that a card's press kept is his to move (`TopKeep`); a touch that
+                    // does not move it (a tap on the card, which tracks) keeps it
+                    if phase == .interacting { foldBox.endKeep() }
                     followsLatest = false
                 } else if phase == .decelerating, repinned {
                     // **The drag's release flings the chat after the keyboard has gone** (fix round 3, items 25 and 39):
@@ -263,9 +282,12 @@ struct ChatPage: View {
                     Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
                 } else if phase == .idle && oldPhase != .animating {
                     // the room of a folded card is no row under the view (`FoldFloor`): a chat at its last row is at
-                    // its end
-                    let atEnd = Self.toEnd(context.geometry)
-                        - CGFloat(foldBox.floor.room(natural: Double(foldBox.natural))) < 100
+                    // its end; and while a card's press keeps its top, a touch with no drag leaves the following as it
+                    // was (`TopKeep.touched`)
+                    let atEnd = foldBox.anchor.keep.touched(
+                        atEnd: Self.toEnd(context.geometry)
+                            - CGFloat(foldBox.floor.room(natural: Double(foldBox.natural))) < 100,
+                        followed: foldBox.touchFollowed)
                     if repinned {
                         // Back at its end with the keyboard: it stays there until his next drag.
                     } else if endAtDrag {
@@ -297,6 +319,7 @@ struct ChatPage: View {
                     endAtDrag = false
                     followsLatest = true
                     repinned = true
+                    foldBox.endKeep()
                     // At the animation's end a still scroll to the end stops what is left of the drag's own motion: it went
                     // on and took the chat 350 points away from its end over 0.75 s after the keyboard had gone.
                     // The room of a folded card closes in the same motion (`FoldFloor`).
@@ -306,14 +329,18 @@ struct ChatPage: View {
                     }
                     return
                 }
+                let room = old.visible != new.visible || old.top != new.top || old.bottom != new.bottom
+                // **A card that a press made taller stays where it grew** (`TopKeep`): a change of the content alone
+                // leaves the chat where it stands while the keep stands; a move of its room ends it (also while a touch
+                // of his tracks), before the room of a folded card closes in that move
+                let follows = foldBox.follows(room: room)
                 guard followsLatest, old != new else { return }
                 // **The keyboard, the composer or a bar moved the chat's end: the room of a folded card closes with
                 // that move, in the chat's 0.25 s** (`FoldFloor`): kept, it stood over the keyboard and pushed the
                 // newest rows out of the view; gone in one frame, every row dropped by it. A change of the content
                 // alone is no such move: the room's own close changes it in each frame.
-                if old.visible != new.visible || old.top != new.top || old.bottom != new.bottom {
-                    closeFoldRoom(motion: true, own: true)
-                }
+                if room { closeFoldRoom(motion: true, own: true) }
+                guard follows else { return }
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
             }
             // **The room of a folded card that stands wholly under the view goes at once** (`FoldFloor`): he reads
@@ -332,6 +359,7 @@ struct ChatPage: View {
             .onChange(of: items.last?.id) { old, id in
                 // Only a new message in a chat that is already drawn moves the view, and only while he is at the end.
                 guard old != nil, id != nil, followsLatest else { return }
+                foldBox.endKeep()
                 // the room of a folded card closes in the chat's 0.25 s, the newest row on the composer at its end
                 closeFoldRoom(motion: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
@@ -342,6 +370,7 @@ struct ChatPage: View {
                 // scroll.
                 guard id != nil else { return }
                 followsLatest = true
+                foldBox.endKeep()
                 // the room of a folded card goes at once: his message stands on the composer in that frame
                 closeFoldRoom(motion: false, own: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
@@ -351,6 +380,7 @@ struct ChatPage: View {
             .onChange(of: waitingAnswers.last?.requestID) { _, id in
                 guard id != nil else { return }
                 followsLatest = true
+                foldBox.endKeep()
                 closeFoldRoom(motion: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
             }
@@ -360,13 +390,24 @@ struct ChatPage: View {
             .onChange(of: heldHere) { before, now in
                 guard now.isEmpty, !before.isEmpty, followsLatest else { return }
                 let went = before.contains { id in requests.first { $0.id == id }.map(standsFolded) ?? false }
-                guard foldBox.floor.answersEnd(went: went) else { return }
+                // (his answer that went is the chat's move to its end, also where a press kept its top: `TopKeep`)
+                let kept = went && foldBox.endKeep()
+                guard foldBox.floor.answersEnd(went: went) || kept else { return }
+                closeFoldRoom(motion: true)
+                Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
+            }
+            // **A row that comes at the chat's end while a card's press keeps its top** (a card raised with no message,
+            // `TopKeep`): the chat moves to it, as it does to a new message, and the keep ends. With no keep, the anchor
+            // at the end already shows it.
+            .onChange(of: rows.last?.id) { _, _ in
+                guard followsLatest, foldBox.endKeep() else { return }
                 closeFoldRoom(motion: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
             }
             // a new scroll view (`id(isBlank)`) has no room of a card of the one before, and its cards start again
             .onChange(of: isBlank) { _, _ in
                 foldBox.heights.reset()
+                foldBox.endKeep()
                 Self.still { clearFoldRoom() }
             }
             // The line as it shows. The frame that a reply comes in still holds the line before it, so the reply takes
@@ -510,7 +551,7 @@ struct ChatPage: View {
             // A message the hub took and the chat's read has not brought yet is his newest message.
             if store.delivered?.requestID == waiting.requestID {
                 pending = .waiting
-            } else if waiting.refusal == nil, store.sending {
+            } else if waiting.refusal == nil, store.isSending(in: waiting.scope) {
                 pending = .waiting
                 // A line that already showed for his message before this one stays; else it waits for the receipt.
                 shows = shows && Self.pending(in: items, turnEndedAfter: entry.turn_ended_after,
@@ -711,6 +752,8 @@ struct ChatPage: View {
         let had = foldBox.floor.least > 0
         foldBox.floor.reset()
         foldBox.shrank = []
+        foldBox.pressedOver = []
+        foldBox.endKeep()
         foldBox.closes = false
         foldBox.closeRun &+= 1
         if had { Self.still { foldDraw &+= 1 } }
@@ -931,7 +974,9 @@ struct ChatPage: View {
     /// that the hub took (`MobileStore.writtenAnswers`).
     private var written: Set<String> {
         var keys = store.writtenAnswers
-        if let request = store.pending, request.answersInWords { keys.insert(request.requestID.uuidString.lowercased()) }
+        for request in store.outboxRequests where request.answersInWords {
+            keys.insert(request.requestID.uuidString.lowercased())
+        }
         return keys
     }
 
@@ -1138,7 +1183,7 @@ struct ChatPage: View {
     @ViewBuilder private func footnote(_ run: Run) -> some View {
         if let waiting, let last = run.items.last, last.id == waitingItem?.id {
             waitingSlot(waiting)
-        } else if let waiting, endsInPlace(run), waiting.refusal != nil || !store.sending {
+        } else if let waiting, endsInPlace(run), waiting.refusal != nil || !store.isSending(in: waiting.scope) {
             // A correction in place keeps the message's time while it goes; only what stops it takes the time's place.
             waitingSlot(waiting)
         } else {
@@ -1160,15 +1205,16 @@ struct ChatPage: View {
                     Text(refusal).font(.caption2).foregroundStyle(Brand.warning)
                         .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
                     // Each action only while it can act, never grey (review B2i).
-                    TextAction(title: String(l10n: "Discard"), font: .caption) { store.discardRefused() }
+                    TextAction(title: String(l10n: "Discard"), font: .caption) { store.discard(request) }
                 }
-            } else if store.sending {
+            } else if store.isSending(in: request.scope) {
                 Held { Text("Sending…").font(.caption2).foregroundStyle(Brand.muted) }
             } else {
                 HStack(spacing: 10) {
                     Text("Not sent").font(.caption2).foregroundStyle(Brand.warning)
-                    if store.canRetry {
-                        TextAction(title: String(l10n: "Try again"), font: .caption) { Task { await store.retry() } }
+                    // (this message's own Try again: its request, whatever another lane holds, R23)
+                    if store.canRetry(request) {
+                        TextAction(title: String(l10n: "Try again"), font: .caption) { Task { await store.retry(request) } }
                     }
                 }
             }
@@ -1327,9 +1373,15 @@ struct ChatPage: View {
     }
 
     /// His Send, or his Keep it of the words that a Send held back: the store decides once, on the box's words, and
-    /// gives back the hold that the composer shows, or nil.
+    /// gives back the hold that the composer shows, or nil. **A send that ends after a later press set the line leaves
+    /// that line** (R23: the chat takes a Send while its last message waits for its receipt): the end of the earlier
+    /// send took away the line of a key that he sent after it, and the key stayed in the box with no line. The press
+    /// decides, not the hold's words: a Keep it of the same words as the later Send's had the same hold.
     private func send(keeping hold: MobileStore.ChatKeyHold?) async {
-        keyHold = await isCorrecting ? store.sendCorrection(in: agent, keeping: hold) : store.send(to: agent, keeping: hold)
+        keyPresses += 1
+        let press = keyPresses
+        let held = await isCorrecting ? store.sendCorrection(in: agent, keeping: hold) : store.send(to: agent, keeping: hold)
+        if held != nil || keyPresses == press { keyHold = held }
     }
 
     /// The hold that the line about a key stands for: of this chat, of the box's mode and of its words now.
@@ -1792,6 +1844,45 @@ private struct AskLine: View {
     /// one frame.
     let tick = FoldTick()
 
+    /// **The chat keeps its top while a card that a press made taller stands under the view** (`TopKeep`): read where the
+    /// chat sets its anchor for a size change (`SizeAnchor`), so a press changes that anchor in its own update, before
+    /// the layout that grows the card.
+    let anchor = ChatAnchor()
+    /// The cards whose press in this update stands over all that it takes away (`FoldFloor.shrinks(pressedOver:)`),
+    /// until the end of the layout that draws it.
+    var pressedOver: Set<Int> = []
+
+    /// **A press inside a card makes it taller in this update** (Details opened, the field of Needs clarification
+    /// opened): the chat keeps its top in each frame of its growth, and does not go to its end after it (`TopKeep`).
+    func grows() { anchor.keep.grows() }
+
+    /// **A press inside the card `id` makes it shorter in this update**: `pressedOver`, all that goes stands under the
+    /// place that he pressed (Details closed on a card whose reason stands whole), so the card keeps its room also with
+    /// its top over the view (`settleShrinks`).
+    func shrinks(_ id: Int, pressedOver over: Bool) {
+        if over { pressedOver.insert(id) }
+    }
+
+    /// The chat's geometry changed, its room for rows (`room`) or its content alone: true when it goes to its end now, if
+    /// it follows it (`TopKeep.changed`). Nothing that SwiftUI observes changes where no keep stands.
+    func follows(room: Bool) -> Bool {
+        guard anchor.keep.keeps else { return true }
+        // a change of the content alone: the keep stands as it is
+        guard room else { return false }
+        return anchor.keep.changed(room: room)
+    }
+
+    /// The chat followed its end as his last touch on it began (`TopKeep.touched`).
+    var touchFollowed = true
+
+    /// The chat moves to its newest row by itself, or he takes it: a top that a press kept is kept no more. True when it
+    /// was kept.
+    @discardableResult
+    func endKeep() -> Bool {
+        guard anchor.keep.keeps else { return false }
+        return anchor.keep.end()
+    }
+
     /// The card `id` measured `height` in the layout that runs now, at the chat's one width (`LeastHeight`; a measure
     /// with no height proposed: the others are a container's questions, not the card that shows).
     func measured(_ id: Int, proposal: ProposedViewSize, height: CGFloat) {
@@ -1812,9 +1903,11 @@ private struct AskLine: View {
         shrank = []
         guard onScreen, ProcessInfo.processInfo.systemUptime - appeared >= CardHeights.settles else { return }
         let inView = cards.allSatisfy(topInView)
+        // each card's top in the view, or a press of his over all that went from it (`grows`' twin, `shrinks`)
+        let pressed = cards.allSatisfy { topInView($0) || pressedOver.contains($0) }
         let shown = closes ? max(natural, drawn) : natural
         let before = floor.least
-        floor.shrinks(topInView: inView, shown: Double(shown))
+        floor.shrinks(topInView: inView, shown: Double(shown), pressedOver: pressed)
         let stopped = closes
         if closes {
             closes = false
@@ -1824,6 +1917,31 @@ private struct AskLine: View {
         // the body after this layout (no state changes in a layout)
         let tick = tick
         Task { @MainActor in tick.count &+= 1 }
+    }
+}
+
+/// **The top that a card's press keeps** (`TopKeep`, `ChatFoldBox.grows`): read where the chat sets its anchor for a size
+/// change (`SizeAnchor`), so a press draws that anchor again and not the chat's rows.
+@MainActor @Observable final class ChatAnchor {
+    var keep = TopKeep()
+}
+
+extension EnvironmentValues {
+    /// The folds of the chat that a request's card stands in (`ChatFoldBox`): its presses that make it taller or
+    /// shorter tell the chat in their own update. Nil outside a chat.
+    @Entry var chatFolds: ChatFoldBox? = nil
+}
+
+/// **The chat's anchor for a change of its size**: at its end it keeps its end on the composer, so a reply, a card or a
+/// picture's place that comes there shows; reading further up it keeps its top. **From a press that makes a card taller**
+/// (`TopKeep`), it keeps its top, as the Mac's chat does: Details opened at the chat's end moved
+/// the card's title and the link up about 30 points under his finger (measured in the simulator with the sample fleet).
+private struct SizeAnchor: ViewModifier {
+    let follows: Bool
+    let anchor: ChatAnchor
+
+    func body(content: Content) -> some View {
+        content.defaultScrollAnchor(follows && !anchor.keep.keeps ? .bottom : .top, for: .sizeChanges)
     }
 }
 
@@ -1891,7 +2009,11 @@ private struct LeastHeight: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         subviews.first?.place(at: bounds.origin, anchor: .topLeading,
                               proposal: ProposedViewSize(width: proposal.width ?? bounds.width, height: nil))
-        // a card measured while the rows are placed, after this layout's own measure, keeps nothing in a later layout
-        MainActor.assumeIsolated { box.shrank = [] }
+        // a card measured while the rows are placed, after this layout's own measure, keeps nothing in a later layout,
+        // and a press's mark over what goes holds for its own layout only
+        MainActor.assumeIsolated {
+            box.shrank = []
+            box.pressedOver = []
+        }
     }
 }

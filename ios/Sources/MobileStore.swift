@@ -214,6 +214,19 @@ final class MobileStore {
     private let chatsFile: URL
     /// Where the last compact read is kept between launches (`keepSnapshot`).
     private let snapshotFile: URL
+    /// The hub's cursor read-model of one hub (`mobileReading`), and a stream frame that the next read takes.
+    @ObservationIgnored private var cursorStore: (URL, ClientStateDB)?
+    /// The stream's frames that the next read applies, oldest first (`takeFrame`), and the uptime of the last whole
+    /// read of the cursor's view (`mobileReading`).
+    @ObservationIgnored private var streamFrames: [Data] = []
+    @ObservationIgnored private var cursorWhole: TimeInterval?
+    /// More frames than this wait only while reads fail: they go, and the next read takes the changes from the
+    /// cache's cursor, which is the same.
+    private static let framesHeld = 256
+    /// The chats whose changes come with the cursor's deltas (`takeChatChanges`) after their first page.
+    @ObservationIgnored private var indexedChats = Set<String>()
+    /// The hub keeps a state cursor for this phone's reading (`ui_state_stream`): its reads and its watch follow it.
+    private var followsCursor: Bool { !sample && features.contains(HubClient.streamFeature) && snapshot?.seq != nil }
     /// The newest line of each chat that a read in the background already took, so that one change is one read.
     @ObservationIgnored private var chatsReadAt: [String: Double] = [:]
     @ObservationIgnored private var chatsReading: Task<Void, Never>?
@@ -256,9 +269,40 @@ final class MobileStore {
 
     // MARK: What the owner writes
 
-    /// The request that waits for its receipt. It is read at each start, so a request that a force quit interrupted is
-    /// never lost and never sent twice.
-    private(set) var pending: PendingRequest?
+    /// Partitioned outbox lanes read at each start, so interrupted writes across scopes are never lost or duplicated.
+    private(set) var outboxQueue = OutboxQueue()
+    var pending: PendingRequest? { outboxQueue.pending }
+    func pending(in scope: OutboxScope) -> PendingRequest? { outboxQueue.head(in: scope) }
+    /// **A send of this lane is on its way**: a send holds the lane (`OutboxQueue.beginSending`), or the read that a
+    /// send makes as it ends runs (`endingReads`). That read comes while the send still counts, as it did when the phone
+    /// sent one request at a time: it confirms or clears nothing of the request that the send just carried, and the
+    /// next read does (`confirmAnswer`). The lane's claim itself ended before that read, so a new send can take it.
+    func isSending(in scope: OutboxScope) -> Bool { outboxQueue.isSending(in: scope) || endingReads[scope] != nil }
+    @ObservationIgnored private var scopeWaiters: [OutboxScope: [UUID: CheckedContinuation<Void, Never>]] = [:]
+    /// The reads that the sends of each lane make as they end, while they run (`drain`).
+    private var endingReads: [OutboxScope: Int] = [:]
+    /// **What came of a request whose caller waits for it** (R23), by its number: the hub's own receipt or a read that
+    /// holds it confirmed it (`finish`). A request that leaves without it (refused, left behind a refusal of login text,
+    /// gone with its hub or generation) was not sent, and its caller hears so (`dispatch`).
+    @ObservationIgnored private var awaited: Set<UUID> = []
+    @ObservationIgnored private var confirmedIDs: Set<UUID> = []
+    /// Every request of the Outbox, in the order of its lanes.
+    var outboxRequests: [PendingRequest] { outboxQueue.allRequests }
+    /// **The request of this item that its lane holds**: his answer to it, or his message under it (`talkNeed`), the
+    /// first of them; nil where none waits. Another item's request in another lane is never this item's.
+    func cardRequest(_ need: Int) -> PendingRequest? {
+        outboxQueue.requests(in: .need(need)).first { $0.needID == need || talks($0, under: need) }
+    }
+    /// His answer to this item that its lane holds, the first of them.
+    func answerRequest(for need: Int) -> PendingRequest? {
+        outboxQueue.requests(in: .need(need)).first { $0.needID == need }
+    }
+    /// His first message or correction of this chat that its lane holds (no answer and no command).
+    func messageRequest(to name: String) -> PendingRequest? {
+        outboxQueue.requests(in: chatScope(for: name)).first {
+            $0.needID == nil && $0.command == nil && ($0.recipient ?? "manager") == name
+        }
+    }
     /// A message that the hub confirmed and that its chat has not read back yet. Its bubble stays until the message
     /// itself takes its place, in one frame: it went from the screen at the receipt and came back with the next read,
     /// one or two round trips later.
@@ -279,7 +323,8 @@ final class MobileStore {
     /// The system's own words for that failure. VoiceOver reads them as the line's value; the line says in plain words
     /// what failed and what stays safe, and never carries the system's text.
     private(set) var storageErrorDetail: String?
-    private(set) var sending = false
+    /// A send is on its way in some lane, or the read that one makes as it ends runs (`isSending(in:)`).
+    var sending: Bool { outboxQueue.sending || !endingReads.isEmpty }
     /// What the owner must know about the last send, or nil after one that the hub confirmed.
     private(set) var sendError: String?
     /// How often the hub refused registered login text (422). A view that holds text of its own watches it.
@@ -442,20 +487,18 @@ final class MobileStore {
             chatItems = kept.chats
             keptDatabase = kept.db
         }
-        do { pending = try outbox.load() }
+        do { outboxQueue = OutboxQueue(loaded: try outbox.loadAll()) }
         catch {
             storageError = String(l10n: "Cannot read the saved request. Sending is blocked.")
             storageErrorDetail = error.localizedDescription
-        }
-        // A refused write of the sample fleet, which a launch that ended in the sample left: the sample is not kept.
-        if let left = pending, left.hub == SampleHub.address, (try? outbox.clear(matching: left.requestID)) != nil {
-            pending = nil
         }
         keyState = deviceKey.has ? .locked : .none
         // (chat drafts that an earlier build kept with words that look like a key leave the disk now)
         if drafts.values.contains(where: { KeyInText.contains($0) }) { Self.writeChatDrafts(drafts) }
         composersPlace = UserDefaults.standard.string(forKey: "composersPlace")
         shareRoster()
+        // A refused write of the sample fleet, which a launch that ended in the sample left: the sample is not kept.
+        dropRequests { $0.hub == SampleHub.address }
         // a file that waited while the phone was locked goes up at the unlock (`upload`)
         unlockObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
@@ -523,6 +566,8 @@ final class MobileStore {
             guard key == nil, enrolmentsKept == keptBefore else { return }
             key = read
             keyState = read == nil ? .none : .ready
+            // the lanes that a lock held in line go now (`drainAllReadyLanes`)
+            drainAllReadyLanes()
             // A phone that enrolled before the pings has no copy for a press on a notification yet. Not after a code
             // that the hub took while Face ID waited (the second reader's round 7): the read's key is then one that
             // the hub refuses, and a copy of it was all that the keychain held.
@@ -673,6 +718,8 @@ final class MobileStore {
             keyState = .ready
             authProblem = nil
             readError = nil
+            // the lanes that a locked or failed key held in line go now, as at an unlock (`drainAllReadyLanes`)
+            drainAllReadyLanes()
             if read { await refresh() }
             return nil
         } catch let error as MobileError {
@@ -811,7 +858,7 @@ final class MobileStore {
         if !value { releaseHeldAnswers() }
         // a send that got no answer goes again by itself only while the app stays in front (F10, C1)
         inFront = value
-        if !value { resend = nil }
+        if !value { forgetResends() }
         // **A talk keeps the reads and this phone's key while the screen is locked** (`talkKeeps`), and the talk knows
         // when the leave came and when it ended (its bounds while locked, `TalkSession.lockedMost`)
         if !value, talkKeeps {
@@ -901,14 +948,16 @@ final class MobileStore {
     /// **The key goes as the app leaves the front, once each answer that waits to go has started with it**
     /// (`releaseHeldAnswers`, `wait`): a send reads the key in the turn that its wait ends (`transmit`), so the key
     /// stays only until no answer waits that can go in this leave (the store writes, or a send is on its way), not
-    /// until the sends end. **iOS's time in the background lasts until the last of those sends has its answer**
-    /// (`beginBackgroundTask`; the review of 21 November 2026): an app that iOS stops before the receipt finds its
-    /// send failed at the return, and the request stays in the Outbox. Where iOS gives no time, the key goes at once,
-    /// and **the first answer that waits is saved in the Outbox, not sent** (`keepFirstUnsent`); where the time ends,
-    /// the key goes too. What still waits goes after the return and Face ID. The read that ends a send reads nothing
-    /// meanwhile (`readOnce`).
+    /// until the sends end. **An answer that the Outbox holds and that a slot or its lane's send will carry waits to go
+    /// too** (`answersWaitToGo`; R23's first reader of round 6): with every slot taken, a released answer is saved and
+    /// waits in line, and a key that went then held it until the return. **iOS's time in the background lasts until the
+    /// last of those sends has its answer** (`beginBackgroundTask`; the review of 21 November 2026): an app that iOS
+    /// stops before the receipt finds its send failed at the return, and the request stays in the Outbox. Where iOS
+    /// gives no time, the key goes at once, and **the first answer that waits is saved in the Outbox, not sent**
+    /// (`keepFirstUnsent`); where the time ends, the key goes too. What still waits goes after the return and Face ID.
+    /// The read that ends a send reads nothing meanwhile (`readOnce`).
     func lockKeyAtTheLeave() {
-        guard !waitingPresses.isEmpty else { return lockKey() }
+        guard !waitingPresses.isEmpty || answersWaitToGo else { return lockKey() }
         endLeaveTime()
         if !backgroundTimeRefused {
             leaveTime = UIApplication.shared.beginBackgroundTask(withName: "Founderizer answer") { [weak self] in
@@ -925,7 +974,8 @@ final class MobileStore {
         }
         keyKeptForSends = true
         Task { [weak self] in
-            while let self, self.keyKeptForSends, !self.waitingPresses.isEmpty, self.sending || self.canWrite {
+            while let self, self.keyKeptForSends, !self.waitingPresses.isEmpty || self.answersWaitToGo,
+                  self.sending || self.canWrite {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             if let self, !self.isForeground, self.keyKeptForSends { self.lockKey() }
@@ -933,6 +983,25 @@ final class MobileStore {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             self?.endLeaveTime()
+        }
+    }
+
+    /// **An answer of this hub and generation in the Outbox that goes by itself and whose send has not begun**: its
+    /// card's lane waits in line for a slot, or a claim took it from the line and its send has not started yet
+    /// (`OutboxQueue.headWaitsInLine`), or it waits behind the request that its lane's send carries now. Its send reads
+    /// the key as it begins (`transmitHead`), so the leave keeps the key for it as for a press that waits
+    /// (`lockKeyAtTheLeave`). A lane that no send carries and that waits in no line goes only at his Try again.
+    private var answersWaitToGo: Bool {
+        guard storageError == nil else { return false }
+        let hub = hub, database = snapshot?.db
+        return outboxQueue.scopeOrder.contains { scope in
+            guard case .need = scope else { return false }
+            let lane = outboxQueue.requests(in: scope)
+            let waiting: ArraySlice<PendingRequest> = outboxQueue.headWaitsInLine(scope) ? lane[...]
+                : outboxQueue.claims[scope] != nil ? lane.dropFirst() : []
+            return waiting.contains {
+                Self.goesAgain($0) && $0.refusal == nil && $0.hub == hub && $0.database == database
+            }
         }
     }
 
@@ -955,8 +1024,8 @@ final class MobileStore {
     /// at a time, so the answers behind it wait in memory, as a press that waits for the hub does on the Mac
     /// (`AnswerWaits`): an end of the app loses them, and their requests stay open on the hub for his answer.
     private func keepFirstUnsent() {
-        guard canWrite, let first = waitingPresses.keys.sorted().first, let press = waitingPresses[first],
-              stillMeant(press, for: first) else { return }
+        guard let first = waitingPresses.keys.sorted().first, canWrite(in: .need(first)),
+              let press = waitingPresses[first], stillMeant(press, for: first) else { return }
         waitingPresses[first] = nil
         pressWaits.removeValue(forKey: first)?.cancel()
         _ = saved(needID: first, press)
@@ -1051,7 +1120,7 @@ final class MobileStore {
             // read before, it goes now; the fleet's read follows, and the page reads again only if that changed.
             let early = snapshot?.db
             if let early {
-                if let agent = openChat {
+                if let agent = openChat, !indexedChats.contains(agent) {
                     try await holding(requested) { try await readChat(agent, hub: requested, database: early) }
                 }
                 if let task = openTask {
@@ -1062,10 +1131,10 @@ final class MobileStore {
             guard requested == hub, let database = snapshot?.db else { return }
             showCountOnIcon()
             follow()
+            if let agent = openChat, early != database || (followsCursor && !indexedChats.contains(agent)) {
+                try await holding(requested) { try await readChat(agent, hub: requested, database: database) }
+            }
             if early != database {
-                if let agent = openChat {
-                    try await holding(requested) { try await readChat(agent, hub: requested, database: database) }
-                }
                 if let task = openTask {
                     try await holding(requested) { try await readTask(task, hub: requested, database: database) }
                 }
@@ -1105,13 +1174,144 @@ final class MobileStore {
         }
     }
 
+    /// The cursor's cache of `hub` goes, its folder with it (`ClientStateDB.file`): its connection first.
+    private func dropCursorCache(of hub: URL) {
+        if cursorStore?.0 == hub { cursorStore = nil }
+        streamFrames = []
+        try? FileManager.default.removeItem(at: ClientStateDB.file(for: hub, in: snapshotFile.deletingLastPathComponent())
+            .deletingLastPathComponent())
+    }
+
+    private func cursorCache(_ hub: URL) throws -> ClientStateDB {
+        if let (address, cache) = cursorStore, address == hub { return cache }
+        let file = ClientStateDB.file(for: hub, in: snapshotFile.deletingLastPathComponent())
+        let cache = try ClientStateDB(file: file, view: .mobile)
+        cursorStore = (hub, cache)
+        return cache
+    }
+
+    private func mobileReading(_ requested: URL, database: String?) async throws
+        -> (snapshot: MobileSnapshot, etag: String?, body: Data)? {
+        guard !sample, features.contains(HubClient.streamFeature), snapshot?.seq != nil,
+              let cache = try? cursorCache(requested) else {
+            let result = try await client.snapshot(at: requested, key: key, database: database, etag: etag)
+            if let result, requested == hub, result.snapshot.seq != nil, !sample {
+                try? cursorCache(requested).applySnapshot(result.body)
+            }
+            return result
+        }
+        // The whole view at least once in ten minutes (`StateChanges.cursorWholeDue`), and otherwise the changes from
+        // the cursor that the cache holds: the stream's frames, every one in its order, or a poll.
+        let now = ProcessInfo.processInfo.systemUptime
+        let resync = StateChanges.cursorWholeDue(lastWhole: cursorWhole, now: now)
+        if cursorWhole == nil || resync { cursorWhole = now }
+        var answers = resync ? [] : streamFrames
+        streamFrames = []
+        if answers.isEmpty {
+            answers = [try await client.cursorData(at: requested, key: key, from: resync ? nil : (try? cache.cursor()) ?? nil)]
+        }
+        guard requested == hub else { throw CancellationError() }
+        var changed = false, plain: (MobileSnapshot, Data)?
+        func take(_ bytes: Data) throws {
+            let envelope = try JSONDecoder().decode(HubClient.CursorEnvelope.self, from: bytes)
+            if envelope.since != nil, envelope.reset != true {
+                guard try cache.applyDelta(bytes) else { return }
+                try takeChatChanges(bytes)
+                changed = true; plain = nil
+                return
+            }
+            // A snapshot names none of the chats' changes since the cursor: each chat reads its page again.
+            let result = try MobileSnapshot.decode(bytes)
+            indexedChats = []; chatCursor = [:]
+            if result.seq != nil { try cache.applySnapshot(bytes) }
+            changed = true; plain = (result, bytes)
+        }
+        do { for bytes in answers { try take(bytes) } }
+        catch {
+            // A gap, a newer field or a frame cut short: the changes from the cursor that the cache holds, and an
+            // exact mobile snapshot when they cannot be applied either.
+            do {
+                let again = try await client.cursorData(at: requested, key: key, from: (try? cache.cursor()) ?? nil)
+                guard requested == hub else { throw CancellationError() }
+                try take(again)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let result = try await client.snapshot(at: requested, key: key, database: nil, etag: nil)
+                indexedChats = []; chatCursor = [:]
+                if let result, requested == hub, result.snapshot.seq != nil { try? cache.applySnapshot(result.body) }
+                return result
+            }
+        }
+        guard changed else { return nil }
+        if let plain { return (plain.0, nil, plain.1) }
+        let body = try cache.projection()
+        return (try MobileSnapshot.decode(body), nil, body)
+    }
+
+    /// The cursor subscription owns changes to a chat after its first complete mobile page. A late
+    /// edit is applied to the row in place, even when its timestamp is behind the mobile page cursor.
+    /// Keep the original page boundary for a row the phone has never read.
+    private func takeChatChanges(_ bytes: Data) throws {
+        guard !indexedChats.isEmpty,
+              let frame = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return }
+        var updates: [String: [MobileChatItem]] = [:], deleted = Set<String>()
+        for item in frame["tombstones"] as? [[String: Any]] ?? [] {
+            guard let kind = item["kind"] as? String, ["messages","reports"].contains(kind),
+                  let key = item["key"] as? String else { continue }
+            deleted.insert((kind == "reports" ? "report-" : "message-") + key)
+        }
+        for item in frame["changes"] as? [[String: Any]] ?? [] {
+            guard let kind = item["kind"] as? String, ["messages","reports"].contains(kind),
+                  let key = item["key"] as? String, var row = item["value"] as? [String: Any] else { continue }
+            let message = kind == "messages"
+            let agent = row[message ? "recipient" : "agent"] as? String ?? "manager"
+            let composite = (message ? "message-" : "report-") + key
+            deleted.insert(composite)
+            guard indexedChats.contains(agent) else { continue }
+            row["id"] = key
+            row["ts"] = row["created"]
+            if message {
+                row["about"] = nil
+                row["answer_to"] = row["kind"] as? String == "answer" ? row["need_id"] : nil
+                row["replaces"] = row["replaces_request_id"]
+            } else if let flag = row["pushed"] as? NSNumber { row["pushed"] = flag.boolValue }
+            row["kind"] = message ? "message" : "report"
+            let entry = try JSONDecoder().decode(MobileChatItem.self, from: JSONSerialization.data(withJSONObject: row))
+            let held = chatItems[agent] ?? []
+            if entry.ts >= (held.first?.ts ?? 0) || held.contains(where: { $0.id == entry.id }) {
+                updates[agent, default: []].append(entry)
+            }
+        }
+        guard !deleted.isEmpty else { return }
+        var changed = false
+        for agent in indexedChats {
+            let held = chatItems[agent] ?? []
+            let new = updates[agent] ?? []
+            guard !new.isEmpty || held.contains(where: { deleted.contains($0.id) }) else { continue }
+            let rows = (held.filter { !deleted.contains($0.id) } + new).sorted { ($0.ts,$0.id) < ($1.ts,$1.id) }
+            guard rows != held else { continue }
+            if agent == openChat {
+                for row in new where row.kind == .report && !held.contains(where: { $0.id == row.id }) {
+                    arrivals[agent, default: [:]][row.id] = Date()
+                }
+            }
+            chatItems[agent] = rows
+            chatCursor[agent] = max(rows.last?.ts ?? 0, chatCursor[agent] ?? 0)
+            if let sent = delivered, (sent.recipient ?? "manager") == agent, Self.holds(sent, in: rows) { delivered = nil }
+            deliveredAnswers.removeAll { Self.holds($0, in: rows) }
+            changed = true
+        }
+        if changed { keepChats(); readPictures() }
+    }
+
     private func readSnapshot(_ requested: URL) async throws {
         let answer: (snapshot: MobileSnapshot, etag: String?, body: Data)?
         // The first read of a launch names no generation: the one kept from the last launch may be gone, and the hub
         // answers a read of a gone one with a refusal, where a read of none gets the new one at once. Its tag still
         // goes, so an unchanged fleet answers 304 and what was kept is current.
         let database = lastRead == nil ? nil : snapshot?.db
-        do { answer = try await client.snapshot(at: requested, key: key, database: database, etag: etag) }
+        do { answer = try await mobileReading(requested, database: database) }
         catch MobileError.refusal(let refusal, _) where refusal.status == 404 { throw MobileError.noPhoneRoutes }
         guard let answer else {
             // 304: the fleet did not change, so what the phone holds is current.
@@ -1119,6 +1319,9 @@ final class MobileStore {
             readError = nil
             readWasRefused = false
             authProblem = nil
+            // (a request of another hub or generation that is still here leaves now too, as at a read with a body:
+            // an unchanged fleet answers 304 at every read after the change, R23)
+            if requested == hub, let database = snapshot?.db { dropOtherFleets(database: database) }
             return
         }
         guard requested == hub else { return }
@@ -1158,20 +1361,20 @@ final class MobileStore {
         // (it goes only to its own, `canRetry`), Settings offered no control for it, and every later write of the
         // phone waited behind it, also after a start of the app. Its words go back to no field: an agent of that name
         // on another hub is another agent. Not in the sample fleet, whose reading is no hub's.
-        // (An Outbox that cannot clear it keeps it, as before, and the next read tries again.)
-        if !sample, let other = pending, !sending, other.hub != hub || other.database != answer.snapshot.db,
-           (try? outbox.clear(matching: other.requestID)) != nil {
-            pending = nil
-            sendError = nil
-        }
+        // (An Outbox that cannot clear it keeps it, as before, and the next read tries again.) **Every one of them, in
+        // every lane** (R23): the change of hub or generation ended every send (`forgetGeneration`), so none of them is
+        // on its way any more.
+        dropOtherFleets(database: answer.snapshot.db)
         // A refused answer, or a refused message under a card, whose item is no longer open leaves: no card shows its
         // line and its Discard any more (F10, A1). **Also in the read that the refused send makes as it ends**, while
         // `sending` still holds: no other send carries a request then. Later reads of an unchanged fleet answer 304
         // and come not here, so the request stood in Settings as "Refused" until the next write. Not for an item that
         // the reading left out (`stays`): its words would go with it, and the next write clears it all the same.
-        if let refused = pending, refused.refusal != nil, let item = refused.needID ?? refused.talkNeed,
-           refused.hub == hub, refused.database == answer.snapshot.db, !stays(item) {
-            clear(refused: refused)
+        for candidate in outboxQueue.allRequests where candidate.refusal != nil {
+            if let item = candidate.needID ?? candidate.talkNeed,
+               candidate.hub == hub, candidate.database == answer.snapshot.db, !stays(item) {
+                clear(refused: candidate)
+            }
         }
         // The receipt's talk of a card goes once the reading has as many lines, or the card is no longer open: an item
         // that another took the place of keeps no talk, which went to the new one (review B of 20 November 2026).
@@ -1214,6 +1417,7 @@ final class MobileStore {
         if chatItems[agent] == nil, let start = chatSince[agent] { await Self.settle(since: start) }
         chatSince[agent] = nil
         guard requested == hub, snapshot?.db == database else { return }
+        if followsCursor { indexedChats.insert(agent) }
         var held = chatItems[agent] ?? []
         if since == nil, let first = page.items.first, let newest = held.last, first.ts > newest.ts { held = [] }
         let merged = Self.merge(held, page.items)
@@ -1383,21 +1587,58 @@ final class MobileStore {
     /// phone looks for the request's number in that chat before it does anything else (RULES.md 9). An answer to a
     /// Needs-you item is confirmed by its own receipt or by Retry, which replays the same number, **or by a read that no
     /// longer lists its item as open** (`confirmAnswer`).
+    ///
+    /// **One connection for the whole check** (R23): its hub, its generation and this phone's key for them, taken
+    /// together before its first read and checked again before each one, so no read goes to one hub with another's key;
+    /// a change of any of them ends the check. **The lane goes on after a head that it confirmed** (`drainAllReadyLanes`): a
+    /// request that waited behind it never went.
     private func confirmPending(hub requested: URL, database: String) async throws {
+        guard requested == hub, snapshot?.db == database else { return }
+        let connection = key
+        func same() -> Bool { requested == hub && snapshot?.db == database && key == connection }
         // (his message under a card is no message of a chat: its own receipt or Try again confirms it)
-        guard let request = pending, request.refusal == nil, request.hub == requested,
-              request.database == database, request.command == nil, !sending else { return }
-        if let needID = request.needID {
-            return await confirmAnswer(request, to: needID, hub: requested, database: database)
+        // (not one whose send is on its way or makes its read as it ends: the next read decides it, `isSending(in:)`)
+        let candidates = outboxQueue.stalledRequests.filter {
+            $0.refusal == nil && $0.hub == requested && $0.database == database && $0.command == nil
+                && !isSending(in: $0.scope)
         }
-        let agent = request.recipient ?? "manager"
-        let page = try await client.chat(at: requested, key: key, database: database, agent: agent, since: nil)
-        let found = Self.held(request, in: page.items)
-        guard requested == hub, pending?.requestID == request.requestID, found.held else { return }
-        do { try finish(request, editedInPlace: found.inPlace) }
-        catch {
-            storageError = String(l10n: "Cannot clear the confirmed request. Sending is blocked.")
-            storageErrorDetail = error.localizedDescription
+        for request in candidates {
+            guard same() else { return }
+            if let needID = request.needID {
+                await confirmAnswer(request, to: needID, hub: requested, database: database, key: connection)
+                continue
+            }
+            let agent = request.recipient ?? "manager"
+            let page = try await client.chat(at: requested, key: connection, database: database, agent: agent,
+                                             since: nil)
+            let found = Self.held(request, in: page.items)
+            guard same() else { return }
+            guard !isSending(in: request.scope), outboxQueue.head(in: request.scope)?.requestID == request.requestID,
+                  found.held else { continue }
+            do { try finish(request, editedInPlace: found.inPlace) }
+            catch {
+                storageError = String(l10n: "Cannot clear the confirmed request. Sending is blocked.")
+                storageErrorDetail = error.localizedDescription
+                return
+            }
+            outboxQueue.markSuccessorReady(in: request.scope)
+            drainAllReadyLanes()
+        }
+    }
+
+    /// **The requests that waited behind a head that a read confirmed never went: their lane goes on** (R23, as the
+    /// Mac's read), in a send of its own, which this read does not wait for; so do the lanes that wait for a slot
+    /// (`OutboxQueue.claimReadyLanes`), in line, each only to the hub and generation that the phone reads. **Not while
+    /// the key is locked or the Outbox cannot be used**: their heads keep their place, and the unlock sends them
+    /// (`unlock`); each caller that waits in a lane that no send holds hears it then, as at a send's end.
+    private func drainAllReadyLanes() {
+        guard storageError == nil, !keyIsHeldBack else {
+            for scope in Array(scopeWaiters.keys) where outboxQueue.claims[scope] == nil { wakeAllWaiters(in: scope) }
+            return
+        }
+        let hub = hub, database = snapshot?.db
+        for (scope, claim) in outboxQueue.claimReadyLanes(where: { $0.hub == hub && $0.database == database }) {
+            Task { await self.drain(scope, claim: claim) }
         }
     }
 
@@ -1414,27 +1655,36 @@ final class MobileStore {
     /// A reading that left out an item that does not decode, and that shows this item in neither list, decides nothing
     /// (`leavesNeedsOut`): the item can be the one left out, still open, and the request keeps its "Not sent" with Try
     /// again. An item that it shows answered is known, and its answer ends as before.
-    private func confirmAnswer(_ request: PendingRequest, to needID: Int, hub requested: URL, database: String) async {
+    /// `connection`: this phone's key for that hub and generation, which the check took with them (`confirmPending`).
+    private func confirmAnswer(_ request: PendingRequest, to needID: Int, hub requested: URL, database: String,
+                               key connection: String?) async {
         guard let reading = snapshot, reading.db == database, !reading.needs.contains(where: { $0.id == needID })
         else { return }
         if reading.leavesNeedsOut, reading.answered_needs?.contains(where: { $0.id == needID }) != true { return }
         var found = false
         if let answered = reading.answered_needs?.first(where: { $0.id == needID }) {
-            guard let page = try? await client.chat(at: requested, key: key, database: database, agent: answered.by,
-                                                    since: nil) else { return }
+            guard let page = try? await client.chat(at: requested, key: connection, database: database,
+                                                    agent: answered.by, since: nil) else { return }
             found = Self.held(request, in: page.items).held
         }
-        guard requested == hub, pending?.requestID == request.requestID, !sending else { return }
+        guard requested == hub, snapshot?.db == database, key == connection,
+              outboxQueue.head(in: request.scope)?.requestID == request.requestID,
+              !isSending(in: request.scope) else { return }
         if found {
             do { try finish(request) }
             catch {
                 storageError = String(l10n: "Cannot clear the confirmed request. Sending is blocked.")
                 storageErrorDetail = error.localizedDescription
+                return
             }
+            outboxQueue.markSuccessorReady(in: request.scope)
+            drainAllReadyLanes()
         } else if (try? outbox.clear(matching: request.requestID)) != nil {
             // (an Outbox that cannot clear it keeps it, as before, and the next read tries again)
-            pending = nil
-            sendError = nil
+            outboxQueue.remove(matching: request.requestID)
+            outboxQueue.markSuccessorReady(in: request.scope)
+            drainAllReadyLanes()
+            if outboxQueue.stalledRequests.isEmpty { sendError = nil }
         }
     }
 
@@ -1442,18 +1692,25 @@ final class MobileStore {
     /// stays, because it names its own hub and generation and Settings says so, until the first read of the new one
     /// (`readSnapshot`).
     private func forgetGeneration(keepSnapshot: Bool = false) {
+        // **Every send ends with its hub or generation** (R23): a send that still waits for its answer finds that it
+        // holds its lane no more, and its late answer changes nothing of the new one (`transmitHead`); its caller hears
+        // that it was not sent. Its request leaves at the first read of the new one (`dropOtherFleets`).
+        outboxQueue.endAllSending()
+        wakeEveryWaiter()
         clarifyDrafts = [:]         // the words about a key request belong to the request of that generation
         talkTaken = [:]             // and the talk under a card, which a new generation numbers anew
         talkReceipts = [:]
         // The ended heads belong to the generation they were read in.
         endedAsks = [:]
         endedFailed = nil
-        if !keepSnapshot { snapshot = nil; snapshotAt = nil }
+        if !keepSnapshot { snapshot = nil; snapshotAt = nil; dropCursorCache(of: hub) }
         stopWatching()
+        cursorWhole = nil
         etag = nil
         features = []
         chatItems = [:]
         chatCursor = [:]
+        indexedChats = []
         chatsReading?.cancel()
         chatsReading = nil
         chatsReadAt = [:]
@@ -1506,9 +1763,11 @@ final class MobileStore {
         // an upload to the hub of before stops, as on the Mac (`FleetStore.connect`): its file is of that hub's
         // generation, which the next read of the new one drops (`forgetComposers`)
         for send in uploadSends.values { send.cancel() }
+        let left = hub
         hub = next
         Self.setIconCount(0)        // the next read of that hub sets its own count (showCountOnIcon)
         forgetGeneration()
+        dropCursorCache(of: left)   // as the Mac's `forgetFleet`: nothing of a hub that the phone left stays on it
         shareRoster()
         device = nil
         lastRead = nil
@@ -1551,9 +1810,7 @@ final class MobileStore {
     /// (`keyDraftsBeforeSample`). Its voice notes go too, also one that plays, so no hub's composer ever holds one.
     private func endSample() {
         sample = false
-        if let left = pending, left.hub == SampleHub.address, (try? outbox.clear(matching: left.requestID)) != nil {
-            pending = nil
-        }
+        dropRequests { $0.hub == SampleHub.address }
         sendError = nil
         fileFailed(nil)
         VoicePlayer.shared.stop()
@@ -1586,7 +1843,8 @@ final class MobileStore {
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var watched: Watched?
     @ObservationIgnored private var watches = 0
-    private struct Watched: Equatable { let hub: URL; let database: String; let id: Int }
+    /// stream: the watcher reads `/ui/stream` (feature `ui_state_stream`), else it waits on `/ui/wait`.
+    private struct Watched: Equatable { let hub: URL; let database: String; var stream = false; let id: Int }
     /// At most one read that a change asks for in two seconds; the one held for later, while it waits.
     @ObservationIgnored private var cap = WakeCap()
     @ObservationIgnored private var heldWake: Task<Void, Never>?
@@ -1595,17 +1853,52 @@ final class MobileStore {
     /// either goes away. A hub without it is read on the clock alone, as before.
     private func follow() {
         let token = isForeground && features.contains(LiveChanges.feature) ? LiveToken(snapshot?.token) : nil
-        if let watched, watched.hub == hub, watched.database == snapshot?.db, token != nil { return }
+        let streams = followsCursor
+        if let watched, watched.hub == hub, watched.database == snapshot?.db, watched.stream == streams, token != nil { return }
         guard watched != nil || token != nil else { return }
         stopWatching()
         guard let token, let database = snapshot?.db else { return }
         watches += 1
-        let watching = Watched(hub: hub, database: database, id: watches)
+        let watching = Watched(hub: hub, database: database, stream: streams, id: watches)
         watched = watching
-        watcher = Task { [weak self] in await self?.watchChanges(watching, from: token) }
+        if streams {
+            watcher = Task { [weak self] in await self?.watchStream(watching) }
+        } else {
+            watcher = Task { [weak self] in await self?.watchChanges(watching, from: token) }
+        }
+    }
+
+    /// The stream, from the cursor that the cache holds at each connect. It ends when the hub no longer offers the
+    /// cursor (a release that went back), and then the next read starts the wait on `/ui/wait` (`follow`).
+    private func watchStream(_ watching: Watched) async {
+        var delay = 1
+        while !Task.isCancelled, watched == watching, followsCursor,
+              let cursor = ((try? cursorStore?.1.cursor()) ?? nil) ?? snapshot?.seq.map({ ClientStateDB.Cursor(db: watching.database, seq: $0) }),
+              cursor.db == watching.database {
+            do {
+                try await client.stream(at: watching.hub, key: key, from: cursor) {
+                    [weak self] bytes in try await self?.takeFrame(bytes, watch: watching)
+                }
+                delay = 1
+            } catch { }
+            guard !Task.isCancelled, watched == watching else { return }
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            delay = min(30, delay * 2)
+        }
+        if !Task.isCancelled, watched == watching { watcher = nil; watched = nil }
+    }
+
+    /// One frame of the stream: it waits for the next read, which applies every waiting frame in its order, and that
+    /// read goes as any change of the hub's does: at most one in two seconds (`woke`).
+    private func takeFrame(_ bytes: Data, watch: Watched) async throws {
+        guard isForeground, watched == watch, !Task.isCancelled else { throw CancellationError() }
+        if streamFrames.count >= Self.framesHeld { streamFrames = [] }
+        streamFrames.append(bytes)
+        woke()
     }
 
     private func stopWatching() {
+        streamFrames = []
         watcher?.cancel(); watcher = nil; watched = nil
         heldWake?.cancel(); heldWake = nil
         cap.reset()
@@ -1823,7 +2116,11 @@ final class MobileStore {
     }
     /// The newest answered items, for the folded cards of the chats (fix round 2, item 103) and the line of a row on
     /// Chats (`ChatsPage.waitingRequest`), with none that a new item replaced (`answered(_:holding:)`).
-    var answeredNeeds: [OwnerNeed] { Self.answered(snapshot, holding: pending?.needID) }
+    /// (each item whose request the Outbox holds, in any lane: R23)
+    var answeredNeeds: [OwnerNeed] {
+        let held = Set(outboxQueue.allRequests.compactMap(\.needID))
+        return (snapshot?.answered_needs ?? []).filter { $0.replaced_by == nil || held.contains($0.id) }
+    }
     /// **No card for a request that a new item replaced** (owner API 1.274, `replaced_by`; FleetCore's `drawn`, as the
     /// Mac's chat draws its requests; the owner, 20 November 2026, of a chat where a folded card said "Replaced by
     /// manager with a new item: …" over the card of the new item with the same title): the hub answers such an item
@@ -2002,8 +2299,8 @@ final class MobileStore {
         guard features.contains(Self.taskControls), let snapshot, let task = need.task, !need.isOpen else { return nil }
         // his Pause (or a talk's Stop) of this task that goes, that did not go, or that the hub refused: it is on its way,
         // or its own line under the card stands for it (`pauseState`)
-        if let pending, case .control(let paused, _)? = pending.command, paused == task, pending.hub == hub,
-           pending.database == snapshot.db {
+        if let taskPending = pending(in: .task(task)), case .control(let paused, _)? = taskPending.command,
+           paused == task, taskPending.hub == hub, taskPending.database == snapshot.db {
             return nil
         }
         guard pauseState(of: task) == nil, case .working(_, let agent?, _) = answeredMark(of: need), !agent.isEmpty,
@@ -2017,7 +2314,7 @@ final class MobileStore {
     static let taskControls = "task_controls"
 
     /// His Pause of `task` can go now.
-    func canPause(_ task: Int) -> Bool { canWrite && features.contains(Self.taskControls) }
+    func canPause(_ task: Int) -> Bool { canWrite(in: .task(task)) && features.contains(Self.taskControls) }
 
     /// **What came of his Pause of a task, when it did not go**: it waits unsent ("Not sent", and its Try again sends
     /// the same request), or the hub refused it (its words; it left the Outbox by itself). nil otherwise.
@@ -2029,11 +2326,12 @@ final class MobileStore {
 
     /// **His Pause of `task` that did not go, as its card's line says it** (the review of 21 November 2026): a Pause
     /// that waits unsent and goes nowhere by itself, and one that the hub refused, which ended by itself with no words.
-    /// **Also a talk's Stop or Pause** (`talkWrite`), which waits in the Outbox as a Pause does, and every later write
-    /// behind it.
+    /// **Also a talk's Stop or Pause** (`talkWrite`), which waits in the Outbox as a Pause does.
     func pauseState(of task: Int) -> PauseState? {
-        if let pending, case .control(let paused, _)? = pending.command, paused == task, pending.hub == hub,
-           pending.database == snapshot?.db, pending.refusal == nil, !sending {
+        let scope = OutboxScope.task(task)
+        if let taskPending = pending(in: scope), case .control(let paused, _)? = taskPending.command,
+           paused == task, taskPending.hub == hub, taskPending.database == snapshot?.db,
+           taskPending.refusal == nil, !isSending(in: scope) {
             return .notSent
         }
         if let refused = pauseRefusals[task], refused.hub == hub, refused.database == snapshot?.db {
@@ -2054,23 +2352,28 @@ final class MobileStore {
     /// saved and sent as every write is, through the Outbox and once: a Pause of it that waits unsent goes again with
     /// its own number (`retry`), never as a second one.
     func pause(task: Int) async {
-        if let pending, case .control(let paused, _)? = pending.command, paused == task, pending.refusal == nil,
-           pending.hub == hub, pending.database == snapshot?.db {
-            return await retry()
+        let scope = OutboxScope.task(task)
+        if let taskPending = pending(in: scope), case .control(let paused, _)? = taskPending.command,
+           paused == task, taskPending.refusal == nil,
+           taskPending.hub == hub, taskPending.database == snapshot?.db {
+            guard answersWrites, !isSending(in: scope), outboxQueue.hasAvailableSlot,
+                  storageError == nil, !keyIsHeldBack else { return }
+            await drainScope(scope)
+            return
         }
-        guard canWrite, let snapshot, features.contains(Self.taskControls), clearRefused() else { return }
+        guard canWrite(in: scope), let snapshot, features.contains(Self.taskControls), clearRefused(in: scope)
+        else { return }
         pauseRefusals[task] = nil
         let request = PendingRequest(hub: hub, database: snapshot.db, client: installation,
                                      command: .control(task: task, action: .pause), text: "")
         do {
-            try outbox.save(request)
-            pending = request
+            try outbox.enqueue(request)
+            outboxQueue.append(request)
         } catch {
-            storageError = String(l10n: "Cannot save this request. Nothing was sent.")
-            storageErrorDetail = error.localizedDescription
+            enqueueFailed(error)
             return
         }
-        await transmit(request)
+        await dispatch(request)
     }
 
     /// **A Pause whose receipt was lost, while the reading has its task's hold**: the hub took it, so the same request
@@ -2080,16 +2383,21 @@ final class MobileStore {
     /// went by itself the next day). **Never without this phone's key**: then it stays for a later read, as his message
     /// under a card does (`replayTakenTalk`).
     private func replayTakenPause() {
-        guard let request = pending, case .control(let task, .pause)? = request.command, request.refusal == nil,
-              request.hub == hub, request.database == snapshot?.db, pauseReplayed != request.requestID,
-              snapshot?.holds.contains(where: { $0.task == task && $0.state != "released" }) == true
-        else { return }
+        guard let request = outboxQueue.stalledRequests.first(where: { candidate in
+            guard case .control(let task, .pause)? = candidate.command, candidate.refusal == nil,
+                  candidate.hub == hub, candidate.database == snapshot?.db, pauseReplayed != candidate.requestID else {
+                return false
+            }
+            return snapshot?.holds.contains(where: { $0.task == task && $0.state != "released" }) == true
+        }) else { return }
         pauseReplayed = request.requestID
         Task { [weak self] in
-            while self?.sending == true { try? await Task.sleep(for: .milliseconds(50)) }
-            guard let self, self.pending?.requestID == request.requestID else { return }
+            while let self, self.isSending(in: request.scope) {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard let self, self.outboxQueue.head(in: request.scope)?.requestID == request.requestID else { return }
             guard !self.keyIsHeldBack else { self.pauseReplayed = nil; return }
-            await self.retry()
+            await self.drainScope(request.scope)
         }
     }
     @ObservationIgnored private var pauseReplayed: UUID?
@@ -2214,10 +2522,15 @@ final class MobileStore {
     /// the hub will change that message itself, so its bubble shows the new words, and no second bubble comes. Only
     /// while it waits for its receipt: a confirmed one is in the chat itself.
     func editsInPlace(_ request: PendingRequest) -> String? {
-        guard features.contains("edit_in_place"), request.needID == nil, pending?.requestID == request.requestID,
+        guard features.contains("edit_in_place"), request.needID == nil,
+              outboxQueue.request(id: request.requestID) != nil,
               let original = request.replacesRequestID, !request.text.isEmpty,
               Self.editsInPlace(original, in: items(for: request.recipient ?? "manager")) else { return nil }
         return original
+    }
+
+    func chatScope(for name: String) -> OutboxScope {
+        .chat(supportsDirectChat ? name : "manager")
     }
 
     /// This hub takes a message to this agent: the route is there and the agent is active.
@@ -2227,17 +2540,18 @@ final class MobileStore {
     /// when nothing was read.
     func chatUnavailableWords(_ name: String) -> String? { snapshot?.chatUnavailableWords(name, features: features) }
 
-    /// A write may go: the hub answered the last read (`answersWrites`), nothing else waits for its receipt, the
-    /// Outbox can be used, and **this phone's key is in hand** (`keyIsHeldBack`). One request at a time, as on the Mac.
-    /// A write with no key is refused for good (`device_key_required`), and the phone then asks to be enrolled again:
-    /// a press that waited went so at its next look after the move to the back locked the key, or at the return before
-    /// Face ID ended (the review of 21 November 2026). It waits for the key now.
-    /// **A request that the hub refused for good holds no write** (the owner, 22 November 2026: "cards on the phone are
-    /// left with Sending... and never complete"): it leaves the Outbox when the next write is saved (`clearRefused`), as
-    /// the Mac's save never waits behind a request in its request line. Every later answer of the phone waited behind
-    /// it, its card said "Sending…" with no end, and only a Discard in Settings moved it.
+    /// Whether a write in `scope` may proceed now without waiting behind unrelated scopes.
+    func canWrite(in scope: OutboxScope) -> Bool {
+        answersWrites && storageError == nil && !keyIsHeldBack &&
+            outboxQueue.canWrite(in: scope, allowRefusedReplacement: true)
+    }
+
+    /// A write may go: the hub answered the last read (`answersWrites`), at least one concurrency slot is open, the
+    /// Outbox can be used, and **this phone's key is in hand** (`keyIsHeldBack`).
+    /// **A request that the hub refused for good holds no write**: it leaves the Outbox when the next write is saved
+    /// (`clearRefused`).
     var canWrite: Bool {
-        answersWrites && !sending && (pending == nil || pending?.refusal != nil) && storageError == nil && !keyIsHeldBack
+        answersWrites && storageError == nil && !keyIsHeldBack && outboxQueue.hasAvailableSlot
     }
 
     /// This item's own request, of this hub and generation, waits in the Outbox and no send carries it, and none will
@@ -2245,11 +2559,12 @@ final class MobileStore {
     /// his Try again moves it. **Not a
     /// refused one**: it holds nothing (`canWrite`), and a new press on its item is a new answer, which takes its place.
     func waitsUnsent(for need: Int) -> Bool {
-        guard let pending, pending.refusal == nil, !onItsWay(pending) else { return false }
+        guard let itemPending = pending(in: .need(need)),
+              itemPending.refusal == nil, !onItsWay(itemPending) else { return false }
         // his message under the card is its own request too (Needs clarification): a press behind it waited with no
         // end, and the card said "Sending…" in place of its "Not sent"
-        return (pending.needID == need || pending.talkNeed == need) && pending.hub == hub
-            && pending.database == snapshot?.db
+        return (itemPending.needID == need || itemPending.talkNeed == need) && itemPending.hub == hub
+            && itemPending.database == snapshot?.db
     }
 
     /// **His words about a key request that wait in the Outbox**, of this hub and generation, with no refusal: the
@@ -2258,9 +2573,10 @@ final class MobileStore {
     /// the one place that has them, and a field that showed the link alone let him write other words that never went.
     /// **His message under any other card waits there the same way** (`talk(needID:words:)`), while it goes too.
     func clarifyKept(for need: Int) -> String? {
-        guard let pending, (pending.clarifies && pending.needID == need) || pending.talkNeed == need,
-              pending.refusal == nil, pending.hub == hub, pending.database == snapshot?.db else { return nil }
-        return pending.text
+        guard let itemPending = pending(in: .need(need)),
+              (itemPending.clarifies && itemPending.needID == need) || itemPending.talkNeed == need,
+              itemPending.refusal == nil, itemPending.hub == hub, itemPending.database == snapshot?.db else { return nil }
+        return itemPending.text
     }
 
     // MARK: A send that got no answer goes again by itself (F10, C1)
@@ -2274,48 +2590,67 @@ final class MobileStore {
     /// under a card wait for his Try again, as before. Never without this phone's key, never an answer whose item the
     /// reading no longer lists as open (the next read confirms or clears it, `confirmAnswer`). Meanwhile its card has
     /// the ring (`onItsWay`). After that, as before: "Not sent" with Try again, which only his press moves.
-    struct Resend: Equatable {
-        let request: UUID
-        /// The sends that may still go by itself.
-        let left: Int
-    }
-    private(set) var resend: Resend?
+    /// **Each answer keeps its own count** (R23): two answers that got no answer each go again by themselves, and a send
+    /// of another request, in any lane, never ends this one's count. By request: the sends that may still go by itself.
+    private(set) var resendsLeft: [UUID: Int] = [:]
     /// How many more times a send that got no answer goes by itself: two (his yes). A check sets it.
     @ObservationIgnored var resends = 2
     /// The app is in front (`setForeground`): also in the app that hosts the unit tests, which reads no hub for it.
     @ObservationIgnored private var inFront = true
-    @ObservationIgnored private var resendWaits: Task<Void, Never>?
+    @ObservationIgnored private var resendWaits: [UUID: Task<Void, Never>] = [:]
 
-    /// **The request in the Outbox is on its way**: a send carries it, or it goes again by itself after the next read
-    /// that worked (`resend`). Its card says so, and not "Not sent".
-    func onItsWay(_ request: PendingRequest) -> Bool { sending || resend?.request == request.requestID }
+    /// **The request in the Outbox is on its way**: a send of its lane carries it, or it goes again by itself after the
+    /// next read that worked (`resendsLeft`). Its card says so, and not "Not sent".
+    func onItsWay(_ request: PendingRequest) -> Bool {
+        isSending(in: request.scope) || resendsLeft[request.requestID] != nil
+    }
 
     /// The request is an answer to a request of Needs you, the one kind that goes again by itself.
     nonisolated static func goesAgain(_ request: PendingRequest) -> Bool {
         request.needID != nil && request.command == nil && !request.clarifies
     }
 
-    /// The send that got no answer goes again, after the read that worked and after the send that is on its way. A
-    /// read that does not run (this phone's key is not in hand) or that fails leaves it for the next one.
+    /// A leave of the front ends every send that would go again by itself: a wait that runs finds no count, and sends
+    /// nothing.
+    private func forgetResends() {
+        resendsLeft = [:]
+    }
+
+    /// Each send that got no answer goes again, after the read that worked and after the send of its lane that is on its
+    /// way. A read that does not run (this phone's key is not in hand) or that fails leaves it for the next one.
     private func resendUnanswered() {
-        guard let due = resend, resendWaits == nil, pending?.requestID == due.request else { return }
-        resendWaits = Task { [weak self] in
-            while self?.sending == true { try? await Task.sleep(for: .milliseconds(50)) }
-            guard let self else { return }
-            self.resendWaits = nil
-            guard self.inFront, self.resend == due, let request = self.pending, request.requestID == due.request,
-                  request.refusal == nil, Self.goesAgain(request), self.canRetry,
-                  request.needID.map({ item in self.openNeeds.contains { $0.id == item } }) ?? true
-            else { return }
-            await self.transmit(request, again: true)
+        for id in Array(resendsLeft.keys) where resendWaits[id] == nil {
+            guard let target = outboxQueue.request(id: id) else { resendsLeft[id] = nil; continue }
+            let scope = target.scope
+            resendWaits[id] = Task { [weak self] in
+                while let self, self.isSending(in: scope) || !self.outboxQueue.hasAvailableSlot {
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                guard let self else { return }
+                self.resendWaits[id] = nil
+                guard self.inFront, self.resendsLeft[id] != nil,
+                      let request = self.outboxQueue.head(in: scope), request.requestID == id,
+                      request.refusal == nil, Self.goesAgain(request),
+                      self.answersWrites, self.storageError == nil, !self.keyIsHeldBack,
+                      request.hub == self.hub, request.database == self.snapshot?.db,
+                      request.needID.map({ item in self.openNeeds.contains { $0.id == item } }) ?? true,
+                      let claim = self.outboxQueue.beginSending(scope)
+                else { return }
+                await self.drain(scope, claim: claim, again: true)
+            }
         }
     }
 
     /// The waiting request may be sent again, with its own number. A refused one may not: its refusal is definitive.
-    var canRetry: Bool {
-        guard let pending else { return false }
-        return answersWrites && !sending && storageError == nil && pending.refusal == nil && !keyIsHeldBack &&
-            pending.hub == hub && pending.database == snapshot?.db
+    var canRetry: Bool { pending.map { canRetry($0) } ?? false }
+
+    /// **This request may be sent again now**, with its own number, and its lane after it: the head of a lane that no
+    /// send holds, of this hub and generation, with no refusal (R23: each row's Try again is its own request's).
+    func canRetry(_ request: PendingRequest) -> Bool {
+        answersWrites && !isSending(in: request.scope) && outboxQueue.hasAvailableSlot &&
+            outboxQueue.head(in: request.scope)?.requestID == request.requestID &&
+            storageError == nil && request.refusal == nil && !keyIsHeldBack &&
+            request.hub == hub && request.database == snapshot?.db
     }
 
     // MARK: The drafts
@@ -2364,12 +2699,16 @@ final class MobileStore {
     /// It refuses words over the hub's most.
     @discardableResult func clarify(needID: Int, words: String) async -> NeedKeyHold? {
         if KeyInText.contains(words) { return keyHold(needID, .message, words) }
-        guard let need = snapshot?.needs.first(where: { $0.id == needID }), need.asksForSecret, supportsClarify,
-              NeedSecret.length(words.trimmingCharacters(in: .whitespacesAndNewlines)) <= NeedSecret.clarifyMost,
-              let request = save(words, needID: needID, recipient: need.by, clarifies: true)
-        else { return nil }
-        await transmit(request)
+        guard let request = clarify(needID: needID, words: words, savingOnly: true) else { return nil }
+        await dispatch(request)
         return nil
+    }
+
+    private func clarify(needID: Int, words: String, savingOnly: Bool) -> PendingRequest? {
+        guard savingOnly, let need = snapshot?.needs.first(where: { $0.id == needID }), need.asksForSecret, supportsClarify,
+              NeedSecret.length(words.trimmingCharacters(in: .whitespacesAndNewlines)) <= NeedSecret.clarifyMost
+        else { return nil }
+        return save(words, needID: needID, recipient: need.by, clarifies: true)
     }
 
     // MARK: His message under a card (Needs clarification on every card)
@@ -2404,18 +2743,22 @@ final class MobileStore {
     /// the app, which forgets that number, only his Try again sends it. The read that a failed send makes at its end
     /// is the first to see it, so the request goes once that send has ended.
     private func replayTakenTalk() {
-        guard let request = pending, let needID = request.talkNeed, request.refusal == nil,
-              request.hub == hub, request.database == snapshot?.db, talkReplayed != request.requestID,
-              let before = talkLinesAtSend[request.requestID], ownLines(request.text, under: needID) > before
-        else { return }
+        guard let request = outboxQueue.stalledRequests.first(where: { candidate in
+            guard let needID = candidate.talkNeed, candidate.refusal == nil,
+                  candidate.hub == hub, candidate.database == snapshot?.db, talkReplayed != candidate.requestID,
+                  let before = talkLinesAtSend[candidate.requestID] else { return false }
+            return ownLines(candidate.text, under: needID) > before
+        }) else { return }
         talkReplayed = request.requestID
         Task { [weak self] in
-            while self?.sending == true { try? await Task.sleep(for: .milliseconds(50)) }
-            guard let self, self.pending?.requestID == request.requestID else { return }
+            while let self, self.isSending(in: request.scope) {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard let self, self.outboxQueue.head(in: request.scope)?.requestID == request.requestID else { return }
             // never without this phone's key, which the move to the back locks (review B, round 2): the hub would
             // refuse the phone itself, for good; a read after the key comes back sends it
             guard !self.keyIsHeldBack else { self.talkReplayed = nil; return }
-            await self.retry()
+            await self.drainScope(request.scope)
         }
     }
 
@@ -2444,23 +2787,23 @@ final class MobileStore {
     @discardableResult func talk(needID: Int, words: String, keeping kept: NeedKeyHold? = nil) async -> NeedKeyHold? {
         let text = words.trimmingCharacters(in: .whitespacesAndNewlines)
         if let waits = Self.waits(keyHold(needID, .message, words), kept: kept) { return waits }
-        guard canWrite, let snapshot, answersTaken[needID] == nil,
+        let scope = OutboxScope.need(needID)
+        guard canWrite(in: scope), let snapshot, answersTaken[needID] == nil,
               let need = snapshot.needs.first(where: { $0.id == needID }), need.clarifies(features: Array(features)),
-              !text.isEmpty, NeedSecret.length(text) <= NeedTalk.most, clearRefused()
+              !text.isEmpty, NeedSecret.length(text) <= NeedTalk.most, clearRefused(in: scope)
         else { return kept }
         let request = PendingRequest(hub: hub, database: snapshot.db, client: installation,
                                      command: .needTalk(need: needID), text: text)
         // (of the talk that the card shows: a reading behind the last receipt has fewer of them; review A, round 3)
-        talkLinesAtSend = [request.requestID: talk(of: need).filter { $0.fromOwner && $0.text == text }.count]
+        talkLinesAtSend[request.requestID] = talk(of: need).filter { $0.fromOwner && $0.text == text }.count
         do {
-            try outbox.save(request)
-            pending = request
+            try outbox.enqueue(request)
+            outboxQueue.append(request)
         } catch {
-            storageError = String(l10n: "Cannot save this request. Nothing was sent.")
-            storageErrorDetail = error.localizedDescription
+            enqueueFailed(error)
             return nil
         }
-        await transmit(request)
+        await dispatch(request)
         return nil
     }
 
@@ -2529,14 +2872,17 @@ final class MobileStore {
         guard snapshot != nil else { return nil }
         // (the sample's files are its voice notes' sounds, in this phone's memory under numbers of their own, with no
         // hub time (`stageInSample`): none went up, so none goes up again, and the sample refuses the message as it is)
-        guard !sample else { return readyFiles(for: composer) }
+        // (a file that a request of the Outbox carries is on its way with it: `filesOnTheirWay`)
+        let away = filesOnTheirWay(in: composer)
+        guard !sample else { return readyFiles(for: composer).filter { !away.contains($0) } }
         let place = composersPlace, started = hub, files = Set(stagedFiles(for: composer).map(\.requestID))
         func unchanged() -> Bool {
             composersPlace == place && hub == started
                 && files.isSubset(of: Set(stagedFiles(for: composer).map(\.requestID)))
         }
         let now = hubNow
-        for file in stagedFiles(for: composer) where file.isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor {
+        for file in stagedFiles(for: composer) where file.isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor
+            && !away.contains(file.attachmentID ?? -1) {
             change(file, in: composer) { $0.attachmentID = nil; $0.hubCreated = nil; $0.uploadID = UUID() }
             if let again = stagedFiles(for: composer).first(where: { $0.requestID == file.requestID }) {
                 await upload(again, for: composer)
@@ -2544,7 +2890,17 @@ final class MobileStore {
             guard unchanged() else { return nil }
         }
         guard unchanged(), !filesAreWaiting(for: composer) else { return nil }
-        return readyFiles(for: composer)
+        return readyFiles(for: composer).filter { !away.contains($0) }
+    }
+
+    /// **The files of a composer that a request of the Outbox carries** (R23): they are on their way with it, so a later
+    /// message of the same chat never carries them a second time, and they leave the composer with that request's
+    /// receipt (`finish`).
+    func filesOnTheirWay(in composer: String) -> Set<Int> {
+        Set(outboxQueue.allRequests.filter { request in
+            request.command == nil
+                && (request.needID.map(Self.stageKey(need:)) ?? Self.stageKey(agent: request.recipient ?? "manager")) == composer
+        }.flatMap(\.attachments))
     }
 
     /// For a check: the reading came `seconds` earlier, as on a phone whose hub answered 304 for that long.
@@ -2669,7 +3025,7 @@ final class MobileStore {
     /// until Leave with no bound.
     private func dropLooseSampleSounds() {
         guard !sampleSounds.isEmpty else { return }
-        let held = Set(staged.values.joined().compactMap(\.attachmentID) + (pending?.attachments ?? []))
+        let held = Set(staged.values.joined().compactMap(\.attachmentID) + outboxQueue.allRequests.flatMap(\.attachments))
         for id in Array(sampleSounds.keys) where !held.contains(id) {
             sampleSounds[id] = nil
             fileData[id] = nil
@@ -2982,7 +3338,7 @@ final class MobileStore {
         if let kept, kept != hold { return looksLikeKey ? hold : nil }
         if kept == nil, looksLikeKey { return hold }
         guard let request = saving() else { return kept }
-        await transmit(request)
+        await dispatch(request)
         return nil
     }
 
@@ -3067,7 +3423,7 @@ final class MobileStore {
     func press(needID: Int, words: String) {
         // behind this item's own answer that waits unsent a press changes nothing, as a press on an option does: only
         // his Try again moves that answer, and the words in the field are his to send with it
-        guard canWrite || !waitsUnsent(for: needID) else {
+        guard canWrite(in: .need(needID)) || !waitsUnsent(for: needID) else {
             waitingPresses[needID] = nil
             return
         }
@@ -3081,7 +3437,7 @@ final class MobileStore {
     }
 
     private func press(needID: Int, _ press: WaitingPress) {
-        guard canWrite else {
+        guard canWrite(in: .need(needID)) else {
             guard !waitsUnsent(for: needID) else {
                 // the newest press wins: an older press of this item that still waits goes with it
                 waitingPresses[needID] = nil
@@ -3094,10 +3450,8 @@ final class MobileStore {
         Task { await send(needID: needID, press) }
     }
 
-    /// **The press waits until the store can write, and goes then** (`canWrite`: the hub answered, nothing else is on
-    /// its way, and this phone's key is in hand), while its item is open on the hub and generation of the press and it
-    /// still means what he pressed. Presses that wait go one after the other: each one's request is in the Outbox in
-    /// the turn that its wait ends, before the next one looks.
+    /// **The press waits until the store can write in its scope, and goes then**, while its item is open on the hub and
+    /// generation of the press and it still means what he pressed.
     private func wait(needID: Int, _ press: WaitingPress) {
         waitingPresses[needID] = press
         waitingDrafts[needID] = nil
@@ -3110,7 +3464,7 @@ final class MobileStore {
                       store.openNeeds.contains(where: { $0.id == needID }), let press = store.waitingPresses[needID],
                       store.stillMeant(press, for: needID)
                 else { break }
-                if store.canWrite {
+                if store.canWrite(in: .need(needID)) {
                     store.waitingPresses[needID] = nil
                     store.waitingDrafts[needID] = nil
                     store.pressWaits[needID] = nil
@@ -3315,10 +3669,10 @@ final class MobileStore {
             let composer = Self.stageKey(need: needID)
             guard await freshFiles(for: composer) != nil else { return }
             // another write began while a file went up again: the press waits for it, with the files of now (`wait`)
-            guard canWrite else { return wait(needID: needID, .words(words, files: readyFiles(for: composer))) }
+            guard canWrite(in: .need(needID)) else { return wait(needID: needID, .words(words, files: readyFiles(for: composer))) }
         }
         guard let request = saved(needID: needID, press) else { return }
-        await transmit(request)
+        await dispatch(request)
     }
 
     /// **The request of a press, saved in the Outbox and not sent yet** (`save`), or nil where nothing can go: an
@@ -3394,7 +3748,7 @@ final class MobileStore {
         guard let request = save(value, needID: needID, recipient: recipient, replaces: replaces, files: files,
                                  choice: choice, choices: choices, approval: approval, clarifies: clarifies)
         else { return }
-        await transmit(request)
+        await dispatch(request)
     }
 
     /// **The request, saved in the Outbox, before any send** (`write`): its number and its words are on the phone
@@ -3402,14 +3756,24 @@ final class MobileStore {
     private func save(_ value: String, needID: Int? = nil, recipient: String, replaces: String? = nil,
                       files: [Int] = [], choice: Int? = nil, choices: [Int]? = nil,
                       approval: (statement: String, signature: String)? = nil, clarifies: Bool = false) -> PendingRequest? {
-        guard canWrite, let snapshot else { return nil }
+        let scope: OutboxScope = needID.map(OutboxScope.need) ?? chatScope(for: recipient)
+        guard canWrite(in: scope), let snapshot else { return nil }
         guard needID != nil || canChat(with: recipient) else { return nil }
         guard files.isEmpty || supportsAttachments else { return nil }
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         // A message carries text, or files, or both. Without a file it must carry text, as the hub asks.
         guard !text.isEmpty || !files.isEmpty, text.count <= Self.textLimit else { return nil }
-        if let needID, !openNeeds.contains(where: { $0.id == needID }) { return nil }
-        guard clearRefused() else { return nil }
+        if let needID {
+            if !clarifies, outboxQueue.hasPendingAnswer(for: needID) { return nil }
+            if !openNeeds.contains(where: { $0.id == needID }) { return nil }
+        }
+        // **A file that another request of the Outbox took since its caller read the files goes with that request only**
+        // (R23's readers of round 4): `freshFiles` read them before an upload that it waited for. A message left with
+        // no words and no file sends nothing.
+        let away = filesOnTheirWay(in: needID.map(Self.stageKey(need:)) ?? Self.stageKey(agent: recipient))
+        let files = files.filter { !away.contains($0) }
+        guard !text.isEmpty || !files.isEmpty else { return nil }
+        guard clearRefused(in: scope) else { return nil }
         let request = PendingRequest(hub: hub, database: snapshot.db, client: installation, needID: needID,
                                      choice: choice, choices: choices,
                                      recipient: needID == nil && supportsDirectChat ? recipient : nil,
@@ -3423,11 +3787,10 @@ final class MobileStore {
         }
         if let needID { answersTaken[needID] = nil; takenAtRead[needID] = nil }
         do {
-            try outbox.save(request)
-            pending = request
+            try outbox.enqueue(request)
+            outboxQueue.append(request)
         } catch {
-            storageError = String(l10n: "Cannot save this request. Nothing was sent.")
-            storageErrorDetail = error.localizedDescription
+            enqueueFailed(error)
             return nil
         }
         // The bubble is the message now: its words leave the field in the frame the bubble comes in. They stood in
@@ -3452,23 +3815,48 @@ final class MobileStore {
     /// Sends the waiting request again, with its own number. The hub answers the first event once more: one message,
     /// not two.
     func retry() async {
-        guard canRetry, let pending else { return }
-        await transmit(pending)
+        guard let pending else { return }
+        await retry(pending)
+    }
+
+    /// **The Try again of one row** (R23): that row's own request goes again, with its own number, and its lane after it;
+    /// a request of another lane that waits meanwhile changes nothing of it.
+    func retry(_ request: PendingRequest) async {
+        guard canRetry(request), let claim = outboxQueue.beginSending(request.scope) else { return }
+        await drain(request.scope, claim: claim)
     }
 
     /// Takes a refused request off the phone. Only a refusal that the hub called definitive leaves this way; nothing
     /// that may have arrived is dropped.
     func discardRefused() {
-        guard !sending, let pending, pending.refusal != nil else { return }
-        clear(refused: pending)
+        guard let target = pending else { return }
+        discard(target)
+    }
+
+    /// **The Discard of one row**: that row's own refused request, while nothing of its lane is on its way (R23).
+    func discard(_ request: PendingRequest) {
+        guard let target = outboxQueue.request(id: request.requestID), !isSending(in: target.scope),
+              target.refusal != nil else { return }
+        clear(refused: target)
+    }
+
+    /// **The Outbox could not keep a new request**: a full Outbox (`OutboxError.queueFull`) refuses that request alone,
+    /// and the requests that wait go on as they were (R23); any other fault blocks sending (`storageError`).
+    private func enqueueFailed(_ error: Error) {
+        if case OutboxError.queueFull = error {
+            sendError = error.localizedDescription
+            return
+        }
+        storageError = String(l10n: "Cannot save this request. Nothing was sent.")
+        storageErrorDetail = error.localizedDescription
     }
 
     /// The steps of a Discard: the refused request leaves the Outbox, and a message's words go back to their field.
     private func clear(refused request: PendingRequest) {
         do {
             try outbox.clear(matching: request.requestID)
-            pending = nil
-            sendError = nil
+            outboxQueue.remove(matching: request.requestID)
+            if outboxQueue.stalledRequests.isEmpty { sendError = nil }
             giveBack(request)
         } catch {
             storageError = String(l10n: "Cannot clear the refused request. Sending is blocked.")
@@ -3477,14 +3865,60 @@ final class MobileStore {
         dropLooseSampleSounds()
     }
 
-    /// **A refused request leaves before the next write is saved** (`canWrite`): by the steps of his Discard, so a
-    /// message's words go back to its field when the field holds none. Each door that saves a request asks it first
-    /// (`save`, `pause(task:)`, `talk(needID:words:)`), because the Outbox keeps one request and refuses a second while
-    /// one is in its file. False when the Outbox could not clear it: then nothing is saved, and the line says why.
-    private func clearRefused() -> Bool {
-        guard let pending, pending.refusal != nil else { return true }
-        discardRefused()
-        return self.pending == nil
+    /// **A refused request leaves before the next write of its own lane is saved** (`canWrite(in:)`): by the steps of
+    /// his Discard, so a message's words go back to its field when the field holds none. Each door that saves a request
+    /// asks it first (`save`, `pause(task:)`, `talk(needID:words:)`, `talkWrite`). **Only the refusals of that lane**
+    /// (R23): a message to Atlas leaves a refusal in Nova's chat as it is, for her own next message or his Discard.
+    /// False when the Outbox could not clear it: then nothing is saved, and the line says why.
+    private func clearRefused(in scope: OutboxScope) -> Bool {
+        // The last read of a finished send owns no claim. A new press can replace its refusal now.
+        guard !outboxQueue.isSending(in: scope) else { return !outboxQueue.requests(in: scope).contains { $0.refusal != nil } }
+        for item in outboxQueue.requests(in: scope) where item.refusal != nil {
+            clear(refused: item)
+            if storageError != nil { return false }
+        }
+        return !outboxQueue.requests(in: scope).contains { $0.refusal != nil }
+    }
+
+    /// **The requests that `leave` names leave the Outbox, from every lane**, in one write; their callers hear that they
+    /// were not sent. An Outbox that cannot clear them keeps them, as before, and the next read tries again.
+    private func dropRequests(where leave: (PendingRequest) -> Bool) {
+        let gone = outboxQueue.allRequests.filter(leave)
+        guard !gone.isEmpty, (try? outbox.clear(matching: Set(gone.map(\.requestID)))) != nil else { return }
+        for request in gone {
+            outboxQueue.remove(matching: request.requestID)
+            resendsLeft[request.requestID] = nil
+        }
+        if outboxQueue.stalledRequests.isEmpty { sendError = nil }
+    }
+
+    /// **A request of another hub or generation leaves, from every lane** (F10, A2; R23): every one that no send of a
+    /// lane carries now. Not in the sample fleet, whose reading is no hub's.
+    private func dropOtherFleets(database: String) {
+        guard !sample else { return }
+        let carried = outboxQueue.inFlightRequestIDs
+        dropRequests { ($0.hub != hub || $0.database != database) && !carried.contains($0.requestID) }
+    }
+
+    /// **A refusal of registered login text leaves no copy of words that could come back** (R23): the field's words that
+    /// an Undo of a press would give back (`HeldAnswer.draft`, `waitingDrafts`), and the presses of words that wait,
+    /// with or without Undo. A press of an option or of ticked options carries no words of his, and still goes.
+    private func forgetHeldWords() {
+        waitingDrafts = [:]
+        for (need, held) in heldAnswers {
+            if case .words = held.press {
+                holdWaits.removeValue(forKey: need)?.cancel()
+                heldAnswers[need] = nil
+            } else if held.draft != nil {
+                heldAnswers[need] = HeldAnswer(hub: held.hub, database: held.database, press: held.press, draft: nil,
+                                               mark: held.mark)
+            }
+        }
+        for (need, press) in waitingPresses {
+            guard case .words = press else { continue }
+            waitingPresses[need] = nil
+            pressWaits.removeValue(forKey: need)?.cancel()
+        }
     }
 
     /// A message that never went gives its words back to the field they came from, unless the owner has written
@@ -3521,28 +3955,143 @@ final class MobileStore {
         }
     }
 
-    /// `again`: the send goes again by itself (`resendUnanswered`), and keeps the count of what is left.
-    private func transmit(_ request: PendingRequest, again: Bool = false) async {
-        sending = true
-        sendError = nil
-        defer { sending = false }
-        // the sends that may still go by itself after this one, if it gets no answer: a send of his starts at two
-        let left = again ? max(0, (resend?.left ?? 1) - 1) : resends
-        resend = nil
+    /// **The one way a saved request goes** (R23), in the turn that saved it: its lane's claim taken when no send holds
+    /// the lane, else the send that holds it carries it in its order; **with every slot taken, the lane waits in line
+    /// for one** (`OutboxQueue.beginSendingOrWait`, R23's first reader of round 5), and the next send that gives its slot
+    /// up gives it there, ahead of that send's next request; and its caller waits until its own request has its outcome.
+    /// True only on its own receipt or a read that holds it (`finish`); a request that left without one (refused, left
+    /// behind a refusal of login text, gone with its hub or generation) or that waits was not sent.
+    @discardableResult
+    private func dispatch(_ request: PendingRequest) async -> Bool {
+        let scope = request.scope, id = request.requestID
+        awaited.insert(id)
+        if let claim = outboxQueue.beginSendingOrWait(scope) {
+            await drain(scope, claim: claim)
+        } else {
+            await waitUntilSettled(id, in: scope)
+        }
+        awaited.remove(id)
+        return confirmedIDs.remove(id) != nil
+    }
+
+    private func waitUntilSettled(_ id: UUID, in scope: OutboxScope) async {
+        guard outboxQueue.isSending(in: scope), outboxQueue.request(id: id) != nil else { return }
+        await withCheckedContinuation { continuation in
+            var map = scopeWaiters[scope] ?? [:]
+            map[id] = continuation
+            scopeWaiters[scope] = map
+        }
+    }
+
+    private func wakeSettledWaiters(in scope: OutboxScope) {
+        guard var map = scopeWaiters[scope], !map.isEmpty else { return }
+        var finished: [CheckedContinuation<Void, Never>] = []
+        for (id, continuation) in Array(map) where outboxQueue.request(id: id) == nil {
+            map.removeValue(forKey: id)
+            finished.append(continuation)
+        }
+        scopeWaiters[scope] = map.isEmpty ? nil : map
+        for continuation in finished { continuation.resume() }
+    }
+
+    private func wakeAllWaiters(in scope: OutboxScope) {
+        guard let map = scopeWaiters.removeValue(forKey: scope) else { return }
+        for continuation in map.values { continuation.resume() }
+    }
+
+    /// Every caller that waits in a lane, when the lanes' claims end with their hub or generation (`forgetGeneration`).
+    private func wakeEveryWaiter() {
+        let all = scopeWaiters
+        scopeWaiters = [:]
+        for map in all.values { for continuation in map.values { continuation.resume() } }
+    }
+
+    /// Sends a lane that no send holds (a Pause or a message under a card that a read found taken), or puts it in line
+    /// for a slot while every slot is taken (`OutboxQueue.beginSendingOrWait`): a wait for a free slot outside the line
+    /// never ends while four lanes stay busy.
+    private func drainScope(_ scope: OutboxScope) async {
+        guard let claim = outboxQueue.beginSendingOrWait(scope) else { return }
+        await drain(scope, claim: claim)
+    }
+
+    /// **The send of one lane, under its own claim** (`OutboxQueue.beginSending`; R23): its requests go one after the
+    /// other, each only while this send still holds the lane and **only to the hub and generation that the phone reads
+    /// now, with this phone's key in hand** (a request of another one never goes, and no key goes to a hub that it is
+    /// not for); it stops at the first that gets no receipt or is refused. It gives its claim back once, before the read
+    /// that it makes as it ends, and wakes only the callers of its own lane then: a send that began after it holds a
+    /// claim of its own, which this one never ends.
+    ///
+    /// **After each request that went it gives its slot up to a lane that waits for one** (`OutboxQueue.yieldSlot`):
+    /// its next request goes behind that lane, and its callers keep waiting for it. **A lock that stops it before its
+    /// next request** leaves that request in line, and the unlock sends it (`unlock`).
+    private func drain(_ scope: OutboxScope, claim: UUID, again: Bool = false) async {
+        var useAgain = again
+        var pausedTasks: [Int] = []
+        var stopped = false, yielded = false
+        while outboxQueue.owns(scope, claim: claim), storageError == nil, !keyIsHeldBack,
+              let head = outboxQueue.head(in: scope), head.refusal == nil,
+              head.hub == hub, head.database == snapshot?.db {
+            if case .control(let task, _)? = head.command { pausedTasks.append(task) }
+            outboxQueue.willTransmit(head.requestID)
+            let advanced = await transmitHead(head, claim: claim, again: useAgain)
+            useAgain = false
+            if outboxQueue.owns(scope, claim: claim) { wakeSettledWaiters(in: scope) }
+            if !advanced { stopped = true; break }
+            let hub = hub, database = snapshot?.db
+            yielded = outboxQueue.yieldSlot(scope, claim: claim) { $0.hub == hub && $0.database == database }
+            if yielded { break }
+        }
+        if !stopped, !yielded, keyIsHeldBack, outboxQueue.owns(scope, claim: claim) {
+            outboxQueue.markSuccessorReady(in: scope)
+        }
+        if yielded {
+            drainAllReadyLanes()
+        } else if outboxQueue.endSending(scope, claim: claim) {
+            wakeAllWaiters(in: scope)
+            drainAllReadyLanes()
+        }
+        // (the read after a receipt decides whether the item folds: `decideTaken`; the lane counts as on its way for it,
+        // `isSending(in:)`)
+        endingReads[scope, default: 0] += 1
+        await refresh()
+        if let count = endingReads[scope] { endingReads[scope] = count > 1 ? count - 1 : nil }
+        // the read after a Pause's receipt has its hold, or the next one has
+        for task in pausedTasks { pausesTaken.remove(task) }
+    }
+
+    /// `again`: the send goes again by itself (`resendUnanswered`), and keeps the count of what is left. **An answer
+    /// that comes after its send lost the lane** (its hub or generation changed meanwhile, `forgetGeneration`) changes
+    /// nothing: no draft, file or card of the new one.
+    private func transmitHead(_ request: PendingRequest, claim: UUID, again: Bool = false) async -> Bool {
+        let scope = request.scope
+        // this phone's key for the hub and generation that it reads now, taken in the turn that checked them (`drain`)
+        guard request.hub == hub, request.database == snapshot?.db else { return false }
+        let key = self.key
+        if outboxQueue.stalledRequests.isEmpty { sendError = nil }
+        // the sends that may still go by itself after this one, if it gets no answer: a send of his starts at two; only
+        // this request's own count ends here
+        let left = again ? max(0, (resendsLeft[request.requestID] ?? 1) - 1) : resends
+        resendsLeft[request.requestID] = nil
         do {
             if request.command != nil {
                 // his message under a card: a command, whose receipt carries the card's talk
                 let receipt = try await client.command(request, key: key)
+                guard outboxQueue.owns(scope, claim: claim) else { return false }
                 try finish(request, talk: receipt.talk)
             } else {
                 let receipt = try await client.send(request, key: key, spoken: VoiceMarks.flag(of: request),
                                                     talk: VoiceMarks.talks(request.requestID))
+                guard outboxQueue.owns(scope, claim: claim) else { return false }
                 try finish(request, editedInPlace: receipt.edited == true
                     ? receipt.message_request_id ?? request.replacesRequestID : nil)
             }
+            return true
         } catch {
+            guard outboxQueue.owns(scope, claim: claim) else { return false }
             // A read in between may have found the hub's own event for this request already.
-            guard pending?.requestID == request.requestID else { return }
+            guard outboxQueue.head(in: scope)?.requestID == request.requestID else {
+                return outboxQueue.request(id: request.requestID) == nil
+            }
             if case MobileError.refusal(let refusal, _) = error, refusal.status == 422 {
                 // The hub does not say which words are a login. Every draft of this phone goes, with the request.
                 secretRefusals += 1
@@ -3552,8 +4101,25 @@ final class MobileStore {
                 UserDefaults.standard.set(drafts, forKey: "agentDrafts")
                 UserDefaults.standard.set(answers, forKey: "answerDrafts")
                 cancelCorrection()
-                do { pending = try outbox.rejectSecret(matching: request.requestID, drafts: .standard) }
-                catch { storageError = String(l10n: "Cannot remove the refused text from this phone. Sending is blocked.") }
+                // and every copy that could bring words back: the field's words that an Undo of a press gives back, and
+                // the presses of words that wait (R23)
+                forgetHeldWords()
+                // The refused request stays with no words; the requests behind it in its lane, which never went, leave
+                // unsent, and their callers hear so (`dispatch`); the other lanes stay as they are. The phone keeps what
+                // was written, never a new read of a file that may still hold the words.
+                do {
+                    let refused = try outbox.rejectSecret(matching: request.requestID, drafts: .standard)
+                    outboxQueue.sync(with: refused.remaining)
+                    for gone in refused.dropped { resendsLeft[gone.requestID] = nil }
+                    if !refused.persisted {
+                        storageError = String(l10n: "Cannot remove the refused text from this phone. Sending is blocked.")
+                    }
+                } catch {
+                    if let refused = Outbox.scrubbing(outboxQueue.allRequests, rejecting: request.requestID) {
+                        outboxQueue.sync(with: refused.remaining)
+                    }
+                    storageError = String(l10n: "Cannot remove the refused text from this phone. Sending is blocked.")
+                }
                 sendError = String(l10n: "The hub refused registered login text. The text and the drafts are gone from this phone.")
             } else if let error = error as? MobileError, error.isDefinitive, case .control? = request.command {
                 // **A refused Pause ends by itself** (the review of 21 November 2026): the hub changed nothing (a task
@@ -3562,7 +4128,7 @@ final class MobileStore {
                 // the phone waited behind it
                 do {
                     try outbox.clear(matching: request.requestID)
-                    pending = nil
+                    outboxQueue.remove(matching: request.requestID)
                 } catch {
                     storageError = String(l10n: "Cannot clear the refused request. Sending is blocked.")
                     storageErrorDetail = error.localizedDescription
@@ -3575,12 +4141,13 @@ final class MobileStore {
                     pauseRefusals[task] = PauseRefusal(hub: request.hub, database: request.database,
                                                        words: refused.notSentLine ?? error.notSentWords)
                 }
+                return outboxQueue.request(id: request.requestID) == nil && storageError == nil
             } else if let error = error as? MobileError, error.isDefinitive {
                 var refused = request
                 // What the hub refused is kept as its fields, and the words are made when the owner reads them, in the
                 // language of that day (`PendingRequest.notSentLine`).
                 refused.refuse(because: error)
-                do { try outbox.save(refused); pending = refused }
+                do { try outbox.save(refused); outboxQueue.update(refused) }
                 catch { storageError = String(l10n: "Cannot save the refusal. The request is kept as it was.") }
                 sendError = error.notSentWords
                 authProblem = error.auth
@@ -3590,13 +4157,10 @@ final class MobileStore {
                 sendError = String(l10n: "Your hub did not confirm it. Sending it again does not send it twice.")
                 // ... and, while the app stays in front, an answer goes again by itself after the next read that
                 // worked, at most two more times (F10, C1)
-                if Self.goesAgain(request), inFront, left > 0 { resend = Resend(request: request.requestID, left: left) }
+                if Self.goesAgain(request), inFront, left > 0 { resendsLeft[request.requestID] = left }
             }
+            return false
         }
-        // (the read after a receipt decides whether the item folds: `decideTaken`)
-        await refresh()
-        // the read after a Pause's receipt has its hold, or the next one has
-        if case .control(let task, _)? = request.command { pausesTaken.remove(task) }
     }
 
     /// **The answer that the hub took stays taken until a read that began after its receipt worked** (the owner, 22
@@ -3623,12 +4187,15 @@ final class MobileStore {
     private func finish(_ request: PendingRequest, editedInPlace original: String? = nil,
                         talk: [NeedMessage]? = nil) throws {
         try outbox.clear(matching: request.requestID)
+        // its own receipt, or a read that holds it: the one way its caller hears that it went (`dispatch`)
+        if awaited.contains(request.requestID) { confirmedIDs.insert(request.requestID) }
+        resendsLeft[request.requestID] = nil
         // **A task's Pause** (`pause(task:)`): no message and no answer. Its card's Pause stays away until the read
         // after it, which has the hold.
         if case .control(let task, _)? = request.command {
             if request.hub == hub, request.database == snapshot?.db { pausesTaken.insert(task) }
-            pending = nil
-            sendError = nil
+            outboxQueue.remove(matching: request.requestID)
+            if outboxQueue.stalledRequests.isEmpty { sendError = nil }
             return
         }
         if let needID = request.talkNeed {
@@ -3645,8 +4212,8 @@ final class MobileStore {
                 if let talk, talk.count > (read ?? []).count { talkTaken[needID] = talk }
                 talkReceipts[needID, default: 0] += 1
             }
-            pending = nil
-            sendError = nil
+            outboxQueue.remove(matching: request.requestID)
+            if outboxQueue.stalledRequests.isEmpty { sendError = nil }
             return
         }
         if let replaced = request.replacesRequestID {
@@ -3674,7 +4241,6 @@ final class MobileStore {
             }
         } else {
             let name = request.recipient ?? "manager"
-            if draft(for: name).trimmingCharacters(in: .whitespacesAndNewlines) == request.text { setDraft("", for: name) }
             clearStaged(Self.stageKey(agent: name), sent: request.attachments)
         }
         let name = request.recipient ?? "manager"
@@ -3687,8 +4253,8 @@ final class MobileStore {
             // A message whose chat already holds it (the read that confirmed it brought it) needs no bubble of its own.
             delivered = request
         }
-        pending = nil
-        sendError = nil
+        outboxQueue.remove(matching: request.requestID)
+        if outboxQueue.stalledRequests.isEmpty { sendError = nil }
     }
 
     /// The hub's own event of this request is in these items: a message is known by its request number.
@@ -3723,12 +4289,7 @@ extension MobileStore {
 
     /// **One write of a talk, after his words or his spoken yes** (`TalkSession`): his words to an agent's chat, his
     /// answer to an open card (an option, the ticked options or his words), or a task's Pause or Stop. It is saved in
-    /// the Outbox and sent as every write is (`transmit`), with its own number, once. **It never goes through a
-    /// composer**: no draft, no staged file and no voice note's mark of a field changes, because the words of a talk
-    /// never stood in one. Words with a key's shape go nowhere (`KeyInText`), and a card that takes no answer by voice
-    /// takes none (`VoiceNote.answersByVoice`). Words go marked as spoken, and words to a chat with `talk` as words of a
-    /// live talk (`VoiceMarks.remember`). What came of it: sent, refused with the words of its line, or no answer of the
-    /// hub (the request waits in the Outbox, with Try again in the chat).
+    /// the Outbox and sent as every write is (`dispatch`), with its own number, once.
     func talkWrite(_ words: String, to recipient: String, needID: Int? = nil, choice: Int? = nil,
                    choices: [Int]? = nil, command: OwnerCommand? = nil, talk: Bool = false) async -> TalkSent {
         let text = words.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3737,11 +4298,13 @@ extension MobileStore {
         // new work and a Pause go
         if leftWhileTalking, needID != nil { return .refused(TalkWords.never) }
         if leftWhileTalking, case .control(_, .stop)? = command { return .refused(TalkWords.stopLocked) }
-        guard canWrite, let snapshot, clearRefused() else {
+        let scope: OutboxScope = command?.outboxScope ?? needID.map(OutboxScope.need) ?? chatScope(for: recipient)
+        guard canWrite(in: scope), let snapshot, clearRefused(in: scope) else {
             return .refused(storageError ?? keyWords ?? unavailableWords ?? TalkWords.notSent)
         }
         if let needID {
-            guard let need = openNeeds.first(where: { $0.id == needID }), VoiceNote.answersByVoice(need) else {
+            guard !outboxQueue.hasPendingAnswer(for: needID),
+                  let need = openNeeds.first(where: { $0.id == needID }), VoiceNote.answersByVoice(need) else {
                 return .refused(TalkWords.never)
             }
             if let choice, !need.choices.indices.contains(choice) || Self.startsOnTheMac(need, choice) {
@@ -3770,25 +4333,27 @@ extension MobileStore {
         }
         if let needID { answersTaken[needID] = nil; takenAtRead[needID] = nil }
         do {
-            try outbox.save(request)
-            pending = request
+            try outbox.enqueue(request)
+            outboxQueue.append(request)
         } catch {
-            storageError = String(l10n: "Cannot save this request. Nothing was sent.")
-            storageErrorDetail = error.localizedDescription
+            enqueueFailed(error)
             return .refused(storageError ?? TalkWords.notSent)
         }
-        await transmit(request)
-        if let waiting = pending, waiting.requestID == request.requestID {
+        // sent only on its own receipt, or a read that holds it (R23): a request that left with neither did not go
+        if await dispatch(request) { return .sent(request.requestID) }
+        if let waiting = outboxQueue.request(id: request.requestID) {
             if let line = waiting.notSentLine { return .refused(line) }
             // **a Pause or a Stop of a talk that got no answer leaves the Outbox at once**: the talk says "Not sent", he
             // can say it again, and no later write waits behind it unseen (the hub refuses a Stop of a stopped task)
-            guard command != nil, !sending, (try? outbox.clear(matching: request.requestID)) != nil else { return .lost }
-            pending = nil
-            sendError = nil
+            guard command != nil, !isSending(in: request.scope),
+                  (try? outbox.clear(matching: request.requestID)) != nil else { return .lost }
+            outboxQueue.remove(matching: request.requestID)
+            if outboxQueue.stalledRequests.isEmpty { sendError = nil }
             return .refused(TalkWords.notSent)
         }
         // a refused Pause or Stop leaves the Outbox by itself, with its words on its task (`pauseState`)
         if case .control(let task, _)? = command, case .refused(let line)? = pauseState(of: task) { return .refused(line) }
-        return .sent(request.requestID)
+        // it left with no receipt: behind a refusal of login text in its lane, or with its hub or generation
+        return .refused(TalkWords.notSent)
     }
 }

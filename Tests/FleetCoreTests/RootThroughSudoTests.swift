@@ -99,15 +99,17 @@ struct RootThroughSudoTests {
     private func rootPrograms() throws -> [String] {
         let key = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 7 + 3) })))
         let owner = SoftwareOwnerKey().publicKey
-        var programs = [OwnerAccess.install(key), CentralVaultRemote.readBrokerKey, HubTCP.program(),
+        var programs = [OwnerAccess.install(key), OwnerAccess.installGuarded(key), CentralVaultRemote.readBrokerKey,
+                        HubTCP.program(),
                         try #require(CentralVaultRemote.install(ownerKey: owner, keepOwner: true)),
                         try #require(CentralVaultRemote.install(ownerKey: owner, keepOwner: false)),
                         DoorAccess.readProgram, DoorAccess.writeProgram, DoorAccess.hostProgram, DoorAccess.boxProgram,
                         try #require(DoorAccess.followProgram(hub: "100.80.1.2", port: 8765)), DoorAccess.recipientProgram,
                         try #require(DoorAccess.heldProgram(login: "bws://0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0")),
-                        DoorAccess.hubSecretsProgram, DoorAccess.tokensProbe, DoorAccess.wasProbe,
+                        DoorAccess.hubSecretsProgram, DoorAccess.tokensProbe, DoorAccess.centralSignProbe,
+                        DoorAccess.wasProbe,
                         try #require(DoorAccess.writeProgram(was: String(repeating: "0f", count: 32))),
-                        "cat -- '/home/fleet/github-app.pem'",
+                        try #require(DoorAccess.gitHubAppProgram(path: "/home/fleet/github-app.pem")),
                         ServerHardening.program(), ServerMemory.program(), ServerLibraries.program()]
         // The door's parts on a business's server (`DoorSync`). Through `sudo -n -i`, the bundle and the install lost
         // "$d" before 11 November 2026.
@@ -168,15 +170,16 @@ struct RootThroughSudoTests {
         }
     }
 
-    /// The owner's access line goes into root's file once, through `sudo -n -i`, as it does for root itself. As it was
-    /// sent before, "$f" arrived as "": the line went into no file, and the program did not say that it was in place.
+    /// The owner's access line goes into root's file once, through `sudo -n -i`, as it does for root itself, in the
+    /// form that the access sweep sends (`installGuarded`, under the lock of root's keys). As it was sent before, "$f"
+    /// arrived as "": the line went into no file, and the program did not say that it was in place.
     @Test func theOwnersAccessLineGoesIntoRootsFileThroughSudo() throws {
         let key = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 7 + 3) })))
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
         for sh in Self.shells {
             let file = folder.appendingPathComponent(URL(fileURLWithPath: sh).lastPathComponent + "/.ssh/authorized_keys")
-            let program = OwnerAccess.install(key, file: file.path)
+            let program = OwnerAccess.installGuarded(key, file: file.path)
             let before = try throughSudo("sudo -n -i -- /bin/sh -c " + InstallPlan.quote(program), sh: sh)
             #expect(!OwnerAccess.isInPlace(before.output) && !FileManager.default.fileExists(atPath: file.path))
             let remote = try #require(CentralVaultRemote.arguments(target: Self.deploy, program: program).last)
@@ -186,7 +189,7 @@ struct RootThroughSudoTests {
                 #expect(try String(contentsOf: file, encoding: .utf8) == key.publicLine + "\n")
             }
         }
-        let program = OwnerAccess.install(key)
+        let program = OwnerAccess.installGuarded(key)
         #expect(CentralVaultRemote.arguments(target: Self.root, program: program).last == program)
     }
 

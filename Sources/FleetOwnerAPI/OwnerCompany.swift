@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import FleetCore
 import ImageIO
 import zlib
 
@@ -396,7 +397,7 @@ extension OwnerTools {
                 said = made.said
             }
         }
-        let answer = try hub.command("/ui/company", body, "the company's name and logo", requestID: args["request_id"])
+        let answer = try hub.command(HubWireRoutes.company, body, "the company's name and logo", requestID: args["request_id"])
         var result: [String: JSONValue] = ["name": answer?["name"] ?? .null, "logo": answer?["logo"] ?? .null,
                                            "logo128": answer?["logo128"] ?? .null]
         if let said { result["picture"] = .string(said) }

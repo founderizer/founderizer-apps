@@ -15,7 +15,8 @@ struct OwnerTableTests {
         #expect(kinds[.later] == nil)
         #expect(Set(table.tools.filter { $0.kind == .swift }.map(\.name)) == OwnerTools.written)
         #expect(kinds[.absent] == 7)           // the six of the app's own pages, and connect_google (owner API 1.178)
-        #expect(table.tools.filter(\.kind.built).count == 58)
+        let catalog = Set(table.tools.map(\.name) + OwnerSetupTools.names + OwnerLinkTools.names)
+        #expect(catalog == Set(HubWireCatalog.names))
         #expect(table.version.count == 64)
         let check = try #require(table.tool("check_machine"))
         #expect(check.kind == .plain && check.route == "/ui/machines/{agent}/check" && check.what == "the machine check")
@@ -74,6 +75,45 @@ struct OwnerTableTests {
         }
     }
 
+    @Test func routeBuildersAcceptOnlyOneRawSegment() throws {
+        for value in ["", ".", ".."] {
+            #expect(throws: HubWireOperation.InvalidSegment.self) { try HubWireRoutes.profile(agent: value) }
+        }
+        let hub = URL(string: "http://127.0.0.1:8765/")!
+        for (raw, encoded) in [("/", "%2F"), ("?", "%3F"), ("#", "%23"), (" ", "%20"),
+                               ("%2F", "%252F"), ("\u{0}", "%00"), ("é", "%C3%A9")] {
+            let operation = try HubWireRoutes.profile(agent: raw)
+            let request = try operation.command(at: hub, client: "test", data: Data("{}".utf8))
+            #expect(request.url?.absoluteString == "http://127.0.0.1:8765/ui/profiles/" + encoded)
+        }
+    }
+
+    @Test func generatedModelsKeepLegacyRowsAndExplicitClears() throws {
+        let decoder = JSONDecoder()
+        let task = try decoder.decode(HubWireTask.self, from: Data(
+            #"{"id":7,"title":"Review","owner":"ops","requester":"lead","goal":null,"state":null}"#.utf8))
+        #expect(task.goal == "" && task.state == "")
+        let agent = try decoder.decode(HubWireAgent.self, from: Data(
+            #"{"name":"ops","role":"worker","runtime":"local","account_problem":{"code":3}}"#.utf8))
+        #expect(agent.name == "ops" && agent.account_problem == nil)
+        let trigger = try decoder.decode(HubWireTrigger.self, from: Data(
+            #"{"db":"g","trigger":{},"upcoming":[],"runs":[]}"#.utf8))
+        #expect(trigger.history == nil)
+        let capacity = try decoder.decode(HubWireCapacity.self, from: Data("""
+            {"db":"g","time":10.25,"stale_after":60,"filters":{},
+             "accounts":[{"group":"pool","labels":[],"routes":[],"state":"available","samples":[],"windows":[{"label":"week","remaining_percent":75.5}]}],
+             "agents":[{"agent":"worker","routes":[{"route":"primary","group":"pool","state":"available","stale":false}]}]}
+            """.utf8))
+        #expect(capacity.time == 10.25 && capacity.stale_after == 60)
+        #expect(capacity.accounts.first?.windows.first?.remaining_percent == 75.5)
+        #expect(capacity.agents.first?.routes.first?.group == "pool")
+        let body = try decoder.decode(HubWireAgentSettingsBody.self, from: Data(
+            #"{"db":"g","request_id":"r","base_sha256":"s","title":null}"#.utf8))
+        #expect(body.title == .null && body.model == .missing)
+        let written = JSONValue.parse(try JSONEncoder().encode(body))
+        #expect(written?["title"] == .null && written?["model"] == nil)
+    }
+
     @Test func theStandInIsTheAppsAddressOfNoHub() {
         #expect(OwnerTools.standIn == HubClient.defaultAddress)
         #expect(OwnerTools.hubBase(nil) == nil)
@@ -98,6 +138,27 @@ final class OwnerRequestTests {
     deinit { try? FileManager.default.removeItem(at: home) }
 
     private func posted(_ hub: StandInHub) -> [Seen] { hub.seen.filter { $0.method == "POST" } }
+
+    @Test func revisionReadAndWriteUseTheirCatalogPaths() throws {
+        let url = try #require(Bundle.module.url(forResource: "owner-tools", withExtension: "json", subdirectory: "Fixtures"))
+        var catalog = try #require(JSONValue.parse(try Data(contentsOf: url))?.object)
+        var operations = try #require(catalog["operations"]?.object)
+        for (key, path) in [("page_goal", "/probe/goals/{id}"), ("goal_state", "/probe/goals/{id}/state")] {
+            var operation = try #require(operations[key]?.object)
+            operation["path"] = .string(path)
+            operations[key] = .object(operation)
+        }
+        catalog["operations"] = .object(operations)
+        let table = try OwnerTable.parse(Data(JSONValue.object(catalog).dumps().utf8))
+        let hub = StandInHub(features: Fixture.everyFeature)
+        hub.answer = { request in
+            request.path == "/probe/goals/3" ? (200, .object(["goal": .object(["revision": .int(12)])])) : nil
+        }
+        let tools = Fixture.tools(hub, home: home, table: table)
+        _ = try tools.json("goal_state", ["id": .int(3), "action": .string("pause")])
+        #expect(hub.seen.map(\.path) == ["/ui/state", "/probe/goals/3", "/probe/goals/3/state"])
+        #expect(hub.seen.last?.body?["base_revision"] == .int(12))
+    }
 
     @Test func aPlainToolSendsItsFieldsToItsRouteWithAnEscapedPart() throws {
         let hub = StandInHub(features: Fixture.everyFeature)

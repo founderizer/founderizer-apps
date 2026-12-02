@@ -68,6 +68,7 @@ struct ActivityBoard: View {
     @State private var showsRest = false
     /// Waiting shows the tasks behind its "later" row.
     @State private var showsLater = false
+    @State private var limits: [ActivityColumn: Int] = [.inProgress: 48, .waiting: 48]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The rows of several tasks that show their tasks, by the row's newest task.
     @State private var openRows: Set<Int> = []
@@ -90,22 +91,37 @@ struct ActivityBoard: View {
         // His list, on the main page of a hub that keeps it; "Asked by me" shows it in place of the lanes.
         let list = scope == nil ? store.askedByMe : nil
         let mine = list != nil && askedByMe
-        let board = mine ? [:] : items(state)
+        let cache = mine ? nil : store.clientStateDB
+        let slice = state.flatMap { try? cache?.boardReading($0, period: period, agent: agent.isEmpty ? nil : agent,
+                                                              includeFolded: showsRest, limits: limits) }
+        let boardState = slice?.state ?? state
+        let folded = slice?.folded ?? 0
+        let board = mine ? [:] : items(boardState)
         FleetPage(scope == nil ? String(l10n: "Tasks") : AgentTab.tasks.heading,
                   back: back.flatMap { agent in
                       state?.agents.contains { $0.name == agent } == true
                           ? FleetBack(agent.agentLabel) { store.destination = .agent(agent) } : nil
                   },
                   fills: true, wide: true) {
-            filters(state?.activityAgents(saved: chosen) ?? [], switches: list != nil, mine: mine)
+            filters(mine ? [] : filterAgents(state, cache: cache), switches: list != nil, mine: mine)
             if mine, let list, let state { AskedList(store: store, list: list, state: state) }
-            else if let state, !board.isEmpty { lanes(board, state: state) }
+            else if let state = boardState, !board.isEmpty || folded > 0 { lanes(board, state: state, folded: folded, deferred: slice?.deferred ?? [:]) }
             else {
                 empty(hasTasks: state?.tasks.contains { agent.isEmpty || $0.owner == agent } == true
                                 || store.asks.contains { $0.isIn(chatOf: agent) })
                 Spacer(minLength: 0)
             }
         } actions: { EmptyView() }
+        .onChange(of: listed) { limits = [.inProgress: 48, .waiting: 48] }
+    }
+
+    private func filterAgents(_ state: HubState?, cache: ClientStateDB?) -> [String] {
+        guard let state else { return [] }
+        guard let owners = try? cache?.boardOwners() else { return state.activityAgents(saved: chosen) }
+        var names = state.agents.map(\.name)
+        names += Set(owners).subtracting(names).sorted()
+        if !chosen.isEmpty && !names.contains(chosen) { names.append(chosen) }
+        return names
     }
 
     /// The board's cards: one for each job, of all agents or of one (`HubState.board`).
@@ -138,12 +154,16 @@ struct ActivityBoard: View {
         }
     }
 
-    private func lanes(_ board: [ActivityColumn: [Job]], state: HubState) -> some View {
+    private func lanes(_ board: [ActivityColumn: [Job]], state: HubState, folded: Int, deferred: [ActivityColumn: Int]) -> some View {
         let holds = (state.holds ?? []).filter { $0.state != "released" }
         let limited = state.limitedTasks
         let subtasks = state.subtaskWaits
         let ended = EndedTasks(items: board[.done] ?? [])
         let waiting = WaitingTasks(items: board[.waiting] ?? [])
+        let allWorking = board[.inProgress] ?? []
+        let moreWorking = deferred[.inProgress] ?? 0, moreWaiting = deferred[.waiting] ?? 0
+        let working = allWorking.prefix(moreWorking == 0 ? allWorking.count : limits[.inProgress] ?? 48)
+        let ready = waiting.cards.prefix(moreWaiting == 0 ? waiting.cards.count : limits[.waiting] ?? 48)
         let count = CGFloat(ActivityColumn.allCases.count)
         return GeometryReader { proxy in
             // **Lanes shrink to the window, and a lane is never cut** (T-17): the lanes that show share the whole
@@ -151,8 +171,8 @@ struct ActivityBoard: View {
             let shown = max(1, min(count, ((proxy.size.width + Self.spacing) / (Self.laneWidth + Self.spacing)).rounded(.down)))
             let width = (proxy.size.width - Self.spacing * (shown - 1)) / shown
             let row = HStack(alignment: .top, spacing: Self.spacing) {
-                lane(.inProgress, count: board[.inProgress]?.count ?? 0, ids: (board[.inProgress] ?? []).map(\.id)) {
-                    ForEach(board[.inProgress] ?? []) { job in
+                lane(.inProgress, count: allWorking.count + moreWorking, ids: working.map(\.id)) {
+                    ForEach(working) { job in
                         // **The glyph of a card in this lane moves while its agent works** (`works`; the owner's yes of 17
                         // November 2026), as that agent's glyph does in the sidebar: the lane looked as Waiting does.
                         // Only a card whose own task is in work: one that says that it stalled or lost its session
@@ -162,23 +182,28 @@ struct ActivityBoard: View {
                         jobCard(job, state: state, why: word == TaskWords.working ? nil : word, works: word == TaskWords.working,
                                 lane: width)
                             .transition(.laneCard)
+                            .onAppear {
+                                if moreWorking > 0, job.id == working.last?.id { limits[.inProgress, default: 48] += 48 }
+                            }
                     }
                 }.frame(width: width)
                 // Its count is its cards': the jobs that only a time holds are behind the row "later" (`WaitingTasks`).
-                lane(.waiting, count: waiting.cards.count, ids: waiting.cards.map(\.id)) {
-                    ForEach(waiting.cards) { job in
+                lane(.waiting, count: waiting.cards.count + moreWaiting, ids: ready.map(\.id)) {
+                    ForEach(ready) { job in
                         // Why it waits, when it does not wait for him: the earliest time until which a task of it is
                         // parked, else the word of its open task that moved last; for what he asked for, when only
                         // the check of its result holds it, who checks it (`Job.checkWords`).
                         let lead = job.open.filter { $0.parked_until != nil }.min { ($0.parked_until ?? 0) < ($1.parked_until ?? 0) } ?? job.open.first
                         jobCard(job, state: state, why: job.wait != nil ? nil : job.checkWords ?? lead.map {
                             why($0, holds: holds, limited: limited.contains($0.id), subtasks: subtasks[$0.id], now: state.time)
-                        }, lane: width).transition(.laneCard)
+                        }, lane: width).transition(.laneCard).onAppear {
+                            if moreWaiting > 0, job.id == ready.last?.id { limits[.waiting, default: 48] += 48 }
+                        }
                     }
                     laterRows(waiting, state: state)
                 }.frame(width: width)
-                lane(.done, count: board[.done]?.count ?? 0, ids: ended.cards.map(\.id)) {
-                    endedRows(ended, state: state, lane: width)
+                lane(.done, count: (board[.done]?.count ?? 0) + folded, ids: ended.cards.map(\.id)) {
+                    endedRows(ended, rest: ended.rest + folded, state: state, lane: width)
                 }.frame(width: width)
             }.scrollTargetLayout().frame(height: proxy.size.height)
             if shown == count { row } else { ScrollView(.horizontal) { row }.scrollTargetBehavior(.viewAligned) }
@@ -272,17 +297,17 @@ struct ActivityBoard: View {
     /// not succeed; its name is lighter once he has opened it (`readJobs`). How long ago it ended stands at its top
     /// right, as on every card of the board (`JobCard`; the owner, 19 November 2026: "make the times be like on the
     /// Needs you page"): it said "Today 8:08" at the end of its agent's line.
-    @ViewBuilder private func endedRows(_ ended: EndedTasks, state: HubState, lane: CGFloat) -> some View {
+    @ViewBuilder private func endedRows(_ ended: EndedTasks, rest: Int, state: HubState, lane: CGFloat) -> some View {
         let read = Set(readJobs.split(separator: "\n").map(String.init))
         ForEach(ended.cards) { job in
             jobCard(job, state: state, why: nil, ended: true, read: job.failed == nil && read.contains(job.id), lane: lane)
                 // A result comes into Done as a card comes into its lane (`laneCard`).
                 .transition(.laneCard)
         }
-        if ended.rest > 0 {
+        if rest > 0 {
             Button { showsRest.toggle() } label: {
                 HStack(spacing: 6) {
-                    Text(ended.cards.isEmpty ? "Show all" : "\(ended.rest) more")
+                    Text(ended.cards.isEmpty ? "Show all" : "\(rest) more")
                     Image(systemName: "chevron.right").font(IconMetrics.symbol(9, weight: .semibold))
                         .rotationEffect(.degrees(showsRest ? 90 : 0))
                     Spacer(minLength: 0)

@@ -43,7 +43,7 @@ struct ServerBrowserTests {
         }
     }
 
-    /// devops's `contract/table.nft` for its `contract/ports` and `contract/passwd` (fleet 1000, fleet-vault 1001,
+    /// The fallback nft table for two agent rows (fleet 1000, fleet-vault 1001,
     /// fleet-alpha 1002, fleet-beta 1003), byte for byte. Without a broker the table lets fewer users in, and a row
     /// whose user has no uid makes no table. Each rule holds for local traffic only, and the last rule closes every
     /// port of both ranges that no row holds: the port of an agent whose row went, while its Chrome still runs, is open
@@ -57,18 +57,18 @@ struct ServerBrowserTests {
             "# Founderizer writes this table whole from /etc/fleet-browser/ports (plan 04, D11).\n"
             + "table inet fleet_browser\ndelete table inet fleet_browser\ntable inet fleet_browser {\n\tchain out {\n"
             + "\t\ttype filter hook output priority 0; policy accept;\n"
-            + "\t\toifname \"lo\" tcp dport 9311 meta skuid != { 0, 1001, 1002 } reject with tcp reset\n"
-            + "\t\toifname \"lo\" tcp dport 5911 meta skuid != { 0, 1000 } reject with tcp reset\n"
-            + "\t\toifname \"lo\" tcp sport { 9311, 5911 } meta skuid != 1002 drop\n"
+            + "\t\toifname \"lo\" tcp dport 9311 meta skuid != { 0, 1001 } reject with tcp reset\n"
+            + "\t\toifname \"lo\" tcp dport 5911 meta skuid != { 0, 1001 } reject with tcp reset\n"
+            + "\t\toifname \"lo\" tcp sport { 9311, 5911 } meta skuid != \"fleet-browser-alpha\" drop\n"
             + "\t\toifname \"lo\" tcp dport { 9311, 5911 } accept\n"
-            + "\t\toifname \"lo\" tcp dport 9312 meta skuid != { 0, 1001, 1003 } reject with tcp reset\n"
-            + "\t\toifname \"lo\" tcp dport 5912 meta skuid != { 0, 1000 } reject with tcp reset\n"
-            + "\t\toifname \"lo\" tcp sport { 9312, 5912 } meta skuid != 1003 drop\n"
+            + "\t\toifname \"lo\" tcp dport 9312 meta skuid != { 0, 1001 } reject with tcp reset\n"
+            + "\t\toifname \"lo\" tcp dport 5912 meta skuid != { 0, 1001 } reject with tcp reset\n"
+            + "\t\toifname \"lo\" tcp sport { 9312, 5912 } meta skuid != \"fleet-browser-beta\" drop\n"
             + "\t\toifname \"lo\" tcp dport { 9312, 5912 } accept\n"
             + "\t\toifname \"lo\" tcp flags & (syn | ack) == syn tcp dport { 5910-5999, 9300-9399 } reject with tcp reset\n"
             + "\t}\n}\n")
         #expect(ServerBrowser.table(rows, uids: uids, broker: nil, worker: 1000)?
-                    .contains("\t\toifname \"lo\" tcp dport 9311 meta skuid != { 0, 1002 } reject with tcp reset\n") == true)
+                    .contains("\t\toifname \"lo\" tcp dport 9311 meta skuid != { 0 } reject with tcp reset\n") == true)
         #expect(ServerBrowser.table(rows, uids: ["fleet-alpha": 1002], broker: 1001, worker: 1000) == nil)
         // A port outside its range makes no table either, beside a good row too: no caller gets a rule for port 22.
         for (devtools, screen) in [(22, 5912), (9312, 22), (9400, 5912), (9299, 5912), (9312, 6000), (9312, 5909)] {
@@ -175,9 +175,10 @@ struct ServerBrowserTests {
                         broker: Int? = 1001, job: String? = nil, hub: Bool = false, source: String = "server",
                         reportedAt: Double = time - 60, users: [String: Any]? = nil, browser: Bool = true,
                         kept: Bool? = nil, chrome: String? = nil, worker: String = "fleet",
-                        workerID: Int = 1000) throws -> ServerEntry {
+                        workerID: Int = 1000, verified: [String: Int]? = nil) throws -> ServerEntry {
         var parts: [String: Any] = ["state": state as Any, "missing": missing, "files": files, "unit": unit as Any,
                                     "ports": ports, "added": added, "worker": workerID, "chrome": chrome as Any]
+        if let verified { parts["verified_screens"] = verified }
         if let broker { parts["broker"] = broker }
         if let kept { parts["proof_kept"] = kept }
         var reading: [String: Any] = ["source": source, "os": ["name": "Ubuntu 24.04"], "runtimes": [:],
@@ -222,10 +223,18 @@ struct ServerBrowserTests {
         let row: [String: Any] = ["user": "fleet-alpha", "devtools": 9300, "screen": 5910]
         let ready = { (files: [String: String], state: String, missing: [String], unit: String, broker: Int?) in
             try self.server(state: state, ports: [row], files: files, missing: missing, unit: unit, added: true,
-                            broker: broker, kept: true)
+                            broker: broker, kept: true, verified: ["fleet-alpha": 5910])
         }
         let files = inPlace(want)
         #expect(work(try ready(files, "ready", [], "active", 1001), agents) == .nothing)
+        let twoAgents = [try agent("alpha"), try agent("beta")]
+        let beta: [String: Any] = ["user": "fleet-beta", "devtools": 9301, "screen": 5911]
+        guard case .install(let two)? = work(try server(), twoAgents),
+              case .install? = work(try server(state: "ready", ports: [row, beta], files: inPlace(two), missing: [],
+                                               unit: "active", added: true, kept: true,
+                                               verified: ["fleet-alpha": 5910]), twoAgents) else {
+            Issue.record("a second user with unread screen proof needs the installer"); return
+        }
         // A live proof that the service could not keep for the agents' helpers: its folder is made again.
         guard case .install = work(try server(state: "ready", ports: [row], files: files, missing: [], unit: "active",
                                               added: true, kept: false), agents) else {
@@ -392,11 +401,17 @@ struct ServerBrowserTests {
             self.shell = shell
             folder = FileManager.default.temporaryDirectory.appendingPathComponent("browser-" + UUID().uuidString)
             for made in ["root/etc/default", "root/etc/apt/sources.list.d", "root/etc/apt/apt.conf.d",
-                         "root/usr/share/keyrings", "root/etc/systemd/system", "root/var/lib", "bin"] {
+                         "root/usr/share/keyrings", "root/etc/systemd/system", "root/var/lib", "root/run",
+                         "root/usr/local/lib/fleet-vault", "root/usr/local/sbin", "bin"] {
                 try FileManager.default.createDirectory(at: folder.appendingPathComponent(made),
                                                         withIntermediateDirectories: true)
             }
             let here = folder.path
+            try put("root/usr/local/lib/fleet-vault/release-floor", String(repeating: "a", count: 40) + "\n")
+            try stand("git", "echo \"# verified helper fixture\"")
+            try stand("python3", "echo \"python3 $*\" >> '\(here)/ran'")
+            try stand("fleet-agent-user", "echo \"fleet-agent-user $*\" >> '\(here)/ran'")
+            try FileManager.default.copyItem(at: bin.appendingPathComponent("fleet-agent-user"), to: at("/usr/local/sbin/fleet-agent-user"))
             try put("status", installed.sorted().map { $0 + "\n" }.joined())
             try put("users", "fleet 1000\nfleet-vault 1001\nfleet-alpha 1002\nfleet-beta 1003\n")
             try stand("systemd-run", """
@@ -575,6 +590,7 @@ struct ServerBrowserTests {
             + (packages + ["libnss3"]).filter { $0 != "libatomic1" }.map { "package " + $0 }
             + packages.filter { $0 != "libatomic1" }.map { "requested " + $0 }).sorted().joined(separator: "\n") + "\n")
         #expect(server.status.contains("libatomic1") && !server.exists("/var/lib/fleet-browser/step/before"))
+        #expect(server.ran.contains("fleet-agent-user --browser=fleet-alpha"))
         #expect(server.ran.contains("systemctl enable fleet-browser-ports.service"))
         #expect(server.ran.contains("systemctl reload-or-restart fleet-browser-ports.service"))
         #expect(server.ran.contains { $0.contains(" install -y --no-install-recommends --no-remove ")
@@ -781,10 +797,17 @@ struct ServerBrowserTests {
         let server = try Root(shell: shell)
         defer { server.remove() }
         _ = try server.run(.install(want()))
+        let drop = "/etc/systemd/system/nftables.service.d/zz-fleet-browser-uid.conf"
+        let unit = "/etc/systemd/system/fleet-browser@alpha.service"
+        let pin = "/sys/fs/bpf/founderizer-browser/connect4"
+        try FileManager.default.createDirectory(at: server.at(pin).deletingLastPathComponent(), withIntermediateDirectories: true)
+        for file in [drop, unit, pin] { try Data().write(to: server.at(file)) }
         try server.mark("xvfb-needed")
         _ = try server.run(.remove)
         #expect(server.result == "remove ok\n")
         #expect(server.status == ["libatomic1", "nftables", "xauth", "xvfb"], "\(server.status) \(server.ran)")
+        #expect(!server.exists(pin) && !server.exists(drop))
+        #expect(server.ran.contains("fleet-agent-user --remove-browser=fleet-alpha"))
         let ran = server.ran, firstPackage = ran.firstIndex { $0.contains(" purge -y") || $0.contains(" remove -y") }
         #expect(ran.contains("apt-get -q -o Dpkg::Use-Pty=0 purge -y google-chrome-stable"))
         #expect(ran.filter { $0.contains(" purge ") && !$0.hasPrefix("apt-get -s") }.count == 1)

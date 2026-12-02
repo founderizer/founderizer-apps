@@ -51,9 +51,12 @@ enum DoorKeys {
         _ = try await SecretsClient().add(hub: hub, database: database, client: client, login: reference, title: secret.title,
                                           kind: .apiKey, variable: secret.variable, fingerprints: prints)
         _ = try await VaultClient().intake(hub: hub, database: database, client: client, login: reference, ciphertext: sealed)
+        guard store.hub == hub, store.state?.db == database else { throw CancellationError() }
+        await DoorSyncModel.forActions(in: store).prepareGrant(store: store, database: database)
         try await GrantSigning.grant(.use, login: reference, agent: DoorAccess.holder, store: store, hub: hub, database: database)
         _ = try await SecretsClient().grant(hub: hub, database: database, client: client, login: reference,
                                             agent: DoorAccess.holder, grant: .use)
+        await GrantSigning.afterIntake([reference], store: store, hub: hub, database: database)
         return reference
     }
 

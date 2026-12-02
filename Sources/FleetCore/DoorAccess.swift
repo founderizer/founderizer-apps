@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -339,6 +340,8 @@ public enum DoorAccess {
         /// from a hub before that: then the app pins nothing.
         public var vault_pin: String? = nil
         public var vault_read: Bool? = nil
+        /// The central vault's P-256 public key that signs Door secret envelopes (`door_sign_public`), or nil.
+        public var central_sign_public: String? = nil
         /// The manager's `door_rollout` (API 1.100): the door's parts go on the servers after the first one. nil from a
         /// hub before that, which puts them on no server.
         public var rollout: Bool? = nil
@@ -407,6 +410,7 @@ public enum DoorAccess {
             lines.append("app \(github_app?.app_id ?? "-") linked \(linked == true)")
             let rolled: String = rollout.map { String($0) } ?? "-"
             lines.append("pin \(vault_pin ?? "-") read \(vault_read == true) rollout \(rolled)")
+            lines.append("sign \(central_sign_public ?? "-")")
             let held = (holds ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             lines.append("holds " + held.joined(separator: ","))
             let targets: [String]? = gitops.map { given in
@@ -459,6 +463,9 @@ public enum DoorAccess {
         /// Who holds the fleet's own servers, as this round found it (`fleetCandidate`, and the agent's own server for
         /// one that is no Operator). `.keep`: the round could not say, so the agent that the file shows stays.
         public var fleetHolder: FleetHolder = .keep
+        /// The door's code takes the central vault's signing key in its file (`centralSignProbe`, R06), as this round
+        /// read it. A door before that refuses the whole file with a field that it does not know, so the key waits.
+        public var centralSign = false
 
         public init(devices: [Device], hosts: [String: HostReading] = [:], operators: [String: Operator?] = [:],
                     owner: OwnerPin? = nil, hub: HubDoor? = nil, tokensOnly: Bool = false) {
@@ -777,6 +784,19 @@ public enum DoorAccess {
             file["owner_keys"] = [owner.key]
             file["fleet"] = owner.fleet
         }
+        // R06: the central vault's key that signs the door's sealed copies. The door pins the first one for good, so
+        // a key that the file holds stays, whatever the hub says later, and a hub that names another one gets no word
+        // that the file holds its view (VAULT.md says how root replaces the pin after a new central vault). A key goes
+        // in only for a door whose code takes the field, and until then the round does not say that either.
+        if let signKey = facts.hub?.central_sign_public, signingKey(signKey) {
+            if signingKey(file["central_sign_public"]) {
+                if !sameSigningKey(file["central_sign_public"], signKey) { leftOut.append("central_sign_public") }
+            } else if facts.centralSign {
+                file["central_sign_public"] = signKey
+            } else {
+                leftOut.append("central_sign_public")
+            }
+        }
         let data = canonical(file)
         var recorded = held                     // the hub's record: patch for a machine of the fleet
         if let found = fleetHolder {
@@ -923,6 +943,26 @@ public enum DoorAccess {
     /// item 4): its own words for that entry, in the code that runs.
     public static let tokensProbe = "grep -qs tokens_only /opt/fleet-door/current/door.py && echo tokens=yes; true"
 
+    /// What tells whether the door's code takes the central vault's signing key in its file (R06): its own name of
+    /// that field, in the code that runs.
+    public static let centralSignProbe =
+        "grep -qs central_sign_public /opt/fleet-door/current/door.py && echo sign=yes; true"
+
+    /// A P-256 public key in the form of the door's file (base64 of its x963 representation).
+    public static func signingKey(_ value: Any?) -> Bool {
+        guard let text = value as? String, let raw = Data(base64Encoded: text) else { return false }
+        return (try? P256.Signing.PublicKey(x963Representation: raw)) != nil
+    }
+
+    /// Whether two texts of `signingKey`'s form name the same key, whatever their base64 says of it.
+    public static func sameSigningKey(_ one: Any?, _ other: Any?) -> Bool {
+        guard let first = (one as? String).flatMap({ Data(base64Encoded: $0) }),
+              let second = (other as? String).flatMap({ Data(base64Encoded: $0) }),
+              let a = try? P256.Signing.PublicKey(x963Representation: first),
+              let b = try? P256.Signing.PublicKey(x963Representation: second) else { return false }
+        return a.x963Representation == b.x963Representation
+    }
+
     /// Whether the door holds the sealed copy of one secret: the file that only its own OS user reads, named by the
     /// SHA-256 of the reference. nil when the reference is not one.
     /// The door's own vault key, its public half only, which the central vault must hold pinned under door before the
@@ -947,6 +987,75 @@ public enum DoorAccess {
     /// The door makes the hub's two secrets and prints them, once: only the app runs it, over its own SSH, and gives
     /// them to the hub (`POST /ui/door/secrets`). A second run makes new ones, and the old ones stop.
     public static let hubSecretsProgram = "/usr/local/sbin/door-hub-secrets"
+
+    /// The root SSH program that reads the hub's GitHub App file (`path`, regular mode-600 file, no symlink): prints a
+    /// legacy plain file as it is, or `{"envelope": ..., "key": "<hex>"}` for an `atrest`-sealed file alongside its
+    /// mode-600 sealing key (`vaultKey` for `"vault"`, or `<owner_home>/.config/founderizer/google-file.key` of `path`'s
+    /// owner for `"file"`), importing only Python's isolated standard library (`-I`).
+    public static func gitHubAppProgram(path: String,
+                                        vaultKey: String = "/var/lib/fleet-vault-central/hub-google.key") -> String? {
+        let safe = "^/[A-Za-z0-9._/-]{1,200}$"
+        guard path.range(of: safe, options: .regularExpression) != nil,
+              vaultKey.range(of: safe, options: .regularExpression) != nil else { return nil }
+        let py = "import json, os, pwd, stat, sys; "
+            + "f1 = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK); s1 = os.fstat(f1); "
+            + "(stat.S_ISREG(s1.st_mode) and not (s1.st_mode & 0o077)) or sys.exit(1); "
+            + "raw = os.fdopen(f1, \"rb\").read(65536); "
+            + "(sys.stdout.buffer.write(raw), sys.exit(0)) if not raw.lstrip().startswith(b\"{\") else None; "
+            + "env = json.loads(raw); (isinstance(env, dict) and \"sealed\" in env) or sys.exit(1); "
+            + "h = env.get(\"key\"); "
+            + "kp = sys.argv[2] if h == \"vault\" else os.path.join(pwd.getpwuid(s1.st_uid).pw_dir, "
+            + "\".config/founderizer/google-file.key\") if h == \"file\" else \"\"; "
+            + "kp or sys.exit(1); "
+            + "f2 = os.open(kp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK); s2 = os.fstat(f2); "
+            + "(stat.S_ISREG(s2.st_mode) and not (s2.st_mode & 0o077) and (h == \"vault\" or s2.st_uid == s1.st_uid)) or sys.exit(1); "
+            + "k = os.fdopen(f2, \"rb\").read(256).decode(\"ascii\").strip(); "
+            + "print(json.dumps({\"envelope\": env, \"key\": k}))"
+        return "/usr/bin/python3 -I -c '\(py)' '\(path)' '\(vaultKey)' 2>/dev/null"
+    }
+
+    /// The PEM private key from `gitHubAppProgram`'s output when it matches `appID` — opening either an `atrest`
+    /// ChaCha20-Poly1305 envelope under AAD `"github-app.pem"` or a legacy `app_id=<id>\n<PEM>` file — else nil.
+    public static func gitHubAppKey(output: String, appID: String) -> String? {
+        guard appID.range(of: "^[1-9][0-9]{0,11}$", options: .regularExpression) != nil else { return nil }
+        if output.drop(while: \.isWhitespace).first == "{" {
+            guard let outer = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [String: Any],
+                  let envelope = outer["envelope"] as? [String: Any],
+                  let keyHex = outer["key"] as? String,
+                  keyHex.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+            var keyData = Data(capacity: 32)
+            var idx = keyHex.startIndex
+            while idx < keyHex.endIndex {
+                let next = keyHex.index(idx, offsetBy: 2)
+                guard let byte = UInt8(keyHex[idx..<next], radix: 16) else { return nil }
+                keyData.append(byte)
+                idx = next
+            }
+            var idMaterial = Data("founderizer key id\u{00}".utf8)
+            idMaterial.append(keyData)
+            let expectedID = SHA256.hash(data: idMaterial).prefix(8).map { String(format: "%02x", $0) }.joined()
+            guard envelope["sealed"] as? String == "chacha20-poly1305",
+                  let vNum = envelope["v"] as? NSNumber, CFGetTypeID(vNum) != CFBooleanGetTypeID(), vNum.intValue == 1,
+                  let holder = envelope["key"] as? String, holder == "vault" || holder == "file",
+                  envelope["key_id"] as? String == expectedID,
+                  let blob = envelope["data"] as? String,
+                  let sealed = Data(base64Encoded: blob), sealed.count >= 28 else { return nil }
+            let aad = Data("founderizer github-app.pem\u{00}1\u{00}\(holder)\u{00}\(expectedID)".utf8)
+            guard let nonce = try? ChaChaPoly.Nonce(data: sealed.prefix(12)),
+                  let box = try? ChaChaPoly.SealedBox(nonce: nonce, ciphertext: sealed.dropFirst(12).dropLast(16),
+                                                      tag: sealed.suffix(16)),
+                  let plain = try? ChaChaPoly.open(box, using: SymmetricKey(data: keyData), authenticating: aad),
+                  let payload = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any],
+                  payload["app_id"] as? String == appID,
+                  let pem = (payload["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !pem.isEmpty else { return nil }
+            return pem
+        }
+        let parts = output.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "app_id=\(appID)" else { return nil }
+        let pem = String(parts[1])
+        return pem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : pem
+    }
 
     /// The secret and the App id of a GitHub App in the door's file (`credentials["github:<owner>"]`), for any owner.
     public static func gitHubApps(_ access: [String: Any]) -> [(owner: String, login: String, appID: String)] {

@@ -854,9 +854,14 @@ public final class ChatAppsClient: Sendable {
     /// The accounts, with the team.json version: from `GET /ui/team` before the accounts, so that a change between the
     /// two reads makes the next write fail (409) and not overwrite it.
     public func read(hub: URL, database: String) async throws -> ChatAppsSnapshot {
-        let team = try JSONDecoder().decode(TeamVersion.self, from: await get("ui/team", hub: hub, database: database))
+        func read(_ operation: HubWireOperation) async throws -> Data {
+            var request = try operation.read(at: hub, queryItems: [.init(name: "db", value: database)])
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            return try await perform(request)
+        }
+        let team = try JSONDecoder().decode(TeamVersion.self, from: await read(HubWireRoutes.page_team))
         guard team.db == database else { throw HubError.invalidResponse }
-        var snapshot = try JSONDecoder().decode(ChatAppsSnapshot.self, from: await get("ui/chat-apps", hub: hub, database: database))
+        var snapshot = try JSONDecoder().decode(ChatAppsSnapshot.self, from: await read(HubWireRoutes.page_chat_apps))
         if snapshot.sha256 == nil { snapshot.sha256 = team.sha256 }
         try snapshot.validate(database: database)
         return snapshot
@@ -953,7 +958,7 @@ public final class ChatAppsClient: Sendable {
             case .unlink(let account): ChatApps.isAccountID(account) ? "ui/chat-apps/\(account)/unlink" : nil
             case .sendAgain(let outbound): outbound > 0 ? "ui/outbound/\(outbound)/again" : nil
             case .code: "ui/people/codes"
-            case .token(let account, _): ChatApps.isAccountID(account) ? "ui/chat-apps/\(account)/token" : nil
+            case .token(let account, _): ChatApps.isAccountID(account) ? (try? HubWireRoutes.bot_token(account: account).relativePath) : nil
             }
         }
 
@@ -981,14 +986,21 @@ public final class ChatAppsClient: Sendable {
 
     private func post(_ command: Command, requestID: String, hub: URL, database: String, client: String,
                       session: String? = nil, fromCard: Bool = false) async throws -> Data {
-        guard let route = command.route else { throw HubError.invalidResponse }
-        var request = URLRequest(url: hub.appendingPathComponent(route))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(client, forHTTPHeaderField: "X-Fleet-Client")
+        let data = try command.body(requestID: requestID, database: database)
+        var request: URLRequest
+        if case .token(let account, _) = command {
+            guard ChatApps.isAccountID(account) else { throw HubError.invalidResponse }
+            request = try HubWireRoutes.bot_token(account: account).command(at: hub, client: client, data: data)
+        } else {
+            guard let route = command.route else { throw HubError.invalidResponse }
+            request = URLRequest(url: hub.appendingPathComponent(route))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(client, forHTTPHeaderField: "X-Fleet-Client")
+            request.httpBody = data
+        }
         if let session { request.setValue(session, forHTTPHeaderField: "X-Fleet-Session") }
         if fromCard { request.setValue("1", forHTTPHeaderField: "X-Fleet-From-Card") }
-        request.httpBody = try command.body(requestID: requestID, database: database)
         return try await perform(request)
     }
 

@@ -386,9 +386,7 @@ public final class ResourcesClient: Sendable {
     }
 
     public func read(hub: URL, database: String) async throws -> ResourceList {
-        var parts = URLComponents(url: hub.appendingPathComponent("ui/resources"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [.init(name: "db", value: database)]
-        var request = URLRequest(url: parts.url!)
+        var request = try HubWireRoutes.page_resources.read(at: hub, queryItems: [.init(name: "db", value: database)])
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let list = try JSONDecoder().decode(ResourceList.self, from: await perform(request))
         try list.validate(database: database)
@@ -401,14 +399,11 @@ public final class ResourcesClient: Sendable {
         guard sha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
               resource == resource.lowercased(), resource.contains(":") else { throw HubError.invalidResponse }
         let requestID = UUID().uuidString.lowercased()
-        var request = URLRequest(url: hub.appendingPathComponent("ui/resources"))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(client, forHTTPHeaderField: "X-Fleet-Client")
         let policy: Any = standing.policy.map { $0 as Any } ?? NSNull()
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        let data = try JSONSerialization.data(withJSONObject: [
             "request_id": requestID, "db": database, "base_sha256": sha256, "resource": resource,
             "policy": policy] as [String: Any], options: [.sortedKeys])
+        let request = try HubWireRoutes.standing.command(at: hub, client: client, data: data)
         let receipt = try JSONDecoder().decode(ResourceReceipt.self, from: await perform(request))
         guard receipt.ok, receipt.request_id == requestID, receipt.client == client,
               receipt.resource == resource else { throw HubError.invalidResponse }

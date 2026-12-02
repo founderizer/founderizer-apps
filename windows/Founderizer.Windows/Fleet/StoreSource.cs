@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Founderizer.Core;
+using Founderizer.Owner.Vault;
 using Founderizer.Remote;
 using Founderizer.Setup.Agents;
 using Founderizer.Setup.Cloud;
@@ -20,7 +21,7 @@ namespace Founderizer.Windows.Fleet;
 /// welcome page of the first run in a build that has it (<see cref="FirstRunSwitch"/>). A build with the proofs' switch
 /// (<see cref="Proofs"/>) can also take a hub, a code and a folder from the environment, with the key in memory
 /// (<see cref="FromProofs"/>).</summary>
-public sealed class StoreSource : IFleetSource
+public sealed class StoreSource : IFleetSource, IKeyForms
 {
     private readonly OwnerStore store;
     private readonly ISecretBox? box;
@@ -45,6 +46,7 @@ public sealed class StoreSource : IFleetSource
             var spellings = new AgentSpellingSender(Founderizer.Owner.Reads.OwnerReads.Of(store), Choices(), store.RefreshAsync);
             store.Changed += (_, change) => _ = spellings.NoteAsync(change.After, DateTimeOffset.UtcNow);
         }
+        StartRootRounds();
     }
 
     /// <summary>The store of a normal start.</summary>
@@ -86,7 +88,8 @@ public sealed class StoreSource : IFleetSource
             Box = secrets,
             Remote = new SshRemote(hostKeys, () => secrets.Read(AppSshKey.BoxName)),
             HostKeys = hostKeys,
-            Records = new SetupRecords(AppFolders.Setup),
+            // The faults of the first run's records go to the app's log (piece U4b-1): a line names no path and no address.
+            Records = new SetupRecords(AppFolders.Setup, log: line => Founderizer.Install.InstallFolder.ForUser().Log("setup", line)),
             Tailscale = new FleetNet(new TailscaleApi(Providers(), secrets)),
             Cloud = clouds,
             Status = cancel => pc.ReadAsync(cancel),
@@ -130,6 +133,8 @@ public sealed class StoreSource : IFleetSource
             Fresh = ManagerSetupSettings.InFront(() => store.State, () => DateTimeOffset.UtcNow),
             // Its command that places the manager goes only while the store can send a write (the Mac's store.canWrite).
             CanWrite = () => store.State.CanWrite(DateTimeOffset.UtcNow),
+            // PC piece U5f: the key's grant again of an agent on a key whose check found none.
+            GrantKey = KeyForms.GrantReadAsync,
         }, mark);
     }
 
@@ -174,6 +179,8 @@ public sealed class StoreSource : IFleetSource
                 State = () => store.State,
                 Choices = Choices(),
                 Refresh = store.RefreshAsync,
+                // PC piece U5f: the key's grant again of an agent on a key whose check found none.
+                GrantKey = KeyForms.GrantReadAsync,
             });
             store.Changed += (_, change) => signIn.Note(change.After);
             signIn.Changed += (_, _) => Changed?.Invoke(this, new FleetChange(store.State, Stopwatch.GetTimestamp()));
@@ -240,6 +247,13 @@ public sealed class StoreSource : IFleetSource
         signIns?.Note(store.State);
     }
 
+    public void ObservePage(PageKind page) => store.ObservePage(page);
+    public void ObserveBoard(ActivityPeriod period, string? agent, int count, bool endedOpen) =>
+        store.ObserveBoard(period, agent, count, endedOpen);
+    public void ObserveNeeds(long? chosen, int count) => store.ObserveNeeds(chosen, count);
+
+    public void ShowChatItems(string agent, int count) => store.ShowChatItems(agent, count);
+
     // A page that opens reads at once, as the iPhone's chat and task pages do (beginWait, then refresh).
     public void OpenChat(string? agent)
     {
@@ -293,9 +307,9 @@ public sealed class StoreSource : IFleetSource
 
     public Task RefreshAsync() => store.RefreshAsync();
 
-    public Task RetryAsync() => store.RetryAsync();
+    public Task RetryAsync(Guid request) => store.RetryAsync(request);
 
-    public void DiscardRefused() => store.DiscardRefused();
+    public void DiscardRefused(Guid request) => store.DiscardRefused(request);
 
     public Task<string?> AddFileAsync(string composer, string name, byte[] bytes, string? mime) =>
         store.AddFileAsync(composer, name, bytes, mime);
@@ -322,8 +336,48 @@ public sealed class StoreSource : IFleetSource
 
     public Task ReadDeviceAsync() => store.ReadDeviceAsync();
 
+    // ---------------------------------------------------------------- piece U4b-2: the root rounds
+
+    private RootRounds? rounds;
+
+    /// <summary>**The rounds that the owner's computer runs by itself as root on the fleet's servers** (piece U4b-2,
+    /// <see cref="RootRounds"/>), for a store that can be the owner's computer (a secret box): from each change of the store
+    /// and from a tick of their own, with a read of their own while the window is behind, and nothing on a page. The vault's
+    /// round (piece U4b-1, with the owner key that this PC keeps for each fleet), the connections that the installs kept
+    /// and the rounds' own records share the first run's folder; a round that reads the hub's list of servers gives the kept
+    /// connections their renames.</summary>
+    private void StartRootRounds()
+    {
+        if (box is not { } secrets || rounds is not null) return;
+        var kept = new Founderizer.Setup.RootJobs.KeptConnections(AppFolders.Setup, line => Founderizer.Install.InstallFolder.ForUser().Log("setup", line));
+        var vault = new Founderizer.Setup.RootJobs.VaultRound(new OwnerKeys(secrets), secrets,
+                                                              Founderizer.Windows.Update.ReleaseChannel.ShippedKeys + Founderizer.Windows.Update.ReleaseChannel.EarlyKeys,
+                                                              AppFolders.Setup);
+        var made = rounds = RootRounds.ForStore(store, secrets, tailscale, vault, kept.Of, kept.FollowRenames);
+        store.Changed += (_, change) => made.Note(change.After);
+        made.Start();
+    }
+
+    /// <summary>The rounds end with the store: no round starts again, and the one that runs stops at its next step.</summary>
+    private void StopRootRounds() => rounds?.Stop();
+
+    // ---------------------------------------------------------------- the key card's secure forms (PC piece U5d)
+
+    private StoreKeyForms? keyForms;
+    private StoreKeyForms KeyForms => keyForms ??= new StoreKeyForms(store, box);
+
+    /// <summary>A secure form of the store's hub; none for a store that is no owner's computer (no secret box).</summary>
+    SecretForm? IKeyForms.Make(SecretPreset preset) => box is null ? null : KeyForms.Make(preset);
+    KeyFormShelf IKeyForms.Shelf => KeyForms.Shelf;
+    KeyClarifyDrafts IKeyForms.Drafts => KeyForms.Drafts;
+
+    /// <summary>The read grant of a key to an agent (PC piece U5f); none for a store that is no owner's computer.</summary>
+    Task<bool> IKeyForms.GrantReadAsync(string reference, string agent, System.Threading.CancellationToken cancel) =>
+        box is null ? Task.FromResult(false) : KeyForms.GrantReadAsync(reference, agent, cancel);
+
     public ValueTask DisposeAsync()
     {
+        StopRootRounds();
 #if PROOFS
         // The proofs' fault on purpose at the store's dispose (FOUNDERIZER_FAULT=dispose): the store ends, and the dispose
         // gives a task that is faulted at once, with a thrown exception's frames, as the store's own dispose does when a
@@ -342,6 +396,26 @@ public sealed class StoreSource : IFleetSource
             }
         }
 #endif
-        return store.DisposeAsync();
+        // The store's dispose starts first (the readers of U5d): a throw of the forms' dispose cannot skip it, nor its release
+        // of the held answers.
+        var ending = store.DisposeAsync();
+        DisposeKeyForms();
+        return ending;
+    }
+
+    /// <summary>**The key card's forms go at the window's end**, after the store's dispose started (the readers of U5d): a
+    /// throw of theirs is E1's line of a dropped throw (<see cref="QueueGuard.Dropped"/>, CrashReports.Dropped, with none of
+    /// its words), and ends nothing of the store's.</summary>
+    private void DisposeKeyForms()
+    {
+        try
+        {
+            keyForms?.Dispose();
+        }
+        catch (Exception e)
+        {
+            try { QueueGuard.Dropped?.Invoke(e); }
+            catch (Exception) { }
+        }
     }
 }

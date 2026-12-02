@@ -16,11 +16,13 @@ public static partial class Screens
     // ---------------------------------------------------------------- the request line (picture 14)
 
     /// <summary>The Mac's bar over the composer for a write that the hub did not confirm or refused (FleetView.pendingBar,
-    /// choice 1 of the second set): it stands while a request waits and nothing is on its way, on every page. Each
-    /// action only while it can act, never grey.</summary>
+    /// choice 1 of the second set): it stands while a request waits and no send of its own scope carries it, on every
+    /// page, whatever another scope sends. Each action only while it can act, never grey, and on that request, by its
+    /// number (<see cref="PendingBarModel.RequestId"/>, which <see cref="OwnerStore.RetryAsync(Guid)"/> and
+    /// <see cref="OwnerStore.DiscardRefused(Guid)"/> take: R23).</summary>
     public static PendingBarModel? PendingBar(StoreState s, DateTimeOffset now)
     {
-        if (s.Pending is not { } p || s.Sending) return null;
+        if (s.Pending is not { } p || s.IsSendingIn(p.Scope)) return null;
         var actions = new List<BarAction> { new(WriteAction.RefreshReceipt, "Refresh receipt") };
         if (p.Refusal is not null) actions.Add(new(WriteAction.Discard, "Discard"));
         else if (s.CanRetry(now)) actions.Add(new(WriteAction.TryAgain, "Try again"));
@@ -29,6 +31,7 @@ public static partial class Screens
             .Where(f => f.Id is { } id && p.Attachments.Contains(id));
         return new PendingBarModel
         {
+            RequestId = p.RequestId,
             State = p.Refusal ?? "Not sent",
             Why = p.Refusal is null ? "Your hub did not confirm it. Sending it again does not send it twice." : null,
             OtherHub = p.Hub != s.Hub || s.Fleet?.Db != p.Database ? "It belongs to another hub, so it is not sent again." : null,
@@ -308,6 +311,8 @@ public sealed record BarAction(WriteAction Action, string Words);
 /// <summary>The request line: its state in orange, why, the other hub's line, what it is, its files, and its actions.</summary>
 public sealed record PendingBarModel
 {
+    /// <summary>The number of the request that the line shows: its Try again and its Discard act on it alone.</summary>
+    public Guid RequestId { get; init; }
     public string State { get; init; } = "";
     public string? Why { get; init; }
     public string? OtherHub { get; init; }

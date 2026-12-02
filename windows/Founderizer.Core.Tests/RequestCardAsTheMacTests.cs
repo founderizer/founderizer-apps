@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -279,6 +280,50 @@ public sealed class RequestCardAsTheMacTests
         Assert.IsTrue(Screens.Card(s, need, [], Clock, Utc).MarkMoves, "a current reading turns the work mark");
         var old = s with { LastRead = Clock.AddMinutes(-5) };
         Assert.IsFalse(Screens.Card(old, need, [], Clock, Utc).MarkMoves, "a last reading: the work mark rests");
+    }
+
+    /// <summary>**Four scopes that hold every send slot leave a fifth card's and task's controls on** (R23's readers of
+    /// round 6; the Mac's and the iPhone's `canWrite(in:)`): the store saves such a write at once, and it waits in line
+    /// for a slot (OwnerStore.ClaimOrWaitLocked). Breaks if the typed answer's Send, the "Send N" of ticked options, the
+    /// card's Pause or the task's guidance asks for a free slot: they stayed off while four chats were busy, for ever
+    /// while those chats never emptied; and if one of them reads another scope than its own card's or task's.</summary>
+    [TestMethod]
+    public void FourBusyScopesLeaveTheControlsOfAFifthCardAndTaskOn()
+    {
+        var s = Answered(true, Pressed(41, Marks(task: 11)));
+        var busy = s with
+        {
+            SendingScopes = new[] { "manager", "orla", "atlas", "sage" }.Select(OutboxScope.Chat).ToImmutableHashSet(),
+            Sending = true,
+        };
+        Assert.IsFalse(busy.CanWrite(Clock), "the four scopes do not hold every slot");
+        var open = busy.Fleet!.Needs[0].Id;
+        Assert.IsTrue(AnswerBoxModel.CanSend(busy, Clock, open, "Refund it.", 0), "the typed answer's Send is off");
+        Assert.IsTrue(OptionsModel.CanSendTicks(busy, Clock, open, 2), "the Send of ticked options is off");
+        Assert.AreEqual(((long?)11, true), Pausing(busy), "the card's Pause is off");
+        Assert.IsTrue(GuidanceModel.CanSend(busy, Clock, 11, "Check the logs first."), "the task's guidance is off");
+
+        // each reads its own scope: an answer of the card on its way takes no second one, and a Pause of the task that
+        // waits unsent holds its controls
+        var answer = PendingRequest.New(busy.Hub!, "gen1", "founderizer-windows/1", "Refund it.", needId: open);
+        var pause = PendingRequest.New(busy.Hub!, "gen1", "founderizer-windows/1", "", command: OwnerCommand.Control(11, TaskControl.Pause));
+        var own = busy with
+        {
+            OutboxOrder = ValueList.Of(new[] { answer.Scope, pause.Scope }),
+            OutboxLanes = ImmutableDictionary<OutboxScope, ValueList<PendingRequest>>.Empty
+                .Add(answer.Scope, ValueList.Of(new[] { answer })).Add(pause.Scope, ValueList.Of(new[] { pause })),
+            SendingScopes = busy.SendingScopes.Add(answer.Scope),
+        };
+        Assert.IsFalse(AnswerBoxModel.CanSend(own, Clock, open, "Refund it.", 0) || OptionsModel.CanSendTicks(own, Clock, open, 2),
+                       "a second answer of a card whose answer is on its way");
+        Assert.IsFalse(Pausing(own).Item2 || GuidanceModel.CanSend(own, Clock, 11, "Check the logs first."),
+                       "a write of a task whose Pause waits unsent");
+
+        static (long?, bool) Pausing(StoreState state)
+        {
+            var card = Screens.Card(state, state.Fleet!.AnsweredNeeds![0], [], Clock, Utc);
+            return (card.Pause, card.PauseEnabled);
+        }
     }
 
     /// <summary>His "Orange mark" (21 November 2026: "The same orange mark as the task's own row"), as the Mac's

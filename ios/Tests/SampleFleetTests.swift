@@ -806,6 +806,14 @@ struct SampleFleetTests {
     private static let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("FleetMobile")
 
+    /// **Every request that a check left in the Outbox leaves with it, from every lane** (R23): a cleanup that took only
+    /// the first one (`store.pending`) left the others, and each later check's store found them (R23's ship run of
+    /// round 8: one failed check failed 47 later ones at their first look).
+    @MainActor private static func clearOutbox() {
+        let outbox = Outbox(file: support.appendingPathComponent("pending.json"))
+        try? outbox.clear(matching: Set(((try? outbox.loadAll()) ?? []).map(\.requestID)))
+    }
+
     /// Everything that the store keeps between launches, apart from the outbox: a check compares it before and after.
     @MainActor private static func keptState() -> NSDictionary {
         var kept: [String: Any] = [:]
@@ -1232,13 +1240,14 @@ private final class TalkHub: LoopbackHub, @unchecked Sendable {
 
 extension SampleFleetTests {
     /// **A refused answer holds no other answer** (the owner, 22 November 2026: "cards on the phone are left with
-    /// Sending... and never complete"; `MobileStore.canWrite`, `clearRefused`), in the sample fleet, which refuses each
-    /// write: his words on card 1 are refused, and a press on card 2 then goes to the hub at once, is refused too, and
-    /// takes the place of card 1's request in the Outbox; a new press on card 1 is a new answer, which goes the same
-    /// way. Nothing waits behind a refusal. The bug that this stops: a press on any other card waited behind the
-    /// refused request with no end, its card said "Sending…", and only a Discard in Settings moved it, on every build
-    /// and in the sample in two presses. The bug of before, a press that waited and went by itself after his Discard,
-    /// cannot come back: no press waits behind a refusal.
+    /// Sending... and never complete"; `MobileStore.canWrite`, `clearRefused(in:)`), in the sample fleet, which refuses
+    /// each write: his words on card 1 are refused, and a press on card 2 then goes to the hub at once and is refused
+    /// too; **each refusal stands in its own card's lane** (R23, the readers' round 2), so card 2's press leaves card
+    /// 1's refusal as it is; a new press on card 1 is a new answer, which takes the place of card 1's refusal and goes
+    /// the same way. Nothing waits behind a refusal. The bugs that this stops: a press on any other card waited behind
+    /// the refused request with no end, its card said "Sending…", and only a Discard in Settings moved it; and a write
+    /// of one lane discarded the refusal of another, whose card then lost its line and its Discard. The bug of before,
+    /// a press that waited and went by itself after his Discard, cannot come back: no press waits behind a refusal.
     @MainActor @Test("a refused answer holds no other answer, and leaves the Outbox at the next write",
                      .timeLimit(.minutes(1)))
     func aRefusedAnswerHoldsNoOtherAnswer() async throws {
@@ -1259,19 +1268,22 @@ extension SampleFleetTests {
             let first = try #require(store.pending)
             try #require(first.needID == 1 && first.refusal != nil)
 
-            // a press on card 2 goes at once, and the sample refuses it too: card 1's request left the Outbox first
+            // a press on card 2 goes at once, and the sample refuses it too: card 1's refusal stays in its own lane
             store.press(needID: 2, choice: 0)
-            try await Self.until { store.pending?.needID == 2 && store.pending?.refusal != nil && !store.sending }
+            try await Self.until { store.pending(in: .need(2))?.refusal != nil && !store.sending }
             #expect(store.waitingPresses.isEmpty, "a press waits behind a refused answer")
-            #expect(store.pending?.needID == 2 && store.pending?.refusal != nil)
-            #expect(try outbox.load()?.needID == 2, "the Outbox does not hold card 2's request alone")
+            #expect(store.pending(in: .need(1))?.requestID == first.requestID, "card 2's press discarded card 1's refusal")
+            #expect(try Set(outbox.loadAll().map(\.needID)) == [1, 2], "the Outbox does not hold each card's request")
 
-            // a new press on card 1 is a new answer, with a number of its own
+            // a new press on card 1 is a new answer, with a number of its own, in the place of card 1's refusal
             store.press(needID: 1, words: words)
-            try await Self.until { store.pending?.needID == 1 && store.pending?.refusal != nil && !store.sending }
+            try await Self.until {
+                store.pending(in: .need(1))?.refusal != nil && store.pending(in: .need(1))?.requestID != first.requestID
+                    && !store.sending
+            }
             #expect(store.waitingPresses.isEmpty)
-            #expect(store.pending?.needID == 1 && store.pending?.requestID != first.requestID)
-            #expect(try outbox.load()?.requestID == store.pending?.requestID)
+            let again = try #require(store.pending(in: .need(1))), second = try #require(store.pending(in: .need(2)))
+            #expect(try Set(outbox.loadAll().map(\.requestID)) == [again.requestID, second.requestID])
         }
     }
 }
@@ -1303,11 +1315,7 @@ extension SampleFleetTests {
                 let store = Self.store(holder, named: "device-key-talk-check")
                 try #require(store.pending == nil, "the simulator holds a request of its own")
                 // whatever this check leaves in the Outbox goes with it
-                defer {
-                    if let left = store.pending {
-                        try? Outbox(file: Self.support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                    }
-                }
+                defer { Self.clearOutbox() }
                 store.addressText = address
                 await store.connect()
                 let card = try #require(store.openNeeds.first)
@@ -1517,10 +1525,12 @@ extension SampleFleetTests {
     /// correction that hold one save nothing and send nothing, their words stay in the box, and the send gives back the
     /// hold that the composer's line and its Keep it show. His Keep it sends exactly those words, once; an edit of the
     /// box asks again, and a correction has its own hold. The send decides it once, on the words that it would send:
-    /// also while another write is on its way, where a Keep it sends nothing and its hold stands. The bugs that this
-    /// stops: a key typed or pasted into the chat goes to the agent in clear text; a Keep it sends words that he
-    /// changed after it, or sends them twice; a hold that a later read of the box decides lets a key go after a write,
-    /// or drops a good message.
+    /// also while another write of the chat is on its way, where his Keep it saves those words in line behind that
+    /// write (R23: a chat's second message waits behind its first), and they go after it, as the Mac's kept correction
+    /// that waits goes with the words of his press (`CorrectionKeyHoldTests`). The bugs that this stops: a key typed or
+    /// pasted into the chat goes to the agent in clear text; a Keep it sends words that he changed after it, or sends
+    /// them twice, or before the write ahead of it; a hold that a later read of the box decides lets a key go after a
+    /// write, or drops a good message.
     @MainActor @Test("a chat message and a correction that look like a key wait for Keep it, and a good message goes",
                      .timeLimit(.minutes(1)))
     func aKeyInTheChatWaitsForKeepIt() async throws {
@@ -1540,11 +1550,7 @@ extension SampleFleetTests {
                 defer { try? holder.remove() }
                 let store = MobileStore(deviceKey: holder)
                 try #require(store.pending == nil, "the simulator holds a request of its own")
-                defer {
-                    if let left = store.pending {
-                        try? Outbox(file: Self.support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                    }
-                }
+                defer { Self.clearOutbox() }
                 store.addressText = address
                 await store.connect()
                 // the chat is open, so each read reads it (a new hub closed every page)
@@ -1597,30 +1603,41 @@ extension SampleFleetTests {
                 #expect(await store.sendCorrection(in: "manager") == nil)
                 #expect(hub.messages == [edited, first, key, corrected] && store.correcting == nil)
 
-                // a key while another write is on its way: held at the press, a Keep it sends nothing then and its
-                // hold stands, and nothing of it goes after that write
+                // a key while another write of this chat is on its way: held at the press, with nothing saved; his
+                // Keep it saves those words at once, in line behind that write (R23), and they go after it, once, also
+                // when he types other words meanwhile. (The Keep it runs in a task of its own: its send waits for the
+                // write ahead of it, whose receipt the hub holds until `letGo`.)
                 hub.holdsReceipts = true
                 let second = "Then tell the customer."
                 store.setDraft(second, for: "manager")
                 let going = Task { await store.send(to: "manager") }
                 try await Self.until { hub.messages.count == 5 }
-                try #require(store.sending && store.draft(for: "manager").isEmpty)
+                try #require(store.isSending(in: .chat("manager")) && store.draft(for: "manager").isEmpty)
                 store.setDraft(key, for: "manager")
                 let waiting = try #require(await store.send(to: "manager"), "the composer shows no line about the key")
-                #expect(await store.send(to: "manager", keeping: waiting) == waiting, "the line went, and nothing was sent")
+                #expect(waiting == Hold(agent: "manager", replaces: nil, words: key))
+                #expect(store.outboxRequests.map(\.text) == [second] && store.draft(for: "manager") == key,
+                        "a Send of a key saved it")
+                let keeping = Task { await store.send(to: "manager", keeping: waiting) }
+                try await Self.until { store.outboxRequests.count == 2 }
+                #expect(store.outboxRequests.map(\.text) == [second, key] && store.draft(for: "manager").isEmpty)
+                let third = "And send me the list."
+                store.setDraft(third, for: "manager")
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(hub.messages.count == 5, "the kept words went before the write ahead of them")
                 hub.holdsReceipts = false
                 hub.letGo()
                 #expect(await going.value == nil)
+                #expect(await keeping.value == nil)
                 try await Self.until { store.pending == nil && !store.sending }
                 try await Task.sleep(for: .milliseconds(500))
-                #expect(hub.messages == [edited, first, key, corrected, second] && store.draft(for: "manager") == key)
-                // his good words after the held key go, with no hold of before
-                let third = "And send me the list."
-                store.setDraft(third, for: "manager")
+                #expect(hub.messages == [edited, first, key, corrected, second, key], "the kept words went \(hub.messages)")
+                #expect(store.draft(for: "manager") == third, "his words of meanwhile left the box")
+                // his good words after it go, and the Keep it of before sends nothing of them
                 #expect(await store.send(to: "manager", keeping: waiting) == nil)
-                #expect(hub.messages == [edited, first, key, corrected, second] && store.draft(for: "manager") == third)
+                #expect(hub.messages.count == 6 && store.draft(for: "manager") == third)
                 #expect(await store.send(to: "manager") == nil)
-                #expect(hub.messages == [edited, first, key, corrected, second, third] && store.pending == nil)
+                #expect(hub.messages == [edited, first, key, corrected, second, key, third] && store.pending == nil)
             }
         }
     }
@@ -1631,8 +1648,11 @@ extension SampleFleetTests {
     /// `onChange` and its Keep it; a Fable reader's probe of 22 November 2026): no line before a Send; after a Send of
     /// words that look like a key, the line and Keep it, and nothing goes; an edit takes them away, and the same words
     /// again do not bring them back; two presses of Keep it in one turn send the words once; a correction's hold shows
-    /// in the correction's box and never in the message's box. The bugs that this stops: a Keep it with no hold, or of
-    /// the other mode, and a line that stays after an edit.
+    /// in the correction's box and never in the message's box; the end of an earlier send leaves the line of a later
+    /// Send (`ChatPage.send(keeping:)`; R23: the chat takes a Send while its last message waits for its receipt), also
+    /// when that send is a Keep it of the same words. The bugs that this stops: a Keep it with no hold, or of the other
+    /// mode, a line that stays after an edit, and a line that the end of an earlier send takes away while the key stays
+    /// in the box.
     @MainActor @Test("the chat page's line about a key has Keep it, which sends once, and an edit or the other mode takes it away",
                      .timeLimit(.minutes(1)))
     func theChatPagesKeepIt() async throws {
@@ -1646,11 +1666,7 @@ extension SampleFleetTests {
             defer { try? holder.remove() }
             let store = MobileStore(deviceKey: holder)
             try #require(store.pending == nil, "the simulator holds a request of its own")
-            defer {
-                if let left = store.pending {
-                    try? Outbox(file: Self.support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                }
-            }
+            defer { Self.clearOutbox() }
             store.addressText = address
             await store.connect()
             store.chatRoute = [.chat("manager")]
@@ -1698,6 +1714,41 @@ extension SampleFleetTests {
             try await Task.sleep(for: .milliseconds(500))
             #expect(!window.parts.keys.contains("keep-key"), "a correction's hold shows in the message's box")
             #expect(hub.messages == [key])
+            // the end of an earlier send leaves the line of a later Send (R23: the chat takes a Send while its last
+            // message waits for its receipt): plain words go, and the hub holds their receipt; a key sent then has its
+            // line, which stays when that receipt comes, and nothing more goes
+            let plain = "Plain words first."
+            hub.holdsReceipts = true
+            store.setDraft(plain, for: "manager")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(window.press("send-goal"))
+            try await Self.until { hub.messages.count == 2 }
+            store.setDraft(key, for: "manager")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(window.press("send-goal"), "no Send while the chat's last message waits for its receipt")
+            try await Task.sleep(for: .milliseconds(500))
+            try #require(window.parts.keys.contains("keep-key"), "no line after the Send")
+            hub.holdsReceipts = false
+            hub.letGo()
+            try await Self.until { store.pending == nil && !store.sending }
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(window.parts.keys.contains("keep-key"), "the end of the earlier send took the line about the key away")
+            #expect(hub.messages == [key, plain] && store.draft(for: "manager") == key)
+            // the same, when the earlier send is a Keep it of the same words: its end leaves the line of the later Send
+            hub.holdsReceipts = true
+            #expect(window.press("keep-key"))
+            try await Self.until { hub.messages.count == 3 }
+            store.setDraft(key, for: "manager")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(window.press("send-goal"), "no Send while the Keep it waits for its receipt")
+            try await Task.sleep(for: .milliseconds(500))
+            try #require(window.parts.keys.contains("keep-key"), "no line after the Send")
+            hub.holdsReceipts = false
+            hub.letGo()
+            try await Self.until { store.pending == nil && !store.sending }
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(window.parts.keys.contains("keep-key"), "the end of the Keep it took the line of the same key away")
+            #expect(hub.messages == [key, plain, key] && store.draft(for: "manager") == key)
             store.setDraft("", for: "manager")
         } } }
     }
@@ -2296,6 +2347,7 @@ extension SampleFleetTests {
 /// picture's bytes and takes an answer to each request with the hub's receipt, and it keeps the body of each answer
 /// and the number of each picture that was read, in order. While `holdsPictures` is set,
 /// it holds the bytes of each picture, and while `holdsAnswers` is set its receipt of each answer, until `release`.
+/// While `failsReads` is set it fails each read of the fleet with 502, as a proxy whose hub went away.
 private final class PictureHub: LoopbackHub, @unchecked Sendable {
     /// Three small pictures, one colour each, drawn here: no photo, logo or name.
     static let pictures: [Data] = [UIColor.brown, UIColor.orange, UIColor.systemTeal].map { colour in
@@ -2309,6 +2361,7 @@ private final class PictureHub: LoopbackHub, @unchecked Sendable {
     private var pictureReads: [Int] = []
     private var picturesHeld = false
     private var answersHeld = false
+    private var readsFail = false
     private var held: [(connection: NWConnection, reply: Data)] = []
 
     init() { super.init(label: "founderizer.check.picture-hub") }
@@ -2324,6 +2377,10 @@ private final class PictureHub: LoopbackHub, @unchecked Sendable {
     var holdsAnswers: Bool {
         get { lock.withLock { answersHeld } }
         set { lock.withLock { answersHeld = newValue } }
+    }
+    var failsReads: Bool {
+        get { lock.withLock { readsFail } }
+        set { lock.withLock { readsFail = newValue } }
     }
 
     /// The bytes and receipts that it holds go, and it holds nothing more.
@@ -2341,6 +2398,7 @@ private final class PictureHub: LoopbackHub, @unchecked Sendable {
         note("\(request.method) \(request.path)")
         switch (request.method, request.path) {
         case ("GET", "/ui/mobile"):
+            if failsReads { return send(Self.reply(502, #"{"error": "bad gateway"}"#), on: connection) }
             send(Self.reply(200, Self.fleet), on: connection)
         case ("GET", let path) where path.hasPrefix("/ui/attachments/"):
             guard let id = Int(path.dropFirst("/ui/attachments/".count)), let index = Self.ids.firstIndex(of: id) else {
@@ -2547,9 +2605,7 @@ extension SampleFleetTests {
                 let store = Self.store(holder, named: "device-key-picture-check")
                 try #require(store.pending == nil, "the simulator holds a request of its own")
                 defer {
-                    if let left = store.pending {
-                        try? Outbox(file: support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                    }
+                    Self.clearOutbox()
                     let opened = FileManager.default.temporaryDirectory.appendingPathComponent("attachments")
                     for (id, number) in zip(PictureHub.ids, 1...) {
                         try? FileManager.default.removeItem(at: opened.appendingPathComponent("\(id)-ad-\(number).png"))
@@ -2635,24 +2691,29 @@ extension SampleFleetTests {
     }
 
     /// **The ticked options go as one answer, each once, in their order, and nothing changes them while the Send waits**
-    /// (owner feature `need_pictures`, a request whose options combine): behind another answer on its way, his Send
-    /// waits, after its wait with Undo (`MobileStore.hold`); the card stands folded with his answer meanwhile, so no tick
+    /// (owner feature `need_pictures`, a request whose options combine): while the hub answers no read, his Send waits
+    /// for it, after its wait with Undo (`MobileStore.hold`); the card stands folded with his answer meanwhile, so no tick
     /// and no Send takes a press until it went, and the hub gets `choices` and no words. The bug that this stops: he
-    /// changes the ticks while the Send waits, the card shows the new ones, and the old ones go. **The same on a card
-    /// with no pictures** (card 10, `NeedOptions`; found with the owner's point of 22 November 2026 on the phone's
-    /// cards): its rows have the ticks and Send. The bug that this stops: the card asks for several answers, and the
-    /// phone sends the first option that he presses.
+    /// changes the ticks while the Send waits, the card shows the new ones, and the old ones go. **Another card's answer
+    /// on its way holds none of it** (R23: each card has a lane of its own): once the hub answers again it goes, while
+    /// the hub still holds the receipt of card 7's answer. The bug that this stops: one card's answer that waits for its
+    /// receipt held every other card under "Sending…". **The same on a card with no pictures** (card 10, `NeedOptions`;
+    /// found with the owner's point of 22 November 2026 on the phone's cards): its rows have the ticks and Send. The bug
+    /// that this stops: the card asks for several answers, and the phone sends the first option that he presses.
     @MainActor @Test("ticked options go as one answer, and nothing changes them while the Send waits",
                      .timeLimit(.minutes(1)), arguments: [9, 10])
     func tickedOptionsGoAsOneAnswer(card: Int) async throws {
         try await Self.withPictureHub { store, hub in
             let need = try #require(store.openNeeds.first { $0.id == card })
             store.answerWait = .milliseconds(100)
-            // another answer on its way, whose receipt the hub holds
+            // another card's answer on its way, whose receipt the hub holds; then the hub answers no read
             hub.holdsAnswers = true
             store.press(needID: 7, choice: 0)
             try await Self.until { hub.answers.count == 1 }
-            try #require(hub.answers.first?.path == "/ui/needs/7" && store.sending)
+            try #require(hub.answers.first?.path == "/ui/needs/7" && store.isSending(in: .need(7)))
+            hub.failsReads = true
+            await store.refresh()
+            try #require(store.readError != nil && !store.canWrite(in: .need(card)), "the failed read lets a write go")
 
             let window = CardWindow(NeedCard(store: store, need: need, header: true))
             defer { window.close() }
@@ -2661,22 +2722,28 @@ extension SampleFleetTests {
             try await Task.sleep(for: .milliseconds(200))
             #expect(window.press("need-send-ticked-\(card)"))
             try await Task.sleep(for: .milliseconds(400))
-            try #require(store.waitingPresses[card] == .ticked([0, 2]), "the Send did not wait behind the other answer")
+            try #require(store.waitingPresses[card] == .ticked([0, 2]), "the Send did not wait for the hub")
 
             // while it waits: the card stands folded with his two options, and no tick or Send is there to press; Undo
             // stays, because nothing of it left the phone (F10, A5)
             let parts = Set(window.parts.keys)
             #expect(!parts.contains { $0.hasPrefix("need-tick-\(card)-") })
             #expect(!parts.contains("need-send-ticked-\(card)"))
-            #expect(parts.contains("need-undo-\(card)"), "the Send that waits behind another answer has no Undo")
+            #expect(parts.contains("need-undo-\(card)"), "the Send that waits for the hub has no Undo")
 
-            // the other answer's receipt: the Send goes, with the indexes of the ticked options
-            hub.release()
+            // the hub answers again: the Send goes, with the indexes of the ticked options, while card 7's answer still
+            // waits for its receipt
+            hub.failsReads = false
+            await store.refresh()
             try await Self.until { hub.answers.count == 2 }
+            #expect(store.isSending(in: .need(7)), "the Send waited for the receipt of another card's answer")
             let answer = try #require(hub.answers.last)
             #expect(answer.path == "/ui/needs/\(card)")
             #expect(answer.body["choices"] as? [Int] == [0, 2])
             #expect(answer.body["answer"] == nil && answer.body["choice"] == nil)
+            hub.release()
+            try await Self.until { store.pending == nil && !store.sending }
+            #expect(hub.answers.count == 2)
         }
     }
 
@@ -2855,11 +2922,14 @@ extension SampleFleetTests {
     /// November 2026; `MobileStore.hold`): the card stands folded with his answer and Undo, nothing reaches the Outbox or
     /// the hub for the 5 seconds, then the answer goes as a press went before, once, and Undo after it does nothing. The
     /// bugs that this stops: an answer that goes before he could take it back, one that never goes, and an Undo after
-    /// the send that takes back an answer that went. **A press that waits for the hub after its 5 seconds keeps Undo
-    /// and has no check** (the owner, 22 November 2026: "cards on the phone are left with Sending... and never
-    /// complete"; `NeedCard.going`), and its Undo opens the card, and nothing of it reaches the hub. The bug that this
-    /// stops: behind another answer on its way the folded card showed the check and no Undo, so it read "done" while
-    /// nothing was saved or sent, and he could not take it back.
+    /// the send that takes back an answer that went. **Another card's answer on its way holds no press** (R23: each card
+    /// has a lane of its own): behind card 7's answer, whose receipt the hub holds, card 8's press goes after its 5
+    /// seconds at once. The bug that this stops: one card's answer that waits for its receipt held every other card.
+    /// **A press that waits for the hub after its 5 seconds keeps Undo and has no check** (the owner, 22 November 2026:
+    /// "cards on the phone are left with Sending... and never complete"; `NeedCard.going`), here while the hub answers
+    /// no read, and its Undo opens the card, and nothing of it reaches the hub. The bug that this stops: the folded card
+    /// of a press that waited (then behind another answer on its way) showed the check and no Undo, so it read "done"
+    /// while nothing was saved or sent, and he could not take it back.
     @MainActor @Test("a press waits 5 seconds with Undo on its folded card, goes once, and keeps Undo while it waits",
                      .timeLimit(.minutes(1)))
     func aPressWaitsFiveSecondsThenGoesOnce() async throws {
@@ -2890,27 +2960,42 @@ extension SampleFleetTests {
             #expect(hub.answers.count == 1)
 
             // behind another card's answer whose receipt the hub holds, his press on card 8 (open again: the hub's
-            // reading still lists it) waits for the hub after its wait with Undo: its folded line keeps Undo and has
-            // no check, and Undo opens the card, and nothing of it goes
+            // reading still lists it) goes after its wait with Undo, at once
             try await Self.until { window.parts.keys.contains("need-option-8-2") }
             try #require(window.parts.keys.contains("need-option-8-2"), "card 8 did not open again")
             store.answerWait = .milliseconds(100)
             hub.holdsAnswers = true
             store.press(needID: 7, choice: 0)
-            try await Self.until { hub.answers.count == 2 && store.sending }
+            try await Self.until { hub.answers.count == 2 && store.isSending(in: .need(7)) }
             #expect(window.press("need-option-8-2"))
+            try await Self.until { hub.answers.count == 3 }
+            #expect(hub.answers.map(\.path) == ["/ui/needs/8", "/ui/needs/7", "/ui/needs/8"]
+                        && store.isSending(in: .need(7)) && store.waitingPresses[8] == nil,
+                    "card 8's press waited behind card 7's answer")
+            hub.release()
+            try await Self.until { store.pending == nil && !store.sending }
+
+            // while the hub answers no read, his press on card 8 (open again) waits for the hub after its wait with
+            // Undo: its folded line keeps Undo and has no check, and Undo opens the card, and nothing of it goes
+            try await Self.until { window.parts.keys.contains("need-option-8-0") }
+            try #require(window.parts.keys.contains("need-option-8-0"), "card 8 did not open again")
+            hub.failsReads = true
+            await store.refresh()
+            try #require(store.readError != nil && !store.canWrite(in: .need(8)), "the failed read lets a write go")
+            #expect(window.press("need-option-8-0"))
             try await Self.until { store.waitingPresses[8] != nil && window.parts.keys.contains("need-undo-8") }
             let waiting = try #require(NeedCard.going(need, store: store, given: store.givenAnswer(to: 8)))
             #expect(waiting.waits && !waiting.checks, "a press that waits for the hub shows the check")
             #expect(window.parts.keys.contains("need-undo-8"), "a press that waits for the hub has no Undo")
             #expect(window.press("need-undo-8"))
-            try await Self.until { store.waitingPresses[8] == nil && window.parts.keys.contains("need-option-8-2") }
-            #expect(store.waitingPresses[8] == nil && window.parts.keys.contains("need-option-8-2"),
+            try await Self.until { store.waitingPresses[8] == nil && window.parts.keys.contains("need-option-8-0") }
+            #expect(store.waitingPresses[8] == nil && window.parts.keys.contains("need-option-8-0"),
                     "Undo did not open the card")
-            hub.release()
-            try await Self.until { store.pending == nil && !store.sending }
+            hub.failsReads = false
+            await store.refresh()
             try await Task.sleep(for: .milliseconds(600))
-            #expect(hub.answers.map(\.path) == ["/ui/needs/8", "/ui/needs/7"], "the press that he took back went")
+            #expect(store.readError == nil && store.pending == nil && !store.sending)
+            #expect(hub.answers.map(\.path) == ["/ui/needs/8", "/ui/needs/7", "/ui/needs/8"], "the press that he took back went")
         }
     }
 
@@ -3125,11 +3210,7 @@ extension SampleFleetTests {
                 defer { try? holder.remove() }
                 let store = Self.store(holder, named: "device-key-mark-check")
                 try #require(store.pending == nil, "the simulator holds a request of its own")
-                defer {
-                    if let left = store.pending {
-                        try? Outbox(file: support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                    }
-                }
+                defer { Self.clearOutbox() }
                 store.addressText = address
                 await store.connect()
                 try #require(store.canWrite && (store.snapshot?.answered_needs ?? []).count == 5)
@@ -3264,9 +3345,9 @@ extension SampleFleetTests {
 
 /// **A hub that gives this phone a key for a code, and asks for it on each read and each answer** (owner devices,
 /// MOBILE-APP.md 7): a request with no key gets the hub's refusal `device_key_required`, which is for good. Its read has
-/// three open requests of the manager's, each with three options. While `holdsAnswers` is set it holds the receipt of
-/// each answer until `letGo`, and while `holdsFiles` is set its answer to each file. It keeps each answer's route and
-/// whether it came with the key, in order.
+/// the open requests of the manager's that `cards` names (7, 8 and 9 unless a check names others), each with three
+/// options. While `holdsAnswers` is set it holds the receipt of each answer until `letGo`, and while `holdsFiles` is
+/// set its answer to each file. It keeps each answer's route and whether it came with the key, in order.
 private final class KeyHub: LoopbackHub, @unchecked Sendable {
     static let key = "a-key-of-the-leave-check"
     private var bodies: [(path: String, keyed: Bool)] = []
@@ -3277,8 +3358,15 @@ private final class KeyHub: LoopbackHub, @unchecked Sendable {
     private var created = 1_800_000_200.0
     private var tagging = false
     private var numbers: [String] = []
+    private var cardIDs = [7, 8, 9]
 
     init() { super.init(label: "founderizer.check.key-hub") }
+
+    /// The open requests of its read.
+    var cards: [Int] {
+        get { lock.withLock { cardIDs } }
+        set { lock.withLock { cardIDs = newValue } }
+    }
 
     /// While it is set, its read carries a tag, and a read that names that tag gets 304 with no body and no time: a
     /// quiet fleet, as the hub answers it.
@@ -3310,6 +3398,12 @@ private final class KeyHub: LoopbackHub, @unchecked Sendable {
         set { lock.withLock { holdingFiles = newValue } }
     }
 
+    /// The oldest receipt that it holds goes; it holds the others.
+    func letGoFirst() {
+        let first = lock.withLock { held.isEmpty ? nil : held.removeFirst() }
+        if let first { send(first.reply, on: first.connection) }
+    }
+
     /// The receipts that it holds go; it holds the next ones while `holdsAnswers` is set.
     func letGo() {
         let going = lock.withLock { () -> [(connection: NWConnection, reply: Data)] in
@@ -3338,8 +3432,8 @@ private final class KeyHub: LoopbackHub, @unchecked Sendable {
             send(Self.reply(200, #"{"device": "phone-check", "label": "iPhone", "key": "\#(Self.key)"}"#), on: connection)
         case ("GET", "/ui/mobile"):
             guard keyed else { return send(Self.reply(403, Self.refusal), on: connection) }
-            guard lock.withLock({ tagging }) else { return send(Self.reply(200, Self.fleet), on: connection) }
-            let tag = "\"gen-key-1\"", bytes = Data(Self.fleet.utf8)
+            guard lock.withLock({ tagging }) else { return send(Self.reply(200, fleet()), on: connection) }
+            let tag = "\"gen-key-1\"", bytes = Data(fleet().utf8)
             if request.headers["if-none-match"] == tag {
                 send(Data("HTTP/1.1 304 Not Modified\r\nETag: \(tag)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8),
                      on: connection)
@@ -3388,34 +3482,38 @@ private final class KeyHub: LoopbackHub, @unchecked Sendable {
         }
     }
 
-    /// The hub's compact read: requests 7, 8 and 9 of the manager's.
-    private static let fleet: String = {
+    /// The hub's compact read: the requests of the manager's that `cards` names.
+    private func fleet() -> String {
         func card(_ id: Int) -> [String: Any] {
             ["id": id, "by": "manager", "title": "Which day goes the newsletter?", "why": "The draft is ready.", "todo": "",
              "raised": 1_799_999_000 + id, "answer": NSNull(), "answered": NSNull(),
              "options": ["Monday", "Tuesday", "Friday"]]
         }
-        let fleet: [String: Any] = [
+        let read: [String: Any] = [
             "schema_version": 1, "db": "gen-key", "time": 1_800_000_000,
             "ui_features": ["mobile", "need_options", "attachments"],
-            "agents": [], "needs": [card(7), card(8), card(9)], "tasks": [], "recent": [], "holds": [], "outcomes": [],
+            "agents": [], "needs": cards.map(card), "tasks": [], "recent": [], "holds": [], "outcomes": [],
         ]
-        return (try? JSONSerialization.data(withJSONObject: fleet)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
-    }()
+        return (try? JSONSerialization.data(withJSONObject: read)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
 }
 
 extension SampleFleetTests {
     /// **Answers that wait as the app leaves the front go with this phone's key, the key goes once each of them started,
     /// and no answer ever goes without it** (`MobileStore.lockKeyAtTheLeave`, `canWrite`; the review of 21 November
-    /// 2026). A request with no key is refused for good, and the phone then asks to be enrolled again. The bugs that this
-    /// stops: the key kept only for the first answer, so the second goes later with none; a press that waits and goes
-    /// with no key once the key is locked; the key kept in memory until each send's receipt came.
+    /// 2026). A request with no key is refused for good, and the phone then asks to be enrolled again. **Each card has
+    /// a lane of its own** (R23): of five answers at the leave, four go at once, one in each slot, and the fifth is
+    /// saved and waits in line for a slot, with the key kept for it until it goes (R23's first reader of round 6). The
+    /// bugs that this stops: the key kept only for the answers that went first, so the one that waits in line stays
+    /// unsent until the return, or goes later with no key; a press that waits and goes with no key once the key is
+    /// locked; the key kept in memory until each send's receipt came.
     @MainActor @Test("answers that wait at the leave go with the key, which goes once they started, and none goes without it",
                      .timeLimit(.minutes(1)))
     func answersAtTheLeaveGoWithTheKey() async throws {
         try await Self.withoutHub {
             try await Self.keepingReadings {
                 let hub = KeyHub()
+                hub.cards = [4, 5, 6, 7, 8, 9]
                 defer { hub.stop() }
                 let address = try await hub.start()
                 // A key of the check's own: the key of an enrolled phone is never touched.
@@ -3424,30 +3522,32 @@ extension SampleFleetTests {
                 defer { try? holder.remove() }
                 let store = Self.store(holder, named: "device-key-leave-check")
                 try #require(store.pending == nil, "the simulator holds a request of its own")
-                defer {
-                    if let left = store.pending {
-                        try? Outbox(file: Self.support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                    }
-                }
+                defer { Self.clearOutbox() }
                 await store.openLink(try #require(URL(string: "fleet://enroll?hub=\(address)&code=ABCD-2345")))
-                try #require(store.keyState == .ready && store.canWrite && store.openNeeds.map(\.id) == [9, 8, 7])
+                try #require(store.keyState == .ready && store.canWrite)
+                try #require(store.openNeeds.map(\.id) == [9, 8, 7, 6, 5, 4])
 
-                // two answers wait at the leave, and the hub holds each receipt: the second waits behind the first,
-                // with the key in hand for it
+                // five answers wait at the leave, and the hub holds each receipt: four go, one in each slot, and the
+                // fifth is saved and waits in line for a slot, with the key in hand for it (past the leave's look at
+                // what waits, every 50 ms)
                 hub.holdsAnswers = true
-                store.hold(needID: 7, choice: 0)
-                store.hold(needID: 8, choice: 1)
+                for need in 5...9 { store.hold(needID: need, choice: 0) }
                 store.setForeground(false)
                 store.lockKeyAtTheLeave()
-                try await Self.until { hub.answers.count == 1 }
-                #expect(store.keyState == .ready && store.waitingPresses[8] != nil, "the key went before the second answer")
-                hub.letGo()
-                try await Self.until { hub.answers.count == 2 }
-                // the second started with the key: the key goes, while its receipt is still on its way (within a second:
-                // the client's own limit of 15 seconds would end that send, and the key with it)
+                try await Self.until { hub.answers.count == 4 && store.waitingPresses.isEmpty }
+                try await Task.sleep(for: .milliseconds(300))
+                let inLine = (5...9).filter { store.outboxQueue.waitsForSlot(.need($0)) }
+                try #require(hub.answers.count == 4 && inLine.count == 1, "the fifth answer does not wait in line")
+                #expect(store.keyState == .ready, "the key went before the answer that waits in line")
+                // a receipt gives its slot to that answer, which goes with the key
+                hub.letGoFirst()
+                try await Self.until { hub.answers.count == 5 }
+                #expect(hub.answers.last?.path == "/ui/needs/\(inLine[0])", "the answer in line did not go")
+                // it started with the key: the key goes, while its receipt and three others are still on their way
+                // (within a second: the client's own limit of 15 seconds would end those sends, and the key with them)
                 for _ in 0..<50 where store.keyState != .locked { try await Task.sleep(for: .milliseconds(20)) }
-                #expect(store.keyState == .locked && hub.heldCount == 1, "the key stayed until the sends ended")
-                // iOS's time in the background lasts until that receipt has come, and ends with it
+                #expect(store.keyState == .locked && hub.heldCount == 4, "the key stayed until the sends ended")
+                // iOS's time in the background lasts until those receipts have come, and ends with them
                 #expect(store.holdsBackgroundTime, "the background time ended before the last answer's receipt")
                 hub.holdsAnswers = false
                 hub.letGo()
@@ -3460,13 +3560,14 @@ extension SampleFleetTests {
                         "a write waits for the key with no reason on the page")
                 // an answer waits for it and nothing goes; with the key back (a new code here, Face ID in the app) it
                 // goes
-                store.hold(needID: 9, choice: 2)
-                store.releaseHeld(9)
+                store.hold(needID: 4, choice: 2)
+                store.releaseHeld(4)
                 try await Task.sleep(for: .milliseconds(800))
-                #expect(hub.answers.count == 2 && store.waitingPresses[9] != nil, "an answer went with the key locked")
+                #expect(hub.answers.count == 5 && store.waitingPresses[4] != nil, "an answer went with the key locked")
                 #expect(await store.enroll(code: "ABCD-2345") == nil)
-                try await Self.until { hub.answers.count == 3 && !store.sending }
-                #expect(hub.answers.map(\.path) == ["/ui/needs/7", "/ui/needs/8", "/ui/needs/9"])
+                try await Self.until { hub.answers.count == 6 && !store.sending }
+                #expect(Set(hub.answers.prefix(5).map(\.path)) == Set((5...9).map { "/ui/needs/\($0)" }))
+                #expect(hub.answers.last?.path == "/ui/needs/4")
                 #expect(hub.answers.filter { !$0.keyed }.isEmpty, "an answer went without the key")
                 #expect(!store.needsEnrollment)
             }
@@ -3491,11 +3592,7 @@ extension SampleFleetTests {
                 defer { try? holder.remove() }
                 let store = Self.store(holder, named: "device-key-keyhub-check")
                 try #require(store.pending == nil, "the simulator holds a request of its own")
-                defer {
-                    if let left = store.pending {
-                        try? Outbox(file: support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                    }
-                }
+                defer { Self.clearOutbox() }
                 await store.openLink(try #require(URL(string: "fleet://enroll?hub=\(address)&code=ABCD-2345")))
                 try #require(store.keyState == .ready && store.canWrite && store.openNeeds.map(\.id) == [9, 8, 7])
                 try await body(store, hub)
@@ -3527,7 +3624,7 @@ extension SampleFleetTests {
             #expect(store.waitsUnsent(for: 7) && store.canRetry)
             await store.retry()
             try await Self.until { hub.answers.count == 2 && !store.sending && store.pending == nil }
-            #expect(hub.answers.map(\.path) == ["/ui/needs/7", "/ui/needs/8"])
+            #expect(Set(hub.answers.map(\.path)) == ["/ui/needs/7", "/ui/needs/8"])
             #expect(hub.answers.filter { !$0.keyed }.isEmpty, "an answer went without the key")
         }
     }
@@ -3757,8 +3854,31 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
     private var commandRoutes: [String] = []
     private var sentWords: [String] = []
     private var badRows: Set<Int> = []
+    private var otherChats: [String] = []
+    private var heldChatNames: Set<String> = []
+    private var chatsTaken = false
+    private var chatLines: [String] = []
+    private var chatItems: [String: [[String: Any]]] = [:]
 
     init() { super.init(label: "founderizer.check.answer-hub") }
+
+    /// Agents of their own chats beside the manager (owner feature `direct_chat`), each with a chat that holds the
+    /// messages that the hub took, a held one too.
+    var chats: [String] {
+        get { lock.withLock { otherChats } }
+        set { lock.withLock { otherChats = newValue } }
+    }
+    /// Its messages get their receipt (else every message is cut), and those to these agents wait for `letGo`.
+    var takesChats: Bool {
+        get { lock.withLock { chatsTaken } }
+        set { lock.withLock { chatsTaken = newValue } }
+    }
+    var heldChats: Set<String> {
+        get { lock.withLock { heldChatNames } }
+        set { lock.withLock { heldChatNames = newValue } }
+    }
+    /// Each message that came, as "<agent>: <words>", in the order the hub read it.
+    var chatOrder: [String] { lock.withLock { chatLines } }
 
     var mode: Mode {
         get { lock.withLock { answering } }
@@ -3790,10 +3910,29 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
         get { lock.withLock { holding } }
         set { lock.withLock { holding = newValue } }
     }
+    /// **The receipts that it holds are lost**: the hub took each of those writes, and cuts its connection before its
+    /// answer; it holds no more.
+    func cutHeld() {
+        let cut = lock.withLock { () -> [NWConnection] in
+            holding = false
+            heldChatNames = []
+            defer { held = [] }
+            return held.map(\.connection)
+        }
+        for connection in cut { connection.cancel() }
+    }
+    var heldCount: Int { lock.withLock { held.count } }
+
+    func releaseOneReceipt() {
+        let next = lock.withLock { held.isEmpty ? nil : held.removeFirst() }
+        if let next { send(next.reply, on: next.connection) }
+    }
+
     /// The receipts that it holds go, and it holds no more.
     func letGo() {
         let going = lock.withLock { () -> [(connection: NWConnection, reply: Data)] in
             holding = false
+            heldChatNames = []
             defer { held = [] }
             return held
         }
@@ -3828,8 +3967,31 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
         case "GET /ui/mobile/chat/manager":
             send(Self.reply(200, chat()), on: connection)
         case "POST /ui/messages":
-            lock.withLock { messageCount += 1 }
-            connection.cancel()
+            let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
+            let to = fields["recipient"] as? String ?? "manager"
+            let (holds, takes) = lock.withLock { () -> (Bool, Bool) in
+                messageCount += 1
+                chatLines.append("\(to): \(fields["text"] as? String ?? "")")
+                return (holding || heldChatNames.contains(to), chatsTaken)
+            }
+            guard holds || takes else { return connection.cancel() }
+            let id = fields["request_id"] as? String ?? ""
+            lock.withLock {
+                chatItems[to, default: []].append([
+                    "kind": "message", "ts": 1_800_000_100 + messageCount, "id": id, "text": fields["text"] as? String ?? "",
+                    "attachments": [Int](), "client": request.headers["x-fleet-client"] ?? ""])
+            }
+            var receipt: [String: Any] = ["ok": true, "request_id": id, "event_id": 501, "replayed": false,
+                                          "client": request.headers["x-fleet-client"] ?? "", "created": 1_800_000_100]
+            // (a message to an agent of its own chat names it, as the hub's receipt does)
+            if let named = fields["recipient"] as? String { receipt["recipient"] = named }
+            let reply = Self.reply(200, Self.json(receipt))
+            let kept = lock.withLock { () -> Bool in
+                guard holding || heldChatNames.contains(to) else { return false }
+                held.append((connection, reply))
+                return true
+            }
+            if !kept { send(reply, on: connection) }
         case "POST /ui/needs/7/talk", "POST /ui/needs/8/talk", "POST /ui/tasks/41/control":
             let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
             lock.withLock {
@@ -3845,7 +4007,13 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
                 receipt["changed"] = true
                 receipt["hold"] = ["id": 91, "task": 41, "kind": "pause", "state": "requested", "attempt": 1]
             }
-            send(Self.reply(200, Self.json(receipt)), on: connection)
+            let reply = Self.reply(200, Self.json(receipt))
+            let kept = lock.withLock { () -> Bool in
+                guard holding else { return false }
+                held.append((connection, reply))
+                return true
+            }
+            if !kept { send(reply, on: connection) }
         case "POST /ui/needs/7", "POST /ui/needs/8", "POST /ui/needs/9/secret":
             let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
             let item = Int(request.path.split(separator: "/")[2]) ?? 0
@@ -3878,6 +4046,13 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
             }
             send(reply, on: connection)
         default:
+            // the chat of another agent of its own: the messages that the hub took
+            if route.hasPrefix("GET /ui/mobile/chat/") {
+                let agent = String(request.path.split(separator: "/").last ?? "")
+                let (database, items) = lock.withLock { (generation, chatItems[agent] ?? []) }
+                return send(Self.reply(200, Self.json(["db": database, "agent": agent, "items": items,
+                                                       "cursor": 1_800_000_200] as [String: Any])), on: connection)
+            }
             send(Self.reply(404, #"{"error": "not found"}"#), on: connection)
         }
     }
@@ -3901,8 +4076,8 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
     /// The hub's compact read: the requests open in it, and answered the ones whose answer it took or another hand
     /// gave.
     private func fleet() -> String {
-        let (database, answered, words, manager, bad) = lock.withLock {
-            (generation, Set(took.map(\.item) + elsewhere), wordsOnEight, managerListed, badRows)
+        let (database, answered, words, manager, bad, others) = lock.withLock {
+            (generation, Set(took.map(\.item) + elsewhere), wordsOnEight, managerListed, badRows, otherChats)
         }
         func card(_ id: Int) -> [String: Any] {
             let options = id == 7 ? ["Refund it", "Offer a 20% voucher", "Say no, politely"]
@@ -3932,9 +4107,10 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
         return Self.json([
             "schema_version": 1, "db": database, "time": 1_800_000_000,
             "ui_features": ["mobile", "need_options", "need_clarify", "task_controls", "secret_clarify_phone"]
-                + (words ? [NeedRecommended.feature] : []),
-            "agents": manager ? [["name": "manager", "role": "manager", "runtime": "claude", "open_tasks": 0,
-                                  "usage": []] as [String: Any]] : [],
+                + (words ? [NeedRecommended.feature] : []) + (others.isEmpty ? [] : ["direct_chat"]),
+            "agents": (manager ? [["name": "manager", "role": "manager", "runtime": "claude", "open_tasks": 0,
+                                   "usage": []] as [String: Any]] : [])
+                + others.map { ["name": $0, "role": "worker", "runtime": "claude", "open_tasks": 0, "usage": []] as [String: Any] },
             "needs": open,
             "answered_needs": ([7, 8].filter(answered.contains).map(card) + (answered.contains(9) ? [keyCard()] : [])).map(sent),
             "tasks": [], "recent": [], "holds": [], "outcomes": [],
@@ -3943,8 +4119,18 @@ private final class AnswerHub: LoopbackHub, @unchecked Sendable {
 }
 
 extension SampleFleetTests {
+    /// The key comes back, as Face ID gives it (`MobileStore.unlock`).
+    @MainActor private static func unlock(_ store: MobileStore, _ presence: PresenceStandIn) async throws {
+        let unlocking = Task { await store.unlock() }
+        try await until { presence.asked }
+        presence.answer("the key of this check")
+        await unlocking.value
+    }
+
     /// Runs `body` with a store that read the answer hub, and leaves nothing of it: no key, no reading, no request.
-    @MainActor private static func withAnswerHub(_ body: (MobileStore, AnswerHub) async throws -> Void) async throws {
+    /// `presence`: the stand-in for Face ID that reads the check's key (`unlock`), for a check that locks the key.
+    @MainActor private static func withAnswerHub(presence: PresenceStandIn? = nil,
+                                                 _ body: (MobileStore, AnswerHub) async throws -> Void) async throws {
         // the generation of the drafts that the check's reads record goes with it: a later check's drafts stay
         let place = UserDefaults.standard.object(forKey: "answerDraftsPlace")
         defer {
@@ -3961,14 +4147,10 @@ extension SampleFleetTests {
                 let holder = DeviceKey(account: "device-key-answer-check")
                 try holder.remove()
                 defer { try? holder.remove() }
-                let store = MobileStore(deviceKey: holder)
+                let store = MobileStore(deviceKey: presence.map(holder.answering) ?? holder)
                 try #require(store.pending == nil, "the simulator holds a request of its own")
                 // whatever this check leaves in the Outbox goes with it
-                defer {
-                    if let left = store.pending {
-                        try? Outbox(file: support.appendingPathComponent("pending.json")).clear(matching: left.requestID)
-                    }
-                }
+                defer { Self.clearOutbox() }
                 store.addressText = address
                 await store.connect()
                 try #require(store.canWrite && store.openNeeds.map(\.id).sorted() == [7, 8, 9])
@@ -3989,9 +4171,12 @@ extension SampleFleetTests {
     /// request off the phone, nothing of it goes, and a press then goes. The bug that this stops: the request of the
     /// gone generation stayed for ever, also after a start of the app; it can never go (it goes only to its own),
     /// Settings offered no control for it, and every later answer of the phone waited behind it under "Sending…".
+    /// **Also a message of the old generation that is on its way when the generation changes** (R23): it leaves with
+    /// the same read, and its late receipt changes nothing of the new generation and sends nothing again.
     @MainActor @Test("a request of another generation leaves at the first read of the new one, and a press goes",
                      .timeLimit(.minutes(1)))
     func aRequestOfAnotherGenerationLeaves() async throws {
+        // (the drafts that it writes go back with the check: `withAnswerHub` keeps them, `keepingReadings`)
         try await Self.withAnswerHub { store, hub in
             // (a send that got no answer goes again by itself, `MobileStore.resends`: here the first send is the last)
             store.resends = 0
@@ -3999,15 +4184,31 @@ extension SampleFleetTests {
             store.press(needID: 7, choice: 0)
             try await Self.until { hub.tries.count == 1 && !store.sending }
             let cut = try #require(store.pending, "the cut answer is not in the Outbox")
-            try #require(cut.needID == 7 && cut.refusal == nil && !store.canWrite)
+            try #require(cut.needID == 7 && cut.refusal == nil &&
+                         !store.canWrite(in: .need(7)) && store.canWrite(in: .need(8)))
+            // a message of the old generation is on its way, in another lane: the hub holds its receipt
+            hub.listsManager = true
+            await store.refresh()
+            try #require(store.canChat(with: "manager"), "the manager takes no message here")
+            hub.holdsReceipts = true
+            store.setDraft("Ship the newsletter on Monday.", for: "manager")
+            Task { _ = await store.send(to: "manager") }
+            try await Self.until { hub.messageTries == 1 && store.isSending(in: .chat("manager")) }
 
-            // the hub's new generation: its first read takes the request off the phone
+            // the hub's new generation: its first read takes both requests off the phone
             hub.mode = .takes
             hub.database = "gen-answers-2"
             await store.refresh()
             try #require(store.snapshot?.db == "gen-answers-2" && store.readError == nil)
-            #expect(store.pending == nil, "the request of the old generation stays")
+            #expect(store.pending == nil, "a request of the old generation stays")
             #expect(try Outbox(file: Self.support.appendingPathComponent("pending.json")).load() == nil)
+            // the message's receipt comes late: nothing of the new generation takes it, and nothing goes again
+            hub.letGo()
+            // (its send holds no lane any more, so `sending` says nothing of it: its answer comes within this time)
+            try await Task.sleep(for: .milliseconds(500))
+            try await Self.until { !store.sending }
+            #expect(store.pending == nil && store.delivered == nil && hub.messageTries == 1,
+                    "the late receipt of the old generation's message changed the new one")
 
             // and a press goes
             store.press(needID: 8, choice: 1)
@@ -4087,55 +4288,157 @@ extension SampleFleetTests {
         }
     }
 
-    /// **A press that waits behind an answer that did not go says so, with Try again** (the owner, 22 November 2026:
-    /// "cards on the phone are left with Sending... and never complete"; `NeedFooter.stoppedAhead`): the hub cuts card
-    /// 7's answer and still lists 7 as open; a press on card 8 waits behind it, and the line under card 8 says "Not
-    /// sent" with Try again, not "Sending…"; its folded line keeps the ring of a press that waits (F10, B1; VoiceOver
-    /// reads it "Sending"); Try again sends card 7's request, and card 8's answer goes after it, each once. The bug
-    /// that this stops: card 8 said "Sending…" with no end, no reason and nothing to press, while the request that
-    /// held it waited for a Try again that only card 7 or Settings offered.
-    @MainActor @Test("a press behind an answer that did not go says Not sent with Try again, and goes after it",
+    /// **A stopped answer and a chat that waits for its receipt hold no other lane, and a chat's second message waits
+    /// behind its first** (R23's acceptance, through the phone's own sends: `OutboxScope`, `MobileStore.canWrite(in:)`,
+    /// `drain`): the hub cuts card 8's answer and still lists 8 as open, and card 8 shows "Not sent" with Try again;
+    /// Nova's message waits for its receipt, which the hub holds; meanwhile card 7's press and Atlas's message go and
+    /// the hub takes them, and Nova's second message waits in her lane, unsent; at her first message's receipt the
+    /// second goes, after it; Try again then sends card 8's request once. The bugs that this stops: one request that
+    /// waits for its receipt held every other chat and card; a chat's later message overtook an earlier one; a stopped
+    /// answer left its card with no Try again.
+    @MainActor @Test("a stopped answer and a held chat hold no other lane, and a chat's second message waits behind its first",
                      .timeLimit(.minutes(1)))
     func aPressBehindAStoppedAnswerSaysSo() async throws {
+        // (the drafts that it writes go back with the check: `withAnswerHub` keeps them, `keepingReadings`)
         try await Self.withAnswerHub { store, hub in
             store.answerWait = .milliseconds(100)
             // (a send that got no answer goes again by itself, `MobileStore.resends`: here the first send is the last)
             store.resends = 0
+            hub.chats = ["nova", "atlas"]
+            hub.takesChats = true
+            await store.refresh()
+            try #require(store.canChat(with: "nova") && store.canChat(with: "atlas"), "the chats take no message here")
             hub.mode = .cutsBefore
-            store.press(needID: 7, choice: 0)
+            store.press(needID: 8, choice: 0)
             try await Self.until { hub.tries.count == 1 && !store.sending }
-            try #require(store.pending?.needID == 7 && store.pending?.refusal == nil && store.canRetry)
+            try #require(store.pending?.needID == 8 && store.pending?.refusal == nil && store.canRetry)
 
+            let stoppedCard = try #require(store.openNeeds.first { $0.id == 8 })
+            let eightWindow = CardWindow(NeedCard(store: store, need: stoppedCard, header: true))
+            defer { eightWindow.close() }
+            try await Task.sleep(for: .milliseconds(300))
+            let eightWords = eightWindow.labels
+            #expect(eightWords.contains { $0.contains("Not sent") } && eightWords.contains { $0.contains("Try again") },
+                    "the stopped card does not show Not sent with Try again")
+
+            // Nova's message waits for its receipt, and her second one waits behind it, unsent
             hub.mode = .takes
-            let need = try #require(store.openNeeds.first { $0.id == 8 })
+            hub.heldChats = ["nova"]
+            store.setDraft("Check the deploy.", for: "nova")
+            Task { _ = await store.send(to: "nova") }
+            try await Self.until { hub.chatOrder == ["nova: Check the deploy."] && store.isSending(in: .chat("nova")) }
+            store.setDraft("Then tag the release.", for: "nova")
+            Task { _ = await store.send(to: "nova") }
+            try await Self.until { store.outboxQueue.requests(in: .chat("nova")).count == 2 }
+
+            // card 7's press and Atlas's message go meanwhile, and the hub takes them
+            let need = try #require(store.openNeeds.first { $0.id == 7 })
             let window = CardWindow(NeedCard(store: store, need: need, header: true))
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(300))
-            #expect(window.press("need-option-8-1"))
-            try await Self.until { store.waitingPresses[8] != nil }
-            // past the second after which "Sending…" comes under a card
-            try await Task.sleep(for: .milliseconds(1_300))
-            let words = window.labels
-            #expect(words.contains { $0.contains("Not sent") } && words.contains { $0.contains("Try again") },
-                    "the card of a press that waits behind an answer that did not go does not say so")
-            // (the words "Sending…" under the card; the ring's own VoiceOver word is "Sending", with no "…")
-            #expect(!words.contains { $0.contains("Sending…") }, "the card says Sending… while nothing goes")
-            #expect(window.parts.keys.contains("need-ring-8"), "the press that waits has no ring")
-            #expect(window.parts.keys.contains("waiting-answer"))
+            let pressed = window.press("need-option-7-1")
+            #expect(pressed)
+            store.setDraft("Run the benchmarks.", for: "atlas")
+            let held = await store.send(to: "atlas")
+            #expect(held == nil)
+            try await Self.until { hub.taken == [7] && store.pending(in: .chat("atlas")) == nil }
+            #expect(hub.chatOrder == ["nova: Check the deploy.", "atlas: Run the benchmarks."],
+                    "Nova's second message went before her first one's receipt")
+            #expect(store.outboxQueue.requests(in: .chat("nova")).map(\.text) == ["Check the deploy.", "Then tag the release."])
+            #expect(store.pending(in: .need(8))?.needID == 8 && store.pending(in: .need(8))?.refusal == nil,
+                    "card 8's stopped answer left the Outbox before Try again")
+
+            // at Nova's first receipt her second message goes, after it
+            hub.letGo()
+            try await Self.until {
+                store.outboxQueue.requests(in: .chat("nova")).isEmpty && !store.isSending(in: .chat("nova"))
+            }
+            #expect(hub.chatOrder == ["nova: Check the deploy.", "atlas: Run the benchmarks.", "nova: Then tag the release."])
 
             await store.retry()
             try await Self.until { hub.taken.count == 2 && store.pending == nil && !store.sending }
-            #expect(hub.taken == [7, 8] && hub.tries == ["/ui/needs/7", "/ui/needs/7", "/ui/needs/8"])
+            #expect(hub.taken == [7, 8] && hub.tries == ["/ui/needs/8", "/ui/needs/7", "/ui/needs/8"])
+        }
+    }
+
+    /// **A message whose receipt was lost, and that a read finds in its chat, lets the message behind it go** (R23, the
+    /// readers' round 2): Nova's first message reaches the hub, which writes it to her chat and loses its receipt,
+    /// while her second one waits behind it; the next read finds the first in Nova's chat and ends it, and the second
+    /// goes by itself, after it, once. The bug that this stops: the read ended the first and left the second in the
+    /// Outbox with no send and no Try again, and every later message to Nova waited behind it. **Also when the four
+    /// other lanes have more and the key locks before a slot opens** (R23's readers of round 4): the claim of the slot
+    /// took the second's place in line and its send stopped at the locked key, so after the unlock it waited for ever.
+    @MainActor @Test("a message that a read confirms after its receipt was lost lets the next one go",
+                     .timeLimit(.minutes(1)))
+    func aMessageThatAReadConfirmsLetsTheNextOneGo() async throws {
+        let presence = PresenceStandIn()
+        try await Self.withAnswerHub(presence: presence) { store, hub in
+            // (a send that got no answer goes again by itself, `MobileStore.resends`: here the first send is the last)
+            store.resends = 0
+            let otherChats = ["atlas", "orla", "sage", "remy"]
+            hub.chats = ["nova"] + otherChats
+            hub.takesChats = true
+            await store.refresh()
+            try #require(store.canChat(with: "nova"), "Nova's chat takes no message here")
+            hub.heldChats = ["nova"]
+            store.setDraft("Check the deploy.", for: "nova")
+            Task { _ = await store.send(to: "nova") }
+            try await Self.until { hub.chatOrder == ["nova: Check the deploy."] && store.isSending(in: .chat("nova")) }
+            store.setDraft("Then tag the release.", for: "nova")
+            Task { _ = await store.send(to: "nova") }
+            try await Self.until { store.outboxQueue.requests(in: .chat("nova")).count == 2 }
+
+            // the hub took the first one and its receipt is lost: the send stops there, and the second waits unsent
+            try await Self.until { hub.heldCount == 1 }
+            try #require(hub.heldCount == 1)
+            hub.cutHeld()
+            try await Self.until { !store.isSending(in: .chat("nova")) }
+            #expect(hub.chatOrder == ["nova: Check the deploy."], "the second message went before the first one's receipt")
+            #expect(store.outboxQueue.requests(in: .chat("nova")).map(\.text) == ["Check the deploy.", "Then tag the release."])
+
+            hub.heldChats = Set(otherChats)
+            defer { hub.letGo() }
+            for agent in otherChats {
+                store.setDraft("Hold this slot.", for: agent)
+                Task { _ = await store.send(to: agent) }
+            }
+            try await Self.until { hub.heldCount == 4 }
+            try #require(hub.heldCount == 4 && store.outboxQueue.sendingScopes.count == 4)
+            for agent in otherChats {
+                store.setDraft("More for \(agent).", for: agent)
+                Task { _ = await store.send(to: agent) }
+            }
+            try await Self.until { otherChats.allSatisfy { store.outboxQueue.requests(in: .chat($0)).count == 2 } }
+            store.setDraft("Check the deploy.", for: "nova")
+            await store.refresh()
+            try #require(store.outboxQueue.requests(in: .chat("nova")).map(\.text) == ["Then tag the release."])
+            #expect(store.draft(for: "nova") == "Check the deploy.", "the read cleared a newly typed draft")
+
+            // the key locks before a slot opens: the second keeps its place in line, and goes at the unlock
+            try await Self.unlock(store, presence)
+            store.lockKey()
+            hub.releaseOneReceipt()
+            try await Self.until { hub.heldCount == 3 && store.outboxQueue.sendingScopes.count == 3 }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(!hub.chatOrder.contains("nova: Then tag the release."), "the second went with the key locked")
+            try await Self.unlock(store, presence)
+            try await Self.until { store.pending(in: .chat("nova")) == nil }
+            #expect(store.pending(in: .chat("nova")) == nil, "the second waited after the unlock")
+            hub.letGo()
+            try await Self.until { store.outboxQueue.isEmpty && !store.sending }
+            #expect(store.outboxQueue.isEmpty && !store.sending)
+            #expect(hub.chatOrder.filter { $0.hasPrefix("nova:") } == ["nova: Check the deploy.", "nova: Then tag the release."])
         }
     }
 
     /// **An answer on its way has the ring in the check's place, and no word; the hub's receipt puts the check there**
     /// (F10, B1: the owner's "Yes, as drawn" of 22 November 2026 to "a ring that turns, then the check, with no word";
-    /// `NeedCard.going`, `SendingRing`): while the hub holds the receipt of card 7's answer, its folded line has the
-    /// ring, which VoiceOver reads as "Sending", and no Undo, and nothing under the card says "Sending…", past the
-    /// second after which those words came; a press on card 8 that waits behind it has the ring and Undo, since nothing
-    /// of it left the phone. At the receipt the ring goes and the check stands. The bugs that this stops: an answer on
-    /// its way with no sign, or with the words that he called bad, and a check that says "done" before the hub had it.
+    /// `NeedCard.going`, `SendingRing`): while the hub holds the receipt of card 7's answer and the other three concurrent
+    /// scope slots, card 7's folded line has the ring, which VoiceOver reads as "Sending", and no Undo, and nothing under
+    /// the card says "Sending…", past the second after which those words came. **A press on card 8 while every scope slot
+    /// is taken is saved and waits in line for one** (R23's first reader of round 5): it has the ring and no Undo, as an
+    /// answer on its way, and nothing of it reaches the hub before a slot opens. At the receipt the ring goes and the
+    /// check stands.
     @MainActor @Test("an answer on its way has the ring and no word, and the check once the hub took it",
                      .timeLimit(.minutes(1)))
     func anAnswerOnItsWayHasTheRingThenTheCheck() async throws {
@@ -4148,11 +4451,25 @@ extension SampleFleetTests {
             defer { other.close() }
             try await Task.sleep(for: .milliseconds(300))
             store.answerWait = .milliseconds(100)
+            // the manager's chat takes a message here, for the fourth lane (`AnswerHub.listsManager`)
+            hub.listsManager = true
+            await store.refresh()
+            try #require(store.canChat(with: "manager"), "the manager takes no message here")
             hub.holdsReceipts = true
             #expect(window.press("need-option-7-0"))
-            try await Self.until { hub.tries.count == 1 && store.sending }
+            // Occupy the remaining 3 concurrent scope slots so card 8's answer waits in line for one.
+            Task { _ = await store.clarify(needID: 9, words: "Which environment?") }
+            Task { await store.pause(task: 41) }
+            store.setDraft("Ping", for: "manager")
+            Task { _ = await store.send(to: "manager") }
+            try await Self.until { store.outboxQueue.sendingScopes.count == Outbox.maxConcurrentScopes }
+            // all four reached the hub, which holds their receipts, before card 8's press
+            try await Self.until {
+                Set(hub.tries) == ["/ui/needs/7", "/ui/needs/9/secret"] && hub.commands == ["/ui/tasks/41/control"]
+                    && hub.messageTries == 1
+            }
             #expect(other.press("need-option-8-1"))
-            try await Self.until { store.waitingPresses[8] != nil }
+            try await Self.until { store.outboxQueue.waitsForSlot(.need(8)) }
             // past the second after which "Sending…" stood under the card
             try await Task.sleep(for: .milliseconds(1_300))
             #expect(window.parts["need-ring-7"]?.accessibilityLabel == "Sending", "an answer on its way has no ring")
@@ -4161,11 +4478,12 @@ extension SampleFleetTests {
                     "words stand under the card of an answer on its way")
             #expect(NeedCard.going(seven, store: store, given: store.givenAnswer(to: 7))?.checks == false,
                     "the check stands before the hub took the answer")
-            #expect(other.parts.keys.contains("need-ring-8") && other.parts.keys.contains("need-undo-8"),
-                    "a press that waits for the hub has no ring or no Undo")
+            #expect(other.parts.keys.contains("need-ring-8") && !other.parts.keys.contains("need-undo-8"),
+                    "an answer that waits in line for a slot has no ring, or Undo that cannot take it back")
+            #expect(!hub.tries.contains("/ui/needs/8"), "card 8's answer went while every slot was taken")
 
             hub.letGo()
-            try await Self.until { hub.taken == [7, 8] && store.pending == nil && !store.sending }
+            try await Self.until { Set(hub.taken).isSuperset(of: [7, 8]) && store.pending == nil && !store.sending }
             try await Task.sleep(for: .milliseconds(300))
             #expect(!window.parts.keys.contains("need-ring-7"), "the ring stays once the hub took the answer")
             #expect(NeedCard.going(seven, store: store, given: store.givenAnswer(to: 7))?.checks == true,
@@ -4214,10 +4532,10 @@ extension SampleFleetTests {
             // his Try again is a send of his own; after a leave of the front nothing goes by itself
             hub.failsReads = 1
             await store.retry()
-            #expect(hub.tries.count == 6 && store.resend != nil)
+            #expect(hub.tries.count == 6 && !store.resendsLeft.isEmpty)
             store.setForeground(false)
             store.setForeground(true)
-            #expect(store.resend == nil && store.waitsUnsent(for: 8))
+            #expect(store.resendsLeft.isEmpty && store.waitsUnsent(for: 8))
             await store.refresh()
             try await Task.sleep(for: .milliseconds(400))
             #expect(hub.tries.count == 6, "it went by itself after a leave of the front")
@@ -4240,7 +4558,7 @@ extension SampleFleetTests {
             try await Self.until { hub.messageTries == 1 && !store.sending }
             await store.refresh()
             try await Task.sleep(for: .milliseconds(400))
-            #expect(hub.messageTries == 1 && store.resend == nil, "a chat message went again by itself")
+            #expect(hub.messageTries == 1 && store.resendsLeft.isEmpty, "a chat message went again by itself")
             #expect(store.pending != nil && store.pending?.needID == nil && store.pending?.refusal == nil,
                     "the cut message left the Outbox")
         }
@@ -4269,9 +4587,11 @@ extension SampleFleetTests {
     /// **A Pause and a message under a card go after a refused answer** (the owner, 22 November 2026: "cards on the
     /// phone are left with Sending... and never complete"; the doors `MobileStore.pause(task:)` and
     /// `talk(needID:words:)`): the hub refuses card 8's answer, and card 8 stays open; a task's Pause then goes, and so
-    /// does his message under card 7 after a second refusal; each refused request left the Outbox first. The bugs that
-    /// this stops: a door that saves a request while a refused one is in the Outbox, which refuses a second request, so
-    /// the phone says that sending is blocked and nothing goes; and a door that waits behind the refusal.
+    /// does his message under card 7 after a second refusal; **card 8's refusal stays in its own lane** (R23, the
+    /// readers' round 2), with its line and its Discard, and a new press on card 8 takes its place. The bugs that this
+    /// stops: a door that saves a request while a refused one is in the Outbox, which refuses a second request, so the
+    /// phone says that sending is blocked and nothing goes; a door that waits behind the refusal; and a write of
+    /// another lane that discards the refusal.
     @MainActor @Test("a Pause and a message under a card go after a refused answer", .timeLimit(.minutes(1)))
     func aPauseAndAMessageGoAfterARefusedAnswer() async throws {
         try await Self.withAnswerHub { store, hub in
@@ -4281,17 +4601,21 @@ extension SampleFleetTests {
             try #require(store.pending?.needID == 8 && store.pending?.refusal != nil)
             try #require(store.openNeeds.contains { $0.id == 8 })
 
+            let first = try #require(store.pending)
             await store.pause(task: 41)
             #expect(hub.commands == ["/ui/tasks/41/control"], "the Pause did not go after the refused answer")
-            #expect(store.pending == nil && store.storageError == nil)
+            #expect(store.pending(in: .task(41)) == nil && store.storageError == nil)
+            #expect(store.pending(in: .need(8))?.requestID == first.requestID, "the Pause discarded card 8's refusal")
 
             store.press(needID: 8, choice: 0)
             try await Self.until { hub.tries.count == 2 && !store.sending }
-            try #require(store.pending?.needID == 8 && store.pending?.refusal != nil)
+            let second = try #require(store.pending(in: .need(8)))
+            try #require(second.refusal != nil && second.requestID != first.requestID)
             await store.talk(needID: 7, words: "Is it the same customer as last month?")
             #expect(hub.commands == ["/ui/tasks/41/control", "/ui/needs/7/talk"],
                     "the message under the card did not go after the refused answer")
-            #expect(store.pending == nil && store.storageError == nil)
+            #expect(store.pending(in: .need(7)) == nil && store.storageError == nil)
+            #expect(store.pending(in: .need(8))?.requestID == second.requestID, "the message discarded card 8's refusal")
         }
     }
 
@@ -4930,12 +5254,7 @@ extension SampleFleetTests {
                 defer { try? holder.remove() }
                 let store = MobileStore(deviceKey: holder)
                 try #require(store.pending == nil, "the simulator holds a request of its own")
-                defer {
-                    if let left = store.pending {
-                        let outbox = Outbox(file: Self.support.appendingPathComponent("pending.json"))
-                        try? outbox.clear(matching: left.requestID)
-                    }
-                }
+                defer { Self.clearOutbox() }
                 store.addressText = address
                 await store.connect()
                 try #require(store.canWrite && store.openNeeds.map(\.id).sorted() == [7, 8])

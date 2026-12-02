@@ -84,6 +84,7 @@ extension FleetOnTailscale {
     /// reading of it then says whether that fleet serves this Mac. nil when no device answers, or this Mac is on no
     /// network.
     public static func findHub(json: String? = nil, ask: @escaping @Sendable (URL) async -> Bool = answersHealth) async -> URL? {
+        guard !AppFolders.build.isolated else { return nil }
         let status: String?
         if let json { status = json } else { status = await MacNetwork.status() }
         guard let status else { return nil }
@@ -98,11 +99,12 @@ extension FleetOnTailscale {
 
     /// Whether a hub answers its `/health` at `hub`, in two seconds.
     @Sendable public static func answersHealth(_ hub: URL) async -> Bool {
+        guard AppFolders.build.permitsHub(hub) else { return false }
         var request = URLRequest(url: hub.appendingPathComponent("health"), timeoutInterval: 2)
         request.httpMethod = "GET"
         let session = URLSession(configuration: .ephemeral)
         defer { session.finishTasksAndInvalidate() }
-        guard let (_, response) = try? await session.data(for: request) else { return false }
+        guard let (_, response) = try? await session.data(for: request, delegate: AppFolders.build.isolated ? NoRedirects() : nil) else { return false }
         return (response as? HTTPURLResponse)?.statusCode == 200
     }
 }

@@ -4,8 +4,9 @@ import Security
 
 /// **The owner's recovery code** for the fleet's central vault: 26 symbols of Crockford's base32, 130 random bits.
 /// The central vault seals its backup to the age key this code derives, so a backup opens with the code and with
-/// nothing that the hub or a server holds. The app makes it by itself and keeps it in this Mac's login keychain only
-/// (`RecoveryKeychain`), where a later restore reads it.
+/// nothing that the hub or a server holds. The app makes it by itself and keeps it in this Mac's Data Protection
+/// Keychain (`RecoveryKeychain`, `ThisDeviceOnly`; falling back to `login.keychain-db` only while unprovisioned and
+/// migrating one-way once provisioned), where a later restore reads it.
 ///
 /// The key is HKDF-SHA-256 of the code in its normal form (salt "founderizer recovery v1", info "age X25519", 32
 /// bytes), taken as an X25519 key, which is all an age identity is: `recipient` is its `age1…` public key, which the
@@ -78,9 +79,11 @@ public struct RecoveryCode: Equatable, Sendable, CustomStringConvertible, Custom
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-/// **Where the recovery code is kept**: in this Mac's login keychain only, one item for each fleet (service
-/// `com.founderizer.recovery-code`, account the fleet's id), the way the owner key is kept. The app shows, copies,
-/// logs and sends the code nowhere: the central vault gets its public key, signed, and a restore reads it from here.
+/// **Where the recovery code is kept**: in this Mac's Data Protection Keychain (`ThisDeviceOnly`, falling back to
+/// `login.keychain-db` only while unprovisioned and migrating one-way once provisioned), one item for each fleet
+/// (service `com.founderizer.recovery-code`, account the fleet's id), the way the owner key is kept. The app shows,
+/// copies, logs and sends the code nowhere: the central vault gets its public key, signed, and a restore reads it from
+/// here.
 public enum RecoveryKeychain {
     public static let item = FleetKeychainItem(service: "com.founderizer.recovery-code", label: "recovery code")
 

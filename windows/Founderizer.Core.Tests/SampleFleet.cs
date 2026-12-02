@@ -120,6 +120,8 @@ internal sealed class FakeHub : IDisposable
     public bool Silent;
     /// <summary>While it is set and not open, each write waits for it before its answer: its receipt is on its way.</summary>
     public ManualResetEventSlim? Hold;
+    /// <summary>While it is set, only the writes whose body it names wait for <see cref="Hold"/>.</summary>
+    public Func<JsonElement, bool>? Holds;
     /// <summary>While it is set and not open, each read of the fleet waits for it: a read that has no answer yet.</summary>
     public ManualResetEventSlim? HoldReads;
     /// <summary>While it is set and not open, an enrollment waits for it before its answer: a code that waits.</summary>
@@ -261,7 +263,7 @@ internal sealed class FakeHub : IDisposable
         {
             var body = JsonDocument.Parse(seen.Body).RootElement.Clone();
             Writes.Enqueue((path, body, seen));
-            Hold?.Wait(TimeSpan.FromSeconds(20));
+            if (Holds?.Invoke(body) != false) Hold?.Wait(TimeSpan.FromSeconds(20));
             if (Silent) return null;
             if (Refuse is { } refusal) return LoopbackHub.Json(refusal.Status, refusal.Body);
             var id = body.GetProperty("request_id").GetString()!;

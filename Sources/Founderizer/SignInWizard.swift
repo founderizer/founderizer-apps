@@ -294,9 +294,11 @@ struct SignInWizard: View {
         busy = true; refusal = nil; sent = true
         Task {
             defer { busy = false }
-            if !(await store.command(.machineSigninCode(agent: agent, code: ready))) {
+            // (the words of this code's own request, never another lane's: R23)
+            let outcome = await store.commandOutcome(.machineSigninCode(agent: agent, code: ready))
+            if !outcome.confirmed {
                 sent = false
-                refusal = store.sendError ?? String(l10n: "The code did not reach the hub. Paste it again.")
+                refusal = outcome.words ?? String(l10n: "The code did not reach the hub. Paste it again.")
             }
             code = ""
             await read()

@@ -69,7 +69,7 @@ internal sealed class ThreadList
         repeater = new ItemsRepeater
         {
             Layout = new StackLayout { Spacing = 0 },
-            ItemTemplate = new RowFactory(context, Shrinks),
+            ItemTemplate = new RowFactory(context, Shrinks, Grows),
             ItemsSource = items.Items,
             MaxWidth = 692,
             Margin = padding,
@@ -152,6 +152,8 @@ internal sealed class ThreadList
         Scroll.LayoutUpdated += (_, _) =>
         {
             closesNow = false;
+            // no settle jumps over a card that a press made taller (TopKeep): its growth stays under the view
+            if (keep.Keeps) settle = 0;
             if (settle <= 0) return;
             settle--;
             Jump(animate: false);
@@ -178,6 +180,10 @@ internal sealed class ThreadList
     /// December 2026, of his press of Done on a card: "the UI did not respond at all ... ALL cards need to be super
     /// responsive and smooth"): the content's least height, so the rows over the card stay under his pointer.</summary>
     private readonly FoldFloor fold = new();
+    /// <summary>**A card that a press made taller keeps the thread's top** (<see cref="TopKeep"/>): Show all or the field
+    /// of Needs clarification opened at the thread's end moved the card and every row over it up by all that it opened,
+    /// under his pointer.</summary>
+    private readonly TopKeep keep = new();
     private readonly FloorPanel content;
     /// <summary>The key of the thread's last row in its last model: a new one is the thread's move to its newest
     /// row.</summary>
@@ -230,14 +236,20 @@ internal sealed class ThreadList
         }
         // The view moved itself only by his hand: a move of the layout's own (rows put into place) is not his.
         End.Stands(Rows, moved && taken);
-        // A view at its true end is his own again: rows that grow there are the ones it brought.
-        if (Under <= 0.5) taken = false;
+        // A view at its true end is his own again: rows that grow there are the ones it brought (and a top that a press
+        // kept is kept no more).
+        if (Under <= 0.5)
+        {
+            taken = false;
+            keep.End();
+        }
         // While the view follows its end: a room that became smaller keeps the end in view; and while nobody took the
         // view since its own last jump (the opening, a row it followed, "Latest"), any layout that leaves it short of its
         // true end brings it there: rows that it brought get their height after a few layouts on Windows (at once on
         // the Mac), and a long list puts its rows into place after a jump. After he took it, the view follows only the
-        // rows that came at its end (Show), not a row near the view that changed its height.
-        if ((smaller || !taken) && End.FollowsLatest && Under > 0.5) Follow(room: smaller);
+        // rows that came at its end (Show), not a row near the view that changed its height. **Nor while a card that a press
+        // made taller keeps the thread's top** (TopKeep): only a smaller room takes it to its end then.
+        if ((smaller || !taken) && End.FollowsLatest && Under > 0.5 && keep.Follows(smaller)) Follow(room: smaller);
         if (Trace) App.Note(FormattableString.Invariant(
             $"thread {Environment.TickCount64 % 100000:D5} offset {o:F0} extent {x:F0} room {v:F0} under {Under:F0} moved {moved} grew {grew} jumping {jumping} taken {taken} follows {End.FollowsLatest}"));
         Changed();
@@ -259,14 +271,28 @@ internal sealed class ThreadList
         {
             bool forRoom = followRoom;
             followQueued = followRoom = false;
-            if (End.FollowsLatest && Under > 0.5 && (forRoom || !taken)) Jump(animate: false);
+            if (End.FollowsLatest && Under > 0.5 && (forRoom || !taken && !keep.Keeps)) Jump(animate: false);
         });
     }
 
     private void Take()
     {
         Taken();
+        keep.End();
         Changed();
+    }
+
+    /// <summary>**A press inside a card made it taller** (Show all, the field of Needs clarification; <see
+    /// cref="TopKeep"/>), while the thread follows its end: from now on it keeps its top, so the card grows toward the
+    /// composer and nothing over it moves; its next move to its newest row, a smaller room, his own scroll and its true
+    /// end end that. A thread that does not follow its end keeps its top anyway.</summary>
+    private void Grows()
+    {
+        if (!End.FollowsLatest) return;
+        keep.Grows();
+        // a settle that an earlier model left (each model sets one while the thread follows, the window's clock too)
+        // jumped to the end in the layout of the press (both readings of 1 December 2026)
+        settle = 0;
     }
 
     /// <summary>He took the view in hand since its own last jump.</summary>
@@ -288,12 +314,14 @@ internal sealed class ThreadList
     {
         bool follow = opening || End.FollowsLatest;
         if (opening) taken = false;
-        Fold(next, opening, follow);
+        bool moved = Fold(next, opening, follow);
         bool first = items.Items.Count == 0 && next.Count > 32;
         if (first) repeater.ItemsSource = null;
         items.Show(next);
         if (first) repeater.ItemsSource = items.Items;
-        if (follow && Count > 0) settle = opening ? 6 : 2;
+        // (a model that only changed the rows of a card that a press made taller leaves the thread where it stands:
+        // TopKeep)
+        if (follow && Count > 0 && keep.Follows(opening || moved)) settle = opening ? 6 : 2;
     }
 
     /// <summary>**The row <paramref name="key"/> in view** (the Mac's FleetStore.chatFocus, as Undo of the pane's badge
@@ -319,6 +347,7 @@ internal sealed class ThreadList
     {
         End.FollowsLatest = true;
         taken = false;
+        keep.End();
         StopClosing();
         if (fold.Clear()) Floor();
         Jump(animate: true);
@@ -330,8 +359,10 @@ internal sealed class ThreadList
     /// it moves; one that folds while the room closes stops that close where it stands (<see cref="FoldFloor.Hold"/>).
     /// Then the thread's move to its newest row closes the room: a row that came at its end while it follows, unless an
     /// answer of his in the thread waits with Undo (<see cref="FoldFloor.Moved"/>), and the end of that wait when the
-    /// answer went out (<see cref="FoldFloor.AnswersEnd"/>).</summary>
-    private void Fold(IReadOnlyList<ThreadItem> next, bool opening, bool follow)
+    /// answer went out (<see cref="FoldFloor.AnswersEnd"/>). True when the model moves the thread to its newest row: a row
+    /// that came at its end while it follows, or the end of an answer's wait that went out (as on the iPhone, where that
+    /// ends a top that a press kept: <see cref="TopKeep"/>).</summary>
+    private bool Fold(IReadOnlyList<ThreadItem> next, bool opening, bool follow)
     {
         if (opening)
         {
@@ -372,6 +403,7 @@ internal sealed class ThreadList
         // then keeps nothing, and the view does not follow into an empty room under the newest row
         if (moved ? holds.Count == 0 : waitEnds && follow && went) closesNow = true;
         if (moved ? fold.Moved(holds.Count > 0) : waitEnds && follow && fold.AnswersEnd(went)) CloseRoom();
+        return moved || waitEnds && follow && went;
     }
 
     /// <summary>The card of request <paramref name="id"/> stands with its top in the view, in the layout before its fold.
@@ -516,14 +548,16 @@ internal sealed class RowFactory : IElementFactory
 {
     private readonly IThreadContext context;
     private readonly Action<UIElement> shrinks;
+    private readonly Action grows;
     private readonly Dictionary<RowKind, Stack<RowView>> pool = new();
 
     /// <summary><paramref name="shrinks"/>: a request's card got smaller in the measure that runs now (<see
-    /// cref="RequestRowView"/>).</summary>
-    public RowFactory(IThreadContext context, Action<UIElement> shrinks)
+    /// cref="RequestRowView"/>); <paramref name="grows"/>: a press inside a request's card makes it taller.</summary>
+    public RowFactory(IThreadContext context, Action<UIElement> shrinks, Action grows)
     {
         this.context = context;
         this.shrinks = shrinks;
+        this.grows = grows;
     }
 
     /// <summary>For the scroll reading: the rows that came into view, and the views that had to be made for them.</summary>
@@ -559,7 +593,7 @@ internal sealed class RowFactory : IElementFactory
         RowKind.Stamp => new StampRowView(),
         RowKind.Own => new OwnRowView(context),
         RowKind.Reply => new ReplyRowView(),
-        RowKind.Request => new RequestRowView(context, shrinks),
+        RowKind.Request => new RequestRowView(context, shrinks, grows),
         RowKind.Waiting => new WaitingRowView(),
         RowKind.Earlier => new EarlierRowView(context),
         RowKind.Rule => new RuleRowView(),
@@ -777,12 +811,14 @@ internal sealed class RequestRowView : RowView
     /// <summary>The request whose card this view holds now; -1 before the first.</summary>
     private long shown = -1;
 
-    /// <summary><paramref name="shrinks"/>: the card got smaller in the measure that runs now (ThreadList.Shrinks).</summary>
-    public RequestRowView(IThreadContext context, Action<UIElement> shrinks)
+    /// <summary><paramref name="shrinks"/>: the card got smaller in the measure that runs now (ThreadList.Shrinks);
+    /// <paramref name="grows"/>: his press inside it makes it taller (ThreadList.Grows).</summary>
+    public RequestRowView(IThreadContext context, Action<UIElement> shrinks, Action grows)
     {
         this.context = context;
         this.shrinks = shrinks;
         card = new RequestCardView(context);
+        card.Grows += grows;
         Children.Add(card);
     }
 

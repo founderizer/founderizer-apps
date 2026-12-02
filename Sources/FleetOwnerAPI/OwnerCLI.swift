@@ -1,5 +1,7 @@
+import FleetClientPaths
 import Darwin
 import Foundation
+import FleetCore
 
 /// **Where the program is**: its own executable by its real path (so that it works when started through a link), the
 /// app's bundle around it, the table of its tools in that bundle, and the builds that it compares.
@@ -80,7 +82,7 @@ public enum ProgramPlace {
 
     /// The link that the app keeps to its own program.
     public static func link(home: URL) -> URL {
-        home.appendingPathComponent(".founderizer/cli")
+        FleetClientBuild.current.clientDirectory(in: home).appendingPathComponent("cli")
     }
 
     /// The build of the app whose program the link points at now, or nil when there is no such link or app.
@@ -167,7 +169,11 @@ public enum OwnerCLI {
                 errors("founderizer-cli guide takes no other word.")
                 return wrongUse
             }
-            output(OwnerGuide.text)
+            // An agent following a development copy's guide must run that same program for each call.
+            let guide = FleetClientBuild.current.isolated
+                ? OwnerGuide.text.replacingOccurrences(of: "~/.founderizer/cli", with: shellWord(executable.path))
+                : OwnerGuide.text
+            output(guide)
             announce()
             // The app's own activate did not bring it to the front on a test Mac; `open` from this process did (R2).
             front()
@@ -213,7 +219,12 @@ public enum OwnerCLI {
         }
         let table: OwnerTable
         do {
-            table = try OwnerTable.load(from: ProgramPlace.table(for: executable))
+            let file = ProgramPlace.table(for: executable)
+            if ProgramPlace.bundle(of: executable) == nil && !FileManager.default.fileExists(atPath: file.path) {
+                table = try OwnerTable.parse(Data(HubWireCatalog.standaloneTable.utf8), from: "the built-in catalog")
+            } else {
+                table = try OwnerTable.load(from: file)
+            }
         } catch let unreadable as OwnerTable.Unreadable {
             errors(unreadable.text)
             return 1

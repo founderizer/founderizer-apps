@@ -10,6 +10,28 @@ namespace Founderizer.Core;
 /// <summary>What the owner does to a task from a device: its control (pause, stop, resume) and its guidance.</summary>
 public enum TaskControl { Pause, Stop, Resume, ResumeCheck }
 
+/// <summary>Causal partition for client writes (FleetCore's OutboxScope): independent chats, Needs-you items, task
+/// controls, and fleet settings transmit in parallel without head-of-line blocking while preserving per-scope FIFO.</summary>
+public readonly record struct OutboxScope(string Kind, string? Agent = null, long Id = 0)
+{
+    public static OutboxScope Chat(string agent) => new("chat", Agent: string.IsNullOrEmpty(agent) ? "manager" : agent);
+    public static OutboxScope Need(long id) => new("need", Id: id);
+    public static OutboxScope Task(long id) => new("task", Id: id);
+    public static OutboxScope Fleet => new("fleet");
+    /// <summary>**The scope of the fleet's settings** (the plan's name for it): the same scope as <see cref="Fleet"/>,
+    /// which the file writes as "fleet" and reads also as "settings".</summary>
+    public static OutboxScope Settings => Fleet;
+
+    internal static OutboxScope FromRecord(string kind, string? agent, long id) => kind switch
+    {
+        "chat" when !string.IsNullOrEmpty(agent) => Chat(agent),
+        "need" => Need(id),
+        "task" => Task(id),
+        "fleet" or "settings" => Fleet,
+        _ => throw new OutboxException(OutboxException.Problem.InvalidRecord),
+    };
+}
+
 /// <summary>The owner commands that a device may send (hub.py DEVICE_PATHS: POST /ui/tasks; DEVICE_NEED: POST
 /// /ui/needs/&lt;id&gt;, its /secret and its /talk), as FleetCore's OwnerCommand writes them.</summary>
 public sealed record OwnerCommand
@@ -59,6 +81,13 @@ public sealed record OwnerCommand
         Core.TaskControl.Stop => "stop",
         Core.TaskControl.Resume => "resume",
         _ => "resume_check",
+    };
+
+    public OutboxScope OutboxScope => Kind switch
+    {
+        "steer" or "control" => OutboxScope.Task(Target),
+        TalkKind => OutboxScope.Need(Target),
+        _ => OutboxScope.Fleet,
     };
 
     internal static OwnerCommand? FromRecord(string? kind, long target, long attempt, string? action) => kind switch
@@ -152,6 +181,11 @@ public sealed record PendingRequest
     /// <summary>The item that this request is his message under (Needs clarification, <see cref="OwnerCommand.Talk"/>),
     /// or null for every other request (PendingRequest.talkNeed). It is no answer: its NeedId is null.</summary>
     public long? TalkNeed => Command is { Kind: OwnerCommand.TalkKind } talk ? talk.Target : null;
+
+    /// <summary>The causal scope lane of this request.</summary>
+    public OutboxScope Scope => Command is { } command ? command.OutboxScope
+        : NeedId is { } need ? OutboxScope.Need(need)
+        : OutboxScope.Chat(string.IsNullOrEmpty(Recipient) ? "manager" : Recipient);
 
     public string Route => Command?.Route ?? (NeedId is { } need ? $"ui/needs/{need}" : "ui/messages");
 
@@ -249,7 +283,8 @@ public sealed record PendingRequest
     /// <summary>The same request, as the outbox compares two (Outbox.save): every field that goes.</summary>
     internal bool SameRequest(PendingRequest other) =>
         RequestId == other.RequestId && Hub == other.Hub && Database == other.Database && NeedId == other.NeedId &&
-        Choice == other.Choice && (Steps ?? []).SequenceEqual(other.Steps ?? []) && (Steps is null) == (other.Steps is null) &&
+        Choice == other.Choice && (Choices ?? []).SequenceEqual(other.Choices ?? []) && (Choices is null) == (other.Choices is null) &&
+        (Steps ?? []).SequenceEqual(other.Steps ?? []) && (Steps is null) == (other.Steps is null) &&
         StepsWithWords == other.StepsWithWords && Command == other.Command && Recipient == other.Recipient &&
         ReplacesRequestId == other.ReplacesRequestId && Attachments.SequenceEqual(other.Attachments) &&
         Statement == other.Statement && Signature == other.Signature && Text == other.Text && Client == other.Client;
@@ -337,35 +372,131 @@ internal sealed record PendingRequestRecord(
     IReadOnlyList<long>? Steps = null,
     bool? StepsWithWords = null);
 
-/// <summary>Why the outbox refused (FleetCore's OutboxError).</summary>
+/// <summary>One causal lane in a v2 partitioned outbox file.</summary>
+internal sealed record OutboxLaneRecord(
+    string Kind,
+    IReadOnlyList<PendingRequestRecord> Requests,
+    string? Agent = null,
+    long Id = 0);
+
+/// <summary>Versioned multi-lane outbox file envelope.</summary>
+internal sealed record OutboxEnvelopeRecord(
+    int Version,
+    IReadOnlyList<OutboxLaneRecord> Lanes);
+
+/// <summary>Why the outbox refused (FleetCore's OutboxError). <see cref="Problem.QueueFull"/>: the requests that wait
+/// fill the outbox (<see cref="Outbox.QueuedLimit"/>), so a new one is not saved; the ones that wait go on as they
+/// were.</summary>
 public sealed class OutboxException(OutboxException.Problem problem) : Exception(problem switch
 {
-    Problem.PendingRequest => "Another saved request is waiting for a receipt.",
+    Problem.PendingRequest or Problem.QueueFull => "Another saved request is waiting for a receipt.",
     _ => "The saved request cannot be read. Sending is blocked to prevent a duplicate.",
 })
 {
-    public enum Problem { PendingRequest, InvalidRecord }
+    public enum Problem { PendingRequest, InvalidRecord, QueueFull }
     public Problem Kind { get; } = problem;
 }
 
-/// <summary>One saved request at a time, in one file, until its receipt (FleetCore's Outbox). A second request waits until
-/// the first is confirmed or cleared, so no write goes twice and none is lost across a restart.</summary>
+/// <summary>Entity-partitioned durable client outbox (FleetCore's Outbox). Independent scopes dispatch concurrently while
+/// preserving strict FIFO order within each scope and seamlessly reading legacy single-item outbox files.</summary>
 public sealed class Outbox(string file)
 {
+    public const int MaxConcurrentScopes = 4;
+    public const int MaxPerScopeDepth = 32;
     public const int RecordLimit = 262_144;
+    /// <summary>**The most that a new request may fill the file to** (<see cref="Enqueue"/>): past it, only that
+    /// request is refused (<see cref="OutboxException.Problem.QueueFull"/>), and the requests that the file holds go on
+    /// as they were. The rest up to <see cref="RecordLimit"/> is room for what those requests still write (a
+    /// refusal).</summary>
+    public const int QueuedLimit = 196_608;
     public const int BodyLimit = 65_536;
     public string File { get; } = file;
 
     /// <summary>The command kind of an outbox record that no write makes any more and that is dropped when it is read.</summary>
     internal const string DroppedKind = "need_talk";
 
-    public PendingRequest? Load()
+    /// <summary>**The scrubbed queue that an R23 build before this one could leave beside the file** (a 422's scrub whose
+    /// rename did not end). This version never writes it (<see cref="RejectSecret(Guid, Action)"/>), and joins one that it
+    /// finds (<see cref="Joining"/>).</summary>
+    private string RecoveryFile => File + ".scrubbed";
+
+    public IReadOnlyList<PendingRequest> LoadAll()
     {
-        if (!System.IO.File.Exists(File)) return null;
-        var data = System.IO.File.ReadAllBytes(File);
+        if (System.IO.File.Exists(RecoveryFile)) return JoinRecovery();
+        var all = Read(File, out var droppedAny);
+        if (droppedAny) WriteAll(all);
+        return all;
+    }
+
+    /// <summary>**A scrubbed queue beside the file joins it, and never takes its place** (the second reader of R23's round
+    /// 4): the file holds either the queue of before the scrub, or requests that a version before the scopes saved after
+    /// it, when it read no file and so an empty queue. Each request of the scrubbed queue stays as it was scrubbed, and
+    /// each other request of the file stays too (<see cref="Joining"/>). The joined queue is written before the scrubbed
+    /// file goes; a write that fails leaves both, and the read throws.</summary>
+    private IReadOnlyList<PendingRequest> JoinRecovery()
+    {
+        WriteAll(Joining(Read(RecoveryFile, out _), Read(File, out _)));
+        System.IO.File.Delete(RecoveryFile);
+        return Read(File, out _);
+    }
+
+    /// <summary>The scrubbed queue, and after it each request of the file that it does not hold, **but one that waited
+    /// behind a refused request of the scrubbed queue in that request's scope of the file**: the scrub took that one out,
+    /// with its words, and it never comes back. A request that a version before the scopes saved after the scrub has no
+    /// refused request in front of it in the file, and stays.</summary>
+    internal static List<PendingRequest> Joining(IReadOnlyList<PendingRequest> scrubbed, IReadOnlyList<PendingRequest> file)
+    {
+        var kept = scrubbed.Select(r => r.RequestId).ToHashSet();
+        var refused = scrubbed.Where(r => r.Refusal is not null).Select(r => r.RequestId).ToHashSet();
+        var scrubbedScopes = new HashSet<OutboxScope>();
+        var joined = scrubbed.ToList();
+        foreach (var item in file)
+        {
+            if (refused.Contains(item.RequestId)) scrubbedScopes.Add(item.Scope);
+            if (kept.Contains(item.RequestId) || scrubbedScopes.Contains(item.Scope)) continue;
+            joined.Add(item);
+        }
+        return joined;
+    }
+
+    /// <summary>The requests of one file, without the records of a kind that no write makes any more
+    /// (<paramref name="droppedAny"/>: the file held one).</summary>
+    private static List<PendingRequest> Read(string path, out bool droppedAny)
+    {
+        droppedAny = false;
+        if (!System.IO.File.Exists(path)) return [];
+        var data = System.IO.File.ReadAllBytes(path);
         if (data.Length > RecordLimit) throw new OutboxException(OutboxException.Problem.InvalidRecord);
         try
         {
+            using var doc = JsonDocument.Parse(data);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                throw new OutboxException(OutboxException.Problem.InvalidRecord);
+            if (doc.RootElement.TryGetProperty("lanes", out _) || doc.RootElement.TryGetProperty("version", out _))
+            {
+                var envelope = JsonSerializer.Deserialize(data, CoreJson.Default.OutboxEnvelopeRecord)
+                               ?? throw new OutboxException(OutboxException.Problem.InvalidRecord);
+                if (envelope.Version != 2 || envelope.Lanes.Count == 0)
+                    throw new OutboxException(OutboxException.Problem.InvalidRecord);
+                var seenScopes = new HashSet<OutboxScope>();
+                var seenIds = new HashSet<Guid>();
+                var flat = new List<PendingRequest>();
+                foreach (var lane in envelope.Lanes)
+                {
+                    var scope = OutboxScope.FromRecord(lane.Kind, lane.Agent, lane.Id);
+                    if (lane.Requests.Count == 0 || !seenScopes.Add(scope))
+                        throw new OutboxException(OutboxException.Problem.InvalidRecord);
+                    foreach (var entry in lane.Requests)
+                    {
+                        if (entry.Command == DroppedKind) { droppedAny = true; continue; }
+                        var request = PendingRequest.FromRecord(entry);
+                        if (request.Scope != scope || !seenIds.Add(request.RequestId))
+                            throw new OutboxException(OutboxException.Problem.InvalidRecord);
+                        flat.Add(request);
+                    }
+                }
+                return flat;
+            }
             var record = JsonSerializer.Deserialize(data, CoreJson.Default.PendingRequestRecord)
                          ?? throw new OutboxException(OutboxException.Problem.InvalidRecord);
             if (record.Command == DroppedKind)
@@ -374,10 +505,10 @@ public sealed class Outbox(string file)
                 // hub serves that route again since owner API 1.272, and this app's message under a card is a command of
                 // its own kind (OwnerCommand.Talk); such a question is stale, so it is dropped here, with no word to the
                 // owner, and never goes again.
-                System.IO.File.Delete(File);
-                return null;
+                droppedAny = true;
+                return [];
             }
-            return PendingRequest.FromRecord(record);
+            return [PendingRequest.FromRecord(record)];
         }
         catch (JsonException)
         {
@@ -385,47 +516,200 @@ public sealed class Outbox(string file)
         }
     }
 
-    /// <summary>Keeps the request. The same request again is kept again; another one is refused while one waits.</summary>
+    public IReadOnlyList<PendingRequest> Load(OutboxScope scope) =>
+        LoadAll().Where(r => r.Scope == scope).ToList();
+
+    public PendingRequest? Load() => LoadAll().FirstOrDefault();
+
+    /// <summary>Appends <paramref name="request"/> to the FIFO tail of its <see cref="OutboxScope"/> lane (or updates
+    /// an existing record with the same RequestId and immutable payload fields). A new request that would fill the file
+    /// past <see cref="QueuedLimit"/> throws <see cref="OutboxException.Problem.QueueFull"/>, and the file stays as it
+    /// was.</summary>
+    public void Enqueue(PendingRequest request)
+    {
+        if (request.Body().Length > BodyLimit)
+            throw new OutboxException(OutboxException.Problem.InvalidRecord);
+        var all = LoadAll().ToList();
+        var index = all.FindIndex(x => x.RequestId == request.RequestId);
+        if (index >= 0)
+        {
+            if (!all[index].SameRequest(request))
+                throw new OutboxException(OutboxException.Problem.PendingRequest);
+            all[index] = request;
+            WriteAll(all);
+        }
+        else
+        {
+            all.Add(request);
+            WriteAll(all, admitting: true);
+        }
+    }
+
+    /// <summary>Saves or updates a request in its <see cref="OutboxScope"/> lane; refuses overwriting an unconfirmed
+    /// request in the same scope when called via single-item <see cref="Save"/> rather than <see cref="Enqueue"/>.</summary>
     public void Save(PendingRequest request)
     {
-        var encoded = JsonSerializer.SerializeToUtf8Bytes(request.ToRecord(), CoreJson.Default.PendingRequestRecord);
-        if (encoded.Length > RecordLimit || request.Body().Length > BodyLimit)
+        if (request.Body().Length > BodyLimit)
             throw new OutboxException(OutboxException.Problem.InvalidRecord);
-        if (Load() is { } existing && !existing.SameRequest(request))
+        var all = LoadAll().ToList();
+        var index = all.FindIndex(x => x.RequestId == request.RequestId);
+        if (index >= 0)
+        {
+            if (!all[index].SameRequest(request))
+                throw new OutboxException(OutboxException.Problem.PendingRequest);
+            all[index] = request;
+        }
+        else if (all.Any(x => x.Scope == request.Scope))
+        {
             throw new OutboxException(OutboxException.Problem.PendingRequest);
-        Write(encoded);
+        }
+        else
+        {
+            all.Add(request);
+        }
+        WriteAll(all);
     }
 
     /// <summary>Removes the saved request once its receipt came. Another request is not this one's to remove.</summary>
     public void Clear(Guid requestId)
     {
-        if (Load() is not { } request) return;
-        if (request.RequestId != requestId) throw new OutboxException(OutboxException.Problem.PendingRequest);
-        System.IO.File.Delete(File);
+        var all = LoadAll().ToList();
+        if (all.Count == 0) return;
+        var index = all.FindIndex(x => x.RequestId == requestId);
+        if (index < 0) throw new OutboxException(OutboxException.Problem.PendingRequest);
+        all.RemoveAt(index);
+        WriteAll(all);
     }
 
-    /// <summary>The hub refused the text because it holds a registered login (422): the saved text goes, and the request
-    /// stays as a refusal for the owner to see. <paramref name="clearDrafts"/> removes the app's drafts, because the hub
-    /// does not say which part was the secret.</summary>
-    public PendingRequest RejectSecret(Guid requestId, Action clearDrafts)
+    /// <summary>Removes the saved requests that <paramref name="requestIds"/> names, in one write: the ones that can never
+    /// go (another hub's, another generation's). A request that the file does not hold is no fault here.</summary>
+    public void Clear(IReadOnlySet<Guid> requestIds)
+    {
+        var all = LoadAll();
+        var kept = all.Where(x => !requestIds.Contains(x.RequestId)).ToList();
+        if (kept.Count != all.Count) WriteAll(kept);
+    }
+
+    /// <summary>The hub refused the text because it holds a registered login (422): the saved text goes, and the
+    /// request stays as a refusal for the owner to see. <paramref name="clearDrafts"/> removes the app's drafts first,
+    /// because the hub does not say which part was the secret. The requests of its scope behind it never went, and
+    /// leave with their words (<see cref="WithoutSecret"/>); every other scope's requests stay as they are, with the
+    /// receipts that they wait for.
+    ///
+    /// **A new file that cannot be written (a full disk) never costs the file** (R23's readers of round 4): the scrubbed
+    /// queue goes over the file's own bytes (<see cref="Overwrite"/>), which needs no new block of the disk, and no word
+    /// of the refused scope stays there. Where the refused request with its refusal is longer than the bytes that it and
+    /// its scope had, it leaves the file, and the requests of the other scopes stay. The file is never removed while
+    /// another scope's request is in it: it is that request's only copy. A throw: not even that write went, and the file
+    /// is as it was.</summary>
+    public PendingRequest RejectSecret(Guid requestId, Action clearDrafts) => RejectSecret(requestId, clearDrafts, out _);
+
+    /// <summary><see cref="RejectSecret(Guid, Action)"/>, with the requests that the file holds after it.</summary>
+    public PendingRequest RejectSecret(Guid requestId, Action clearDrafts, out IReadOnlyList<PendingRequest> kept)
     {
         clearDrafts();
-        if (Load() is not { } request || request.RequestId != requestId)
-            throw new OutboxException(OutboxException.Problem.InvalidRecord);
-        var refused = request with
-        {
-            Text = "",
-            Refusal = "The hub refused registered login text (422). Saved text and drafts were removed.",
-        };
+        kept = WithoutSecret(LoadAll(), requestId, out var refused);
         try
         {
-            Write(JsonSerializer.SerializeToUtf8Bytes(refused.ToRecord(), CoreJson.Default.PendingRequestRecord));
+            WriteAll(kept);
         }
-        catch (IOException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            System.IO.File.Delete(File);    // the refusal is definitive: deleting this record cannot replay work
+            if (!Overwrite(kept))
+            {
+                kept = kept.Where(r => r.RequestId != requestId).ToList();
+                if (!Overwrite(kept)) throw;
+            }
         }
         return refused;
+    }
+
+    /// <summary>**<paramref name="requests"/> written over the file's own bytes**, with spaces after them up to its
+    /// length, which a reader of JSON takes as nothing: no new file and no new block, so it goes on a full disk, and no
+    /// byte of before stays in the file. No request: the file goes. False when they do not fit in its length.</summary>
+    private bool Overwrite(IReadOnlyList<PendingRequest> requests)
+    {
+        if (requests.Count == 0)
+        {
+            System.IO.File.Delete(File);
+            return true;
+        }
+        var encoded = Encode(requests);
+        using var stream = new FileStream(File, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        if (encoded.Length > stream.Length) return false;
+        var bytes = new byte[stream.Length];
+        encoded.CopyTo(bytes, 0);
+        Array.Fill(bytes, (byte)' ', encoded.Length, bytes.Length - encoded.Length);
+        stream.Write(bytes);
+        stream.Flush(flushToDisk: true);
+        return true;
+    }
+
+    /// <summary>The requests after a 422 of <paramref name="requestId"/>: that one in its place with no words and with its
+    /// refusal, without the later requests of its scope, which never went; the other scopes' requests as they are.</summary>
+    public static IReadOnlyList<PendingRequest> WithoutSecret(IReadOnlyList<PendingRequest> all, Guid requestId,
+                                                              out PendingRequest refused)
+    {
+        refused = all.FirstOrDefault(x => x.RequestId == requestId) is { } found
+            ? found with { Text = "", Refusal = "The hub refused registered login text (422). Saved text and drafts were removed." }
+            : throw new OutboxException(OutboxException.Problem.InvalidRecord);
+        var scope = refused.Scope;
+        var kept = new List<PendingRequest>();
+        var behind = false;
+        foreach (var item in all)
+        {
+            if (item.RequestId == requestId)
+            {
+                kept.Add(refused);
+                behind = true;
+            }
+            else if (!(behind && item.Scope == scope))
+            {
+                kept.Add(item);
+            }
+        }
+        return kept;
+    }
+
+    /// <summary>The file: no file for no request; one request alone as the record that every version reads (the
+    /// one-request outbox before the scopes), so that an older version still opens it after a downgrade; two or more in
+    /// their scopes' lanes (version 2). <paramref name="admitting"/>: a new request enters (<see cref="Enqueue"/>), and
+    /// the file may hold at most <see cref="QueuedLimit"/> with it.</summary>
+    private void WriteAll(IReadOnlyList<PendingRequest> requests, bool admitting = false)
+    {
+        if (requests.Count == 0)
+        {
+            if (System.IO.File.Exists(File)) System.IO.File.Delete(File);
+            return;
+        }
+        var encoded = Encode(requests);
+        if (admitting && encoded.Length > QueuedLimit)
+            throw new OutboxException(OutboxException.Problem.QueueFull);
+        if (encoded.Length > RecordLimit)
+            throw new OutboxException(OutboxException.Problem.InvalidRecord);
+        Write(encoded);
+    }
+
+    /// <summary>The bytes of one or more requests (<see cref="WriteAll"/>).</summary>
+    private static byte[] Encode(IReadOnlyList<PendingRequest> requests)
+    {
+        if (requests.Count == 1)
+            return JsonSerializer.SerializeToUtf8Bytes(requests[0].ToRecord(), CoreJson.Default.PendingRequestRecord);
+        var order = new List<OutboxScope>();
+        var grouped = new Dictionary<OutboxScope, List<PendingRequestRecord>>();
+        foreach (var item in requests)
+        {
+            var scope = item.Scope;
+            if (!grouped.TryGetValue(scope, out var list))
+            {
+                list = [];
+                grouped[scope] = list;
+                order.Add(scope);
+            }
+            list.Add(item.ToRecord());
+        }
+        var lanes = order.Select(s => new OutboxLaneRecord(s.Kind, grouped[s], s.Agent, s.Id)).ToList();
+        return JsonSerializer.SerializeToUtf8Bytes(new OutboxEnvelopeRecord(2, lanes), CoreJson.Default.OutboxEnvelopeRecord);
     }
 
     private void Write(byte[] data)

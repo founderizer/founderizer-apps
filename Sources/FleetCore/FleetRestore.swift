@@ -80,6 +80,8 @@ public struct FleetManifest: Decodable, Sendable, Equatable {
     public static let recordsMember = "fleet.sqlite3"
     public static let manifestMember = "fleet.json"
     public static let configMember = "config/"
+    /// Artifact files carried under `pages/PG-<id>/<file>` (artifacts stage 1, H4 release 1: accepted before backups write them).
+    public static let pagesMember = "pages/"
     /// The central vault's store and its key, both sealed, which only the owner's recovery code opens (the hub's
     /// `CENTRAL_MEMBER`). A copy carries it while the central vault answered with a recovery key when it was made.
     public static let centralMember = "vault/central.json"
@@ -95,8 +97,20 @@ public struct FleetManifest: Decodable, Sendable, Equatable {
               fleet_id.count <= 64, !fleet_id.isEmpty, fleet_id.allSatisfy({ $0.isHexDigit && !$0.isUppercase }),
               files.count <= 10_000, let records = files[Self.recordsMember], records.bytes > 0,
               files.values.allSatisfy({ $0.bytes >= 0 && isDigest($0.sha256) }),
-              files.keys.allSatisfy({ $0 == Self.recordsMember || $0 == Self.centralMember || $0.hasPrefix(Self.configMember) })
+              files.keys.allSatisfy({
+                  $0 == Self.recordsMember || $0 == Self.centralMember ||
+                  $0.hasPrefix(Self.configMember) || isPageMember($0)
+              })
         else { throw RestoreError.notACopy }
+    }
+
+    private func isPageMember(_ name: String) -> Bool {
+        guard name.hasPrefix(Self.pagesMember) else { return false }
+        let parts = name.dropFirst(Self.pagesMember.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts[0].hasPrefix("PG-"),
+              parts[0].count > 3, parts[0].dropFirst(3).allSatisfy(\.isASCII), parts[0].dropFirst(3).allSatisfy(\.isNumber)
+        else { return false }
+        return parts.dropFirst().allSatisfy { !$0.isEmpty && !$0.hasPrefix(".") }
     }
 
     private func isDigest(_ text: String) -> Bool {
@@ -649,56 +663,6 @@ enum ZipArchive {
         return out
     }
 
-    /// **One small member more, at the end of the zip**, when the zip carries none of that name: its bytes go where the
-    /// central directory stood, stored as they are, and the directory follows with one entry more. A write that stops
-    /// halfway leaves no zip, so the caller gives a file of its own, which nobody else reads yet (`OwnerAccess.withKey`).
-    /// False when the name is there already.
-    @discardableResult
-    static func add(_ data: Data, named name: String, to file: URL, at date: Date = Date()) throws -> Bool {
-        let handle = try FileHandle(forUpdating: file)
-        defer { try? handle.close() }
-        guard try !entries(handle: handle).contains(where: { $0.name == name }) else { return false }
-        let total = try handle.seekToEnd()
-        let tailLength = UInt64(min(total, 22 + 65_535))
-        try handle.seek(toOffset: total - tailLength)
-        guard let tail = try handle.read(upToCount: Int(tailLength)), tail.count == Int(tailLength) else {
-            throw Trouble.notAZip
-        }
-        var end = tail.count - 22
-        while end >= 0, number(tail, end, 4) != 0x0605_4b50 { end -= 1 }
-        guard end >= 0 else { throw Trouble.notAZip }
-        let count = number(tail, end + 10, 2), size = number(tail, end + 12, 4), offset = number(tail, end + 16, 4)
-        let commentLength = Int(number(tail, end + 20, 2))
-        let nameBytes = Data(name.utf8)
-        // One disk, no zip64 and room for one entry more: what `entries` took, and the limits of the plain format.
-        guard number(tail, end + 4, 2) == 0, number(tail, end + 6, 2) == 0, number(tail, end + 8, 2) == count,
-              count < 0xFFFF, end + 22 + commentLength <= tail.count, !nameBytes.isEmpty, nameBytes.count <= 255,
-              data.count <= 1 << 20, offset + size + UInt64(2 * (46 + nameBytes.count) + data.count) < 0xFFFF_FFFF
-        else { throw Trouble.damaged }
-        try handle.seek(toOffset: offset)
-        guard let directory = try handle.read(upToCount: Int(size)), directory.count == Int(size) else {
-            throw Trouble.notAZip
-        }
-        // The length of the zip's own comment, and the comment: the end of the record, which stays as it was.
-        let comment = tail.subdata(in: (tail.startIndex + end + 20)..<(tail.startIndex + end + 22 + commentLength))
-        let (day, time) = dosStamp(date)
-        // Version 2.0, the name in UTF-8 (bit 11), stored (method 0), then the time, the check and the two sizes.
-        let facts = bytes(20, 2) + bytes(0x0800, 2) + bytes(0, 2) + bytes(time, 2) + bytes(day, 2)
-            + bytes(UInt64(crc32(data)), 4) + bytes(UInt64(data.count), 4) + bytes(UInt64(data.count), 4)
-            + bytes(UInt64(nameBytes.count), 2) + bytes(0, 2)
-        let local = bytes(0x0403_4b50, 4) + facts + nameBytes + data
-        // Made on a Unix system, so the entry carries the file's mode: a file for its owner alone, as `ssh` asks of a key.
-        let entry = bytes(0x0201_4b50, 4) + bytes(0x031E, 2) + facts + bytes(0, 2) + bytes(0, 2) + bytes(0, 2)
-            + bytes(UInt64(0o100600) << 16, 4) + bytes(offset, 4) + nameBytes
-        let closing = bytes(0x0605_4b50, 4) + bytes(0, 2) + bytes(0, 2) + bytes(count + 1, 2) + bytes(count + 1, 2)
-            + bytes(size + UInt64(entry.count), 4) + bytes(offset + UInt64(local.count), 4) + comment
-        try handle.truncate(atOffset: offset)
-        try handle.seek(toOffset: offset)
-        try handle.write(contentsOf: local + directory + entry + closing)
-        try handle.synchronize()
-        return true
-    }
-
     /// **The zip again, without the members that `leaves` names**, into `target`, a new file of mode 600 that this call
     /// makes and that must not be there yet (`O_EXCL`, never through a link): the source is only read, so a copy that is
     /// locked, read only or a link stays as it is. A member that stays is copied from its own local header to its own
@@ -707,7 +671,7 @@ enum ZipArchive {
     /// members, before the first one or after the last one goes with it. The central directory follows with each
     /// entry's new place, then the zip's comment. A copy is the hub's file, and nothing in it is trusted: members that
     /// overlap, that end past the directory's start, or whose local header is not one are `damaged`. What left: the
-    /// names, in directory order, and whether one of them ended where the directory starts, which is where `add`
+    /// names, in directory order, and whether one of them ended where the directory starts, which is where an older app
     /// wrote the key (`OwnerAccess.withoutKey`).
     @discardableResult
     static func copy(_ source: URL, to target: URL, without leaves: (String) -> Bool) throws
@@ -799,25 +763,6 @@ enum ZipArchive {
         try out.write(contentsOf: kept + closing)
         try out.synchronize()
         return (gone, atDirectory)
-    }
-
-    /// The check of a member's bytes that every zip carries (CRC-32).
-    static func crc32(_ data: Data) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
-        for byte in data {
-            crc ^= UInt32(byte)
-            for _ in 0..<8 { crc = (crc >> 1) ^ (0xEDB8_8320 & (0 &- (crc & 1))) }
-        }
-        return ~crc
-    }
-
-    /// A date as a zip writes it: the day and the time of day, each in sixteen bits, in two-second steps.
-    private static func dosStamp(_ date: Date) -> (day: UInt64, time: UInt64) {
-        let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let year = UInt64(max(1980, min(2107, parts.year ?? 1980)) - 1980)
-        let day = year << 9 | UInt64(parts.month ?? 1) << 5 | UInt64(parts.day ?? 1)
-        let time = UInt64(parts.hour ?? 0) << 11 | UInt64(parts.minute ?? 0) << 5 | UInt64((parts.second ?? 0) / 2)
-        return (day, time)
     }
 
     /// A number in `length` bytes, little endian, as the zip format writes every number.
@@ -930,13 +875,15 @@ extension HubClient {
     /// already accepted. That is why the caller watches the generation rather than believing this call's error, but for
     /// a refusal before any write (`RestoreRefusal`), and a 503 with Retry-After, which is thrown as `RestoreBusy`.
     ///
-    /// The fleet's access key never goes up (`OwnerAccess.withoutKey`): a copy that this Mac kept carries it, and the
-    /// hub writes the whole upload to its own disk before it reads the members that the manifest lists. Such a copy
-    /// goes as a new file without that member, which goes again after the send; the copy itself is only read. When
-    /// that file cannot be made, nothing is sent, and the `RestoreError` says why (`RestoreRefusal.wroteNothing`).
+    /// The fleet's access key never goes up (`OwnerAccess.withoutKey`): a copy that an older app kept carries it, and
+    /// the hub writes the whole upload to its own disk before it reads the members that the manifest lists. Such a copy
+    /// goes as a new file without that member, which goes again after the send; the copy itself is only read, and this
+    /// Mac takes no key from it. When that file cannot be made, nothing is sent, and the `RestoreError` says why
+    /// (`RestoreRefusal.wroteNothing`).
     /// `protocolClasses` is for a test only: it answers the request with no network.
     public func restore(copy file: URL, hub: URL, database: String, client: String, requestID: UUID,
                         replace: Bool, protocolClasses: [AnyClass]? = nil) async throws -> RestoreReceipt {
+        guard AppFolders.build.permitsHub(hub) else { throw HubError.invalidAddress }
         let plain = try OwnerAccess.withoutKey(file)
         defer { if let plain { try? FileManager.default.removeItem(at: plain.deletingLastPathComponent()) } }
         var parts = URLComponents(url: hub.appendingPathComponent("ui/restore"), resolvingAgainstBaseURL: false)!
@@ -954,7 +901,8 @@ extension HubClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 600
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
-        let transfer = URLSession(configuration: configuration)
+        let transfer = URLSession(configuration: configuration, delegate: AppFolders.build.isolated ? NoRedirects() : nil,
+                                  delegateQueue: nil)
         defer { transfer.finishTasksAndInvalidate() }
         let (data, response) = try await transfer.upload(for: OwnerMacKey.authorized(request), fromFile: plain ?? file)
         guard let http = response as? HTTPURLResponse else { throw HubError.invalidResponse }

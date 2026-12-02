@@ -779,7 +779,9 @@ private final class FleetMenuPanel: NSPanel {
         var view = frameView.hitTest(event.locationInWindow)
         while let candidate = view {
             if let menu = candidate.menu(for: event) {
-                guard swiftUIMenu(menu, from: candidate) else { return false }
+                guard swiftUIMenu(menu, from: candidate) else {
+                    return QuoteController.shared.rightClickMenu(in: window, at: event.locationInWindow, event: event)
+                }
                 return show(menu, for: event, in: window)
             }
             view = candidate.superview

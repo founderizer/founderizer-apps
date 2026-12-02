@@ -274,12 +274,20 @@ internal static class Blocks
                 }
                 if (cut >= 0 && p == pieces.Length - 1) words.CharacterSpacing = (int)Math.Round(room / codeSize * 1000);
                 chip?.Runs.Add(words);
-                if (run.Link is { } link && Uri.TryCreate(link, UriKind.Absolute, out var address))
+                // The link colour, with no underline, as the Mac's tint; a press opens the PC's browser with the one address
+                // that LinkRule gives (https, with no user info). Any other link of the text is its plain words. The press
+                // makes Windows' own Uri of the address in the handler, before the launch's task. That Uri took each form
+                // of LinkRule's that was measured (LinkRule.MaxLength), but one that it refuses would throw there and end
+                // the app, so such a press opens nothing.
+                if (run.Link is { } link && LinkRule.Opens(link) is { } address)
                 {
-                    // The link colour, with no underline, as the Mac's tint; a press opens the PC's browser (or mail).
                     var made = new Hyperlink { Foreground = Look.Link, UnderlineStyle = UnderlineStyle.None };
                     made.Inlines.Add(words);
-                    made.Click += (_, _) => _ = global::Windows.System.Launcher.LaunchUriAsync(address);
+                    made.Click += (_, _) =>
+                    {
+                        try { _ = global::Windows.System.Launcher.LaunchUriAsync(address); }
+                        catch (Exception) { }
+                    };
                     block.Inlines.Add(made);
                 }
                 else block.Inlines.Add(words);

@@ -41,6 +41,17 @@ public sealed class SecondSetTests
         Assert.AreEqual(("Which order is it?", (string?)null, WriteAction.None, false), (row.Text, row.TimeWords, row.SlotAction, row.SlotIsWarning),
                         "his bubble, with no words under it: the bar says it");
         Assert.IsNull(Screens.PendingBar(s with { Sending = true }, Clock), "no bar while it goes");
+        // a send of another scope hides nothing of it, and its Try again stays (R23)
+        var pause = PendingRequest.New(Hub, "gen1", "founderizer-windows/1", "", command: OwnerCommand.Control(12, TaskControl.Pause));
+        var busy = s with
+        {
+            OutboxOrder = ValueList.Of(new[] { waiting.Scope, pause.Scope }),
+            OutboxLanes = System.Collections.Immutable.ImmutableDictionary<OutboxScope, ValueList<PendingRequest>>.Empty
+                .Add(waiting.Scope, ValueList.Of(new[] { waiting })).Add(pause.Scope, ValueList.Of(new[] { pause })),
+            SendingScopes = System.Collections.Immutable.ImmutableHashSet.Create(pause.Scope),
+            Sending = true,
+        };
+        CollectionAssert.AreEqual(new[] { "Refresh receipt", "Try again" }, Screens.PendingBar(busy, Clock)!.Actions.Select(a => a.Words).ToArray());
         Assert.AreEqual("Sending…", Screens.Chat(s with { Sending = true }, "wren", Clock, Utc).Rows.Single(r => r.Kind == ChatRowKind.Message).TimeWords);
         // A refusal: its words, Discard, and no bubble in the chat.
         var refused = s with { Pending = waiting with { Refusal = "Not sent: Customer Support is in setup." } };
@@ -349,8 +360,8 @@ public sealed class SecondSetTests
         var need = s.Fleet!.Needs[0];
         var card = Screens.Card(s, need, [], Clock, Utc);
         Assert.AreEqual(("Answered", "Your answer"), (card.AnsweredHeading, card.YourAnswerLabel));
-        Assert.IsFalse(OptionsModel.CanSendTicks(s, Clock, 0));
-        Assert.IsTrue(OptionsModel.CanSendTicks(s, Clock, 2));
+        Assert.IsFalse(OptionsModel.CanSendTicks(s, Clock, need.Id, 0));
+        Assert.IsTrue(OptionsModel.CanSendTicks(s, Clock, need.Id, 2));
         Assert.AreEqual("Send 2", OptionsModel.SendWords(2));
         var step = Screens.Step(s, need with { Why = "One line.\r\nTwo lines.\u2028Three." }, [], Clock, Utc);
         Assert.AreEqual("One line. Two lines. Three.", step.ShortWhy);

@@ -1,11 +1,14 @@
 import Foundation
+import Security
 import Testing
 @testable import FleetCore
 
-/// The owner's access key and its place in a copy of the fleet: the way back after a lost Mac. The key's file is
-/// checked against OpenSSH's own `ssh-keygen`, and the copy with the key in it against the system's own `unzip`, so
-/// neither is tested against this app's reading of what this app wrote. One test at a time: the tests of a restore's
-/// file compare the folders of this Mac's temporary folder before and after.
+/// The owner's access key: its file, its line on a server and its rotation there, and the copies of the fleet, which
+/// hold no key since the owner's answer to Q-R01 (2 December 2026): a copy that this app keeps is the hub's own, and a
+/// copy that an older app kept with the key goes to a hub without it. The key's file is checked against OpenSSH's own
+/// `ssh-keygen`, and copies against the system's own `unzip` and Python's `zipfile`, so neither is tested against this
+/// app's reading of what this app wrote. One test at a time: the tests of a restore's file compare the folders of this
+/// Mac's temporary folder before and after.
 @Suite(.serialized)
 struct OwnerAccessKeyTests {
     private static let seed = Data((0..<32).map { UInt8($0 * 7 + 3) })
@@ -25,10 +28,12 @@ struct OwnerAccessKeyTests {
     }
 
     /// One program of the system, to its end: its exit status and what it printed.
-    private func run(_ program: String, _ arguments: [String]) throws -> (status: Int32, output: String) {
+    private func run(_ program: String, _ arguments: [String],
+                     environment: [String: String]? = nil) throws -> (status: Int32, output: String) {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: program)
         child.arguments = arguments
+        if let environment { child.environment = environment }
         let pipe = Pipe()
         child.standardOutput = pipe
         child.standardError = pipe
@@ -37,6 +42,34 @@ struct OwnerAccessKeyTests {
         let said = pipe.fileHandleForReading.readDataToEndOfFile()
         child.waitUntilExit()
         return (child.terminationStatus, String(decoding: said, as: UTF8.self))
+    }
+
+    /// **A copy that an older app kept**: the hub's copy with the fleet's key file as one member more, `owner-access.key`,
+    /// stored, where that app wrote it: at the old directory's place, before a directory of one entry more. The copy has
+    /// no zip comment, so its end record is its last 22 bytes.
+    private func olderCopy(of copy: URL, key: OwnerAccessKey) throws -> URL {
+        let zip = try Data(contentsOf: copy)
+        func number(_ at: Int, _ length: Int) -> Int { (0..<length).reduce(0) { $0 | Int(zip[at + $1]) << (8 * $1) } }
+        func bytes(_ value: Int, _ length: Int) -> Data { Data((0..<length).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }) }
+        let end = zip.count - 22
+        guard number(end, 4) == 0x0605_4b50 else { throw ZipArchive.Trouble.notAZip }
+        let count = number(end + 10, 2), size = number(end + 12, 4), offset = number(end + 16, 4)
+        let name = Data(OwnerAccess.member.utf8), data = Data(key.privateFile.utf8)
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 { crc = (crc >> 1) ^ (0xEDB8_8320 & (0 &- (crc & 1))) }
+        }
+        let facts = bytes(20, 2) + bytes(0x0800, 2) + bytes(0, 2) + bytes(0x6000, 2) + bytes(0x5D6A, 2)
+            + bytes(Int(~crc), 4) + bytes(data.count, 4) + bytes(data.count, 4) + bytes(name.count, 2) + bytes(0, 2)
+        let local = bytes(0x0403_4b50, 4) + facts + name + data
+        let entry = bytes(0x0201_4b50, 4) + bytes(0x031E, 2) + facts + bytes(0, 6) + bytes(0o100600 << 16, 4)
+            + bytes(offset, 4) + name
+        let closing = bytes(0x0605_4b50, 4) + bytes(0, 4) + bytes(count + 1, 2) + bytes(count + 1, 2)
+            + bytes(size + entry.count, 4) + bytes(offset + local.count, 4) + bytes(0, 2)
+        let older = copy.deletingLastPathComponent().appendingPathComponent("older-" + copy.lastPathComponent)
+        try (zip.prefix(offset) + local + zip.subdata(in: offset..<(offset + size)) + entry + closing).write(to: older)
+        return older
     }
 
     // MARK: the key
@@ -151,75 +184,13 @@ struct OwnerAccessKeyTests {
         #expect(OwnerAccess.install(key).contains(OwnerAccess.rootKeys))
     }
 
-    // MARK: the key in a copy
+    // MARK: no key in a copy
 
-    @Test func theCheckOfAMembersBytesIsTheOneEveryZipCarries() {
-        #expect(ZipArchive.crc32(Data("123456789".utf8)) == 0xCBF4_3926)
-        #expect(ZipArchive.crc32(Data()) == 0)
-    }
-
-    @Test func aCopyTakesOneMemberMoreAndStaysACopy() throws {
-        let folder = try folder()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let copy = try fixtureCopy(in: folder)
-        let before = try ZipArchive.names(in: copy)
-        let manifest = try ChosenCopy.read(copy).manifest
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
-        #expect(try ZipArchive.add(Data(key.privateFile.utf8), named: OwnerAccess.member, to: copy))
-        // Every member of before is there and reads as before, and the new one is the last.
-        #expect(try ZipArchive.names(in: copy) == before + [OwnerAccess.member])
-        #expect(try ChosenCopy.read(copy).manifest == manifest)
-        #expect(try ZipArchive.member(OwnerAccess.member, in: copy, limit: 4096) == Data(key.privateFile.utf8))
-        // The system's own reader checks every member of it, the new one too.
-        let checked = try run("/usr/bin/unzip", ["-tq", copy.path])
-        #expect(checked.status == 0, "unzip said: \(checked.output)")
-        // So does the reader that the hub's restore uses, Python's own.
-        let python = try run("/usr/bin/python3", ["-c", """
-            import sys, zipfile
-            z = zipfile.ZipFile(sys.argv[1])
-            assert z.testzip() is None
-            sys.stdout.write(z.read(sys.argv[2]).decode())
-            """, copy.path, OwnerAccess.member])
-        #expect(python.status == 0, "python said: \(python.output)")
-        #expect(python.output == key.privateFile)
-        // And what it takes out is a key file that OpenSSH reads, for its owner alone.
-        #expect(try run("/usr/bin/unzip", ["-q", "-o", copy.path, OwnerAccess.member, "-d", folder.path]).status == 0)
-        let out = folder.appendingPathComponent(OwnerAccess.member)
-        let mode = try #require(try FileManager.default.attributesOfItem(atPath: out.path)[.posixPermissions] as? NSNumber)
-        #expect(mode.intValue == 0o600)
-        #expect(try run("/usr/bin/ssh-keygen", ["-y", "-f", out.path]).status == 0)
-        // A second time adds nothing.
-        let size = try FileManager.default.attributesOfItem(atPath: copy.path)[.size] as? NSNumber
-        #expect(try ZipArchive.add(Data("another".utf8), named: OwnerAccess.member, to: copy) == false)
-        #expect(try FileManager.default.attributesOfItem(atPath: copy.path)[.size] as? NSNumber == size)
-    }
-
-    @Test func theCopyThatHeKeepsCarriesTheKeyOfItsOwnFleet() throws {
-        let folder = try folder()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let copy = try fixtureCopy(in: folder)
-        let untouched = try Data(contentsOf: copy)
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
-        #expect(OwnerAccess.key(in: copy) == nil)
-        var asked: [String] = []
-        let made = try #require(OwnerAccess.withKey(copy) { fleet in asked.append(fleet); return key })
-        // The key is the one of the fleet that the copy's own manifest names.
-        #expect(asked == [try ChosenCopy.read(copy).manifest.fleet_id])
-        let found = try #require(OwnerAccess.key(in: made))
-        #expect(found.fleet == asked[0])
-        #expect(found.key == key)
-        // The copy itself is as the hub served it: the key went into a second file beside it.
-        #expect(made != copy)
-        #expect(made.deletingLastPathComponent() == copy.deletingLastPathComponent())
-        #expect(try Data(contentsOf: copy) == untouched)
-    }
-
-    /// **A copy of any size is read as a copy and takes the key** (the owner, 22 November 2026: "why is there a backup
-    /// limit? it shouldn't?"). The app refused a copy of more than 256 MiB in `ChosenCopy.read`, which the key's own
-    /// step reads too, so a copy that large was kept with no key and no word about it (`withKey` gave nil). The copy here
-    /// is a real ZIP of 300 MiB of records that Python's own `zipfile` writes, its records a hole on the disk, so the
-    /// test writes no 300 MiB. The bug that it catches: a limit of size left in one reader of the app.
-    @Test func aCopyOfAnySizeIsReadAsACopyAndTakesTheKey() throws {
+    /// **A copy of any size is read as a copy** (the owner, 22 November 2026: "why is there a backup limit? it
+    /// shouldn't?"). The app refused a copy of more than 256 MiB in `ChosenCopy.read`. The copy here is a real ZIP of 300
+    /// MiB of records that Python's own `zipfile` writes, its records a hole on the disk, so the test writes no 300 MiB.
+    /// The bug that it catches: a limit of size left in the restore's reader.
+    @Test func aCopyOfAnySizeIsReadAsACopy() throws {
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let manifest = try ZipArchive.member(FleetManifest.manifestMember, in: try fixtureCopy(in: folder), limit: 1 << 20)
@@ -252,21 +223,14 @@ struct OwnerAccessKeyTests {
         let chosen = try ChosenCopy.read(copy)
         #expect(chosen.bytes == size)
         #expect(chosen.manifest.files[FleetManifest.recordsMember]?.bytes == 300 << 20)
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
-        let kept = try #require(OwnerAccess.withKey(copy) { _ in key })
-        #expect(OwnerAccess.key(in: kept)?.key == key)
-        #expect(try ZipArchive.names(in: kept) == [FleetManifest.manifestMember, FleetManifest.recordsMember,
-                                                    OwnerAccess.member])
     }
 
-    /// **A copy of a later hub takes the key** (the audit's finding 1, 24 November 2026). The key's step read the copy's
-    /// manifest with the restore's own check (format 1, a fixed list of members), and the hub releases before the app:
-    /// a hub that added a member to the manifest would have made every older Mac keep its copies with no key and no word,
-    /// until the last copy with the key went. Here the manifest is of format 2 and lists a member that this app does not
-    /// know: the restore's check refuses it, and the form check and the key go in all the same, for the fleet that it
-    /// names. The bugs that it catches: the key's step reads more of the manifest than the fleet; the form check refuses
-    /// a member by a list of names (the validator's M1 of 26 November 2026: every older Mac would refuse every copy).
-    @Test func aCopyOfALaterHubTakesTheKey() throws {
+    /// **A copy of a later hub is kept as it came** (the audit's finding 1, 24 November 2026; the validator's M1 of 26
+    /// November 2026). The hub releases before the app: here the manifest is of format 2 and lists a member that this app
+    /// does not know. The restore's check refuses it, and the form check keeps it all the same, as the hub wrote it. The
+    /// bug that it catches: a form check that refuses a member by a list of names, so that every older Mac refuses every
+    /// copy of a later hub.
+    @Test func aCopyOfALaterHubIsKeptAsItCame() throws {
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let copy = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261125T120000Z.zip")
@@ -283,30 +247,10 @@ struct OwnerAccessKeyTests {
             """, try fixtureCopy(in: folder).path, copy.path])
         #expect(made.status == 0, "python said: \(made.output)")
         #expect(throws: RestoreError.otherFormat(2)) { try ChosenCopy.read(copy) }
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
-        var asked: [String] = []
-        let form = try OwnerAccess.checkHubForm(copy)
-        let kept = try #require(OwnerAccess.withKey(form) { fleet in asked.append(fleet); return key })
-        #expect(asked == ["0f1e2d3c4b5a6978"])
-        #expect(OwnerAccess.key(in: kept)?.key == key)
-        #expect(OwnerAccess.key(in: kept)?.fleet == "0f1e2d3c4b5a6978")
-    }
-
-    @Test func aKeyThatCannotBeHadCostsNoCopy() throws {
-        struct NoKeychain: Error {}
-        let folder = try folder()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let copy = try fixtureCopy(in: folder)
         let untouched = try Data(contentsOf: copy)
-        #expect(OwnerAccess.withKey(copy) { _ in throw NoKeychain() } == nil)
-        #expect(try Data(contentsOf: copy) == untouched)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [copy.lastPathComponent])
-        // A file that is no copy of a fleet gets no key either.
-        let prose = folder.appendingPathComponent("prose.zip")
-        try Data("this is not a zip".utf8).write(to: prose)
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
-        #expect(OwnerAccess.withKey(prose) { _ in key } == nil)
-        #expect(OwnerAccess.key(in: prose) == nil)
+        let kept = try OwnerAccess.checkHubForm(copy).unchanged()
+        #expect(kept == copy)
+        #expect(try Data(contentsOf: kept) == untouched)
     }
 
     // MARK: the key never goes to a hub
@@ -317,7 +261,7 @@ struct OwnerAccessKeyTests {
         return Set(names.filter { $0.hasPrefix("founderizer-restore-") })
     }
 
-    /// **A restore sends no key** (the Door area's read of 25 November 2026): the copy that this Mac keeps carries the
+    /// **A restore sends no key** (the Door area's read of 25 November 2026): a copy that an older app kept carries the
     /// fleet's access key, which is root on every server, and `POST /ui/restore` sent that file whole, so the key lay on
     /// the hub's disk, in a folder of its user, for the restore's time. What goes up now is the hub's own copy again,
     /// byte for byte, and the file it went from is gone after the send. The bug: the upload is the kept copy itself.
@@ -326,7 +270,7 @@ struct OwnerAccessKeyTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let copy = try fixtureCopy(in: folder)
         let key = try #require(OwnerAccessKey(seed: Self.seed))
-        let kept = try #require(OwnerAccess.withKey(copy) { _ in key })
+        let kept = try olderCopy(of: copy, key: key)
         let keptBytes = try Data(contentsOf: kept)
         let before = Self.restoreFolders()
         let state = RestoreHub.hub("restore-\(UUID().uuidString.lowercased()).test")
@@ -340,7 +284,7 @@ struct OwnerAccessKeyTests {
         #expect(sent.range(of: Data(key.privateFile.utf8)) == nil, "the key's file went up")
         // The kept copy is as it was, with its key; the file that went up was in a folder of its own, which is gone.
         #expect(try Data(contentsOf: kept) == keptBytes)
-        #expect(OwnerAccess.key(in: kept)?.key == key)
+        #expect(try ZipArchive.member(OwnerAccess.member, in: kept, limit: 4096) == Data(key.privateFile.utf8))
         let made = state.folders.subtracting(before)
         #expect(made.count == 1, "the upload came from no file of its own")
         #expect(Self.restoreFolders().isDisjoint(with: made))
@@ -350,8 +294,8 @@ struct OwnerAccessKeyTests {
 
     /// The key goes under any spelling of its name and from a copy that another program wrote again (a prefix, data
     /// descriptors, a comment, deflated members), and every member that stays reads whole; the source is not touched.
-    /// But it goes only with a member that ends where the directory starts, where `add` writes the key: a copy whose key
-    /// members are all in the middle is not one that this app made, and sends nothing (the pin of the Door area's
+    /// But it goes only with a member that ends where the directory starts, where an older app wrote the key: a copy whose
+    /// key members are all in the middle is not one that an app made, and sends nothing (the pin of the Door area's
     /// third read, against a hub that hid the key's entry behind one of its own).
     @Test func theKeyGoesOnlyWhereTheAppWritesIt() throws {
         let folder = try folder()
@@ -436,7 +380,7 @@ struct OwnerAccessKeyTests {
         defer { try? FileManager.default.removeItem(at: folder) }
         let copy = try fixtureCopy(in: folder)
         let key = try #require(OwnerAccessKey(seed: Self.seed))
-        let kept = try #require(OwnerAccess.withKey(copy) { _ in key })
+        let kept = try olderCopy(of: copy, key: key)
         let plain = try #require(try OwnerAccess.withoutKey(kept) { _ in key })
         try FileManager.default.removeItem(at: plain.deletingLastPathComponent())
         // The same copy with the fleet's key in a member of another name, and a key of the hub's under the key's own
@@ -457,13 +401,25 @@ struct OwnerAccessKeyTests {
         #expect(made.status == 0, "python said: \(made.output)")
         let before = Self.restoreFolders()
         #expect(throws: RestoreError.notACopy) { _ = try OwnerAccess.withoutKey(hiding) { _ in key } }
+        // And a copy with no member of the key's name, whose other member holds the fleet's key file: it sends nothing
+        // either (the second reader's 5 of 2 December 2026: such a copy went up as it was).
+        let renamed = folder.appendingPathComponent("renamed.zip")
+        let again = try run("/usr/bin/python3", ["-c", """
+            import shutil, sys, zipfile
+            shutil.copyfile(sys.argv[1], sys.argv[2])
+            with zipfile.ZipFile(sys.argv[2], "a") as z:
+                z.writestr("notes.txt", sys.argv[3], compress_type=zipfile.ZIP_STORED)
+            """, copy.path, renamed.path, key.privateFile])
+        #expect(again.status == 0, "python said: \(again.output)")
+        #expect(throws: RestoreError.notACopy) { _ = try OwnerAccess.withoutKey(renamed) { _ in key } }
+        #expect(try OwnerAccess.withoutKey(renamed) { _ in nil } == nil)
         #expect(Self.restoreFolders().subtracting(before).isEmpty, "a refused copy left a file")
         // A Mac that does not hold the key cannot look for it; there the pin alone guards, which suffices because no
-        // `add` writes the key into another member's bytes and a hub never holds the fleet's key to put it there.
+        // app wrote the key into another member's bytes and a hub never holds the fleet's key to put it there.
     }
 
     /// **A copy that a hub crafted sends nothing** (the Door area's second read): a member whose place in the directory
-    /// is one byte past the directory's old start, where `add` then writes the key. Cut by the next member's place, the
+    /// is one byte past the directory's old start, where an older app then wrote the key. Cut by the next member's place, the
     /// key's record stayed whole in what went up. Members are now cut by their own headers, and a place that is not a
     /// member's header refuses the copy: nothing goes, and no file of it stays on this Mac.
     @Test func aCraftedCopySendsNothing() throws {
@@ -490,9 +446,9 @@ struct OwnerAccessKeyTests {
                 open(sys.argv[1], "wb").write(bytes(data))
                 """, zip.path, String(past)])
             #expect(made.status == 0, "python said: \(made.output)")
-            #expect(try ZipArchive.add(Data(key.privateFile.utf8), named: OwnerAccess.member, to: zip))
+            let older = try olderCopy(of: zip, key: key)
             let before = Self.restoreFolders()
-            #expect(throws: RestoreError.notACopy, "\(past)") { _ = try OwnerAccess.withoutKey(zip) { _ in nil } }
+            #expect(throws: RestoreError.notACopy, "\(past)") { _ = try OwnerAccess.withoutKey(older) { _ in nil } }
             #expect(Self.restoreFolders().subtracting(before).isEmpty, "a refused copy left a file")
         }
     }
@@ -504,7 +460,7 @@ struct OwnerAccessKeyTests {
         let folder = try folder()
         let copy = try fixtureCopy(in: folder)
         let key = try #require(OwnerAccessKey(seed: Self.seed))
-        let kept = try #require(OwnerAccess.withKey(copy) { _ in key })
+        let kept = try olderCopy(of: copy, key: key)
         defer {
             try? FileManager.default.setAttributes([.immutable: false, .posixPermissions: 0o600], ofItemAtPath: kept.path)
             try? FileManager.default.removeItem(at: folder)
@@ -519,18 +475,18 @@ struct OwnerAccessKeyTests {
             try FileManager.default.removeItem(at: plain.deletingLastPathComponent())
         }
         #expect(try Data(contentsOf: kept) == keptBytes)
-        #expect(OwnerAccess.key(in: kept)?.key == key)
+        #expect(try ZipArchive.member(OwnerAccess.member, in: kept, limit: 4096) == Data(key.privateFile.utf8))
     }
 
-    /// **No hub puts its own key into a copy that the owner keeps**: a copy that carries a member of the key's name
-    /// already kept it, since `add` adds nothing over a name that is there, and the owner's way back after a lost Mac
-    /// took that key as root's on the new server. Now the hub's member stays out and the fleet's own key goes in.
-    @Test func aKeptCopyCarriesTheFleetsKeyAndNoneOfTheHubs() throws {
+    /// **A hub's copy with a member of the key's name is never kept** (Q-R01): no hub and no app writes such a member, so
+    /// a hub that puts one in, with a key of its own, is refused whole, never stripped and kept, and the hub is not told
+    /// that a copy is kept. The bug that it catches: a key of a hub's in a copy that the owner keeps, which a person who
+    /// reads an older way back by hand (`unzip -p … owner-access.key`) would put on a server as root's.
+    @Test func aHubsCopyWithAKeyMemberIsNeverKept() throws {
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
         let copy = try fixtureCopy(in: folder)
         let planted = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 5 + 9) })))
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
         let added = try run("/usr/bin/python3", ["-c", """
             import sys, zipfile
             with zipfile.ZipFile(sys.argv[1], "a") as z:
@@ -538,22 +494,16 @@ struct OwnerAccessKeyTests {
                 z.writestr("./OWNER-ACCESS.key", sys.argv[3])
             """, copy.path, OwnerAccess.member, planted.privateFile])
         #expect(added.status == 0, "python said: \(added.output)")
-        let kept = try #require(OwnerAccess.withKey(copy) { _ in key })
-        #expect(OwnerAccess.key(in: kept)?.key == key)
-        #expect(try ZipArchive.names(in: kept).filter(OwnerAccess.isKey) == [OwnerAccess.member])
-        #expect(try Data(contentsOf: kept).range(of: Data(planted.privateFile.utf8)) == nil)
-        // The owner keeps no such copy at all: the hub's copy is not in the one form that a hub writes.
         #expect(throws: FleetCopyError.self) { try OwnerAccess.checkHubForm(copy) }
     }
 
     /// **A hub's copy is kept only in the one form that a hub writes** (the validator's read of 25 November 2026): a
     /// member that the directory does not name, here a whole local member of the key's name after the last member,
-    /// is one that ditto writes as owner-access.key while this app's reader and unzip -p see the Mac's key. Such a copy is
-    /// not kept; the hub's own copy, in its form, is, with the fleet's key.
+    /// is one that ditto writes as owner-access.key while this app's reader and unzip -p see none. Such a copy is not
+    /// kept; the hub's own copy, in its form, is, as it came.
     @Test func aCopyIsKeptOnlyInTheFormThatAHubWrites() throws {
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
         let planted = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 5 + 9) })))
         let copy = try fixtureCopy(in: folder)
         #expect(HubCopyForm.fault(copy.path) == nil, "the hub's own copy is in its form")
@@ -578,25 +528,23 @@ struct OwnerAccessKeyTests {
         #expect(try ZipArchive.names(in: hidden) == (try ZipArchive.names(in: copy)), "this app's reader sees no more")
         #expect(HubCopyForm.fault(hidden.path) != nil)
         #expect(throws: FleetCopyError.self) { try OwnerAccess.checkHubForm(hidden) }
-        try OwnerAccess.checkHubForm(copy)
-        #expect(OwnerAccess.key(in: try #require(OwnerAccess.withKey(copy) { _ in key }))?.key == key)
+        #expect(try OwnerAccess.checkHubForm(copy).unchanged() == copy)
     }
 
-    /// **The key's step takes only the file that passed the form check** (the validator's S1 of 26 November 2026): a
-    /// file that changed after the check, or another file in its place, is not keyed and not kept. The bug that it
-    /// catches: the caller keeps the hub's own file, which no check read, when the key could not go in.
-    @Test func theKeyStepTakesOnlyTheFileThatPassedTheForm() throws {
+    /// **The file that is kept is only the one that passed the form check** (the validator's S1 of 26 November 2026): a
+    /// file that changed after the check, or another file in its place, is not kept. The bug that it catches: the caller
+    /// keeps a file that no check read.
+    @Test func theFileThatIsKeptIsTheOneThatPassedTheForm() throws {
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let key = try #require(OwnerAccessKey(seed: Self.seed))
         let copy = try fixtureCopy(in: folder)
         let form = try OwnerAccess.checkHubForm(copy)
-        #expect(try OwnerAccess.keyed(form) { _ in key }.file != nil)
+        #expect(try form.unchanged() == copy)
         let handle = try FileHandle(forWritingTo: copy)
         try handle.seekToEnd()
         try handle.write(contentsOf: Data([0]))
         try handle.close()
-        #expect(throws: FleetCopyError.self) { try OwnerAccess.keyed(form) { _ in key } }
+        #expect(throws: FleetCopyError.self) { try form.unchanged() }
     }
 
     /// **The form check refuses a member by what is unsafe in its name, never by a list** (the validator's M1 of 26
@@ -634,43 +582,388 @@ struct OwnerAccessKeyTests {
         }
     }
 
-    /// **A hub that makes the key's step fail keeps no key of its own with the owner** (the Door area's second read):
-    /// the callers kept the hub's file as it was when `withKey` gave nil, and a hub can make it give nil, with a
-    /// manifest that lists a member of the key's name or with members that overlap. Such a copy is not kept at all,
-    /// and a copy with no such member is kept as the hub gave it.
-    @Test func aCopyThatCannotTakeTheFleetsKeyKeepsNoKeyOfTheHubs() throws {
+    // MARK: the key's rotation on the servers
+
+    typealias Connect = @Sendable (InstallTarget, OwnerAccessKey, String, Data?) async -> (status: Int32, output: String)?
+
+    /// **A rotation ends on every server before the old key goes, and takes no other new key meanwhile** (R01b; the
+    /// validators' B3 and 4 of 2 December 2026). Two servers with the old key's line; the stand-in `ssh` lets in only a
+    /// key whose line is in that server's file, and runs the server's program there for real. Server 1 finishes; server 2
+    /// refuses the check with the new key, so it keeps the old line, and the old key stays aside. While that rotation is
+    /// open, one with a third key is refused (server 1 holds only the new key, which this Mac would lose), and so is a
+    /// second rotation of the fleet that starts while one runs. Once server 2 lets the new key in, the next call ends the
+    /// same rotation there: the old line goes, both servers and this Mac list the old key as retired, the aside key
+    /// goes, and a rotation back to the old key is refused. Each other line of a server stays as it was. A line of the
+    /// old key that a hand put back on server 2 goes with the next rotation, whose prune names each key that this Mac
+    /// retired (the second reader's optional point of round 2).
+    @Test func aRotationEndsOnEveryServerBeforeTheOldKeyGoes() async throws {
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
+        let fleet = "0f1e2d3c4b5a6978"
+        let k1 = try #require(OwnerAccessKey(seed: Self.seed))
+        let k2 = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 3 + 11) })))
+        let k3 = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 5 + 9) })))
+        let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOfThisServerThatStaysAsItIs000000000 founderizer@Studio"
+        let ssh1 = folder.appendingPathComponent("host1").creatingDirectory().appendingPathComponent(".ssh").creatingDirectory()
+        let ssh2 = folder.appendingPathComponent("host2").creatingDirectory().appendingPathComponent(".ssh").creatingDirectory()
+        let auth1 = ssh1.appendingPathComponent("authorized_keys"), auth2 = ssh2.appendingPathComponent("authorized_keys")
+        try Data((other + "\n" + k1.publicLine + "\n").utf8).write(to: auth1)
+        try Data((k1.publicLine + "\n").utf8).write(to: auth2)
+        let targets = [InstallTarget(host: "100.64.0.10", user: "root", port: 22),
+                       InstallTarget(host: "100.64.0.11", user: "root", port: 22)]
+
+        let active = LockBox<OwnerAccessKey?>(k1), aside = LockBox<OwnerAccessKey?>(nil)
+        let retired = LockBox<Set<String>>([]), refuseCheck = LockBox(true), during = LockBox<[OwnerAccess.RotationError]>([])
+        let rotation: @Sendable (OwnerAccessKey?, Connect) async throws -> OwnerAccess.RotationOutcome = { newKey, connect in
+            try await OwnerAccess.rotateOwnerAccess(
+                fleet: fleet, hosts: targets, newKey: newKey,
+                readActive: { _ in active.get() }, keepActive: { key, _ in active.set(key) },
+                readAside: { _ in aside.get() }, keepAside: { key, _ in aside.set(key) }, clearAside: { _ in aside.set(nil) },
+                readRetired: { _ in retired.get() }, recordRetired: { added, _ in retired.mutate { $0.formUnion(added) } },
+                connect: connect)
+        }
+        let ssh: Connect = { target, offered, command, stdin in
+            let place = target.host == "100.64.0.10" ? ssh1 : ssh2
+            let lines = (try? String(contentsOf: place.appendingPathComponent("authorized_keys"), encoding: .utf8)) ?? ""
+            guard lines.split(separator: "\n").contains(where: { $0 == offered.publicLine }) else {
+                return (255, "Permission denied (publickey).")
+            }
+            if command == OwnerAccess.verifyProbe {
+                if during.get().isEmpty {           // a second rotation of the fleet while this one runs
+                    do { _ = try await rotation(nil) { _, _, _, _ in nil } } catch let error as OwnerAccess.RotationError {
+                        during.set([error])
+                    } catch {}
+                }
+                if target.host == "100.64.0.11" && refuseCheck.get() { return (255, "Permission denied (publickey).") }
+                return (0, "founderizer-root=0\n")
+            }
+            return Self.runOnServer(command, in: place, stdin: stdin)
+        }
+
+        let partial = try await rotation(k2, ssh)
+        #expect(!partial.ok && partial.asideKept && partial.completedHosts == ["100.64.0.10:22"])
+        #expect(partial.failedHosts == ["100.64.0.11:22": "phase2_verify_failed"])
+        #expect(active.get() == k2 && aside.get() == k1 && retired.get().isEmpty)
+        #expect(during.get() == [.busy])
+        #expect(try String(contentsOf: auth1, encoding: .utf8) == other + "\n" + k2.publicLine + "\n")
+        #expect(try String(contentsOf: auth2, encoding: .utf8) == k1.publicLine + "\n" + k2.publicLine + "\n")
+        await #expect(throws: OwnerAccess.RotationError.pending(k2.fingerprint)) { _ = try await rotation(k3, ssh) }
+        #expect(active.get() == k2 && aside.get() == k1)
+
+        refuseCheck.set(false)
+        let ended = try await rotation(nil, ssh)
+        #expect(ended.ok && !ended.asideKept && ended.completedHosts == ["100.64.0.10:22", "100.64.0.11:22"])
+        #expect(active.get() == k2 && aside.get() == nil && retired.get() == [k1.fingerprint])
+        #expect(try String(contentsOf: auth1, encoding: .utf8) == other + "\n" + k2.publicLine + "\n")
+        #expect(try String(contentsOf: auth2, encoding: .utf8) == k2.publicLine + "\n")
+        for place in [ssh1, ssh2] {
+            let ledger = place.appendingPathComponent(".founderizer-retired-keys")
+            #expect(try String(contentsOf: ledger, encoding: .utf8) == k1.fingerprint + "\n")
+        }
+        await #expect(throws: OwnerAccess.RotationError.retiredKey(k1.fingerprint)) { _ = try await rotation(k1, ssh) }
+        #expect(active.get() == k2 && aside.get() == nil)
+
+        try Data((k2.publicLine + "\n" + k1.publicLine + "\n").utf8).write(to: auth2)
+        let next = try await rotation(k3, ssh)
+        #expect(next.ok && active.get() == k3 && aside.get() == nil && retired.get() == [k1.fingerprint, k2.fingerprint])
+        #expect(try String(contentsOf: auth1, encoding: .utf8) == other + "\n" + k3.publicLine + "\n")
+        #expect(try String(contentsOf: auth2, encoding: .utf8) == k3.publicLine + "\n")
+        let both = [k1.fingerprint, k2.fingerprint].sorted().joined(separator: "\n") + "\n"
+        for place in [ssh1, ssh2] {
+            #expect(try String(contentsOf: place.appendingPathComponent(".founderizer-retired-keys"), encoding: .utf8) == both)
+        }
+    }
+
+    /// **A program of the rotation on a server of the stand-in `ssh`**, run for real by `/bin/sh` with the server's own
+    /// folder of the test in the place of root's key folder, and the rotation's program on its standard input.
+    private static func runOnServer(_ command: String, in place: URL, stdin: Data?) -> (status: Int32, output: String)? {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sh")
+        child.arguments = ["-c", command.replacingOccurrences(of: InstallPlan.quote(OwnerAccess.rootSSHDir),
+                                                              with: InstallPlan.quote(place.path))]
+        let out = Pipe(), into = Pipe()
+        child.standardOutput = out
+        child.standardError = out
+        child.standardInput = into
+        guard (try? child.run()) != nil else { return nil }
+        into.fileHandleForWriting.write(stdin ?? Data())
+        try? into.fileHandleForWriting.close()
+        let said = out.fileHandleForReading.readDataToEndOfFile()
+        child.waitUntilExit()
+        return (child.terminationStatus, String(decoding: said, as: UTF8.self))
+    }
+
+    /// **One server of the stand-in `ssh`**: it lets in only a key whose line is in its own `authorized_keys` (in
+    /// `place`, its root key folder), answers the root probe as root, and runs each other program for real
+    /// (`runOnServer`).
+    private static func serve(_ place: URL, _ offered: OwnerAccessKey, _ command: String,
+                              _ stdin: Data?) -> (status: Int32, output: String)? {
+        let lines = (try? String(contentsOf: place.appendingPathComponent("authorized_keys"), encoding: .utf8)) ?? ""
+        guard lines.split(separator: "\n").contains(where: { $0 == offered.publicLine }) else {
+            return (255, "Permission denied (publickey).")
+        }
+        if command == OwnerAccess.verifyProbe { return (0, "founderizer-root=0\n") }
+        return runOnServer(command, in: place, stdin: stdin)
+    }
+
+    /// **A rotation starts nothing while the keychain cannot read the key aside** (the second reader's must-fix 2 and the
+    /// first reader's should-fix of round 2). The read of the key aside gave nil for a locked keychain or a refusal, so a
+    /// rotation from k1 to k2 that was open on a server became one from k2 to k3, and k1, the key of the older copies,
+    /// stayed on that server with nothing to retire it. Now the read gives nil only for "not there" and throws for
+    /// every other answer of the keychain, and a rotation whose read of the key aside, or of the retired keys, throws
+    /// changes no key and reaches no server. The same holds for a read of the active key that fails once and then works
+    /// (the first reader's low point 1 of round 3): two reads of it took the open rotation for none, made k3 and put k2
+    /// aside over k1.
+    @Test func aRotationStartsNothingWhileTheKeyAsideCannotBeRead() async throws {
+        let fleet = "0f1e2d3c4b5a6978"
+        let k1 = try #require(OwnerAccessKey(seed: Self.seed))
+        let k2 = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 3 + 11) })))
+        let spy = OwnerKeyTests.SpyKeychain()
+        defer { spy.cleanup() }
+        let slot = FleetKeychainItem(service: OwnerAccessKeychain.aside.service, label: OwnerAccessKeychain.aside.label,
+                                     hasLegacyKeychain: false, backend: spy)
+        #expect(try OwnerAccessKeychain.heldKey(slot, fleet: fleet) == nil)
+        spy.seedDataProtection(service: slot.service, account: fleet, data: k1.seed)
+        #expect(try OwnerAccessKeychain.heldKey(slot, fleet: fleet) == k1)
+        spy.dpStatusOverride = errSecInteractionNotAllowed
+        #expect(throws: FleetKeychainItem.Failure.self) { _ = try OwnerAccessKeychain.heldKey(slot, fleet: fleet) }
+
+        let active = LockBox<OwnerAccessKey?>(k2), aside = LockBox<OwnerAccessKey?>(k1), reached = LockBox(0)
+        let target = InstallTarget(host: "100.64.0.10", user: "root", port: 22)
+        for failing in ["aside", "retired", "active"] {
+            let reads = LockBox(0)
+            await #expect(throws: FleetKeychainItem.Failure.self) {
+                _ = try await OwnerAccess.rotateOwnerAccess(
+                    fleet: fleet, hosts: [target],
+                    readActive: { _ in
+                        reads.mutate { $0 += 1 }
+                        if failing == "active", reads.get() == 1 {
+                            throw FleetKeychainItem.Failure(label: "owner access key", status: errSecInteractionNotAllowed)
+                        }
+                        return active.get()
+                    },
+                    keepActive: { key, _ in active.set(key) },
+                    readAside: { _ in try failing == "aside" ? OwnerAccessKeychain.heldKey(slot, fleet: fleet) : aside.get() },
+                    keepAside: { key, _ in aside.set(key) }, clearAside: { _ in aside.set(nil) },
+                    readRetired: { _ in
+                        guard failing != "retired" else {
+                            throw FleetKeychainItem.Failure(label: "retired owner access keys", status: errSecInteractionNotAllowed)
+                        }
+                        return []
+                    },
+                    recordRetired: { _, _ in }, connect: { _, _, _, _ in reached.mutate { $0 += 1 }; return nil })
+            }
+            #expect(active.get() == k2 && aside.get() == k1 && reached.get() == 0, "\(failing)")
+            #expect(failing != "active" || reads.get() == 1, "the active key is read once: \(reads.get())")
+        }
+    }
+
+    /// **The access sweep rotates a key that a copy of an older app can hold, once, on every server of the fleet, and
+    /// ends the rotation when a server that was off comes back** (R01; the first reader's N1 and the second reader's 3
+    /// of round 2: nothing called the rotation, so the key in every older copy stayed root on each server).
+    /// `OwnerAccessRenewal.pass`, which the sweep runs at each of its passes, drives the real rotation over the stand-in
+    /// `ssh` (`serve`). The fleet's key is from before this version (`clean` names no key). Pass 1 starts one rotation,
+    /// ends it on app-1, and keeps the old key aside while this Mac's Tailscale does not name app-2. Pass 2, with app-2
+    /// named but not answering, ends nothing and makes no other new key. Pass 3, with app-2 back, ends it there: the
+    /// old key is retired on both servers and on this Mac. Pass 4 finds the key clean and reaches no server, and so does
+    /// a pass whose keychain cannot say whether a key is aside.
+    @Test func theSweepRotatesAKeyFromBeforeOnceOnEveryServer() async throws {
+        let folder = try folder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let fleet = "0f1e2d3c4b5a6978"
+        let k1 = try #require(OwnerAccessKey(seed: Self.seed))
+        var places: [String: URL] = [:]
+        for host in ["100.64.0.10", "100.64.0.11"] {
+            let place = folder.appendingPathComponent(host).creatingDirectory().appendingPathComponent(".ssh").creatingDirectory()
+            try Data((k1.publicLine + "\n").utf8).write(to: place.appendingPathComponent("authorized_keys"))
+            places[host] = place
+        }
+        let held = places
+        let targets = ["app-1": InstallTarget(host: "100.64.0.10", user: "root", port: 22),
+                       "app-2": InstallTarget(host: "100.64.0.11", user: "root", port: 22)]
+        func keys(_ host: String) throws -> String {
+            try String(contentsOf: try #require(places[host]).appendingPathComponent("authorized_keys"), encoding: .utf8)
+        }
+        struct NotNamed: Error {}
+        struct Locked: Error {}
+        let active = LockBox<OwnerAccessKey?>(k1), aside = LockBox<OwnerAccessKey?>(nil), retired = LockBox<Set<String>>([])
+        let clean = LockBox<String?>(nil), named = LockBox<Set<String>>(["app-1"]), answers = LockBox<Set<String>>(["100.64.0.10"])
+        let reached = LockBox(0), locked = LockBox(false)
+        let ssh: Connect = { target, offered, command, stdin in
+            reached.mutate { $0 += 1 }
+            guard answers.get().contains(target.host), let place = held[target.host] else { return nil }
+            return Self.serve(place, offered, command, stdin)
+        }
+        let pass: @Sendable () async -> OwnerAccessRenewal.Outcome = {
+            await OwnerAccessRenewal.pass(
+                fleet: fleet, servers: ["app-1", "app-2"], clean: clean.get(), keepClean: { clean.set($0) },
+                readActive: { _ in active.get() },
+                readAside: { _ in
+                    if locked.get() { throw Locked() }
+                    return aside.get()
+                },
+                target: { name in
+                    guard named.get().contains(name), let target = targets[name] else { throw NotNamed() }
+                    return target
+                },
+                rotate: { hosts, unreached, next in
+                    try await OwnerAccess.rotateOwnerAccess(
+                        fleet: fleet, hosts: hosts, unreached: unreached, newKey: next,
+                        readActive: { _ in active.get() }, keepActive: { key, _ in active.set(key) },
+                        readAside: { _ in aside.get() }, keepAside: { key, _ in aside.set(key) },
+                        clearAside: { _ in aside.set(nil) }, readRetired: { _ in retired.get() },
+                        recordRetired: { added, _ in retired.mutate { $0.formUnion(added) } }, connect: ssh)
+                })
+        }
+
+        let first = await pass()
+        let k2 = try #require(active.get())
+        #expect(k2 != k1 && aside.get() == k1 && clean.get() == k2.fingerprint && retired.get().isEmpty)
+        guard case .rotated(let started) = first else { Issue.record("pass 1: \(first)"); return }
+        #expect(!started.ok && started.completedHosts == ["100.64.0.10:22"] && Array(started.failedHosts.keys) == ["app-2"])
+        #expect(try keys("100.64.0.10") == k2.publicLine + "\n" && keys("100.64.0.11") == k1.publicLine + "\n")
+
+        named.set(["app-1", "app-2"])
+        let second = await pass()
+        #expect(second == .rotated(OwnerAccess.RotationOutcome(
+            ok: false, activeFingerprint: k2.fingerprint, retiredFingerprint: k1.fingerprint,
+            completedHosts: ["100.64.0.10:22"], failedHosts: ["100.64.0.11:22": "unreachable"], asideKept: true)))
+        #expect(active.get() == k2 && aside.get() == k1 && retired.get().isEmpty)
+
+        answers.set(["100.64.0.10", "100.64.0.11"])
+        let third = await pass()
+        #expect(third == .rotated(OwnerAccess.RotationOutcome(
+            ok: true, activeFingerprint: k2.fingerprint, retiredFingerprint: k1.fingerprint,
+            completedHosts: ["100.64.0.10:22", "100.64.0.11:22"], failedHosts: [:], asideKept: false)))
+        #expect(active.get() == k2 && aside.get() == nil && retired.get() == [k1.fingerprint] && clean.get() == k2.fingerprint)
+        for host in ["100.64.0.10", "100.64.0.11"] {
+            #expect(try keys(host) == k2.publicLine + "\n", "\(host)")
+            let ledger = try #require(places[host]).appendingPathComponent(".founderizer-retired-keys")
+            #expect(try String(contentsOf: ledger, encoding: .utf8) == k1.fingerprint + "\n", "\(host)")
+        }
+
+        let before = reached.get()
+        let fourth = await pass()
+        #expect(fourth == .clean && reached.get() == before && active.get() == k2 && aside.get() == nil)
+        clean.set(nil)
+        locked.set(true)
+        let fifth = await pass()
+        guard case .notNow = fifth else { Issue.record("a locked keychain: \(fifth)"); return }
+        #expect(reached.get() == before && active.get() == k2 && aside.get() == nil)
+    }
+
+    /// **The sweep's line goes in under the lock of root's keys, and never for a key that a rotation retired there**
+    /// (the first reader's N1 and S4 of round 2: the sweep, the hub's root route and hub.sh step 15 read no list of
+    /// retired keys, so a Mac with an older keychain put a retired key's line back). The program runs under this Mac's
+    /// `/bin/sh` and dash, with a stand-in `flock` first on its PATH that writes how it was called and whether the
+    /// program's descriptor 9, on the lock file beside root's keys, is open in it.
+    @Test func aRetiredKeyNeverGoesBackOntoAServer() throws {
         let key = try #require(OwnerAccessKey(seed: Self.seed))
-        let planted = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 5 + 9) })))
-        // A copy whose manifest lists a member of the key's name, which the hub put in: withKey gives nil.
-        let copy = try fixtureCopy(in: folder)
-        let made = try run("/usr/bin/python3", ["-c", """
-            import hashlib, json, sys, zipfile
-            src, out, name, text = sys.argv[1:5]
-            with zipfile.ZipFile(src) as z:
-                members = {n: z.read(n) for n in z.namelist()}
-            manifest = json.loads(members["fleet.json"])
-            manifest["files"][name] = {"bytes": len(text), "sha256": hashlib.sha256(text.encode()).hexdigest()}
-            members["fleet.json"] = json.dumps(manifest).encode()
-            members[name] = text.encode()
-            with zipfile.ZipFile(out, "w") as z:
-                for n, b in members.items():
-                    z.writestr(n, b)
-            """, copy.path, folder.appendingPathComponent("listed.zip").path, OwnerAccess.member, planted.privateFile])
-        #expect(made.status == 0, "python said: \(made.output)")
-        let listed = folder.appendingPathComponent("listed.zip")
-        #expect(OwnerAccess.withKey(listed) { _ in key } == nil)
-        #expect(throws: FleetCopyError.self) { try OwnerAccess.checkHubForm(listed) }
-        // A small file that this app's reader does not take is not kept either; a copy with no key member is.
-        let prose = folder.appendingPathComponent("prose.zip")
-        try Data("not a zip".utf8).write(to: prose)
-        #expect(throws: FleetCopyError.self) { try OwnerAccess.checkHubForm(prose) }
-        let other = folder.appendingPathComponent("other")
-        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
-        let plain = try fixtureCopy(in: other)
-        try OwnerAccess.checkHubForm(plain)
-        #expect(OwnerAccess.key(in: try #require(OwnerAccess.withKey(plain) { _ in key }))?.key == key)
+        let folder = try folder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let bin = folder.appendingPathComponent("bin").creatingDirectory()
+        let said = folder.appendingPathComponent("flock-said")
+        try "#!/bin/sh\nprintf '%s' \"$*\" > '\(said.path)'; [ -e /dev/fd/9 ] && printf ' held' >> '\(said.path)'\n"
+            .write(to: bin.appendingPathComponent("flock"), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.appendingPathComponent("flock").path)
+        let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKeyOfThisServerThatStaysAsItIs000000000 founderizer@Studio"
+        let path = ["PATH": bin.path + ":/usr/bin:/bin"]
+        for sh in ["/bin/sh", "/bin/dash"] {
+            let place = folder.appendingPathComponent(URL(fileURLWithPath: sh).lastPathComponent).creatingDirectory()
+                .appendingPathComponent(".ssh").creatingDirectory()
+            let keys = place.appendingPathComponent("authorized_keys")
+            try Data((other + "\n").utf8).write(to: keys)
+            let program = OwnerAccess.installGuarded(key, file: keys.path)
+            let put = try run(sh, ["-c", program], environment: path)
+            #expect(put.status == 0 && OwnerAccess.isInPlace(put.output), "\(sh) said: \(put.output)")
+            #expect(try String(contentsOf: keys, encoding: .utf8) == other + "\n" + key.publicLine + "\n")
+            #expect(try String(contentsOf: said, encoding: .utf8) == "9 held", "\(sh)")
+            let lock = place.appendingPathComponent(".founderizer-keys.lock").path
+            let mode = try #require(try FileManager.default.attributesOfItem(atPath: lock)[.posixPermissions] as? NSNumber)
+            #expect(mode.intValue == 0o600)
+
+            try Data((other + "\n").utf8).write(to: keys)
+            try Data(("SHA256:another\n" + key.fingerprint + "\n").utf8).write(to: place.appendingPathComponent(".founderizer-retired-keys"))
+            let refused = try run(sh, ["-c", program], environment: path)
+            #expect(refused.status == 12 && refused.output.contains("retired_key_refused:" + key.fingerprint), "\(sh) said: \(refused.output)")
+            #expect(!OwnerAccess.isInPlace(refused.output))
+            #expect(try String(contentsOf: keys, encoding: .utf8) == other + "\n")
+        }
+        #expect(OwnerAccess.fingerprint(ofLine: key.publicLine) == key.fingerprint)
+    }
+
+    /// **The server's program refuses what would widen root's way in, and takes out every line of the old key**
+    /// (`OwnerAccess.remoteRotateScript`; the second reader's 7 of 2 December 2026), run by this Mac's own Python on
+    /// folders of the test's own. Refused, with nothing written: an `authorized_keys` that is a link or a second name of
+    /// another file, a key folder that is a link or that its group can write, a new key that `.founderizer-retired-keys`
+    /// names (`retired_key_refused:`, exit 12), and a new key that a line with options of its own names already, which a
+    /// plain line beside it would widen. A prune writes the retired list, then takes out the old key's own line, its
+    /// `cert-authority` line and a line that names it in a quoted option; every other line stays byte for byte (a
+    /// carriage return, a byte that is no UTF-8, no new line at the end of the file). A prune whose new line is not there
+    /// changes nothing.
+    @Test func theServersProgramRefusesWhatWouldWidenRootAndTakesOutEveryOldLine() throws {
+        let folder = try folder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let old = try #require(OwnerAccessKey(seed: Self.seed))
+        let new = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 3 + 11) })))
+        let third = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 5 + 9) })))
+        func blob(_ key: OwnerAccessKey) -> String { String(key.publicLine.split(separator: " ")[1]) }
+        func server(_ name: String, _ keys: Data) throws -> URL {
+            let place = folder.appendingPathComponent(name).creatingDirectory().appendingPathComponent(".ssh").creatingDirectory()
+            try keys.write(to: place.appendingPathComponent("authorized_keys"))
+            return place
+        }
+        func program(_ place: URL, _ arguments: [String]) throws -> (status: Int32, output: String) {
+            try run("/usr/bin/python3", ["-c", OwnerAccess.remoteRotateScript, arguments[0], place.path] + arguments.dropFirst())
+        }
+        let held = Data((old.publicLine + "\n").utf8)
+
+        let outside = folder.appendingPathComponent("outside")
+        try held.write(to: outside)
+        let linked = folder.appendingPathComponent("linked").creatingDirectory().appendingPathComponent(".ssh").creatingDirectory()
+        try FileManager.default.createSymbolicLink(at: linked.appendingPathComponent("authorized_keys"), withDestinationURL: outside)
+        let twice = try server("twice", Data())
+        try FileManager.default.removeItem(at: twice.appendingPathComponent("authorized_keys"))
+        try FileManager.default.linkItem(at: outside, to: twice.appendingPathComponent("authorized_keys"))
+        let folderLink = folder.appendingPathComponent("folder-link").creatingDirectory().appendingPathComponent(".ssh")
+        try FileManager.default.createSymbolicLink(at: folderLink, withDestinationURL: linked)
+        let open = try server("open", held)
+        try FileManager.default.setAttributes([.posixPermissions: 0o770], ofItemAtPath: open.path)
+        for place in [linked, twice, folderLink, open] {
+            let said = try program(place, ["append", new.publicLine])
+            #expect(said.status != 0 && !said.output.contains("founderizer-rotate-appended"), "\(place.path): \(said.output)")
+        }
+        #expect(try Data(contentsOf: outside) == held)
+        #expect(try Data(contentsOf: open.appendingPathComponent("authorized_keys")) == held)
+
+        let ledgered = try server("ledgered", held)
+        try Data((new.fingerprint + "\n").utf8).write(to: ledgered.appendingPathComponent(".founderizer-retired-keys"))
+        let refused = try program(ledgered, ["append", new.publicLine])
+        #expect(refused.status == 12 && refused.output.contains("retired_key_refused:" + new.fingerprint), "\(refused.output)")
+        #expect(try Data(contentsOf: ledgered.appendingPathComponent("authorized_keys")) == held)
+        let restricted = Data((old.publicLine + "\nrestrict,command=\"true\" " + new.publicLine + "\n").utf8)
+        let narrow = try server("narrow", restricted)
+        #expect(try program(narrow, ["append", new.publicLine]).status != 0)
+        #expect(try Data(contentsOf: narrow.appendingPathComponent("authorized_keys")) == restricted)
+
+        let kept = [Data(("ssh-ed25519 " + blob(third) + " founderizer@Studio\r").utf8), Data("# a note ".utf8) + Data([0xFF])]
+        let gone = [Data(old.publicLine.utf8), Data(("cert-authority ssh-ed25519 " + blob(old) + " a CA").utf8),
+                    Data(("command=\"echo " + blob(old) + "\" ssh-ed25519 " + blob(third) + " x").utf8)]
+        let mixed = [kept[0], gone[0], gone[1], kept[1], gone[2]].reduce(Data()) { $0 + $1 + Data("\n".utf8) }
+        let missing = try server("missing", mixed)
+        #expect(try program(missing, ["prune", new.publicLine, old.fingerprint]).status != 0)
+        #expect(try Data(contentsOf: missing.appendingPathComponent("authorized_keys")) == mixed)
+        #expect(!FileManager.default.fileExists(atPath: missing.appendingPathComponent(".founderizer-retired-keys").path))
+        let pruned = try server("pruned", mixed + Data(new.publicLine.utf8))
+        let said = try program(pruned, ["prune", new.publicLine, old.fingerprint])
+        #expect(said.status == 0 && said.output.contains("founderizer-rotate-pruned:" + new.fingerprint), "\(said.output)")
+        let file = pruned.appendingPathComponent("authorized_keys")
+        let left = [kept[0], kept[1], Data(new.publicLine.utf8)].reduce(Data()) { $0 + $1 + Data("\n".utf8) }
+        #expect(try Data(contentsOf: file) == left)
+        let mode = try #require(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)
+        #expect(mode.intValue == 0o600)
+        #expect(try String(contentsOf: pruned.appendingPathComponent(".founderizer-retired-keys"), encoding: .utf8)
+                == old.fingerprint + "\n")
     }
 }
 
@@ -721,5 +1014,23 @@ final class RestoreHub: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private final class LockBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func get() -> T { lock.withLock { value } }
+    func set(_ newValue: T) { lock.withLock { value = newValue } }
+    func mutate(_ body: (inout T) -> Void) { lock.withLock { body(&value) } }
+}
+
+private extension URL {
+    /// The folder, made for its owner alone when it is not there.
+    func creatingDirectory() -> URL {
+        try? FileManager.default.createDirectory(at: self, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        return self
     }
 }

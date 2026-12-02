@@ -27,6 +27,12 @@ public sealed class RootCatalogTests
             ("CannotRead", VaultPins.CannotRead("%@", "%@")), ("ItsVaultKey", VaultPins.ItsVaultKey),
             ("GaveNoReason", VaultInstall.GaveNoReason), ("NoKeyToRead", VaultInstall.NoKeyToRead),
             ("NoConnection", VaultPins.NoConnection("%@")),
+            // The vault's round (piece U4b-1): the Mac's CentralVaultSection.swift.
+            ("NoStatus", VaultRoundWords.NoStatus), ("NoStatusOrKey", VaultRoundWords.NoStatusOrKey), ("NoVault", VaultRoundWords.NoVault),
+            ("NoFleet", VaultRoundWords.NoFleet), ("NoProgram", VaultRoundWords.NoProgram), ("InstallAnswer", VaultRoundWords.InstallAnswer),
+            ("OtherFleet", VaultRoundWords.OtherFleet("%@", "%@", "%@")), ("InstallStopped", VaultRoundWords.InstallStopped("%@", "%@")),
+            ("KeyNotRead", VaultRoundWords.KeyNotRead("%@")), ("ProgramNotRead", VaultRoundWords.ProgramNotRead("%@")),
+            ("NoKeyReported", VaultRoundWords.NoKeyReported("%@")),
         };
         var missing = texts.Where(t => !keys.Contains(t.Text) && !pcKeys.Contains(t.Text)).Select(t => $"{t.Where}: \"{t.Text}\"").ToList();
         Assert.AreEqual(0, missing.Count, "not in the Mac's catalog:\n" + string.Join("\n", missing));

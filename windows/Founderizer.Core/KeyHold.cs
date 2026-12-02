@@ -11,20 +11,58 @@ namespace Founderizer.Core;
 /// what to do. "Keep it" (<see cref="OwnerStore.KeepKey"/>) lets those words go, and no second question comes while the
 /// key stays in the box. Such words are never kept in the drafts' file, also after "Keep it".
 ///
-/// The Mac's hold has a second button, "Save it as a secret", which puts the key into the vault's form: this app has no
-/// form of a secret yet (PARITY.md, `secrets`, waits for 2.3), so its hold has only what it can do here, and its words
-/// say nothing of a vault. The Mac's second hold, of a key that Cmd+V would paste ("Paste it anyway"), is that button's
-/// way to the clipboard: here a pasted key stands in the box and this hold takes it, so it goes nowhere either.</summary>
+/// **On a hub that keeps secrets** (owner features <c>secrets</c> and <c>secret_grants</c>, the Mac's
+/// <c>SecretEntryView.isOffered</c>) the hold has the Mac's second button, "Save it as a secret", which takes the key out
+/// of his words and into the secure form, and its line says so. **The hold of a paste** (<see cref="Paste"/>, the Mac's
+/// <c>KeyPasteGuard</c>, PC piece U5d): Ctrl+V with what looks like a key on the clipboard pastes nothing, and the hold
+/// asks him; "Paste it anyway" pastes it and lets it go, as "Keep it" does. A hub without the form has the text hold of
+/// before, with "Keep it" alone and a line that names no vault, and no hold of a paste.</summary>
 public sealed record KeyHoldModel
 {
-    /// <summary>The hold's first line, the Mac's for a text.</summary>
-    public string Words => "This message holds what looks like a key.";
-    /// <summary>Its second line, in the muted colour: who would have the key.</summary>
+    /// <summary>The hold of a paste that did not happen; false for words in the box.</summary>
+    public bool Paste { get; init; }
+    /// <summary>The hub keeps secrets: "Save it as a secret" stands.</summary>
+    public bool Saves { get; init; }
+    /// <summary>The hold's first line, the Mac's.</summary>
+    public string Words => Paste ? "That looks like a key, so it was not pasted." : "This message holds what looks like a key.";
+    /// <summary>Its second line, in the muted colour: who would have the key, and where it goes as a secret.</summary>
     public string Line { get; init; } = "";
-    /// <summary>The one button: the words go as they are.</summary>
-    public string KeepWords => "Keep it";
+    /// <summary>The button that lets the key go as he wrote it.</summary>
+    public string KeepWords => Paste ? "Paste it anyway" : "Keep it";
+    /// <summary>The button that saves the key as a secret, or null where the hub keeps none.</summary>
+    public string? SaveWords => Saves ? "Save it as a secret" : null;
     /// <summary>What an assistive app reads for the hold.</summary>
     public string Spoken => Words + " " + Line;
+
+    /// <summary>The Mac's second line of a message, whole where the hub keeps secrets.</summary>
+    public static string LineOf(string agent, bool saves) => saves
+        ? $"In a message, {agent} and its transcripts would have it. Saved as a secret, it goes straight into the vault, and {agent} gets only its name."
+        : $"In a message, {agent} and its transcripts would have it.";
+}
+
+/// <summary>**The text with what looks like a key taken out of it, and that key** (the Mac's <c>KeyCut</c>): the two parts of
+/// "Save it as a secret". The key goes into the secure form and nowhere else; the rest stays in his box.</summary>
+public static class KeyCut
+{
+    /// <summary>The Mac's limit of a clipboard's text that the guard of a paste reads: a longer one is no key here.</summary>
+    public const int Most = 100_000;
+
+    /// <summary>The words without their first key, two spaces made one and the ends trimmed, and that key; null for words
+    /// with no key.</summary>
+    public static (string Words, string Key)? Split(string text)
+    {
+        if (KeyInText.First(text) is not { } found) return null;
+        var rest = text.Remove(found.Start, found.Length).Replace("  ", " ").Trim(' ', '\t');
+        return (rest, text.Substring(found.Start, found.Length));
+    }
+
+    /// <summary>The key of a clipboard's text, read at the moment of his choice; nothing of it was kept before. Null for a
+    /// text over 100,000 characters (the Mac's limit) or with no key.</summary>
+    public static string? Of(string? clipboard) =>
+        clipboard is { Length: <= Most } text && Split(text) is { } cut ? cut.Key : null;
+
+    /// <summary>The guard of a paste reads a text up to the Mac's 100,000 characters, and holds it when it has a key.</summary>
+    public static bool Holds(string? clipboard) => clipboard is { Length: <= Most } text && KeyInText.Contains(text);
 }
 
 /// <summary>The boxes that the hold watches, by the names of their files' composers, and the hold of one box.</summary>
@@ -41,8 +79,16 @@ public static class KeyHold
     /// nothing: its words hold no key, or he chose to keep it.</summary>
     public static KeyHoldModel? Of(StoreState s, string box, string text, string agent) =>
         s.HoldsKey(box, text)
-            ? new KeyHoldModel { Line = $"In a message, {s.Names.Label(agent)} and its transcripts would have it." }
+            ? new KeyHoldModel { Saves = SavesKeys(s), Line = KeyHoldModel.LineOf(s.Names.Label(agent), SavesKeys(s)) }
             : null;
+
+    /// <summary>The hold of a paste of a key into a box whose words go to <paramref name="agent"/> (PC piece U5d): only where
+    /// the hub keeps secrets, as the Mac's guard of a paste watches a box only then.</summary>
+    public static KeyHoldModel? Pasted(StoreState s, string agent) =>
+        SavesKeys(s) ? new KeyHoldModel { Paste = true, Saves = true, Line = KeyHoldModel.LineOf(s.Names.Label(agent), true) } : null;
+
+    /// <summary>The hub keeps secrets, so the secure form can take a key (the Mac's <c>SecretEntryView.isOffered</c>).</summary>
+    public static bool SavesKeys(StoreState s) => s.Offers("secrets") && s.Offers("secret_grants");
 
     /// <summary>The words of a box in the state, or null for a name that is no box.</summary>
     internal static string? TextOf(StoreState s, string box)

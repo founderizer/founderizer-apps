@@ -23,7 +23,9 @@ import Foundation
 ///    access key** (`OwnerAccessKey`) from this Mac's keychain, alone, with the same host key rule, from a file of mode
 ///    600 in a folder of mode 700 of its own that goes when the call ends (`withKeyFile`). The same session puts the
 ///    line of this Mac's own key into root's `authorized_keys` (`OwnerAccess.install(line:)`), which is what the owner
-///    access key is for (a Mac that is new to the fleet gives each server its own key). Then **this Mac's own key alone
+///    access key is for (a Mac that is new to the fleet gives each server its own key), under the lock of root's keys
+///    and never for a key that the server's list of retired keys names (`OwnerAccess.guarded`, as the access sweep's
+///    line and the rotation of the owner access key). Then **this Mac's own key alone
 ///    again**, so that the connection that the Mac keeps is one that root takes with its own key, and no file of the
 ///    owner access key outlives the call.
 ///
@@ -135,7 +137,7 @@ public enum HubRootRoute {
         if let first, answersAsRoot(first) { return .root(byOwnerAccess: false) }
         if let stop = stop(first, target: target, machine: machine) { return .stopped(stop) }
         guard let accessKey = ownerAccess() else { return .refused }
-        let program = probe + "; " + OwnerAccess.install(line: appLine, mark: appKeyInPlace)
+        let program = probe + "; " + OwnerAccess.guarded(OwnerAccess.install(line: appLine, mark: appKeyInPlace), line: appLine)
         let second: LocalShell.Answer?
         do {
             second = try await withKeyFile(accessKey.privateFile, in: folder) { (file: String) async -> LocalShell.Answer? in

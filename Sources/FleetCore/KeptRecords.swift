@@ -30,8 +30,7 @@ public extension KeptRecord {
 /// Where the app keeps its records: a folder of its own in `Application Support/Founderizer`.
 enum KeptRecordsPlace {
     static func folder(_ name: String) -> URL {
-        AppFolders.support
-            .appendingPathComponent("Founderizer").appendingPathComponent(name)
+        AppFolders.app.appendingPathComponent(name)
     }
 }
 

@@ -212,55 +212,7 @@ public enum SaveBotToken {
     public static let name = "save_bot_token"
     public static let fields = ["account", "from", "path", "replace", "delete"]
 
-    public static let tool = OwnerTable.Tool(
-        name: name, description: """
-            People: Saves the token of a Discord or Telegram bot of the fleet on the hub, or deletes it. account: the \
-            id of a \
-            Discord or Telegram chat account that the fleet has already (fleet_read page chat_apps); this tool does \
-            not make the account. The token is never a field of this tool and never a word of a command line. You \
-            never see it, type it or repeat it, and you never ask the owner to paste it into a chat. It comes from \
-            this Mac, from a \
-            file or a pipe that founderizer-cli reads and sends to the Founderizer app as a part after the request, or \
-            from the clipboard, which the app reads itself. from file, with path: a regular file \
-            of this Mac that holds only the token (at most 64 KiB). from stdin: only with founderizer-cli write, the \
-            standard input from a program's pipe (never pbpaste or another read of the clipboard: for the clipboard, \
-            use from clipboard), never an echo or a here-string of the token; the MCP form refuses \
-            it. from clipboard: the app reads the clipboard itself, after every other check passed, once the owner \
-            copied the bot's token (in Discord's Developer Portal, or from Telegram's BotFather) and said so; never \
-            read the clipboard yourself. When macOS asks whether Founderizer may access the \
-            pasteboard, the owner presses Allow Paste. After a clipboard save the app clears the clipboard when \
-            nothing else changed it since the read, and the answer's clipboard says cleared or kept. The hub takes \
-            from this tool only the first token of a new account, one that never held a token and never took a \
-            message (owner API 1.395): a token that is there, connected or not, it keeps, and it answers 409 \
-            token_from_tool to a replace and to a delete, which are the owner's own, with Change token or Remove bot \
-            on the bot's card in the app. The same token again is no change. A bot is connected when the bridge's \
-            last report says so, and that can be late; replace true is for a connected bot, and the hub refuses it \
-            all the same. delete true removes the bot's token from the hub and takes no from, no path and no \
-            replace. The first token that this tool saves is unconfirmed: the bot carries the agent's messages, but \
-            no owner link code and no person's invite goes to it until the owner resets the token and saves the new \
-            one in the app (update Founderizer, then the bot's card, Change token, paste the new token, Save); the \
-            owner's Save of the token that you saved confirms nothing. confirmed says which, and note gives the \
-            owner's steps, which you tell the owner in the chat. The app checks that the bytes have the form \
-            of a bot token of the account's app. It answers account, set (whether the hub holds a token for the bot \
-            now), replaced (whether one was there before, or null when the hub does not say), confirmed (left out \
-            by an older hub) and, while the bot is unconfirmed, note, and never the token, its length or a fingerprint \
-            of it.
-            """,
-        inputSchema: .object([
-            "type": .string("object"),
-            "properties": .object([
-                "account": .object(["type": .string("string")]),
-                "from": .object(["type": .string("string"), "enum": .array([.string("file"), .string("stdin"),
-                                                                                .string("clipboard")])]),
-                "path": .object(["type": .string("string")]),
-                "replace": .object(["type": .string("boolean")]),
-                "delete": .object(["type": .string("boolean")]),
-            ]),
-            "required": .array([.string("account")]),
-            "additionalProperties": .bool(false),
-        ]),
-        annotations: .object(["readOnlyHint": .bool(false)]), kind: .swift, route: "", fields: [], what: name,
-        revisionPage: nil, requestIDFromArguments: false, feature: nil)
+    public static let tool = OwnerTable.programTool(name)
 
     // The fixed sentences: each names only the tool's own fields, and none quotes anything that the caller sent.
     static let only = "save_bot_token takes only account, from, path, replace and delete. Nothing was sent."

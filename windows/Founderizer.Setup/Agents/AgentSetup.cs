@@ -10,8 +10,10 @@ using Founderizer.Setup.FirstRun;
 namespace Founderizer.Setup.Agents;
 
 /// <summary>**What the setup of one agent reads now** (the Mac's <c>AgentSetupWizard</c>'s reads): the agent's row of
-/// GET /ui/mobile with the hub's features and time, GET /ui/servers and GET /ui/machines.</summary>
-public sealed record AgentReading(SetupAgent? Agent, IReadOnlyList<string> Features, double Time, ServerList? Servers, MachineList? Machines)
+/// GET /ui/mobile with the hub's features and time, GET /ui/servers and GET /ui/machines, and GET /ui/team for an agent
+/// that can be on a key or a model server (PC piece U5f).</summary>
+public sealed record AgentReading(SetupAgent? Agent, IReadOnlyList<string> Features, double Time, ServerList? Servers, MachineList? Machines,
+                                  TeamReading? Team = null)
 {
     public ServerEntry? Server(string agent) => Servers?.ServerOf(agent);
     public MachineStatus? Machine(string agent) => Machines?.Of(agent);
@@ -73,13 +75,17 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
 
     /// <summary>Reads the servers and the machines, with the agent's row of the fleet that the store holds. Each read
     /// stands alone, as the Mac's <c>try?</c> of each (<c>AgentSetupWizard.read</c>): one that fails, or that is of
-    /// another generation, keeps its last answer of this generation, and the other still comes.</summary>
+    /// another generation, keeps its last answer of this generation, and the other still comes. **The team too, for an
+    /// agent of an account's program on a hub with accounts with a kind** (PC piece U5f): its account says its AI, which
+    /// the Mac reads in GET /ui/state and GET /ui/mobile does not give. An agent of Claude Code or Codex never runs on such
+    /// an account, so its setup reads no team (the sign-in's watch of an active agent reads every 30 seconds).</summary>
     public async Task<AgentReading> ReadAsync(MobileSnapshot fleet, CancellationToken cancel = default)
     {
         Label = AgentBook.Of(fleet).Label(Agent);
         var features = fleet.UiFeatures ?? [];
         var servers = Reading?.Servers is { } lastServers && lastServers.Db == fleet.Db ? lastServers : null;
         var machines = Reading?.Machines is { } lastMachines && lastMachines.Db == fleet.Db ? lastMachines : null;
+        var team = Reading?.Team is { } lastTeam && lastTeam.Db == fleet.Db ? lastTeam : null;
         if (features.Contains("servers"))
             try { servers = (await OwnerReads.ServersAsync(calls, cancel).ConfigureAwait(false)).Value ?? servers; }
             catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
@@ -87,7 +93,12 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
             try { machines = (await OwnerReads.MachinesAsync(calls, cancel).ConfigureAwait(false)).Value ?? machines; }
             catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
         var row = fleet.Agents.FirstOrDefault(a => a.Name == Agent);
-        Reading = new AgentReading(row is null ? null : SetupAgent.Of(row, servers, machines), features, fleet.Time, servers, machines);
+        var accounts = features.Contains(ModelProviders.Feature);
+        if (accounts && row is not null && ModelProviders.IsAccountProgram(row.Runtime))
+            try { team = (await OwnerReads.TeamAsync(calls, cancel).ConfigureAwait(false)).Value ?? team; }
+            catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
+        Reading = new AgentReading(row is null ? null : SetupAgent.Of(row, servers, machines, team, accounts), features, fleet.Time, servers,
+                                   machines, team);
         return Reading;
     }
 
@@ -148,6 +159,8 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         var line = reading.Agent;
         if (line?.Placed == false) return Start(reading, named).PageOf(renaming, Provider, PlaceOn(reading, Start(reading, named)), PlaceRefused);
         var job = AgentSetupFlow.Job(Agent, reading.Server(Agent), active: line?.Active == true && !Placing(reading));
+        // An agent on a key or a model server: its install, then the activation (the Mac's `accountPage`).
+        if (line is { OnAccount: true }) return AgentSetupFlow.AccountPage(job, line.Runtime);
         return AgentSetupFlow.Page(line?.Runtime ?? "codex", job, reading.Machine(Agent), null);
     }
 
@@ -237,6 +250,9 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
             await PlaceChosenAsync(reading, named, cancel).ConfigureAwait(false);
             return;
         }
+        // An agent on a key or a model server has no provider page (the Mac's `accountPage`): Try again of its activation's
+        // page runs its install again (TryAgainAsync).
+        if (reading.Agent is { OnAccount: true }) return;
         var runtime = reading.Agent?.Runtime ?? "codex";
         var job = AgentSetupFlow.Job(Agent, reading.Server(Agent), active: reading.Agent?.Active == true && !Placing(reading));
         var start = AgentSetupFlow.StartOf(provider, runtime, job, reading.Machine(Agent));
@@ -324,6 +340,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         var machine = reading.Machine(Agent);
         if (busy || Checking(machine) || Loading(machine)) return null;
         if (Refusal is { } refusal) return new ActivationStop(refusal);
+        if (InstallStopped(reading) is { } stopped) return new ActivationStop(stopped);
         if (Permits(reading)) return AskedActivation && !Activated ? new ActivationStop(null) : null;
         if (AskedCheck is not { } asked || machine?.Check is not { } check || check.Id <= asked || check.IsPending) return null;
         return new ActivationStop(Checked(machine) ? AgentSetupFlow.Blocker(machine.Verify) : check.Detail);
@@ -337,7 +354,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     {
         var machine = reading.Machine(Agent);
         if (page.Kind != AgentSetupPage.Activate || SigningInAgain(reading) || Placing(reading) || Checking(machine) || Loading(machine) ||
-            Refusal is not null)
+            Refusal is not null || AccountInstallFailed(reading))
             return false;
         return Permits(reading) ? !AskedActivation : AskedCheck is null;
     }
@@ -416,13 +433,111 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     }
 
     /// <summary>**Try again of a stop on the activation's page** (the Mac's <c>tryAgain</c>): the check and the activation
-    /// run again by themselves, as on a first visit.</summary>
+    /// run again by themselves, as on a first visit. For an agent on a key or a model server, the setup runs its install
+    /// again first when it stopped (<see cref="InstallAgainOnAccountAsync"/>), or gives its key again when its check found
+    /// none (<see cref="NoKeyGrant"/>).</summary>
     public void TryAgain()
     {
         Refusal = null;
         AskedCheck = null;
         AskedActivation = false;
         Activated = false;
+    }
+
+    // ---------------------------------------------------------------- an agent on a key or a model server (PC piece U5f)
+
+    /// <summary>**The install of an agent on a key or a model server stopped** (the Mac's <c>installStopped</c>, picture 8:
+    /// "If the check stops: Activate Iris, one orange line, Try again, as today"): the activation's page says why, in one
+    /// orange line over Try again, which runs the install again. Null for any other agent, and while no install of it
+    /// failed.</summary>
+    public string? InstallStopped(AgentReading reading)
+    {
+        if (reading.Agent is not { Provider: { } provider } line) return null;
+        var job = AgentSetupFlow.Job(Agent, reading.Server(Agent), active: line.Active == true && !Placing(reading));
+        if (job is not { Kind: "install", State: "failed" }) return null;
+        return AgentSetupFlow.Stopped(line.Runtime, job, reading.Machine(Agent), provider);
+    }
+
+    /// <summary>The failed job (its id and the time of its last change) and the check that a press of Try again last wrote for:
+    /// the same one takes no second write.</summary>
+    private (long Id, double Updated)? installedFor;
+    private long? grantedFor;
+
+    /// <summary>**The install of an agent on a key or a model server failed**, also while no team has said its AI yet
+    /// (<see cref="SetupAgent.AccountUnread"/>): no check runs over it, and Try again runs it again (the readers of U5f,
+    /// round 2).</summary>
+    public bool AccountInstallFailed(AgentReading reading) =>
+        reading.Agent is { OnAccount: true } line &&
+        AgentSetupFlow.Job(Agent, reading.Server(Agent), active: line.Active == true && !Placing(reading)) is { Kind: "install", State: "failed" };
+
+    /// <summary>**The key's read grant again, with the key's reference from the team at the press** (the Mac's
+    /// <c>grantAgain</c>, whose reference comes from its poll's team; here read again at the press, as the install again
+    /// reads it; the readers of U5f, round 2): nothing for a team that does not answer, or for an agent whose account has
+    /// no key. A grant that does not go leaves the next check to say it, with no line of its own.</summary>
+    public async Task GrantAgainAsync(AgentReading reading, Func<string, string, CancellationToken, Task<bool>> grant,
+                                      CancellationToken cancel = default)
+    {
+        // **One grant for one check that found no key** (the readers of U5f, round 3): a press that comes before a read
+        // answers, on the same check, writes nothing again.
+        var check = reading.Machine(Agent)?.Verify?.Check;
+        if (check is { } id && grantedFor == id) return;
+        TeamReading? team;
+        try { team = (await OwnerReads.TeamAsync(calls, cancel).ConfigureAwait(false)).Value; }
+        catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { return; }
+        if (team?.ModelAccountOf(Agent)?.Secret is not { } key) return;
+        // only a grant that went counts: one that did not go is no write, and the next press may give it again
+        if (await grant(key, Agent, cancel).ConfigureAwait(false)) grantedFor = check;
+    }
+
+    /// <summary>**The key of this agent's account, when its last check stopped on the account item's <c>no_key</c>** (the
+    /// Mac's <c>noKeyGrant</c>, review M4): a grant that failed after the add left team.json and the vault without it, so
+    /// Try again gives it again first, under the hood. The reference of the key (<c>bws://…</c>), never the key.</summary>
+    public string? NoKeyGrant(AgentReading reading)
+    {
+        if (reading.Agent is not { Provider: not null }) return null;
+        if (reading.Machine(Agent)?.Verify?.Items.FirstOrDefault(i => i.Kind == "account") is not { } item || item.State == "ok" ||
+            item.CodeName != "no_key")
+            return null;
+        return reading.Team?.ModelAccountOf(Agent)?.Secret;
+    }
+
+    /// <summary>**The install of an agent on a key or a model server again** (the Mac's <c>installAgain</c>): the same
+    /// command, server and account, against the team.json that the hub gives now, with its role in the team, a lead as a
+    /// lead and any other as a worker (<see cref="OwnerReads.AddAgentOnAccountAsync"/>). The server repeats only what is
+    /// missing. A team whose line has no account says that the team cannot be read; a refusal is the page's orange line.
+    /// Nothing goes for an agent with no server.</summary>
+    public async Task InstallAgainOnAccountAsync(AgentReading reading, CancellationToken cancel = default)
+    {
+        if (reading.Server(Agent) is not { } server) return;
+        // **One install again for one failed job** (the readers of U5f, round 3): a press that comes before a read answers
+        // (the window went behind, the hub is slow, the read failed and kept the old list) sees the same failed job, and
+        // writes nothing again for it, so no second POST gets the hub's 409 line. A job that ran again and failed again
+        // has a new time of its last change, and takes a press again.
+        var job = AgentSetupFlow.Job(Agent, server, active: reading.Agent?.Active == true && !Placing(reading));
+        if (job is { } failed && installedFor == (failed.Id, failed.Updated)) return;
+        Refusal = null;
+        try
+        {
+            if ((await OwnerReads.TeamAsync(calls, cancel).ConfigureAwait(false)).Value is not { } team)
+            {
+                Refusal = NoAnswer;
+                return;
+            }
+            if (team.LineOf(Agent)?.AccountId is not { } account)
+            {
+                Refusal = CannotReadTeam;
+                return;
+            }
+            var role = team.LineOf(Agent)?.Role == "lead" ? "lead" : "worker";
+            await OwnerReads.AddAgentOnAccountAsync(calls, server.Name, team.Sha256, Agent, account, role, cancel: cancel).ConfigureAwait(false);
+            // only an install that the hub took counts: a refusal or no answer is no write that holds the next press
+            if (job is not null) installedFor = (job.Id, job.Updated);
+        }
+        catch (HubException refused) when (refused.Kind == HubErrorKind.Refusal) { Refusal = refused.HubWords ?? refused.Message; }
+        catch (Exception e) when (e is HubException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
+        {
+            Refusal = NoAnswer;
+        }
     }
 
     /// <summary>**Claude Code's code, to the machine, and then forgotten here**: only while the sign-in waits for it and

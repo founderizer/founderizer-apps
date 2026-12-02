@@ -13,7 +13,7 @@ public struct GuidePlaces: Equatable, Sendable {
 
     /// The folder in the app's own part of the user's Library.
     public static func inSupport(_ support: URL) -> GuidePlaces {
-        GuidePlaces(root: support.appendingPathComponent("Founderizer/Guide", isDirectory: true))
+        GuidePlaces(root: AppFolders.build.appDirectory(in: support).appendingPathComponent("Guide", isDirectory: true))
     }
 
     /// The kept state: one file, mode 600.

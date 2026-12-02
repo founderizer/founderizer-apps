@@ -326,13 +326,11 @@ public final class HubClient: Sendable {
 
     /// One read of the state as `stateRequest` asks it, with the headers of every read: presence and what this build
     /// draws.
-    static func stateRequest(_ hub: URL, present: Bool, asking ask: StateChanges.Ask?) -> URLRequest {
-        var parts = URLComponents(url: hub.appendingPathComponent("ui/state"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [.init(name: "tasks", value: "window"), .init(name: "rest", value: "window")]
-        // owner API 1.370: the changes from the window that this Mac holds, or the whole window with an id
-        if ask != nil { parts.queryItems! += [.init(name: "changes", value: "1")] }
-        if let base = ask?.base { parts.queryItems! += [.init(name: "base", value: base.id)] }
-        var request = URLRequest(url: parts.url!)
+    static func stateRequest(_ hub: URL, present: Bool, asking ask: StateChanges.Ask?) throws -> URLRequest {
+        var query: [URLQueryItem] = []
+        if ask != nil { query.append(.init(name: "changes", value: "1")) }
+        if let base = ask?.base { query.append(.init(name: "base", value: base.id)) }
+        var request = try HubWireRoutes.overview.read(at: hub, queryItems: query)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if present { request.setValue(OwnerPresence.value, forHTTPHeaderField: OwnerPresence.header) }
         // owner API 1.285: what this build draws, on each read, so the hub's word repairs itself at the next one
@@ -349,6 +347,7 @@ public final class HubClient: Sendable {
         public let window: StateChanges.Window?
         public let whole: Bool
         public let fellBack: Bool
+        public internal(set) var changedKeys: [String: Set<String>]?
     }
 
     /// **A read of the state that may take only the changes** (owner API 1.370, `StateChanges`): as `stateReading(at:
@@ -380,6 +379,128 @@ public final class HubClient: Sendable {
         let applied = try StateChanges.apply(data, base: base, hub: hub)
         return StateRead(state: try HubState.decode(applied.data), data: applied.data, window: applied.window,
                          whole: applied.whole, fellBack: fellBack)
+    }
+
+    public static let streamFeature = "ui_state_stream"
+    private static let streams = URLSession(configuration: hardened(idle: 60, whole: 3600),
+                                            delegate: NoRedirects(), delegateQueue: nil)
+
+    public static func cursorRequest(hub: URL, cursor: ClientStateDB.Cursor?, view: ClientStateDB.View,
+                                     stream: Bool, present: Bool = false, key: String? = nil) throws -> URLRequest {
+        var request = try stateRequest(hub, present: present, asking: nil)
+        var url = URLComponents(url: hub.appendingPathComponent(stream ? "ui/stream" : "ui/state"),
+                                resolvingAgainstBaseURL: false)!
+        url.queryItems = [.init(name: "since", value: String(cursor?.seq ?? 0))]
+        if let cursor { url.queryItems?.append(.init(name: "db", value: cursor.db)) }
+        if view == .mobile { url.queryItems?.append(.init(name: "view", value: "mobile")) }
+        else { url.queryItems? += [.init(name: "tasks", value: "window"), .init(name: "rest", value: "window")] }
+        request.url = url.url
+        if let key { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        if stream { request.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
+        return request
+    }
+
+    /// The caller serializes the frame with its other refreshes. The server may finish a stream at any
+    /// time. A reconnect always supplies the last committed cursor and reuses the normal signing path.
+    public func stream(at hub: URL, cursor: ClientStateDB.Cursor, view: ClientStateDB.View, key: String? = nil,
+                       draws: String? = nil, receive: @Sendable (Data) async throws -> Void) async throws {
+        var request = try Self.cursorRequest(hub: hub, cursor: cursor, view: view, stream: true, key: key)
+        if view == .mobile { request.setValue(draws, forHTTPHeaderField: AppDraws.header) }
+        let (bytes, reply) = try await Self.streams.hubBytes(for: request)
+        guard let reply = reply as? HTTPURLResponse, reply.statusCode == 200,
+              reply.mimeType == "text/event-stream" else { throw HubError.invalidResponse }
+        var line = Data(), payload = Data(), delta = false
+        for try await byte in bytes {
+            if byte != 10 {
+                guard line.count < HubState.maximumBytes else { throw HubError.invalidResponse }
+                line.append(byte)
+                continue
+            }
+            if line.last == 13 { line.removeLast() }
+            if line.isEmpty {
+                if delta && !payload.isEmpty { try await receive(payload) }
+                payload = Data(); delta = false
+            } else if line.starts(with: "event:".utf8) {
+                delta = String(decoding: line.dropFirst(6), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespaces) == "delta"
+            } else if line.starts(with: "data:".utf8) {
+                let body = line.dropFirst(line.dropFirst(5).first == 32 ? 6 : 5)
+                guard payload.count + body.count < HubState.maximumBytes else { throw HubError.invalidResponse }
+                if !payload.isEmpty { payload.append(10) }
+                payload.append(contentsOf: body)
+            }
+            line.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// An empty poll keeps the previously decoded model. Network errors still reach the store. The frames of the
+    /// stream (`frames`, oldest first) apply in their order, and a poll reads from `from` when there are none. A
+    /// delta that cannot be applied (a gap, a moved boundary, a newer entity shape) reads the changes from the cursor
+    /// that the cache holds, and a whole window only when that read cannot be applied either.
+    public func cursorReading(at hub: URL, present: Bool, cache: ClientStateDB, from: ClientStateDB.Cursor?,
+                              previous: HubState? = nil, frames: [Data] = []) async throws -> StateRead? {
+        func read(_ cursor: ClientStateDB.Cursor?) async throws -> Data {
+            try await perform(Self.cursorRequest(hub: hub, cursor: cursor, view: .desktop, stream: false, present: present))
+        }
+        let start = (try? cache.cursor()) ?? nil
+        var whole: Data?, keys: [String: Set<String>] = [:], changed = false, deltas = false
+        var older: (HubState, Data)?        // a hub that went back to a release with no cursor: its plain state
+        func take(_ bytes: Data) throws {
+            guard older == nil else { return }
+            let envelope = try JSONDecoder().decode(CursorEnvelope.self, from: bytes)
+            if envelope.since == nil || envelope.reset == true {
+                let state = try HubState.decode(bytes)
+                guard state.seq != nil else { older = (state, bytes); return }
+                try cache.applySnapshot(bytes)
+                whole = bytes; keys = [:]; changed = true; deltas = false
+                return
+            }
+            guard try cache.applyDelta(bytes) else { return }
+            let entries = try JSONDecoder().decode(CursorEntries.self, from: bytes)
+            for entry in entries.changes + entries.tombstones { keys[entry.kind, default: []].insert(entry.key) }
+            changed = true; deltas = true
+        }
+        var answers = frames
+        if answers.isEmpty { answers = [try await read(from)] }
+        do { for bytes in answers { try take(bytes) } }
+        catch {
+            let again = try await read((try? cache.cursor()) ?? nil)
+            do { try take(again) } catch { try take(try await read(nil)) }
+        }
+        if let (state, data) = older {
+            return StateRead(state: state, data: data, window: nil, whole: true, fellBack: false)
+        }
+        guard changed else { return nil }
+        if let whole {
+            let data = deltas ? try cache.projection() : whole
+            return StateRead(state: try HubState.decode(data), data: data, window: nil, whole: true, fellBack: false)
+        }
+        if let previous, let start, previous.db == start.db, previous.seq == start.seq, !previous.leavesNeedsOut {
+            let patch = try HubState.decode(cache.projection(changed: keys))
+            if !patch.leavesNeedsOut {
+                var read = StateRead(state: patch.patching(previous, changed: keys), data: Data(), window: nil,
+                                     whole: false, fellBack: false)
+                read.changedKeys = keys
+                return read
+            }
+        }
+        let data = try cache.projection()
+        var read = StateRead(state: try HubState.decode(data), data: data, window: nil, whole: false, fellBack: false)
+        read.changedKeys = keys
+        return read
+    }
+
+    private struct CursorEntries: Decodable {
+        struct Entry: Decodable { let kind: String; let key: String }
+        let changes: [Entry]
+        let tombstones: [Entry]
+    }
+
+    public struct CursorEnvelope: Decodable, Sendable {
+        public let db: String
+        public let seq: Int64?
+        public let since: Int64?
+        public let reset: Bool?
     }
 
     /// `GET /ui/tasks/older` (owner API 1.254): the blocks of the ended tasks that a window read of the state
@@ -423,11 +544,10 @@ public final class HubClient: Sendable {
         return (block, data)
     }
 
-    private func olderRowsRequest(_ hub: URL, database: String, list: OlderRowsList, from: Int?) -> URLRequest {
-        var parts = URLComponents(url: hub.appendingPathComponent("ui/older"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [.init(name: "db", value: database), .init(name: "list", value: list.rawValue)]
-            + (from.map { [.init(name: "from", value: String($0))] } ?? [])
-        var request = URLRequest(url: parts.url!)
+    private func olderRowsRequest(_ hub: URL, database: String, list: OlderRowsList, from: Int?) throws -> URLRequest {
+        let query = [URLQueryItem(name: "db", value: database), URLQueryItem(name: "list", value: list.rawValue)]
+            + (from.map { [URLQueryItem(name: "from", value: String($0))] } ?? [])
+        var request = try HubWireRoutes.older_rows.read(at: hub, queryItems: query)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return request
     }
@@ -436,9 +556,21 @@ public final class HubClient: Sendable {
         var request = URLRequest(url: pending.hub.appendingPathComponent(pending.route))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = try pending.body()
         request.setValue(pending.client, forHTTPHeaderField: "X-Fleet-Client")
+        return try await send(request, pending: pending)
+    }
+
+    public func sendSignedAnswer(_ pending: PendingRequest) async throws -> SendReceipt {
+        guard let need = pending.needID else { throw HubError.invalidResponse }
+        let request = try HubWireRoutes.signed_answer(need: String(need)).command(
+            at: pending.hub, client: pending.client, data: pending.body())
+        return try await send(request, pending: pending)
+    }
+
+    private func send(_ built: URLRequest, pending: PendingRequest) async throws -> SendReceipt {
+        var request = built
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         let receipt = try JSONDecoder().decode(SendReceipt.self, from: await perform(request))
         guard receipt.matches(pending) else { throw HubError.invalidResponse }
         return receipt
@@ -634,9 +766,8 @@ public final class HubClient: Sendable {
     }
 
     public func team(hub: URL, database: String) async throws -> TeamSnapshot {
-        var parts = URLComponents(url: hub.appendingPathComponent("ui/team"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [.init(name: "db", value: database)]
-        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: 1_048_576)
+        let request = try HubWireRoutes.page_team.read(at: hub, queryItems: [.init(name: "db", value: database)])
+        let (data, _) = try await boundedArtifactRead(request, limit: 1_048_576)
         let result = try JSONDecoder().decode(TeamSnapshot.self, from: data)
         try result.validate(database: database)
         return result
@@ -1019,9 +1150,8 @@ public final class HubClient: Sendable {
     /// `GET /ui/secrets/salts` (owner feature `secrets`): the salts for the fingerprints of one login reference.
     public func secretSalts(hub: URL, database: String, login: String) async throws -> SecretSalts {
         guard LoginSecret.isReference(login) else { throw HubError.invalidResponse }
-        var parts = URLComponents(url: hub.appendingPathComponent("ui/secrets/salts"), resolvingAgainstBaseURL: false)!
-        parts.queryItems = [.init(name: "db", value: database), .init(name: "login", value: login)]
-        var request = URLRequest(url: parts.url!)
+        var request = try HubWireRoutes.secret_salts.read(at: hub, queryItems: [
+            .init(name: "db", value: database), .init(name: "login", value: login)])
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let salts = try JSONDecoder().decode(SecretSalts.self, from: await perform(request))
         guard salts.isValid, salts.login == login else { throw HubError.invalidResponse }

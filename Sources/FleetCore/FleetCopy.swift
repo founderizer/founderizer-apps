@@ -43,7 +43,7 @@ public struct FleetCopy: Sendable {
 
     /// The start of the name of each folder that `takeCopy` makes for a copy in the temporary folder:
     /// `founderizer-copy-<pid>-<UUID>`, with the number of the process that takes the copy.
-    static let arriving = "founderizer-copy-"
+    static let arriving = AppFolders.build.isolated ? "founderizer-dev-copy-" : "founderizer-copy-"
 
     /// The name of a new folder for a copy of this process.
     static func arrivingName() -> String { arriving + "\(getpid())-" + UUID().uuidString }
@@ -139,6 +139,7 @@ extension HubClient {
     /// or a test's own.
     public func takeCopy(hub: URL, database: String,
                          in temporary: URL = URL(fileURLWithPath: NSTemporaryDirectory())) async throws -> FleetCopy {
+        guard AppFolders.build.permitsHub(hub) else { throw HubError.invalidAddress }
         var parts = URLComponents(url: hub.appendingPathComponent("ui/backup"), resolvingAgainstBaseURL: false)!
         parts.queryItems = [.init(name: "db", value: database)]
         var request = URLRequest(url: parts.url!)
@@ -178,16 +179,17 @@ extension HubClient {
     }
 
     /// `POST /ui/backups/confirm`: this Mac saved that copy and checked it. Only a copy that the hub served is taken, so
-    /// a copy that was never saved never clears the warning. `keyed` says whether the copy that was kept carries the
-    /// fleet's access key (`OwnerAccess.withKey`): only such a copy answers the hub's warnings (UI-API.md 1.346), and
-    /// `maker` who saved it, this Mac app.
+    /// a copy that was never saved never clears the warning. `maker` says who saved it, this Mac app. `keyed` is always
+    /// true: the hub's warnings count only a Mac's copy that says it (UI-API.md 1.346), and since the owner's answer to
+    /// Q-R01 (2 December 2026) a whole copy is the hub's records and sealed vault, with no access key in any copy
+    /// (`OwnerAccess`). The field keeps its name and its words of 1.346 until the hub's own change.
     @discardableResult
     public func confirmCopy(hub: URL, database: String, client: String, requestID: UUID = UUID(),
-                            sha256: String, bytes: Int64, keyed: Bool, maker: String = "mac") async throws -> FleetHealth.Backup {
+                            sha256: String, bytes: Int64, maker: String = "mac") async throws -> FleetHealth.Backup {
         guard FleetHealth.Backup.isDigest(sha256), bytes > 0 else { throw HubError.invalidResponse }
         let data = try await ownerCommand("ui/backups/confirm", hub: hub, database: database, client: client,
                                           requestID: requestID,
-                                          fields: ["sha256": sha256, "bytes": Int(bytes), "keyed": keyed, "maker": maker])
+                                          fields: ["sha256": sha256, "bytes": Int(bytes), "keyed": true, "maker": maker])
         let receipt = try JSONDecoder().decode(CopyReceipt.self, from: data)
         guard receipt.ok, receipt.backup.sha256 == sha256, receipt.backup.bytes == bytes else {
             throw HubError.invalidResponse
@@ -229,6 +231,11 @@ final class CopyDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable 
             lock.unlock()
             session.dataTask(with: OwnerMacKey.authorized(request)).resume()
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(AppFolders.build.isolated ? nil : request)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,

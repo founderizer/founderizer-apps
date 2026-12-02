@@ -403,6 +403,9 @@ struct MachineStandingSection: View {
         // What the hub itself reports about reaching this machine. It arrives after the page draws, and again
         // whenever the readings change, so the connection is filled from the fleet's own record and the owner is
         // asked for none of it.
+        .task(id: "\(store.hub)/\(store.state?.db ?? "")") {
+            if server.hub { await store.vaultModel().refreshReading(store) }
+        }
         .task(id: record) {
             model.fleetSays(record, address: server.address)
         }

@@ -60,8 +60,7 @@ public enum OwnerMacKey {
     }
 
     /// Whether this process is a test run: the test library is loaded, which no shipped program has.
-    static let inTestRun = NSClassFromString("XCTestCase") != nil
-        || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    static let inTestRun = AppFolders.Build.inTestRun
 
     /// `<host>_<port>` of a hub's address as it is written, in the letters of a file name, or nil for an address with
     /// no host. For a hub that is written as a number it is the name of the key's file (`owner_mcp.py`
@@ -83,8 +82,8 @@ public enum OwnerMacKey {
         return String(letters) + "_\(port)"
     }
 
-    static func folder(home: URL) -> URL {
-        home.appendingPathComponent(".founderizer", isDirectory: true).appendingPathComponent("owner-keys", isDirectory: true)
+    static func folder(home: URL, build: AppFolders.Build = AppFolders.build) -> URL {
+        build.clientDirectory(in: home).appendingPathComponent("owner-keys", isDirectory: true)
     }
 
     /// A key as this Mac and the hub's other clients write one: 32 to 128 letters of base64url.
@@ -576,8 +575,10 @@ extension URLSession {
     /// here in the same run, which is where the app learns that a hub expects no key.
     public func hubData(for request: URLRequest, home: URL? = OwnerMacKey.home,
                         lookup: @escaping @Sendable (String) -> String? = OwnerMacKey.systemLookup) async throws -> (Data, URLResponse) {
+        guard let url = request.url, AppFolders.build.permitsHub(url) else { throw URLError(.unsupportedURL) }
         let (wire, key) = OwnerMacKey.signing(request, home: home, lookup: lookup)
-        let (data, response) = try await data(for: wire)
+        let redirect = AppFolders.build.isolated ? NoRedirects() : nil
+        let (data, response) = try await data(for: wire, delegate: redirect)
         // What the hub answered is kept by the request's own address: a hub's name stays that name here, also when
         // the request went to its number.
         var asked = request
@@ -585,7 +586,7 @@ extension URLSession {
         guard OwnerMacKey.took(asked, ours: key != nil, answer: response, data, home: home, lookup: lookup) else {
             return (data, OwnerMacKey.asAsked(response, wire: wire, request: request))
         }
-        let again = try await self.data(for: request)
+        let again = try await self.data(for: request, delegate: redirect)
         OwnerMacKey.took(request, ours: false, answer: again.1, again.0, home: home, lookup: lookup)
         return again
     }
@@ -596,8 +597,9 @@ extension URLSession {
     /// address holds for a hub that is called by a name too.
     public func hubBytes(for request: URLRequest, home: URL? = OwnerMacKey.home,
                          lookup: @escaping @Sendable (String) -> String? = OwnerMacKey.systemLookup) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        guard let url = request.url, AppFolders.build.permitsHub(url) else { throw URLError(.unsupportedURL) }
         let wire = OwnerMacKey.signing(request, home: home, lookup: lookup).wire
-        let (bytes, response) = try await bytes(for: wire)
+        let (bytes, response) = try await bytes(for: wire, delegate: AppFolders.build.isolated ? NoRedirects() : nil)
         return (bytes, OwnerMacKey.asAsked(response, wire: wire, request: request))
     }
 }
@@ -712,6 +714,7 @@ public enum OwnerMacKeyRegistration {
     /// One body to `POST /ui/owner/key` of `hub`: the answer's status and bytes. It carries no key, because the Mac
     /// that asks has none that the hub takes; the route knows the Mac by its address and by the file's value.
     public static func post(hub: URL, body: [String: String], session: URLSession? = nil) async throws -> (status: Int, data: Data) {
+        guard AppFolders.build.permitsHub(hub) else { throw HubError.invalidAddress }
         var request = URLRequest(url: hub.appendingPathComponent("ui/owner/key"))
         request.httpMethod = "POST"
         request.timeoutInterval = 15
@@ -721,7 +724,8 @@ public enum OwnerMacKeyRegistration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 30
-        let (data, response) = try await (session ?? URLSession(configuration: configuration)).data(for: request)
+        let transport = session ?? URLSession(configuration: configuration)
+        let (data, response) = try await transport.data(for: request, delegate: AppFolders.build.isolated ? NoRedirects() : nil)
         guard let http = response as? HTTPURLResponse else { throw HubError.invalidResponse }
         return (http.statusCode, data)
     }
@@ -773,7 +777,7 @@ public enum OwnerMacKeyRegistration {
                            lookup found: @Sendable (String) -> String? = OwnerMacKey.systemLookup,
                            post: @Sendable (URL, [String: String]) async throws -> (status: Int, data: Data),
                            read: @Sendable (String) async throws -> String) async throws {
-        guard let host = hub.host?.lowercased(), !host.isEmpty else { throw Failure.notKept }
+        guard AppFolders.build.permitsHub(hub), let host = hub.host?.lowercased(), !host.isEmpty else { throw Failure.notKept }
         var number: String?
         if !OwnerMacKey.isAddress(host) {
             guard let address = found(host).flatMap(OwnerMacKey.canonical) else { throw Failure.notKept }
@@ -842,6 +846,17 @@ public enum OwnerKeyPlan {
         if let tries, !tries.isDue(at: now) { return .nothing }
         if let registered, now - registered < VaultTries.wait { return .nothing }
         return .register
+    }
+
+    /// **When the key job runs again** (`OwnerSigningCoordinator`, R22): when `step` gives `.nothing` now only because a
+    /// failed try or a registration waits its ten minutes, the time at which it gives `.register`; else nil. A plan that
+    /// takes no step for another reason (the hub takes this Mac's key, it does not answer, its tries gave up) sets no
+    /// retry: a refusal, a Connect and the hourly pass start the job again.
+    public static func retry(held: Bool, known: Bool = true, refused: Bool, takesKeys: Bool, fresh: Bool,
+                             tries: VaultTries?, registered: Double?, now: Double) -> Double? {
+        guard !(held && !refused), known, refused || (fresh && takesKeys), !(tries?.givenUp ?? false) else { return nil }
+        let waits = [tries.map { $0.last + VaultTries.wait }, registered.map { $0 + VaultTries.wait }]
+        return waits.compactMap { $0 }.filter { $0 > now }.max()
     }
 
     /// Whether System status says that this Mac could not register its key: at once when the fleet's record of the

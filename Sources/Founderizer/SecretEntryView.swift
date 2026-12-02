@@ -1336,6 +1336,7 @@ struct SecretEntryView: View {
             do {
                 _ = try await VaultClient().intake(hub: context.hub, database: context.db, client: installation, login: progress.login,
                                                    ciphertext: sealed, statement: progress.statement, signature: progress.signature)
+                await GrantSigning.afterIntake([progress.login], store: store, hub: context.hub, database: context.db)
                 progress.sealed = nil; progress.sealedProblem = nil
                 phase = .saved(progress)
             } catch {
@@ -1390,8 +1391,12 @@ struct SecretEntryView: View {
             phase = .saved(progress)
         }
         if let agent = progress.tell, !progress.told {
-            if await store.say(Self.telling(progress), to: agent) { progress.told = true; progress.tellProblem = nil }
-            else { progress.tellProblem = store.sendError ?? String(l10n: "Founderizer could not send the message now. Try again.") }
+            // (the words of this message's own request, never another lane's: R23)
+            let said = await store.say(Self.telling(progress), to: agent)
+            if said.sent { progress.told = true; progress.tellProblem = nil }
+            else {
+                progress.tellProblem = said.words ?? String(l10n: "Founderizer could not send the message now. Try again.")
+            }
             phase = .saved(progress)
         }
         await store.refresh()

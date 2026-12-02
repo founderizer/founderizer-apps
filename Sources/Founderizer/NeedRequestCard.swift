@@ -162,7 +162,8 @@ struct NeedAnswerBox: View {
     private var clarifyWords: String { clarifyText.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// As the hub counts a message: code points, not the characters that he sees (`OwnerCommand.needTalk`).
     private var canClarify: Bool {
-        store.canWrite && !clarifySending && !clarifyWords.isEmpty && clarifyWords.unicodeScalars.count <= NeedTalk.most
+        store.canWrite(in: .need(need.id)) && !clarifySending && !clarifyWords.isEmpty
+            && clarifyWords.unicodeScalars.count <= NeedTalk.most
     }
     /// **His unsent message under each card, in memory only** (as the key card's words, `SecretRequestForm`): the
     /// request at hand is a new view each time it comes to hand, and the words were gone after a click on another
@@ -243,7 +244,7 @@ struct NeedAnswerBox: View {
     private var guards: Bool { SecretEntryView.isOffered(by: store) }
     /// Files alone are an answer, as they are a message; a file that is still going up holds the send.
     private var canSend: Bool {
-        store.canWrite && !(composer.map(store.filesAreWaiting) ?? false) && trimmed.count <= 16_000
+        store.canWrite(in: .need(need.id)) && !(composer.map(store.filesAreWaiting) ?? false) && trimmed.count <= 16_000
             && (!trimmed.isEmpty || questions == nil && !(composer.map(store.readyFiles) ?? []).isEmpty)
     }
 
@@ -302,7 +303,7 @@ struct NeedAnswerBox: View {
                 let chosen = Array(ticked)
                 answered?(false, 0)
                 holdTicked(chosen)
-            }.buttonStyle(FleetPrimaryButtonStyle()).disabled(ticked.isEmpty || !store.canWrite)
+            }.buttonStyle(FleetPrimaryButtonStyle()).disabled(ticked.isEmpty || !store.canWrite(in: .need(need.id)))
                 .accessibilityIdentifier("need-send-ticked-\(need.id)")
             // On a step it stands in the middle, as a step's one button does.
             if onStep { Spacer() }
@@ -626,7 +627,7 @@ struct NeedAnswerBox: View {
             guard !event.isARepeat else { return true }
             if need.combines {
                 guard !ticked.isEmpty else { focused = true; return true }
-                guard store.canWrite else { return true }
+                guard store.canWrite(in: .need(need.id)) else { return true }
                 let chosen = Array(ticked)
                 answered?(false, 0)
                 holdTicked(chosen)
@@ -675,8 +676,9 @@ struct NeedAnswerBox: View {
         return Task { @MainActor in
             // Its answer went, or it was dropped: the option's "Sending…" goes with it.
             defer { presses.end(need.id) }
-            // The store's own pace for a write that waits for it (`FleetStore.save`).
-            while !store.canWrite {
+            // The store's own pace for a write that waits for it (`FleetStore.save`), in the item's own lane: a send of
+            // another card, chat or task holds it no more, and one of this item holds it until it ends (R23).
+            while !store.canWrite(in: .need(need.id)) {
                 guard store.hub == hub, store.state?.db == database,
                       store.openNeeds.contains(where: { $0.id == need.id }) else { return }
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
@@ -757,7 +759,7 @@ extension NeedAnswerBox {
                                 names: store.cardNames(for: need)) {
             // **It waits while the hub cannot take it**, as a press does (review): another answer can be on its way
             // when the wait ends, and a send then went nowhere
-            guard await store.writable(), store.hub == hub, store.state?.db == database else { return }
+            guard await store.writable(in: .need(id)), store.hub == hub, store.state?.db == database else { return }
             await store.send(needID: id, words: later, steps: steps)
         }
     }
@@ -782,7 +784,7 @@ extension NeedAnswerBox {
                                    steps: whole, text: need.questionsAnswer(whole))
         AnswerHolds.shared.hold(need, store: store, place: holdPlace, shown: shown, names: store.cardNames(for: need)) {
             // it waits while the hub cannot take it, as a press does
-            guard await store.writable(), store.hub == hub, store.state?.db == database else { return }
+            guard await store.writable(in: .need(need.id)), store.hub == hub, store.state?.db == database else { return }
             await store.answer(need, steps: whole)
         }
     }
@@ -830,7 +832,7 @@ extension NeedAnswerBox {
         AnswerHolds.shared.hold(need, store: store, place: holdPlace, shown: shown, ticked: Set(ticked),
                                 names: store.cardNames(for: need)) {
             // it waits while the hub cannot take it, as a press does (`holdOption`)
-            guard await store.writable(), store.hub == hub, store.state?.db == database else { return }
+            guard await store.writable(in: .need(need.id)), store.hub == hub, store.state?.db == database else { return }
             await store.answer(need, choices: ticked)
         }
     }
@@ -854,7 +856,7 @@ extension NeedAnswerBox {
                                 names: store.cardNames(for: need)) { @MainActor in
             // The store's own pace for a write that waits for it (`FleetStore.writable`), and a file of the box that
             // still goes up: the reply carries the box's files.
-            while !store.canWrite || composer.map({ Self.uploading(in: $0, store: store) }) == true {
+            while !store.canWrite(in: .need(id)) || composer.map({ Self.uploading(in: $0, store: store) }) == true {
                 guard store.hub == hub, store.state?.db == database, store.storageError == nil,
                       store.openNeeds.contains(where: { $0.id == id }) else { return }
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
@@ -1056,7 +1058,7 @@ extension NeedAnswerBox {
             // **Gone from the field once the outbox has it**: a request that the hub did not confirm yet goes again from
             // the outbox (its line says so), and words left here would go a second time with a second Send. Words that
             // the hub refused stay here, with the request line's reason.
-            if sent || (store.pending?.command == command && store.pending?.refusal == nil) {
+            if sent || store.outboxRequests.contains(where: { $0.command == command && $0.refusal == nil }) {
                 clarifyText = ""
                 // the field at the card's foot goes: in a chat, the card keeps its top where it shows (`FoldBox.shrinks`)
                 if clarifying { chatFolds?.shrinks(need.id, pressedOver: false, motion: nil) }
@@ -1464,7 +1466,7 @@ struct NeedRequestCard: View {
         // the main window, which comes to the front (`NeedWindowLink.open`)
         .environment(\.openURL, OpenURLAction { cardWindow?.open($0) ?? store.openCardLink($0) })
         .environment(\.cardServerSymbols, store.cardServerSymbols)
-        .onChange(of: store.pending?.requestID, initial: true) { _, _ in
+        .onChange(of: store.outboxRequests.map(\.requestID), initial: true) { _, _ in
             if let request = store.answerOnItsWay(to: need) {
                 // **A card that he opened (Details, Show all) folds too when his answer goes**: the fold is where
                 // the chat says his answer, and the whole card says it only once the reading has it. His words
@@ -1585,7 +1587,7 @@ struct NeedRequestCard: View {
             // the task panel's Pause, at the size of the line, so the card keeps its height when it comes and goes, and
             // its press reaches nothing of the title's line over it (review)
             IconButton(symbol: "pause", words: String(l10n: "Pause"), size: 10, side: 20, tint: FleetStyle.text) { pause() }
-                .disabled(!store.canWrite)
+                .disabled(pausable.map { store.canWrite(in: .task($0.id)) } != true)
                 .accessibilityIdentifier("need-pause-\(need.id)")
         }
     }

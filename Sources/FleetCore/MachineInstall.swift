@@ -37,7 +37,10 @@ public enum InstallJob: String, Codable, Equatable, Sendable, CaseIterable {
 public struct InstallTarget: Equatable, Sendable {
     /// Where the owner's own SSH keys are, which the panel that picks a key opens on.
     public static var keyFolder: URL {
-        URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".ssh", isDirectory: true)
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        return AppFolders.build.isolated
+            ? AppFolders.build.clientDirectory(in: home).appendingPathComponent("ssh", isDirectory: true)
+            : home.appendingPathComponent(".ssh", isDirectory: true)
     }
 
     public var host: String

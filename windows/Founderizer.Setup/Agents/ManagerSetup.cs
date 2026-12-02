@@ -258,6 +258,10 @@ public sealed class ManagerSetupSettings
     /// <summary>What the server's page of a manager with no server needs to make one (piece L4b): null on a build that
     /// makes none, whose page only takes a server of the fleet.</summary>
     public AgentServerSettings? Server { get; init; }
+    /// <summary>**The owner's signed read grant of a key to an agent, then the hub's** (PC piece U5f; the Mac's
+    /// <c>ModelAccountGrant.give</c>): the key's reference and the agent; false when it did not go, which the next check
+    /// says again. The window gives the owner key of this PC's fleet (the key card's forms); null: no grant goes.</summary>
+    public Func<string, string, CancellationToken, Task<bool>>? GrantKey { get; init; }
 }
 
 /// <summary>**The manager's first setup as its pages read it**: an immutable value; each read and each press makes a new
@@ -848,17 +852,44 @@ public sealed class ManagerSetup
     }
 
     /// <summary>**Try again of a stop on the activation's page** (the Mac's <c>tryAgain</c>): the check and the activation run
-    /// again by themselves, from a new read.</summary>
+    /// again by themselves, from a new read. **For an agent on a key or a model server** (PC piece U5f), first and only
+    /// while the owner's store can send a write: its install again on the same account when the install stopped (<see
+    /// cref="AgentSetupModel.InstallAgainOnAccountAsync"/>), else its key's grant again when its check found no key (<see
+    /// cref="AgentSetupModel.NoKeyGrant"/>, <see cref="ManagerSetupSettings.GrantKey"/>; a grant that fails leaves the check
+    /// to say it again, with no line of its own).</summary>
     public async Task TryAgainAsync(CancellationToken cancel = default)
     {
+        // **One press at a time, on this visit's read** (the Mac's `guard !busy`, and ChooseAsync's rule; the readers of
+        // U5f, round 2): the press holds the page busy through its write and the read after it, so a second press never
+        // decides on the same old reading (a second signed grant, or a second install that the hub refuses with 409).
+        if (!firstSetup && !View.Answered || !Begin()) return;
         try
         {
             await turn.WaitAsync(cancel).ConfigureAwait(false);
-            try { lock (gate) model.TryAgain(); }
+            try
+            {
+                AgentReading? reading;
+                lock (gate)
+                {
+                    model.TryAgain();
+                    reading = model.Reading;
+                }
+                // Writes only from a current reading taken in front (the Vault area's read of U5f: no reading of a window
+                // that was behind), while the owner's store can send one, of this setup's hub and generation.
+                if (reading is not null && settings.Fresh?.Invoke() != false && settings.CanWrite?.Invoke() != false && OfThisGeneration())
+                {
+                    if (model.AccountInstallFailed(reading))
+                        await model.InstallAgainOnAccountAsync(reading, cancel).ConfigureAwait(false);
+                    else if (model.NoKeyGrant(reading) is not null && settings.GrantKey is { } grant)
+                        await model.GrantAgainAsync(reading, grant, cancel).ConfigureAwait(false);
+                }
+                await ReadAsync(cancel).ConfigureAwait(false);
+            }
             finally { turn.Release(); }
-            Publish();
-            await StepAsync(cancel).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) { return; }
+        finally { End(); }
+        try { await StepAsync(cancel).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
     }
 
@@ -1027,7 +1058,7 @@ public sealed class ManagerSetup
 
     /// <summary>**No list of the hub's servers has answered yet, while the hub offers it** (the Mac's
     /// <c>ManagerSetupStart.unread</c>): the page waits under "Setting up", and after <see cref="UnreadReadsMost"/> such reads
-    /// says so. Without a list, a manager would read as placed (<see cref="SetupAgent.Of"/>), and its setup would show the
+    /// says so. Without a list, a manager would read as placed (<see cref="SetupAgent.Of(MobileAgent, ServerList, MachineList)"/>), and its setup would show the
     /// provider's page of an agent that runs.</summary>
     private bool Unread(AgentReading reading) =>
         firstSetup && reading.Features.Contains("servers") && reading.Servers is null || model.Start(reading, named: Named) is ManagerSetupStart.Unread;
@@ -1183,13 +1214,18 @@ public static class ManagerSetupScreens
                 return AgentServerScreens.Of(v, progress) with { Drawn = false };
             case AgentSetupPage.Provider:
                 return Providers(v, progress);
+            case AgentSetupPage.Installing when v.Reading?.Agent is { OnAccount: true } onAccount:
+            {
+                // An agent on a key or a model server (PC piece U5f): its install names the AI that the owner picked, never
+                // its program (the Mac's `modelProvider?.label`), and shows the agent's mark, because this PC has no logo
+                // of those AIs. While no team has said its AI, the moving "Setting up".
+                if (onAccount.Provider is not { } picked) return SettingUpPage(v, progress);
+                return new("installing", AgentSetupFlow.Installing(picked.Label(), v.Server), true, null, Bar(v), null, progress);
+            }
             case AgentSetupPage.Installing:
             {
                 var provider = page.Runtime ?? "codex";
-                var controls = v.BarSteps is { } steps
-                    ? [new SetupControl(SetupControlKind.Bar, "", "agent-setup-bar", v.BarPart?.ToString(CultureInfo.InvariantCulture), Lines: steps)]
-                    : new List<SetupControl>();
-                return new("installing", AgentSetupFlow.Installing(SignIn.ProviderName(provider), v.Server), true, null, controls, null, progress,
+                return new("installing", AgentSetupFlow.Installing(SignIn.ProviderName(provider), v.Server), true, null, Bar(v), null, progress,
                            Logo: provider);
             }
             case AgentSetupPage.SignIn when v.SignIn is { } signIn:
@@ -1233,6 +1269,12 @@ public static class ManagerSetupScreens
         if (name is not null) controls.Add(new(SetupControlKind.Button, SetupScreens.Continue, "agent-setup-name-continue"));
         return new("name", SetupScreens.NameTitle, false, SetupScreens.NameDetail, controls, v.Refusal, progress);
     }
+
+    /// <summary>The install's bar: one part for each step of the server's job, the part that runs marked.</summary>
+    private static List<SetupControl> Bar(ManagerSetupView v) =>
+        v.BarSteps is { } steps
+            ? [new SetupControl(SetupControlKind.Bar, "", "agent-setup-bar", v.BarPart?.ToString(CultureInfo.InvariantCulture), Lines: steps)]
+            : [];
 
     private static ManagerSetupScreen SettingUpPage(ManagerSetupView v, SetupProgress? progress) =>
         new("settingUp", SettingUp(v.Label), true, null, [], null, progress, Making: true);

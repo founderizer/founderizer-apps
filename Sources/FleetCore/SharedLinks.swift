@@ -81,7 +81,7 @@ public final class SharedLinks: Observable, @unchecked Sendable {
 
     /// `folder`: the app's own folder of the links (`Application Support/Founderizer/shared-links`), or a test's.
     public init(folder: URL? = nil, keyring: SharedLinkKeyring = SharedLinkKeychain(), mailbox: SharedLinkMailbox = SharedLinkMailbox()) {
-        self.folder = folder ?? AppFolders.support.appendingPathComponent("Founderizer").appendingPathComponent("shared-links")
+        self.folder = folder ?? AppFolders.app.appendingPathComponent("shared-links")
         self.keyring = keyring
         self.mailbox = mailbox
     }

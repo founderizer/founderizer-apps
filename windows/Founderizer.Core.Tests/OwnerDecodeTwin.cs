@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -20,6 +22,42 @@ public sealed class OwnerDecodeTwin
     private static readonly string? HubText = Environment.GetEnvironmentVariable("FLEET_E2E_HUB");
     private static Uri Hub => new(HubText!.TrimEnd('/') + "/");
     private static string Database => Environment.GetEnvironmentVariable("FLEET_E2E_DB") ?? "";
+
+    [TestMethod]
+    public void generated_catalog_and_nullable_fields_match_the_wire()
+    {
+        using var resource = typeof(OwnerDecodeTwin).Assembly.GetManifestResourceStream("owner-tools.json");
+        using var catalog = JsonDocument.Parse(resource!);
+        var root = catalog.RootElement;
+        var names = root.GetProperty("tools").EnumerateArray().Concat(root.GetProperty("program_tools").EnumerateArray())
+            .Select(tool => tool.GetProperty("name").GetString()!).Order(StringComparer.Ordinal).ToArray();
+        CollectionAssert.AreEqual(names, HubWireCatalog.Names.ToArray());
+
+        var context = HubWireJsonContext.Default;
+        var task = JsonSerializer.Deserialize("""{"id":7,"title":"Review","owner":"ops","requester":"lead","goal":null,"state":null}""",
+                                              context.HubWireTask)!;
+        Assert.AreEqual("", task.Goal);
+        Assert.AreEqual("", task.State);
+        var agent = JsonSerializer.Deserialize("""{"name":"ops","role":"worker","runtime":"local","account_problem":{"code":3}}""",
+                                               context.HubWireAgent)!;
+        Assert.IsNull(agent.AccountProblem);
+        var trigger = JsonSerializer.Deserialize("""{"db":"g","trigger":{},"upcoming":[],"runs":[]}""", context.HubWireTrigger)!;
+        Assert.IsNull(trigger.History);
+        var capacity = JsonSerializer.Deserialize("""
+            {"db":"g","time":10.25,"stale_after":60,"filters":{},
+             "accounts":[{"group":"pool","labels":[],"routes":[],"state":"available","samples":[],"windows":[{"label":"week","remaining_percent":75.5}]}],
+             "agents":[{"agent":"worker","routes":[{"route":"primary","group":"pool","state":"available","stale":false}]}]}
+            """, context.HubWireCapacity)!;
+        Assert.AreEqual((10.25, 60.0), (capacity.Time, capacity.StaleAfter));
+        Assert.AreEqual(75.5, capacity.Accounts.Single().Windows.Single().RemainingPercent);
+        Assert.AreEqual(capacity.Accounts.Single().Group, capacity.Agents.Single().Routes.Single().Group);
+        var body = JsonSerializer.Deserialize("""{"db":"g","request_id":"r","base_sha256":"s","title":null}""",
+                                              context.HubWireAgentSettingsBody)!;
+        Assert.AreEqual(HubWirePresence.Null, body.Title.Presence);
+        using var written = JsonDocument.Parse(JsonSerializer.Serialize(body, context.HubWireAgentSettingsBody));
+        Assert.AreEqual(JsonValueKind.Null, written.RootElement.GetProperty("title").ValueKind);
+        Assert.IsFalse(written.RootElement.TryGetProperty("model", out _));
+    }
 
     private static string Key()
     {
@@ -56,6 +94,12 @@ public sealed class OwnerDecodeTwin
             Assert.IsTrue(s.Fleet!.Offers("mobile"));
             var devices = await store.OwnerGetAsync("ui/owner/devices", CoreJson.Default.MobileDeviceList);
             Assert.AreEqual(Database, devices.Value?.Db);
+            var generated = await store.OwnerGetAsync(HubWireRoutes.PageDevices, HubWireJsonContext.Default.HubWireDevices);
+            var device = generated.Value!.Devices.Single();
+            var legacy = devices.Value!.Devices.Single();
+            Assert.AreEqual(("phone-1", "127.0.0.9", "Decode phone", false), (device.Device, device.Address, device.Label, device.Key));
+            Assert.AreEqual((legacy.Device, legacy.Address, legacy.Label, legacy.Key), (device.Device, device.Address, device.Label, (bool?)device.Key));
+            Assert.AreEqual(Database, generated.Value?.Db);
         }
         finally
         {

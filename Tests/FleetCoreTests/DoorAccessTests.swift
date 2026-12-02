@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import FleetCore
@@ -230,6 +231,44 @@ struct DoorAccessTests {
         #expect(try !view(#", "vault_pin": "\#(key)", "vault_read": true"#).needsPin(of: key))
         #expect(try view(#", "vault_pin": null, "vault_read": true"#).digest
                 != view(#", "vault_pin": "\#(key)", "vault_read": true"#).digest)
+    }
+
+    /// R06: the central vault's key that signs the door's sealed copies goes into the door's file only for a door whose
+    /// code takes the field (one before it refuses the whole file), and the round says no word that the file holds the
+    /// hub's view until then. The door pins the first key for good, so a key that the file holds stays, whatever the
+    /// hub says later, and a hub that names another key gets no word that the file holds its view. Believable bugs:
+    /// the key goes to an old door, which then takes no file at all, a hub that is broken into puts its own key in
+    /// place of the pinned one, or the app marks such a hub's view as held while the door opens none of its copies.
+    @Test func theCentralVaultsSigningKeyGoesOnlyToADoorThatTakesItAndTheFirstOneStays() {
+        let first = "BAIX5hfwtkQ5KCePlpmeaaI6TywVK99tbN9m5bgCgtTtGUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q="
+        let later = "BNZak5d8qj0bCBhS/1ennkZfFmBXcwS66tUF3TpIWJzzUBheiVNy32Ih6joTdVfkc/3bZ1XwW9UHw8Uz/OnJEoU="
+        var facts = Self.facts()
+        var hub = Self.hubDoor()
+        let before = hub.digest
+        hub.central_sign_public = first
+        #expect(hub.digest != before)                       // a new key is a new round
+        facts.hub = hub
+        var plan = DoorAccess.plan(current: Self.access, facts: facts)
+        #expect(Self.object(plan.file)["central_sign_public"] == nil)
+        #expect(plan.leftOut == ["central_sign_public"])
+        facts.centralSign = true
+        plan = DoorAccess.plan(current: Self.access, facts: facts)
+        #expect(Self.object(plan.file)["central_sign_public"] as? String == first)
+        #expect(plan.leftOut.isEmpty)
+        var pinned = Self.access
+        pinned["central_sign_public"] = first
+        facts.hub?.central_sign_public = later
+        plan = DoorAccess.plan(current: pinned, facts: facts)
+        #expect(Self.object(plan.file)["central_sign_public"] as? String == first)
+        #expect(plan.leftOut == ["central_sign_public"])            // no word that the file holds this hub's view
+        facts.hub?.central_sign_public = first
+        plan = DoorAccess.plan(current: pinned, facts: facts)
+        #expect(Self.object(plan.file)["central_sign_public"] as? String == first && plan.leftOut.isEmpty)
+        facts.hub?.central_sign_public = "not a key"
+        plan = DoorAccess.plan(current: Self.access, facts: facts)
+        #expect(Self.object(plan.file)["central_sign_public"] == nil && plan.leftOut.isEmpty)
+        #expect(DoorAccess.centralSignProbe.contains("central_sign_public")
+                && DoorAccess.centralSignProbe.contains("sign=yes"))
     }
 
     /// DevOps plan 13, item 4: once the hub asks the door for every token, the door makes them from each agent's grants
@@ -1215,5 +1254,88 @@ struct DoorAccessTests {
         // a login that got in ends the wait at once
         refusals.note(server, refused: false, now: start.addingTimeInterval(600))
         #expect(!refusals.waits(server, now: start.addingTimeInterval(700)) && refusals.at.isEmpty)
+    }
+
+    /// `DoorSync.moveGitHub` reads `github-app.pem` both in legacy plain form and in R03's `atrest` ChaCha20-Poly1305
+    /// envelope, rejecting a wrong `app_id`, a swapped AAD (`mcp.json`), a mismatched `key_id`, a symlink, or mode 644.
+    @Test func theHubsGitHubAppKeyOpensPlainAndSealedAndRefusesOtherFiles() throws {
+        #expect(DoorAccess.gitHubAppProgram(path: "/home/fleet/bad path") == nil)
+        #expect(DoorAccess.gitHubAppProgram(path: "relative/github-app.pem") == nil)
+        let fakePem = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIBogIBAAJBALexampleKeyBody\n-----END RSA " + "PRIVATE KEY-----"
+        let dir = URL(fileURLWithPath: "/tmp").appendingPathComponent("door-gh-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func runProgram(_ command: String) throws -> (status: Int32, output: String) {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = ["-c", command]
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return (p.terminationStatus, String(decoding: data, as: UTF8.self))
+        }
+
+        // 1. Legacy plain file
+        let appFile = dir.appendingPathComponent("github-app.pem")
+        let vaultKeyFile = dir.appendingPathComponent("hub-google.key")
+        try ("app_id=123456\n" + fakePem + "\n").write(to: appFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: appFile.path)
+        let prog = try #require(DoorAccess.gitHubAppProgram(path: appFile.path, vaultKey: vaultKeyFile.path))
+        let plainRun = try runProgram(prog)
+        #expect(plainRun.status == 0)
+        #expect(DoorAccess.gitHubAppKey(output: plainRun.output, appID: "123456")?.trimmingCharacters(in: .whitespacesAndNewlines) == fakePem)
+        #expect(DoorAccess.gitHubAppKey(output: plainRun.output, appID: "999999") == nil)
+
+        // 2. Sealed R03 envelope with vault key
+        let keyBytes = Data((0..<32).map { UInt8(($0 * 13 + 7) & 0xff) })
+        let keyHex = keyBytes.map { String(format: "%02x", $0) }.joined()
+        var idIn = Data("founderizer key id\u{00}".utf8)
+        idIn.append(keyBytes)
+        let kid = SHA256.hash(data: idIn).prefix(8).map { String(format: "%02x", $0) }.joined()
+        try (keyHex + "\n").write(to: vaultKeyFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultKeyFile.path)
+
+        func sealEnvelope(aadName: String, holder: String = "vault", appID: String = "123456") throws -> Data {
+            let payload = try JSONSerialization.data(withJSONObject: ["app_id": appID, "key": fakePem], options: [.sortedKeys])
+            let aad = Data("founderizer \(aadName)\u{00}1\u{00}\(holder)\u{00}\(kid)".utf8)
+            let nonce = try ChaChaPoly.Nonce(data: Data((0..<12).map { UInt8($0 + 1) }))
+            let box = try ChaChaPoly.seal(payload, using: SymmetricKey(data: keyBytes), nonce: nonce, authenticating: aad)
+            var raw = Data(nonce)
+            raw.append(box.ciphertext)
+            raw.append(box.tag)
+            return try JSONSerialization.data(withJSONObject: [
+                "sealed": "chacha20-poly1305", "v": 1, "key": holder, "key_id": kid, "data": raw.base64EncodedString()
+            ])
+        }
+
+        try sealEnvelope(aadName: "github-app.pem").write(to: appFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: appFile.path)
+        let sealedRun = try runProgram(prog)
+        #expect(sealedRun.status == 0)
+        #expect(DoorAccess.gitHubAppKey(output: sealedRun.output, appID: "123456") == fakePem)
+        #expect(DoorAccess.gitHubAppKey(output: sealedRun.output, appID: "654321") == nil)
+        let boolVersion = sealedRun.output.replacingOccurrences(of: "\"v\": 1", with: "\"v\": true")
+            .replacingOccurrences(of: "\"v\":1", with: "\"v\":true")
+        #expect(DoorAccess.gitHubAppKey(output: boolVersion, appID: "123456") == nil)
+
+        // 3. Domain-separated AAD rejection (mcp.json envelope copied into github-app.pem)
+        try sealEnvelope(aadName: "mcp.json").write(to: appFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: appFile.path)
+        let wrongAADRun = try runProgram(prog)
+        #expect(wrongAADRun.status == 0)
+        #expect(DoorAccess.gitHubAppKey(output: wrongAADRun.output, appID: "123456") == nil)
+
+        // 4. Bad mode (0644) and symlink are rejected by gitHubAppProgram
+        try sealEnvelope(aadName: "github-app.pem").write(to: appFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: appFile.path)
+        #expect(try runProgram(prog).status != 0)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: appFile.path)
+        let linkPath = dir.appendingPathComponent("linked.pem")
+        try FileManager.default.createSymbolicLink(at: linkPath, withDestinationURL: appFile)
+        let linkProg = try #require(DoorAccess.gitHubAppProgram(path: linkPath.path, vaultKey: vaultKeyFile.path))
+        #expect(try runProgram(linkProg).status != 0)
     }
 }

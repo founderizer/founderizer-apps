@@ -17,7 +17,7 @@ namespace Founderizer.Owner.Tests;
 /// <summary>**The save of a secret, the owner's signatures and their order** (piece L5), over a stand-in of the hub that
 /// keeps each request in its order.</summary>
 [TestClass]
-public sealed class VaultSaveTests
+public sealed partial class VaultSaveTests
 {
     private const string Fleet = "0123456789abcdef", Held = "bws://00000003-0000-4000-8000-000000000003", Key = "sk-test-0123456789abcdefghij";
     private static readonly double HubTime = 1_763_700_000;

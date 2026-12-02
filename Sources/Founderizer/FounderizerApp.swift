@@ -9,7 +9,16 @@ import SwiftUI
 enum FounderizerStart {
     @MainActor static func main() {
         let started = Date()
-        if AppHome.settle(runsThere: { runs(at: $0) }) { exit(0) }
+        // A development build opened with --connect-live-fleet hands the word on to each program that it starts (its
+        // command line program, the steps of its setup), so that they read the live state with it.
+        if CommandLine.arguments.contains(AppFolders.Build.liveArgument) {
+            setenv(AppFolders.Build.liveVariable, "1", 1)
+        }
+        #if !DEBUG
+        // Only a signed release on the distribution disk image can put a copy in Applications.
+        if Bundle.main.bundleURL.path.hasPrefix("/Volumes/"), FleetKeychainItem.developerIDSigned,
+           AppHome.settle(runsThere: { runs(at: $0) }) { exit(0) }
+        #endif
         // The folders of copies that an earlier process of this app left in the temporary folder, off the main thread
         // (`FleetCopy.leftoversGone`): no copy arrives before this start has a store.
         DispatchQueue.global(qos: .utility).async { FleetCopy.leftoversGone(before: started) }
@@ -45,7 +54,11 @@ struct FounderizerApp: App {
                 .viewZoomed()
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 960, minHeight: 560)
-                .task { store.start() }
+                .task {
+                    store.start()
+                    store.copies.scheduleMirror(store: store)
+                    store.ownerSigning.start(store: store)
+                }
                 // The website's Open Founderizer button: `founderizer://claim?key=…` (ClaimFromLink).
                 .onOpenURL { url in store.openLink(url) }
         }

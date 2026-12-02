@@ -424,12 +424,13 @@ struct OwnerKeyLookupTests {
             Issue.record("a read that failed now, or data that does not read, is never none")
             return
         }
-        // Both `kept` go through that rule: a later change that puts back `if let … = key(fleet:)` fails here.
+        // Both `kept` go through that rule: a later change that puts back `if let … = key(fleet:)` fails here. The
+        // signature's start alone is matched, so the owner access key's `made:` argument keeps its body under the check.
         let core = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/FleetCore")
         for file in ["RecoveryCode.swift", "OwnerAccessKey.swift"] {
             let text = try String(contentsOf: core.appendingPathComponent(file), encoding: .utf8)
-            let start = try #require(text.range(of: "public static func kept(fleet: String) throws"), "\(file)")
+            let start = try #require(text.range(of: "public static func kept(fleet: String"), "\(file)")
             let end = try #require(text.range(of: "\n    }\n", range: start.upperBound..<text.endIndex), "\(file)")
             let body = text[start.upperBound..<end.lowerBound]
             // the keychain's answer comes first, and no read whose nil is also a failure comes before it

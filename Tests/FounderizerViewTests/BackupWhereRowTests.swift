@@ -162,8 +162,10 @@ struct BackupWhereRowTests {
 
     /// **The records at a hub's address are another fleet's now** (a server rebuilt or restored there, whose generation
     /// moved): the app forgets the time, the sizes and the failure that it kept for the fleet before (R15-2), so the new
-    /// fleet's page says none of its copies and its first copy is due at once. The bug that it catches: the restored
-    /// fleet's page says "1 copy, 0.2 MB" of the empty hub, and its first copy waits a day.
+    /// fleet's page says none of its copies and its first copy is due at once. It forgets them as the reading of the new
+    /// generation arrives, with no tick of the copies: the poll ticks them no more, and an isolated build schedules none
+    /// (R22). The bug that it catches: the restored fleet's page says "1 copy, 0.2 MB" of the empty hub, and its first
+    /// copy waits a day.
     @Test func aHubWhoseRecordsMovedIsForgotten() async throws {
         let mib: Int64 = 1 << 20
         let (shown, _) = try await ViewHost.onMainLoop(limit: 60) { () -> [Bool] in
@@ -174,10 +176,8 @@ struct BackupWhereRowTests {
             CopyKept.keep(at: Date(), hub: hub, database: "the-empty-hub", in: AppDefaults.store)
             AppDefaults.store.set(false, forKey: "copyAutomatic")       // no copy, no folder of the Mac's (R16-1)
             let store = FleetStore()
-            store.state = state
             let before = store.copies.kept != nil && store.copies.schedule.keptAt != nil
-            Task { await store.copies.tick(store: store) }
-            ViewHost.turn(10) { store.copies.kept == nil }
+            store.state = state
             return [before, store.copies.kept == nil, store.copies.schedule.keptAt == nil,
                     CopyKept.database(hub: hub, in: AppDefaults.store) == nil]
         }

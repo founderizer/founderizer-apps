@@ -527,7 +527,7 @@ public actor MachineInstaller {
     /// no key: its hub then knows it by its address until the app registers one. `home`, `session`: for a test.
     public static func sendClaim(code: String, to url: URL, home: URL? = OwnerMacKey.home,
                                  session: URLSession? = nil) async throws {
-        guard url.scheme == "http", let host = url.host, ClaimCode.isPrivateAddress(host),
+        guard AppFolders.build.permitsHub(url), url.scheme == "http", let host = url.host, ClaimCode.isPrivateAddress(host),
               url.path == "/claim" else {
             throw InstallError.step(String(l10n: "Claim the hub"), notOnYourNetwork)
         }
@@ -548,7 +548,8 @@ public actor MachineInstaller {
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
-        let (data, answer) = try await (session ?? URLSession(configuration: configuration)).data(for: request)
+        let transport = session ?? URLSession(configuration: configuration)
+        let (data, answer) = try await transport.data(for: request, delegate: AppFolders.build.isolated ? NoRedirects() : nil)
         let said = String(decoding: data.prefix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let http = answer as? HTTPURLResponse, http.statusCode == 200 else {
             throw InstallError.step(String(l10n: "Claim the hub"), said.isEmpty ? String(l10n: "The hub refused the link code.") : said)

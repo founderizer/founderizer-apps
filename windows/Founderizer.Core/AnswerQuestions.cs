@@ -34,7 +34,7 @@ public sealed partial class OwnerStore
         }
         // a folded card takes no press: his answer waits on it, goes, or went
         if (s.HeldOn(need) is not null || s.AnswersTaken.ContainsKey(need) ||
-            s.Pending is { NeedId: { } waiting, Refusal: null } && waiting == need)
+            s.AnswerOnItsWay(need) is not null)
             return;
         var pressed = s.PressedOn(need);
         if (question != pressed.Count || question >= questions.Count || choice < 0 || choice >= questions[question].Options.Count)

@@ -149,17 +149,22 @@ import Testing
         field.insertText(" Key: " + keyText, replacementRange: NSRange(location: NSNotFound, length: 0))
     }
 
-    /// Another write that the hub refuses, so the store cannot write until he lets it go (`discardRefused`).
+    /// Another write in the same chat scope that the hub refuses, blocking `.chat("manager")` until Discard while
+    /// leaving independent scopes like `.task(41)` unblocked.
     @MainActor private static func block(_ store: FleetStore) {
-        Task { _ = await store.command(.control(task: 41, action: .pause)) }
+        Task { _ = await store.say("Hold on.", to: "manager") }
         ViewHost.turn(10) { store.pending?.refusal != nil }
     }
 
-    /// He lets the refused write go, and the hub answers again: a correction that waits for the store goes now.
+    /// He lets the refused write go, and the hub answers again: a correction that waits for the chat scope goes now.
     @MainActor private static func free(_ store: FleetStore) {
         store.discardRefused()
         Task { await store.refresh() }
-        ViewHost.turn(10) { store.canWrite }
+        ViewHost.turn(10) { store.canWrite(in: .chat("manager")) }
+    }
+
+    private static func corrections(_ hub: LoopbackHub) -> [[String: Any]] {
+        sent(hub).filter { $0["replaces_request_id"] != nil }
     }
 
     /// **His press decides once**: a correction that he kept with "Keep it" and sent while another write is on its way
@@ -181,18 +186,18 @@ import Testing
             guard let message = store.state?.messages.first else { throw ViewHost.Missing(description: "no message") }
             store.beginEdit(message)
             store.editText = Self.kept
-            // his press of the kept correction while another write waits, with the words that it checked
+            // his press of the kept correction while another write in `.chat("manager")` waits, with the words that it checked
             // (`FleetView.sendCorrection`); the box stays as it was
             Self.block(store)
-            seen.blocked = !store.canWrite
+            seen.blocked = !store.canWrite(in: .chat("manager")) && store.canWrite(in: .task(41))
             Task { await store.sendEdit(Self.kept) }
             ViewHost.turn(1.5)
-            seen.early = !Self.sent(hub).isEmpty
+            seen.early = !Self.corrections(hub).isEmpty
             Self.free(store)
-            ViewHost.turn(10) { !Self.sent(hub).isEmpty }
-            seen.other = hub.requests.contains { $0.method == "POST" && $0.path.hasSuffix("tasks/41/control") }
-            seen.words = Self.sent(hub).first?["text"] as? String
-            seen.replaces = Self.sent(hub).first?["replaces_request_id"] as? String
+            ViewHost.turn(10) { !Self.corrections(hub).isEmpty }
+            seen.other = Self.sent(hub).contains { ($0["text"] as? String) == "Hold on." }
+            seen.words = Self.corrections(hub).first?["text"] as? String
+            seen.replaces = Self.corrections(hub).first?["replaces_request_id"] as? String
             // the hub refused the correction: he lets it go, and presses again while another write waits, then takes
             // the kept key out of the box before that write ends
             ViewHost.turn(10) { store.pending?.refusal != nil }
@@ -203,12 +208,12 @@ import Testing
             store.editText = "Use the staging account."
             Self.free(store)
             ViewHost.turn(1.5)
-            seen.changedSent = Self.sent(hub).count > 1
+            seen.changedSent = Self.corrections(hub).count > 1
             seen.box = store.editText
             seen.open = store.editingMessage?.id == message.id
             return seen
         }
-        #expect(seen.blocked, "another write was on its way")
+        #expect(seen.blocked, "another write in the same chat scope was waiting while other scopes stayed free")
         #expect(!seen.early, "the correction waited for it")
         #expect(seen.other, "the other write reached the hub")
         #expect(seen.words == Self.kept, "the correction went with the words of his press")
@@ -235,7 +240,7 @@ import Testing
             store.beginEdit(message)
             store.editText = Self.kept
             Self.block(store)
-            let blocked = !store.canWrite
+            let blocked = !store.canWrite(in: .chat("manager")) && store.canWrite(in: .task(41))
             Task { await store.sendEdit(Self.kept) }
             ViewHost.turn(1)
             store.cancelEdit()
@@ -244,7 +249,7 @@ import Testing
             let reopened = store.editingMessage?.id == message.id
             store.editText = Self.kept
             ViewHost.turn(2)
-            return (blocked, reopened, !Self.sent(hub).isEmpty, store.editText)
+            return (blocked, reopened, !Self.corrections(hub).isEmpty, store.editText)
         }
         #expect(seen.blocked, "another write was on its way")
         #expect(seen.reopened, "a correction of the same message opened again")

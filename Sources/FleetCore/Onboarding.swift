@@ -11,6 +11,8 @@ public struct ServerConfiguration: Codable, Sendable {
     public var hub = HubClient.defaultAddress
     /// The agent whose other runtime this run installs and signs in.
     public var prepareRuntime: String?
+    /// The bundled XPC service runs as a second process. Carry the app's choice across that boundary.
+    public var isolatedClient: Bool? = AppFolders.build.isolated
     public var generation: String?
     public var machine: String?
     public init() {}
@@ -22,7 +24,8 @@ public struct ServerConfiguration: Codable, Sendable {
         guard let prepareRuntime, matches(prepareRuntime, "^[a-z][a-z0-9_-]{0,63}$"), ["codex", "claude"].contains(runtime),
               auth == "agent", let generation, matches(generation, "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
               let machine, matches(machine, AgentPlacement.machinePattern) else { throw SetupError.invalidConfiguration }
-        _ = try HubClient.address(hub)
+        let url = try HubClient.address(hub)
+        if isolatedClient == true && !AppFolders.Build.development.permitsHub(url) { throw SetupError.invalidConfiguration }
     }
     public var arguments: [String] {
         let hubURL = try! HubClient.address(hub)

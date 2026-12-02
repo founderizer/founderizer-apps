@@ -51,63 +51,7 @@ public enum SaveSecret {
     static let valueForm = "text of \(valueLeast) characters or more, at most \(valueMost) bytes, with no white space "
         + "and no invisible character in it"
 
-    public static let tool = OwnerTable.Tool(
-        // One text in three groups: what the tool saves and the fields of each kind; the value and its three sources;
-        // `request_id` and the answers.
-        name: name, description: """
-            Access: Saves a new login or a new API key of the fleet into the fleet's central vault. It gives the \
-            secret to no \
-            agent. It replaces nothing: a name that the fleet's list of secrets has already is refused. kind: login \
-            or api_key. A login takes url (the address of its sign-in page) and username, and no env. An API key \
-            takes env (its variable name: capital letters, digits and _, with _KEY, _TOKEN, _SECRET, _PASSWORD or \
-            _PAT at its end), may take url (the address of its service), and takes no username. A login's name in \
-            the fleet's list is the host of its url with its username, and a key's name is its env: put nothing \
-            secret in them. For an API key with an https url, only the scheme, the host and the port go to the hub, \
-            which can then set the key's site from its own table of well-known services; fleet_read(page="team") \
-            shows whether it did. The whole address stays in the value that the vault keeps, and this tool sets no \
-            site. This tool takes no seed for one-time codes. \
-            The value (a login's password, or the key) is never a field of this tool, never a word of a command \
-            line and never a word of a chat. You never see it, type it or repeat it, and you never ask the owner to \
-            paste it into a chat. It comes from this Mac: from a file or a pipe that founderizer-cli reads and sends \
-            to the Founderizer app after the request, not as a field, or from the clipboard, which the app reads \
-            itself. from file, with path: a regular file of this Mac that holds only the value (at most 64 KiB). \
-            from stdin: only with founderizer-cli write, the standard input from a program's pipe (never pbpaste or \
-            another read of the clipboard: for the clipboard, use from clipboard), never an echo or a here-string of \
-            the value; the MCP form refuses it. from clipboard: the app reads the clipboard itself, after every \
-            other check passed, once the owner copied the value and said so; never read the clipboard yourself. \
-            When macOS asks whether Founderizer may access the pasteboard, the owner presses Allow Paste. After a \
-            clipboard save the app clears the clipboard when nothing else changed it since the read, and the \
-            answer's clipboard says cleared or kept. The value from a file or from stdin is the one line that the \
-            text holds: one line end after it is not part of the value. The app takes nothing else off a value and \
-            changes nothing in it, so a value with white space at its start or at its end, or a text of two lines, \
-            is refused. \
-            The value is \(valueForm). \
-            request_id: a UUID that names one save. A new save gives its own or none: with none, founderizer-cli \
-            makes one, and an answer with a state names it. A save can take longer than its call: then the answer \
-            says state running, with stage registering or storing, and the save goes on. Read its state later with \
-            only request_id, until state done or a refusal. A later call has two forms. With only request_id, it \
-            reads the state of that save and changes nothing. With the same fields, the same from and the same \
-            request_id, it goes on with that save, which is never made twice. With state done, the answer has \
-            reference (the secret's reference in the list), title and kind. No answer has the value, its length or a \
-            fingerprint of it.
-            """,
-        // No `required` list: a read of a save's state sends only `request_id`.
-        inputSchema: .object([
-            "type": .string("object"),
-            "properties": .object([
-                "kind": .object(["type": .string("string"), "enum": .array([.string("login"), .string("api_key")])]),
-                "env": .object(["type": .string("string")]),
-                "url": .object(["type": .string("string")]),
-                "username": .object(["type": .string("string")]),
-                "from": .object(["type": .string("string"), "enum": .array([.string("file"), .string("stdin"),
-                                                                                .string("clipboard")])]),
-                "path": .object(["type": .string("string")]),
-                "request_id": .object(["type": .string("string")]),
-            ]),
-            "additionalProperties": .bool(false),
-        ]),
-        annotations: .object(["readOnlyHint": .bool(false)]), kind: .swift, route: "", fields: [], what: name,
-        revisionPage: nil, requestIDFromArguments: false, feature: nil)
+    public static let tool = OwnerTable.programTool(name)
 
     // ------------------------------------------------------------ the fixed sentences
 

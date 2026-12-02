@@ -191,6 +191,35 @@ public struct VaultTries: Equatable, Sendable {
     }
 }
 
+/// **The failed tries of the vault's steps that a reading still owes a step** (R22). A try of a step that the plan of
+/// a reading no longer takes ends there, so its old time sets no retry of the vault's job (`OwnerSigningTriggers`) and
+/// names no stop on a server's page: root's own timer brought the vault's program up to date, another device trusted a
+/// server, or the server went.
+public struct VaultOwedTries: Equatable, Sendable {
+    public var install: VaultTries?
+    public var recovery: VaultTries?
+    public var update: VaultTries?
+    public var servers: [String: VaultTries]
+
+    public init(install: VaultTries? = nil, recovery: VaultTries? = nil, update: VaultTries? = nil,
+                servers: [String: VaultTries] = [:]) {
+        self.install = install; self.recovery = recovery; self.update = update; self.servers = servers
+    }
+
+    /// These tries after `reading`: the install's end once the hub reads a vault, the recovery key's once the vault has
+    /// one, the update's once the vault runs the release's program, and a server's once the hub lists it no more.
+    public func owed(after reading: VaultReading) -> VaultOwedTries {
+        let listed = Set(reading.machines.map(\.machine))
+        return VaultOwedTries(install: reading.central == nil ? install : nil,
+                              recovery: reading.central?.recovery == nil ? recovery : nil,
+                              update: reading.programBehind ? update : nil,
+                              servers: servers.filter { listed.contains($0.key) })
+    }
+
+    /// Each of them, for the retry of the vault's job (`OwnerSigningTriggers.retry(after:now:)`).
+    public var all: [VaultTries?] { [install, recovery, update] + servers.values.map(Optional.some) }
+}
+
 /// What this Mac knows itself, beside the hub's reading.
 public struct VaultFacts: Equatable, Sendable {
     /// This Mac holds an owner key for the reading's fleet.

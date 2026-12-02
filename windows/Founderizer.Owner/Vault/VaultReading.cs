@@ -245,17 +245,23 @@ public static class CentralVaultPin
 /// writes a new file with its one pin in the damaged one's place.</summary>
 public sealed class CentralVaultPinsFile(string path) : ICentralVaultPins
 {
-    private readonly object gate = new();
+    /// <summary>**One lock for each file in this process** (by its whole path, with no regard to case, as Windows reads a
+    /// path): the first run's records (<c>SetupRecords.Pins</c>, Start again) and the vault's round each hold an object of
+    /// this file, and a round that ran during Start again with a lock of its own put a pin back that Start again took away.
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> Gates = new(StringComparer.OrdinalIgnoreCase);
+
+    private object Gate => Gates.GetOrAdd(System.IO.Path.GetFullPath(path), _ => new object());
 
     public string? Recipient(Uri hub, string fleet)
     {
-        lock (gate) return Read().GetValueOrDefault(Name(hub, fleet));
+        lock (Gate) return Read().GetValueOrDefault(Name(hub, fleet));
     }
 
     public string? Pin(string recipient, Uri hub, string fleet, bool setUp)
     {
         if (AgeSeal.PublicKeyOf(recipient) is null || !VaultIds.IsFleet(fleet)) throw new ArgumentException("not a vault key or a fleet");
-        lock (gate)
+        lock (Gate)
         {
             Dictionary<string, string> all;
             try
@@ -274,6 +280,21 @@ public sealed class CentralVaultPinsFile(string path) : ICentralVaultPins
             all[Name(hub, fleet)] = recipient;
             KeptFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(all, VaultJson.Default.DictionaryStringString));
             return null;
+        }
+    }
+
+    /// <summary>**Takes away each pin of one hub's address**, of each fleet (Start again with the hub's server deleted;
+    /// the Mac's <c>centralVaultPins</c>). A file that does not read throws, as at each read, and keeps what it holds.</summary>
+    public void Forget(Uri hub)
+    {
+        lock (Gate)
+        {
+            var all = Read();
+            var prefix = $"{hub.AbsoluteUri}|";
+            var gone = all.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList();
+            if (gone.Count == 0) return;
+            foreach (var name in gone) all.Remove(name);
+            KeptFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(all, VaultJson.Default.DictionaryStringString));
         }
     }
 

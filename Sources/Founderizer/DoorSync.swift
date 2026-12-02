@@ -3,33 +3,27 @@ import Foundation
 import Observation
 import os
 
-/// **The door's access file, kept by this Mac by itself** (owner feature `server_access`, DevOps plan C5 and D8).
+/// **The door's access file, kept by this Mac by itself** (owner feature `server_access`, DevOps plan C5 and D8; the
+/// owner, 2 November 2026: "Yes, by business"; 6 November 2026: "Door, through the app").
 ///
-/// The owner, 2 November 2026: "Yes, by business". Each business's DevOps agent holds every server of its business at
-/// Fix, and nothing about it is on a page. The store's poll ticks this model, and about every five minutes it reads this
-/// Mac's own Tailscale: the door is the one device with the door's tag, a server's business is its business tag, and a
-/// business's DevOps agent is the one agent alone on the box with that business's operator tag (`DoorAccess`). When
-/// those devices or their tags changed, or an hour went by, it reads the door's file over this Mac's own SSH, each
-/// server's own parts and each operator box's agents, writes the file again through the door's root command when it
-/// differs, and records each holding with the hub (`POST /ui/servers/grant`). Who operates never comes from the hub: the
-/// tags are the owner's policy, and the Operator is the one agent's OS user on its box, so a hub bug names no Operator.
+/// A round reads this Mac's own Tailscale, the door's file over this Mac's own SSH, each server's own parts and each
+/// operator box's agents, writes the file again through the door's root command when it differs, and records each
+/// holding with the hub (`POST /ui/servers/grant`): each agent's GitHub grants, its servers, and the credentials that
+/// key cards asked for the door. It runs on an event of `OwnerSigningCoordinator`: a new `door_grant_waits` (a session's
+/// start waits for that round, hub.py `door_round_wait`), a new mark of the door's policy or of the servers, a rename
+/// or a new agent, the app's start, a Connect, a retry after a round that failed, and the hourly pass; and after an
+/// install of a server. Never on the window's poll. Between two rounds the door itself limits its file each minute by
+/// the hub's policy and the tailnet's tags (`door.peer_access`). What a round could not do goes to the log.
 ///
-/// The owner, 6 November 2026 (DevOps D24): "Door, through the app". With owner feature `door_setup` the round also
-/// keeps the rest of the door with no step of his (plan 13): it writes the door's entry in the fleet's configuration
-/// when the hub has another address than this Mac's Tailscale (`POST /ui/door`), gives a door with no follow timer the
-/// hub's release once, and writes the credentials that key cards asked for the door with the agents that use them
-/// (`GET /ui/door`). An Operator's entry then takes the hub's name for the agent that its box shows (`HubDoor.name`).
-///
-/// What it could not do goes to the log and waits for the next round; no page shows it.
+/// **An isolated build never reaches the door** (`AppFolders.build`, R22): a debug or an ad hoc build reads a test
+/// hub on loopback, and this Mac's own Tailscale and SSH reach the live fleet's door, whose file a round would write
+/// from the test hub's view. So it finds no door and runs no round; `--connect-live-fleet` makes such a build live.
 @MainActor @Observable
 final class DoorSyncModel {
     private let hub: URL
     private(set) var working = false
     /// What the last round could not do, one line each, for the log.
     private(set) var problems: [String] = []
-    private var lastRead: Date?
-    /// The hub's `door_grant_waits` that the last round started with (`DoorAccess.roundDue`).
-    private var grantActed: Double?
     /// The last round with no problem; `whole`: its plan held every agent's GitHub grants (`Plan.leftOut`, API 1.234).
     private var lastRound: (key: String, at: Date, whole: Bool)?
     /// The door said that it has its follow timer: it takes each release by itself, and this asks no more.
@@ -56,27 +50,43 @@ final class DoorSyncModel {
 
     init(hub: URL) { self.hub = hub }
 
-    /// Called from the store's poll on every page: Tailscale about every five minutes, the rest only on a change.
-    func tick(store: FleetStore, now: Date = Date()) {
-        guard !working, store.hub == hub, store.isFresh, store.state?.db != nil,
-              store.state?.ui_features?.contains(ServerGrantCommand.feature) == true else { return }
-        // About every five minutes, and once at once for each new grant that the door may not hold yet (roundDue)
-        let waits = store.state?.door_grant_waits
-        guard DoorAccess.roundDue(lastRead: lastRead, now: now, grantWaits: waits, acted: grantActed) else { return }
-        lastRead = now
-        if waits != nil { grantActed = waits }      // this round reads that grant: no second early round for it
-        working = true
-        Task {
-            let before = held
-            await round(store, now: now)
-            // a round that changed what the door's file holds says so at once, with one more read of the hub's view: a
-            // restart that waits for a new grant then starts at the end of this round, not at the next one's read. A
-            // read that fails changes nothing: the next round's read says it.
-            if let held, held != before, let database = store.state?.db {
-                _ = try? await DoorSetupClient().view(hub: hub, database: database, held: held)
-            }
-            working = false
+    static func forActions(in store: FleetStore) -> DoorSyncModel {
+        store.pageModel("door.setup") { DoorSyncModel(hub: store.hub) }
+    }
+
+    /// One round with the owner's SSH trust and signing key, after a round that runs now. Returns whether it ran with
+    /// no problem, or nil when it did not run: an isolated build, another hub, a reading that is not fresh, or a hub with
+    /// no door.
+    @discardableResult
+    func provision(store: FleetStore) async -> Bool? {
+        guard !AppFolders.build.isolated else { return nil }
+        while working {
+            guard !Task.isCancelled, store.hub == hub else { return nil }
+            do { try await Task.sleep(for: .milliseconds(200)) } catch { return nil }
         }
+        guard store.hub == hub, store.isFresh, let database = store.state?.db,
+              store.state?.ui_features?.contains(ServerGrantCommand.feature) == true else { return nil }
+        working = true
+        defer { working = false }
+        let before = held
+        await round(store, now: Date())
+        // A round that changed what the door's file holds says so at once, with one more read of the hub's view: a
+        // restart that waits for a new grant then starts at the end of this round.
+        if let held, held != before, store.hub == hub, store.state?.db == database {
+            _ = try? await DoorSetupClient().view(hub: hub, database: database, held: held)
+        }
+        return problems.isEmpty
+    }
+
+    /// Check the Door's SSH-authenticated recipient before an owner action gives it a new credential.
+    func prepareGrant(store: FleetStore, database: String) async {
+        guard store.hub == hub, store.state?.db == database,
+              store.state?.ui_features?.contains(DoorSetupClient.feature) == true,
+              let door = await Self.door(), let address = door.address,
+              let view = try? await DoorSetupClient().view(hub: hub, database: database) else { return }
+        var problems: [String] = []
+        await pinDoor(store, view: view, door: door, doorAddress: address, database: database, said: &problems)
+        for problem in problems { Self.log.notice("\(problem, privacy: .public)") }
     }
 
     /// One round: read, decide, write, record. Each failure is one line in `problems`, and the round stops there.
@@ -183,6 +193,23 @@ final class DoorSyncModel {
             }
         }
         facts.tokensOnly = tokensOnly
+        // R06: the central vault's signing key goes into the door's file only once the door's code takes that field.
+        // Asked in each round that would write the key, of the code that runs now: an answer kept from an earlier
+        // round could be of another release of the door's code, which a reinstall or a restore put back
+        if setup, let signKey = hubDoor?.central_sign_public, DoorAccess.signingKey(signKey),
+           !DoorAccess.signingKey(current["central_sign_public"]) {
+            if let probe = await ssh(door, address: doorAddress, DoorAccess.centralSignProbe) {
+                facts.centralSign = probe.output.contains("sign=yes")
+            } else {        // a problem, so the next round runs in full and asks again
+                said.append("The door did not say whether it takes the central vault's signing key: SSH did not "
+                            + "answer.")
+            }
+        } else if let signKey = hubDoor?.central_sign_public, DoorAccess.signingKey(signKey),
+                  DoorAccess.signingKey(current["central_sign_public"]),
+                  !DoorAccess.sameSigningKey(current["central_sign_public"], signKey) {
+            // the door keeps the key that it pinned first: the log only, no page (VAULT.md, the door's signing pin)
+            Self.log.notice("The door holds another signing key of the central vault than the hub's: it opens no new sealed copy until root replaces its pin.")
+        }
         // plan 13, items 3 and 4: the hub seals a key for the door only to the key pinned under door, so the door's own
         // is pinned first (6 November 2026: none was, and no key of the door's ever reached it)
         if setup, let view = hubDoor {
@@ -453,8 +480,9 @@ final class DoorSyncModel {
         }
         guard view.needsPin(of: recipient) else { return }
         do {
-            guard let fleet = try await VaultClient().reading(hub: hub, database: database)?.fleetID,
-                  let key = OwnerKeychain.key(fleet: fleet) else {
+            guard let reading = try await VaultClient().reading(hub: hub, database: database), let fleet = reading.fleetID,
+                  reading.trusted(pin: CentralVaultPins.recipient(hub: hub, fleet: fleet)) != nil,
+                  store.hub == hub, store.state?.db == database, let key = OwnerKeychain.key(fleet: fleet) else {
                 throw DoorKeys.Stop("Founderizer has no current status of the central vault, or no owner key for this fleet.")
             }
             let statement = OwnerStatement.pin(fleet: fleet, machine: DoorAccess.holder, recipient: recipient)
@@ -495,21 +523,19 @@ final class DoorSyncModel {
         }
         guard case .link(let login, let appID) = step else {
             guard case .move(let app) = step else { return nil }
-            guard let host = hub.host, app.path.range(of: "^/[A-Za-z0-9._/-]{1,200}$", options: .regularExpression) != nil else {
+            guard let host = hub.host, let readProgram = DoorAccess.gitHubAppProgram(path: app.path) else {
                 return nil
             }
             let listed = devices.first { $0.address == host }
             let device = listed ?? DoorAccess.Device(name: "hub", address: host, tags: [])
-            guard let read = await ssh(device, address: host, "cat -- '\(app.path)'", byName: listed != nil) else {
+            guard let read = await ssh(device, address: host, readProgram, byName: listed != nil) else {
                 said.append("The hub's GitHub App key could not be read over SSH.")
                 return nil
             }
-            let parts = read.output.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "app_id=\(app.app_id)" else {
+            guard let pem = DoorAccess.gitHubAppKey(output: read.output, appID: app.app_id) else {
                 said.append("The hub's GitHub App file is not the one that the hub names.")
                 return nil
             }
-            let pem = String(parts[1])
             do {
                 let found = try await GitHubAppKey.app(appID: app.app_id, pem: pem)
                 let owners = try await GitHubAppKey.installations(appID: app.app_id, pem: pem)
@@ -628,9 +654,9 @@ final class DoorSyncModel {
         return DoorAccess.door(in: devices)
     }
 
-    /// This Mac's own Tailscale: every device, or nil when it does not answer.
+    /// This Mac's own Tailscale: every device, or nil when it does not answer, and in an isolated build.
     private static func tailnet() async -> [DoorAccess.Device]? {
-        guard let status = await MacNetwork.status() else { return nil }
+        guard !AppFolders.build.isolated, let status = await MacNetwork.status() else { return nil }
         let devices = DoorAccess.devices(status: status)
         return devices.isEmpty ? nil : devices
     }

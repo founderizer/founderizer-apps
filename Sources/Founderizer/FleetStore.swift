@@ -256,8 +256,7 @@ final class FleetStore {
         installModels[claimed] = model
     }
 
-    /// The central vault of this hub (owner feature `central_vault`), one for each hub address. The poll ticks it on
-    /// every page, because the app keeps the vault in order by itself and its install takes minutes.
+    /// The vault reading and any setup or repair that the owner started for this hub.
     @ObservationIgnored private var vaultModels: [URL: CentralVaultModel] = [:]
     func vaultModel() -> CentralVaultModel {
         if let model = vaultModels[hub] { return model }
@@ -289,15 +288,6 @@ final class FleetStore {
         return model
     }
 
-    /// The owner's access key on this hub's servers, put there by itself: one model for each hub address.
-    @ObservationIgnored private var accessModels: [URL: OwnerAccessModel] = [:]
-    func accessModel() -> OwnerAccessModel {
-        if let model = accessModels[hub] { return model }
-        let model = OwnerAccessModel(hub: hub)
-        accessModels[hub] = model
-        return model
-    }
-
     /// This Mac's key for this hub, registered by itself (`OwnerMacKey`): one model for each hub address.
     @ObservationIgnored private var keyModels: [URL: OwnerKeyModel] = [:]
     func keyModel() -> OwnerKeyModel {
@@ -307,33 +297,10 @@ final class FleetStore {
         return model
     }
 
-    /// The join's hardening of this hub's Linux servers, put right by itself: one model for each hub address.
-    @ObservationIgnored private var hardeningModels: [URL: ServerHardeningModel] = [:]
-    func hardeningModel() -> ServerHardeningModel {
-        if let model = hardeningModels[hub] { return model }
-        let model = ServerHardeningModel(hub: hub)
-        hardeningModels[hub] = model
-        return model
-    }
-
-    /// The servers that this Mac made, to the hub as records that its owner key signed (F17's SP1): one for each hub
-    /// address.
-    @ObservationIgnored private var madeModels: [URL: ServerMadeModel] = [:]
-    func madeModel() -> ServerMadeModel {
-        if let model = madeModels[hub] { return model }
-        let model = ServerMadeModel(hub: hub)
-        madeModels[hub] = model
-        return model
-    }
-
-    /// The door's access file of this hub (owner feature `server_access`), kept by itself: one for each hub address.
-    @ObservationIgnored private var doorModels: [URL: DoorSyncModel] = [:]
-    func doorModel() -> DoorSyncModel {
-        if let model = doorModels[hub] { return model }
-        let model = DoorSyncModel(hub: hub)
-        doorModels[hub] = model
-        return model
-    }
+    /// Signs provisioning receipts with the device key when the owner connects or creates a server.
+    let serverStatements = ServerMadeSubmissions()
+    /// This Mac's work with the owner key, by itself on events and never on the poll (`OwnerSigningCoordinator`).
+    let ownerSigning = OwnerSigningCoordinator()
 
     /// The Settings of each agent of this hub generation, with their saves. A save goes on, and its mark stays, while
     /// another page shows.
@@ -361,18 +328,26 @@ final class FleetStore {
         // Each agent's role, for every line of the app that names an agent (`AgentNames`): its name, and its role
         // beside it where the agent is an entry of its own (the owner's answers of 22 November 2026).
         didSet {
+            if oldValue?.db != state?.db { copies.show(hub: hub, database: state?.db) }
             AgentNames.shared.read((state?.agents ?? []).map { ($0.name, $0.title) })
             askedByMeCache = nil
             askCache = nil; subtaskWaitsCache = nil; waitingCache = [:]; workCards = [:]
-            openTasksByAgent = Dictionary(grouping: (state?.tasks ?? []).lazy.filter { !$0.isTerminal }, by: \.owner)
-            newestReplies = (state?.reports ?? []).reduce(into: [:]) { newest, reply in
-                let agent = reply.chatAgent
-                newest[agent] = max(newest[agent] ?? reply.id, reply.id)
+            openTasksByAgent = Dictionary(grouping: (state?.windowTasks ?? []).lazy.filter { !$0.isTerminal }, by: \.owner)
+            if let state, let cache = clientStateDB,
+               let latest = try? cache.latestReports(agents: state.agents.map(\.name)) {
+                newestReplies = latest
+            } else {
+                newestReplies = (state?.reports ?? []).reduce(into: [:]) { newest, reply in
+                    let agent = reply.chatAgent
+                    newest[agent] = max(newest[agent] ?? reply.id, reply.id)
+                }
             }
             closeAnsweredTakeOvers()        // owner feature need_takeover: the way in closes at his answer
             forgetFilesOfAnotherFleet()     // a new hub or database numbers its files from 1 again
             dropUnsendableGuidanceFiles()   // a task's box that can send no more keeps no file
-            JobColumns.shared.note(state)   // each job card's time in its column, at every reading (ColumnTimes)
+            if let state, let cache = clientStateDB {
+                JobColumns.shared.note((try? cache.boardReading(state).state) ?? state)
+            } else { JobColumns.shared.note(state) }
             blocksDrawn = blocksTaken       // the blocks that this state was joined with (`showOlder`)
             // **The card over the window shows only what this reading lists** (`DetailCard.kept`): a task or a job that
             // the hub lists no more, another hub or generation, or a moment with no reading closes it, and nothing opens
@@ -413,7 +388,7 @@ final class FleetStore {
         // The view that asks reads `state`, so a new reading draws it again.
         guard let state else { return [] }
         if let askCache { return askCache }
-        let read = state.asks
+        let read = ((try? clientStateDB?.boardReading(state).state) ?? state).asks
         askCache = read
         return read
     }
@@ -429,6 +404,12 @@ final class FleetStore {
         if answeredCache.reading != readingCount { answeredCache = (readingCount, nil, [:]) }
         let key = AnsweredKey(need)
         if let kept = answeredCache.byNeed[key] { return kept }
+        if let db = clientStateDB {
+            func task(_ id: Int) -> FleetTask? { try? db.task(id) }
+            let answer = (need.answeredMark(in: state, names: nameBook, found: task), need.task.flatMap(task))
+            answeredCache.byNeed[key] = answer
+            return answer
+        }
         let tasks = answeredCache.tasks ?? Dictionary(state.tasks.map { ($0.id, $0) }) { first, _ in first }
         answeredCache.tasks = tasks
         let task = need.task.flatMap { tasks[$0] }
@@ -457,7 +438,7 @@ final class FleetStore {
     var askedByMe: AskedByMe? {
         guard let state else { return nil }
         if let kept = askedByMeCache { return kept }
-        let list = state.askedByMe
+        let list = ((try? clientStateDB?.boardReading(state).state) ?? state).askedByMe
         askedByMeCache = .some(list)
         return list
     }
@@ -470,7 +451,7 @@ final class FleetStore {
         // The view that asks reads `state`, so a new reading draws it again.
         guard let state else { return [:] }
         if let subtaskWaitsCache { return subtaskWaitsCache }
-        let read = state.subtaskWaits
+        let read = ((try? clientStateDB?.boardReading(state).state) ?? state).subtaskWaits
         subtaskWaitsCache = read
         workedOut.subtaskWaits += 1
         return read
@@ -1033,6 +1014,35 @@ final class FleetStore {
     /// (`stageKey(ask:)`): its own, never the agent's chat draft, so a message from the card and the chat's words stay
     /// apart; the hub's receipt empties it (`finish`), and a refused login text empties them all, as a card's feedback.
     var askDrafts: [String: String] = [:]
+    /// **Compact quoted reply chips staged in each composer**, keyed by its composer key (`stageKey(agent:)`,
+    /// `stageKey(task:database:)`, `stageKey(about:database:)`, `stageKey(ask:)`): the owner's approval of 2 December
+    /// 2026 (`chat-quote-reply-2026-12-02`). Sent as Markdown blockquotes with the composer's message, cleared on
+    /// dispatch (`takeWords`) and restored if the hub refuses (`giveBackWords`).
+    var stagedQuotes: [String: [ChatQuote]] = [:]
+    /// Set to a composer's key when the owner adds a quote with an empty inline reply, so that composer focuses at once.
+    var quoteFocusComposer: String?
+
+    func quotes(for composer: String) -> [ChatQuote] { stagedQuotes[composer] ?? [] }
+
+    func addQuote(_ quote: ChatQuote, to composer: String) {
+        var list = stagedQuotes[composer] ?? []
+        list.append(quote)
+        stagedQuotes[composer] = list
+    }
+
+    func updateQuote(_ id: UUID, reply: String, in composer: String) {
+        guard var list = stagedQuotes[composer], let index = list.firstIndex(where: { $0.id == id }) else { return }
+        list[index].reply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        stagedQuotes[composer] = list
+    }
+
+    func removeQuote(_ id: UUID, in composer: String) {
+        guard var list = stagedQuotes[composer] else { return }
+        list.removeAll { $0.id == id }
+        stagedQuotes[composer] = list.isEmpty ? nil : list
+    }
+
+    func clearQuotes(for composer: String) { stagedQuotes[composer] = nil }
     /// **The badge of what his message is about, in the agent's chat** (`HubState.badge(about:jobs:)`, `AboutBadgeView`).
     /// A badge reads the jobs of the board of every agent (a job's name and mark, and whether later work took a task
     /// over), which are worked out once for each reading, and only when a message names a task or a job that the reading
@@ -1434,6 +1444,8 @@ final class FleetStore {
     /// before, which it sweeps at that row's hour all the same. **nil when the hub or its database changed while a file
     /// went up again, or a file of the composer went meanwhile** (the readers of 26 November 2026): the caller then
     /// sends nothing, and reads his words after this, so the words of an old item 7 never answer the new item 7.
+    ///
+    /// **Not the files that a request of the Outbox carries** (`filesOnTheirWay`): they are on their way with it.
     func freshFiles(for composer: String) async -> [Int]? {
         guard let state else { return nil }
         let generation = filesGeneration, files = Set(stagedFiles(for: composer).map(\.requestID))
@@ -1441,7 +1453,8 @@ final class FleetStore {
             generation == filesGeneration && files.isSubset(of: Set(stagedFiles(for: composer).map(\.requestID)))
         }
         let now = state.time
-        for file in stagedFiles(for: composer) where file.isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor {
+        for file in stagedFiles(for: composer) where file.isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor
+            && !filesOnTheirWay(in: composer).contains(file.attachmentID ?? -1) {
             change(file, in: composer) { $0.attachmentID = nil; $0.hubCreated = nil; $0.uploadID = UUID() }
             if let again = stagedFiles(for: composer).first(where: { $0.requestID == file.requestID }) {
                 await upload(again, for: composer)
@@ -1449,7 +1462,15 @@ final class FleetStore {
             guard unchanged() else { return nil }
         }
         guard unchanged(), !filesAreWaiting(for: composer) else { return nil }
-        return readyFiles(for: composer)
+        let away = filesOnTheirWay(in: composer)
+        return readyFiles(for: composer).filter { !away.contains($0) }
+    }
+
+    /// **The files of a composer that a request of the Outbox carries** (R23): they are on their way with it, so a later
+    /// message of the same box never carries them a second time, and they leave the box with that request's receipt
+    /// (`finish`). Their chips say so.
+    func filesOnTheirWay(in composer: String) -> Set<Int> {
+        Set(outboxQueue.allRequests.filter { Self.stageKey(of: $0) == composer }.flatMap { $0.attachments + $0.givenFiles })
     }
 
     /// **A task's box that can send no more keeps no file**: its task ended or is now a person's, or it belongs to
@@ -1625,15 +1646,21 @@ final class FleetStore {
     /// not known, and the one before it is not his last.
     func newestMessage(to agent: String) -> OwnerMessage? {
         guard let state else { return nil }
-        if let taken = lastReceipt, taken.replaces_request_id == nil, (taken.recipient ?? "manager") == agent,
+        let taken = sendReceiptsByScope[.chat(agent)] ?? lastReceipt
+        if let taken, taken.replaces_request_id == nil, (taken.recipient ?? "manager") == agent,
            !state.messages.contains(where: { $0.request_id.caseInsensitiveCompare(taken.request_id) == .orderedSame }) {
             return nil
         }
         return state.messages.filter { $0.kind == "message" && $0.chatRecipient == agent }.max { $0.created < $1.created }
     }
 
+    func chatScope(for agent: String) -> OutboxScope {
+        .chat(supportsDirectChat ? agent : "manager")
+    }
+
     func canEdit(_ message: OwnerMessage) -> Bool {
-        supportsCorrections && message.kind == "message" && message.client == installation && canWrite && canChat(with: message.chatRecipient)
+        supportsCorrections && message.kind == "message" && message.client == installation &&
+            canWrite(in: chatScope(for: message.chatRecipient)) && canChat(with: message.chatRecipient)
     }
     /// Owner feature `edit_in_place`: the arrow changes this message where it stands, instead of sending a
     /// correction under it. The button is on for both, because the hub takes both.
@@ -1660,10 +1687,12 @@ final class FleetStore {
     /// go leaves the box and its words as they are. Until 22 November 2026 a send refused by its own checks emptied the
     /// box, and nothing went.
     func sendEdit(_ words: String? = nil) async {
-        guard editingMessage != nil else { return }
-        let edit = editID, words = words ?? editText
-        guard await writable(), editID == edit, let message = editingMessage, editText == words, canEdit(message)
+        guard let initial = editingMessage else { return }
+        let edit = editID, words = words ?? editText, scope = chatScope(for: initial.chatRecipient)
+        guard await writable(in: scope), editID == edit, let message = editingMessage, editText == words, canEdit(message)
         else { return }
+        // a correction of this message that waits in its lane already is this press's: a second press sends none
+        guard !outboxQueue.requests(in: scope).contains(where: { $0.replacesRequestID == message.id }) else { return }
         // a correction is about what its message is about (`HubState.correctionAbout`), and goes also where it is not
         await sendText(words, recipient: message.chatRecipient, replaces: message.id,
                        about: state?.correctionAbout(of: message))
@@ -1673,17 +1702,25 @@ final class FleetStore {
         return "manager"
     }
     var addressText: String
-    private(set) var hub: URL
-    private(set) var pending: PendingRequest?
+    private(set) var hub: URL {
+        didSet { if oldValue != hub { copies.show(hub: hub, database: state?.db) } }
+    }
+    private(set) var outboxQueue = OutboxQueue()
+    var pending: PendingRequest? { outboxQueue.pending }
+    func pending(in scope: OutboxScope) -> PendingRequest? { outboxQueue.head(in: scope) }
+    func isSending(in scope: OutboxScope) -> Bool { outboxQueue.isSending(in: scope) }
     private(set) var refreshing = false
-    /// A request of this Mac is on its way to the hub.
+    /// At least one scope of this Mac is actively transmitting to the hub (`OutboxQueue.sendingScopes`).
     ///
-    /// **It is set where `pending` is set, and not only inside `transmit`.** Those two lines have an `await`
-    /// between them, so a frame can be drawn in the gap — and in that frame there is a saved request that nothing
-    /// is sending, which is what the screen draws a recovery panel for. The owner saw that panel blink over his
-    /// text box on every message he sent (20 October 2026). Setting both together closes the gap: no frame can
-    /// ever see one without the other.
-    private(set) var sending = false
+    /// **A lane's claim is taken in the same turn as its request enters `outboxQueue`, before any `await`**
+    /// (`submit`). No frame can ever observe a newly queued head without its scope marked as sending, keeping
+    /// `PendingBar` from blinking during a send.
+    var sending: Bool { outboxQueue.sending }
+    /// Every request of the Outbox, in the order of its lanes.
+    var outboxRequests: [PendingRequest] { outboxQueue.allRequests }
+    /// **The request that the window's request line stands for** (`PendingBar`): the oldest head of a lane that no send
+    /// holds, refused or with no receipt, whatever another lane sends meanwhile; nil while every request is on its way.
+    var stalledRequest: PendingRequest? { outboxQueue.stalledRequests.first }
     private(set) var connectionError: String?
     /// The reads of `/ui/state` that failed in a row; the connection error waits for enough of them (`HubReach.tells`).
     @ObservationIgnored private var failedReads = 0
@@ -1864,7 +1901,32 @@ final class FleetStore {
     private(set) var lastSuccess: Date?
     private(set) var clock = Date()
     var lastReceipt: SendReceipt?
-    private(set) var lastControlReceipt: ControlReceipt?
+    @ObservationIgnored private var sendReceiptsByScope: [OutboxScope: SendReceipt] = [:]
+    /// The receipt of the last message or answer of one lane: another lane's later receipt never takes its place. (It
+    /// reads `lastReceipt`, which every receipt sets, so a view that asks draws again with each one.)
+    func lastReceipt(in scope: OutboxScope) -> SendReceipt? { lastReceipt.flatMap { _ in sendReceiptsByScope[scope] } }
+    /// **What came of a request whose caller waits for it** (R23), by the request's first number (`awaited`): the hub's
+    /// own receipt or a read that holds it confirmed it (`confirmedIDs`), with the receipt of a command (`controlReceipts`,
+    /// by the number that went, also after a 409's new one, `rebasedIDs`). Its caller takes them once, and they go
+    /// (`outcome(of:)`): no receipt of a command waits here for another caller, and a code that a receipt carries stays
+    /// in memory only until its caller has it. A request that leaves without them (refused, dropped behind a refusal of
+    /// login text, gone with its hub) was not sent.
+    @ObservationIgnored private var awaited: Set<UUID> = []
+    @ObservationIgnored private var confirmedIDs: Set<UUID> = []
+    @ObservationIgnored private var controlReceipts: [UUID: ControlReceipt] = [:]
+    @ObservationIgnored private var rebasedIDs: [UUID: UUID] = [:]
+    @ObservationIgnored private var scopeWaiters: [OutboxScope: [UUID: CheckedContinuation<Void, Never>]] = [:]
+    /// The writers that wait for their turn in a lane (`writable(in:)`), in the order in which they came.
+    @ObservationIgnored private var admission: [OutboxScope: [UUID]] = [:]
+    /// **The words that a request took out of its box when it was saved** (`takeWords`), by its number: they go back
+    /// to the box when the hub refuses the request and the box is still empty (`giveBackWords`).
+    @ObservationIgnored private var takenWords: [UUID: TakenWords] = [:]
+    private enum TakenWords {
+        case chat(String, String, [ChatQuote])
+        case ask(String, String, [ChatQuote])
+        case about(String, String, [ChatQuote])
+        case guidance(String, String, [ChatQuote])
+    }
     var draft: String {
         didSet { AppDefaults.store.set(draft, forKey: "managerDraft") }
     }
@@ -1956,6 +2018,58 @@ final class FleetStore {
         if state != nil { resumeStaged() }
     }
     private let client = HubClient()
+    @ObservationIgnored private var cursorCache: (hub: URL, store: ClientStateDB)?
+    /// The stream's frames that the next read applies, oldest first (`takeFrame`): every one, in its order.
+    @ObservationIgnored private var streamFrames: [Data] = []
+    /// More frames than this wait only while reads fail: they go, and the next read takes the changes from the cache's
+    /// cursor, which is the same.
+    private static let framesHeld = 256
+    private var indexedHeads: [String: String] = [:]
+    var clientStateDB: ClientStateDB? {
+        guard let state, let window = lastWindow, window.db == state.db, window.seq == state.seq else { return nil }
+        return indexedCache(for: window)
+    }
+
+    private func indexedCache(for window: HubState) -> ClientStateDB? {
+        guard let cache = cursorCache, cache.hub == hub, let seq = window.seq,
+              (try? cache.store.cursor()) == .init(db: window.db, seq: seq) else { return nil }
+        if let head = window.older_tasks, indexedHeads["tasks"] != head.mark { return nil }
+        if let heads = window.older_rows {
+            for list in OlderRowsList.allCases {
+                if let head = heads[list], indexedHeads[list.rawValue] != head.mark { return nil }
+            }
+        }
+        return cache.store
+    }
+
+    private func cache(at hub: URL) throws -> ClientStateDB {
+        if let cache = cursorCache, cache.hub == hub { return cache.store }
+        let cache = try ClientStateDB(file: ClientStateDB.file(for: hub, in: readingsFolder))
+        cursorCache = (hub, cache)
+        return cache
+    }
+
+    /// The cache of `address` for a read, or nil while one failed in the last ten minutes (`dropCache`).
+    private func readCache(at address: URL) -> ClientStateDB? {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !StateChanges.paused(failedAt: cacheFailedAt, now: now) else { return nil }
+        do { return try cache(at: address) } catch {
+            dropCache(address)
+            return nil
+        }
+    }
+
+    /// **A cache that cannot be read or written never stops the reading** (a full disk, a damaged page; the second
+    /// reader of R24, round 5): it goes with its folder, the read takes the plain state, and no cache opens for ten
+    /// minutes (`StateChanges.pause`), in which each pass would read the whole window up to three times and keep none
+    /// of it. The next one starts from an empty file, as the iPhone's does.
+    private func dropCache(_ address: URL) {
+        cursorCache = nil; streamFrames = []; indexedHeads = [:]
+        cacheFailedAt = ProcessInfo.processInfo.systemUptime
+        let folder = ClientStateDB.file(for: address, in: readingsFolder).deletingLastPathComponent()
+        try? FileManager.default.removeItem(at: folder)
+    }
+
     private let knowledge = KnowledgeClient()
     private let outbox: Outbox
     /// Where the bytes of a file that is not on the hub yet wait, beside the Outbox.
@@ -1978,7 +2092,8 @@ final class FleetStore {
     @ObservationIgnored private var watcher: Task<Void, Never>?
     @ObservationIgnored private var watched: Watched?
     @ObservationIgnored private var watches = 0
-    private struct Watched: Equatable { let hub: URL; let database: String; let id: Int }
+    /// stream: the watcher reads `/ui/stream` (feature `ui_state_stream`), else it waits on `/ui/wait`.
+    private struct Watched: Equatable { let hub: URL; let database: String; var stream = false; let id: Int }
     /// At most one wake of the watcher in two seconds; the one held for later, while it waits.
     @ObservationIgnored private var cap = WakeCap()
     @ObservationIgnored private var heldWake: Task<Void, Never>?
@@ -1994,10 +2109,12 @@ final class FleetStore {
     @ObservationIgnored private var lastWindow: HubState?
     /// The window from which the next read asks only the changes (owner API 1.370, `StateChanges.ask`), or nil.
     @ObservationIgnored private var stateWindow: StateChanges.Window?
-    /// The Mac's uptime at the last whole window (`StateChanges.wholeDue`), and at the last changes answer that did not
-    /// apply or decode (`StateChanges.paused`). Not private: a test moves them back in time.
+    /// The Mac's uptime at the last whole window (`StateChanges.wholeDue`), at the last changes answer that did not
+    /// apply or decode (`StateChanges.paused`), and at the last fault of the cursor's cache (`dropCache`). Not private:
+    /// a test moves them back in time.
     @ObservationIgnored var lastWholeRead: TimeInterval?
     @ObservationIgnored var changesFailedAt: TimeInterval?
+    @ObservationIgnored var cacheFailedAt: TimeInterval?
     /// The one read of the blocks that runs now, with its number: a read that `forgetOlder` ended takes no block
     /// and clears no handle of a later read. And when a block that a read took last came to the pages.
     @ObservationIgnored private var olderRead: Task<Void, Never>?
@@ -2128,7 +2245,18 @@ final class FleetStore {
     /// runs after a read of the state whose mark is not the one that the held blocks are current at: at the first
     /// read of a launch, when a task ended below the window, and when the window moved up a block.
     private func readOlder() {
-        guard olderRead == nil, let window = lastWindow, older.isBehind(window) else { return }
+        guard olderRead == nil, let window = lastWindow else { return }
+        if window.seq != nil, let cache = cursorCache, cache.hub == hub {
+            guard let head = window.older_tasks, indexedHeads["tasks"] != head.mark else { return }
+            olderReads += 1
+            let number = olderReads
+            olderRead = Task { [weak self] in
+                await self?.indexBlocks("tasks", hub: cache.hub, db: window.db, mark: head.mark, model: cache.store)
+                if self?.olderReads == number { self?.olderRead = nil }
+            }
+            return
+        }
+        guard older.isBehind(window) else { return }
         let hub = hub, database = window.db
         olderReads += 1
         let number = olderReads
@@ -2171,13 +2299,81 @@ final class FleetStore {
                     showOlder()
                 }
             }
-            older.finish(list)
+            if !older.finish(list).isEmpty { blocksTaken += 1 }
             tidyBlocks(keeping: Set(list.blocks.map(\.from)), hub: hub)
         } catch {
             // Nothing to say: the pages keep what they show, and the next read of the state asks again.
         }
         await readingsRest()
         if mine() { showOlder() }
+    }
+
+    /// Historical blocks of a cursor-enabled hub go straight to SQLite. Decode and verify at most
+    /// one block at a time. On upgrade try the matching block from the old JSON cache first.
+    private func indexBlocks(_ name: String, hub address: URL, db: String, mark: String, model: ClientStateDB) async {
+        let list = OlderRowsList(rawValue: name)
+        func mine() -> Bool {
+            !Task.isCancelled && address == hub && db == lastWindow?.db && cursorCache?.store === model &&
+                mark == (list.flatMap { lastWindow?.older_rows?[$0]?.mark } ?? lastWindow?.older_tasks?.mark)
+        }
+        guard mine() else { return }
+        do {
+            // the logins that masked the held snapshot: a block asked for under others is not stored (`putBlock`)
+            let mask = try model.mask()
+            let wanted: [(Int, String)]
+            if let list {
+                let index = try await client.olderRows(at: address, database: db, list: list)
+                guard index.mark == mark else { return }
+                wanted = index.blocks.map { ($0.from, $0.mark) }
+            } else {
+                let index = try await client.olderList(at: address, database: db)
+                guard index.mark == mark else { return }
+                wanted = index.blocks.map { ($0.from, $0.mark) }
+            }
+            let held = try model.blockMarks(list: name)
+            for (from, revision) in wanted.reversed() where held[from] != revision {
+                guard mine() else { return }
+                let file = list.map { rowBlockFile($0, from, hub: address) } ?? blockFile(from, hub: address)
+                var data: Data?
+                if let bytes = KeptFile.bytes(of: file, atMost: KeptFile.largestRecord) {
+                    if let list, let block = try? OlderRowsBlock.decode(bytes), block.db == db,
+                       block.from == from, block.kind == list, block.mark == revision { data = bytes }
+                    if list == nil, let block = try? OlderBlock.decode(bytes), block.db == db,
+                       block.from == from, block.mark == revision { data = bytes }
+                }
+                let verified: Data
+                if let data { verified = data }
+                else if let list { verified = try await client.olderRowsBlock(at: address, database: db, list: list, from: from).data }
+                else { verified = try await client.olderBlock(at: address, database: db, from: from).data }
+                guard mine() else { return }
+                try model.putBlock(verified, db: db, list: name, from: from, mark: revision, mask: mask)
+            }
+            guard mine() else { return }
+            try model.removeBlocks(db: db, list: name, blocks: Set(held.keys).subtracting(wanted.map { $0.0 }))
+            try model.indexed(db: db, list: name, mark: mark)
+            indexedHeads[name] = mark
+            if let window = lastWindow, let version = try readVersion(window) {
+                older = OlderTasks(); olderRows = OlderRows()
+                state = window.withHistory(version, previous: nil, changed: nil)
+                chatTimeline = ChatTimeline(database: model)
+                markRepliesSeen()
+                settleCache()
+            }
+        } catch {
+            if mine(), name == "reports" { rowsReadFailed = db }
+        } // The next state poll retries an incomplete block index.
+    }
+
+    /// The log of the cache, cut after a snapshot whose commit met a reading's read (`ClientStateDB.settle`), off the
+    /// main thread: no copy of a replaced row stays in it.
+    private func settleCache() {
+        guard let store = cursorCache?.store else { return }
+        Task.detached(priority: .utility) { store.settle() }
+    }
+
+    private func readVersion(_ window: HubState) throws -> ClientStateDB.Version? {
+        guard let seq = window.seq, let model = indexedCache(for: window) else { return nil }
+        return try model.version(.init(db: window.db, seq: seq))
     }
 
     /// The pages draw the newest window read with the blocks as they are now.
@@ -2192,6 +2388,11 @@ final class FleetStore {
     private func showOlder() {
         olderShown = .now
         guard let window = lastWindow, let shown = state, shown.db == window.db else { return }
+        if window.seq != nil, blocksDrawn == blocksTaken, indexedCache(for: window) != nil {
+            updateTimeline(shown, window: window)
+            markRepliesSeen()
+            return
+        }
         let fresh = joined(window, shown: shown)
         guard blocksTaken != blocksDrawn || !Self.sameRows(fresh, shown) else {
             markRepliesSeen()               // the reports' blocks may be the hub's own now
@@ -2200,9 +2401,17 @@ final class FleetStore {
         state = fresh
         // The chats draw from the timeline, and a new generation's marks of seen replies wait for every report
         // (`markRepliesSeen`): both follow the blocks as they come, and not only the next read of the state.
-        var timeline = chatTimeline
-        if timeline.update(messages: fresh.messages, reports: fresh.reports) { chatTimeline = timeline }
+        updateTimeline(fresh, window: window)
         markRepliesSeen()
+    }
+
+    private func updateTimeline(_ fresh: HubState, window: HubState) {
+        if let cache = indexedCache(for: window) {
+            chatTimeline = ChatTimeline(database: cache)
+        } else {
+            var timeline = chatTimeline
+            if timeline.update(messages: fresh.messages, reports: fresh.reports) { chatTimeline = timeline }
+        }
     }
 
     /// The same rows, by id and in their order, in each list that a join of the blocks makes (`showOlder`).
@@ -2227,6 +2436,7 @@ final class FleetStore {
     /// blocks that is on its way takes none. Its files stay for the next connect to it (`readState` reads them
     /// then), and `forgetFleet` removes them.
     private func forgetOlder() {
+        cursorCache = nil; streamFrames = []; indexedHeads = [:]; cacheFailedAt = nil
         olderRead?.cancel(); olderRead = nil
         olderReads += 1
         launchHistory?.cancel(); launchHistory = nil
@@ -2278,7 +2488,24 @@ final class FleetStore {
     /// as `readOlder` reads the tasks': one read at a time, for each list whose mark is not the one that its held
     /// blocks are current at, its list first, then each block whose mark differs, the newest first.
     private func readOlderRows() {
-        guard olderRowsRead == nil, let window = lastWindow, !olderRows.behind(window).isEmpty else { return }
+        guard olderRowsRead == nil, let window = lastWindow else { return }
+        if window.seq != nil, let cache = cursorCache, cache.hub == hub {
+            let missing = OlderRowsList.allCases.compactMap { list -> (String, String)? in
+                guard let head = window.older_rows?[list], indexedHeads[list.rawValue] != head.mark else { return nil }
+                return (list.rawValue, head.mark)
+            }
+            guard !missing.isEmpty else { return }
+            olderRowsReads += 1
+            let number = olderRowsReads
+            olderRowsRead = Task { [weak self] in
+                for (list, mark) in missing {
+                    await self?.indexBlocks(list, hub: cache.hub, db: window.db, mark: mark, model: cache.store)
+                }
+                if self?.olderRowsReads == number { self?.olderRowsRead = nil }
+            }
+            return
+        }
+        guard !olderRows.behind(window).isEmpty else { return }
         let hub = hub, database = window.db
         olderRowsReads += 1
         let number = olderRowsReads
@@ -2317,7 +2544,7 @@ final class FleetStore {
                         showOlder()
                     }
                 }
-                olderRows.finish(index)
+                if !olderRows.finish(index).isEmpty { blocksTaken += 1 }
                 tidyRowBlocks(list, keeping: Set(index.blocks.map(\.from)), hub: hub)
             } catch {
                 if mine() { rowsReadFailed = database }
@@ -2364,7 +2591,11 @@ final class FleetStore {
            (try? HubClient.address(asked)) == nil {
             fatalError("-hubAddress \(asked) is not a hub address. Founderizer stops here rather than read another hub.")
         }
-        let kept = AppDefaults.store.string(forKey: "hubAddress")
+        // AppFolders selects the live domain only for the installed app or --connect-live-fleet.
+        let kept = AppDefaults.store.string(forKey: "hubAddress").flatMap { address -> String? in
+            guard let url = try? HubClient.address(address), AppFolders.build.permitsHub(url) else { return nil }
+            return address
+        }
         let address = kept ?? HubClient.defaultAddress
         // The field of the hub's address is empty on a Mac that was never given one: the address of no hub is not a
         // thing to show or to correct (the onboarding test of 13 November 2026, Settings › System status).
@@ -2382,17 +2613,17 @@ final class FleetStore {
            let replies = seen["seen"] as? [String: Int] {
             seenContext = context; seenReplies = replies
         }
-        let support = AppFolders.support          // Application Support, or a test's folder (`AppFolders`)
-        outbox = Outbox(file: support.appendingPathComponent("Founderizer/pending.json"))
-        stagedDirectory = support.appendingPathComponent("Founderizer/staged")
-        readingsFolder = support.appendingPathComponent("Founderizer")
+        let folder = AppFolders.app
+        outbox = Outbox(file: folder.appendingPathComponent("pending.json"))
+        stagedDirectory = folder.appendingPathComponent("staged")
+        readingsFolder = folder
         hubAnsweredBefore = Self.answeredHubs.contains(hub.absoluteString)
         startedWithFleet = hubAnsweredBefore
         if let kept = AppDefaults.store.data(forKey: "stagedFiles"),
            let files = try? JSONDecoder().decode([String: [StagedFile]].self, from: kept) {
             staged = files
         }
-        do { pending = try outbox.load() }
+        do { outboxQueue = OutboxQueue(loaded: try outbox.loadAll()) }
         catch { storageFailed(String(l10n: "Cannot read the saved request. Sending is blocked."), cause: error) }
         notifications.openRequest = { [weak self] context, id in
             guard let self, let state = self.state,
@@ -2417,24 +2648,38 @@ final class FleetStore {
         // hub's first answer, as on a Mac that kept none.
         if let bytes = KeptFile.bytes(of: lastReadingFile, atMost: HubState.maximumBytes),
            let data = KeptWindow.restored(bytes), let kept = try? HubState.decode(data) {
-            let files = KeptHistory(window: kept, hub: hub, folder: readingsFolder, tasks: true, rows: true)
-            let first = KeptHistory.read(files.needed)
-            if kept.older_tasks?.isValid == true { older = OlderTasks(kept: first.tasks, db: kept.db) }
-            if kept.older_rows?.isValid == true { olderRows = OlderRows(kept: first.rows, db: kept.db) }
-            if !files.later.isEmpty {
-                let db = kept.db, hasTasks = older.db == kept.db, hasRows = olderRows.db == kept.db
-                launchHistory = Task.detached(priority: .utility) {
-                    let rest = KeptHistory.read(files.later, priority: .utility)
-                    return (hasTasks ? OlderTasks(kept: first.tasks + rest.tasks, db: db) : OlderTasks(),
-                            hasRows ? OlderRows(kept: first.rows + rest.rows, db: db) : OlderRows())
+            let published: HubState?
+            if kept.seq != nil, let model = try? cache(at: hub),
+               let live = try? HubState.decode(model.projection()), live.db == kept.db,
+               let seq = live.seq, let heads = try? model.indexedHeads() {
+                indexedHeads = heads
+                if indexedCache(for: live) != nil, let snapshot = try? model.version(.init(db: live.db, seq: seq)) {
+                    lastWindow = live
+                    published = live.withHistory(snapshot, previous: nil, changed: nil)
+                    chatTimeline = ChatTimeline(database: model)
+                } else { published = nil }
+            } else { published = nil }
+            if let published { state = published }
+            else {
+                let files = KeptHistory(window: kept, hub: hub, folder: readingsFolder, tasks: true, rows: true)
+                let first = KeptHistory.read(files.needed)
+                if kept.older_tasks?.isValid == true { older = OlderTasks(kept: first.tasks, db: kept.db) }
+                if kept.older_rows?.isValid == true { olderRows = OlderRows(kept: first.rows, db: kept.db) }
+                if !files.later.isEmpty {
+                    let db = kept.db, hasTasks = older.db == kept.db, hasRows = olderRows.db == kept.db
+                    launchHistory = Task.detached(priority: .utility) {
+                        let rest = KeptHistory.read(files.later, priority: .utility)
+                        return (hasTasks ? OlderTasks(kept: first.tasks + rest.tasks, db: db) : OlderTasks(),
+                                hasRows ? OlderRows(kept: first.rows + rest.rows, db: db) : OlderRows())
+                    }
                 }
+                lastWindow = kept
+                let shown = joined(kept, shown: nil)
+                state = shown
+                var timeline = ChatTimeline()
+                // The joined reading's lines: the window's and those of the blocks of older rows that this Mac kept.
+                if timeline.update(messages: shown.messages, reports: shown.reports) { chatTimeline = timeline }
             }
-            lastWindow = kept
-            let shown = joined(kept, shown: nil)
-            state = shown
-            var timeline = ChatTimeline()
-            // The joined reading's lines: the window's and those of the blocks of older rows that this Mac kept.
-            if timeline.update(messages: shown.messages, reports: shown.reports) { chatTimeline = timeline }
             keptHealth = KeptReading(KeptFile.bytes(of: keptFile("health"), atMost: KeptFile.largestReading)
                 .flatMap { FleetHealth.kept($0, database: kept.db) })
             keptReleases = KeptReading(KeptFile.bytes(of: keptFile("releases"), atMost: KeptFile.largestReading)
@@ -2509,19 +2754,20 @@ final class FleetStore {
         guard let lastSuccess else { return true }
         return max(clock, Date()).timeIntervalSince(lastSuccess) < Self.writesWithin
     }
-    /// Nothing is written on a kept reading alone: a write waits for the hub's own answer of this launch.
-    var canWrite: Bool { answersWrites && !sending && pending == nil && storageError == nil }
+    /// Whether a write in `scope` may proceed now without waiting for unrelated scopes.
+    func canWrite(in scope: OutboxScope) -> Bool {
+        answersWrites && storageError == nil && outboxQueue.canWrite(in: scope)
+    }
+    /// Nothing is written on a kept reading alone: a write waits for the hub's own answer of this launch, and up to
+    /// `Outbox.maxConcurrentScopes` independent scopes may transmit concurrently.
+    var canWrite: Bool { answersWrites && storageError == nil && outboxQueue.hasAvailableSlot }
     var openNeeds: [OwnerNeed] { state?.needs.filter(\.isOpen) ?? [] }
     /// The task of the card's task level, for its thread's reading (`taskFiles` and its kin).
     var currentTask: FleetTask? {
         guard let id = detail?.shown.task else { return nil }
         return state?.tasks.first { $0.id == id }
     }
-    var canRetry: Bool {
-        guard let pending else { return false }
-        return answersWrites && !sending && storageError == nil && pending.refusal == nil &&
-            pending.hub == hub && pending.database == state?.db
-    }
+    var canRetry: Bool { pending.map { canRetry($0) } ?? false }
     var connectionLabel: String {
         if isFresh { return String(l10n: "Connected") }
         if lastSuccess != nil { return String(l10n: "Disconnected · last state") }
@@ -2545,26 +2791,8 @@ final class FleetStore {
                     // The fleet's own read every three seconds, **counted from the last read, whoever ran it**: a
                     // read that a change of the hub asked for takes the place of this one instead of adding one.
                     if self.untilRead == 0 { await self.refresh() }
-                    // The copy he asked for, if one is due. This app runs only while he runs it, so the fleet's own
-                    // poll is the only clock there is; until a copy is due this is two dates compared. **Beside the
-                    // poll, never in it**: a copy takes minutes, and no read of the fleet ran while it did, so the
-                    // reading turned old over a hub that answered. `busy` holds the ticks while one runs.
-                    Task { await self.copies.tick(store: self) }
                     // A new build of this app, read every 5 minutes and when he comes back, in place while he is away.
                     self.updates.tick(store: self)
-                    // The fleet's central vault, read once a minute and kept in order by itself, on every page.
-                    self.vaultModel().tick(store: self)
-                    // The door's access file, from this Mac's own Tailscale, by itself and with nothing on a page.
-                    self.doorModel().tick(store: self)
-                    // This Mac's own key for the hub, which a VM or a container on this Mac does not have: registered
-                    // over the SSH connection to the hub's server, with nothing on a page while it works.
-                    self.keyModel().tick(store: self)
-                    // The owner's access key on each Linux server, his way back after a lost Mac, with nothing on a page.
-                    self.accessModel().tick(store: self)
-                    // The join's hardening of each Linux server, put right again as root, with nothing on a page.
-                    self.hardeningModel().tick(store: self)
-                    // The servers that this Mac made, to the hub as signed records, with nothing on a page.
-                    self.madeModel().tick(store: self)
                     // This app's crashes, to our own site while his Error reports switch is on, with nothing on a page.
                     ErrorReportsSender.shared.tick(store: self)
                     // The answer of the first run's page "Help improve Founderizer", to the hub, with nothing on a page.
@@ -2656,8 +2884,9 @@ final class FleetStore {
     func connect() async {
         do {
             let next = try HubClient.address(addressText)
+            guard AppFolders.build.permitsHub(next) else { throw HubError.invalidAddress }
             guard !sending else { return }
-            if next != hub { childThreadRequest = nil; cancelEdit(); endProviderSetups(); state = nil; changesFailedAt = nil; chatTimeline = ChatTimeline(); lastSuccess = nil; answeredUptime = nil; lastAnswer = nil; lastReceipt = nil; stopWatching(); stateToken = nil; forgetOlder() }
+            if next != hub { childThreadRequest = nil; cancelEdit(); endProviderSetups(); state = nil; changesFailedAt = nil; chatTimeline = ChatTimeline(); lastSuccess = nil; answeredUptime = nil; lastAnswer = nil; lastReceipt = nil; sendReceiptsByScope = [:]; controlReceipts = [:]; stopWatching(); stateToken = nil; forgetOlder() }
             // Another hub is not the fleet that this start of the app opened on (`welcomeCovers`), and its error
             // reports go on no answer of the hub before it (W17).
             if next != hub { welcomePassed = true; ErrorReportsDay.forget() }
@@ -2670,6 +2899,9 @@ final class FleetStore {
             AppDefaults.store.set(next.absoluteString, forKey: "hubAddress")
             connectionError = nil; failedReads = 0; readsFail = false; staleNoticeStood = false; readHeld = false
             await refresh()
+            guard hub == next else { return }
+            ownerSigning.connected(store: self)
+            serverStatements.forHub(next).submit(store: self)
         } catch { lastReadError = error; connectionError = HubReach.words(error, hub: nil).line }
     }
 
@@ -2690,7 +2922,9 @@ final class FleetStore {
         let old = hub, address = old.absoluteString
         // In memory first: a value that this store writes itself would come back with its next write.
         childThreadRequest = nil; cancelEdit(); endProviderSetups(); stopWatching()
+        stagedQuotes = [:]
         state = nil; chatTimeline = ChatTimeline(); lastSuccess = nil; answeredUptime = nil; lastAnswer = nil; lastReceipt = nil
+        sendReceiptsByScope = [:]; controlReceipts = [:]
         stateToken = nil
         forgetOlder()
         unwrittenReading = nil; unwrittenKept = [:]
@@ -2709,19 +2943,23 @@ final class FleetStore {
         if let none = try? HubClient.address(HubClient.defaultAddress) { installModels[none] = nil }
         firstRunBuild = nil; addServerBuild = nil
         // The models that this store keeps for this hub: none of them writes for it again.
-        vaultModels[old] = nil; connectSwitches[old] = nil; accessModels[old] = nil; keyModels[old] = nil
-        hardeningModels[old] = nil; doorModels[old] = nil
+        vaultModels[old] = nil; connectSwitches[old] = nil; keyModels[old] = nil
         // What this Mac signed, and would sign, of the servers that it made for this fleet (F17's SP1).
-        madeModels[old]?.stop()
-        madeModels[old] = nil
+        serverStatements.forget(old)
+        ownerSigning.forget(old)
         ServerMade.forget(hub: old)
         checksModels = checksModels.filter { !$0.key.hasPrefix(bar) }
-        if let waiting = pending, waiting.hub == old, !sending {
-            try? outbox.clear(matching: waiting.requestID)
-            pending = nil
+        // Every request of this hub leaves, in every lane, also one on its way: its send finds that it holds its lane no
+        // more, and its late answer changes nothing of the next fleet (`transmitHead`). Their callers learn that they
+        // were not sent.
+        let gone = Set(outboxQueue.allRequests.filter { $0.hub == old }.map(\.requestID))
+        if (try? outbox.clear(matching: gone)) != nil {
+            for id in gone { outboxQueue.remove(matching: id); takenWords[id] = nil }
         }
+        outboxQueue.endAllSending()
+        wakeEveryWaiter()
         // In the app's own folder: the kept readings of this hub, and its records of installs and builds.
-        let readings = StartAgain.readingFiles(of: old, in: readingsFolder)
+        let readings = StartAgain.readingFiles(of: old, in: readingsFolder) + [ClientStateDB.file(for: old, in: readingsFolder).deletingLastPathComponent()]
         readingWrites.sync {
             for file in readings { try? FileManager.default.removeItem(at: file) }
         }
@@ -2804,9 +3042,54 @@ final class FleetStore {
             let ask = StateChanges.ask(features: state?.ui_features, held: stateWindow, hub: requestedHub, db: state?.db,
                                        wholeDue: StateChanges.wholeDue(lastWhole: lastWholeRead, now: uptime),
                                        paused: StateChanges.paused(failedAt: changesFailedAt, now: uptime))
-            let read = try await client.stateReading(at: requestedHub, present: OwnerPresenceProbe.now(), asking: ask)
+            let read: HubClient.StateRead
+            let present = OwnerPresenceProbe.now()
+            if state?.ui_features?.contains(HubClient.streamFeature) == true, let model = readCache(at: requestedHub) {
+                // The whole window at least once in ten minutes (`StateChanges.cursorWholeDue`), and otherwise the
+                // changes from the cursor that the cache holds: the frames of the stream, or a poll.
+                let resync = StateChanges.cursorWholeDue(lastWhole: lastWholeRead, now: uptime)
+                let frames = resync ? [] : streamFrames
+                streamFrames = []
+                let result: HubClient.StateRead?
+                do {
+                    result = try await client.cursorReading(at: requestedHub, present: present, cache: model,
+                                                            from: resync ? nil : (try? model.cursor()) ?? nil,
+                                                            previous: lastWindow, frames: frames)
+                } catch is ClientStateDB.Failure {
+                    // a fault of the cache itself, which the reads again of `cursorReading` did not cure (`dropCache`)
+                    guard requestedHub == hub else { return }
+                    dropCache(requestedHub)
+                    result = try await client.stateReading(at: requestedHub, present: present, asking: ask)
+                }
+                guard requestedHub == hub else { return }
+                if lastWholeRead == nil { lastWholeRead = ProcessInfo.processInfo.systemUptime }
+                guard let result else {
+                    // A healthy empty poll advances the connection clock without joining any history.
+                    lastSuccess = Date(); answeredUptime = ProcessInfo.processInfo.systemUptime
+                    lastAnswer = began; lastReadTook = .now - began; watchBreak()
+                    readHeld = false; connectionError = nil; lastReadError = nil
+                    staleNoticeStood = false; failedReads = 0; readsFail = false
+                    readOlder(); readOlderRows()
+                    // The state of the last read stands, a frame's message too that came while its send ran: R23's
+                    // receipt check runs against it (B6 of R24's round-8 second reader), and the stream of a launch
+                    // whose first poll finds no change starts (`follow`).
+                    if let current = state {
+                        follow(current)
+                        try confirmReceipts(in: current)
+                    }
+                    return
+                }
+                read = result
+            } else {
+                read = try await client.stateReading(at: requestedHub, present: present, asking: ask)
+                if read.state.seq != nil, read.state.ui_features?.contains(HubClient.streamFeature) == true,
+                   requestedHub == hub, let model = readCache(at: requestedHub) {
+                    do { try model.applySnapshot(read.data) } catch { dropCache(requestedHub) }
+                }
+            }
             let window = read.state, data = read.data
             guard requestedHub == hub else { return }
+            if read.whole { indexedHeads = (try? cursorCache?.store.indexedHeads()) ?? [:] }
             stateWindow = read.window
             if read.whole { lastWholeRead = ProcessInfo.processInfo.systemUptime }
             if read.fellBack { changesFailedAt = ProcessInfo.processInfo.systemUptime }
@@ -2827,8 +3110,9 @@ final class FleetStore {
                 }
                 launchHistory = nil
             }
-            let needsTasks = window.older_tasks?.isValid == true && older.db != window.db
-            let needsRows = window.older_rows?.isValid == true && olderRows.db != window.db
+            let legacyBlocks = window.seq == nil || cursorCache?.hub != requestedHub
+            let needsTasks = legacyBlocks && window.older_tasks?.isValid == true && older.db != window.db
+            let needsRows = legacyBlocks && window.older_rows?.isValid == true && olderRows.db != window.db
             if needsTasks || needsRows {
                 let folder = readingsFolder
                 let blocks = await Task.detached(priority: .userInitiated) {
@@ -2840,11 +3124,26 @@ final class FleetStore {
                 if needsTasks { older = OlderTasks(kept: blocks.tasks, db: window.db) }
                 if needsRows { olderRows = OlderRows(kept: blocks.rows, db: window.db) }
             }
-            let fresh = joined(window, shown: state)
+            let fresh: HubState
+            if let version = try? readVersion(window) {
+                let sameArchive = window.older_tasks == lastWindow?.older_tasks && window.older_rows == lastWindow?.older_rows
+                fresh = window.withHistory(version, previous: sameArchive ? state : nil, changed: read.changedKeys)
+            } else if let keys = read.changedKeys, let shown = state, let previous = lastWindow,
+               blocksDrawn == blocksTaken, let next = window.replacingWindow(of: shown, previous: previous, changed: keys) {
+                fresh = next
+            } else {
+                fresh = joined(window, shown: state)
+            }
             lastWindow = window
-            if let state, state.db != fresh.db { childThreadRequest = nil; cancelEdit(); endProviderSetups(); lastReceipt = nil }
-            var timeline = chatTimeline
-            if timeline.update(messages: fresh.messages, reports: fresh.reports) { chatTimeline = timeline }
+            if let state, state.db != fresh.db {
+                childThreadRequest = nil; cancelEdit(); endProviderSetups()
+                lastReceipt = nil; sendReceiptsByScope = [:]
+                outboxQueue.endAllSending()
+                wakeEveryWaiter()
+            }
+            // The outbox survives without a cached state. A failed cleanup stays in memory for the next read.
+            pruneOtherGenerations(for: fresh.db)
+            updateTimeline(fresh, window: window)
             notePlacing(fresh)
             // A manager that has its server is no setup that an earlier start left unfinished: the welcome page in
             // front of it is passed for this start, whatever a later reading says.
@@ -2868,18 +3167,21 @@ final class FleetStore {
             staleNoticeStood = false
             failedReads = 0
             if readsFail { readsFail = false }
-            keepReading(data)
+            // SQLite has already committed every delta. The last full window is the migration
+            // and disk-failure fallback for the next launch.
+            if !data.isEmpty { keepReading(data) }
+            settleCache()
             readOlder()
             readOlderRows()
             claimFromLink.tryNow(store: self)
+            // A fresh reading: the owner-key work whose facts it changed, and none when it changed none of them.
+            ownerSigning.read(self)
             if !hubAnsweredBefore {
                 hubAnsweredBefore = true
                 Self.answeredHubs = Self.answeredHubs.filter { $0 != requestedHub.absoluteString } + [requestedHub.absoluteString]
             }
             prefetch(fleet: PagePrefetch.fleet, agent: PagePrefetch.agent)
-            if let pending, pending.hub == hub, (fresh.receipt(for: pending) != nil || fresh.hasSteeringReceipt(for: pending)) {
-                try finish(pending)
-            }
+            try confirmReceipts(in: fresh)
             await notifications.update(hub: requestedHub, state: fresh)
         } catch {
             guard requestedHub == hub else { return }
@@ -2889,6 +3191,7 @@ final class FleetStore {
             lastReadError = error
             failedReads += 1
             if !readsFail { readsFail = true }
+            ownerSigning.readFailed(store: self)
             if HubReach.tells(failedReads: failedReads, answeredBefore: state != nil, sinceAnswer: sinceAnswer) {
                 connectionError = HubReach.words(error, hub: requestedHub).line
             }
@@ -2930,17 +3233,52 @@ final class FleetStore {
     private func follow(_ fresh: HubState) {
         stateToken = fresh.liveToken
         let token = fresh.offersLiveChanges ? fresh.liveToken : nil
-        if let watched, watched.hub == hub, watched.database == fresh.db, token != nil { return }
+        let streams = fresh.ui_features?.contains(HubClient.streamFeature) == true && fresh.seq != nil && cursorCache?.hub == hub
+        if let watched, watched.hub == hub, watched.database == fresh.db, watched.stream == streams, token != nil { return }
         guard watched != nil || token != nil else { return }
         stopWatching()
         guard let token else { return }
         watches += 1
-        let key = Watched(hub: hub, database: fresh.db, id: watches)
+        let key = Watched(hub: hub, database: fresh.db, stream: streams, id: watches)
         watched = key
-        watcher = Task { [weak self] in await self?.watchChanges(key, from: token) }
+        if streams {
+            watcher = Task { [weak self] in await self?.watchStream(key) }
+        } else {
+            watcher = Task { [weak self] in await self?.watchChanges(key, from: token) }
+        }
+    }
+
+    /// The stream, from the cursor that the cache holds at each connect. It ends when the hub no longer offers the
+    /// cursor (a release that went back), and then the next read starts the wait on `/ui/wait` (`follow`).
+    private func watchStream(_ key: Watched) async {
+        var delay = 1
+        while !Task.isCancelled, watched == key, state?.ui_features?.contains(HubClient.streamFeature) == true,
+              let cursor = ((try? cursorCache?.store.cursor()) ?? nil) ?? lastWindow?.seq.map({ ClientStateDB.Cursor(db: key.database, seq: $0) }),
+              cursor.db == key.database {
+            do {
+                try await client.stream(at: key.hub, cursor: cursor, view: .desktop) {
+                    [weak self] bytes in try await self?.takeFrame(bytes, watch: key)
+                }
+                delay = 1
+            } catch { }
+            guard !Task.isCancelled, watched == key else { return }
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            delay = min(30, delay * 2)
+        }
+        if !Task.isCancelled, watched == key { watcher = nil; watched = nil }
+    }
+
+    /// One frame of the stream: it waits for the next read, which applies every waiting frame in its order, and the
+    /// read and the pages' wake go as any change of the hub's does: at most one in two seconds (`woke`).
+    private func takeFrame(_ bytes: Data, watch: Watched) async throws {
+        guard watched == watch, !Task.isCancelled else { throw CancellationError() }
+        if streamFrames.count >= Self.framesHeld { streamFrames = [] }
+        streamFrames.append(bytes)
+        woke(nil)
     }
 
     private func stopWatching() {
+        streamFrames = []
         watcher?.cancel(); watcher = nil; watched = nil
         heldWake?.cancel(); heldWake = nil
         cap.reset(); wakeToken = nil
@@ -2997,46 +3335,51 @@ final class FleetStore {
     }
 
     /// One wake: the state is read, unless its newest read already shows the change, and every page loop that naps
-    /// reads its own part now. The central vault reads again as well.
+    /// reads its own part now.
     private func wake() {
         let covered = wakeToken.flatMap { change in stateToken.map { $0.covers(change) } } ?? false
         if !covered { Task { await refresh() } }
         wakes.wake()
-        vaultModel().tick(store: self, woken: true)
     }
 
     /// **His feedback from a card** (`FeedbackBox`): the chat's own send (`sendText`), to the agent that the card's rule
-    /// names, with what it is about, from the card's own draft and files.
+    /// names, with what it is about, from the card's own draft, staged quotes and files.
     func sendFeedback(_ feedback: Feedback) async {
         guard let state else { return }
         let composer = Self.stageKey(about: feedback.about, database: state.db)
         guard let files = await freshFiles(for: composer) else { return }
-        await sendText(feedbackDrafts[composer] ?? "", recipient: feedback.recipient, files: files, about: feedback.about)
+        let text = ChatQuote.compose(quotes(for: composer), message: feedbackDrafts[composer] ?? "")
+        await sendText(text, recipient: feedback.recipient, files: files, about: feedback.about)
     }
 
     /// **His message from an ask's card** (`AskComposer`; owner feature `ask_follow_ups`): the chat's own send
-    /// (`sendText`), to `agent`, from the card's own words and files, with the ask, so it goes on with it for sure.
+    /// (`sendText`), to `agent`, from the card's own words, staged quotes and files, with the ask, so it goes on with it for sure.
     func sendAsk(_ ask: String, to agent: String) async {
         let composer = Self.stageKey(ask: ask)
         guard let ready = await freshFiles(for: composer) else { return }
         let (files, gifts) = outgoing(ready, of: composer)
-        await sendText(askDrafts[composer] ?? "", recipient: agent, files: files, gifts: gifts, ask: ask)
+        let text = ChatQuote.compose(quotes(for: composer), message: askDrafts[composer] ?? "")
+        await sendText(text, recipient: agent, files: files, gifts: gifts, ask: ask)
     }
 
     /// His words to the chat's agent, or his answer to a request in words: the box's words, or `words` where the app
     /// gives them (a reply that he pressed, `NeedAnswerBox.sendQuickReply`), with the box's files either way. Words
     /// given here leave his box's own words as they are. `steps`: on a card with steps, the indexes that he pressed
     /// before the question that his words answer (owner feature `need_steps`).
-    func send(needID: Int? = nil, words: String? = nil, steps: [Int]? = nil) async {
+    /// nil when nothing was saved, else whether the hub confirmed its own request (`sendTextRequest`).
+    @discardableResult
+    func send(needID: Int? = nil, words: String? = nil, steps: [Int]? = nil) async -> Bool? {
         let agent = chatAgent
         let composer = needID.map { Self.stageKey(need: $0) } ?? Self.stageKey(agent: agent)
         // A file that went up an hour ago may be another file under its number by now: it goes up again first. A new
         // database meanwhile stops the send (`freshFiles`); his words are read after it, with what he typed meanwhile.
-        guard let ready = await freshFiles(for: composer) else { return }
-        let text = words ?? needID.map { answers[String($0)] ?? "" } ?? draft(for: agent)
+        guard let ready = await freshFiles(for: composer) else { return nil }
+        let text = words ?? needID.map { answers[String($0)] ?? "" }
+            ?? ChatQuote.compose(quotes(for: composer), message: draft(for: agent))
         let recipient = needID.flatMap { id in state?.needs.first { $0.id == id }?.by } ?? agent
         let (files, gifts) = outgoing(ready, of: composer)
-        await sendText(text, needID: needID, recipient: recipient, files: files, gifts: gifts, steps: steps)
+        return await sendTextRequest(text, needID: needID, recipient: recipient, files: files, gifts: gifts,
+                                     steps: steps)?.confirmed
     }
 
     /// **The files of a composer as a message carries them**: a skill that he gives, in a box that takes skills, goes
@@ -3048,25 +3391,39 @@ final class FleetStore {
 
     /// A message of the owner's that the app writes for him: the line that names a secret he saved from this chat, its
     /// reference and who holds it, never its value. It goes the way of every message — the outbox, its receipt and its
-    /// retry — and the chat's draft stays as it is. True once the hub confirmed it.
-    func say(_ text: String, to agent: String) async -> Bool {
-        guard canWrite, canChat(with: agent) else { return false }
-        await sendText(text, recipient: agent)
-        return pending == nil && sendError == nil && storageError == nil
+    /// retry — and the chat's draft stays as it is. `sent` true once the hub confirmed it; else `words` says what came
+    /// of its own request (`waitingWords`), or nil where nothing of it waits.
+    func say(_ text: String, to agent: String) async -> (sent: Bool, words: String?) {
+        let scope = chatScope(for: agent)
+        guard canWrite(in: scope), canChat(with: agent) else { return (false, nil) }
+        guard let outcome = await sendTextRequest(text, recipient: agent, keepsBox: true) else { return (false, nil) }
+        return (outcome.confirmed, outcome.confirmed ? nil : waitingWords(of: outcome.id))
+    }
+
+    /// **The words of a request that its caller sent and that the hub did not confirm** (R23), from that request alone,
+    /// never from `sendError`, which another lane's send sets too: its refusal as the request line says it, or the line
+    /// of a request that waits for its receipt; nil where it left the Outbox with no word of its own.
+    private func waitingWords(of id: UUID) -> String? {
+        guard let request = outboxQueue.request(id: id) else { return nil }
+        return request.refusalLine
+            ?? String(l10n: "Receipt not confirmed. The saved request is kept; refresh to check it or retry the same request.")
     }
 
     /// The owner pressed one of a Needs-you item's own options (API 1.18): the hub takes the index and writes that
     /// option's own words as the answer. Nothing else of the path changes — the same outbox, receipt and replay.
     func answer(_ need: OwnerNeed, choice: Int) async {
-        guard canWrite, let state, openNeeds.contains(where: { $0.id == need.id }) else { return }
+        let scope = OutboxScope.need(need.id)
+        guard canWrite(in: scope), !outboxQueue.hasPendingAnswer(for: need.id),
+              let state, openNeeds.contains(where: { $0.id == need.id }) else { return }
         let options = need.choices
         guard options.indices.contains(choice) else { return }
         // owner feature need_steps: on a card with steps only an option of the first question that ends the card (No)
         // goes as one press; an option that goes on sends nothing (`NeedAnswerBox`), and the hub refuses it
         if need.questions != nil, need.pressing(choice, after: []) != .ends(choice) { return }
+        let signingHub = hub
         var approval: (statement: String, signature: String)?
         var refusal: String?
-        switch await DoorCallSigning.approval(for: need, choice: choice, store: self, hub: hub, database: state.db) {
+        switch await DoorCallSigning.approval(for: need, choice: choice, store: self, hub: signingHub, database: state.db) {
         case .none: break
         case .signed(let statement, let signature): approval = (statement, signature)
         case .refused(let line): refusal = line
@@ -3075,8 +3432,9 @@ final class FleetStore {
         // signature that fails sends no press (`GrantSigning.cardGive`). Only a press of a key's Give calls it: the
         // call leaves the main actor, and every other press goes on as before with no hop.
         if refusal == nil, GrantSigning.cardKey(need, choice: choice) != nil {
-            refusal = await GrantSigning.cardGive(need, choice: choice, store: self, hub: hub, database: state.db)
+            refusal = await GrantSigning.cardGive(need, choice: choice, store: self, hub: signingHub, database: state.db)
         }
+        guard hub == signingHub, self.state?.db == state.db else { return }
         if let line = refusal {
             // Review point 5.6: this Mac signs Run it once only for the script that its card shows; and a key's Give
             // goes only with its signed grant. Nothing is sent: the line stands where a write that the hub refused
@@ -3084,7 +3442,10 @@ final class FleetStore {
             var refused = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
                                          choice: choice, approval: nil, text: options[choice])
             refused.refusal = line
-            do { try outbox.save(refused); pending = refused; sendError = line }
+            // (the signing above waited: the item's lane takes it only while it still may)
+            guard canWrite(in: scope), !outboxQueue.hasPendingAnswer(for: need.id) else { return }
+            do { try outbox.enqueue(refused); outboxQueue.append(refused); sendError = line }
+            catch OutboxError.queueFull { sendError = OutboxError.queueFull.localizedDescription; return }
             catch { storageFailed(String(l10n: "Cannot save this answer. Nothing was sent."), cause: error) }
             return
         }
@@ -3099,53 +3460,33 @@ final class FleetStore {
         }
         let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
                                      choice: choice, approval: approval, text: options[choice])
-        do {
-            try outbox.save(request)
-            pending = request
-            sending = true
-        } catch {
-            storageFailed(String(l10n: "Cannot save this answer. Nothing was sent."), cause: error)
-            return
-        }
-        await transmit(request)
+        _ = await submit(request, failureWords: String(l10n: "Cannot save this answer. Nothing was sent."))
     }
 
     /// The options he ticked on a Needs-you item whose options combine (owner feature `need_talk`, API 1.106): the hub
     /// joins their own words as the answer. The same outbox, receipt and replay as a press.
     func answer(_ need: OwnerNeed, choices: [Int]) async {
-        guard canWrite, let state, openNeeds.contains(where: { $0.id == need.id }), need.combines else { return }
+        let scope = OutboxScope.need(need.id)
+        guard await writable(in: scope), !outboxQueue.hasPendingAnswer(for: need.id),
+              let state, openNeeds.contains(where: { $0.id == need.id }), need.combines else { return }
         let ticked = Array(Set(choices)).sorted()
         guard !ticked.isEmpty, ticked.allSatisfy(need.choices.indices.contains) else { return }
         let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
                                      choices: ticked, text: ticked.map { need.choices[$0] }.joined(separator: "; "))
-        do {
-            try outbox.save(request)
-            pending = request
-            sending = true
-        } catch {
-            storageFailed(String(l10n: "Cannot save this answer. Nothing was sent."), cause: error)
-            return
-        }
-        await transmit(request)
+        _ = await submit(request, failureWords: String(l10n: "Cannot save this answer. Nothing was sent."))
     }
 
     /// **His whole press on a card with steps** (owner feature `need_steps`, owner API 1.404): the index of the option
     /// that he pressed at each question, and the hub writes a line for each. The same outbox, receipt and replay as a
     /// press. Only on the card that he pressed: the reading's open item with the same questions.
     func answer(_ need: OwnerNeed, steps pressed: [Int]) async {
-        guard canWrite, let state, let open = openNeeds.first(where: { $0.id == need.id }),
+        let scope = OutboxScope.need(need.id)
+        guard await writable(in: scope), !outboxQueue.hasPendingAnswer(for: need.id),
+              let state, let open = openNeeds.first(where: { $0.id == need.id }),
               open.questions != nil, open.questions == need.questions, open.wholePress(pressed) else { return }
         let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
                                      steps: pressed, text: open.questionsAnswer(pressed))
-        do {
-            try outbox.save(request)
-            pending = request
-            sending = true
-        } catch {
-            storageFailed(String(l10n: "Cannot save this answer. Nothing was sent."), cause: error)
-            return
-        }
-        await transmit(request)
+        _ = await submit(request, failureWords: String(l10n: "Cannot save this answer. Nothing was sent."))
     }
 
     // MARK: Run on the command of a hand step (owner feature need_run, API 1.197)
@@ -3177,7 +3518,8 @@ final class FleetStore {
     /// press has its own id: after every wait the press goes on only while the state is still its own.
     func run(_ need: OwnerNeed) async {
         guard answersWrites, state?.ui_features?.contains(NeedRun.feature) == true,
-              let command = NeedRun.command(of: need), needRuns[need.id]?.busy != true, pending?.needID != need.id
+              let command = NeedRun.command(of: need), needRuns[need.id]?.busy != true,
+              !outboxQueue.hasPendingAnswer(for: need.id)
         else { return }
         let press = UUID()
         needRuns[need.id] = .running(press)
@@ -3227,40 +3569,48 @@ final class FleetStore {
     /// way, as a press waits. An item that closed meanwhile (withdrawn, replaced, answered on the phone) takes
     /// nothing: the hub refuses an answer to a closed item, and nothing waits for this one any more.
     func answer(_ need: OwnerNeed, ran: NeedRunResult) async {
-        guard await writable(), let state, let on = need.run_on,
+        let scope = OutboxScope.need(need.id)
+        guard await writable(in: scope), !outboxQueue.hasPendingAnswer(for: need.id),
+              let state, let on = need.run_on,
               let open = openNeeds.first(where: { $0.id == need.id }), open.signsTheSame(as: need) else { return }
         let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id, ran: ran,
                                      text: NeedRun.answerWords(on: on, status: ran.status))
-        do {
-            try outbox.save(request)
-            pending = request
-            sending = true
-        } catch {
-            storageFailed(String(l10n: "Cannot save this answer. Nothing was sent."), cause: error)
-            return
-        }
-        await transmit(request)
+        _ = await submit(request, failureWords: String(l10n: "Cannot save this answer. Nothing was sent."))
     }
 
     private func sendText(_ value: String, needID: Int? = nil, recipient: String, replaces: String? = nil,
                           files: [Int] = [], gifts: [Int] = [], about: MessagePlace? = nil, ask: String? = nil,
                           steps: [Int]? = nil) async {
-        guard canWrite, let state else { return }
-        guard needID != nil || canChat(with: recipient) else { return }
-        guard files.isEmpty || supportsAttachments else { return }
+        _ = await sendTextRequest(value, needID: needID, recipient: recipient, replaces: replaces, files: files,
+                                  gifts: gifts, about: about, ask: ask, steps: steps)
+    }
+
+    /// The send of words, a message's or an answer's: nil when nothing was saved, else whether the hub confirmed it,
+    /// and the number of its request (after a 409, the one that went last). `keepsBox`: words that the app writes for
+    /// him (`say`), which stood in no box.
+    @discardableResult
+    private func sendTextRequest(_ value: String, needID: Int? = nil, recipient: String, replaces: String? = nil,
+                                 files: [Int] = [], gifts: [Int] = [], about: MessagePlace? = nil, ask: String? = nil,
+                                 steps: [Int]? = nil, keepsBox: Bool = false) async -> (id: UUID, confirmed: Bool)? {
+        let scope: OutboxScope = needID.map(OutboxScope.need) ?? chatScope(for: recipient)
+        guard canWrite(in: scope), let state else { return nil }
+        guard needID != nil || canChat(with: recipient) else { return nil }
+        guard files.isEmpty || supportsAttachments else { return nil }
         // A skill goes only in a message, to a hub that takes it (`outgoing`).
         guard gifts.isEmpty || needID == nil && replaces == nil && state.ui_features?.contains(SkillPackage.feature) == true
-        else { return }
+        else { return nil }
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         // A message carries text, or files, or both. Without a file it must carry text, as the hub asks.
-        guard !text.isEmpty || !files.isEmpty || !gifts.isEmpty, text.count <= 16_000 else { return }
-        if let needID, !openNeeds.contains(where: { $0.id == needID }) { return }
+        guard !text.isEmpty || !files.isEmpty || !gifts.isEmpty, text.count <= 16_000 else { return nil }
+        if let needID {
+            guard !outboxQueue.hasPendingAnswer(for: needID), openNeeds.contains(where: { $0.id == needID }) else { return nil }
+        }
         // owner feature need_steps: his words at a later question of a card with steps go with the indexes that he
         // pressed before it, on that card only, and always with words (files go with words there)
         let steps = steps.flatMap { $0.isEmpty ? nil : $0 }
         if let steps {
             guard let needID, let open = openNeeds.first(where: { $0.id == needID }), open.pressedSoFar(steps),
-                  !text.isEmpty else { return }
+                  !text.isEmpty else { return nil }
         }
         // `about` only on a hub that takes it: an older hub refuses a field that it does not know.
         let about = state.ui_features?.contains("message_about") == true ? about : nil
@@ -3274,31 +3624,72 @@ final class FleetStore {
                                      recipient: needID == nil && supportsDirectChat ? recipient : nil,
                                      replacesRequestID: replaces, attachments: files, about: about, mentions: mentions,
                                      skills: gifts.isEmpty ? nil : gifts.map { .give($0) }, ask: ask, text: text)
-        do {
-            try outbox.save(request)
-            pending = request
-            sending = true
-        } catch {
-            storageFailed(String(l10n: "Cannot save this request. Nothing was sent."), cause: error)
-            return
-        }
-        await transmit(request)
+        let outcome = await dispatch(request, takesWords: !keepsBox,
+                                     failureWords: String(l10n: "Cannot save this request. Nothing was sent."))
+        guard let id = outcome.id else { return nil }
+        return (id, outcome.confirmed)
     }
 
+    /// `task`: the task whose lane the command goes in when it does not name one itself (`PendingRequest.orderingTask`):
+    /// a finding on one of its results, which its Resume must follow.
     @discardableResult
-    func command(_ command: OwnerCommand, note: String = "", attachments: [Int] = []) async -> Bool {
-        guard canWrite, let state, state.ui_features?.contains(command.requiredFeature) == true else { return false }
-        lastControlReceipt = nil
+    func command(_ command: OwnerCommand, note: String = "", attachments: [Int] = [], task: Int? = nil) async -> Bool {
+        await submitCommand(command, note: note, attachments: attachments, task: task).confirmed
+    }
+
+    /// **A command, and the words of what came of its own request** (R23): nil words once the hub confirmed it; else
+    /// its refusal or the line of a request that waits for its receipt (`waitingWords`); nil words where nothing of it
+    /// waits (its caller's own words stand). Never another lane's `sendError`.
+    func commandOutcome(_ command: OwnerCommand, note: String = "") async -> (confirmed: Bool, words: String?) {
+        let outcome = await submitCommand(command, note: note)
+        if outcome.confirmed { return (true, nil) }
+        return (false, outcome.failure ?? outcome.id.flatMap { waitingWords(of: $0) })
+    }
+
+    /// **A command whose receipt its caller reads** (an enrollment code, the new sum of a setting): whether the hub
+    /// confirmed it, and the receipt of the request that this call saved, or of the one that a 409 made in its place,
+    /// never another call's (nil where a read confirmed it). The receipt is the caller's alone: nothing else keeps it.
+    /// `turnTaken`: the caller waited for its turn in the command's lane itself (`writable(in:)`), just before.
+    func commandWithReceipt(_ command: OwnerCommand, note: String = "",
+                            turnTaken: Bool = false) async -> (confirmed: Bool, receipt: ControlReceipt?) {
+        let outcome = await submitCommand(command, note: note, turnTaken: turnTaken)
+        return (outcome.confirmed, outcome.confirmed ? outcome.receipt : nil)
+    }
+
+    struct Submission {
+        var id: UUID?
+        var confirmed = false
+        var receipt: ControlReceipt?
+        var failure: String?
+    }
+
+    /// **One line for the writers of a lane** (R23): a command that comes while a writer waits for its turn in its lane
+    /// (a save behind a request with no receipt, `turn(in:)`) goes behind that writer, in the same line, and never in
+    /// front of it; with no writer waiting it goes at once, or not at all, as before.
+    func submitCommand(_ command: OwnerCommand, note: String = "", attachments: [Int] = [], task: Int? = nil,
+                       turnTaken: Bool = false) async -> Submission {
+        guard let state, state.ui_features?.contains(command.requiredFeature) == true else { return Submission() }
         // `attachments`: a guidance's files, which the hub already holds (owner API 1.223).
         let request = PendingRequest(hub: hub, database: state.db, client: installation, command: command,
-                                     attachments: attachments, text: note)
+                                     attachments: attachments, orderingTask: task, text: note)
+        if !turnTaken, admission[request.scope] != nil {
+            guard await turn(in: request.scope) == .go else { return Submission() }
+        }
+        guard canWrite(in: request.scope) else { return Submission() }
         do {
-            guard try request.body().count <= 65_536 else { sendError = String(l10n: "This request is too large. Shorten it before saving."); return false }
-        } catch { sendError = String(l10n: "The command fields are invalid. Nothing was sent."); return false }
-        do { try outbox.save(request); pending = request; sending = true }
-        catch { storageError = String(l10n: "Cannot save this command. Nothing was sent."); return false }
-        await transmit(request)
-        return pending == nil && storageError == nil && sendError == nil
+            guard try request.body().count <= Outbox.maxBodyBytes else {
+                let words = String(l10n: "This request is too large. Shorten it before saving.")
+                sendError = words
+                return Submission(failure: words)
+            }
+        } catch {
+            let words = String(l10n: "The command fields are invalid. Nothing was sent.")
+            sendError = words
+            return Submission(failure: words)
+        }
+        let takes: Bool
+        if case .steer = command { takes = true } else { takes = false }
+        return await dispatch(request, takesWords: takes, failureWords: String(l10n: "Cannot save this command. Nothing was sent."))
     }
 
     /// **How long a request's own files stay the files that it names**: each went up at most `uploadStaysFor` before
@@ -3307,47 +3698,104 @@ final class FleetStore {
     static let retryKeepsFilesFor: Double = 10 * 60
 
     func retry() async {
-        guard canRetry, let pending else { return }
+        guard let pending else { return }
+        await retry(pending)
+    }
+
+    /// **The Try again of a row whose own request waits for its answer** (R23): its lane goes again from its head,
+    /// which carries the row's request in its order, also after a 409 gave it another number; a request of another lane
+    /// that waits meanwhile changes nothing of it.
+    func retry(request id: UUID) async {
+        guard let request = outboxQueue.request(id: resolvedID(for: id)) else { return }
+        await retry(pending(in: request.scope) ?? request)
+    }
+
+    /// The request of a lane that waits with no send, sent again with its own number, and its lane after it.
+    func canRetry(_ request: PendingRequest) -> Bool {
+        answersWrites && !isSending(in: request.scope) && outboxQueue.hasAvailableSlot &&
+            outboxQueue.head(in: request.scope)?.requestID == request.requestID &&
+            storageError == nil && request.refusal == nil &&
+            request.hub == hub && request.database == state?.db
+    }
+
+    func retry(_ pending: PendingRequest) async {
+        guard canRetry(pending) else { return }
         // A request with files that waited longer than that is not sent again as it is: a read first finishes it if
         // the hub took it after all; else it stands refused with Discard, and a new Send takes its files up again.
         if !(pending.attachments + pending.givenFiles).isEmpty,
            Date().timeIntervalSince(pending.createdAt) > Self.retryKeepsFilesFor {
             await refresh()
-            guard var late = self.pending, late.requestID == pending.requestID, late.refusal == nil else { return }
+            guard var late = outboxQueue.request(id: pending.requestID), late.refusal == nil,
+                  !isSending(in: late.scope) else { return }
             let line = String(l10n: "Its files waited too long. Discard it and send it again: its files go up again first.")
             late.refusal = line
-            do { try outbox.save(late); self.pending = late; sendError = line }
+            do { try outbox.save(late); outboxQueue.update(late); sendError = line }
             catch { storageFailed(String(l10n: "Cannot save the refusal. The original request is retained."), cause: error) }
             return
         }
-        await transmit(pending)
+        guard let claim = outboxQueue.beginSending(pending.scope) else { return }
+        await drain(pending.scope, claim: claim)
     }
 
-    /// Sends one save of a control that saves itself, when no other request waits, so saves go one at a time. A
-    /// refusal of the hub leaves the outbox at once, so the next save can go; the control shows the hub's words. A
-    /// refused login text stays in the window's request line until the owner discards it. A request without an answer
-    /// stays in the outbox: Retry, here or in the window's request line, sends it again.
+    /// Sends one save of a control that saves itself, in its `OutboxScope`'s order, so unrelated chats and Needs-you
+    /// cards never hold it back. A refusal of the hub leaves the outbox at once, so the next save can go; the control
+    /// shows the hub's words. A refused login text stays in the window's request line until the owner discards it. A
+    /// request without an answer stays in the outbox: Retry sends it again.
     ///
-    /// queue false: a control that saves itself does not wait behind a request that waits in the outbox and is not on
-    /// its way, which a refusal leaves there until the owner discards it; it comes back `.behind` at once. It still
-    /// waits behind a request that is on its way, which ends in seconds.
+    /// **A save comes in its lane as a command comes** (R23): behind a request that is on its way, at once, so an earlier
+    /// save keeps its place in front of a later command of the same lane; behind a request that waits with no send, in
+    /// the order of the writers that wait there (`turn(in:)`). queue false: a control that saves itself does not wait
+    /// behind a request that waits in its lane and is not on its way, which a refusal leaves there until the owner
+    /// discards it; it comes back `.behind` at once.
     func save(_ command: OwnerCommand, note: String = "", queue: Bool = true) async -> SaveResult {
-        let hub = hub, database = state?.db
-        while !canWrite {
-            guard self.hub == hub, state?.db == database, storageError == nil else { return .refused(String(l10n: "Not saved. The hub connection changed.")) }
-            if !queue, !sending, pending != nil { return .behind }
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return .refused(String(l10n: "Not saved.")) }
+        switch await turn(in: command.outboxScope, queue: queue) {
+        case .behind: return .behind
+        case .changed: return .refused(String(l10n: "Not saved. The hub connection changed."))
+        case .stopped: return .refused(String(l10n: "Not saved."))
+        case .go: break
         }
-        if await self.command(command, note: note) { return .saved(sha256: lastControlReceipt?.sha256) }
-        guard let request = pending, request.command == command else {
-            return .refused(sendError ?? storageError ?? String(l10n: "Not saved. This hub does not offer this change."))
+        let outcome = await submitCommand(command, note: note, turnTaken: true)
+        if outcome.confirmed { return .saved(sha256: outcome.receipt?.sha256) }
+        guard let id = outcome.id, let request = outboxQueue.request(id: id) else {
+            return .refused(outcome.failure ?? storageError ?? String(l10n: "Not saved. This hub does not offer this change."))
         }
-        return request.refusal == nil ? .unconfirmed(request.requestID) : refused(request)
+        guard request.refusal == nil else { return refused(request) }
+        // what comes of it later is its caller's (`answer(to:)`): a read or a Try again that confirms it says so
+        awaited.insert(id)
+        return .unconfirmed(id)
+    }
+
+    private enum Turn { case go, behind, changed, stopped }
+
+    /// **A writer's turn in a lane**: the writers that wait for one lane go in the order in which they came, each when
+    /// the lane can take a write (`canWrite(in:)`): at once behind a request that is on its way, and behind one that
+    /// waits with no send only once it went. `.changed`: the hub or its generation changed meanwhile, or this Mac cannot
+    /// keep a request; `.behind`: queue false, and the lane holds a request that waits with no send.
+    private func turn(in scope: OutboxScope, queue: Bool = true) async -> Turn {
+        let hub = hub, database = state?.db, ticket = UUID()
+        admission[scope, default: []].append(ticket)
+        defer {
+            admission[scope]?.removeAll { $0 == ticket }
+            if admission[scope]?.isEmpty == true { admission[scope] = nil }
+        }
+        while true {
+            guard self.hub == hub, state?.db == database, storageError == nil else { return .changed }
+            if admission[scope]?.first == ticket, canWrite(in: scope) { return .go }
+            if !queue, outboxQueue.isStalled(scope) { return .behind }
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return .stopped }
+        }
+    }
+
+    /// Waits for its turn in `scope` (`turn(in:)`); false when the hub or its generation changed meanwhile, or this Mac
+    /// cannot keep a request. A press that writes there goes in the same turn.
+    func writable(in scope: OutboxScope) async -> Bool {
+        await turn(in: scope) == .go
     }
 
     /// **Waits while this Mac cannot write**, as a save does, and says whether it can now: false when the hub or its
     /// generation changed meanwhile, or this Mac cannot keep a request. A control that writes stays as it is while
-    /// another request is on its way, and its press goes when the hub can take it.
+    /// all concurrent scope slots are busy, and its press goes when a slot opens. A press whose lane it knows waits
+    /// for that lane (`writable(in:)`).
     func writable() async -> Bool {
         let hub = hub, database = state?.db
         while !canWrite {
@@ -3357,22 +3805,30 @@ final class FleetStore {
         return true
     }
 
-    /// Waits while the request `id` waits for its answer, then says what came of it.
+    /// Waits while the request `id` waits for its answer, then says what came of it: saved only on its own receipt or
+    /// a read that holds it.
     func answer(to id: UUID) async -> SaveResult {
         let hub = hub
-        while let request = pending, request.requestID == id, request.refusal == nil {
-            guard self.hub == hub else { return .refused(String(l10n: "Not saved. The hub connection changed.")) }
-            do { try await Task.sleep(for: .milliseconds(400)) } catch { return .unconfirmed(id) }
+        awaited.insert(id)
+        while let request = outboxQueue.request(id: resolvedID(for: id)), request.refusal == nil {
+            guard self.hub == hub else {
+                _ = outcome(of: id)
+                return .refused(String(l10n: "Not saved. The hub connection changed."))
+            }
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return .unconfirmed(outcome(of: id).id) }
         }
-        if let request = pending, request.requestID == id { return refused(request) }
-        let receipt = lastControlReceipt
-        return .saved(sha256: receipt?.request_id.lowercased() == id.uuidString.lowercased() ? receipt?.sha256 : nil)
+        let result = outcome(of: id)
+        if let request = outboxQueue.request(id: result.id) { return refused(request) }
+        guard result.confirmed else {
+            return .refused(storageError ?? String(l10n: "Not saved."))
+        }
+        return .saved(sha256: result.receipt?.sha256)
     }
 
     /// Removes a save that the hub refused from the outbox, and gives the hub's words.
     private func refused(_ request: PendingRequest) -> SaveResult {
         guard let refusal = request.refusedByHub else { return .refused(request.refusal ?? "") }
-        discardRefused()
+        discard(refused: request)
         return refusal.status == 409 ? .conflict(refusal.words) : .refused(refusal.words)
     }
 
@@ -3383,7 +3839,7 @@ final class FleetStore {
         return newestReply(agent) > (seenReplies[agent] ?? 0)
     }
 
-    private func newestReply(_ agent: String) -> Int {
+    func newestReply(_ agent: String) -> Int {
         newestReplies[agent] ?? 0
     }
 
@@ -3434,8 +3890,11 @@ final class FleetStore {
         guard takeOverCard == nil else { return }       // the take-over card covers the chat: not read yet
         guard let state else { return }
         let context = "\(hub.absoluteString)\n\(state.db)"
-        if seenContext != context, let window = lastWindow, window.db == state.db, rowsReadFailed != state.db,
-           olderRows.behind(window).contains(.reports) { return }
+        if seenContext != context, let window = lastWindow, window.db == state.db, rowsReadFailed != state.db {
+            if window.seq != nil, cursorCache?.hub == hub {
+                if let head = window.older_rows?.reports, indexedHeads["reports"] != head.mark { return }
+            } else if olderRows.behind(window).contains(.reports) { return }
+        }
         var seen = seenContext == context ? seenReplies : [:]
         if seenContext != context { for agent in state.agents { seen[agent.name] = newestReply(agent.name) } }
         // **Not while the card over the window covers the chat** (`detail`): its replies are read when it closes.
@@ -3452,12 +3911,261 @@ final class FleetStore {
     }
 
     func discardRefused() {
-        guard !sending, let pending, pending.refusal != nil else { return }
+        guard let target = pending else { return }
+        discard(target)
+    }
+
+    /// **The Discard of one refused request**, from the line that shows it (R23): it leaves the Outbox, and the request
+    /// after it in its lane waits for its own Try again. Nothing on its way leaves this way.
+    func discard(_ target: PendingRequest) {
+        guard let current = outboxQueue.request(id: target.requestID) else { return }
+        discard(refused: current)
+    }
+
+    private func discard(refused target: PendingRequest) {
+        guard !isSending(in: target.scope), target.refusal != nil else { return }
         do {
-            try outbox.clear(matching: pending.requestID)
-            self.pending = nil
-            sendError = nil
+            try outbox.clear(matching: target.requestID)
+            outboxQueue.remove(matching: target.requestID)
+            takenWords[target.requestID] = nil
+            sendError = pending?.refusalLine
         } catch { storageError = error.localizedDescription }
+    }
+
+    private func resolvedID(for id: UUID) -> UUID {
+        var current = id
+        var visited = Set<UUID>()
+        while let next = rebasedIDs[current], visited.insert(current).inserted {
+            current = next
+        }
+        return current
+    }
+
+    /// The caller of this request, or of the one that a 409 replaced with it, waits for what comes of it.
+    private func isAwaited(_ id: UUID) -> Bool {
+        awaited.contains(id) || awaited.contains { resolvedID(for: $0) == id }
+    }
+
+    /// **What came of a request that its caller waited for**, taken once (`awaited`): the number that went last, whether
+    /// its own receipt or a read that holds it confirmed it, and a command's receipt. Its marks go with it.
+    private func outcome(of id: UUID) -> (id: UUID, confirmed: Bool, receipt: ControlReceipt?) {
+        let final = resolvedID(for: id)
+        awaited.remove(id)
+        var link = id
+        while let next = rebasedIDs.removeValue(forKey: link) { link = next }
+        return (final, confirmedIDs.remove(final) != nil, controlReceipts.removeValue(forKey: final))
+    }
+
+    /// **The one way a request goes** (R23): saved at the tail of its lane; the lane's claim taken in the same turn when
+    /// no send holds the lane, else the send that holds it carries it in its order; **with every slot taken, the lane
+    /// waits in line for one** (`OutboxQueue.beginSendingOrWait`, R23's first reader of round 5), and the next send that
+    /// gives its slot up gives it there, ahead of that send's next request; and its caller waits until its own
+    /// request has its outcome (`outcome(of:)`). No ID when nothing was saved: the lane could take it no more after a wait
+    /// before this turn (a door call's signing), or the Outbox could not keep it. `takesWords`: its words
+    /// leave their box now, so a second press of Send cannot send them twice (`takeWords`).
+    private func dispatch(_ request: PendingRequest, takesWords: Bool = false,
+                          failureWords: String) async -> Submission {
+        let scope = request.scope
+        guard canWrite(in: scope) else { return Submission() }
+        if let need = request.needID, !request.clarifies, outboxQueue.hasPendingAnswer(for: need) { return Submission() }
+        do {
+            try outbox.enqueue(request)
+            outboxQueue.append(request)
+        } catch OutboxError.queueFull {
+            // the requests that wait fill the Outbox: only this one is not saved, and they go on as they were
+            let words = OutboxError.queueFull.localizedDescription
+            sendError = words
+            return Submission(failure: words)
+        } catch {
+            storageFailed(failureWords, cause: error)
+            return Submission(failure: failureWords)
+        }
+        if takesWords { takeWords(of: request) }
+        awaited.insert(request.requestID)
+        if let claim = outboxQueue.beginSendingOrWait(scope) {
+            await drain(scope, claim: claim)
+        } else {
+            await waitUntilSettled(request.requestID, in: scope)
+        }
+        let result = outcome(of: request.requestID)
+        return Submission(id: result.id, confirmed: result.confirmed, receipt: result.receipt)
+    }
+
+    /// A message's or an answer's send (`dispatch`): nil when nothing was saved, else whether the hub confirmed it.
+    private func submit(_ request: PendingRequest, failureWords: String, takesWords: Bool = false) async -> Bool? {
+        let result = await dispatch(request, takesWords: takesWords, failureWords: failureWords)
+        return result.id == nil ? nil : result.confirmed
+    }
+
+    private func waitUntilSettled(_ id: UUID, in scope: OutboxScope) async {
+        let target = resolvedID(for: id)
+        guard outboxQueue.isSending(in: scope), outboxQueue.request(id: target) != nil else { return }
+        await withCheckedContinuation { continuation in
+            var map = scopeWaiters[scope] ?? [:]
+            map[id] = continuation
+            scopeWaiters[scope] = map
+        }
+    }
+
+    private func wakeSettledWaiters(in scope: OutboxScope) {
+        guard var map = scopeWaiters[scope], !map.isEmpty else { return }
+        var finished: [CheckedContinuation<Void, Never>] = []
+        for (originalID, continuation) in Array(map) {
+            if outboxQueue.request(id: resolvedID(for: originalID)) == nil {
+                map.removeValue(forKey: originalID)
+                finished.append(continuation)
+            }
+        }
+        scopeWaiters[scope] = map.isEmpty ? nil : map
+        for continuation in finished { continuation.resume() }
+    }
+
+    private func wakeAllWaiters(in scope: OutboxScope) {
+        guard let map = scopeWaiters.removeValue(forKey: scope) else { return }
+        for continuation in map.values { continuation.resume() }
+    }
+
+    /// Every caller that waits in a lane, when the lanes' claims end with their hub (`forgetFleet`).
+    private func wakeEveryWaiter() {
+        let all = scopeWaiters
+        scopeWaiters = [:]
+        for map in all.values { for continuation in map.values { continuation.resume() } }
+    }
+
+    /// A request of an old database cannot go. Remove it only after the disk write succeeds.
+    private func pruneOtherGenerations(for database: String) {
+        let gone = Set(outboxQueue.allRequests.filter { $0.hub == hub && $0.database != database }.map(\.requestID))
+        guard !gone.isEmpty, (try? outbox.clear(matching: gone)) != nil else { return }
+        for id in gone { outboxQueue.remove(matching: id); takenWords[id] = nil }
+        if outboxQueue.stalledRequests.isEmpty { sendError = nil }
+    }
+
+    /// **R23's receipt check, at each read that the hub answered**: a lane's head that waits with no receipt (its send
+    /// failed after the hub may have taken it) is done when this state holds its message or its steer, and the next one
+    /// of its lane may go; then the lanes that wait for a slot go. Also at an empty cursor poll (B6 of R24's round-8
+    /// second reader): a frame of the stream can bring the message while its lane still sends, which this check skips,
+    /// and the poll after the send's end then has no change, nor has any read until the hub changes again.
+    private func confirmReceipts(in reading: HubState) throws {
+        for waiting in outboxQueue.stalledRequests where waiting.hub == hub && waiting.database == reading.db {
+            if reading.receipt(for: waiting) != nil || reading.hasSteeringReceipt(for: waiting) {
+                try finish(waiting)
+                outboxQueue.markSuccessorReady(in: waiting.scope)
+            }
+        }
+        drainAllReadyLanes()
+    }
+
+    /// The lanes whose heads wait for a slot go, in line (`OutboxQueue.claimReadyLanes`), each only to the hub and
+    /// generation that this Mac reads. While this Mac cannot keep a request none goes, and each caller that waits in a
+    /// lane that no send holds hears it, as at a send's end.
+    private func drainAllReadyLanes() {
+        guard storageError == nil else {
+            for scope in Array(scopeWaiters.keys) where outboxQueue.claims[scope] == nil { wakeAllWaiters(in: scope) }
+            return
+        }
+        let hub = hub, database = state?.db
+        for (scope, claim) in outboxQueue.claimReadyLanes(where: { $0.hub == hub && $0.database == database }) {
+            Task { await self.drain(scope, claim: claim) }
+        }
+    }
+
+    /// **The send of one lane, under its own claim** (`OutboxQueue.beginSending`): its requests go one after the other,
+    /// each while this send still holds the lane and the request is of this hub and of the generation that this Mac
+    /// reads now, and it stops at the first that gets no receipt or is refused. It gives its claim back once, before
+    /// its last read, and wakes only the callers of its own lane then: a send that began after it holds a claim of its
+    /// own, which this one never ends. **After each request that went it gives its slot up to a lane that waits for
+    /// one** (`OutboxQueue.yieldSlot`): its next request goes behind that lane, and its callers keep waiting for it.
+    private func drain(_ scope: OutboxScope, claim: UUID) async {
+        var yielded = false
+        while outboxQueue.owns(scope, claim: claim), storageError == nil,
+              let head = outboxQueue.head(in: scope), head.refusal == nil, head.hub == hub, head.database == state?.db {
+            outboxQueue.willTransmit(head.requestID)
+            let advanced = await transmitHead(head, claim: claim)
+            if outboxQueue.owns(scope, claim: claim) { wakeSettledWaiters(in: scope) }
+            if !advanced { break }
+            let hub = hub, database = state?.db
+            yielded = outboxQueue.yieldSlot(scope, claim: claim) { $0.hub == hub && $0.database == database }
+            if yielded { break }
+        }
+        if yielded {
+            drainAllReadyLanes()
+        } else if outboxQueue.endSending(scope, claim: claim) {
+            wakeAllWaiters(in: scope)
+            drainAllReadyLanes()
+        }
+        await refresh()
+    }
+
+    /// **His words leave their box when their request is saved** (R23): the box is free for his next message at once,
+    /// and a second press of Send while the first is on its way sends nothing twice. Only words that the box still
+    /// holds as the request carries them: a chat's, an ask's card's, a card's feedback's and a guidance's. They come
+    /// back when the hub refuses the request and the box is still empty (`giveBackWords`); a refusal of login text
+    /// gives nothing back.
+    private func takeWords(of request: PendingRequest) {
+        let text = request.text
+        guard !text.isEmpty, request.replacesRequestID == nil, request.needID == nil else { return }
+        func matches(_ words: String, _ quotes: [ChatQuote]) -> Bool {
+            ChatQuote.compose(quotes, message: words) == text
+        }
+        if case .steer? = request.command {
+            let box = Self.stageKey(of: request)
+            let words = guidanceDrafts[box] ?? "", quotes = stagedQuotes[box] ?? []
+            guard (!words.isEmpty || !quotes.isEmpty), matches(words, quotes) || (quotes.isEmpty && words == text) else { return }
+            guidanceDrafts[box] = nil
+            stagedQuotes[box] = nil
+            takenWords[request.requestID] = .guidance(box, words, quotes)
+        } else if request.command != nil {
+            return
+        } else if let ask = request.ask {
+            let box = Self.stageKey(ask: ask)
+            let words = askDrafts[box] ?? "", quotes = stagedQuotes[box] ?? []
+            guard (!words.isEmpty || !quotes.isEmpty), matches(words, quotes) else { return }
+            askDrafts[box] = nil
+            stagedQuotes[box] = nil
+            takenWords[request.requestID] = .ask(box, words, quotes)
+        } else if let about = request.about {
+            let box = Self.stageKey(about: about, database: request.database)
+            let words = feedbackDrafts[box] ?? "", quotes = stagedQuotes[box] ?? []
+            guard (!words.isEmpty || !quotes.isEmpty), matches(words, quotes) else { return }
+            feedbackDrafts[box] = nil
+            stagedQuotes[box] = nil
+            takenWords[request.requestID] = .about(box, words, quotes)
+        } else {
+            let agent = request.recipient ?? "manager", box = Self.stageKey(agent: agent)
+            let words = draft(for: agent), quotes = stagedQuotes[box] ?? []
+            guard (!words.isEmpty || !quotes.isEmpty), matches(words, quotes) else { return }
+            setDraft("", for: agent)
+            stagedQuotes[box] = nil
+            takenWords[request.requestID] = .chat(agent, words, quotes)
+        }
+    }
+
+    /// The words that a refused request took out of its box go back to it, while the box is empty.
+    private func giveBackWords(of request: PendingRequest) {
+        guard let taken = takenWords.removeValue(forKey: request.requestID) else { return }
+        switch taken {
+        case .chat(let agent, let words, let quotes):
+            let box = Self.stageKey(agent: agent)
+            if draft(for: agent).isEmpty && (stagedQuotes[box] ?? []).isEmpty {
+                setDraft(words, for: agent)
+                if !quotes.isEmpty { stagedQuotes[box] = quotes }
+            }
+        case .ask(let box, let words, let quotes):
+            if (askDrafts[box] ?? "").isEmpty && (stagedQuotes[box] ?? []).isEmpty {
+                if !words.isEmpty { askDrafts[box] = words }
+                if !quotes.isEmpty { stagedQuotes[box] = quotes }
+            }
+        case .about(let box, let words, let quotes):
+            if (feedbackDrafts[box] ?? "").isEmpty && (stagedQuotes[box] ?? []).isEmpty {
+                if !words.isEmpty { feedbackDrafts[box] = words }
+                if !quotes.isEmpty { stagedQuotes[box] = quotes }
+            }
+        case .guidance(let box, let words, let quotes):
+            if (guidanceDrafts[box] ?? "").isEmpty && (stagedQuotes[box] ?? []).isEmpty {
+                if !words.isEmpty { guidanceDrafts[box] = words }
+                if !quotes.isEmpty { stagedQuotes[box] = quotes }
+            }
+        }
     }
 
     /// **How often a message sends its gift again, and after how long**: a 409, 500, 502 or 503 of a gift
@@ -3468,29 +4176,53 @@ final class FleetStore {
     static let giftTries = 3
     static var giftPause: Duration = .seconds(2)
 
-    /// `rebased` is true for the one send that follows a stale-base 409, so it is never tried twice. `giftTry`: the
-    /// sends of the same request that came before this one, after a gift's 409 or 5xx (`giftTries`).
-    private func transmit(_ request: PendingRequest, rebased: Bool = false, giftTry: Int = 0) async {
-        sending = true
-        sendError = nil
-        defer { sending = false }
+    /// Transmits the FIFO head of `request.scope` under the send's `claim`. Returns `true` when `request` (or its
+    /// 409-rebased replacement) was confirmed and cleared from `outboxQueue`, allowing the next queued item in
+    /// `request.scope` to transmit. **An answer that comes after its send lost the lane** (its hub was forgotten
+    /// meanwhile, `forgetFleet`) changes nothing: no box, no card and no request of the next fleet.
+    private func transmitHead(_ request: PendingRequest, claim: UUID, rebased: Bool = false, giftTry: Int = 0) async -> Bool {
+        let scope = request.scope
+        if outboxQueue.stalledRequests.isEmpty { sendError = nil }
         do {
-            if request.command != nil { lastControlReceipt = try await client.command(request) }
-            else { lastReceipt = try await client.send(request) }
+            if request.command != nil {
+                let receipt = try await client.command(request)
+                guard outboxQueue.owns(scope, claim: claim) else { return false }
+                // only a caller that waits for this request reads its receipt, and takes it (`outcome(of:)`)
+                if isAwaited(request.requestID) { controlReceipts[request.requestID] = receipt }
+            } else {
+                let receipt = try await client.send(request)
+                guard outboxQueue.owns(scope, claim: claim) else { return false }
+                lastReceipt = receipt
+                sendReceiptsByScope[scope] = receipt
+            }
             try finish(request)
+            return true
         } catch {
+            guard outboxQueue.owns(scope, claim: claim) else { return false }
             // A concurrent read may already have reconciled this exact request.
-            guard pending?.requestID == request.requestID else { return }
-            if let error = error as? HubError, error.conflict, !rebased, let next = await rebase(request) {
-                await transmit(next, rebased: true)
-                return
+            guard outboxQueue.head(in: scope)?.requestID == request.requestID else {
+                return outboxQueue.request(id: request.requestID) == nil
+            }
+            if let error = error as? HubError, error.conflict, !rebased {
+                if let next = await rebase(request, claim: claim) {
+                    if isAwaited(request.requestID) { rebasedIDs[request.requestID] = next.requestID }
+                    return await transmitHead(next, claim: claim, rebased: true)
+                }
+                // (its read of the base waited: a send that lost its lane meanwhile, to `forgetFleet` or a new
+                // generation, writes nothing back, and a request that left its lane comes back to no file)
+                guard outboxQueue.owns(scope, claim: claim) else { return false }
+                guard outboxQueue.head(in: scope)?.requestID == request.requestID else {
+                    return outboxQueue.request(id: request.requestID) == nil
+                }
             }
             if case HubError.refusal(let refused) = error, let gift = refused.refusedGift,
                request.givenFiles.contains(gift), [409, 500, 502, 503].contains(refused.status), giftTry + 1 < Self.giftTries {
                 try? await Task.sleep(for: Self.giftPause * (giftTry + 1))
-                guard pending?.requestID == request.requestID, pending?.refusal == nil else { return }
-                await transmit(request, rebased: rebased, giftTry: giftTry + 1)
-                return
+                guard outboxQueue.owns(scope, claim: claim), let current = outboxQueue.head(in: scope),
+                      current.requestID == request.requestID, current.refusal == nil else {
+                    return outboxQueue.request(id: request.requestID) == nil
+                }
+                return await transmitHead(request, claim: claim, rebased: rebased, giftTry: giftTry + 1)
             }
             // A gift that the hub refused (`refused_gift`, owner API 1.304) is about the skill, never about login text in
             // his words: it is refused as any message is, and its chip says so too (`skillRefused`).
@@ -3501,22 +4233,42 @@ final class FleetStore {
                 answers = [:]
                 agentDrafts = [:]
                 guidanceDrafts = [:]
+                feedbackDrafts = [:]
                 askDrafts = [:]
+                stagedQuotes = [:]
+                clarifying = nil
                 cancelEdit()
-                do { pending = try outbox.rejectSecret(matching: request.requestID, drafts: AppDefaults.store) }
-                catch { storageError = String(l10n: "Cannot remove rejected text from local storage. Sending is blocked.") }
+                // no box gets words back that a request took from it before this refusal (`takeWords`)
+                takenWords = [:]
+                // The refused request stays with no words, and the requests behind it in its lane leave unsent: their
+                // callers learn it (`outcome(of:)`). The other lanes stay as they are. Memory takes what was written,
+                // never a new read of a file that may still hold the words.
+                do {
+                    let refusal = try outbox.rejectSecret(matching: request.requestID, drafts: AppDefaults.store)
+                    outboxQueue.sync(with: refusal.remaining)
+                    if !refusal.persisted {
+                        storageError = String(l10n: "Cannot remove rejected text from local storage. Sending is blocked.")
+                    }
+                } catch {
+                    if let refusal = Outbox.scrubbing(outboxQueue.allRequests, rejecting: request.requestID) {
+                        outboxQueue.sync(with: refusal.remaining)
+                    }
+                    storageError = String(l10n: "Cannot remove rejected text from local storage. Sending is blocked.")
+                }
                 sendError = String(l10n: "The hub refused registered login text.")
             } else if let error = error as? HubError, case .refusal(let refusal) = error, error.definitiveRefusal || error.conflict {
                 var refused = request
                 refused.refuse(refusal)
-                do { try outbox.save(refused); pending = refused }
+                // (in its own place only: a request that is no longer in the file is never written back)
+                do { try outbox.replace(matching: request.requestID, with: refused); outboxQueue.update(refused) }
                 catch { storageError = String(l10n: "Cannot save the refusal. The original request is retained.") }
+                giveBackWords(of: request)
                 sendError = error.localizedDescription
             } else {
                 sendError = String(l10n: "Receipt not confirmed. The saved request is kept; refresh to check it or retry the same request.")
             }
+            return false
         }
-        await refresh()
     }
 
     /// The one retry a 409 deserves, and only when the base really moved.
@@ -3527,22 +4279,22 @@ final class FleetStore {
     /// when it has moved and the command still means the same against it, saves the same command against the fresh
     /// base with a new request UUID — the hub refuses the old UUID with another body — and that one is sent once.
     /// A base that did not move means the 409 was one of the final kinds, and nothing is retried.
-    private func rebase(_ request: PendingRequest) async -> PendingRequest? {
+    private func rebase(_ request: PendingRequest, claim: UUID) async -> PendingRequest? {
         guard let command = request.command, let base = command.base, command.rebasesSafely,
               let fresh = try? await client.currentBase(for: command, hub: request.hub, database: request.database),
-              fresh != base, let rebuilt = command.rebased(to: fresh),
-              pending?.requestID == request.requestID else { return nil }
+              fresh != base, let rebuilt = command.rebased(to: fresh), outboxQueue.owns(request.scope, claim: claim),
+              outboxQueue.head(in: request.scope)?.requestID == request.requestID else { return nil }
+        // (in the same lane, in the same place: a finding keeps the task of its lane)
         let next = PendingRequest(hub: request.hub, database: request.database, client: request.client,
-                                  command: rebuilt, attachments: request.attachments, text: request.text)
+                                  command: rebuilt, attachments: request.attachments, orderingTask: request.orderingTask,
+                                  text: request.text)
         do {
-            try outbox.clear(matching: request.requestID)
-            try outbox.save(next)
+            try outbox.replace(matching: request.requestID, with: next)
+            outboxQueue.replace(matching: request.requestID, with: next)
+            return next
         } catch {
-            try? outbox.save(request)
             return nil
         }
-        pending = next
-        return next
     }
 
     private func finish(_ request: PendingRequest) throws {
@@ -3551,33 +4303,33 @@ final class FleetStore {
             // Commands have no chat draft and are acknowledged by their own receipt. A guidance's files that the hub
             // took leave its box.
             if case .steer = command {
-                let box = Self.stageKey(of: request)
-                clearStaged(box, sent: request.attachments)
-                if guidanceDrafts[box] == request.text { guidanceDrafts[box] = nil }
+                clearStaged(Self.stageKey(of: request), sent: request.attachments)
             }
         } else if request.replacesRequestID != nil {
             if editingMessage?.id == request.replacesRequestID { cancelEdit() }
         } else if request.needID == nil, let ask = request.ask {
-            // An ask's card empties its own field, and leaves the chat's draft as it is.
-            let box = Self.stageKey(ask: ask)
-            if askDrafts[box]?.trimmingCharacters(in: .whitespacesAndNewlines) == request.text { askDrafts[box] = nil }
-            clearStaged(box, sent: request.attachments + request.givenFiles)
+            // An ask's card's files leave its own field, and the chat's stay as they are. **Its words left the field
+            // when the request was saved** (`takeWords`, R23): words that he typed there since, the same ones too,
+            // stay.
+            clearStaged(Self.stageKey(ask: ask), sent: request.attachments + request.givenFiles)
         } else if request.needID == nil, let about = request.about {
-            // A card's feedback empties its own box, and leaves the chat's draft as it is.
-            let box = Self.stageKey(about: about, database: request.database)
-            if feedbackDrafts[box]?.trimmingCharacters(in: .whitespacesAndNewlines) == request.text { feedbackDrafts[box] = nil }
-            clearStaged(box, sent: request.attachments)
+            // A card's feedback's files leave its own box (its words left at the save), and the chat's stay as they
+            // are.
+            clearStaged(Self.stageKey(about: about, database: request.database), sent: request.attachments)
         } else if request.needID == nil {
-            let agent = request.recipient ?? "manager"
-            if draft(for: agent).trimmingCharacters(in: .whitespacesAndNewlines) == request.text { setDraft("", for: agent) }
-            clearStaged(Self.stageKey(agent: agent), sent: request.attachments + request.givenFiles)
+            // (its words left the box at the save: the box holds only what he typed since)
+            clearStaged(Self.stageKey(agent: request.recipient ?? "manager"),
+                        sent: request.attachments + request.givenFiles)
         } else if let id = request.needID {
             if answers[String(id)]?.trimmingCharacters(in: .whitespacesAndNewlines) == request.text {
                 answers[String(id)] = nil
             }
             clearStaged(Self.stageKey(need: id), sent: request.attachments)
         }
-        pending = nil
-        sendError = nil
+        outboxQueue.remove(matching: request.requestID)
+        takenWords[request.requestID] = nil
+        // its own receipt, or a read that holds it: the one way its caller hears that it went
+        if isAwaited(request.requestID) { confirmedIDs.insert(request.requestID) }
+        sendError = outboxQueue.stalledRequests.isEmpty ? nil : pending?.refusalLine
     }
 }

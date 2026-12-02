@@ -131,6 +131,10 @@ internal sealed class LaneView : Grid
     private readonly ScrollViewer scroll;
     private readonly StackPanel footer = new();
 
+    public Action? MoreRows { get; set; }
+    private int shown;
+    private int total;
+
     public LaneView(ILaneContext context)
     {
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -161,6 +165,11 @@ internal sealed class LaneView : Grid
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             IsTabStop = false,
         };
+        scroll.ViewChanged += (_, _) =>
+        {
+            if (shown < total && scroll.VerticalOffset + scroll.ViewportHeight >= scroll.ExtentHeight - 80)
+                MoreRows?.Invoke();
+        };
         SetRow(scroll, 1);
         Children.Add(scroll);
     }
@@ -178,6 +187,8 @@ internal sealed class LaneView : Grid
 
     public void Show(string heading, int number, IReadOnlyList<LaneCard> next)
     {
+        shown = next.Count;
+        total = number;
         title.Text = heading;
         count.Text = number.ToString(System.Globalization.CultureInfo.CurrentCulture);
         cards.Show(next);
@@ -231,6 +242,7 @@ internal sealed class EndedView : StackPanel
         more.Click += (_, _) =>
         {
             open = !open;
+            ExpansionChanged?.Invoke();
             DrawRest();
         };
         Children.Add(new ItemsRepeater
@@ -250,6 +262,7 @@ internal sealed class EndedView : StackPanel
         DrawRest();
     }
 
+    public Action? ExpansionChanged { get; set; }
     public bool IsOpen => open;
 
     public void Show(IReadOnlyList<EndedLine> first, string? moreText, IReadOnlyList<(string Day, IReadOnlyList<EndedLine> Rows)> byDay)

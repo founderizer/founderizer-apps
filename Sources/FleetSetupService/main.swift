@@ -78,7 +78,7 @@ final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendab
                     reply(false, "The setup executor is not included in this build."); return
                 }
                 events = []; timeline = SetupTimeline(); failure = ""; retainedBytes = 0; lineBuffer = Data()
-                try launch(python: python, arguments: config.arguments)
+                try launch(python: python, arguments: config.arguments, isolated: config.isolatedClient == true)
                 reply(true, "")
             } catch { reply(false, "Setup could not start. Check the server fields and local Python installation.") }
         }
@@ -125,7 +125,7 @@ final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendab
         }
     }
 
-    private func launch(python: String, arguments: [String]) throws {
+    private func launch(python: String, arguments: [String], isolated: Bool) throws {
         // Move pipe descriptors above stdio before spawn actions; this avoids dup2 collisions.
         func channel() throws -> [Int32] {
             var raw: [Int32] = [0, 0]
@@ -167,6 +167,13 @@ final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendab
         var environment = ProcessInfo.processInfo.environment
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         environment["HOME"] = NSHomeDirectory()
+        if isolated {
+            let client = AppFolders.Build.development.clientDirectory(in: URL(fileURLWithPath: NSHomeDirectory()))
+            environment["FOUNDERIZER_DEV_CLIENT"] = "1"
+            environment["FLEET_HOME"] = client.appendingPathComponent("setup").path
+        } else {
+            environment.removeValue(forKey: "FOUNDERIZER_DEV_CLIENT")
+        }
         var envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
         var pid: pid_t = 0
@@ -218,6 +225,11 @@ final class Listener: NSObject, NSXPCListenerDelegate {
     init(requirement: String) { self.requirement = requirement }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard connection.effectiveUserIdentifier == getuid() else { return false }
+        // A development app opened with --connect-live-fleet reads the live state, and so does this service from its
+        // first read of its state (its SSH ledger): launchd gave it none of the app's arguments or environment.
+        if AppFolders.Build.liveOptIn(pid: connection.processIdentifier) {
+            setenv(AppFolders.Build.liveVariable, "1", 1)
+        }
         connection.setCodeSigningRequirement(requirement)
         let service = SetupService()
         connection.exportedInterface = NSXPCInterface(with: FleetSetupServiceProtocol.self)

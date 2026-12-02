@@ -114,6 +114,34 @@ public sealed class InstallTests
         Assert.IsNull(InstallFolder.Holding(Path.Combine(folder.Root, "updates", "2")));
     }
 
+    /// <summary>**A start while an update waits leaves the update waiting** (the launcher's Choose, LaunchPlan; the app runs
+    /// as one copy for each store). The bugs that this catches: a start from Start while the app runs tries the waiting
+    /// build, which meets the running copy's gate, hands the start over and ends before its first good start, so the
+    /// launcher keeps it as failed and the updater never offers it again; and a hand-over counted as a failure, also in the
+    /// update's own restart that met a copy started from Start. So: no waiting build is tried while an app of the install
+    /// runs, one is tried while none runs (and not once it failed or its program is gone), a hand-over is no failure, and
+    /// every other end before the first good start still is (0, the proofs' way back 3, a crash's end).</summary>
+    [TestMethod]
+    public void AStartWhileAnUpdateWaitsLeavesTheUpdateWaiting()
+    {
+        var folder = new InstallFolder(Path.Combine(scratch, "Founderizer"));
+        folder.SetCurrent(101);
+        folder.SetNext(102);
+        Assert.IsNull(LaunchPlan.TriesNext(folder, appRuns: false), "no program of build 102 yet");
+        Directory.CreateDirectory(folder.BuildFolder(102));
+        File.WriteAllText(folder.AppOf(102), "");
+        Assert.IsNull(LaunchPlan.TriesNext(folder, appRuns: true), "the app runs: build 102 waits for the update's restart");
+        Assert.AreEqual(102L, LaunchPlan.TriesNext(folder, appRuns: false));
+        folder.MarkFailed(102);
+        folder.SetNext(102);
+        Assert.IsNull(LaunchPlan.TriesNext(folder, appRuns: false), "a failed build is not tried again");
+
+        Assert.IsFalse(LaunchPlan.Failed(goodStart: false, OneCopy.HandedOver), "a hand-over");
+        foreach (var code in new[] { 0, 1, 3, CrashReports.FaultExit })
+            Assert.IsTrue(LaunchPlan.Failed(goodStart: false, code), "an end with " + code);
+        Assert.IsFalse(LaunchPlan.Failed(goodStart: true, 0));
+    }
+
     [TestMethod]
     public void AReleaseBuildTrustsTheLinesOfTheTwoKeyFiles()
     {

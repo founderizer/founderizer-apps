@@ -155,11 +155,12 @@ struct SettingsPage: View {
                 }
                 // **Each action only while it can act, never grey** (review B2i), as the Mac's pending bar: Discard
                 // for a refused write, which nothing sends any more; Try again while the hub can take it.
+                // (both act on the request that this row shows, R23)
                 if pending.refusal != nil {
-                    Button("Discard", role: .destructive) { store.discardRefused() }
+                    Button("Discard", role: .destructive) { store.discard(pending) }
                         .accessibilityIdentifier("discard-pending")
-                } else if store.canRetry {
-                    Button("Try again") { Task { await store.retry() } }
+                } else if store.canRetry(pending) {
+                    Button("Try again") { Task { await store.retry(pending) } }
                         .accessibilityIdentifier("retry-pending")
                 }
             } header: {

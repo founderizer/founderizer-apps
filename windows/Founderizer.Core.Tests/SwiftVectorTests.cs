@@ -153,11 +153,12 @@ public sealed class SwiftVectorTests
         foreach (var t in Vectors.Read("swift-words.json").GetProperty("inline").EnumerateArray())
         {
             var text = t.GetProperty("text").GetString()!;
-            // The PC opens only http, https and mailto: any other address is its words with no link.
+            // A link that LinkRule does not open (http and mailto too) is its words with no link, as the Mac's card
+            // draws it with its twin of the rule (Needs you's CardNames.linksThatOpen, in build).
             var expected = t.GetProperty("runs").EnumerateArray().Select(r => new InlineRun(
                 r.GetProperty("text").GetString()!, r.GetProperty("bold").GetBoolean(), r.GetProperty("italic").GetBoolean(),
                 r.GetProperty("struck").GetBoolean(), r.GetProperty("code").GetBoolean(),
-                r.TryGetProperty("link", out var link) && InlineMarks.OpensInBrowser(link.GetString()!) ? link.GetString() : null)).ToList();
+                r.TryGetProperty("link", out var link) && LinkRule.Opens(link.GetString()) is not null ? link.GetString() : null)).ToList();
             for (var i = expected.Count - 1; i > 0; i--)
                 if (expected[i - 1] with { Text = expected[i].Text } == expected[i])
                 {
@@ -177,11 +178,6 @@ public sealed class SwiftVectorTests
                      .SelectMany(t => t.GetProperty("blocks").EnumerateArray().Select(b => b.GetProperty("text").GetString()!))
                      .Concat(["**a**_b_", "*a **b** c*", "~~**x**~~", "[a](b) [c](https://example.com)", "\\`x\\`", ""]))
             Assert.AreEqual(InlineMarks.Plain(text), string.Concat(InlineMarks.Runs(text).Select(r => r.Text)), text);
-        Assert.IsFalse(InlineMarks.OpensInBrowser("javascript:alert(1)"));
-        Assert.IsFalse(InlineMarks.OpensInBrowser("file:///etc/passwd"));
-        Assert.IsFalse(InlineMarks.OpensInBrowser("docs/page"));
-        Assert.IsTrue(InlineMarks.OpensInBrowser("HTTPS://example.com"));
-        Assert.IsTrue(InlineMarks.OpensInBrowser("mailto:help@example.com"));
     }
 
     [TestMethod]

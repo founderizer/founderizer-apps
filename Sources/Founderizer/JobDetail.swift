@@ -64,9 +64,11 @@ struct JobDetail: View {
             // No selection of their words here: the card of a job has no thread to select in.
             FeedbackRows(store: store, messages: state.messages(aboutJob: level), state: state, feedback: feedback,
                          sent: feedbackSent, selection: nil)
+                .quotableMessages(composer: feedback.map { FleetStore.stageKey(about: $0.about, database: state.db) } ?? "",
+                                  store: store, enabled: feedback != nil)
             // **An answer that the hub did not confirm, at the card's foot**, with its Retry and Discard: the window's
             // own request line is under the card's dim, as for the task level (`TaskDetail`).
-            if store.pending != nil, !store.sending {
+            if store.stalledRequest != nil {
                 PendingBar(store: store).clipShape(RoundedRectangle(cornerRadius: FormMetrics.radius))
             }
             // **His feedback on the job, at the card's foot** (design part 2), to the job's agent where its chat can

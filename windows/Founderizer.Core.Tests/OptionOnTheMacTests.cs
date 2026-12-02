@@ -123,15 +123,16 @@ public sealed class OptionOnTheMacTests
         Assert.IsTrue(store.State.HeldAnswers.IsEmpty && store.State.WaitingPresses.IsEmpty, "nothing waits on a card");
         Assert.IsTrue(Item(store, 1).IsOpen && Item(store, 2).IsOpen, "the cards stay open");
 
-        // Another option goes, and the hub holds its answer: the store cannot write while it waits.
+        // Another option goes, and the hub holds its answer: card 1's scope cannot take another write while it waits.
         hub.Hold = new ManualResetEventSlim(false);
         store.Press(1, 2);
         for (var i = 0; i < 200 && !store.State.Sending; i++) await Task.Delay(25);
-        Assert.IsFalse(store.State.CanWrite(clock.Now), "a write is on its way");
+        Assert.IsFalse(store.State.CanWrite(OutboxScope.Need(1), clock.Now), "card 1's write is on its way");
+        store.Press(1, 0);
         store.Press(2, 0);
         Assert.IsTrue(store.State.WaitingPresses.IsEmpty, "a press that waits for the store waits with no such option");
         hub.Hold.Set();
-        for (var i = 0; i < 200 && !store.State.CanWrite(clock.Now); i++) await Task.Delay(25);
+        for (var i = 0; i < 200 && !store.State.CanWrite(OutboxScope.Need(1), clock.Now); i++) await Task.Delay(25);
         Assert.AreEqual(2, hub.Writes.Single().Body.GetProperty("choice").GetInt32(), "another option goes");
 
         // The card's other ticks go: the wall is the first option's, not the card's.

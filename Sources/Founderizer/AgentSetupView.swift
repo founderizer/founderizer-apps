@@ -118,9 +118,10 @@ final class AgentSettingsModel {
         withAnimation(SaveState.motion(from: states[field], to: state)) { states[field] = state }
     }
 
-    /// The same request again while it waits for its answer; else the refused value as a new save.
+    /// The same request again while it waits for its answer, in its own lane (R23: never another row's or chat's
+    /// request that waits meanwhile); else the refused value as a new save.
     func retry(_ field: Field, store: FleetStore) {
-        if let unanswered, unanswered.field == field { Task { await store.retry() } }
+        if let unanswered, unanswered.field == field { Task { await store.retry(request: unanswered.id) } }
         else if let edit = values[field] { save(edit, store: store) }
     }
 
@@ -189,6 +190,15 @@ final class AgentSettingsModel {
             switch result {
             case .saved:
                 await readTeam()
+                if case .capabilities(let desired) = edit,
+                   let name = team.members.first(where: { $0.agent == agent })?.placement?.machine ?? machine?.machine {
+                    let before = line.can ?? can
+                    let enabled = desired.contains("browser") && desired.contains("shell")
+                    if enabled != (before.contains("browser") && before.contains("shell")) {
+                        BrowserProvisioning.apply(on: name, store: store, hub: hub, database: database,
+                                                  intent: .init(agent: agent, enabled: enabled))
+                    }
+                }
                 return .saved
             case .conflict(let reason): words = reason
             case .refused(let reason): return .failed(reason)

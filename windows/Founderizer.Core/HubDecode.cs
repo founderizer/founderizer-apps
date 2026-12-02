@@ -145,7 +145,7 @@ public static class HubDecode
         return null;
     }
 
-    private static bool SecretIsObject(OwnerNeed need) =>
+    internal static bool SecretIsObject(OwnerNeed need) =>
         need.RawSecret is null || need.RawSecret.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Null;
 
     /// <summary>GET /ui/mobile/chat/&lt;agent&gt; (MobileClient.chat): the page of the generation and agent asked for.</summary>

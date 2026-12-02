@@ -489,3 +489,22 @@ internal sealed partial class OwnerKeys
     [GeneratedRegex(@"\A[0-9a-f]{16}\z", RegexOptions.CultureInvariant)]
     private static partial Regex FleetId();
 }
+
+/// <summary>**The owner keys as the central vault's round looks them up** (piece U4b-1, <c>VaultRound</c>): the TPM's or the
+/// software key, <see cref="OwnerKeyState.Unavailable"/> as a read that failed, which makes no key, and
+/// <see cref="OwnerKeyState.Gone"/> as a key of another PC, which only the owner's Set up replaces. <see cref="Make"/> is
+/// the one above: a key only where the box holds no value for the fleet.</summary>
+internal sealed partial class OwnerKeys : Founderizer.Setup.RootJobs.IOwnerKeyStore
+{
+    Founderizer.Setup.RootJobs.OwnerKeyLook Founderizer.Setup.RootJobs.IOwnerKeyStore.Look(string fleet)
+    {
+        var found = Key(fleet);
+        return found.State switch
+        {
+            OwnerKeyState.Held => new(Founderizer.Setup.RootJobs.OwnerKeyFound.Held, found.Key),
+            OwnerKeyState.None => new(Founderizer.Setup.RootJobs.OwnerKeyFound.None),
+            OwnerKeyState.Gone => new(Founderizer.Setup.RootJobs.OwnerKeyFound.OtherPc, Code: found.Code, Why: found.Why),
+            _ => new(Founderizer.Setup.RootJobs.OwnerKeyFound.NotNow, Code: found.Code, Why: found.Why),
+        };
+    }
+}

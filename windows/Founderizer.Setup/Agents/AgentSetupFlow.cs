@@ -43,26 +43,40 @@ public sealed record AgentPage(AgentSetupPage Kind, string? Runtime = null)
 /// owner's reads of the PC: GET /ui/mobile's row (its role, runtime, active, and the sessions that its helper lists),
 /// GET /ui/servers (it is placed when a server lists it: the hub lists no agent whose team.json entry says
 /// <c>"placed": false</c>), and GET /ui/machines (its machine's sign-in of its own runtime, null for a stale reading, as
-/// the hub's <c>signed_in_now</c> says it).</summary>
+/// the hub's <c>signed_in_now</c> says it). <c>Provider</c> (PC piece U5f): the AI of an agent on a key or a model server,
+/// from GET /ui/team (the Mac reads it as <c>model_account</c> of GET /ui/state, which GET /ui/mobile does not have).
+/// <c>AccountUnread</c>: an agent of an account's program (<see cref="ModelProviders.IsAccountProgram"/>) on a hub with
+/// such accounts, whose team no read of this setup has given yet; its setup takes it for such an agent until one does.</summary>
 public sealed record SetupAgent(string Name, string Role, string Runtime, bool? Active, bool Placed, bool? SignedIn,
-                                string? Alive = null, bool? ChatReady = null, bool AtLimit = false, double? LastSeen = null)
+                                string? Alive = null, bool? ChatReady = null, bool AtLimit = false, double? LastSeen = null,
+                                ModelProvider? Provider = null, bool AccountUnread = false)
 {
-    public static SetupAgent Of(MobileAgent row, ServerList? servers, MachineList? machines)
+    public static SetupAgent Of(MobileAgent row, ServerList? servers, MachineList? machines) => Of(row, servers, machines, null, false);
+
+    /// <summary>The agent as its setup reads it, with the team that says its account (<paramref name="accounts"/>: the hub
+    /// has accounts with a kind, <see cref="ModelProviders.Feature"/>).</summary>
+    public static SetupAgent Of(MobileAgent row, ServerList? servers, MachineList? machines, TeamReading? team, bool accounts)
     {
         var machine = machines?.Of(row.Name);
         var signedIn = machine is null || machine.Stale == true ? null : machine.SignedIn(row.Runtime);
         var placed = servers is null || servers.ServerOf(row.Name) is not null;
+        var onAccount = accounts && ModelProviders.IsAccountProgram(row.Runtime);
         return new SetupAgent(row.Name, row.Role, row.Runtime, row.Active, placed, signedIn, row.Alive, null, row.Limit is not null,
-                              row.LastSeen);
+                              row.LastSeen, onAccount ? team?.ModelAccountOf(row.Name)?.Provider : null, onAccount && team is null);
     }
+
+    /// <summary>**An agent on a key or a model server** (the Mac's <c>modelProvider != nil</c>), or one that its setup takes
+    /// for such an agent until its team reads.</summary>
+    public bool OnAccount => Provider is not null || AccountUnread;
 
     /// <summary>The helper answered in the last minute of the hub's own clock.</summary>
     public bool HelperIsRecent(double serverTime) => LastSeen is { } seen && serverTime - seen >= -5 && serverTime - seen < 60;
 }
 
 /// <summary>**The rules of an agent's setup, as the pages its screen shows in place of its chat** (the Mac's
-/// FleetCore/AgentSetupFlow.swift). The PC has no agent on a key or a model server in step 2 (its seal is wave B, its
-/// pages wave C): the Mac's branches for <c>modelProvider</c> are not here.</summary>
+/// FleetCore/AgentSetupFlow.swift), with the Mac's branches of an agent on a key or a model server (<c>modelProvider</c>;
+/// PC piece U5f: <see cref="SetupAgent.OnAccount"/>): it has no sign-in, so its setup is its install, then "Setting up",
+/// while it is not active.</summary>
 public static class AgentSetupFlow
 {
     /// <summary>The hub features that the setup pages stand on. A hub without one of them keeps the agent's chat.</summary>
@@ -76,6 +90,9 @@ public static class AgentSetupFlow
     public static bool Shows(SetupAgent? agent, IReadOnlyList<string> features, bool placing = false)
     {
         if (agent is null || !Features.All(features.Contains)) return false;
+        // An agent on a key or a model server has no sign-in (the Mac's picture 8, "Yes, as shown"): its setup is the
+        // install, then "Setting up", while it is not active.
+        if (agent.OnAccount) return agent.Active == false;
         if (!MachineLogin.CanSignIn(agent.Runtime)) return false;
         return agent.Active == false || agent.SignedIn == false || Places(agent, features, placing);
     }
@@ -99,7 +116,7 @@ public static class AgentSetupFlow
     /// <summary>**Adding an agent ends** on a reading that answered: its setup no longer shows and its chat can answer, or
     /// the hub no longer lists it.</summary>
     public static bool AddingEnds(SetupAgent? agent, IReadOnlyList<string> features, bool placing = false) =>
-        agent is null || (!Shows(agent, features, placing) && agent.ChatReady != false);
+        agent is null || (!Shows(agent, features, placing) && (agent.OnAccount || agent.ChatReady != false));
 
     /// <summary>**A server it can go on**: one that the hub offers for a new agent and that has none yet, and not the
     /// hub's own.</summary>
@@ -183,28 +200,50 @@ public static class AgentSetupFlow
         return AgentPage.Of(AgentSetupPage.Provider);
     }
 
+    /// <summary>**The page of an agent on a key or a model server** (the Mac's <c>accountPage</c>, picture 8): its install
+    /// while it runs, then the activation under "Setting up", with no sign-in page and no provider page. An install that
+    /// stopped is the activation's page too: its one orange line over Try again, as a stopped check is.</summary>
+    public static AgentPage AccountPage(ServerJob? job, string runtime) =>
+        job is { IsOpen: true } ? AgentPage.Installing(job.Runtime ?? runtime) : AgentPage.Of(AgentSetupPage.Activate);
+
     /// <summary>Its machine reports the agent's own provider loaded and signed in.</summary>
     public static bool SignedIn(string runtime, MachineStatus? machine) =>
         machine is { Stale: not true } && machine.Runtime.Name == runtime && machine.Runtime.SignedIn == true;
 
     /// <summary>**Why the setup stopped the last time, in the hub's own words**, for the provider page: an install or a
     /// preparation of this agent that failed, or a sign-in that failed while it is still signed out. Nothing while either
-    /// goes on, once it is signed in, or for one that only waited too long for the owner.</summary>
-    public static string? Stopped(string runtime, ServerJob? job, MachineStatus? machine)
+    /// goes on, once it is signed in, or for one that only waited too long for the owner. **For an agent on a key or a model
+    /// server** (<paramref name="provider"/>; PC piece U5f) only its install that failed, named by the AI that the owner
+    /// picked, by the line that the hub's code says (owner API 1.186), without the step that Try again under it is.</summary>
+    public static string? Stopped(string runtime, ServerJob? job, MachineStatus? machine, ModelProvider? provider = null)
     {
-        if (SignedIn(runtime, machine)) return null;
-        if (machine is not null && SignIn.Line(machine, working: false) is { Warn: true } line) return machine.Login?.Reason ?? line.Says;
+        if (provider is null && SignedIn(runtime, machine)) return null;
+        if (provider is null && machine is not null && SignIn.Line(machine, working: false) is { Warn: true } line)
+            return machine.Login?.Reason ?? line.Says;
         if (job is { State: "failed" } && job.TimedOut != true)
-            return Offline(job.Detail, runtime, machine?.Machine) ?? Trimmed(job.Detail) ?? "The install stopped.";
+        {
+            if (provider is { } picked)
+                switch (job.CodeName)
+                {
+                    case "install_offline":
+                        return (job.NameMap?.GetValueOrDefault("server") ?? machine?.Machine) is { } place
+                            ? $"{picked.Label()} did not install: {place} could not reach the internet."
+                            : $"{picked.Label()} did not install: its server could not reach the internet.";
+                    case "install_failed":
+                        return $"{picked.Label()} did not install.";
+                }
+            return Offline(job.Detail, runtime, machine?.Machine, provider) ?? Trimmed(job.Detail) ?? "The install stopped.";
+        }
         return null;
     }
 
     /// <summary>**An install that could not reach the internet, in plain words**: the hub's detail carries the system's
     /// own code ("… (ETIMEDOUT)").</summary>
-    internal static string? Offline(string? detail, string runtime, string? server)
+    internal static string? Offline(string? detail, string runtime, string? server, ModelProvider? provider = null)
     {
         if (detail is null || !new[] { "ETIMEDOUT", "ECONNRESET", "EAI_AGAIN" }.Any(detail.Contains)) return null;
-        var name = SignIn.ProviderName(runtime);
+        // An agent on a key or a model server is named by the AI that the owner picked, never by its program.
+        var name = provider?.Label() ?? SignIn.ProviderName(runtime);
         return server is not null ? $"{name} did not install: {server} could not reach the internet."
                                   : $"{name} did not install: its server could not reach the internet.";
     }

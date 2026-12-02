@@ -3,6 +3,7 @@ import Foundation
 public struct HubState: Decodable, Sendable {
     public let schema_version: Int
     public let db: String
+    public private(set) var seq: Int64?
     public let time: Double
     public let manager_flag: String?
     public let manager_warning: ManagerWarning?
@@ -20,23 +21,23 @@ public struct HubState: Decodable, Sendable {
     /// The tasks, and with them their notes, permissions, guidance, holds and outcomes: the hub's own rows of one
     /// read, or those rows with the blocks of older tasks that this Mac holds (`OlderTasks.join`), which only
     /// FleetCore sets.
-    public internal(set) var tasks: [FleetTask]
-    public internal(set) var notes: [ProgressNote]
+    @CursorList public internal(set) var tasks: [FleetTask] = []
+    @CursorList public internal(set) var notes: [ProgressNote] = []
     /// The Needs-you items, the messages and the reports: the hub's own rows of one read, or those rows with the blocks
     /// of older rows that this Mac holds (`OlderRows.join`, owner API 1.258), which only FleetCore sets. An item that
     /// does not decode is left out with a log line, and the rest of the reading stays (`SoftList`, which says the risk).
     /// The empty default is only for `init(phoneTime:)` in another file, which cannot reach the wrapper's private storage
     /// and sets the items at its end: a decode still needs the key.
     @SoftList public internal(set) var needs: [OwnerNeed] = []
-    public internal(set) var permissions: [FleetPermission]
-    public internal(set) var messages: [OwnerMessage] {
+    @CursorList public internal(set) var permissions: [FleetPermission] = []
+    @CursorList public internal(set) var messages: [OwnerMessage] = [] {
         didSet { keptAskFirsts = Self.askFirsts(of: messages, asks: owner_asks) }    // a join of older rows, or a test's change
     }
     /// **`askFirsts`, worked out once for this reading** (Tasks and board, 25 November 2026: the board's views read
     /// `jobs(of:)` outside the store's kept values, so the map is kept on the reading): set by `decode` and at each
     /// change of `messages`; nil (a reading that an init made) works it out at each use.
     var keptAskFirsts: [String: String]?
-    public internal(set) var reports: [ManagerReport]
+    @CursorList public internal(set) var reports: [ManagerReport] = []
     public internal(set) var steers: [TaskSteer]?
     public internal(set) var holds: [TaskHold]?
     public internal(set) var outcomes: [TaskOutcome]?
@@ -82,6 +83,42 @@ public struct HubState: Decodable, Sendable {
     /// page shows nothing new. A row that this app cannot read is no row (`OwnerAsk.isValid`), and the rest of the
     /// reading stays. A var, so the phone's reading (`init(phoneTime:)`) has none by itself.
     public private(set) var owner_asks: [OwnerAsk]?
+    /// **The marks of this Mac's own work with the owner key** (`OwnerWorkMarks`, R22): nil from a hub before them, and
+    /// in the phone's reading, which has none by itself.
+    public private(set) var owner_work: OwnerWorkMarks?
+
+    /// The open tasks are always in the window. A sidebar summary can use them without reading ended history.
+    public var windowTasks: [FleetTask] { _tasks.window }
+    public var windowMessages: [OwnerMessage] { _messages.window }
+    public var windowReports: [ManagerReport] { _reports.window }
+
+    /// The complete historical arrays remain available to existing consumers. A paged screen uses the
+    /// WAL cursor directly. All scalar metadata and the bounded current reading stay ordinary values.
+    public func withHistory(_ version: ClientStateDB.Version, previous: HubState?, changed: [String: Set<String>]?) -> HubState {
+        var result = self
+        if older_tasks != nil {
+            result._tasks.withHistory(version, kind: "tasks")
+            result._notes.withHistory(version, kind: "notes")
+            result._permissions.withHistory(version, kind: "permissions")
+            result.older_tasks = nil
+        }
+        if older_rows?.messages != nil { result._messages.withHistory(version, kind: "messages") }
+        if older_rows?.reports != nil { result._reports.withHistory(version, kind: "reports") }
+        if older_rows != nil { result.older_rows = nil }
+        // A row of older guidance and an answered card can still appear in legacy screens. Keep
+        // their ordinary value representation and reuse it across frames that do not touch them.
+        func retained<R: Decodable>(_ name: String, _ old: [R]?, _ current: [R]) -> [R] {
+            if let changed, changed[name] == nil, let old { return old }
+            return (try? version.complete(R.self, kind: name)) ?? current
+        }
+        if older_tasks != nil {
+            if let holds { result.holds = retained("holds", previous?.holds, holds) }
+            if let steers { result.steers = retained("steers", previous?.steers, steers) }
+            if let outcomes { result.outcomes = retained("outcomes", previous?.outcomes, outcomes) }
+        }
+        if older_rows?.needs != nil { result.needs = retained("needs", previous?.needs, needs) }
+        return result
+    }
 
     /// The token as one the watcher can wait from, or nil.
     public var liveToken: LiveToken? { LiveToken(token) }
@@ -595,12 +632,16 @@ public enum TaskWords {
 
 /// A text field that the hub may also send as null: an empty text then.
 @propertyWrapper
-public struct TextOrNull: Decodable, Sendable {
+public struct TextOrNull: Codable, Equatable, Sendable {
     public var wrappedValue: String
     public init(wrappedValue: String) { self.wrappedValue = wrappedValue }
     public init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
         wrappedValue = value.decodeNil() ? "" : try value.decode(String.self)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        try value.encode(wrappedValue)
     }
 }
 

@@ -2,6 +2,8 @@ import AppKit
 import CoreServices
 import CryptoKit
 import Foundation
+import Network
+import Security
 import os
 
 /// The browser's own signed-in session can access its page and cookies. This boundary protects
@@ -94,9 +96,9 @@ public enum VaultBrowser {
     /// that dialog is open (`closes`, read before the submit, which closes it); with none around it, or with one that
     /// is not open, it sends nothing and closes nothing: nothing went.
     ///
-    /// AppleScript's `execute javascript` runs a script in the page's own world, where the page's own scripts can still
-    /// replace a prototype: this keeps out markup, not the page's scripts. The scripts trust the login's origin, not
-    /// the form: markup can give the first password field to another form of the page (`form=`, or a form of its own
+    /// With a DevTools connection the vault uses its own world in the top frame. Apple Events run in the
+    /// page's world, where page scripts can replace prototypes. Both paths trust the login's origin and check
+    /// the form action. Markup can give the first password field to another form of the page (`form=`, or a form of its own
     /// before the login form), and that form's own handler can still put its fields anywhere on the origin, also into
     /// the address when it reads neither the method nor the submitter. (A secret's field inside its own form, by
     /// `closest('form')`, would refuse the `form=` case, and also the legacy pages whose form does not hold its fields,
@@ -377,16 +379,13 @@ public enum VaultBrowser {
 
     /// Runs the capture script in the tab with this id, only while that tab still has this exact address.
     static func captureSource(tab id: Int, address: String, origin: String, selector: String) throws -> String {
-        func quote(_ value: String) -> String {
-            "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-        }
         return """
         tell application id "com.google.Chrome"
             repeat with w in windows
                 repeat with t in tabs of w
                     if (id of t as integer) is \(id) then
                         considering case
-                            if (URL of t) is \(quote(address)) then return (execute t javascript \(quote(try captureScript(origin: origin, selector: selector))))
+                            if (URL of t) is \(quoted(address)) then return (execute t javascript \(quoted(try captureScript(origin: origin, selector: selector))))
                         end considering
                         return ""
                     end if
@@ -419,6 +418,15 @@ public enum VaultBrowser {
     /// macOS asks now and waits for the answer, on a thread of its own.
     static func chromeCause(quiet: Bool) async -> (cause: String, number: Int?) {
         guard launch.withLock({ $0 }) else { return ("launching", nil) }
+        // The HTTP discovery request is passive. Approval-only Chrome returns 404.
+        return await chooseBrowser(candidateBrowsers(), devTools: { id -> (cause: String, number: Int?)? in
+            guard let endpoint = await SignInBrowser.discover(id, checkPages: true) else { return nil }
+            return (endpoint.hasPage ? "ok" : "no_window", nil)
+        }, chrome: { await appleEventsCause(quiet: quiet) })
+    }
+
+    /// `chromeCause` for Chrome's Apple Events, the route of a sign-in where no browser offers a DevTools endpoint.
+    private static func appleEventsCause(quiet: Bool) async -> (cause: String, number: Int?) {
         if NSRunningApplication.runningApplications(withBundleIdentifier: chromeID).isEmpty {
             // The installer's check, with a person there, starts Chrome, as its script did: a person who quit Chrome
             // after the tick would read the words of Automation, the wrong cause. The Mac's reading starts nothing.
@@ -442,6 +450,18 @@ public enum VaultBrowser {
             read = await chromeProbe()
         }
         return read
+    }
+
+    /// **The browser of a sign-in, and of `chromeCause`** (R05's readers, 1 December 2026): the first of `ids` (the
+    /// default browser first) whose default profile offers an unattended DevTools endpoint, else Chrome by Apple
+    /// Events. macOS asks only about Chrome, and a question about Brave, Arc or Edge would be new on the owner's
+    /// screen: those take part only by such an endpoint, so where the default one has none, the check and a sign-in
+    /// read Chrome, and say what Chrome needs, as before.
+    static func chooseBrowser<T>(_ ids: [String], devTools: (String) async -> T?, chrome: () async throws -> T) async rethrows -> T {
+        for id in ids {
+            if let found = await devTools(id) { return found }
+        }
+        return try await chrome()
     }
 
     /// **One harmless script in the active tab of each Chrome window, and what the answers say** (Area Setup's reviews,
@@ -540,6 +560,22 @@ public enum VaultBrowser {
     }
 
     static let chromeID = "com.google.Chrome"
+    private static let browsers: [(id: String, team: String, profile: String)] = [
+        (chromeID, "EQHXZ8M8AV", "Google/Chrome"),
+        ("com.brave.Browser", "KL8N8XSYF4", "BraveSoftware/Brave-Browser"),
+        ("company.thebrowser.Browser", "S6N382Y83G", "Arc/User Data"),
+        ("com.microsoft.edgemac", "UBF8T346G9", "Microsoft Edge")
+    ]
+
+    private static func candidateBrowsers() -> [String] {
+        let handler = LSCopyDefaultHandlerForURLScheme("https" as CFString)?.takeRetainedValue() as String?
+        let others = browsers.map { $0.id }
+        let preferred = others.first { $0.caseInsensitiveCompare(handler ?? "") == .orderedSame }
+        let ids = [preferred].compactMap { $0 } + others.filter { $0 != preferred }
+        let running = ids.filter { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
+        return running.isEmpty ? [chromeID] : running
+    }
+
     /// A question of macOS that waits on the screen now (`chromeReady`).
     private static let asking = OSAllocatedUnfairLock(initialState: false)
     private static let log = Logger(subsystem: "com.founderizer.vault", category: "browser")
@@ -573,84 +609,438 @@ public enum VaultBrowser {
         return AEDeterminePermissionToAutomateTarget(target.aeDesc, AEEventClass(typeWildCard), AEEventID(typeWildCard), ask)
     }
 
-    /// **The tab that a script ran in, and the page's answer** (the spec, section A). `id` 0 is any tab whose address
-    /// is on the login's origin, in any window, and at most three of them get the script. An answer other than
-    /// `wrong-origin`, `no-form` or `wrong-action` ends the search with that tab's id, so no second tab gets a password.
-    /// Without one the id is 0 and the answer is the last one, or `no-tab` where no tab of the origin got the script.
-    static func tab(origin: String, script: String, id: Int = 0) async throws -> (id: Int, answer: String) {
-        try await onMainThread { try tabOnMainThread(origin: origin, script: script, id: id) }
+    /// **The Chrome that Apple Events reach is the owner's** (R05's readers, 1 December 2026): `tell application id`
+    /// reaches any running copy of the bundle, also one that a program of the agents' user started with a profile of
+    /// its own and a debugging port, which would read what a fill types. So a script with a login goes only while one
+    /// copy runs and the default profile's singleton lock names it (`lockOwner`, SignInBrowser.profileOwner).
+    static func ownersChrome(running: [pid_t], lockOwner: pid_t?) -> Bool {
+        running.count == 1 && lockOwner == running[0]
     }
 
-    /// A text as an AppleScript string.
-    static func quoted(_ value: String) -> String {
+    static func ownersChrome() -> Bool {
+        ownersChrome(running: NSRunningApplication.runningApplications(withBundleIdentifier: chromeID).map(\.processIdentifier),
+                     lockOwner: SignInBrowser.defaultProfile(chromeID).flatMap { SignInBrowser.profileOwner($0) })
+    }
+
+    protocol SignInTabs {
+        func close()
+        func tab(origin: String, script: String, id: Int) async throws -> (id: Int, answer: String)
+        func look(origin: String, script: String, id: Int) async throws -> (answer: String, address: String)
+    }
+
+    /// The existing Apple Events permission is sufficient in a browser with no unattended debugger.
+    /// Keep the native tab id for the whole flow. Arc uses text. Chrome uses a 32-bit integer.
+    final class AppleEventTabs: SignInTabs {
+        let bundle: String
+        var selected: String?
+        init(_ bundle: String) { self.bundle = bundle }
+
+        func close() {}
+
+        func hasTab(origin: String) async throws -> Bool {
+            let source = """
+                tell application id "\(bundle)"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            if (URL of t) starts with \(quoted(origin + "/")) then return true
+                        end repeat
+                    end repeat
+                    return false
+                end tell
+                """
+            return try await onMainThread { try run(source).booleanValue }
+        }
+
+        // Some Arc versions encode the script's string result as a JSON string.
+        private var normalizeAnswer: String {
+            bundle == "company.thebrowser.Browser" ?
+                "if (length of said > 1) and (said starts with quote) and (said ends with quote) then set said to text 2 thru -2 of said" : ""
+        }
+
+        private var nativeID: String { bundle == "company.thebrowser.Browser" ? "((id of t) as text)" : "((id of t) as integer)" }
+
+        func tab(origin: String, script: String, id: Int) async throws -> (id: Int, answer: String) {
+            guard bundle == chromeID, ownersChrome() else {
+                VaultBrowser.log.notice("sign-in: no fill, the running Chrome is not the one copy of its default profile")
+                throw VaultFailure.chromeError
+            }
+            let comparison = id == 0 ? "true" : selected.map { "\(nativeID) is \($0)" } ?? "false"
+            let source = """
+                tell application id "\(bundle)"
+                    set tried to 0
+                    set lastSaid to "no-tab"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            if \(comparison) then
+                                if tried < 3 and (URL of t) starts with \(quoted(origin + "/")) then
+                                    set tried to tried + 1
+                                    set said to execute t javascript \(quoted(script))
+                                    if said is missing value then set said to ""
+                                    set said to said as text
+                                    \(normalizeAnswer)
+                                    if {"wrong-origin", "no-form", "wrong-action"} does not contain said then return {\(nativeID), said}
+                                    set lastSaid to said
+                                end if
+                            end if
+                        end repeat
+                    end repeat
+                    return {missing value, lastSaid}
+                end tell
+                """
+            let textID = bundle == "company.thebrowser.Browser"
+            let (key, answer) = try await onMainThread { try Self.tabAnswer(run(source), textID: textID) }
+            if let key { selected = key }
+            return (key == nil ? 0 : 1, answer)
+        }
+
+        /// The `{id, answer}` of `tab`: the tab's id as the script's next comparison writes it (Chrome's 32-bit
+        /// integer, also one of 2^30 or more, or Arc's text), or none where no tab took the script.
+        static func tabAnswer(_ result: NSAppleEventDescriptor, textID: Bool) throws -> (key: String?, answer: String) {
+            guard result.numberOfItems == 2, let key = result.atIndex(1),
+                  let answer = result.atIndex(2)?.stringValue else { throw VaultFailure.signinUnknown }
+            if ["no-tab", "wrong-origin", "no-form", "wrong-action"].contains(answer) { return (nil, answer) }
+            if textID {
+                guard let text = key.stringValue, !text.isEmpty else { throw VaultFailure.signinUnknown }
+                return (quoted(text), answer)
+            }
+            guard key.int32Value > 0 else { throw VaultFailure.signinUnknown }
+            return (String(key.int32Value), answer)
+        }
+
+        /// The `{answer, address}` of `look`.
+        static func lookAnswer(_ result: NSAppleEventDescriptor) throws -> (answer: String, address: String) {
+            guard result.numberOfItems == 2, let answer = result.atIndex(1)?.stringValue,
+                  let address = result.atIndex(2)?.stringValue else { throw VaultFailure.signinUnknown }
+            return (answer, address)
+        }
+
+        func look(origin: String, script: String, id: Int) async throws -> (answer: String, address: String) {
+            guard id == 1, let selected else { return ("closed", "") }
+            let source = """
+                tell application id "\(bundle)"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            if \(nativeID) is \(selected) then
+                                set here to URL of t as text
+                                if not (here starts with \(quoted(origin + "/"))) then return {"left", here}
+                                set said to execute t javascript \(quoted(script))
+                                if said is missing value then set said to ""
+                                set said to said as text
+                                \(normalizeAnswer)
+                                return {said, here}
+                            end if
+                        end repeat
+                    end repeat
+                    return {"closed", ""}
+                end tell
+                """
+            return try await onMainThread { try Self.lookAnswer(run(source)) }
+        }
+    }
+
+    private static func quoted(_ value: String) -> String {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
-    @MainActor private static func tabOnMainThread(origin: String, script: String, id: Int) throws -> (id: Int, answer: String) {
-        // NSAppleScript stays inside the hardened process. No secret-bearing osascript child or command line.
-        let source = """
-        tell application id "com.google.Chrome"
-            set tried to 0
-            set lastSaid to "no-tab"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    if \(id) is 0 or (id of t as integer) is \(id) then
-                        if tried < 3 and (URL of t) starts with \(quoted(origin + "/")) then
-                            set tried to tried + 1
-                            set said to (execute t javascript \(quoted(script)))
-                            if said is missing value then set said to ""
-                            set said to said as text
-                            if {"wrong-origin", "no-form", "wrong-action"} does not contain said then return {(id of t) as integer, said}
-                            set lastSaid to said
-                        end if
-                    end if
-                end repeat
-            end repeat
-            return {0, lastSaid}
-        end tell
-        """
-        return tabAnswer(try run(source))
-    }
+    /// One browser WebSocket for the whole sign-in. Chrome's own tab ids are strings. The flow uses small
+    /// integer handles scoped to this job. Once it chooses a target, no change of tab order can change its handle.
+    final class SignInBrowser: SignInTabs {
+        let connection: NWConnection
+        func close() { connection.cancel() }
+        private var sequence = 0
+        private var targets: [String] = []
+        private var sessions: [String: String] = [:]
+        struct World {
+            let frame: String
+            let loader: String
+            let unique: String
+        }
+        private var worlds: [String: World] = [:]
 
-    /// The `{id, answer}` of `tabOnMainThread`; an answer of another shape is no tab and no words.
-    static func tabAnswer(_ answer: NSAppleEventDescriptor) -> (id: Int, answer: String) {
-        guard answer.numberOfItems == 2, let id = answer.atIndex(1)?.int32Value, id >= 0,
-              let words = answer.atIndex(2)?.stringValue else { return (0, "") }
-        return (Int(id), words)
-    }
+        init(url: URL) {
+            let websocket = NWProtocolWebSocket.Options()
+            websocket.maximumMessageSize = 1 << 20
+            websocket.autoReplyPing = true
+            let parameters = NWParameters.tcp
+            parameters.requiredInterfaceType = .loopback
+            parameters.preferNoProxies = true
+            parameters.defaultProtocolStack.applicationProtocols.insert(websocket, at: 0)
+            connection = NWConnection(to: .url(url), using: parameters)
+        }
 
-    /// **A look at the one tab with this id** (the spec, section B): `closed` when no window has it, `left` with its
-    /// address when that is off the login's origin (no script runs there), else the look script's answer with the
-    /// address, which the flow compares from look to look.
-    static func look(origin: String, script: String, id: Int) async throws -> (answer: String, address: String) {
-        try await onMainThread { try lookOnMainThread(origin: origin, script: script, id: id) }
-    }
+        static func endpoint(_ text: String) throws -> (URL, UInt16) {
+            let lines = text.split(separator: "\n")
+            guard lines.count == 2, let port = UInt16(lines[0]), port > 0,
+                  lines[1].range(of: #"^/devtools/browser(?:/[A-Za-z0-9-]{1,64})?$"#, options: .regularExpression) != nil,
+                  let url = URL(string: "ws://127.0.0.1:\(port)\(lines[1])") else { throw VaultFailure.chromeError }
+            return (url, port)
+        }
 
-    @MainActor private static func lookOnMainThread(origin: String, script: String, id: Int) throws -> (answer: String, address: String) {
-        let source = """
-        tell application id "com.google.Chrome"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    if (id of t as integer) is \(id) then
-                        set here to (URL of t) as text
-                        if not (here starts with \(quoted(origin + "/"))) then return {"left", here}
-                        set said to (execute t javascript \(quoted(script)))
-                        if said is missing value then set said to ""
-                        return {said as text, here}
-                    end if
-                end repeat
-            end repeat
-            return {"closed", ""}
-        end tell
-        """
-        return lookAnswer(try run(source))
-    }
+        static func profileEndpoint(_ profile: URL) throws -> (URL, UInt16) {
+            let file = profile.appendingPathComponent("DevToolsActivePort")
+            let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard fd >= 0 else { throw VaultFailure.chromeError }
+            defer { Darwin.close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0, info.st_uid == getuid(), (info.st_mode & S_IFMT) == S_IFREG else {
+                throw VaultFailure.chromeError
+            }
+            var bytes = [UInt8](repeating: 0, count: 256)
+            let count = read(fd, &bytes, bytes.count)
+            guard count > 0, count < bytes.count, let text = String(bytes: bytes.prefix(count), encoding: .ascii) else {
+                throw VaultFailure.chromeError
+            }
+            return try endpoint(text)
+        }
 
-    /// The `{answer, address}` of `lookOnMainThread`; an answer of another shape is no words and no address.
-    static func lookAnswer(_ answer: NSAppleEventDescriptor) -> (answer: String, address: String) {
-        guard answer.numberOfItems == 2, let words = answer.atIndex(1)?.stringValue,
-              let address = answer.atIndex(2)?.stringValue else { return ("", "") }
-        return (words, address)
+        /// The process that holds a profile: the browser's singleton lock names it, as `<host name>-<pid>`.
+        static func profileOwner(_ profile: URL, readLink: (String) throws -> String = {
+            try FileManager.default.destinationOfSymbolicLink(atPath: $0)
+        }) -> pid_t? {
+            guard let target = try? readLink(profile.appendingPathComponent("SingletonLock").path),
+                  let suffix = target.split(separator: "-").last, let pid = pid_t(suffix), pid > 0 else { return nil }
+            return pid
+        }
+
+        /// The bundle's own default profile, where the owner's tabs and sign-ins are.
+        static func defaultProfile(_ id: String) -> URL? {
+            VaultBrowser.browsers.first { $0.id == id }.map {
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+                    .appendingPathComponent($0.profile)
+            }
+        }
+
+        struct Endpoint {
+            let url: URL
+            let port: UInt16
+            let pid: pid_t
+            let bundle: String
+            let hasPage: Bool
+        }
+
+        private final class LocalDiscovery: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+            func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+                completionHandler(nil)
+            }
+        }
+
+        static func advertisedURL(_ data: Data, status: Int, port: UInt16) -> URL? {
+            guard status == 200, let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let address = info["webSocketDebuggerUrl"] as? String, let ws = URL(string: address),
+                  let (url, _) = try? endpoint("\(port)\n\(ws.path)"), address == url.absoluteString else { return nil }
+            return url
+        }
+
+        /// **Only the bundle's default profile** (the owner's own): its singleton lock names the process, which must be
+        /// a running app of that bundle, signed by its team, and listen on the port of the profile's
+        /// `DevToolsActivePort`; the endpoint that it serves must be the one in that file. A browser that another
+        /// program started with a profile of its own and a debugging port (an agent's shell can) holds no default
+        /// profile, and gets no fill. A command-line endpoint serves /json/version. The consent-based endpoint in
+        /// chrome://inspect refuses that request. Only the former gets a WebSocket handshake.
+        static func discover(_ id: String, checkPages: Bool = false, origin: String? = nil) async -> Endpoint? {
+            guard let profile = defaultProfile(id), let pid = profileOwner(profile),
+                  NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == id,
+                  let (url, port) = try? profileEndpoint(profile),
+                  await socketBelongsToBrowser(pid, id, port: port) else { return nil }
+            let config = URLSessionConfiguration.ephemeral
+            config.connectionProxyDictionary = [:]
+            config.urlCredentialStorage = nil
+            config.httpCookieStorage = nil
+            config.timeoutIntervalForResource = 2
+            let client = URLSession(configuration: config, delegate: LocalDiscovery(), delegateQueue: nil)
+            defer { client.invalidateAndCancel() }
+            guard let address = URL(string: "http://127.0.0.1:\(port)/json/version"),
+                  let (data, response) = try? await client.data(from: address),
+                  let http = response as? HTTPURLResponse,
+                  advertisedURL(data, status: http.statusCode, port: port) == url else { return nil }
+            var hasPage = true
+            if checkPages {
+                let pages = address.deletingLastPathComponent().appendingPathComponent("list")
+                guard let (data, reply) = try? await client.data(from: pages), (reply as? HTTPURLResponse)?.statusCode == 200,
+                      let infos = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+                hasPage = infos.contains { info in
+                    guard info["type"] as? String == "page" else { return false }
+                    guard let origin else { return true }
+                    return (info["url"] as? String)?.hasPrefix(origin + "/") == true
+                }
+            }
+            return Endpoint(url: url, port: port, pid: pid, bundle: id, hasPage: hasPage)
+        }
+
+        static func openBrowser(_ endpoint: Endpoint) async throws -> SignInBrowser {
+            let browser = SignInBrowser(url: endpoint.url)
+            browser.connection.start(queue: DispatchQueue(label: "vault.signin.cdp"))
+            do {
+                _ = try await browser.call("Browser.getVersion", [:], nil)
+                guard case .hostPort(_, let localPort)? = browser.connection.currentPath?.localEndpoint,
+                      await socketBelongsToBrowser(endpoint.pid, endpoint.bundle, port: endpoint.port, client: localPort.rawValue)
+                else { throw VaultFailure.chromeError }
+                return browser
+            } catch {
+                browser.connection.cancel()
+                throw error
+            }
+        }
+
+        /// Match the listener before discovery, then the established socket before sending any script.
+        /// lsof and its pipe run on a worker queue outside Swift's cooperative executor.
+        private static func socketBelongsToBrowser(_ pid: pid_t, _ id: String, port: UInt16, client: UInt16? = nil) async -> Bool {
+            await withCheckedContinuation { result in
+                DispatchQueue.global(qos: .utility).async {
+                    result.resume(returning: checkSocket(pid, id, port: port, client: client))
+                }
+            }
+        }
+
+        private static func checkSocket(_ pid: pid_t, _ id: String, port: UInt16, client: UInt16?) -> Bool {
+            guard let team = VaultBrowser.browsers.first(where: { $0.id == id })?.team else { return false }
+            let rule = "anchor apple generic and identifier \"\(id)\" and certificate leaf[subject.OU] = \"\(team)\""
+            var requirement: SecRequirement?
+            let attributes = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
+            var code: SecCode?
+            guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
+                  SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code,
+                  SecCodeCheckValidity(code, [], requirement) == errSecSuccess else { return false }
+
+            let peer = "n127.0.0.1:\(port)" + (client.map { "->127.0.0.1:\($0)" } ?? "")
+            let command = Process(), output = Pipe()
+            command.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+            command.arguments = ["-nP", "-a", "-p", String(pid), "-i4TCP@127.0.0.1:\(client ?? port)",
+                                 client == nil ? "-sTCP:LISTEN" : "-sTCP:ESTABLISHED", "-Fn"]
+            command.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C"]
+            command.standardOutput = output
+            command.standardError = FileHandle.nullDevice
+            do { try command.run() } catch { return false }
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            command.waitUntilExit()
+            return command.terminationStatus == 0 && String(decoding: data, as: UTF8.self).split(separator: "\n").contains(Substring(peer))
+        }
+
+        /// Read only the response with this command's id and session. Discard all CDP error text, which can include
+        /// a script. A timeout cancels this connection. The job never resumes or retries on another socket.
+        typealias Event = ([String: Any]) -> Void
+        private func call(_ method: String, _ params: [String: Any], _ session: String?, seconds: Int = 8,
+                          event: Event? = nil) async throws -> [String: Any] {
+            sequence += 1
+            let id = sequence
+            var request: [String: Any] = ["id": id, "method": method, "params": params]
+            request["sessionId"] = session
+            let data = try JSONSerialization.data(withJSONObject: request)
+            let deadline = DispatchWorkItem { [connection] in connection.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds), execute: deadline)
+            defer { deadline.cancel() }
+            let meta = NWProtocolWebSocket.Metadata(opcode: .text)
+            let context = NWConnection.ContentContext(identifier: "cdp", metadata: [meta])
+            try await withCheckedThrowingContinuation { (sent: CheckedContinuation<Void, Error>) in
+                connection.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { error in
+                    if error != nil { sent.resume(throwing: VaultFailure.chromeError) } else { sent.resume() }
+                })
+            }
+            while true {
+                let bytes: Data = try await withCheckedThrowingContinuation { received in
+                    connection.receiveMessage { data, context, complete, error in
+                        let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+                        if error == nil, complete, meta?.opcode == .text, let data { received.resume(returning: data) }
+                        else { received.resume(throwing: VaultFailure.chromeError) }
+                    }
+                }
+                guard let response = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any] else { throw VaultFailure.chromeError }
+                guard response["sessionId"] as? String == session else { continue }
+                if response["id"] == nil { event?(response); continue }
+                guard response["id"] as? Int == id else { continue }
+                guard response["error"] == nil, let result = response["result"] as? [String: Any] else { throw VaultFailure.chromeError }
+                return result
+            }
+        }
+
+        private func pages() async throws -> [(target: String, address: String)] {
+            let result = try await call("Target.getTargets", [:], nil)
+            guard let infos = result["targetInfos"] as? [[String: Any]] else { throw VaultFailure.chromeError }
+            return infos.compactMap {
+                guard $0["type"] as? String == "page", let target = $0["targetId"] as? String, let address = $0["url"] as? String
+                else { return nil }
+                return (target, address)
+            }
+        }
+
+        /// Create a named isolated world in the top frame. Resolve its numeric id to Chrome's system-wide unique
+        /// context id before the fill. A navigation to a new process can reuse a numeric id, but never that unique id.
+        static func isolated(_ origin: String, _ script: String, saved: inout World?,
+                             call: (String, [String: Any], Event?) async throws -> [String: Any]) async throws -> String {
+            let tree = try await call("Page.getFrameTree", [:], nil)
+            guard let top = tree["frameTree"] as? [String: Any], let frame = top["frame"] as? [String: Any],
+                  let id = frame["id"] as? String, let address = frame["url"] as? String,
+                  address.hasPrefix(origin + "/") else { return "wrong-origin" }
+            let loader = frame["loaderId"] as? String ?? ""
+            let unique: String
+            if !loader.isEmpty, let saved, saved.frame == id, saved.loader == loader {
+                unique = saved.unique
+            } else {
+                if saved != nil { _ = try await call("Runtime.disable", [:], nil) }
+                let name = "vault-" + UUID().uuidString
+                let world = try await call("Page.createIsolatedWorld", ["frameId": id, "worldName": name], nil)
+                guard let context = world["executionContextId"] as? Int, context > 0 else { throw VaultFailure.chromeError }
+                var matched: String?
+                _ = try await call("Runtime.enable", [:]) { message in
+                    guard message["method"] as? String == "Runtime.executionContextCreated",
+                          let params = message["params"] as? [String: Any], let info = params["context"] as? [String: Any],
+                          info["id"] as? Int == context, info["name"] as? String == name,
+                          let aux = info["auxData"] as? [String: Any], aux["frameId"] as? String == id,
+                          aux["type"] as? String == "isolated", aux["isDefault"] as? Bool == false else { return }
+                    matched = info["uniqueId"] as? String
+                }
+                guard let matched, !matched.isEmpty else { throw VaultFailure.chromeError }
+                saved = World(frame: id, loader: loader, unique: matched)
+                unique = matched
+            }
+            let result: [String: Any]
+            do {
+                result = try await call("Runtime.evaluate", ["uniqueContextId": unique, "expression": script, "returnByValue": true], nil)
+            } catch {
+                throw VaultFailure.signinUnknown
+            }
+            guard result["exceptionDetails"] == nil, let remote = result["result"] as? [String: Any],
+                  let answer = remote["value"] as? String else { throw VaultFailure.signinUnknown }
+            return answer
+        }
+
+        private func evaluate(target: String, origin: String, script: String) async throws -> String {
+            let session: String
+            if let current = sessions[target] {
+                session = current
+            } else {
+                let attached = try await call("Target.attachToTarget", ["targetId": target, "flatten": true], nil)
+                guard let current = attached["sessionId"] as? String else { throw VaultFailure.chromeError }
+                sessions[target] = current
+                session = current
+            }
+            var saved = worlds[target]
+            defer { worlds[target] = saved }
+            return try await Self.isolated(origin, script, saved: &saved) { try await self.call($0, $1, session, event: $2) }
+        }
+
+        func tab(origin: String, script: String, id: Int) async throws -> (id: Int, answer: String) {
+            let pages = try await pages().filter { $0.address.hasPrefix(origin + "/") }
+            var last = "no-tab"
+            for page in pages.filter({ id == 0 || (targets.indices.contains(id - 1) && targets[id - 1] == $0.target) }).prefix(3) {
+                let answer = try await evaluate(target: page.target, origin: origin, script: script)
+                if !["wrong-origin", "no-form", "wrong-action"].contains(answer) {
+                    if !targets.contains(page.target) { targets.append(page.target) }
+                    guard let handle = targets.firstIndex(of: page.target) else { throw VaultFailure.chromeError }
+                    return (handle + 1, answer)
+                }
+                last = answer
+            }
+            return (0, last)
+        }
+
+        func look(origin: String, script: String, id: Int) async throws -> (answer: String, address: String) {
+            guard targets.indices.contains(id - 1),
+                  let page = try await pages().first(where: { $0.target == targets[id - 1] }) else { return ("closed", "") }
+            guard page.address.hasPrefix(origin + "/") else { return ("left", page.address) }
+            return (try await evaluate(target: page.target, origin: origin, script: script), page.address)
+        }
     }
 
     /// **What a sign-in does next**, from the page's answers and the seconds since the job began (the spec, sections B
@@ -748,16 +1138,35 @@ public enum VaultBrowser {
         }
     }
 
+    /// If several browsers run, find the sign-in tab before trying a fill (`chooseBrowser`): Chrome's Apple Events
+    /// where no DevTools endpoint has one, and Chrome's words where Chrome does not run. A search sends no script or
+    /// secret to a page.
+    private static func signInTabs(_ origin: String) async throws -> any SignInTabs {
+        let ids = candidateBrowsers()
+        return try await chooseBrowser(ids, devTools: { id -> (any SignInTabs)? in
+            guard let endpoint = await SignInBrowser.discover(id, checkPages: ids.count > 1, origin: origin),
+                  endpoint.hasPage else { return nil }
+            return try? await SignInBrowser.openBrowser(endpoint)
+        }, chrome: {
+            try chromeReady()
+            let tabs = AppleEventTabs(chromeID)
+            if ids.count == 1 { return tabs }
+            if try await tabs.hasTab(origin: origin) { return tabs }
+            throw VaultFailure.signinNoTab
+        })
+    }
+
     /// **A sign-in, step by step in one tab** (the spec, sections B and C), as `SignInFlow` says: `code` when the
     /// authenticator's code went too, `left` when the tab left the login's site or closed after the login went (nobody
     /// saw the end, and the agent looks). Once the password went, an end is the site's refusal, a code that the vault
     /// cannot give, or `signinUnknown`, never words that ask for the sign-in page again, which would invite a second
     /// typing. After a failure, a last look wipes what the tab still holds.
     static func signIn(_ login: VaultLogin) async throws -> (code: Bool, left: Bool) {
-        try chromeReady()
-        // A seed that makes no code refuses the login before anything is typed, as the Linux broker's `totp_now` does.
+        guard launch.withLock({ $0 }) else { throw VaultFailure.vaultStarting }
         if let seed = login.totp { _ = try totp(seed: seed, at: Date().timeIntervalSince1970) }
         let step = try stepScript(login), check = try lookScript(login.origin)
+        let browser = try await signInTabs(login.origin)
+        defer { browser.close() }
         let clock = ContinuousClock(), start = clock.now
         func now() -> Double {
             let gone = start.duration(to: clock.now).components
@@ -771,16 +1180,16 @@ public enum VaultBrowser {
                 case .step(let id, let after):
                     try await Task.sleep(for: .seconds(after))
                     stepping = true
-                    let said = try await tab(origin: login.origin, script: step, id: id)
+                    let said = try await browser.tab(origin: login.origin, script: step, id: id)
                     stepping = false
                     move = flow.next(said.answer, tab: said.id, at: now())
                 case .look(let id, let after):
                     try await Task.sleep(for: .seconds(after))
-                    let seen = try await look(origin: login.origin, script: check, id: id)
+                    let seen = try await browser.look(origin: login.origin, script: check, id: id)
                     move = flow.next(seen.answer, tab: id, address: seen.address, at: now())
                 case .code(let id):
                     let code = try codeScript(login.origin, code: totp(seed: login.totp ?? "", at: Date().timeIntervalSince1970))
-                    let said = try await tab(origin: login.origin, script: code, id: id)
+                    let said = try await browser.tab(origin: login.origin, script: code, id: id)
                     move = flow.next(said.answer, tab: said.id, at: now())
                 case .signedIn(let code): return (code, false)
                 case .left(let code): return (code, true)
@@ -788,7 +1197,7 @@ public enum VaultBrowser {
                 }
             }
         } catch {
-            if flow.tab > 0 { _ = try? await look(origin: login.origin, script: check, id: flow.tab) }
+            if flow.tab > 0 { _ = try? await browser.look(origin: login.origin, script: check, id: flow.tab) }
             if let chrome = error as? VaultChromeError, flow.typed || stepping {
                 log.notice("sign-in: Chrome error \(chrome.number, privacy: .public) \(flow.typed ? "after the fill" : "during a step", privacy: .public)")
             }

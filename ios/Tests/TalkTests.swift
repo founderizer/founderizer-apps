@@ -1143,8 +1143,10 @@ final class SpokenTalkHub: URLProtocol {
         let values = names.map { ($0, UserDefaults.standard.object(forKey: $0)) }
         UserDefaults.standard.removeObject(forKey: "hubAddress")
         defer {
+            // every request of this hub, from every lane (R23): the first alone left the others to the next check
             let outbox = Outbox(file: support.appendingPathComponent("pending.json"))
-            if let left = try? outbox.load(), left.hub.host == host { try? outbox.clear(matching: left.requestID) }
+            let left = ((try? outbox.loadAll()) ?? []).filter { $0.hub.host == host }
+            try? outbox.clear(matching: Set(left.map(\.requestID)))
             for (file, data) in zip(files, kept) {
                 if let data { try? data.write(to: file, options: .atomic) }
                 else { try? FileManager.default.removeItem(at: file) }

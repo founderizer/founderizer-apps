@@ -25,29 +25,7 @@ public enum PrepareReport {
     /// the text itself, which a few letters cannot carry.
     public static let minText = 20
 
-    public static let tool = OwnerTable.Tool(
-        name: name, description: """
-            Setup: Prepares a problem report for the makers of Founderizer in the Founderizer app's own form, and \
-            sends \
-            nothing. text: what went wrong, what you tried and what the tools answered, in plain words, in 20 to \
-            4000 characters. Put no key, no token and no password in it, and nothing of the fleet's work (no task, no \
-            message, no file). The app opens its window Report a problem with this text in its box, adds its own \
-            facts (the versions, the page's name, the last error, its checks), and marks the report as written by \
-            the owner's agent. Only the owner sends it: they read it, give the address for the answer and press \
-            Send. So tell the owner that the window is open and what it is for. The app refuses a text that holds \
-            something like a key, and it never writes over text that the owner wrote in that form. The window takes \
-            no key press until the owner clicks in it. Use this tool when a step fails and neither you nor the owner \
-            can put it right; read fleet_read with page diagnostics first, for the hub's own record of its faults. \
-            It answers shown true.
-            """,
-        inputSchema: .object([
-            "type": .string("object"),
-            "properties": .object(["text": .object(["type": .string("string")])]),
-            "required": .array([.string("text")]),
-            "additionalProperties": .bool(false),
-        ]),
-        annotations: .object(["readOnlyHint": .bool(false)]), kind: .swift, route: "", fields: [], what: name,
-        revisionPage: nil, requestIDFromArguments: false, feature: nil)
+    public static let tool = OwnerTable.programTool(name)
 
     // The fixed sentences: each names only the tool's own field, and none quotes anything that the caller sent.
     static let only = "prepare_problem_report takes text, and no other field. Nothing was shown."

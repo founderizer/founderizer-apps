@@ -574,15 +574,20 @@ struct TaskSteering: View {
         let composer = store.guidanceComposer(for: task)
         // the box's key, taken now: a hub that changes under it must not change the key that its close clears
         let key = self.key
+        let quotes = store.quotes(for: key)
+        let composed = ChatQuote.compose(quotes, message: text)
         // A file that its rule takes no more (the agent's Shell box went off after he picked it) holds Send, with the
         // rule's words, until he takes it out with its x.
         let refusal = composer.flatMap(store.refusedFileWords)
         // The chat's Send: only while it can send (`SendSlot`), in the violet of what he presses (D-8), and not while
         // a file of it still goes up.
-        let canSend = store.canWrite && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.count <= 4000
+        // (the task's own lane, R23: a send of a chat, a card or another task holds nothing here)
+        let canSend = store.canWrite(in: .task(task.id)) && !composed.isEmpty
+            && composed.count <= 4000
             && composer.map { !store.filesAreWaiting(for: $0) } != false && refusal == nil
         let words = Binding(get: { text }, set: { text = $0 })
         return ComposerCapsule(focus: $focused) {
+            QuotedChipsStrip(store: store, composer: key)
             // The files that wait, and what is wrong with one, over the line, as in the chat's composer.
             if let composer {
                 StagedFilesStrip(store: store, composer: composer)
@@ -596,6 +601,7 @@ struct TaskSteering: View {
                     keepHeldKey(held, words: words)
                 }
             }
+            if composed.count > 4000 { Text("Use no more than \(4000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
         } line: {
             if let composer { AttachFilesButton(store: store, composer: composer) }
             TextField("Guide this task…", text: words, axis: .vertical)
@@ -609,7 +615,11 @@ struct TaskSteering: View {
                     return .handled
                 }
                 .composerField(alone: composer == nil, lines: 1...5)
-                .onChange(of: text) { _, now in heldKeyCheck(now) }
+                .onChange(of: text) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(quotes, message: now)) }
+                .onChange(of: quotes) { _, now in heldKeyCheck(ChatQuote.ownerTypedText(now, message: text)) }
+                .onChange(of: store.quoteFocusComposer) { _, target in
+                    if target == key { focused = true; store.quoteFocusComposer = nil }
+                }
             SendSlot(shows: canSend) {
                 Button { send() } label: { SendMark() }
                     .buttonStyle(FleetIconButtonStyle(filled: true)).help("Send this guidance to the task")
@@ -631,11 +641,13 @@ struct TaskSteering: View {
     /// The hub's confirmation empties the box (`finish`); a file that went up an hour ago goes up again first, because
     /// the hub may have let it go and given its number to another file (`freshFiles`).
     private func send() {
-        if SecretEntryView.isOffered(by: store) && !keyAllowed && KeyInText.contains(text) {
+        let quotes = store.quotes(for: key)
+        let typed = ChatQuote.ownerTypedText(quotes, message: text)
+        if SecretEntryView.isOffered(by: store) && !keyAllowed && KeyInText.contains(typed) {
             store.heldKey = HeldKey(composer: key, hold: .text)
             return
         }
-        let sent = text, composer = store.guidanceComposer(for: task)
+        let sent = ChatQuote.compose(quotes, message: text), composer = store.guidanceComposer(for: task)
         Task {
             var files: [Int] = []
             if let composer {
@@ -704,6 +716,7 @@ struct TaskHoldControls: View {
                         Button("Resume goal", systemImage: "play") {
                             Task { await store.command(.goalState(id: goal.id, revision: goal.revision, action: .resume)) }
                         }.buttonStyle(FleetOutlineButtonStyle()).help("Its goal is paused. This resumes the goal and its tasks.")
+                            .disabled(!store.canWrite(in: .fleet))
                     } else if goal == nil || goal?.state == "active" {
                         // **No Resume on a task whose goal is done or dropped** (review of 11 November 2026):
                         // the hub refuses it ("Reopen the goal to work on it again."), and the Fleet Manager
@@ -721,7 +734,7 @@ struct TaskHoldControls: View {
                 controlButton(String(l10n: "Pause"), symbol: "pause", action: .pause)
                 controlButton(String(l10n: "Stop"), symbol: "stop", action: .stop)
             }
-        }.font(FormMetrics.detail).disabled(!store.canWrite)
+        }.font(FormMetrics.detail).disabled(!store.canWrite(in: .task(task.id)))
     }
     private func send(_ action: ControlAction) { Task { await store.command(.control(task: task.id, action: action)) } }
     private func controlButton(_ title: String, symbol: String, action: ControlAction) -> some View {
@@ -782,7 +795,8 @@ struct TaskOutcomeCheck: View {
                         .accessibilityIdentifier("outcome-note")
                         .onChange(of: note) { _, now in heldKeyCheck(now, outcome) }
                 }
-                FormRow("", warning: store.pending != nil ? String(l10n: "A saved request waits. Check it below.") : nil) {
+                FormRow("", warning: store.pending(in: .task(task.id)) != nil
+                        ? String(l10n: "A saved request waits. Check it below.") : nil) {
                     HStack(spacing: 8) {
                         Button("Cancel") { resolving = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
                         Button("Save finding") {
@@ -791,8 +805,15 @@ struct TaskOutcomeCheck: View {
                                 store.heldKey = HeldKey(composer: heldID, hold: .text)
                                 return
                             }
-                            Task { await store.command(.outcome(id: outcome.id, finding: finding), note: note); if store.pending == nil { resolving = nil } }
-                        }.buttonStyle(FleetPrimaryButtonStyle()).disabled(finding == nil || !store.canWrite || note.count > 2000)
+                            // in the task's own lane, in front of a later Resume of it, which the hub checks against
+                            // its open results (R23); the form closes on its own receipt
+                            Task {
+                                if await store.command(.outcome(id: outcome.id, finding: finding), note: note, task: task.id) {
+                                    resolving = nil
+                                }
+                            }
+                        }.buttonStyle(FleetPrimaryButtonStyle())
+                            .disabled(finding == nil || !store.canWrite(in: .task(task.id)) || note.count > 2000)
                             .accessibilityIdentifier("outcome-save")
                     }
                 }
@@ -843,7 +864,7 @@ struct TaskOutcomeCheck: View {
                 Button { finding = nil; note = ""; keyAllowed = false; resolving = outcome } label: {
                     HStack { Text(outcome.title).lineLimit(2); Spacer(); Image(systemName: "chevron.right").font(IconMetrics.symbol(9)) }
                         .padding(.vertical, IconMetrics.reach).contentShape(Rectangle())
-                }.buttonStyle(.plain).padding(.vertical, -IconMetrics.reach).disabled(!store.canWrite)
+                }.buttonStyle(.plain).padding(.vertical, -IconMetrics.reach).disabled(!store.canWrite(in: .task(task.id)))
                     .accessibilityIdentifier("outcome-\(outcome.id)")
             }
         }.font(FormMetrics.detail).padding(12).background(FleetStyle.surface, in: RoundedRectangle(cornerRadius: FormMetrics.inner))

@@ -23,6 +23,11 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+    <!-- The app's own Main (AppStart.cs): WinUI's steps, with the decision of one copy for each store before
+         Application.Start (OneCopyGate). WinUI's generated Main is off, and the start object names AppStart also where a
+         command line replaces DefineConstants. -->
+    <StartupObject>Founderizer.Windows.AppStart</StartupObject>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
 
   <!-- The icon and the names of each program of the app (Brand.props). -->

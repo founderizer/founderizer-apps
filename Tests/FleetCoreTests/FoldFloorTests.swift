@@ -48,8 +48,10 @@ struct FoldFloorTests {
     /// need to be super responsive and smooth"): Details closed at the chat's end pulled every row over the card down by
     /// 30 points in the frame of his tap. Its top in the view: the chat keeps the height that it showed, and a second
     /// shrink in that room keeps the larger height. Its top out of the view (Details closed at the foot of a long card):
-    /// the room goes, so the card's foot stays under his finger. A shrink while the room closes keeps the height that the
-    /// close shows, so the close stops where it stands.
+    /// the room goes, so the card's foot stays under his finger, unless his press stands over all that goes (Details
+    /// closed on a card whose reason stands whole): then the room stays, and the link with it (a chat that let that room
+    /// go moved the link down by all that went). A shrink while the room closes keeps the height that the close shows,
+    /// so the close stops where it stands.
     @Test func aCardThatGetsSmallerKeepsItsTopAsAFoldDoes() {
         var floor = chat()
         let changed = floor.shrinks(topInView: true, shown: 900)
@@ -62,12 +64,51 @@ struct FoldFloorTests {
         let out = floor.shrinks(topInView: false, shown: 900)
         #expect(out)
         #expect(floor.least == 0)
+        var over = chat()
+        let kept = over.shrinks(topInView: false, shown: 900, pressedOver: true)
+        #expect(kept)
+        #expect(over.least == 900)
+        #expect(over.room(natural: 870) == 30)
         var closing = chat()
         closing.look(open: [1], folded: [2], natural: 900) { _ in true }
         closing.closing(to: 650)
         closing.shrinks(topInView: true, shown: 780)
         #expect(closing.least == 780)
         #expect(closing.room(natural: 620) == 160)
+    }
+
+    /// **A card that a press makes taller keeps the chat's top** (`TopKeep`; Details opened at the chat's end moved the
+    /// card's title and the link up about 30 points under his finger). Bugs that this catches: the chat followed its
+    /// end at the growth; the keep ended at the first change of the content, so the rest of Details' 0.2 s, or a later
+    /// change (a line that came under a card), moved the opened card up; a tap after a kept growth counted that growth
+    /// against the chat's end and ended its following of a reply; a touch that ended at the chat's end, or one with no
+    /// keep that began away from it, gave the old following back wrongly; the keyboard or the composer no longer
+    /// brought the chat's end over the composer, or a change of the content after them stayed under the view.
+    @Test func aCardThatGrowsByAPressKeepsTheChatsTop() {
+        var keep = TopKeep()
+        let free = keep.changed(room: false)
+        #expect(free)
+        #expect(keep.touched(atEnd: true, followed: false))
+        #expect(!keep.touched(atEnd: false, followed: true))
+        keep.grows()
+        let growth = keep.changed(room: false)
+        let later = keep.changed(room: false)
+        #expect(!growth && !later)
+        #expect(keep.keeps)
+        #expect(keep.touched(atEnd: false, followed: true))
+        #expect(!keep.touched(atEnd: false, followed: false))
+        let keyboard = keep.changed(room: true)
+        #expect(keyboard)
+        #expect(!keep.keeps)
+        #expect(!keep.touched(atEnd: false, followed: true))
+        let after = keep.changed(room: false)
+        #expect(after)
+        keep.grows()
+        let ended = keep.end()
+        let again = keep.end()
+        #expect(ended && !again)
+        let followed = keep.changed(room: false)
+        #expect(followed)
     }
 
     /// **A card that got smaller is known in the layout that draws it, and not in its first moment** (`CardHeights`): the

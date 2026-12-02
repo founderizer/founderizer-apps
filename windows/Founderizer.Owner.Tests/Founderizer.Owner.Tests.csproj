@@ -18,5 +18,7 @@
   <ItemGroup>
     <None Include="../../vectors/*.json" Link="vectors/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../Localization/Localizable.xcstrings" Link="catalog/Localizable.xcstrings" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The Mac's own sources that the tests of an agent on a key or a model server hold the PC to (PC piece U5f). -->
+    <None Include="../../Sources/FleetCore/HubClient.swift;../../Sources/FleetCore/ModelAccounts.swift" Link="sources/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

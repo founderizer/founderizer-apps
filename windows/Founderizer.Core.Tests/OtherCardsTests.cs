@@ -166,9 +166,9 @@ public sealed class OtherCardsTests
 
     /// <summary>Bugs that this catches: a key card draws the three quick replies and the answer box, and the hub refuses
     /// every answer to a key request (409, SECRET_NO_WORDS), so each press and each Send does nothing; or the key card
-    /// takes its words and its Details away with them. So (U5's rule: its words and no action, until the key card's form,
-    /// piece U5d): in a chat and on Needs you its dispatch is the key's form, whose place the window keeps empty, and its
-    /// words stand; every other card's dispatch is its options and box.</summary>
+    /// takes its words and its Details away with them. So (U5's rule: its words and no action but its own form): in a chat
+    /// and on Needs you its dispatch is the key's form, whose place holds the key card (piece U5d), and its words stand;
+    /// every other card's dispatch is its options and box.</summary>
     [TestMethod]
     public void AKeyCardShowsItsWordsAndNoAction()
     {
@@ -184,8 +184,8 @@ public sealed class OtherCardsTests
         var requests = File.ReadAllText(Path.Combine(root, "Requests.cs")).Replace("\r\n", "\n");
         Assert.Contains("bool options = !folded && next.Answers == RequestAnswers.Options;", requests, "the chat's card");
         Assert.Contains("bool options = !next.Ended && next.Answers == RequestAnswers.Options;", requests, "the request at hand");
-        Assert.Contains("public void Show(long need, bool shows) => Visibility = Visibility.Collapsed;", requests,
-                        "the form's place stays empty until U5d");
+        Assert.Contains("keyForm = new KeyFormPlace(answers, KeyFormAt.Card);", requests, "the chat's card holds the key card (U5d)");
+        Assert.Contains("keyForm = new KeyFormPlace(answers, KeyFormAt.Step)", requests, "and so does the request at hand");
     }
 
     /// <summary>Bugs that this catches (U5's rule, and App shell's word of 29 November 2026: "a grey control is a control

@@ -59,7 +59,8 @@ internal static class SetupParts
 
     /// <summary>**The steps over a field** (the Mac's <c>SetupSteps</c>, set 8's <c>.ssteps</c>): a number, muted, right in a
     /// column of 10, then 10 to the words at 15 on 21; 8 between two steps; a link (<c>[words](address)</c>) in the link's
-    /// violet, underlined, with its arrow after it, which opens the page in the default browser. With
+    /// violet, underlined, with its arrow after it, which opens the page in the default browser (only an address that
+    /// <see cref="global::Founderizer.Core.LinkRule"/> opens; any other link is its words alone). With
     /// <paramref name="open"/>, a press on a link calls it in place of that: the page opens its model's own link, and
     /// what goes with it (the manager's sign-in: Codex's code to the clipboard).</summary>
     public static StackPanel Steps(IReadOnlyList<string> lines, double width = StepLook.FieldWidth, string? id = null, Action? open = null)
@@ -79,9 +80,16 @@ internal static class SetupParts
             foreach (Match link in LinkPattern.Matches(lines[i]))
             {
                 if (link.Index > at) words.Inlines.Add(new Run { Text = lines[i][at..link.Index] });
+                if (open is null && global::Founderizer.Core.LinkRule.Opens(link.Groups[2].Value) is null)
+                {
+                    // A link that the rule does not open is its words: no link look, no press and no arrow.
+                    words.Inlines.Add(new Run { Text = link.Groups[1].Value });
+                    at = link.Index + link.Length;
+                    continue;
+                }
                 var hyperlink = new Hyperlink { Foreground = Look.Link };
                 if (open is not null) hyperlink.Click += (_, _) => open();
-                else if (Uri.TryCreate(link.Groups[2].Value, UriKind.Absolute, out var address) && address.Scheme == Uri.UriSchemeHttps)
+                else if (global::Founderizer.Core.LinkRule.Opens(link.Groups[2].Value) is { } address)
                     hyperlink.NavigateUri = address;
                 hyperlink.Inlines.Add(new Run { Text = link.Groups[1].Value });
                 words.Inlines.Add(hyperlink);

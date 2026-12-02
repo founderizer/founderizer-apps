@@ -87,6 +87,32 @@ struct CentralVaultPlanTests {
                 == VaultPlan(step: .nothing, vault: .retry(.install, "try 6 failed")))
     }
 
+    /// A failed try of a step that a reading's plan takes no more ends, and a hub that has not read its vault since it
+    /// started plans nothing. A bug here (R22 round 2, second read B1 and N1): root's timer updates the vault after this
+    /// Mac's update stopped, and the update's old try makes the vault job run each second; or a hub's first seconds
+    /// after a start look like a hub with no vault, and each open Mac runs the install's root step.
+    @Test func aTryEndsWhenItsStepIsOwedNoMore() throws {
+        let tries = VaultOwedTries(install: Self.gaveUp("install"), recovery: Self.gaveUp("recovery"),
+                                   update: Self.gaveUp("update"), servers: ["newbox": Self.gaveUp("n"), "gone": Self.gaveUp("g")])
+        let listed = ["newbox": Self.gaveUp("n")]
+        let release = String(repeating: "a", count: 64), running = String(repeating: "b", count: 64)
+        #expect(tries.owed(after: try Self.reading(central: nil))
+                == VaultOwedTries(install: tries.install, recovery: tries.recovery, servers: listed))
+        let behind = try Self.reading(central: Self.vaultKey, source: running, program: release)
+        #expect(behind.programBehind)
+        #expect(tries.owed(after: behind) == VaultOwedTries(recovery: tries.recovery, update: tries.update, servers: listed))
+        #expect(tries.owed(after: try Self.reading(central: Self.vaultKey, recovery: true, source: release, program: release))
+                == VaultOwedTries(servers: listed))
+        #expect(tries.all.count == 5)
+        let first = try JSONDecoder().decode(VaultReading.self, from: Data(
+            #"{"db": "gen-1", "fleet": "0f1e2d3c4b5a6978", "central": null, "error": null, "machines": [], "held": {}}"#.utf8))
+        #expect(!first.vaultRead)
+        let none = try JSONDecoder().decode(VaultReading.self, from: Data(
+            #"{"db": "gen-1", "fleet": "0f1e2d3c4b5a6978", "central": null, "error": "no central vault answers on this hub", "machines": [], "held": {}}"#.utf8))
+        #expect(none.vaultRead)
+        #expect(try Self.reading(central: Self.vaultKey).vaultRead)
+    }
+
     @Test func aSecondMacNeverTakesTheVaultByItself() throws {
         let set = try Self.reading(central: Self.vaultKey)
         let takeOver = VaultPlan(step: .takeOver, vault: .setUp(nil))

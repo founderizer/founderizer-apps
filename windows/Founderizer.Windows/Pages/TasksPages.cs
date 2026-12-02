@@ -34,12 +34,16 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
     private ActivityPeriod chosenPeriod = ActivityPeriod.Week;
     private string? chosenAgent;
     private TaskBoardModel? model;
+    private readonly IFleetSource source;
+    private int limit = 60;
 
-    public BoardPage(Action<Page> go, Action<long> openNeed)
+    public BoardPage(Action<Page> go, Action<long> openNeed, IFleetSource source)
     {
         this.go = go;
+        this.source = source;
         this.openNeed = openNeed;
         ended = new EndedView(id => go(Page.OfTask(id)));
+        ended.ExpansionChanged = () => Show(state, DateTimeOffset.UtcNow, false);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(period, "BoardPeriod");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(agentWords, "BoardAgent");
         Padding = new Thickness(24, 0, 24, 0);
@@ -70,6 +74,8 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
         {
             board.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             lanes[i] = new LaneView(this);
+            if (i < 2)
+                lanes[i].MoreRows = () => { limit += 60; Show(state, DateTimeOffset.UtcNow, false); };
             SetColumn(lanes[i], i);
             board.Children.Add(lanes[i]);
         }
@@ -89,7 +95,8 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
     public void Show(StoreState next, DateTimeOffset now, bool reduceMotion)
     {
         state = next;
-        var board = model = Screens.Board(next, chosenPeriod, chosenAgent, now, ScreenContext.Local);
+        source.ObserveBoard(chosenPeriod, chosenAgent, limit, ended.IsOpen);
+        var board = model = Screens.Board(next, chosenPeriod, chosenAgent, now, ScreenContext.Local, limit, ended.IsOpen);
         period.Text = board.Periods.FirstOrDefault(p => p.Value == board.Period)?.Words ?? "";
         agentWords.Text = board.Agents.FirstOrDefault(a => a.Agent == board.Agent)?.Words ?? "";
         ToolTipService.SetToolTip(periodBox, board.PeriodHover);
@@ -127,6 +134,7 @@ internal sealed class BoardPage : Grid, IPageView, ILaneContext
             item.Click += (_, _) =>
             {
                 pick();
+                limit = 60;
                 Show(state, DateTimeOffset.UtcNow, false);
             };
             menu.Items.Add(item);
@@ -241,7 +249,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
             Margin = new Thickness(23.5, 0, 23.5, 12),
             VerticalAlignment = VerticalAlignment.Bottom,
         };
-        guidance.Typed += text => guidance.Show(guidance.Box.PlaceholderText, false, GuidanceModel.CanSend(state, DateTimeOffset.UtcNow, text));
+        guidance.Typed += text => guidance.Show(guidance.Box.PlaceholderText, false, GuidanceModel.CanSend(state, DateTimeOffset.UtcNow, id, text));
         guidance.Sent += () =>
         {
             _ = source.GuideAsync(id, guidance.Box.Text);
@@ -348,7 +356,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
         thread.Scroll.Margin = new Thickness(0, 0, 0, model.Guidance is not null ? 104 : model.Controls is not null ? 52 : 0);
         latest.Margin = new Thickness(0, 0, 12, thread.Scroll.Margin.Bottom + 24);
         if (model.Guidance is { } g)
-            guidance.Show(g.Placeholder, false, GuidanceModel.CanSend(next, at, guidance.Box.Text));
+            guidance.Show(g.Placeholder, false, GuidanceModel.CanSend(next, at, id, guidance.Box.Text));
 
         var rows = new List<ThreadItem>();
         RowKind? previous = null;
@@ -702,7 +710,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     public void Tick(long need, IReadOnlyCollection<int> choices) { }
     public void Type(long need, string text) { }
     public void Answer(long need) { }
-    public bool CanSendTicks(int ticked) => false;
+    public bool CanSendTicks(long need, int ticked) => false;
     public bool IsOpen(long need, string part) => false;
     public void SetOpen(long need, string part, bool open) { }
 }

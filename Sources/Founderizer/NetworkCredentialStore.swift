@@ -8,53 +8,38 @@ import Security
 /// puts it in its redaction list so it cannot reach a line the app shows or keeps. Tailscale lets a client secret
 /// be used as an auth key on its own, so it is as dangerous as a key and is kept like one.
 ///
-/// A generic password of this app, not synchronized to iCloud and readable only after this Mac has been unlocked
-/// once. Like the owner key (`FleetKeychainItem`), only the app as its Developer ID signed it touches the item: a
+/// A generic password of this app (`FleetKeychainItem`), kept in the Data Protection Keychain (`ThisDeviceOnly`,
+/// never in iCloud or backups) when provisioned and migrated from `login.keychain-db`, with fallback to the login
+/// keychain before provisioning. Like the owner key, only the app as its Developer ID signed it touches the item: a
 /// copy signed ad hoc would cost the owner his login password at every build.
 enum NetworkCredentialStore {
-    private static let service = "com.founderizer.app.private-network"
-    private static let account = "tailscale-oauth-client"
-
-    private static var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
+    static var item: FleetKeychainItem { FleetKeychainItem.privateNetwork }
+    private static var account: String { FleetKeychainItem.privateNetworkAccount }
 
     /// The credential this Mac holds, or nil.
     static func read() -> NetworkCredential? {
-        guard FleetKeychainItem.developerIDSigned else { return nil }
-        var request = query
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var value: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &value) == errSecSuccess,
-              let data = value as? Data else { return nil }
-        return NetworkCredential(stored: data)
+        item.read(fleet: account).flatMap(NetworkCredential.init(stored:))
     }
 
     /// Keeps the credential, replacing whatever was there.
     static func save(_ credential: NetworkCredential) throws {
         guard FleetKeychainItem.developerIDSigned else { throw NetworkStoreError.keychain(errSecInteractionNotAllowed) }
         let data = try credential.stored()
-        let values: [String: Any] = [kSecValueData as String: data,
-                                     kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-                                     kSecAttrSynchronizable as String: false,
-                                     kSecAttrLabel as String: "Founderizer · your private network"]
-        var add = query
-        add.merge(values) { _, new in new }
-        let status = SecItemAdd(add as CFDictionary, nil)
-        guard status == errSecSuccess || (status == errSecDuplicateItem
-            && SecItemUpdate(query as CFDictionary, values as CFDictionary) == errSecSuccess) else {
-            throw NetworkStoreError.keychain(status)
+        do {
+            try item.keep(data, fleet: account)
+        } catch let failure as FleetKeychainItem.Failure {
+            throw NetworkStoreError.keychain(failure.status)
         }
     }
 
     /// Ends it on this Mac. Tailscale's own copy is ended in Tailscale, which the screen offers beside this.
     static func forget() throws {
         guard FleetKeychainItem.developerIDSigned else { throw NetworkStoreError.keychain(errSecInteractionNotAllowed) }
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw NetworkStoreError.keychain(status) }
+        do {
+            try item.delete(fleet: account)
+        } catch let failure as FleetKeychainItem.Failure {
+            throw NetworkStoreError.keychain(failure.status)
+        }
     }
 }
 

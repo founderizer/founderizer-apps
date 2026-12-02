@@ -1,4 +1,5 @@
 import Foundation
+@testable import FleetCore
 import Testing
 @testable import FleetOwnerAPI
 
@@ -56,6 +57,20 @@ struct OwnerParityTests {
         }
     }()
 
+    // Mount the table descriptors and the generated Swift routes under the same test prefix.
+    // A manually constructed path then reaches the stand-in unmarked and fails the wire comparison.
+    static let mount = "/catalog"
+    static let mountedTable: OwnerTable = {
+        let file = Bundle.module.url(forResource: "owner-tools", withExtension: "json", subdirectory: "Fixtures")!
+        var catalog = JSONValue.parse(try! Data(contentsOf: file))!.object!
+        catalog["operations"] = .object(catalog["operations"]!.object!.mapValues { value in
+            var op = value.object!
+            op["path"] = .string(mount + op["path"]!.string!)
+            return .object(op)
+        })
+        return try! OwnerTable.parse(Data(JSONValue.object(catalog).dumps().utf8))
+    }()
+
     @Test func theFixtureCoversEachToolThatBothProgramsHave() {
         let named = Set(Self.cases.map(\.tool))
         let both = Set(Fixture.table.tools.filter { $0.kind != .absent }.map(\.name))
@@ -109,7 +124,7 @@ struct OwnerParityTests {
         let bin = scratch.appendingPathComponent("bin", isDirectory: true).path
         let places = [(work.path, "<tmp>"), (home.path, "<home>"), (bin, "<bin>"), (hub.base, "<hub>")]
         let commands = Commands()
-        var table = Fixture.table, programs = CloudPrograms(find: { _ in nil }, run: { _, _, _ in
+        var table = Self.mountedTable, programs = CloudPrograms(find: { _ in nil }, run: { _, _, _ in
             .ended(exit: 99, out: Data(), error: Data("no program in this case".utf8))
         })
         if let cloud = one.cloud {
@@ -128,7 +143,7 @@ struct OwnerParityTests {
         let tools = Fixture.tools(hub, home: home, table: table, now: { Self.now }, programs: programs)
         let arguments = try #require(JSONValue.parse(one.arguments.dumps().replacingOccurrences(of: "<tmp>",
                                                                                                  with: work.path)))
-        let (text, isError) = tools.call(one.tool, arguments)
+        let (text, isError) = HubWireOperation.$mount.withValue(Self.mount) { tools.call(one.tool, arguments) }
 
         var outcome: JSONValue
         if isError {
@@ -296,8 +311,9 @@ struct OwnerParityTests {
                 }
             }
             func text(_ name: String) -> JSONValue { request.header(name).map(JSONValue.string) ?? .null }
+            #expect(request.path.hasPrefix(mount + "/ui/"), "Request bypassed the catalog: \(request.path)")
             return .object([
-                "method": .string(request.method), "path": .string(request.path),
+                "method": .string(request.method), "path": .string(String(request.path.dropFirst(mount.count))),
                 "query": query(request.query ?? ""),
                 "headers": .object([
                     "content-type": text("Content-Type"),

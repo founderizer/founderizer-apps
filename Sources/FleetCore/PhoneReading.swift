@@ -20,11 +20,6 @@ extension HubState {
         // `knowledge` is an optional var: nil by itself.
         secrets = nil
         self.agents = agents
-        self.tasks = tasks
-        notes = []
-        permissions = []
-        self.messages = messages
-        reports = []
         steers = nil
         self.holds = holds
         self.outcomes = outcomes
@@ -32,6 +27,8 @@ extension HubState {
         token = nil
         // `needs` is a wrapped property (`SoftList`) whose storage this file cannot reach: its setter runs once `self`
         // is whole.
+        self.tasks = tasks
+        self.messages = messages
         self.needs = needs
     }
 }

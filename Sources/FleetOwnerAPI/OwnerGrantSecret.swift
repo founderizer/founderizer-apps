@@ -42,48 +42,7 @@ public enum GrantSecret {
     /// The most Unicode scalars of the hub's own words that a refusal carries.
     static let hubWordsMost = 300
 
-    public static let tool = OwnerTable.Tool(
-        name: name, description: """
-            Access: Gives one secret of the fleet to one agent with the owner's signature, or takes it back, as Give \
-            and \
-            Take back on the Founderizer app's Secrets page do. On a fleet with a central vault, the vault sends a \
-            secret's value to a server only for a grant that the owner's key signed. This tool makes the Founderizer \
-            app sign the grant with the owner's key on this Mac and send it, and then the hub writes the grant into \
-            the fleet's list. login: the secret's reference as fleet_read(page="team") gives it under logins: bws:// \
-            and a UUID in lower case, with no secret: before it. agent: the agent's name as that page gives it; \
-            for a give, it must be a worker or a lead. level: use, read or null, and it must be given. use lets the \
-            agent use the secret and never see it. read is only for an API key: it puts the key's value into that \
-            agent's sessions as a variable, so give read only when the owner asked for it. null takes the secret \
-            back: the hub ends the grant in the list, and the app ends the owner's signature of it. A give signs \
-            first and writes the list second. When the hub refuses the grant, the app reads the list again and \
-            takes its signature back when the list has no grant of this secret for this agent. Only the Mac that \
-            set up Founderizer Vault holds the owner's key and can sign. On a hub that takes no signed grant, the \
-            tool sends nothing: grant_access gives a secret there. While the hub has no reading of a central vault, \
-            the tool sends nothing too: the fleet has none, or the hub has not read it since it started, and only \
-            on a fleet that has none does grant_access give a secret in this tool's place. A grant that grant_access \
-            wrote into the list \
-            with no signature is repaired by the same give at the same level, which signs it. It answers login, \
-            agent, level, signed true, server (the server that a give was signed for), changed (whether the hub \
-            changed its list), vault (the agent's vault access before and after, with the hub's codes for what is \
-            missing, when the hub says it) and note. After a give, when the central vault holds the value and that \
-            server's vault takes deliveries, the central vault sends it at the hub's next pass, usually within a \
-            minute (a delivery that failed waits up to six hours before the next try); fleet_read(page="vault") \
-            then lists the secret under held for that server. One call writes at a time: a call that comes while \
-            another one is at its writes is refused. No answer has a secret's value.
-            """,
-        inputSchema: .object([
-            "type": .string("object"),
-            "properties": .object([
-                "login": .object(["type": .string("string")]),
-                "agent": .object(["type": .string("string")]),
-                "level": .object(["type": .array([.string("string"), .string("null")]),
-                                  "enum": .array([.string("use"), .string("read"), .null])]),
-            ]),
-            "required": .array([.string("login"), .string("agent"), .string("level")]),
-            "additionalProperties": .bool(false),
-        ]),
-        annotations: .object(["readOnlyHint": .bool(false)]), kind: .swift, route: "", fields: [], what: name,
-        revisionPage: nil, requestIDFromArguments: false, feature: nil)
+    public static let tool = OwnerTable.programTool(name)
 
     // ------------------------------------------------------------ the fixed sentences
 

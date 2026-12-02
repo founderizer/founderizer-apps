@@ -6,7 +6,8 @@ import os
 /// coordinator, 6 November 2026: the phone takes the code at its next enrollment from the existing Add device picture,
 /// and nothing new shows on either screen).
 ///
-/// The recovery code lives in this Mac's login keychain only (`RecoveryKeychain`). A newer phone sends a second key of
+/// The recovery code lives in this Mac's Data Protection Keychain (`RecoveryKeychain`, `ThisDeviceOnly`, migrated from
+/// `login.keychain-db` once provisioned). A newer phone sends a second key of
 /// its own at enrollment, bound to the same one-time value of this Mac's QR as its signing key. When that binding
 /// matches a QR that this Mac drew, this Mac seals the code to that key (`RecoverySeal`) and gives the hub the box. The
 /// hub cannot open it; the phone opens it with its own chip, keeps the code on that phone alone, and says so, and the

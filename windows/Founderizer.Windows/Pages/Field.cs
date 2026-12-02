@@ -45,8 +45,18 @@ internal sealed class Field : Grid
     /// <summary>The plus: he wants to add files.</summary>
     public event Action? PlusPressed;
 
-    /// <summary>"Keep it" of the hold of a key over the line (<see cref="ShowHold"/>).</summary>
+    /// <summary>"Keep it" of the hold of a key over the line (<see cref="ShowHold"/>), and "Paste it anyway" of the hold of a
+    /// paste, which pastes the clipboard's text first.</summary>
     public event Action? KeepPressed;
+
+    /// <summary>"Save it as a secret" of a hold: the key, taken out of his words, or of the clipboard for a held paste (null
+    /// where none is there any more). The page opens Save a secret with it (PC piece U5d), and says whether it opened: only
+    /// then does the key leave his words, or the hold of the paste go.</summary>
+    public Func<string?, bool>? SaveKey { get; set; }
+
+    /// <summary>The hold of a paste of a key into this field now (<see cref="KeyHold.Pasted"/>), or null: no guard of a paste
+    /// (<see cref="Cards.PasteGuard"/>). Null by default.</summary>
+    public Func<KeyHoldModel?>? PasteHold { get; set; }
 
     /// <summary>Whether the words of the field wait for his choice now (the store's <see cref="StoreState.HoldsKey"/>):
     /// then Enter and Send do nothing, also in the moment before the next draw shows the hold. Null: no hold.</summary>
@@ -64,6 +74,9 @@ internal sealed class Field : Grid
     };
     private KeyHoldView? holdView;
     private readonly double lineHeight;
+    private readonly Cards.PasteGuard pasteGuard;
+    /// <summary>The hold of his words that the page gave last (<see cref="ShowHold"/>); a held paste stands over it.</summary>
+    private KeyHoldModel? wordsHold;
 
     public Field(double height, double fontSize, double textLeft, FieldLook? look = null)
     {
@@ -124,6 +137,8 @@ internal sealed class Field : Grid
         box.PlaceholderForeground = look.Placeholder ?? Look.Muted;
         box.TextChanged += (_, _) => Typed?.Invoke(box.Text);
         box.KeyDown += Key;
+        pasteGuard = new Cards.PasteGuard(box, () => PasteHold?.Invoke());
+        pasteGuard.Changed += DrawHold;
 
         sendFill = new Ellipse { Width = 28, Height = 28 };
         sendArrow = new Path
@@ -182,6 +197,14 @@ internal sealed class Field : Grid
     /// Mac's KeyHoldBanner): its mark, its two lines and "Keep it"; null takes it away. The field grows by its height.</summary>
     public void ShowHold(KeyHoldModel? model)
     {
+        wordsHold = model;
+        DrawHold();
+    }
+
+    /// <summary>The hold that stands: a held paste over the hold of his words.</summary>
+    private void DrawHold()
+    {
+        var model = pasteGuard.Held ?? wordsHold;
         if (model is null)
         {
             hold.Visibility = Visibility.Collapsed;
@@ -190,11 +213,48 @@ internal sealed class Field : Grid
         if (holdView is null)
         {
             holdView = new KeyHoldView();
-            holdView.Kept += () => KeepPressed?.Invoke();
+            holdView.Kept += Kept;
+            holdView.SavePressed += Saved;
             hold.Content = holdView;
         }
         holdView.Show(model);
         hold.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>"Keep it", or "Paste it anyway": the clipboard's text at the cursor first, then his choice goes to the store,
+    /// so no second question comes while that key is in his words.</summary>
+    private void Kept()
+    {
+        if (pasteGuard.Held is not null)
+        {
+            pasteGuard.PasteAnyway();
+            // **The words with the key reach the store before his choice** (the readers of U5d): WinUI raises TextChanged
+            // after this call, and "Keep it" of words that hold no key yet keeps nothing, so the hold of the words would ask
+            // him a second time.
+            Typed?.Invoke(box.Text);
+        }
+        KeepPressed?.Invoke();
+    }
+
+    /// <summary>"Save it as a secret": the key goes into the secure form and out of his words (the Mac's
+    /// <c>saveHeldKey</c>); for a held paste, the clipboard's key, read now.</summary>
+    private void Saved()
+    {
+        if (pasteGuard.Held is not null)
+        {
+            pasteGuard.TakeKey(key => SaveKey?.Invoke(key) == true);
+            return;
+        }
+        if (KeyCut.Split(box.Text) is { } cut)
+        {
+            // **The key leaves his words only once the card opened with it** (the readers of U5d): a card that did not open
+            // would leave the key nowhere. Then the box forgets its undo, so Ctrl+Z cannot bring the key back as words.
+            if (SaveKey?.Invoke(cut.Key) != true) return;
+            box.Text = cut.Words;
+            box.ClearUndoRedoHistory();
+            return;
+        }
+        SaveKey?.Invoke(null);
     }
 
     public double LineHeight => lineHeight;
@@ -238,6 +298,7 @@ internal sealed class Field : Grid
     /// <summary>The field empties after a send, in the frame he pressed (the Mac's SendSlot).</summary>
     public void Clear()
     {
+        pasteGuard.Drop();
         box.Text = "";
         send.Visibility = Visibility.Collapsed;
         showing = false;
@@ -275,8 +336,8 @@ internal sealed class Field : Grid
 /// <summary>**The hold of words that look like a key** (the Mac's KeyHoldBanner, in Windows' look): orange at 10 % with an
 /// orange edge at 35 %, corners of 4, 10 inside; the key's mark in orange, the hold's words in the text colour and the line
 /// under them muted, 12 on 16, and "Keep it", Windows' button, at the right. Longer words take a second line, and the
-/// hold grows. The Mac's second button, "Save it as a secret", is not here: this app has no form of a secret yet
-/// (<see cref="KeyHoldModel"/>).</summary>
+/// hold grows. The Mac's second button, "Save it as a secret", stands beside it where the hub keeps secrets, white as
+/// the Mac's (PC piece U5d, <see cref="KeyHoldModel.SaveWords"/>).</summary>
 internal sealed class KeyHoldView : Grid
 {
     private readonly TextBlock words = Look.Words("", 12, 16, semibold: true);
@@ -284,8 +345,11 @@ internal sealed class KeyHoldView : Grid
     private readonly Button keep;
     private readonly TextBlock keepWords;
 
-    /// <summary>"Keep it".</summary>
+    /// <summary>"Keep it", or "Paste it anyway".</summary>
     public event Action? Kept;
+    /// <summary>"Save it as a secret".</summary>
+    public event Action? SavePressed;
+    private readonly Button save;
 
     public KeyHoldView()
     {
@@ -300,6 +364,11 @@ internal sealed class KeyHoldView : Grid
         keep = Buttons.Plain("");
         keepWords = (TextBlock)((Border)keep.Content).Child;
         keep.Click += (_, _) => Kept?.Invoke();
+        // the Mac's second button, the hold's white one, where the hub keeps secrets (PC piece U5d)
+        save = FirstRun.StepControls.Primary("Save it as a secret", "KeyHoldSave");
+        save.Click += (_, _) => SavePressed?.Invoke();
+        save.Visibility = Visibility.Collapsed;
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center, Children = { keep, save } };
         ColumnSpacing = 10;
         ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -307,8 +376,8 @@ internal sealed class KeyHoldView : Grid
         Children.Add(mark);
         SetColumn(lines, 1);
         Children.Add(lines);
-        SetColumn(keep, 2);
-        Children.Add(keep);
+        SetColumn(buttons, 2);
+        Children.Add(buttons);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(this, "KeyHold");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(keep, "KeyHoldKeep");
         // an assistive app says the hold when it comes
@@ -322,5 +391,6 @@ internal sealed class KeyHoldView : Grid
         keepWords.Text = model.KeepWords;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(this, model.Spoken);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(keep, model.KeepWords);
+        save.Visibility = model.SaveWords is null ? Visibility.Collapsed : Visibility.Visible;
     }
 }

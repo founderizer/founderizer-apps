@@ -896,7 +896,7 @@ public enum StartAgain {
     /// answers has no file that this can find, and nothing is removed.
     public static func forgetMacKey(hub: URL, home: URL? = OwnerMacKey.home,
                                     lookup: (String) -> String? = OwnerMacKey.systemLookup) {
-        guard let file = OwnerMacKey.file(hub: hub, home: home, lookup: lookup) else { return }
+        guard AppFolders.build.permitsHub(hub), let file = OwnerMacKey.file(hub: hub, home: home, lookup: lookup) else { return }
         try? FileManager.default.removeItem(at: file)
         try? FileManager.default.removeItem(at: file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + ".pending"))
     }

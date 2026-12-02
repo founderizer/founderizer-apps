@@ -4,72 +4,136 @@ import Observation
 import os
 
 /// **The owner's access key on the fleet's servers, put there by itself** (`OwnerAccessKey`; the owner's yes of 10
-/// November 2026 to a key in the copy, for a Mac that is lost). The key's public half must be a line of root's
-/// `authorized_keys` on each Linux server before the Mac is lost, so this Mac puts it there over the SSH connection
-/// that it already has to each of them: on a hub's own server and on every Linux server, within a quarter of an hour
-/// of the server's first reading. That connection is the one that this Mac keeps from an install, else the fleet's
-/// own record of the server (`connection`), also for a hub's own server that runs no agent.
+/// November 2026, for a Mac that is lost; no copy holds the key since Q-R01). The key's public half must be a line of
+/// root's `authorized_keys` on each Linux server before the Mac is lost, so this Mac puts it there over the SSH
+/// connection that it already has to each of them: on the server that it installs at once (`install`), and on each
+/// other Linux server and the hub's own at a pass of `OwnerSigningCoordinator` (`sweep`): when the hub's list of servers
+/// changes, at the app's start, on Connect and once an hour, never on the window's poll. Nothing of it is on a page. A
+/// server that this Mac cannot reach as root is tried again after ten minutes, six times at most (`VaultTries`), and
+/// then at the next start of the app. A Mac that joined as a server gets none: its agents run as a person's own user.
 ///
-/// **Nothing of it is on a page** (the owner, 24 October 2026: "this should be automatically setup, even under the hood
-/// if we dont need anything!"). A server that this Mac cannot reach as root is tried again after ten minutes, six
-/// times at most (`VaultTries`), and then left: its line is missing, and nothing else of the fleet changes. A Mac that
-/// joined as a server gets none: its agents run as a person's own user, and that Mac has no root line to give. This Mac
-/// knows a server by its name and its private address (`OwnerAccessMarks`), so a new server that has the name of a
-/// removed server gets its line too.
-@MainActor @Observable
-final class OwnerAccessModel {
-    let hub: URL
-    private var working = false
-    private var lastRound: Date?
-    private var tries: [String: VaultTries] = [:]
-
-    /// How long this Mac waits between two rounds over the servers.
-    static let every: TimeInterval = 900
+/// **Each key that a copy of an older app can hold is rotated once, by itself** (`OwnerAccessRenewal`, R01): a pass runs
+/// the rotation first, over every server of the same list, and then puts the active key's line where it is not yet.
+/// The install's program holds the lock of root's keys and puts no retired key back (`OwnerAccess.installGuarded`).
+@MainActor
+enum OwnerAccessModel {
     private static let keptKey = "ownerAccessInPlace"
+    /// The name of the rotation's tries among the servers' (a server's name is `OwnerAccessMarks.name`, the hub's
+    /// address first).
+    static let renewalTries = "rotation of the owner access key"
+    private static let log = Logger(subsystem: "com.founderizer.app", category: "owner-access")
 
-    init(hub: URL) { self.hub = hub }
-
-    /// Called from the fleet's own poll. Until a round is due it is two dates compared.
-    func tick(store: FleetStore, now: Date = Date()) {
-        guard !working, store.hub == hub, store.isFresh, store.state?.db != nil,
-              lastRound.map({ now.timeIntervalSince($0) >= Self.every }) ?? true else { return }
-        lastRound = now
-        working = true
-        Task {
-            await round(store)
-            working = false
-        }
-    }
-
-    /// One round: the fleet's id from the vault's reading, the key that this Mac keeps for that fleet (made now when it
-    /// keeps none), and each Linux server that has not got its line yet.
-    private func round(_ store: FleetStore) async {
-        guard store.hub == hub, store.isFresh, let database = store.state?.db,
-              let fleet = (try? await VaultClient().reading(hub: hub, database: database))?.fleetID,
-              let list = try? await HubClient().servers(hub: hub, database: database),
-              let key = try? OwnerAccessKeychain.kept(fleet: fleet) else { return }
+    /// One pass over the hub's Linux servers and its own: the rotation of a key that an older copy can hold
+    /// (`renew`), then each server that has not got this fleet's line yet, and whose try is due, gets it. Returns the
+    /// tries after the pass, by `OwnerAccessMarks.name`, so a new server with the name of a removed one has tries of its
+    /// own, and the rotation's by `renewalTries`; or nil when it did not run (the reading was not fresh, or a read of
+    /// the hub failed). It keeps the tries only of the servers of this pass's list that still lack their line: a try of
+    /// a server that went, or whose line another pass put in place, sets no retry.
+    static func sweep(store: FleetStore, hub: URL, tries: [String: VaultTries]) async -> [String: VaultTries]? {
+        guard store.hub == hub, store.isFresh, let database = store.state?.db else { return nil }
+        let reading: VaultReading?          // nil: a hub with no vault (404), which a read that failed is not
+        do { reading = try await VaultClient().reading(hub: hub, database: database) } catch { return nil }
+        guard let reading, let fleet = reading.fleetID,
+              reading.trusted(pin: CentralVaultPins.recipient(hub: hub, fleet: fleet)) != nil else { return [:] }
+        guard let list = try? await HubClient().servers(hub: hub, database: database) else { return nil }
+        guard (try? kept(fleet: fleet)) != nil else { return [:] }
+        var owed: [String: VaultTries] = [:]
         let now = Date().timeIntervalSince1970
-        let records = Self.records(hub: hub, database: database)
-        for server in list.servers where server.hub || server.kind == "linux" {
-            // A new server with the name of a removed one has another address, so its mark and its tries are its own.
+        let records = records(hub: hub, database: database)
+        let servers = list.servers.filter { $0.hub || $0.kind == "linux" }
+        // The rotation first, so that a key that a copy can hold goes onto no server that lacks its line: once a
+        // rotation started, the round below puts the new key's line.
+        owed[renewalTries] = tries[renewalTries]
+        if tries[renewalTries].map({ $0.isDue(at: now) }) ?? true, store.hub == hub, store.state?.db == database {
+            owed[renewalTries] = await renew(fleet: fleet, servers: servers, hub: hub, records: records,
+                                             tries: tries[renewalTries], now: now)
+        }
+        guard let key = try? kept(fleet: fleet) else { return owed }
+        for server in servers {
             let mark = OwnerAccessMarks.name(server.name, address: server.address, hub: hub)
-            let step = Self.marks().step(server.name, address: server.address, hub: hub, fingerprint: key.fingerprint)
-            guard step != .inPlace, tries[mark].map({ $0.isDue(at: now) }) ?? true, store.hub == hub else { continue }
+            let step = marks().step(server.name, address: server.address, hub: hub, fingerprint: key.fingerprint)
+            guard step != .inPlace else { continue }
+            owed[mark] = tries[mark]
+            guard tries[mark].map({ $0.isDue(at: now) }) ?? true, store.hub == hub, store.state?.db == database else { continue }
             do {
-                let target = try await Self.connection(to: server, hub: hub, records: records)
+                let target = try await connection(to: server, hub: hub, records: records)
                 let answer = try await SSHRun.run(CentralVaultRemote.arguments(
-                    target: target, program: OwnerAccess.install(key)), to: target, timeout: 60)
+                    target: target, program: OwnerAccess.installGuarded(key)), to: target, timeout: 60)
                 guard OwnerAccess.isInPlace(answer.output) else { throw NotInPlace() }
-                Self.keep(key.fingerprint, for: server, hub: hub)
-                tries[mark] = nil
+                keep(key.fingerprint, for: server, hub: hub)
+                owed[mark] = nil
             } catch {
-                tries[mark] = step.failed(after: tries[mark], at: now, reason: String(describing: error))
+                owed[mark] = step.failed(after: tries[mark], at: now, reason: String(describing: error))
             }
         }
+        return owed
     }
 
     /// The program ran on the server, and its output does not say that the line is in the file.
     private struct NotInPlace: Error {}
+
+    /// The fleet's key (`OwnerAccessKeychain.kept`): a key that it makes now is one that no copy holds, so no rotation
+    /// follows it (`OwnerAccessRenewal.keepClean`).
+    static func kept(fleet: String) throws -> OwnerAccessKey {
+        try OwnerAccessKeychain.kept(fleet: fleet, made: { OwnerAccessRenewal.keepClean($0.fingerprint, fleet: fleet) })
+    }
+
+    /// **One pass of the rotation for the fleet** (`OwnerAccessRenewal.pass`) over the servers of this round, each
+    /// reached as the round reaches it (`connection`): nil when it had nothing to do or ended, else the tries after this
+    /// one, so that the job comes back (`OwnerSigningTriggers.retry`): ten minutes later, six times in a row at most, and
+    /// then at the next start of the app.
+    private static func renew(fleet: String, servers: [ServerEntry], hub: URL, records: ServerRecords,
+                              tries: VaultTries?, now: Double) async -> VaultTries? {
+        let byName = Dictionary(servers.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+        let outcome = await OwnerAccessRenewal.pass(
+            fleet: fleet, servers: servers.map(\.name), clean: OwnerAccessRenewal.clean(fleet: fleet),
+            keepClean: { OwnerAccessRenewal.keepClean($0, fleet: fleet) },
+            target: { name in try await OwnerAccessModel.connection(named: name, in: byName, hub: hub, records: records) },
+            rotate: { hosts, unreached, next in
+                try await OwnerAccess.rotateOwnerAccess(fleet: fleet, hosts: hosts, unreached: unreached, newKey: next)
+            })
+        let reason: String
+        switch outcome {
+        case .clean:
+            return nil
+        case .rotated(let rotation) where rotation.ok:
+            log.notice("the access key \(rotation.retiredFingerprint, privacy: .public) went from each server")
+            return nil
+        case .rotated(let rotation):
+            reason = "the rotation to \(rotation.activeFingerprint) is open on: "
+                + rotation.failedHosts.sorted { $0.key < $1.key }.map { "\($0.key) (\($0.value))" }.joined(separator: ", ")
+        case .unreached(let missed):
+            reason = "no server of the fleet was reached for the rotation: "
+                + missed.sorted { $0.key < $1.key }.map { "\($0.key) (\($0.value))" }.joined(separator: ", ")
+        case .notNow(let why), .stopped(let why):
+            reason = why
+        }
+        log.notice("\(reason, privacy: .public)")
+        return VaultTries.failed(after: tries, at: now, reason: reason)
+    }
+
+    static func install(on machine: String, hub: URL, store: FleetStore) async {
+        guard store.hub == hub, store.isFresh, let database = store.state?.db,
+              let reading = try? await VaultClient().reading(hub: hub, database: database),
+              let fleet = reading.fleetID, reading.trusted(pin: CentralVaultPins.recipient(hub: hub, fleet: fleet)) != nil,
+              let list = try? await HubClient().servers(hub: hub, database: database),
+              let server = list.servers.first(where: { $0.name == machine && ($0.hub || $0.kind == "linux") }),
+              let first = try? kept(fleet: fleet),
+              marks().step(machine, address: server.address, hub: hub, fingerprint: first.fingerprint) != .inPlace,
+              let target = try? await connection(to: server, hub: hub, records: records(hub: hub, database: database)),
+              store.hub == hub, store.state?.db == database,
+              // The active key again, after the wait for the connection and right before the SSH: a rotation that ended
+              // in that wait, over a list from before this server joined, retired the key read above, and its line here
+              // would be one that no later pass takes out (the second reader's L1 of round 3).
+              let key = try? kept(fleet: fleet),
+              marks().step(machine, address: server.address, hub: hub, fingerprint: key.fingerprint) != .inPlace
+        else { return }
+        let answer = try? await SSHRun.run(CentralVaultRemote.arguments(target: target, program: OwnerAccess.installGuarded(key)),
+                                           to: target, timeout: 60)
+        if let answer, OwnerAccess.isInPlace(answer.output), store.hub == hub, store.state?.db == database {
+            keep(key.fingerprint, for: server, hub: hub)
+        }
+    }
 
     /// One round's reads of the fleet's records of its servers (`ServerRecords`): the list of machines, and the
     /// hub's record of its own server.
@@ -94,6 +158,13 @@ final class OwnerAccessModel {
         let target = try await records.connection(to: server, kept: InstallTargets.target(machine: server.name, hub: hub))
         guard await device(target.host) == server.name else { throw NotThatServer() }
         return target
+    }
+
+    /// The connection to the server of this name in a round's list (`connection(to:)`), for the rotation.
+    private static func connection(named name: String, in servers: [String: ServerEntry], hub: URL,
+                                   records: ServerRecords) async throws -> InstallTarget {
+        guard let server = servers[name] else { throw NotThatServer() }
+        return try await connection(to: server, hub: hub, records: records)
     }
 
     /// This Mac's Tailscale does not name the connection's address as the server: no step ran there.
@@ -123,230 +194,103 @@ final class OwnerAccessModel {
     }
 }
 
-/// **The join's hardening of each Linux server, put right by this Mac by itself** (`ServerHardening`; the owner's "Yes,
-/// all of it" of 14 November 2026, after a join kept password login and the fleet's manager asked the owner for a
-/// root command), and of the hub's own server, by the hub's own reading of it. It reaches a server as
-/// `OwnerAccessModel` does, with the same connection (`OwnerAccessModel.connection`), and runs this app's own program
-/// as root there; a server that it has no such connection to gets no run, and a try that ran nothing on the server
-/// (no connection, or an `ssh` that did not start the program) is counted for this launch only (`unreached`). What
-/// one round does with one server is `ServerHardening.turn`, which has the tests. **Nothing of it is on a page:** what
-/// each run said goes to the log only.
-@MainActor @Observable
-final class ServerHardeningModel {
-    let hub: URL
-    private var working = false
-    private var lastRound: Date?
-    /// The servers whose fault the last round read (`memoryName`): a second round in a row runs the program.
-    private var seen: Set<String> = []
-    /// The tries of this launch that ran nothing on a server (`memoryName`): no connection to it, or an `ssh` that did
-    /// not start the program there. They are not in what this Mac keeps of the server (`ServerHardening.Memory`), and
-    /// a new launch tries again.
-    private var unreached: [String: VaultTries] = [:]
-    /// This launch's records of the system packages' turn (`ServerLibraries`), by the name in `seen`: its failed runs,
-    /// which a new launch does not have, so that each launch tries a server again.
-    private var librariesRuns: [String: ServerHardening.Memory] = [:]
-
-    /// How long this Mac waits between two rounds: two rounds in a row are five minutes apart at least.
-    static let every: TimeInterval = 300
-    private static let keptKey = "serverHardening"
+/// A setup or capability save takes two eligible reports, at least five minutes apart, and can start one step.
+@MainActor
+final class BrowserProvisioning {
+    private var pending: Task<Void, Never>?
+    private var unreached: VaultTries?
     private static let log = Logger(subsystem: "com.founderizer.app", category: "server-hardening")
 
-    init(hub: URL) { self.hub = hub }
+    struct Intent {
+        let agent: String
+        let enabled: Bool
 
-    /// Called from the fleet's own poll. Until a round is due it is two dates compared.
-    func tick(store: FleetStore, now: Date = Date()) {
-        guard !working, store.hub == hub, store.isFresh, store.state?.db != nil,
-              lastRound.map({ now.timeIntervalSince($0) >= Self.every }) ?? true else { return }
-        lastRound = now
-        working = true
-        Task {
-            await round(store)
-            working = false
+        func matches(_ server: ServerEntry, in state: HubState) -> Bool {
+            guard server.agents.contains(agent), let row = state.agents.first(where: { $0.name == agent }) else { return false }
+            return enabled == (row.can.contains("browser") && row.can.contains("shell"))
         }
     }
 
-    /// One round: the hub's list of servers, and for each Linux server that joined and for the hub's own server, what
-    /// its reading says (the hub's own, on the hub's own server) and what this Mac kept of it.
-    private func round(_ store: FleetStore) async {
-        guard store.hub == hub, store.isFresh, let database = store.state?.db,
-              let list = try? await HubClient().servers(hub: hub, database: database) else { return }
+    static func apply(on machine: String, store: FleetStore, hub: URL, database: String, intent: Intent? = nil) {
+        guard !AppFolders.build.isolated, !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
+        let model = store.pageModel("browserProvision " + machine) { BrowserProvisioning() }
+        model.pending?.cancel()
+        let task = Task {
+            await model.check(machine: machine, store: store, hub: hub, database: database, intent: intent)
+        }
+        model.pending = task
+        // This changes on every switch, including one away from this fleet and back during the wait.
+        _ = withObservationTracking { store.filesGeneration } onChange: { task.cancel() }
+    }
+
+    private func check(machine: String, store: FleetStore, hub: URL, database: String, intent: Intent?) async {
+        func sample() async -> (server: ServerEntry, list: ServerList)? {
+            guard !Task.isCancelled, store.hub == hub, store.state?.db == database,
+                  let list = try? await HubClient().servers(hub: hub, database: database), !Task.isCancelled,
+                  store.isFresh, store.hub == hub, let state = store.state, state.db == database,
+                  let server = list.servers.first(where: { $0.name == machine }),
+                  server.kind == "linux", server.joined, !server.hub else { return nil }
+            return (server, list)
+        }
+
+        // A closure, not a local function: the SSH step's own check calls it from a @Sendable closure.
+        let work: @MainActor @Sendable (ServerEntry, ServerList, HubState?) -> ServerBrowser.Work? = { server, list, state in
+            guard !Task.isCancelled, store.hub == hub, store.isFresh, store.state?.db == database,
+                  let state, state.db == database, intent?.matches(server, in: state) != false else { return nil }
+            return ServerBrowser.work(for: server, agents: state.agents, tasks: state.tasks, join: list.join, at: list.time)
+        }
+
+        guard var first = await sample() else { return }
+        let address = first.server.address
+        // An install can finish inside the join grace. Wait until a report can count, then read the first one.
+        if let join = first.list.join, join.server == machine {
+            let remaining = join.created + ServerHardening.joinGrace - first.list.time
+            if remaining > 0 {
+                guard remaining <= ServerHardening.joinGrace else { return }
+                do { try await Task.sleep(for: .seconds(remaining + 1)) } catch { return }
+                guard let afterJoin = await sample(), afterJoin.server.address == address else { return }
+                first = afterJoin
+            }
+        }
+        // The save receipt can arrive before the window applies the new capabilities.
+        var firstState = store.state
+        if let intent, let shown = firstState, !intent.matches(first.server, in: shown) {
+            firstState = try? await HubClient().state(at: hub)
+        }
+        let name = "\(hub.absoluteString) \(machine) \(address ?? "")"
+        guard let initial = work(first.server, first.list, firstState) else { return }
+        guard let digest = initial.digest, let reported = first.server.reading?.reported_at else {
+            var all = AppDefaults.store.dictionary(forKey: "serverBrowser") as? [String: Data] ?? [:]
+            if all.removeValue(forKey: name) != nil { AppDefaults.store.set(all, forKey: "serverBrowser") }
+            unreached = nil
+            return
+        }
+        do { try await Task.sleep(for: .seconds(300)) } catch { return }
+        guard let next = await sample(), next.server.address == address,
+              let nextReport = next.server.reading?.reported_at, nextReport > reported,
+              let step = work(next.server, next.list, store.state), step.digest == digest else { return }
+        let server = next.server
+        let defaults = AppDefaults.store
+        let kept = (defaults.dictionary(forKey: "serverBrowser") as? [String: Data])?[name]
+        var memory = ServerBrowser.Memory.kept(kept), tries = unreached
         let records = OwnerAccessModel.records(hub: hub, database: database)
-        var seenNow: Set<String> = []
-        for server in list.servers where ServerHardening.applies(to: server) {
-            guard store.hub == hub else { return }
-            let name = Self.memoryName(server, hub: hub), hub = hub
-            let kept = Self.memory(name)
-            var memory = kept, tries = unreached[name]
-            let turn = await ServerHardening.turn(
-                ServerHardening.reading(of: server, join: list.join, at: list.time), memory: &memory, unreached: &tries,
-                seenBefore: seen.contains(name), now: Date().timeIntervalSince1970,
-                connection: { try await OwnerAccessModel.connection(to: server, hub: hub, records: records) },
-                run: { target in
-                    try await SSHRun.run(CentralVaultRemote.arguments(
-                        target: target, program: ServerHardening.program()), to: target, timeout: 120).output
-                })
-            unreached[name] = tries
-            if turn.seen { seenNow.insert(name) }
-            for line in turn.lines {
-                Self.log.notice("\(server.name, privacy: .public): \(line, privacy: .public)")
-            }
-            if memory != kept { Self.keep(memory, for: name) }
-            // The system packages of the fleet's pinned tools (`ServerLibraries`), with a record of their own: a run
-            // that failed counts for this launch only (`librariesRuns`), and this Mac keeps a server once settled.
-            guard store.hub == hub else { return }
-            let librariesName = Self.librariesMark + name, librariesRecord = ServerLibraries.record(name)
-            let keptLibraries = Self.memory(librariesRecord, key: ServerLibraries.keptKey)
-            var libraries = librariesRuns[librariesName] ?? keptLibraries, librariesTries = unreached[librariesName]
-            let librariesTurn = await ServerHardening.turn(
-                ServerLibraries.reading(of: server, join: list.join, at: list.time), memory: &libraries,
-                unreached: &librariesTries, seenBefore: seen.contains(librariesName), now: Date().timeIntervalSince1970,
-                started: ServerLibraries.started, outcome: { ServerLibraries.outcome($0) },
-                settledLine: "its system libraries need nothing more",
-                connection: { try await OwnerAccessModel.connection(to: server, hub: hub, records: records) },
-                run: { target in
-                    try await SSHRun.run(CentralVaultRemote.arguments(
-                        target: target, program: ServerLibraries.program()), to: target,
-                                         timeout: ServerLibraries.runTime).output
-                })
-            unreached[librariesName] = librariesTries
-            librariesRuns[librariesName] = libraries
-            if librariesTurn.seen { seenNow.insert(librariesName) }
-            for line in librariesTurn.lines {
-                Self.log.notice("\(server.name, privacy: .public): libraries: \(line, privacy: .public)")
-            }
-            if libraries.settled, !keptLibraries.settled {
-                Self.keep(libraries, for: librariesRecord, key: ServerLibraries.keptKey)
-            }
-            // The server's own programs after SSH, npm and the system packages (`parts`), each with a record and a
-            // count of its own: a server whose SSH and npm were settled long ago still gets them.
-            for part in Self.parts {
-                guard store.hub == hub else { return }
-                let partName = part.mark + name, keptPart = Self.memory(name, key: part.key)
-                var record = keptPart, partTries = unreached[partName]
-                let program = part.program
-                let partTurn = await ServerHardening.turn(
-                    part.reading(server, list.join, list.time), memory: &record, unreached: &partTries,
-                    seenBefore: seen.contains(partName), now: Date().timeIntervalSince1970,
-                    started: part.started, outcome: part.outcome, settledLine: part.settled,
-                    connection: { try await OwnerAccessModel.connection(to: server, hub: hub, records: records) },
-                    run: { target in
-                        try await SSHRun.run(CentralVaultRemote.arguments(
-                            target: target, program: program), to: target, timeout: 120).output
-                    })
-                unreached[partName] = partTries
-                if partTurn.seen { seenNow.insert(partName) }
-                for line in partTurn.lines {
-                    Self.log.notice("\(server.name, privacy: .public): \(part.log, privacy: .public): \(line, privacy: .public)")
+        let turn = await ServerBrowser.turn(step, memory: &memory, unreached: &tries, seenBefore: true,
+            now: Date().timeIntervalSince1970, connection: {
+                try await OwnerAccessModel.connection(to: server, hub: hub, records: records)
+            }, run: { target, program in
+                guard await MainActor.run(body: { work(next.server, next.list, store.state)?.digest == digest }) else {
+                    throw CancellationError()
                 }
-                if record != keptPart { Self.keep(record, for: name, key: part.key) }
-            }
-            // The agents' browser parts (`ServerBrowser`), with a record and a count of its own, and only from a whole
-            // state of the hub: its agents and their tasks say what the parts are for and when the step may run.
-            guard store.hub == hub, let state = store.state else { return }
-            let browserName = Self.browserMark + name, keptBrowser = Self.browserMemory(name)
-            var browser = keptBrowser, browserTries = unreached[browserName]
-            let work = ServerBrowser.work(for: server, agents: state.agents, tasks: state.tasks, join: list.join,
-                                          at: list.time)
-            let seenKey = work?.digest.map { browserName + " " + $0 }
-            let browserTurn = await ServerBrowser.turn(
-                work, memory: &browser, unreached: &browserTries, seenBefore: seenKey.map(seen.contains) ?? false,
-                now: Date().timeIntervalSince1970,
-                connection: { try await OwnerAccessModel.connection(to: server, hub: hub, records: records) },
-                run: { target, program in
-                    try await SSHRun.run(CentralVaultRemote.arguments(
-                        target: target, program: program), to: target, timeout: 120).output
-                })
-            unreached[browserName] = browserTries
-            if browserTurn.seen, let seenKey { seenNow.insert(seenKey) }
-            for line in browserTurn.lines {
-                Self.log.notice("\(server.name, privacy: .public): browser: \(line, privacy: .public)")
-            }
-            if browser != keptBrowser { Self.keepBrowser(browser, for: name) }
-            // The public SSH check (`PublicSSHCheck`), once a day: it reads, logs one line and changes nothing.
-            guard store.hub == hub else { return }
-            let now = Date().timeIntervalSince1970
-            if PublicSSHCheck.due(next: Self.publicCheckDue(name), now: now) {
-                let check = await PublicSSHCheck.check(
-                    connection: { try await OwnerAccessModel.connection(to: server, hub: hub, records: records) },
-                    run: { target, program in
-                        try await SSHRun.run(CentralVaultRemote.arguments(target: target, program: program), to: target,
-                                             timeout: 60).output
-                    })
-                Self.log.notice("\(server.name, privacy: .public): public SSH: \(check.line, privacy: .public)")
-                Self.keepPublicCheck(PublicSSHCheck.next(read: check.read, now: now), for: name)
-            }
+                return try await SSHRun.run(CentralVaultRemote.arguments(target: target, program: program),
+                                            to: target, timeout: 120).output
+            })
+        guard !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
+        unreached = tries
+        if memory != ServerBrowser.Memory.kept(kept) {
+            var all = defaults.dictionary(forKey: "serverBrowser") as? [String: Data] ?? [:]
+            all[name] = try? JSONEncoder().encode(memory)
+            defaults.set(all, forKey: "serverBrowser")
         }
-        seen = seenNow
-    }
-
-    /// When the next public SSH check of each server is due (`PublicSSHCheck.next`), by `memoryName`. Its result is
-    /// the round's log line, and nothing else keeps it.
-    private static let publicCheckKey = "publicSSHCheck"
-
-    static func publicCheckDue(_ name: String, defaults: UserDefaults = AppDefaults.store) -> Double? {
-        (defaults.dictionary(forKey: publicCheckKey) as? [String: Double])?[name]
-    }
-
-    static func keepPublicCheck(_ next: Double, for name: String, defaults: UserDefaults = AppDefaults.store) {
-        var all = (defaults.dictionary(forKey: publicCheckKey) as? [String: Double]) ?? [:]
-        all[name] = next
-        defaults.set(all, forKey: publicCheckKey)
-    }
-
-    /// The mark of the system packages' turn (`ServerLibraries`) in `seen`, `unreached` and `librariesRuns`.
-    private static let librariesMark = "libraries "
-
-    /// One program of the server's own beside its SSH and npm: what this model keeps of a server for it, the same shape
-    /// as for SSH and npm under a key of its own (`key`), and in `seen` and `unreached` the server's name after `mark`.
-    private struct Part: Sendable {
-        let key: String, mark: String, log: String, started: String, settled: String, program: String
-        let reading: @Sendable (ServerEntry, JoinState?, Double) -> ServerHardening.Reading
-        let outcome: @Sendable (String) -> ServerHardening.Outcome
-    }
-
-    /// The memory reserve and limit (`ServerMemory`, with the key and the mark of the version before this list), and the
-    /// restart of a server that stops (`ServerRestart`).
-    private static let parts = [
-        Part(key: "serverMemoryLimit", mark: "memory-limit ", log: "memory", started: ServerMemory.started,
-             settled: "its memory limit is in order", program: ServerMemory.program(),
-             reading: { ServerMemory.reading(of: $0, join: $1, at: $2) }, outcome: { ServerMemory.outcome($0) }),
-        Part(key: ServerRestart.keptKey, mark: "restart ", log: "restart", started: ServerRestart.started,
-             settled: "its restart settings are in order", program: ServerRestart.program(),
-             reading: { ServerRestart.reading(of: $0, join: $1, at: $2) }, outcome: { ServerRestart.outcome($0) }),
-    ]
-
-    /// What this model keeps of a server's browser parts (`ServerBrowser.Memory`) under a key of its own, and in
-    /// `seen` and `unreached` the server's name after this mark.
-    private static let keptBrowserKey = "serverBrowser"
-    private static let browserMark = "browser "
-
-    static func browserMemory(_ name: String, defaults: UserDefaults = AppDefaults.store) -> ServerBrowser.Memory {
-        ServerBrowser.Memory.kept((defaults.dictionary(forKey: keptBrowserKey) as? [String: Data])?[name])
-    }
-
-    static func keepBrowser(_ memory: ServerBrowser.Memory, for name: String, defaults: UserDefaults = AppDefaults.store) {
-        var all = (defaults.dictionary(forKey: keptBrowserKey) as? [String: Data]) ?? [:]
-        all[name] = try? JSONEncoder().encode(memory)
-        defaults.set(all, forKey: keptBrowserKey)
-    }
-
-    /// What this Mac kept of one server, by the hub's address, the server's name and its private address: a new server
-    /// with the name of an earlier one has another address, and starts with nothing kept.
-    static func memoryName(_ server: ServerEntry, hub: URL) -> String {
-        "\(hub.absoluteString) \(server.name) \(server.address ?? "")"
-    }
-
-    /// The count in it is of the runs alone (`ServerHardening.Memory.kept`).
-    static func memory(_ name: String, defaults: UserDefaults = AppDefaults.store,
-                       key: String = keptKey) -> ServerHardening.Memory {
-        ServerHardening.Memory.kept((defaults.dictionary(forKey: key) as? [String: Data])?[name])
-    }
-
-    static func keep(_ memory: ServerHardening.Memory, for name: String, defaults: UserDefaults = AppDefaults.store,
-                     key: String = keptKey) {
-        var all = (defaults.dictionary(forKey: key) as? [String: Data]) ?? [:]
-        guard all[name].flatMap({ try? JSONDecoder().decode(ServerHardening.Memory.self, from: $0) }) != memory else { return }
-        all[name] = try? JSONEncoder().encode(memory)
-        defaults.set(all, forKey: key)
+        for line in turn.lines { Self.log.notice("\(server.name, privacy: .public): browser: \(line, privacy: .public)") }
     }
 }

@@ -23,7 +23,7 @@ public final class SSHKeyLedger: @unchecked Sendable {
 
     /// The folder of the app's ledger.
     public static var folder: URL {
-        AppFolders.support.appendingPathComponent("Founderizer").appendingPathComponent("ssh")
+        AppFolders.app.appendingPathComponent("ssh")
     }
 
     /// One account on one server: as whom, at which address and port the app logs in.

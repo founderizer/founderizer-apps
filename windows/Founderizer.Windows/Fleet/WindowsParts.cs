@@ -18,7 +18,7 @@ namespace Founderizer.Windows.Fleet;
 internal static class AppFolders
 {
     public static string Root => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Founderizer");
-    public static string Store => Path.Combine(Root, "store");
+    public static string Store => OneCopy.UserStore;
     public static string KeyFile => Path.Combine(Root, "device-key");
     /// <summary>The secret box (<see cref="FileSecretBox"/>): one protected file for each secret, never a plain one.</summary>
     public static string Keys => Path.Combine(Root, "keys");

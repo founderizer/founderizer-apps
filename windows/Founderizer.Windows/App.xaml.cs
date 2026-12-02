@@ -112,6 +112,10 @@ public partial class App : Application
 #if PROOFS
         Fault(Proofs.Variable("FOUNDERIZER_FAULT"), window);
 #endif
+        // a second start of this store's app came to this copy (OneCopyGate): the window to the front (the queue taken
+        // here, on the window's thread)
+        if (window is MainWindow main && main.DispatcherQueue is { } queue)
+            OneCopyGate.Hand(activation => queue.Enqueue(() => main.ActivatedAgain(activation)));
         if (install is { } it) updater = new Updater(it.Folder, it.Build, source, window, afterUpdate);
         if (afterUpdate is not null && updater is not null) Updater.ShowWithoutActivation(window);
         else window.Activate();

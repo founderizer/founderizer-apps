@@ -567,6 +567,25 @@ public sealed class AgentSignInTests
         Assert.IsNotNull(new Rig(State(Fleet())).SignIn.Of(State(Fleet(irisActive: false)), "iris", Now), "a current reading");
     }
 
+    /// <summary>**An inactive agent of OpenCode or Grok Build has its setup in place of its chat, on a hub with accounts with
+    /// a kind** (PC piece U5f; the Mac's <c>AgentSetupFlow.shows</c> with <c>modelProvider</c>): no sign-in, so the gate of
+    /// the sign-in's providers is not its gate; an active one has no setup, and a hub without <c>model_accounts</c> has no
+    /// such agent. The bug that this catches: the known hole of U5c, an agent on a key that stays in setup behind its chat,
+    /// which no page of the PC can check or activate.</summary>
+    [TestMethod]
+    public void An_inactive_agent_of_an_accounts_program_has_its_setup_where_the_hub_has_model_accounts()
+    {
+        MobileSnapshot OnOpenCode(bool active, IReadOnlyList<string> features)
+        {
+            var fleet = Fleet(irisActive: active, features: features);
+            return fleet with { Agents = fleet.Agents.Select(a => a.Name == "iris" ? a with { Runtime = "opencode" } : a).ToList() };
+        }
+        string[] accounts = [.. Features, "model_accounts"];
+        Assert.IsNotNull(new Rig(State(Fleet())).SignIn.Of(State(OnOpenCode(false, accounts)), "iris", Now), "its setup");
+        Assert.IsNull(new Rig(State(Fleet())).SignIn.Of(State(OnOpenCode(false, Features)), "iris", Now), "a hub without model accounts");
+        Assert.IsNull(new Rig(State(Fleet())).SignIn.Of(State(OnOpenCode(true, accounts)), "iris", Now), "active: no sign-in to show");
+    }
+
     /// <summary>**Try again over a stopped activation runs the check and the activation again** (the Mac's "Activate
     /// &lt;Agent&gt;" with one orange line over Try again; <see cref="ManagerSetup.PressAsync"/>, which the window's button
     /// calls by its id). The bug, which the window had before piece U5c: Try again went to the provider's card, which asks

@@ -122,9 +122,10 @@ public sealed class SetupStoreTests
 
     /// <summary>**A build keeps the record of each server that it made, with the hub that it is for, so that Start again
     /// deletes those and no other**: not a server of another hub's record, not a server of the account that no record
-    /// names; and Start again forgets the host keys and the records of this hub. Bugs: a record written only when the
-    /// build ends (a build that stopped leaves a paid server that nothing knows), a manager's server kept with no hub,
-    /// or Start again by a server's name or label, which deletes the owner's own servers.</summary>
+    /// names; and Start again forgets the host keys and the records of this hub, and, as it deleted the hub's server, that
+    /// hub's pins of the central vault. Bugs: a record written only when the build ends (a build that stopped leaves a paid
+    /// server that nothing knows), a manager's server kept with no hub, Start again by a server's name or label, which
+    /// deletes the owner's own servers, and the pin of a deleted hub's vault that stays.</summary>
     [TestMethod]
     public async Task Start_again_deletes_the_servers_that_this_PCs_records_prove_and_no_other()
     {
@@ -148,6 +149,11 @@ public sealed class SetupStoreTests
         hetzner.Existing.Add(new CloudExisting("999", "worker-9", "203.0.113.99", "cx23", 4096, "ubuntu", "24.04", "Nuremberg", true, null, null));
         foreach (var b in builds) hetzner.Existing.Add(new CloudExisting(b.ServerId!, b.Name, null, "cx23", 4096, "ubuntu", "24.04", "Nuremberg", true, null, null));
         File.WriteAllText(rig.HostKeys.Path, "{}");
+        // A pin of the central vault for this hub, and one of another hub (the vectors' vault key).
+        const string fleet = "0123456789abcdef", pinned = "age1qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurswpc8qurs95jt69";
+        var otherHub = new Uri("http://100.64.0.99:8765/");
+        rig.Records.Pins.Pin(pinned, new Uri(hub), fleet, setUp: true);
+        rig.Records.Pins.Pin(pinned, otherHub, fleet, setUp: true);
 
         var plan = await rig.Store.StartAgainPlanAsync(hub);
         CollectionAssert.AreEquivalent(builds.Select(b => b.ServerId).ToList(), plan.Servers.Select(s => s.ServerId).ToList());
@@ -157,6 +163,10 @@ public sealed class SetupStoreTests
         CollectionAssert.AreEquivalent(builds.Select(b => b.ServerId).ToList(), hetzner.DeletedServers);
         Assert.IsFalse(File.Exists(rig.HostKeys.Path), "Start again forgets the host keys");
         CollectionAssert.AreEqual(new[] { (new Uri(hub), true) }, rig.Forgotten, "the PC forgets the hub, with its key: its server was deleted");
+        // Its server was deleted, so the vault's pins of that hub go too (piece U4b-1, the Mac's centralVaultPins), and
+        // another hub's pin stays.
+        Assert.IsNull(rig.Records.Pins.Recipient(new Uri(hub), fleet));
+        Assert.AreEqual(pinned, rig.Records.Pins.Recipient(otherHub, fleet));
         CollectionAssert.AreEquivalent(new[] { "worker-9", "worker-8" }, rig.Records.Builds.All().Select(b => b.Name).ToList(),
                                        "the other hub's record and a record of no hub stay: the run deleted neither server");
         Assert.AreEqual(SetupPage.Welcome, rig.Store.State.Page);
@@ -766,6 +776,11 @@ public sealed class SetupStoreTests
             var texts = new List<string> { s.ToString(), s.Install.ToString(), s.ManagerInstall.ToString(), s.Vps.ToString(), $"{r.Store.HandedOver}" };
             texts.AddRange(s.Install.Steps.Concat(s.ManagerInstall.Steps).SelectMany(p => p.Lines.Append(p.Detail ?? "").Append(p.ToString())));
             texts.AddRange(Directory.EnumerateFiles(Path.Combine(r.Folder, "records"), "*", SearchOption.AllDirectories).Select(File.ReadAllText));
+            // The connections that the installs kept for the root jobs (piece U4b-1): the owner's server took the password
+            // once, and the file holds no password, no key and no code.
+            var kept = Path.Combine(r.Folder, Founderizer.Setup.RootJobs.KeptConnections.FileName);
+            Assert.IsTrue(File.Exists(kept), "the hub's install kept its connection");
+            texts.Add(File.ReadAllText(kept));
             foreach (var secret in secrets)
                 Assert.IsFalse(texts.Any(x => x.Contains(secret, StringComparison.Ordinal)), "a text holds " + secret);
         }
@@ -773,9 +788,31 @@ public sealed class SetupStoreTests
 
     private static volatile bool own_keyless;
 
+    /// <summary>**The hub's install and the manager's join keep the connection that they reached, for the root jobs of a
+    /// later start** (piece U4b-1, the Mac's <c>InstallTargets.remember</c>): the hub's own install under the hub's mark, as
+    /// root at its private address, and the join under the manager's server's name, both by the hub that they are for. The
+    /// bug: a PC that keeps no connection, whose vault's install and root jobs on the hub's server then have only the hub's
+    /// record of its own user, which is no root connection.</summary>
+    [TestMethod]
+    public async Task The_hubs_install_and_the_managers_join_keep_their_connections_for_the_root_jobs()
+    {
+        await using var rig = new SetupRig { Fleet = SetupRig.NewFleet() };
+        await Built(rig);
+        var s = await rig.Until(x => x.HandedOver, "the hand-over");
+        var hub = new Uri(s.Install.ClaimedHub!);
+        var kept = new Founderizer.Setup.RootJobs.KeptConnections(rig.Folder);
+        var own = kept.Target(Founderizer.Setup.RootJobs.KeptConnections.HubMark, hub);
+        Assert.IsNotNull(own, "the hub's install kept its connection");
+        Assert.AreEqual(("root", 22), (own.User, own.Port));
+        Assert.IsTrue(ClaimCode.IsPrivateAddress(own.Host), own.Host);
+        Assert.IsNotNull(kept.Target(rig.Store.HandedOver!.Joined!, hub), "the manager's join kept its connection");
+        Assert.IsNull(kept.Target(Founderizer.Setup.RootJobs.KeptConnections.HubMark, new Uri("http://100.64.0.99:8765/")));
+    }
+
     /// <summary>**A second first run after Start again, in the same run of the app, hands over again**: Start again stands
-    /// on the manager's pages, after the first run's hand-over, and proof A runs twice with it between. The bug: the
-    /// hand-over's flag, or the first run's hand-over, that stays set, so the second run's build page stays for good.</summary>
+    /// on the manager's pages, after the first run's hand-over, and proof A runs twice with it between. The bugs: the
+    /// hand-over's flag, or the first run's hand-over, that stays set, so the second run's build page stays for good; and
+    /// the old hub's kept connections that stay, so a new install at that address is never the one that the root jobs use.</summary>
     [TestMethod]
     public async Task A_second_first_run_after_start_again_hands_over()
     {
@@ -784,11 +821,17 @@ public sealed class SetupStoreTests
         var first = await rig.Until(x => x.HandedOver, "the first hand-over");
         var hub = first.Install.ClaimedHub!;
         var firstServer = first.ManagersServer!.Name;
+        var kept = new Founderizer.Setup.RootJobs.KeptConnections(rig.Folder);
+        Assert.IsNotNull(kept.Target(Founderizer.Setup.RootJobs.KeptConnections.HubMark, new Uri(hub)), "the first run kept the hub's install");
         var plan = await rig.Store.StartAgainPlanAsync(hub);
         var steps = await rig.Store.StartAgainRunAsync(plan);
         Assert.IsTrue(steps.All(st => st.State == StartAgain.StepState.Done), string.Join("; ", steps.Select(st => $"{st.Title} {st.Says}")));
         Assert.AreEqual(SetupPage.Welcome, rig.Store.State.Page);
         Assert.IsNull(rig.Store.HandedOver, "Start again takes the first run's hand-over away");
+        // The connections of the hub that ended go with it (piece U4b-1, the Mac's StartAgain): a new install at the same
+        // address is the one that the root jobs use, not the old user or port.
+        Assert.IsNull(kept.Target(Founderizer.Setup.RootJobs.KeptConnections.HubMark, new Uri(hub)));
+        Assert.IsNull(kept.Target(firstServer, new Uri(hub)));
 
         await Built(rig);
         var second = await rig.Until(x => x.HandedOver, "the second hand-over");

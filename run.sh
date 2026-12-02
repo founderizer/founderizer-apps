@@ -16,9 +16,7 @@ cp SetupService/Info.plist "$fleet_setup/Contents/Info.plist"
 fleet_kit_source="${FLEET_KIT_SOURCE:-$HOME/dev/founderizer-core}"
 [[ -f "$fleet_kit_source/onboard.py" ]] || { print -u2 "Set FLEET_KIT_SOURCE to the Fleet worker repository, which contains onboard.py."; exit 1; }
 git -C "$fleet_kit_source" show HEAD:onboard.py > "$fleet_setup/Contents/Resources/FleetKit/onboard.py"
-git -C "$fleet_kit_source" show HEAD:owner_mcp.py > "$PWD/build/owner_mcp.py"
-python3 -I "$PWD/build/owner_mcp.py" --dump-tools > "$fleet_app/Contents/Resources/owner-tools.json"
-rm -f "$PWD/build/owner_mcp.py"
+git -C "$fleet_kit_source" show HEAD:owner-tools.json > "$fleet_app/Contents/Resources/owner-tools.json"
 "$fleet_app/Contents/MacOS/founderizer-cli" tools > /dev/null
 codesign --force --sign - "$fleet_setup"
 codesign --force --sign - --identifier com.founderizer.cli "$fleet_app/Contents/MacOS/founderizer-cli"

@@ -196,9 +196,9 @@ public sealed partial class SampleSource : IFleetSource
 
     public Task RefreshAsync() => Task.CompletedTask;
 
-    public Task RetryAsync() => Task.CompletedTask;
+    public Task RetryAsync(Guid request) => Task.CompletedTask;
 
-    public void DiscardRefused() { }
+    public void DiscardRefused(Guid request) { }
 
     public Task<string?> AddFileAsync(string composer, string name, byte[] bytes, string? mime) => Task.FromResult<string?>(null);
 

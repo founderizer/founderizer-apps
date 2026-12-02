@@ -1,3 +1,4 @@
+import FleetClientPaths
 import Darwin
 import Foundation
 
@@ -53,7 +54,7 @@ public enum CLILink {
     public static func keep(bundle: URL, home: URL, signedWithDeveloperID: Bool, hubAddressArgument: Bool) -> Step {
         let manager = FileManager.default
         let program = bundle.appendingPathComponent("Contents/MacOS/founderizer-cli")
-        let folder = home.appendingPathComponent(".founderizer", isDirectory: true)
+        let folder = FleetClientBuild.current.clientDirectory(in: home)
         let link = folder.appendingPathComponent("cli")
         let ownProgram = ProgramPlace.realPath(program.path)
         let step = Self.step(signedWithDeveloperID: signedWithDeveloperID, translocated: translocated(bundle),

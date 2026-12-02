@@ -18,18 +18,33 @@ public struct ChatTimeline: Sendable {
     private var messages: [OwnerMessage] = []
     private var reports: [ManagerReport] = []
     private var rows: [String: [ChatEntry]] = [:]
+    private var database: ClientStateDB?
     public init() {}
+    public init(database: ClientStateDB) { self.database = database }
+
     public mutating func update(messages: [OwnerMessage], reports: [ManagerReport]) -> Bool {
-        guard self.messages != messages || self.reports != reports else { return false }
+        guard database != nil || self.messages != messages || self.reports != reports else { return false }
+        database = nil
         self.messages = messages; self.reports = reports
         let entries = messages.map(ChatEntry.message) + reports.map(ChatEntry.report)
         rows = Dictionary(grouping: entries, by: \.agent).mapValues { $0.sorted { ($0.created, $0.id) < ($1.created, $1.id) } }
         return true
     }
     public func entries(for agent: String, limit: Int = 60) -> [ChatEntry] {
-        Array((rows[agent] ?? []).suffix(max(0, limit)))
+        if let database, let page = try? database.chatPage(agent: agent, limit: limit) {
+            let decoder = JSONDecoder()
+            return page.reversed().compactMap { bytes in
+                if let message = try? decoder.decode(OwnerMessage.self, from: bytes) { return .message(message) }
+                if let report = try? decoder.decode(ManagerReport.self, from: bytes) { return .report(report) }
+                return nil
+            }
+        }
+        return Array((rows[agent] ?? []).suffix(max(0, limit)))
     }
-    public func count(for agent: String) -> Int { rows[agent]?.count ?? 0 }
+    public func count(for agent: String) -> Int {
+        if let database { return (try? database.chatCount(agent: agent)) ?? 0 }
+        return rows[agent]?.count ?? 0
+    }
 }
 
 /// **His words on their way, drawn from the request that the outbox saved before the POST** (fix round 3, item 11; D-6,

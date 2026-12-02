@@ -564,6 +564,9 @@ struct NeedCard: View {
     /// **Not tested**: the frame test (`aCardOpensAgainAfterChangesInOneFrame`) changes whether an answer stands only
     /// once in its frame, so it passes without this look; the case is two such changes in one frame.
     @State private var foldChecks = 0
+    /// The folds of the chat that the card stands in (`ChatFoldBox`): Details opened or closed tells the chat in the
+    /// press's own update, so the chat keeps what stands over the link where it stands. Nil outside a chat.
+    @Environment(\.chatFolds) private var chatFolds
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Who asks and when, over the card: on Needs you.
     var header = false
@@ -825,9 +828,11 @@ struct NeedCard: View {
 
     /// A request of this card, of this hub and generation, that the hub refused: its line says why under the card.
     private var refusedHere: Bool {
-        guard let pending = store.pending, pending.refusal != nil else { return false }
-        return (pending.needID == need.id || pending.talkNeed == need.id) && pending.hub == store.hub
-            && pending.database == store.snapshot?.db
+        // (in this card's own lane, whatever another lane holds: R23)
+        store.outboxQueue.requests(in: .need(need.id)).contains { pending in
+            pending.refusal != nil && (pending.needID == need.id || pending.talkNeed == need.id)
+                && pending.hub == store.hub && pending.database == store.snapshot?.db
+        }
     }
 
     /// The one thing that he presses or types on the card at rest.
@@ -1003,8 +1008,14 @@ struct NeedCard: View {
                     .accessibilityIdentifier("need-reason-\(need.id)")
             }
             if hasMore {
+                // In a chat (`chatFolds`): opened, the card grows under the link and the chat keeps its top
+                // (`TopKeep`); closed, all that goes stands under the link when the reason stands whole (not cut to
+                // three lines while Details is closed), so the card keeps its room also with its top over the view
+                // (`FoldFloor.shrinks(pressedOver:)`), and the link stays under his finger.
                 NeedDetailsLink(word: NeedScript.text(need) != nil ? String(l10n: "Script") : String(l10n: "Details"),
-                                open: $detailsOpen, reduceMotion: reduceMotion)
+                                open: $detailsOpen, reduceMotion: reduceMotion) { opens in
+                    if opens { chatFolds?.grows() } else { chatFolds?.shrinks(need.id, pressedOver: !reasonCut) }
+                }
                     .accessibilityIdentifier("need-details-\(need.id)")
             }
             if detailsOpen { behindDetails }
@@ -1128,10 +1139,15 @@ struct NeedDetailsLink: View {
     let word: String
     @Binding var open: Bool
     var reduceMotion = false
+    /// His press, with what it does (true: it opens), in the update of the press, before the card changes.
+    var pressed: (Bool) -> Void = { _ in }
 
     var body: some View {
         Button {
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { open.toggle() }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                pressed(!open)
+                open.toggle()
+            }
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(word)
@@ -1176,7 +1192,8 @@ extension MobileStore {
     /// go is none either** (review of 11 November 2026): its item says "Not sent" with Try again, which he must be able
     /// to press, so only a request of this hub and generation that goes now counts (`goes`).
     func givenAnswer(to need: Int) -> GivenAnswer? {
-        let going = pending.flatMap { answerGoes($0, to: need) ? $0 : nil }
+        // (its own answer in its lane, whatever another lane holds: R23)
+        let going = answerRequest(for: need).flatMap { answerGoes($0, to: need) ? $0 : nil }
         guard let request = going ?? answersTaken[need]?.request else { return nil }
         return request.choice.map(GivenAnswer.option) ?? request.choices.map(GivenAnswer.options) ?? .words(request.text)
     }
@@ -1184,7 +1201,7 @@ extension MobileStore {
     /// **His answer to `need` is on its way, and the hub has not taken it** (F10, B1: its card has the ring): its
     /// request of this hub and generation goes now, or goes again by itself after the next read that worked
     /// (`onItsWay`, F10 C1).
-    func answerGoes(to need: Int) -> Bool { pending.map { answerGoes($0, to: need) } ?? false }
+    func answerGoes(to need: Int) -> Bool { answerRequest(for: need).map { answerGoes($0, to: need) } ?? false }
 
     private func answerGoes(_ request: PendingRequest, to need: Int) -> Bool {
         Self.goes(request, to: need, of: hub, database: snapshot?.db, sending: onItsWay(request))
@@ -2021,9 +2038,10 @@ struct NeedSendTicked: View {
     let ticked: Set<Int>
     var given: MobileStore.GivenAnswer? = nil
 
-    /// **The options of his Send that waits for the hub** (a ticked Send behind another answer on its way): they stand
-    /// ticked, and the ticks and Send take no press until it went, as once his answer went. A change of the ticks then
-    /// changed the card and not the Send that waited, and the old ticks went.
+    /// **The options of his Send that waits for the hub** (a ticked Send while the hub answers no read or this phone's
+    /// key is not in hand; since R23 another card's answer on its way holds none): they stand ticked, and the ticks and
+    /// Send take no press until it went, as once his answer went. A change of the ticks then changed the card and not
+    /// the Send that waited, and the old ticks went.
     static func waiting(_ need: OwnerNeed, store: MobileStore) -> [Int]? {
         if case .ticked(let indexes) = store.waitingPresses[need.id] { indexes } else { nil }
     }
@@ -2222,7 +2240,8 @@ struct NeedAnswerBox: View {
         let composer = MobileStore.stageKey(need: need.id)
         let files = store.readyFiles(for: composer)
         let waiting = store.filesAreWaiting(for: composer)
-        let canSend = sent == nil && taken == nil && store.canWrite && !waiting && trimmed.count <= MobileStore.textLimit
+        let canSend = sent == nil && taken == nil && store.canWrite(in: .need(need.id)) && !waiting
+            && trimmed.count <= MobileStore.textLimit
             && (!trimmed.isEmpty || !files.isEmpty)
         // **The microphone in Send's place while the box is empty** (element 5), on a card that takes a voice note
         let voice = VoiceNotes.shared
@@ -2310,7 +2329,7 @@ struct NeedAnswerBox: View {
             // **The files of the answer on its way stay under the field until the item folds** (polish pass): the
             // send's and, after the receipt, the taken answer's, in the same row, so its pictures stay drawn. The row
             // went at the receipt, one read before the fold.
-            let going = store.pending.flatMap { $0.needID == need.id ? $0 : nil }
+            let going = store.answerRequest(for: need.id)
             if let ids = going?.attachments ?? taken?.request.attachments, !ids.isEmpty {
                 AttachmentStrip(store: store, composer: composer, sending: ids, held: going == nil ? taken?.files : nil)
             }
@@ -2421,6 +2440,9 @@ struct NeedClarify: View {
     /// Where the words of the line over the link begin (`MarkedLine`: its mark's column and its gap); at the
     /// accessibility sizes that line's mark stands over its words, so the link begins at the card's edge too.
     @ScaledMetric(relativeTo: .title3) private var markWidth: CGFloat = 22
+    /// The folds of the chat that the card stands in (`ChatFoldBox`): the field that his tap opens makes the card
+    /// taller, and the chat keeps its top (`TopKeep`). Nil outside a chat.
+    @Environment(\.chatFolds) private var chatFolds
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private static let capsule = RoundedRectangle(cornerRadius: 25, style: .continuous)
@@ -2445,7 +2467,7 @@ struct NeedClarify: View {
             changed(text)
         })
         let trimmed = shown.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = sent == nil && taken == nil && kept == nil && store.canWrite && !trimmed.isEmpty
+        let canSend = sent == nil && taken == nil && kept == nil && store.canWrite(in: .need(need.id)) && !trimmed.isEmpty
             && NeedSecret.length(trimmed) <= most
         VStack(alignment: .leading, spacing: 8) {
             if stands || !draft.isEmpty || kept != nil || (!talks && (sent != nil || taken != nil)) {
@@ -2507,7 +2529,11 @@ struct NeedClarify: View {
                 // The link, a line high with a touch of 44 points (`TextAction`; F9, the card's front): on a key card
                 // in the column of the words of the line over it, and under an answer's capsule at the card's edge,
                 // where its rows begin.
-                TextAction(title: String(l10n: "Needs clarification"), font: .callout) { stands = true; takesCursor = true }
+                TextAction(title: String(l10n: "Needs clarification"), font: .callout) {
+                    chatFolds?.grows()
+                    stands = true
+                    takesCursor = true
+                }
                     .foregroundStyle(Brand.accent)
                     .padding(.leading, talks || typeSize.isAccessibilitySize ? 0 : markWidth + 12)
                     .accessibilityIdentifier("clarify-link-\(need.id)")
@@ -2678,9 +2704,9 @@ private struct NeedPauseLine: View {
             case .notSent:
                 ComposerNote(words: String(l10n: "Not sent"), isWarning: true)
                     .accessibilityIdentifier("need-pause-words-\(need.id)")
-                // only while it can act, never gray (review B2i), as an answer's Try again
-                if store.canRetry {
-                    TextAction(title: String(l10n: "Try again"), font: .caption) { Task { await store.retry() } }
+                // only while it can act, never gray (review B2i), as an answer's Try again; this task's own Pause (R23)
+                if let paused = store.pending(in: .task(task)), store.canRetry(paused) {
+                    TextAction(title: String(l10n: "Try again"), font: .caption) { Task { await store.retry(paused) } }
                         .accessibilityIdentifier("need-pause-retry-\(need.id)")
                 }
             case .refused(let words):
@@ -2750,7 +2776,7 @@ struct NeedFooter: View {
             // that came stay, and the item folds them away. They went at the receipt, with their room.
             Held(comes: !taken) { ComposerNote(words: String(l10n: "Sending…")).padding(.top, Self.above) }
                 .accessibilityIdentifier("waiting-answer")
-        } else if let pending = store.pending, pending.needID == need.id || store.talks(pending, under: need.id) {
+        } else if let pending = store.cardRequest(need.id) {
             // (his message under the card is the card's own request too: its lines are an answer's)
             stoppedLine(pending)
         } else if let note = note(count: count, most: most, files: store.filesAreWaiting(for: composer),
@@ -2759,10 +2785,11 @@ struct NeedFooter: View {
                          detail: store.storageError != nil ? store.storageErrorDetail
                              : store.fileError != nil ? store.fileErrorDetail : nil)
                 .padding(.top, Self.above)
-        } else if let other = store.pending, store.sending {
+        } else if let other = slotsTaken {
             // **Why this answer waits, in his words, and only for a wait that lasts** (fix round 2, item 42): "Another
             // request waits for its receipt." stood under every other item for each send, the hub's books in words.
-            // A send that answers inside a second shows nothing that blinks away.
+            // A send that answers inside a second shows nothing that blinks away. **Only while every lane's slot is
+            // taken** (R23): a send of another card, a chat or a task holds this one only then.
             Held {
                 ComposerNote(words: other.needID == nil ? String(l10n: "Sending your message…") : String(l10n: "Sending your other answer…"))
                     .padding(.top, Self.above)
@@ -2772,16 +2799,26 @@ struct NeedFooter: View {
 
     /// The request that this item's press waits behind, when it did not go: another one of this hub and generation in
     /// the Outbox, with no refusal and no send, which Try again can send now (`canRetry`).
+    /// **In this item's own lane** (R23): a press waits only behind a request of its lane, which is this item's.
     private var stoppedAhead: PendingRequest? {
-        guard store.waitingPresses[need.id] != nil, store.canRetry, let pending = store.pending,
-              !store.onItsWay(pending), pending.needID != need.id, !store.talks(pending, under: need.id) else { return nil }
+        guard store.waitingPresses[need.id] != nil, let pending = store.pending(in: .need(need.id)),
+              store.canRetry(pending), !store.onItsWay(pending), pending.needID != need.id,
+              !store.talks(pending, under: need.id) else { return nil }
         return pending
+    }
+
+    /// The request on its way that holds the last free slot, while every lane's slot is taken and this item's press
+    /// waits for one (R23); nil while a slot is free.
+    private var slotsTaken: PendingRequest? {
+        guard !store.outboxQueue.hasAvailableSlot else { return nil }
+        let carried = store.outboxQueue.inFlightRequestIDs
+        return store.outboxRequests.first { carried.contains($0.requestID) }
     }
 
     /// This item's own answer goes now: a press that waits for the hub, or a request on its way (`onItsWay`).
     private var answerSends: Bool {
         if store.waitingPresses[need.id] != nil { return true }
-        guard let pending = store.pending, pending.needID == need.id else { return false }
+        guard let pending = store.answerRequest(for: need.id) else { return false }
         return pending.refusal == nil && store.onItsWay(pending)
     }
 
@@ -2789,7 +2826,7 @@ struct NeedFooter: View {
     /// message under the card, on its way.
     private var sends: Bool {
         if store.waitingPresses[need.id] != nil { return true }
-        guard let pending = store.pending, pending.needID == need.id || store.talks(pending, under: need.id) else { return false }
+        guard let pending = store.cardRequest(need.id) else { return false }
         return pending.refusal == nil && store.onItsWay(pending)
     }
 
@@ -2799,12 +2836,12 @@ struct NeedFooter: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             if let refusal = request.notSentLine {
                 ComposerNote(words: refusal, isWarning: true)
-                // Each action only while it can act, never grey (review B2i).
-                TextAction(title: String(l10n: "Discard"), font: .caption) { store.discardRefused() }
+                // Each action only while it can act, never grey (review B2i); each acts on this line's own request (R23).
+                TextAction(title: String(l10n: "Discard"), font: .caption) { store.discard(request) }
             } else {
                 ComposerNote(words: String(l10n: "Not sent"), isWarning: true)
-                if store.canRetry {
-                    TextAction(title: String(l10n: "Try again"), font: .caption) { Task { await store.retry() } }
+                if store.canRetry(request) {
+                    TextAction(title: String(l10n: "Try again"), font: .caption) { Task { await store.retry(request) } }
                 }
             }
         }

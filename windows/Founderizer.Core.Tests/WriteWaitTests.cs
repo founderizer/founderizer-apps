@@ -75,30 +75,295 @@ public sealed class WriteWaitTests
         Assert.IsNull(store.State.Pending);
     }
 
+    /// <summary>A write whose receipt does not come holds its own scope only (R23): while Nova's first message waits, the
+    /// answer to request 7 and a message to Atlas reach the hub and come back confirmed, and Nova's second message waits
+    /// behind her first, then goes after it.</summary>
     [TestMethod]
-    public async Task PressesThatWaitGoInTheOrderTheyCameAndOneAtATime()
+    public async Task AWriteThatWaitsForItsReceiptHoldsOnlyItsOwnScope()
+    {
+        hub.Snapshot["agents"]!.AsArray().Add(SampleFleet.Agent("nova", "worker", "Research"));
+        hub.Snapshot["agents"]!.AsArray().Add(SampleFleet.Agent("atlas", "worker", "Sales"));
+        hub.Snapshot["needs"]!.AsArray().Add(SampleFleet.Need(7, "Ship the release today?", "Its tests passed.", "manager",
+                                                              SampleFleet.Now - 600, "Ship it", "Wait"));
+        await using var store = await Store();
+        hub.Hold = new ManualResetEventSlim(false);
+        hub.Holds = body => body.TryGetProperty("text", out var text) && text.GetString() == "First to Nova.";
+        var first = store.SendMessageAsync("nova", "First to Nova.");
+        await Until(() => hub.Writes.Count == 1, "Nova's first message is at the hub");
+        var second = store.SendMessageAsync("nova", "Second to Nova.");
+        var answer = store.AnswerAsync(7, "Ship it today.");
+        var atlas = store.SendMessageAsync("atlas", "Hello Atlas.");
+        Assert.IsNull(await answer, "the answer to request 7 went");
+        Assert.IsNull(await atlas, "the message to Atlas went");
+        await Task.Delay(200);
+        Assert.IsFalse(first.IsCompleted || second.IsCompleted, "Nova's messages wait");
+        CollectionAssert.AreEquivalent(new[] { "First to Nova.", "Ship it today.", "Hello Atlas." }, Words());
+        hub.Hold.Set();
+        Assert.IsNull(await first);
+        Assert.IsNull(await second);
+        CollectionAssert.AreEqual(new[] { "First to Nova.", "Second to Nova." },
+                                  hub.Writes.Where(w => w.Body.TryGetProperty("recipient", out var to) && to.GetString() == "nova")
+                                      .Select(w => w.Body.GetProperty("text").GetString()).ToArray());
+        Assert.IsNull(store.State.Pending);
+
+        string?[] Words() => hub.Writes.Select(w => (w.Body.TryGetProperty("text", out var text) ? text : w.Body.GetProperty("answer")).GetString()).ToArray();
+    }
+
+    // Three receipts share the hub's gate. One has its own gate so the test can free exactly one slot.
+    private async Task<Task<string?>[]> FillSendSlots(OwnerStore store, ManualResetEventSlim one, bool holdFirstNova = false)
+    {
+        hub.Hold = new ManualResetEventSlim(false);
+        hub.Holds = body =>
+        {
+            if (!body.TryGetProperty("text", out var text)) return true;
+            if (text.GetString() == "Free this slot.")
+            {
+                one.Wait(TimeSpan.FromSeconds(15));
+                return false;
+            }
+            return text.GetString() == "Hold this slot." || holdFirstNova && text.GetString() == "First to Nova.";
+        };
+        var slots = new[] { store.SendMessageAsync("manager", "Free this slot."), store.SendMessageAsync("orla", "Hold this slot."),
+                            store.ControlAsync(12, TaskControl.Pause), store.ControlAsync(13, TaskControl.Pause) };
+        await Until(() => store.State.SendingScopes.Count == Outbox.MaxConcurrentScopes, "all slots are in use");
+        return slots;
+    }
+
+    /// <summary>A message whose receipt was lost, and that a read finds in its chat, lets the message behind it go
+    /// (R23, the readers' round 2): Nova's first message reaches the hub, and its answer does not come in time, while
+    /// her second waits behind it; the next read finds the first in Nova's chat and ends it, and the second goes by
+    /// itself, after it, once. The bug that this stops: the read ended the first and left the second in the outbox with
+    /// no send and no Try again, and every later message to Nova waited behind it.</summary>
+    [TestMethod]
+    public async Task AMessageThatAReadConfirmsAfterItsReceiptWasLostLetsTheNextOneGo()
+    {
+        hub.Snapshot["agents"]!.AsArray().Add(SampleFleet.Agent("nova", "worker", "Research"));
+        await using var store = await Store();
+        hub.Hold = new ManualResetEventSlim(false);
+        hub.Holds = body => body.TryGetProperty("text", out var text) && text.GetString() == "First to Nova.";
+        var first = store.SendMessageAsync("nova", "First to Nova.");
+        await Until(() => hub.Writes.Count == 1, "Nova's first message is at the hub");
+        var second = store.SendMessageAsync("nova", "Second to Nova.");
+        await Until(() => store.State.OutboxLanes.GetValueOrDefault(OutboxScope.Chat("nova"))?.Count == 2, "the second waits behind the first");
+        hub.Refuse = (200, "{}"); // the connection ends without a valid receipt
+        hub.Hold.Set();
+        Assert.AreEqual("Your hub did not confirm it. Sending it again does not send it twice.", await first);
+        Assert.IsNotNull(await second, "the second message's caller heard that it went");
+        hub.Refuse = null;
+        var sent = hub.Writes.Single().Body.GetProperty("request_id").GetString()!;
+        using var one = new ManualResetEventSlim(false);
+        var slots = await FillSendSlots(store, one);
+        try
+        {
+            store.SetDraft("nova", "First to Nova.");
+            // **a scope that never empties gives its slot up to the one that waits in line** (R23's readers of round 4):
+            // the manager's has more behind the head that frees the slot
+            var more = store.SendMessageAsync("manager", "More for the manager.");
+            await Until(() => store.State.OutboxLanes.GetValueOrDefault(OutboxScope.Chat("manager"))?.Count == 2, "the manager's has more");
+            hub.Chats["nova"] = SampleFleet.ChatPage(hub.Db, "nova", SampleFleet.Message(sent, SampleFleet.Now + 1, "First to Nova."));
+            await store.RefreshAsync();
+            Assert.AreEqual("Second to Nova.", store.State.PendingIn(OutboxScope.Chat("nova"))?.Text);
+            Assert.IsTrue(store.State.IsSendingIn(OutboxScope.Chat("nova")), "the successor in line shows as stalled");
+            Assert.AreEqual("First to Nova.", store.State.Drafts.GetValueOrDefault("nova"));
+            one.Set();
+            Assert.IsNull(await more);
+            await Until(() => store.State.PendingIn(OutboxScope.Chat("nova")) is null &&
+                              !store.State.IsSendingIn(OutboxScope.Chat("nova")) &&
+                              !store.State.IsSendingIn(OutboxScope.Chat("manager")), "one free slot took the successor");
+            Assert.AreEqual(3, store.State.ActiveScopeCount);
+        }
+        finally { one.Set(); hub.Hold!.Set(); }
+        await Task.WhenAll(slots);
+        await Until(() => store.State.OutboxLanes.IsEmpty && !store.State.Sending, "the outbox emptied");
+        CollectionAssert.AreEqual(new[] { "First to Nova.", "Second to Nova." }, hub.Writes
+            .Where(w => w.Body.TryGetProperty("recipient", out var to) && to.GetString() == "nova")
+            .Select(w => w.Body.GetProperty("text").GetString()).ToArray());
+        CollectionAssert.AreEqual(new[] { "Second to Nova.", "More for the manager." }, hub.Writes
+            .Select(w => w.Body.TryGetProperty("text", out var text) ? text.GetString() : null)
+            .Where(text => text is "Second to Nova." or "More for the manager.").ToArray(), "the busy scope kept its slot");
+    }
+
+    /// <summary>**Four chats that never empty never keep his new message to a fifth waiting** (R23's first reader of round
+    /// 5): each busy chat has a message at the hub whose receipt waits and one more behind it, and gets a new one after
+    /// each that went. His message to Nova, whose chat holds nothing, is saved at once and waits in line for a slot, and
+    /// goes after at most one request of each busy chat; his later messages to them go after it. Before, Nova's chat took
+    /// no write while every slot was taken, and the four never gave one up: it waited for ever.</summary>
+    [TestMethod]
+    public async Task ANewMessageToAFifthChatGoesAfterAtMostOneRequestOfEachBusyChat()
+    {
+        foreach (var agent in new[] { "atlas", "sage", "nova" })
+            hub.Snapshot["agents"]!.AsArray().Add(SampleFleet.Agent(agent, "worker", "Research"));
+        await using var store = await Store();
+        var busy = new[] { "manager", "orla", "atlas", "sage" };
+        var receipts = new ConcurrentDictionary<string, ManualResetEventSlim>();
+        hub.Holds = body =>
+        {
+            if (body.TryGetProperty("text", out var text) && receipts.TryGetValue(text.GetString()!, out var receipt))
+                receipt.Wait(TimeSpan.FromSeconds(15));
+            return false;
+        };
+        var count = 0;
+        var lines = busy.ToDictionary(agent => agent, _ => new Queue<string>());
+        var sends = new List<Task<string?>>();
+        void Supply(string agent)
+        {
+            var words = $"{agent} {++count}.";
+            receipts[words] = new ManualResetEventSlim(false);
+            lines[agent].Enqueue(words);
+            sends.Add(store.SendMessageAsync(agent, words));
+        }
+        string?[] Arrived() => hub.Writes.Select(w => w.Body.TryGetProperty("text", out var t) ? t.GetString() : null).ToArray();
+        try
+        {
+            foreach (var agent in busy) Supply(agent);
+            await Until(() => hub.Writes.Count == 4 && store.State.SendingScopes.Count == Outbox.MaxConcurrentScopes,
+                        "each busy chat's message is at the hub");
+            foreach (var agent in busy) Supply(agent);
+            await Until(() => busy.All(a => store.State.OutboxLanes.GetValueOrDefault(OutboxScope.Chat(a))?.Count == 2),
+                        "each busy chat has one more behind it");
+            var pressed = hub.Writes.Count;
+            var toNova = store.SendMessageAsync("nova", "Hello Nova.");
+            await Until(() => store.State.OutboxLanes.GetValueOrDefault(OutboxScope.Chat("nova"))?.Count == 1,
+                        "his message to the fifth chat was not saved while every slot was taken");
+            Assert.IsTrue(store.State.IsSendingIn(OutboxScope.Chat("nova")) && !toNova.IsCompleted, "it waits in line");
+            for (var round = 0; round < 8 && !Arrived().Contains("Hello Nova."); round++)
+            {
+                var agent = busy[round % busy.Length];
+                var before = hub.Writes.Count;
+                receipts[lines[agent].Dequeue()].Set();   // its message at the hub gets its receipt
+                Supply(agent);                            // and the chat gets one more
+                await Until(() => hub.Writes.Count > before, "the slot that a receipt freed sent nothing");
+            }
+            var arrived = Arrived();
+            var nova = Array.IndexOf(arrived, "Hello Nova.");
+            Assert.IsTrue(nova >= 0, "his message to the fifth chat never went");
+            foreach (var agent in busy)
+                Assert.IsTrue(arrived[pressed..nova].Count(t => t?.StartsWith(agent + " ", StringComparison.Ordinal) == true) <= 1,
+                              $"{agent} sent more than one request after his Send to Nova and before it");
+            Assert.IsNull(await toNova);
+        }
+        finally
+        {
+            foreach (var receipt in receipts.Values) receipt.Set();
+        }
+        foreach (var send in sends) Assert.IsNull(await send);
+        await Until(() => store.State.OutboxLanes.IsEmpty && !store.State.Sending, "the outbox emptied");
+    }
+
+    /// <summary>**His typed answer whose wait ended while it could not go never goes after a refusal of login text**
+    /// (R23's readers of round 4): its hold ended, it waited (for a slot then; here for a current reading, since a wait
+    /// for a slot saves it at once, in line), a 422 of another scope took the drafts meanwhile, and when it could go its
+    /// words went into the outbox and to the hub. So the refusal ends its wait, and the locked enqueue refuses words of
+    /// before the refusal.</summary>
+    [TestMethod]
+    public async Task ATypedAnswerThatWaitsNeverGoesAfterARefusalOfLoginText()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
+        using var one = new ManualResetEventSlim(false);
+        var slots = await FillSendSlots(store, one);
+        try
+        {
+            store.SetAnswerDraft(2, "Ship it on Friday.");
+            store.Hold(2, CardAnswer.Typed);
+            // its wait ends on a reading that turned old: it waits for the read that the send's end makes
+            clock.Advance(StoreState.CurrentFor + TimeSpan.FromSeconds(1));
+            await Until(() => store.State.HeldAnswers.TryGetValue(2, out var held) && held.Leaving &&
+                              !store.State.CanWrite(OutboxScope.Need(2), clock.Now), "its wait ended, and it waits");
+            hub.Refuse = (422, """{"error":"text matches a registered login"}""");
+            one.Set();   // the head that frees a slot is refused for login text
+            await Until(() => store.State.AnswerDrafts.IsEmpty && !store.State.IsSendingIn(OutboxScope.Chat("manager")),
+                        "the refusal came, and its slot is free");
+            hub.Refuse = null;
+            for (var i = 0; i < 20; i++) { clock.Advance(TimeSpan.FromMilliseconds(300)); await Task.Delay(20); }
+            Assert.IsTrue(store.State.HeldAnswers.IsEmpty, "the answer still waits with its words");
+            Assert.IsFalse(store.State.OutboxRequests.Any(r => r.NeedId == 2), "its words went into the outbox after the refusal");
+            Assert.IsFalse(File.ReadAllText(Path.Combine(folder, "outbox.json")).Contains("Ship it on Friday."));
+        }
+        finally { one.Set(); hub.Hold!.Set(); }
+        await Task.WhenAll(slots);
+        Assert.IsFalse(hub.Writes.Any(w => w.Path == "/ui/needs/2"), "the answer went after the refusal");
+    }
+
+    /// <summary>A file goes with the message that carries it only (R23): while Nova's first message with a file waits
+    /// for its receipt, his second message to her goes behind it with no file, and the file goes once. The bug that
+    /// this stops: the box hid the file of the message on its way, but the next Send took every file of the box that is
+    /// on the hub, so the second message carried the first one's file again.</summary>
+    [TestMethod]
+    public async Task AFileOnItsWayWithAMessageGoesWithThatMessageOnly()
+    {
+        hub.Snapshot["agents"]!.AsArray().Add(SampleFleet.Agent("nova", "worker", "Research"));
+        await using var store = await Store();
+        Assert.IsNull(await store.AddFileAsync("agent:nova", "note.txt", "a note for Nova"u8.ToArray()));
+        using var one = new ManualResetEventSlim(false);
+        var slots = await FillSendSlots(store, one, holdFirstNova: true);
+        var first = store.SendMessageAsync("nova", "First to Nova.");
+        var second = store.SendMessageAsync("nova", "Second to Nova.");
+        Assert.IsFalse(first.IsCompleted || second.IsCompleted, "both sends captured the staged file while waiting");
+        one.Set();
+        try
+        {
+            await Until(() => store.State.OutboxLanes.GetValueOrDefault(OutboxScope.Chat("nova"))?.Count == 2,
+                        "both requests are saved while the first still owns the file");
+            hub.Hold!.Set();
+            Assert.IsNull(await first);
+            Assert.IsNull(await second);
+        }
+        finally { hub.Hold!.Set(); }
+        await Task.WhenAll(slots);
+        CollectionAssert.AreEqual(new[] { 1, 0 }, hub.Writes
+            .Where(w => w.Body.TryGetProperty("recipient", out var to) && to.GetString() == "nova")
+            .Select(w => w.Body.TryGetProperty("attachments", out var files) ? files.GetArrayLength() : 0).ToArray(),
+            "the second message carried the first one's file again");
+    }
+
+    /// <summary>A send lets its scope go before its last read, and only its own claim: a message that comes while that
+    /// read runs starts a send of its own and goes at once, and the end of the send before it changes nothing of it.</summary>
+    [TestMethod]
+    public async Task AMessageThatComesWhileTheSendBeforeItReadsGoesWithASendOfItsOwn()
     {
         await using var store = await Store();
+        hub.HoldReads = new ManualResetEventSlim(false);
+        var reads = hub.MobileReads;
+        var first = store.SendMessageAsync("manager", "First.");
+        await Until(() => store.State.OutboxLanes.IsEmpty && hub.MobileReads > reads, "the first message's receipt came, and its read waits");
+        hub.Hold = new ManualResetEventSlim(false);
+        var second = store.SendMessageAsync("manager", "Second.");
+        await Until(() => hub.Writes.Count == 2, "the second message went at once");
+        hub.HoldReads.Set();
+        Assert.IsNull(await first);
+        Assert.IsTrue(store.State.IsSendingIn(OutboxScope.Chat("manager")), "its send still holds the chat");
+        Assert.IsFalse(second.IsCompleted, "and its caller waits for its receipt");
+        hub.Hold.Set();
+        Assert.IsNull(await second);
+    }
+
+    /// <summary>A write goes only to the hub that the PC reads, with that hub's key: a message that waited behind one on
+    /// its way when the owner changed the hub goes nowhere, and its caller hears that the connection changed.</summary>
+    [TestMethod]
+    public async Task AWriteThatWaitedWhenTheHubChangedGoesNowhere()
+    {
+        await using var store = await Store();
+        using var other = new FakeHub();
         hub.Hold = new ManualResetEventSlim(false);
         var first = store.SendMessageAsync("manager", "First.");
         await Until(() => hub.Writes.Count == 1, "the first message is at the hub");
-        var stop = store.ControlAsync(12, TaskControl.Stop);
-        await Task.Delay(50);
         var second = store.SendMessageAsync("manager", "Second.");
-        await Task.Delay(50);
-        var pause = store.ControlAsync(13, TaskControl.Pause);
-        await Task.Delay(200);
-        Assert.AreEqual(1, hub.Writes.Count, "nothing goes while a write is on its way");
+        await Until(() => store.State.OutboxLanes.GetValueOrDefault(OutboxScope.Chat("manager"))?.Count == 2, "the second waits");
+        await store.ConnectAsync(other.Address.ToString());
+        Assert.AreEqual(StoreState.ConnectionChanged, await second);
         hub.Hold.Set();
-        foreach (var write in new[] { first, stop, second, pause }) Assert.IsNull(await write);
-        CollectionAssert.AreEqual(new[] { "/ui/messages", "/ui/tasks/12/control", "/ui/messages", "/ui/tasks/13/control" },
-                                  hub.Writes.Select(w => w.Path).ToArray());
-        Assert.AreEqual("Second.", hub.Writes.ElementAt(2).Body.GetProperty("text").GetString());
+        Assert.IsNull(await first, "the first message reached its own hub");
+        Assert.AreEqual(1, hub.Writes.Count, "the message behind it did not go to the hub before");
+        Assert.IsTrue(other.Writes.IsEmpty, "nor to the new hub");
+        await Until(() => store.State.OutboxLanes.IsEmpty && !store.State.Sending, "nothing waits");
     }
 
     /// <summary>The owner, 18 November 2026: "If I click done, I want to send it directly! not paste it into the text
-    /// input!". A quick reply of a request with no options is his answer at once; one that comes while another write is
-    /// on its way waits in the box and goes after it; words that he changed while it waited stay in the box.</summary>
+    /// input!". A quick reply of a request with no options is his answer at once; one that comes while all four concurrency
+    /// slots are occupied is saved at once and waits in line for a slot (R23's first reader of round 5), its words still in
+    /// the box, and goes when a slot opens; one that comes on a reading that turned old waits in the box, and words that he
+    /// changed while it waited stay in the box and do not go.</summary>
     [TestMethod]
     public async Task AQuickReplyAnswersAtOnceOrWaitsForTheWriteBeforeItAndWordsHeChangedStay()
     {
@@ -106,48 +371,69 @@ public sealed class WriteWaitTests
         needs.Add(SampleFleet.Need(3, "Is the deploy done?", "The release waits on it.", "manager", SampleFleet.Now - 600));
         needs.Add(SampleFleet.Need(4, "Can I restart the hub?", "It takes a minute.", "manager", SampleFleet.Now - 500));
         needs.Add(SampleFleet.Need(5, "Shall I renew the domain?", "It ends in a week.", "manager", SampleFleet.Now - 400));
-        await using var store = await Store();
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
         string? Answer(long need) => hub.Writes.Where(w => w.Path == $"/ui/needs/{need}")
                                                 .Select(w => w.Body.GetProperty("answer").GetString()).SingleOrDefault();
+
+        // the reading turns old, while no send or read runs: the reply waits in the box for the next read, and he changes
+        // its words meanwhile
+        clock.Advance(StoreState.CurrentFor + TimeSpan.FromSeconds(1));
+        store.Reply(5, "Tell me more");
+        store.SetAnswerDraft(5, "Tell me more about the price");
+        await store.RefreshAsync();
+        for (var i = 0; i < 10; i++) { clock.Advance(TimeSpan.FromMilliseconds(300)); await Task.Delay(20); }
+        Assert.IsNull(Answer(5), "words that he changed while it waited do not go");
+        Assert.AreEqual("Tell me more about the price", store.State.AnswerDrafts[5]);
 
         store.Reply(3, "Done");
         Assert.AreEqual(3L, store.State.Pending?.NeedId, "the press itself took the outbox, with no second press");
         await Until(() => Answer(3) is not null && store.State.Pending is null, "its receipt came");
         Assert.AreEqual("Done", Answer(3));
 
+        // Occupy all 4 concurrent scope slots (`Chat("manager")`, `Chat("orla")`, `Task(12)`, `Task(13)`).
         hub.Hold = new ManualResetEventSlim(false);
-        var first = store.SendMessageAsync("manager", "First.");
-        await Until(() => hub.Writes.Count(w => w.Path == "/ui/messages") == 1, "the message is at the hub");
+        var slot1 = store.SendMessageAsync("manager", "First.");
+        var slot2 = store.SendMessageAsync("orla", "Check status.");
+        var slot3 = store.ControlAsync(12, TaskControl.Pause);
+        var slot4 = store.ControlAsync(13, TaskControl.Pause);
+        await Until(() => store.State.SendingScopes.Count == Outbox.MaxConcurrentScopes, "all 4 concurrency slots busy");
         store.Reply(4, "Not now");
-        store.Reply(5, "Tell me more");
-        store.SetAnswerDraft(5, "Tell me more about the price");
-        await Task.Delay(300);
+        await Until(() => store.State.HasPendingAnswer(4) && store.State.IsSendingIn(OutboxScope.Need(4)),
+                    "the reply is saved, and waits in line for a slot");
         Assert.AreEqual("Not now", store.State.AnswerDrafts[4], "the words stand in the box while the press waits");
-        Assert.IsNull(Answer(4), "nothing goes while a write is on its way");
+        Assert.IsNull(Answer(4), "nothing goes while all 4 concurrency slots are occupied");
         hub.Hold.Set();
-        Assert.IsNull(await first);
+        foreach (var slot in new[] { slot1, slot2, slot3, slot4 }) Assert.IsNull(await slot);
         await Until(() => Answer(4) is not null && !store.State.Sending, "the reply that waited went");
         Assert.AreEqual("Not now", Answer(4));
-        await Task.Delay(600);
-        Assert.IsNull(Answer(5), "words that he changed while it waited do not go");
-        Assert.AreEqual("Tell me more about the price", store.State.AnswerDrafts[5]);
+        Assert.IsNull(Answer(5), "words that he changed while it waited went later");
     }
 
     [TestMethod]
-    public async Task APressThatCannotGoForALastingReasonGivesTheOwnersWords()
+    public async Task APressThatCannotGoForALastingReasonGivesTheOwnersWordsWithoutBlockingOtherScopes()
     {
         await using var store = await Store(options: new HubClientOptions { RequestTimeout = TimeSpan.FromSeconds(1) });
-        // The write before it gets no receipt: it stays in the outbox, and the press behind it does not go.
+        // A stalled write in `Task(12)` blocks follow-up writes in `Task(12)` with SavedRequestWaits while leaving
+        // `Need(1)` and `Chat("orla")` unblocked once the hub answers again!
         hub.Silent = true;
-        var message = store.SendMessageAsync("manager", "Is the build green?");
-        await Until(() => hub.Writes.Count == 1, "the message is at the hub");
         var pause = store.ControlAsync(12, TaskControl.Pause);
-        Assert.AreEqual("Your hub did not confirm it. Sending it again does not send it twice.", await message);
-        Assert.AreEqual("A saved request waits. Check it in Settings.", await pause);
-        Assert.AreEqual(StoreState.SavedRequestWaits, await store.GuideAsync(12, "And on Windows."), "a press after it says it at once");
-        Assert.AreEqual(1, hub.Writes.Count, "nothing of the two presses went");
+        await Until(() => hub.Writes.Count == 1, "the task pause is at the hub");
+        Assert.AreEqual("Your hub did not confirm it. Sending it again does not send it twice.", await pause);
+        Assert.AreEqual(StoreState.SavedRequestWaits, await store.GuideAsync(12, "And on Windows."),
+                        "a follow-up in the same stalled scope says SavedRequestWaits at once");
+        Assert.AreEqual(1, hub.Writes.Count, "nothing of the follow-up in Task(12) went");
+
+        // Unrelated scopes (`Chat("orla")` and `Need(1)`) proceed immediately without head-of-line blocking!
+        hub.Silent = false;
+        await store.RefreshAsync();
+        Assert.IsNull(await store.SendMessageAsync("orla", "Can you verify the release?"));
+        Assert.IsNull(await store.AnswerAsync(1, "Refund it now"));
+        Assert.AreEqual(3, hub.Writes.Count, "both independent scopes completed while Task(12) stayed stalled");
+        Assert.AreEqual(OutboxScope.Task(12), store.State.Pending?.Scope, "Task(12) remains in PendingBar for Retry");
+
         // The hub that does not answer: the connection line's words.
-        var held = store.State with { Pending = null, ReadError = HubException.NoAnswer(new IOException("no route")) };
+        var held = store.State with { Pending = null, OutboxLanes = System.Collections.Immutable.ImmutableDictionary<OutboxScope, ValueList<PendingRequest>>.Empty, ReadError = HubException.NoAnswer(new IOException("no route")) };
         Assert.AreEqual(new WriteHold(false, "Your hub did not answer. Check that its server is on."), held.HoldsWrites(DateTimeOffset.UtcNow));
         Assert.AreEqual(new WriteHold(true, null), (held with { ReadError = null, Sending = true }).HoldsWrites(DateTimeOffset.UtcNow));
         Assert.AreEqual(new WriteHold(false, "Cannot save this request. Nothing was sent."),

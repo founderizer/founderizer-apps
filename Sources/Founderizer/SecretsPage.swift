@@ -905,6 +905,7 @@ struct SecretsPage: View {
         defer { working = nil }
         do {
             _ = try await HubClient().removeLogin(hub: hub, database: database, client: client, sha256: sha256, login: reference)
+            await GrantSigning.afterRemoval([reference], store: store, hub: hub, database: database)
             close(); before = nil
             removed = String(l10n: "Removed “\(entry.name)” from Founderizer. Its value stays in the vaults.")
             await read()
@@ -1006,6 +1007,7 @@ struct SecretsPage: View {
             }, progress: { done, open in
                 bar.work = BulkWork(change: .delete, total: plan.removes.count, done: done, open: open)
             })
+            await GrantSigning.afterRemoval(run.gone, store: store, hub: hub, database: database)
             before = nil
             await read()
         }
@@ -1033,6 +1035,7 @@ struct SecretsPage: View {
         let start = ContinuousClock.now
         while !Task.isCancelled {
             let current = await read(since: start)
+            if offered { await vault.refreshReading(store) }
             do { try await store.nap(current || !offered ? 15 : 3) } catch { return }
         }
     }
