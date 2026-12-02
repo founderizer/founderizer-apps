@@ -61,6 +61,14 @@ struct ChatPage: View {
     @State private var foldBox = ChatFoldBox()
     /// One more when the least height changes outside the chat's drawing: the body reads it again.
     @State private var foldDraw = 0
+    /// Inline quote reply bar docked over the composer while the owner types a reply to a selected excerpt.
+    @State private var quoting: QuoteDraft?
+
+    private struct QuoteDraft: Hashable {
+        let excerpt: String
+        let editingID: UUID?
+        let initialReply: String
+    }
 
     private var items: [MobileChatItem] { store.items(for: agent) }
     /// The open requests this agent raised, the oldest first, as the conversation reads.
@@ -110,6 +118,9 @@ struct ChatPage: View {
             : Binding(get: { store.draft(for: agent) }, set: { store.setDraft($0, for: agent) })
     }
     private var trimmed: String { text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var quotes: [ChatQuote] { isCorrecting ? [] : store.quotes(for: agent) }
+    private var composed: String { isCorrecting ? trimmed : ChatQuote.compose(quotes, message: text.wrappedValue) }
+    private var typedWords: String { isCorrecting ? text.wrappedValue : ChatQuote.ownerTypedText(quotes, message: text.wrappedValue) }
     /// The key of this chat's composer, for the files that the owner picked.
     private var composerKey: String { MobileStore.stageKey(agent: agent) }
     /// The files of this composer that the hub already holds. A correction carries none: it replaces the words of
@@ -122,10 +133,10 @@ struct ChatPage: View {
     private var canSend: Bool {
         // (this chat's own lane, R23: a send of another chat, a card or a task holds nothing here)
         guard store.canWrite(in: store.chatScope(for: agent)), store.canChat(with: agent),
-              trimmed.count <= MobileStore.textLimit else { return false }
+              composed.count <= MobileStore.textLimit else { return false }
         guard !isCorrecting else { return !trimmed.isEmpty }
         if store.filesAreWaiting(for: composerKey) { return false }
-        return !trimmed.isEmpty || !files.isEmpty
+        return !composed.isEmpty || !files.isEmpty
     }
 
     var body: some View {
@@ -1113,8 +1124,9 @@ struct ChatPage: View {
             // A message may carry files and no words: then the files are the message, and no empty bubble shows.
             if !item.text.isEmpty || sound != nil {
                 if fromAgent {
-                    ReplyText(text: item.text)
-                        .textSelection(.enabled)
+                    ReplyText(text: item.text, onQuote: store.canChat(with: agent) ? { excerpt in
+                        quoting = QuoteDraft(excerpt: excerpt, editingID: nil, initialReply: "")
+                    } : nil)
                         .foregroundStyle(Color.primary)
                         .multilineTextAlignment(.leading)
                 } else {
@@ -1158,6 +1170,13 @@ struct ChatPage: View {
             body.contextMenu {
                 // The composer takes the focus, its cursor after the last word (fix round 3c, item 1): it took one tap more.
                 Button("Correct", systemImage: "pencil") { store.beginCorrection(item, in: agent); composerFocused = true }
+            }
+        } else if fromAgent, store.canChat(with: agent), let whole = ChatQuote.make(quote: item.text)?.quote {
+            body.contextMenu {
+                Button("Quote", systemImage: "quote.opening") {
+                    quoting = QuoteDraft(excerpt: whole, editingID: nil, initialReply: "")
+                }
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.text }
             }
         } else {
             body
@@ -1267,7 +1286,23 @@ struct ChatPage: View {
                 .composerGlass()
                 .padding(.horizontal, 16).padding(.bottom, 6)
         } else {
-            field
+            VStack(spacing: 0) {
+                if let active = quoting {
+                    QuoteInlineBar(excerpt: active.excerpt, initialReply: active.initialReply, onCommit: { reply in
+                        if let editingID = active.editingID {
+                            store.updateQuote(editingID, reply: reply, in: agent)
+                        } else if let created = ChatQuote.make(quote: active.excerpt, reply: reply) {
+                            store.addQuote(created, to: agent)
+                            if created.reply.isEmpty { composerFocused = true }
+                        }
+                        quoting = nil
+                    }, onCancel: {
+                        quoting = nil
+                    })
+                    .id(active)
+                }
+                field
+            }
         }
     }
 
@@ -1279,6 +1314,13 @@ struct ChatPage: View {
         VStack(alignment: .leading, spacing: 0) {
             if isCorrecting { correctionBanner }
             if !isCorrecting {
+                IOSQuotedChipsStrip(quotes: quotes, onTap: { chip in
+                    quoting = QuoteDraft(excerpt: chip.quote, editingID: chip.id, initialReply: chip.reply)
+                }, onRemove: { id in
+                    store.removeQuote(id, in: agent)
+                })
+                .padding(.horizontal, 14)
+                .padding(.top, quotes.isEmpty ? 0 : 10)
                 // 14 points from the capsule's edge at its side and at its top (margins pass, fault 20): the strip's own
                 // 8 at the top, and 6 more.
                 AttachmentStrip(store: store, composer: composerKey).padding(.horizontal, 14).padding(.top, 6)
@@ -1363,7 +1405,7 @@ struct ChatPage: View {
         .padding(.horizontal, 16).padding(.bottom, 6)
         // The line about a key and its Keep it go with any edit of those words, and with a correction that opens or
         // ends: the next Send asks again.
-        .onChange(of: text.wrappedValue) { _, words in
+        .onChange(of: typedWords) { _, words in
             if let keyHold, keyHold.words != words { self.keyHold = nil }
         }
         .onChange(of: store.correcting?.key) { _, _ in keyHold = nil }
@@ -1387,7 +1429,7 @@ struct ChatPage: View {
     /// The hold that the line about a key stands for: of this chat, of the box's mode and of its words now.
     private var keyLine: MobileStore.ChatKeyHold? {
         guard let keyHold, keyHold.agent == agent, keyHold.replaces == (isCorrecting ? store.correcting?.key : nil),
-              keyHold.words == text.wrappedValue, store.chatUnavailableWords(agent) == nil, store.storageError == nil
+              keyHold.words == typedWords, store.chatUnavailableWords(agent) == nil, store.storageError == nil
         else { return nil }
         return keyHold
     }
@@ -1399,7 +1441,7 @@ struct ChatPage: View {
     /// The microphone stands in Send's place (`VoiceNote.showsInChat`), while no recording runs.
     private var showsMic: Bool {
         voice.idle && VoiceNote.showsInChat(features: store.features, phoneReady: VoiceNote.phoneReady,
-                                            words: text.wrappedValue, correcting: isCorrecting,
+                                            words: composed, correcting: isCorrecting,
                                             canChat: store.canChat(with: agent),
                                             staged: !store.stagedFiles(for: composerKey).isEmpty)
     }
@@ -1449,7 +1491,7 @@ struct ChatPage: View {
             return (failed ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
                     failed)
         }
-        let count = trimmed.count
+        let count = composed.count
         // The Mac's words over the limit, and one number format in both lines (T-33): it read "16.127 of 16,000
         // characters.", and then "16.000" near the limit and "16,000" over it.
         if count > MobileStore.textLimit {
@@ -1578,12 +1620,19 @@ struct ReplyText: View {
     /// a heading, a list item and a quote. A chat's messages, a table's cells and code in a link keep inline code's flat
     /// fill.
     var values = false
+    /// Drawn inside an owner bubble: quotes render as compact nested reference strips paired tightly with their reply.
+    var inBubble = false
+    /// When set, partial text selections show **Quote** in the native iOS edit menu next to Copy (`QuotableText`).
+    var onQuote: ((String) -> Void)? = nil
 
     var body: some View {
         let blocks = Self.drawn(text)
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(blocks.indices, id: \.self) { index in
-                block(blocks[index])
+                let top: CGFloat = index == 0 ? 0
+                    : inBubble && blocks[index - 1].kind == .quote && blocks[index].kind != .quote ? 5
+                    : inBubble && blocks[index].kind == .quote ? 10 : 8
+                block(blocks[index]).padding(.top, top)
             }
         }
     }
@@ -1591,7 +1640,7 @@ struct ReplyText: View {
     @ViewBuilder private func block(_ block: Drawn) -> some View {
         switch block.kind {
         case .paragraph:
-            if let link = Self.onlyLink(block.formatted) {
+            if onQuote == nil, let link = Self.onlyLink(block.formatted) {
                 // **A link that is a paragraph of its own takes a tap 44 points high** (fix round 2, item 53), the
                 // line keeping its height: "Read the full announcement" took one on its 20-point line only.
                 Link(destination: link) {
@@ -1604,7 +1653,7 @@ struct ReplyText: View {
                 words(block.formatted)
             }
         case .heading:
-            words(block.formatted).font(.headline)
+            words(block.formatted, font: .preferredFont(forTextStyle: .headline)).font(.headline)
         case .item:
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 // Digits of one width (margins pass, fault 10): "1." was 2.6 points narrower than "2.", so the
@@ -1615,10 +1664,26 @@ struct ReplyText: View {
             // An item under another starts where that item's words start, as on the Mac.
             .padding(.leading, CGFloat(block.level) * 16)
         case .quote:
-            // The bar is the quote's own height, whatever the words wrap to.
-            words(block.formatted).foregroundStyle(Brand.muted)
-                .padding(.leading, 10)
-                .overlay(alignment: .leading) { Capsule().fill(.secondary.opacity(0.6)).frame(width: 2) }
+            if inBubble {
+                HStack(alignment: .top, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(Color.white.opacity(0.35))
+                        .frame(width: 2)
+                    words(block.formatted)
+                        .font(.footnote)
+                        .foregroundStyle(Color.white.opacity(0.75))
+                        .lineLimit(3)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 5)
+                .padding(.horizontal, 9)
+                .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else {
+                // The bar is the quote's own height, whatever the words wrap to.
+                words(block.formatted, color: UIColor(Brand.muted)).foregroundStyle(Brand.muted)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) { Capsule().fill(.secondary.opacity(0.6)).frame(width: 2) }
+            }
         case .code:
             CodeStrip(text: block.text)
         case .rule:
@@ -1639,10 +1704,18 @@ struct ReplyText: View {
         }
     }
 
-    /// A block's words: with their values as chips where this text draws them (`values`) and the words hold one, else
-    /// the `Text` that they were.
-    @ViewBuilder private func words(_ formatted: AttributedString) -> some View {
-        if values, !CardValues.runs(in: formatted).isEmpty { CardValueWords(words: formatted) } else { Text(formatted) }
+    /// A block's words: with their values as chips where this text draws them (`values`) and the words hold one,
+    /// selectable with **Quote** where `onQuote` is set, else the `Text` that they were.
+    @ViewBuilder private func words(_ formatted: AttributedString,
+                                    font: UIFont = .preferredFont(forTextStyle: .body),
+                                    color: UIColor = .label) -> some View {
+        if values, !CardValues.runs(in: formatted).isEmpty {
+            CardValueWords(words: formatted)
+        } else if let onQuote {
+            QuotableText(attributed: formatted, font: font, color: color, onQuote: onQuote)
+        } else {
+            Text(formatted)
+        }
     }
 
     /// The address of a paragraph that is one link and nothing else, or nil.

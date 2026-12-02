@@ -53,6 +53,8 @@
 		AC000000000000000000E2 /* VoiceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000E2 /* VoiceRecorder.swift */; };
 		AC000000000000000000E3 /* VoiceTranscriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000E3 /* VoiceTranscriber.swift */; };
 		AC000000000000000000E4 /* VoiceNoteViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000E4 /* VoiceNoteViews.swift */; };
+		AC000000000000000000F8 /* ChatQuoteUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000F8 /* ChatQuoteUI.swift */; };
+		AC000000000000000000F9 /* MobileQuoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000F9 /* MobileQuoteTests.swift */; };
 		AC000000000000000000E5 /* VoiceNoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000E5 /* VoiceNoteTests.swift */; };
 		AC000000000000000000D1 /* TalkWords.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000D1 /* TalkWords.swift */; };
 		AC000000000000000000D2 /* TalkSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB000000000000000000D2 /* TalkSession.swift */; };
@@ -152,6 +154,8 @@
 		AB000000000000000000E2 /* VoiceRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceRecorder.swift; sourceTree = "<group>"; };
 		AB000000000000000000E3 /* VoiceTranscriber.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceTranscriber.swift; sourceTree = "<group>"; };
 		AB000000000000000000E4 /* VoiceNoteViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceNoteViews.swift; sourceTree = "<group>"; };
+		AB000000000000000000F8 /* ChatQuoteUI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatQuoteUI.swift; sourceTree = "<group>"; };
+		AB000000000000000000F9 /* MobileQuoteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileQuoteTests.swift; sourceTree = "<group>"; };
 		AB000000000000000000E5 /* VoiceNoteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceNoteTests.swift; sourceTree = "<group>"; };
 		AB000000000000000000D1 /* TalkWords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkWords.swift; sourceTree = "<group>"; };
 		AB000000000000000000D2 /* TalkSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkSession.swift; sourceTree = "<group>"; };
@@ -296,6 +300,7 @@
 				AB000000000000000000E2 /* VoiceRecorder.swift */,
 				AB000000000000000000E3 /* VoiceTranscriber.swift */,
 				AB000000000000000000E4 /* VoiceNoteViews.swift */,
+				AB000000000000000000F8 /* ChatQuoteUI.swift */,
 				AB000000000000000000D1 /* TalkWords.swift */,
 				AB000000000000000000D2 /* TalkSession.swift */,
 				AB000000000000000000D3 /* TalkFleet.swift */,
@@ -333,6 +338,7 @@
 			children = (
 				AB0000000000000000001A /* MobileKeyTests.swift */,
 				AB0000000000000000001B /* MobileReadTests.swift */,
+				AB000000000000000000F9 /* MobileQuoteTests.swift */,
 				AB0000000000000000001C /* MobileAttachmentTests.swift */,
 				AB000000000000000000A2 /* SampleFleetTests.swift */,
 				AB000000000000000000A3 /* MobileRefusalTests.swift */,
@@ -635,6 +641,7 @@
 				AC000000000000000000E2 /* VoiceRecorder.swift in Sources */,
 				AC000000000000000000E3 /* VoiceTranscriber.swift in Sources */,
 				AC000000000000000000E4 /* VoiceNoteViews.swift in Sources */,
+				AC000000000000000000F8 /* ChatQuoteUI.swift in Sources */,
 				AC000000000000000000D1 /* TalkWords.swift in Sources */,
 				AC000000000000000000D2 /* TalkSession.swift in Sources */,
 				AC000000000000000000D3 /* TalkFleet.swift in Sources */,
@@ -671,6 +678,7 @@
 			files = (
 				AC0000000000000000001A /* MobileKeyTests.swift in Sources */,
 				AC0000000000000000001B /* MobileReadTests.swift in Sources */,
+				AC000000000000000000F9 /* MobileQuoteTests.swift in Sources */,
 				AC0000000000000000001C /* MobileAttachmentTests.swift in Sources */,
 				AC000000000000000000A2 /* SampleFleetTests.swift in Sources */,
 				AC000000000000000000A3 /* MobileRefusalTests.swift in Sources */,

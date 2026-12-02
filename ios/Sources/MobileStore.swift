@@ -336,6 +336,8 @@ final class MobileStore {
     /// The keys are the Mac app's, because `Outbox.rejectSecret` removes exactly these on a 422; this app has its own
     /// `UserDefaults`, so the two apps never share a draft.
     private(set) var drafts: [String: String]
+    /// Compact quoted reply chips staged in each agent's chat composer, in memory only (`chat-quote-reply-2026-12-02`).
+    private(set) var stagedQuotes: [String: [ChatQuote]] = [:]
     private(set) var answers: [String: String]
     /// The generation that the answers' drafts belong to (`readSnapshot`), kept with them: an item's number names
     /// another item in another generation. The generation alone, not the hub's address: the hub's database id is
@@ -1810,6 +1812,7 @@ final class MobileStore {
     /// (`keyDraftsBeforeSample`). Its voice notes go too, also one that plays, so no hub's composer ever holds one.
     private func endSample() {
         sample = false
+        stagedQuotes = [:]
         dropRequests { $0.hub == SampleHub.address }
         sendError = nil
         fileFailed(nil)
@@ -2656,6 +2659,23 @@ final class MobileStore {
     // MARK: The drafts
 
     func draft(for name: String) -> String { drafts[name] ?? "" }
+    func quotes(for name: String) -> [ChatQuote] { stagedQuotes[name] ?? [] }
+    func addQuote(_ quote: ChatQuote, to name: String) {
+        var list = stagedQuotes[name] ?? []
+        list.append(quote)
+        stagedQuotes[name] = list
+    }
+    func updateQuote(_ id: UUID, reply: String, in name: String) {
+        guard var list = stagedQuotes[name], let index = list.firstIndex(where: { $0.id == id }) else { return }
+        list[index].reply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        stagedQuotes[name] = list
+    }
+    func removeQuote(_ id: UUID, in name: String) {
+        guard var list = stagedQuotes[name] else { return }
+        list.removeAll { $0.id == id }
+        stagedQuotes[name] = list.isEmpty ? nil : list
+    }
+    func clearQuotes(for name: String) { stagedQuotes[name] = nil }
     /// A draft is kept across a force quit, except one written in the sample fleet, which ends with the sample, and one
     /// whose words look like a key (`keepChatDrafts`).
     func setDraft(_ text: String, for name: String) {
@@ -3142,6 +3162,7 @@ final class MobileStore {
     /// The chats' drafts and every staged file, with its bytes, leave this phone: they were of another generation
     /// (`readSnapshot`). An upload on its way then finds no file to change.
     private func forgetComposers() {
+        stagedQuotes = [:]
         if !drafts.isEmpty {
             drafts = [:]
             keepChatDrafts()
@@ -3322,9 +3343,13 @@ final class MobileStore {
         // a file that went up long ago goes up again first (`freshFiles`); one that did not go up, or a new hub or
         // generation meanwhile, stops the send. His words are read after it: what he typed meanwhile goes too.
         guard let files = await freshFiles(for: Self.stageKey(agent: name)) else { return nil }
-        let hold = ChatKeyHold(agent: name, replaces: nil, words: draft(for: name))
+        let quotes = quotes(for: name)
+        let draftText = draft(for: name)
+        let typed = ChatQuote.ownerTypedText(quotes, message: draftText)
+        let composed = ChatQuote.compose(quotes, message: draftText)
+        let hold = ChatKeyHold(agent: name, replaces: nil, words: typed)
         return await sendChat(hold, kept: kept) {
-            save(hold.words, recipient: name, files: files)
+            save(composed, recipient: name, files: files)
         }
     }
 
@@ -3796,7 +3821,12 @@ final class MobileStore {
         // The bubble is the message now: its words leave the field in the frame the bubble comes in. They stood in
         // both while the message went. A message that is refused gives them back when the owner discards it.
         if needID == nil {
-            if replaces == nil { setDraft("", for: recipient) } else { correctionText = "" }
+            if replaces == nil {
+                setDraft("", for: recipient)
+                stagedQuotes[recipient] = nil
+            } else {
+                correctionText = ""
+            }
         }
         // In the sample fleet his voice note goes with the request that carries it, to a chat's bubble or a card's
         // answer: no receipt comes there that takes it out of its composer (`finish`), and the microphone stands in the
@@ -4096,6 +4126,7 @@ final class MobileStore {
                 // The hub does not say which words are a login. Every draft of this phone goes, with the request.
                 secretRefusals += 1
                 drafts = [:]
+                stagedQuotes = [:]
                 answers = [:]
                 clarifyDrafts = [:]
                 UserDefaults.standard.set(drafts, forKey: "agentDrafts")

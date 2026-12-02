@@ -284,7 +284,7 @@ struct MessageText: View, Equatable {
                     }
                 case .code: CodeBlock(text: block.text, font: chat ? ChatStyle.code : step && !script ? Self.stepCode : FormMetrics.code,
                                       spacing: chat ? 5 : 4, fill: card ? FleetStyle.canvas : FleetStyle.surface,
-                                      wraps: script, copies: (chat || step) && !script, run: index == runs ? run : nil)
+                                      wraps: script, copies: (chat || step || values) && !script, run: index == runs ? run : nil)
                 case .rule: Rule().padding(.vertical, 4)
                 case .table:
                     Grid(alignment: .topLeading, horizontalSpacing: 18, verticalSpacing: 7) {

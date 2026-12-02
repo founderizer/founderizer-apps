@@ -276,7 +276,7 @@ struct VoiceBubbleWords: View {
 
     var body: some View {
         WordsOverSound {
-            if !text.isEmpty { ReplyText(text: text) }
+            if !text.isEmpty { ReplyText(text: text, inBubble: true) }
             if let sound {
                 VoicePlayLine(store: store, file: sound, line: !text.isEmpty).padding(.top, text.isEmpty ? 0 : 6)
                     .layoutValue(key: PlayLineRow.self, value: true)

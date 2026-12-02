@@ -918,18 +918,19 @@ private struct NeedStep: View {
             .accessibilityValue(expanded ? String(localized: "Open (a state)", defaultValue: "Open", bundle: Localized.bundle, locale: Localized.digits) : String(l10n: "Closed")).accessibilityIdentifier("need-more-\(need.id)")
     }
 
-    /// The long part of the request and what it needs from him: read from their leading edge, as a text is.
+    /// The long part of the request and what it needs from him: read from their leading edge at the form's 13-point
+    /// body size, so Details stay scannable beside the 15-point reason and options.
     private func more(names: CardNames) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             // The door's card wraps its script (API 1.125): no end of a line is off the screen when Script is open.
             if let details = need.details {
-                MessageText(text: details, step: true, script: need.door_script != nil,
+                MessageText(text: details, script: need.door_script != nil,
                             names: need.door_script != nil ? nil : names, values: need.door_script == nil)
                     .foregroundStyle(FleetStyle.text)
             }
             if !todo.isEmpty, task.isEmpty {
-                Text("What it needs from you").font(.system(size: SetupMetrics.text, weight: .medium)).foregroundStyle(FleetStyle.muted)
-                MessageText(text: todo, step: true, names: names, values: true).foregroundStyle(FleetStyle.text)
+                Text("What it needs from you").font(FormMetrics.detailTitle).foregroundStyle(FleetStyle.muted)
+                MessageText(text: todo, names: names, values: true).foregroundStyle(FleetStyle.text)
             }
         }
         .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
