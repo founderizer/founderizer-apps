@@ -328,6 +328,42 @@ public sealed record NeedAskedQuestion(string Agent, string Text);
 /// `recommended` (owner API 1.269, feature `need_recommended`): the answer that the agent that raised the item
 /// recommends, one of `options` word for word or, on an item with no options, a line of its own words; null on an item
 /// with none (<see cref="NeedRecommended"/>). No check of a pressed card compares it.</summary>
+/// <summary>One diff row inside a read-only `change` proposal (owner API 1.429, feature `need_proposal`).</summary>
+public sealed record NeedProposalChange(string Name, string Old, string New);
+
+/// <summary>Hub send receipt stored on a hub-executed `draft` proposal once sent (owner API 1.429).</summary>
+public sealed record NeedProposalSent(
+    string State,
+    string? GmailId = null,
+    string? Thread = null,
+    string? Account = null,
+    IReadOnlyList<string>? To = null,
+    bool? Edited = null,
+    string? Text = null,
+    string? Error = null);
+
+/// <summary>Structured proposal shown above the options on a Needs-you card (owner API 1.429, feature `need_proposal`).</summary>
+public sealed record NeedProposal(
+    string Kind,
+    bool? HubExec = null,
+    string? Account = null,
+    IReadOnlyList<string>? To = null,
+    IReadOnlyList<string>? Cc = null,
+    IReadOnlyList<string>? Bcc = null,
+    string? ReplyTo = null,
+    string? Subject = null,
+    string? Text = null,
+    IReadOnlyList<string>? Attachments = null,
+    string? Where = null,
+    IReadOnlyList<NeedProposalChange>? Changes = null,
+    NeedProposalSent? Sent = null)
+{
+    public const string Feature = "need_proposal";
+    [JsonIgnore] public bool IsDraft => Kind == "draft";
+    [JsonIgnore] public bool IsChange => Kind == "change";
+    [JsonIgnore] public bool HubExecSend => IsDraft && HubExec == true;
+}
+
 public sealed record OwnerNeed(
     long Id,
     string Title,
@@ -364,7 +400,8 @@ public sealed record OwnerNeed(
     bool? Team = null,
     [property: JsonPropertyName("steps")] JsonElement? RawSteps = null,
     [property: JsonPropertyName("steps_chosen")] JsonElement? RawStepsChosen = null,
-    string? Recommended = null)
+    string? Recommended = null,
+    NeedProposal? Proposal = null)
 {
     [JsonIgnore] public bool IsOpen => Answered is null && Answer is null;
 

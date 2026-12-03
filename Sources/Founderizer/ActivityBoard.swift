@@ -107,7 +107,7 @@ struct ActivityBoard: View {
             if mine, let list, let state { AskedList(store: store, list: list, state: state) }
             else if let state = boardState, !board.isEmpty || folded > 0 { lanes(board, state: state, folded: folded, deferred: slice?.deferred ?? [:]) }
             else {
-                empty(hasTasks: state?.tasks.contains { agent.isEmpty || $0.owner == agent } == true
+                empty(hasTasks: state?.hasTask(owner: agent.isEmpty ? nil : agent) == true
                                 || store.asks.contains { $0.isIn(chatOf: agent) })
                 Spacer(minLength: 0)
             }

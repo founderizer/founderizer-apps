@@ -42,15 +42,36 @@ extension ClientStateDB {
         return try readRows(sql, []).map { String(decoding: $0, as: UTF8.self) }
     }
 
+    /// **The routine results of `owner` whose last move is at `since` or after** (R24b): the things of its card Work that
+    /// ended lately (`WorkCard`), which the board's reading leaves out. A move is the last of the task's activity, its
+    /// delivery and its check, as `WorkItem.endedAt` reads it. Their numbers alone, by the index of the owner.
+    public func recentResults(owner: String, since: Double) throws -> Set<Int> {
+        let condition = """
+            kind='tasks' AND value->>'$.owner'=?1 AND (\(Self.routine)) AND max((\(Self.moved)),
+              coalesce(value->>'$.delivered',0),coalesce(value->>'$.checked_at',0)) >= CAST(?2 AS REAL)
+            """
+        let sql = """
+            SELECT key FROM tasks WHERE \(condition) UNION SELECT key FROM history h WHERE \(condition)
+              AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.kind=h.kind AND t.key=h.key)
+            """
+        return Set(try readRows(sql, [.text(owner), .text(String(since))]).compactMap { Int(String(decoding: $0, as: UTF8.self)) })
+    }
+
     /// Keep the full set of task links for the existing job and duty grouping rules. Only independent
     /// routine results can be replaced by a count. An open disclosure also reads the results in its period.
-    public func boardReading(_ state: HubState, period: ActivityPeriod = .all, agent: String? = nil,
-                             includeFolded: Bool = false, limits: [ActivityColumn: Int] = [:]) throws
+    /// `including`: tasks that the reading holds also when they are such results: the tasks that opened a case
+    /// (`HubState.caseOpeners`) for a card's job levels, and an agent's recent results for its card Work (R24b).
+    /// `since`: the first moment of the period in place of `period`'s, for the agent's table of tasks, whose periods
+    /// are 24 hours or days in the zone of its costs (`AgentTaskTable.entries`).
+    public func boardReading(_ state: HubState, period: ActivityPeriod = .all, since: Double? = nil,
+                             agent: String? = nil, includeFolded: Bool = false, limits: [ActivityColumn: Int] = [:],
+                             including: Set<Int> = []) throws
         -> (state: HubState, folded: Int, deferred: [ActivityColumn: Int]) {
         guard let seq = state.seq else { throw Failure.gap }
         let expected = Cursor(db: state.db, seq: seq)
         let decoder = JSONDecoder()
-        let start = period.start(now: Date(timeIntervalSince1970: state.time), calendar: .current)?.timeIntervalSince1970
+        let start = since
+            ?? period.start(now: Date(timeIntervalSince1970: state.time), calendar: .current)?.timeIntervalSince1970
         let date = start.map { _ in " AND (\(Self.moved)) >= CAST(?1 AS REAL)" } ?? ""
         let owner = agent == nil ? "" : " AND value->>'$.owner'=?\(start == nil ? 1 : 2)"
         var filter = start.map { [Arg.text(String($0))] } ?? []
@@ -67,7 +88,7 @@ extension ClientStateDB {
         let links = members.flatMap { [$0.parent, $0.job, $0.follows].compactMap { $0 } }
         let ownerWaits = (state.holds ?? []).filter { $0.state != "released" }.map(\.task)
             + (state.outcomes ?? []).filter { $0.state == "unknown" }.map(\.task)
-        let selected = Set(links + ownerWaits)
+        let selected = Set(links + ownerWaits).union(including)
         // The uncommon roots, including roots outside the selected period, can change another card.
         let keys = "kind='tasks' AND (\(Self.routine)) AND key IN (SELECT value FROM json_each(?1))"
         let extra = selected.isEmpty ? [] : try readRows(select(keys), [.json(try JSONEncoder().encode(selected.map(String.init)))])

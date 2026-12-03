@@ -743,7 +743,7 @@ final class SetupChannel {
         switch target {
         case .agent(let name): return agent(name, part: nil)
         case .agentPart(let name, let part): return agent(name, part: agentTab(part))
-        case .task(let number): return state.tasks.contains { $0.id == number } ? .has : .missing
+        case .task(let number): return state.task(id: number) != nil ? .has : .missing
         default: return .has
         }
     }

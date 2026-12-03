@@ -24,7 +24,7 @@ enum FleetSelectMark {
     /// An agent with its status from the hub's last reading. An agent that the hub does not list has no dot.
     static func agent(_ name: String, state: HubState?, isFresh: Bool) -> FleetSelectMark {
         guard let state, let agent = state.agents.first(where: { $0.name == name }) else { return .agent(name, nil) }
-        let open = state.tasks.filter { $0.owner == name && !$0.isTerminal }
+        let open = state.windowTasks.filter { $0.owner == name && !$0.isTerminal }      // every open task is in the window
         return .agent(name, agent.presence(isFresh: isFresh, serverTime: state.time, openTasks: open, holds: state.holds ?? [],
                                            waits: state.ownerWaits(of: open), request: state.ownKeyRequest(of: name)))
     }

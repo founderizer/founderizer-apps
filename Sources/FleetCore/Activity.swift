@@ -223,13 +223,6 @@ extension FleetSummary {
         return !digits.isEmpty && digits.allSatisfy(\.isASCII) && digits.allSatisfy(\.isNumber) ? Int(digits) : nil
     }
 
-    /// The tasks this agent is working on right now — the work that an update of its helper would end, because
-    /// restarting that service ends the whole group its session runs in. A task that waits for something is not
-    /// work in flight, and a state this app does not know is never counted as work (`activityColumn`).
-    public func working(_ agent: String) -> [FleetTask] {
-        tasks.filter { $0.owner == agent && $0.state == "working" }
-    }
-
     /// How many items need the owner, for every agent: the manager's open requests and the tasks that only the owner
     /// can move (an outcome that is not known and that no session of its agent checks first, a stop that was not
     /// confirmed). The count of the sidebar's Needs you row, and what the Needs you page lists.
@@ -237,14 +230,22 @@ extension FleetSummary {
 
     /// The tasks that only the owner can move, newest first: an outcome that is not known and that no session of its
     /// agent checks first (`TaskOutcome.waitsOnOwner`), a stop that was not confirmed. The Needs you page lists them
-    /// under the open requests, so its row's count is what the page shows.
+    /// under the open requests, so its row's count is what the page shows. **Each by its number** (R24b): the sidebar
+    /// reads its count at each update of the hub, and a search of `tasks` loaded the whole history each time.
     public var ownerTasks: [FleetTask] {
-        let owner = ownerOnly
-        return tasks.filter { owner.contains($0.id) }.sorted { $0.id > $1.id }
+        ownerOnly.compactMap { task(id: $0) }.sorted { $0.id > $1.id }
     }
 }
 
 extension HubState {
+    /// The tasks this agent is working on right now — the work that an update of its helper would end, because
+    /// restarting that service ends the whole group its session runs in. A task that waits for something is not
+    /// work in flight, and a state this app does not know is never counted as work (`activityColumn`). An open task,
+    /// so the window has it, never the history (R24b).
+    public func working(_ agent: String) -> [FleetTask] {
+        windowTasks.filter { $0.owner == agent && $0.state == "working" }
+    }
+
     /// The choices of the agent filter: the hub's agents in its order, then other owners of tasks, then the saved
     /// choice when the hub no longer has it.
     public func activityAgents(saved: String) -> [String] {

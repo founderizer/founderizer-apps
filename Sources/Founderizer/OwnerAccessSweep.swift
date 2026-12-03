@@ -237,7 +237,8 @@ final class BrowserProvisioning {
         let work: @MainActor @Sendable (ServerEntry, ServerList, HubState?) -> ServerBrowser.Work? = { server, list, state in
             guard !Task.isCancelled, store.hub == hub, store.isFresh, store.state?.db == database,
                   let state, state.db == database, intent?.matches(server, in: state) != false else { return nil }
-            return ServerBrowser.work(for: server, agents: state.agents, tasks: state.tasks, join: list.join, at: list.time)
+            // its working tasks alone: every open task is in the window
+            return ServerBrowser.work(for: server, agents: state.agents, tasks: state.windowTasks, join: list.join, at: list.time)
         }
 
         guard var first = await sample() else { return }

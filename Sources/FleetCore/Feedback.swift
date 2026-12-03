@@ -65,7 +65,7 @@ extension HubState {
     /// when that is an agent whose chat does; nil with neither, for a task of a narrowed pair (`scope_person`), and for
     /// a task that the reading lists no more.
     public func feedback(onTask id: Int) -> Feedback? {
-        guard let task = tasks.first(where: { $0.id == id }), task.scope_person == nil else { return nil }
+        guard let task = self.task(id: id), task.scope_person == nil else { return nil }
         guard let recipient = [task.owner, task.requester].first(where: hasChat) else { return nil }
         return Feedback(recipient: recipient, about: .task(id))
     }
@@ -86,23 +86,29 @@ extension HubState {
 
     /// **His messages about a task**, oldest first: the feedback rows of its card.
     public func messages(aboutTask id: Int) -> [OwnerMessage] {
-        messages.filter { $0.about?.place == .task(id) }.sorted { $0.created < $1.created }
+        messages(about: .task(id)).sorted { $0.created < $1.created }
     }
 
     /// **His messages about a job**, by any task of it, oldest first: the feedback rows of the job's card. Also by a task
     /// that somebody canceled after he wrote, which the card's list no longer shows (`JobLevel.taskIDs`).
+    /// Each task's by its index, never every message of the history (R24b); in the list's order within one time.
     public func messages(aboutJob level: JobLevel) -> [OwnerMessage] {
-        messages.filter {
-            if case .job(let id)? = $0.about?.place { level.taskIDs.contains(id) } else { false }
-        }.sorted { $0.created < $1.created }
+        level.taskIDs.flatMap { messages(about: .job($0)) }.sorted { ($0.created, $0.request_id) < ($1.created, $1.request_id) }
     }
 
     /// **The agent's words that answer one message of his**, oldest first: its replies (`in_reply_to`) and the reports
     /// of the turn that it began (`turn`), as his chat shows them under it.
+    /// By the index of each link in either case of the id, never every report of the history (R24b): a card draws them
+    /// at each update. A report that two reads find is one.
     public func replies(to message: OwnerMessage) -> [ManagerReport] {
-        reports.filter { report in
-            [report.in_reply_to, report.turn].contains { $0?.caseInsensitiveCompare(message.request_id) == .orderedSame }
-        }.sorted { ($0.created, $0.id) < ($1.created, $1.id) }
+        let id = message.request_id
+        func answering(_ report: ManagerReport) -> Bool {
+            [report.in_reply_to, report.turn].contains { $0?.caseInsensitiveCompare(id) == .orderedSame }
+        }
+        var seen = Set<Int>()
+        return Set([id, id.lowercased(), id.uppercased()])
+            .flatMap { key in ["in_reply_to", "turn"].flatMap { reports($0, key, matches: answering) } }
+            .filter { seen.insert($0.id).inserted }.sorted { ($0.created, $0.id) < ($1.created, $1.id) }
     }
 }
 
@@ -190,7 +196,8 @@ extension JobLevel {
 extension HubState {
     /// **The jobs of the board of every agent, by the id of each of their tasks** (`jobs`), also of a task that somebody
     /// canceled, for the badges of his messages about a task or a job (`badge(about:jobs:)`). It works the whole board
-    /// out, so a reading works it out once (`FleetStore.aboutBadge`).
+    /// out, so a reading works it out once (`FleetStore.aboutBadge`), from the board's reading
+    /// (`ClientStateDB.boardReading`, R24b): never the whole history. The badge takes a task that it leaves out alone.
     public var jobsByTask: [Int: Job] {
         var byTask: [Int: Job] = [:]
         for job in jobs(of: nil) {
@@ -208,17 +215,18 @@ extension HubState {
     /// the reading has no more: the title that the hub gave, alone, with no mark and no press; with no title either (a
     /// task that the hub has no more, or his message on its way, `OwnerMessage(onItsWay:)`), and for a message about
     /// nothing that this app reads, nil: no badge. `jobs`: the reading's `jobsByTask`, read only for a task or a job
-    /// that the reading has.
+    /// that the reading has; of the board's reading, which leaves out a routine result that no task names: that task's
+    /// job is itself alone (`alone`), and no later work took it over.
     public func badge(about: MessageAbout, jobs: @autoclosure () -> [Int: Job]) -> AboutBadge? {
         switch about.place {
         case .task(let id)?:
-            if let task = tasks.first(where: { $0.id == id }) {
+            if let task = self.task(id: id) {
                 let standing = task.standing(in: self, replaced: jobs()[id]?.replaced.contains(id) == true)
                 return AboutBadge(title: task.title, standing: .init(mark: standing.mark, words: standing.words,
                                                                      opens: .task(id)))
             }
         case .job(let id)?:
-            if let job = jobs()[id] {
+            if let job = jobs()[id] ?? alone(id)?.jobs(of: nil).first {
                 let standing = jobLevel(job).standing(in: self)
                 return AboutBadge(title: job.title, standing: .init(mark: standing.mark, words: standing.words,
                                                                     opens: .job(job.id, board: nil)))
@@ -239,7 +247,7 @@ extension HubState {
     public func correctionAbout(of message: OwnerMessage) -> MessagePlace? {
         guard let place = message.about?.place else { return nil }
         let id = switch place { case .task(let id), .job(let id): id }
-        guard let task = tasks.first(where: { $0.id == id }) else { return place }
+        guard let task = self.task(id: id) else { return place }
         let readable = [task.owner, task.requester].contains(message.chatRecipient) && task.scope_person == nil
         return readable ? place : nil
     }

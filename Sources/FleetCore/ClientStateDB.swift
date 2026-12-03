@@ -21,6 +21,16 @@ public final class ClientStateDB: @unchecked Sendable {
     /// A checkpoint that readers kept from ending (`truncateLog`): the next write or `settle` tries it again, so that
     /// no frame of the log keeps a row that a snapshot replaced.
     private var truncatePending = false
+    /// **How many times a reading of this cache was asked for a whole list** (`Version.complete`). A delta, a lookup by
+    /// id and a narrow read (`Version.one`, `Version.matching`) add none (R24b): a test reads it to prove that.
+    public var completeLoads: Int { loads.value }
+    private let loads = Count()
+    final class Count: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.withLock { count } }
+        func add() { lock.withLock { count += 1 } }
+    }
     /// On the iPhone, the class of each file that SQLite makes, the log and its index too: the class of every other
     /// state file of the app.
     #if os(iOS)
@@ -116,7 +126,22 @@ public final class ClientStateDB: @unchecked Sendable {
         }
         try exec(Self.needsIndexes)
         try exec(Self.boardIndexes)
+        try exec(Self.narrowIndexes)
     }
+
+    /// **The narrow reads of a reading** (`Version.matching`): the rows of one kind whose field is one value, such as a
+    /// task's subtasks or the messages that answer one request. Each has a partial index on the window's table and on
+    /// the older blocks, so the query names its kind as a literal; no other field is read this way. The tasks of an owner
+    /// take the board's index (`boardIndexes`).
+    static let narrow: [(kind: String, field: String)] = [("tasks", "parent"), ("tasks", "owner"), ("notes", "task"),
+        ("permissions", "task"), ("messages", "need_id"), ("messages", "about.task"), ("messages", "about.job"),
+        ("reports", "in_reply_to"), ("reports", "turn")]
+    static let narrowIndexes = narrow.filter { $0.field != "owner" }.flatMap { kind, field in
+        [Kind(rawValue: kind)!.table, "history"].map { table in
+            let name = "\(table)_\(kind)_" + field.replacingOccurrences(of: ".", with: "_")
+            return "CREATE INDEX IF NOT EXISTS \(name) ON \(table)((value->>'$.\(field)'),position) WHERE kind='\(kind)';"
+        }
+    }.joined(separator: "\n")
 
 
 
@@ -200,13 +225,25 @@ public final class ClientStateDB: @unchecked Sendable {
     /// The rows of one reading (its cursor), for a view or an outstanding command that still holds that HubState while
     /// the writer takes the next one. **It holds no read open between its reads**: a read held for the life of a
     /// reading keeps every checkpoint from the log, so the log grows with each commit and keeps the frames of the rows
-    /// that a snapshot replaced (a text that new logins mask). Each read is one short transaction, and only while the
-    /// cache still holds this cursor: after that it throws `gap`, and its caller keeps the reading's own window.
+    /// that a snapshot replaced (a text that new logins mask). Each read is one short transaction.
+    ///
+    /// **A reading stays whole after the cache takes a later cursor** (R24b): the store writes the next delta, then holds
+    /// the reading on screen up to nine seconds while he scrolls (`FleetStore.readingsRest`), and its views still draw
+    /// a task by its number, its notes and the badges of his messages. A delta writes the window's tables alone and no
+    /// row of an older block, and a moved boundary of the blocks is a snapshot (`applyDelta`, `Failure.boundary`). So
+    /// while the cache holds a later cursor of the same database and logins (`mask`), the older blocks are still this
+    /// reading's, and its window is the one that it holds in memory (`Window`): a read then takes the blocks' rows whose
+    /// key is in no row of that window, and adds the window's own. Another database or logins, an earlier cursor, or a
+    /// read with no window throws `gap`, and its caller keeps the reading's own window.
     public final class Version: @unchecked Sendable {
         private let handle: OpaquePointer
         private let lock = NSLock()
         private let cursor: Cursor
-        fileprivate init(file: URL, cursor: Cursor) throws {
+        private let loads: Count
+        /// The logins' mark of this reading's snapshot (`mask`), which a read at a later cursor must find unchanged.
+        private var mask: String?
+        fileprivate init(file: URL, cursor: Cursor, loads: Count) throws {
+            self.loads = loads
             var pointer: OpaquePointer?
             let rc = sqlite3_open_v2(file.path, &pointer, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | ClientStateDB.protection, nil)
             guard rc == SQLITE_OK, let pointer else {
@@ -216,44 +253,163 @@ public final class ClientStateDB: @unchecked Sendable {
             handle = pointer
             self.cursor = cursor
             guard sqlite3_exec(pointer, "PRAGMA cache_size=-512", nil, nil, nil) == SQLITE_OK else { throw Failure.gap }
-            try lock.withLock { try read { } }
+            mask = try lock.withLock {
+                try transaction { seq in
+                    guard seq == cursor.seq else { throw Failure.gap }
+                    return try heldMask()
+                }
+            }
         }
         deinit { sqlite3_close(handle) }
 
-        /// Under `lock`: `body` in one read transaction that sees this cursor, which ends before it returns.
-        private func read<T>(_ body: () throws -> T) throws -> T {
+        /// Under `lock`: `body` in one read transaction, which ends before it returns, with the number of the cursor that
+        /// the cache holds for this reading's database (nil: it holds another).
+        private func transaction<T>(_ body: (Int64?) throws -> T) throws -> T {
             guard sqlite3_exec(handle, "BEGIN", nil, nil, nil) == SQLITE_OK else { throw Failure.gap }
             defer { sqlite3_exec(handle, "COMMIT", nil, nil, nil) }
-            guard try ClientStateDB.run(handle, "SELECT 1 FROM meta WHERE db_id=? AND seq=?",
-                                        [.text(cursor.db), .integer(cursor.seq)], row: { _ in }) == 1
-            else { throw Failure.gap }
-            return try body()
+            var seq: Int64?
+            try ClientStateDB.run(handle, "SELECT seq FROM meta WHERE db_id=?", [.text(cursor.db)]) {
+                seq = sqlite3_column_int64($0, 0)
+            }
+            return try body(seq)
+        }
+
+        /// In a transaction: the logins' mark of the snapshot that the cache holds, or nil.
+        private func heldMask() throws -> String? {
+            var mask: String?
+            try ClientStateDB.run(handle, "SELECT head->>'$.mask' FROM meta", []) {
+                if sqlite3_column_type($0, 0) != SQLITE_NULL { mask = String(decoding: ClientStateDB.bytes($0), as: UTF8.self) }
+            }
+            return mask
+        }
+
+        /// Under `lock`: `body` in one read transaction; `exact` when the cache holds this cursor, else it holds a later
+        /// one of the same database and logins (only then is the header read for its `mask`). Any other cursor: `gap`.
+        private func read<T>(_ body: (_ exact: Bool) throws -> T) throws -> T {
+            try transaction { seq in
+                guard let seq, seq >= cursor.seq, try seq == cursor.seq || heldMask() == mask else { throw Failure.gap }
+                return try body(seq == cursor.seq)
+            }
         }
 
         /// The unpaged arrays exposed by HubState are decoded only if their caller asks for the entire
         /// list. The old and current halves never coexist as two decoded arrays.
-        func complete<Row: Decodable>(_ type: Row.Type, kind name: String) throws -> [Row] {
+        func complete<Row: Decodable>(_ type: Row.Type, kind name: String, window: Window<Row>? = nil) throws -> [Row] {
             guard let kind = Kind(rawValue: name) else { throw Failure.invalid }
-            let order = kind == .messages ? "(value->>'$.created'),key" : "position,key"
+            loads.add()
+            return try values(Row.self, """
+                SELECT value FROM (SELECT value,key,position FROM \(kind.table) WHERE kind=?1 UNION ALL
+                    SELECT h.value,h.key,h.position FROM history h WHERE h.kind=?1 AND
+                    NOT EXISTS(SELECT 1 FROM \(kind.table) t WHERE t.kind=h.kind AND t.key=h.key))
+                ORDER BY \(Self.order(kind))
+                """, [.text(name)], older: Self.older(kind, "kind=?1", keys: 2), window: window)
+        }
+
+        /// **One row of this reading by its key**: the window's row, else its copy in an older block, as `complete` has
+        /// it. Two reads of a primary key, never the whole list (`CursorList.row`).
+        func one<Row: Decodable>(_ type: Row.Type, kind name: String, key: String, window: Window<Row>? = nil) throws -> Row? {
+            guard let kind = Kind(rawValue: name) else { throw Failure.invalid }
+            return try values(Row.self, """
+                SELECT value FROM \(kind.table) WHERE kind=?1 AND key=?2 UNION ALL
+                SELECT value FROM history WHERE kind=?1 AND key=?2 LIMIT 1
+                """, [.text(name), .text(key)], older: Self.older(kind, "kind=?1 AND key=?2", keys: 3), window: window,
+                matches: { window?.key($0) == key }).first
+        }
+
+        /// **The rows of one kind whose `field` is `value`**, as `complete` has them and in its order (a window row wins
+        /// over its copy in a block), by the index of that field (`ClientStateDB.narrow`): never the whole list.
+        /// `limit` 1: whether there is one. `matches`: which rows of `window` have that value.
+        func matching<Row: Decodable>(_ type: Row.Type, kind name: String, field: String, value: Arg, limit: Int = .max,
+                                      window: Window<Row>?, matches: (Row) -> Bool) throws -> [Row] {
+            guard let kind = Kind(rawValue: name), ClientStateDB.narrow.contains(where: { $0.kind == name && $0.field == field })
+            else { throw Failure.invalid }
+            let condition = "kind='\(name)' AND value->>'$.\(field)'=?1"
+            return try values(Row.self, """
+                SELECT value FROM (SELECT value,key,position FROM \(kind.table) WHERE \(condition) UNION ALL
+                    SELECT value,key,position FROM history h WHERE \(condition) AND
+                    NOT EXISTS(SELECT 1 FROM \(kind.table) t WHERE t.kind=h.kind AND t.key=h.key))
+                ORDER BY \(Self.order(kind)) LIMIT ?2
+                """, [value, .integer(Int64(limit))], older: Self.older(kind, condition, keys: 3) + " LIMIT ?2",
+                window: window, matches: matches, limit: limit)
+        }
+
+        /// Whether this reading has a row of `kind`: the first of either table, with no decode.
+        func exists<Row>(_ type: Row.Type, kind name: String, window: Window<Row>? = nil) throws -> Bool {
+            guard let kind = Kind(rawValue: name) else { throw Failure.invalid }
             return try lock.withLock {
-                try read {
+                try read { exact in
+                    if exact {
+                        return try ClientStateDB.run(handle, """
+                            SELECT 1 FROM \(kind.table) WHERE kind=?1 UNION ALL SELECT 1 FROM history WHERE kind=?1 LIMIT 1
+                            """, [.text(name)], row: { _ in }) > 0
+                    }
+                    guard let window else { throw Failure.gap }
+                    return try !window.rows.isEmpty || ClientStateDB.run(handle, Self.older(kind, "kind=?1", keys: 2) + " LIMIT 1",
+                                                                         [.text(name), .json(window.keys)], row: { _ in }) > 0
+                }
+            }
+        }
+
+        private static func order(_ kind: Kind) -> String { kind == .messages ? "(value->>'$.created'),key" : "position,key" }
+
+        /// The rows of the older blocks with `condition` whose key is in no row of the reading's window (argument
+        /// number `keys`, `Window.keys`), in the list's order: the part of a reading that the cache still holds at a
+        /// later cursor (`read`).
+        private static func older(_ kind: Kind, _ condition: String, keys: Int) -> String {
+            "SELECT value FROM history WHERE \(condition) AND key NOT IN (SELECT value FROM json_each(?\(keys))) ORDER BY \(order(kind))"
+        }
+
+        /// The decoded rows of one read of this reading: `sql` at its cursor; at a later cursor, the rows of `older`
+        /// (with the keys of `window` as its last argument) and the rows of `window` that `matches`, in the list's order
+        /// and at most `limit`.
+        private func values<Row: Decodable>(_ type: Row.Type, _ sql: String, _ args: [Arg], older: String,
+                                            window: Window<Row>?, matches: (Row) -> Bool = { _ in true },
+                                            limit: Int = .max) throws -> [Row] {
+            try lock.withLock {
+                try read { exact in
                     var values: [Row] = []
                     let decoder = JSONDecoder()
-                    try ClientStateDB.run(handle, """
-                        SELECT value FROM (SELECT value,key,position FROM \(kind.table) WHERE kind=?1 UNION ALL
-                            SELECT h.value,h.key,h.position FROM history h WHERE h.kind=?1 AND
-                            NOT EXISTS(SELECT 1 FROM \(kind.table) t WHERE t.kind=h.kind AND t.key=h.key))
-                        ORDER BY \(order)
-                        """, [.text(name)]) { stmt in
+                    func decode(_ stmt: OpaquePointer) throws {
                         values.append(try decoder.decode(Row.self, from: ClientStateDB.bytes(stmt)))
                     }
-                    return values
+                    if exact {
+                        try ClientStateDB.run(handle, sql, args, row: decode)
+                        return values
+                    }
+                    guard let window else { throw Failure.gap }
+                    try ClientStateDB.run(handle, older, args + [.json(window.keys)], row: decode)
+                    return Array((window.rows.filter(matches) + values).sorted(by: window.before).prefix(limit))
                 }
             }
         }
     }
 
-    public func version(_ cursor: Cursor) throws -> Version { try Version(file: file, cursor: cursor) }
+    /// **The window that a reading holds in memory** (`CursorList`), for its reads once the cache holds a later cursor
+    /// (`Version`): its rows, the key of each in the cache (`key`), and the order of the list (`before`, as
+    /// `Version.order` has it).
+    final class Window<Row>: @unchecked Sendable {
+        let rows: [Row]
+        let key: (Row) -> String
+        let before: (Row, Row) -> Bool
+        private let lock = NSLock()
+        private var made: Data?
+        init(_ rows: [Row], key: @escaping (Row) -> String, before: @escaping (Row, Row) -> Bool) {
+            self.rows = rows
+            self.key = key
+            self.before = before
+        }
+        /// The keys of its rows, a JSON array, made at the first read that needs them.
+        var keys: Data {
+            lock.withLock {
+                if let made { return made }
+                let keys = (try? JSONSerialization.data(withJSONObject: rows.map(key))) ?? Data("[]".utf8)
+                made = keys
+                return keys
+            }
+        }
+    }
+
+    public func version(_ cursor: Cursor) throws -> Version { try Version(file: file, cursor: cursor, loads: loads) }
 
     private static func bytes(_ stmt: OpaquePointer, _ column: Int32 = 0) -> Data {
         guard let pointer = sqlite3_column_text(stmt, column) else { return Data() }
@@ -385,14 +541,6 @@ public final class ClientStateDB: @unchecked Sendable {
             guard try readCursor()?.db == db else { throw Failure.gap }
             try run("INSERT OR REPLACE INTO history_heads VALUES(?,?)", [.text(list), .text(mark)])
         }
-    }
-
-    public func task(_ id: Int) throws -> FleetTask? {
-        let sql = """
-            SELECT value FROM tasks WHERE kind='tasks' AND key=?1 UNION ALL
-            SELECT value FROM history WHERE kind='tasks' AND key=?1 LIMIT 1
-            """
-        return try readRows(sql, [.text(String(id))]).first.map { try JSONDecoder().decode(FleetTask.self, from: $0) }
     }
 
     public func blockMarks(list: String) throws -> [Int: String] {

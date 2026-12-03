@@ -14,8 +14,12 @@ extension FleetStore {
         guard let state else { return nil }
         let taken = sendReceiptsByScope[.chat(agent)] ?? lastReceipt
         if let taken, taken.replaces_request_id == nil, (taken.recipient ?? "manager") == agent,
-           !state.messages.contains(where: { $0.request_id.caseInsensitiveCompare(taken.request_id) == .orderedSame }) {
+           state.message(requestID: taken.request_id) == nil {
             return nil
+        }
+        // the newest one by the cache's index, never every message of the history (R24b), while the edit panel draws
+        if let cache = clientStateDB, let newest = try? cache.waitingReading(state, agent: agent, answers: false) {
+            return newest.messages.first
         }
         return state.messages.filter { $0.kind == "message" && $0.chatRecipient == agent }.max { $0.created < $1.created }
     }

@@ -129,6 +129,8 @@ struct NeedAnswerBox: View {
     /// In the card's own window: the watch of that window's keys while they wait for the field of Needs clarification
     /// (`holdWindowKeys`). A card in a chat and a step have none.
     @State private var windowKeys = ClarifyWindowKeys()
+    /// Edited body text for a hub-executed `draft` proposal (`need_proposal`, API 1.429).
+    @State private var proposalDraft = ""
     /// The card takes his message under it (`OwnerNeed.clarifies`): the hub says so, and the item is open.
     private var clarifies: Bool { need.clarifies(features: store.state?.ui_features) }
     /// His talk over the answers of an open item in a chat's card (`OwnerNeed.shownTalk`). An answered chat card shows
@@ -255,17 +257,19 @@ struct NeedAnswerBox: View {
     /// **The option he pressed says "Sending…" at its end while its answer waits** (fix round 2, items 1 and 51; the
     /// phone's words), a second after the wait began (`Held`), so a press that goes at once shows nothing that blinks
     /// away; a press on another option moves the words to it.
-    private func row(_ words: String, sendingSince: ContinuousClock.Instant? = nil, gives: Bool = false) -> some View {
-        HStack(spacing: 8) {
+    private func row(_ words: String, sendingSince: ContinuousClock.Instant? = nil, gives: Bool = false,
+                     primary: Bool = false) -> some View {
+        let onWhite = gives || primary
+        return HStack(spacing: 8) {
             // the press that gives the item's grant: its key before its words, which are dark on its white
             if gives {
                 Image(systemName: "key.fill").font(IconMetrics.symbol(onStep ? 13 : 11, weight: .semibold))
                     .foregroundStyle(Color.black.opacity(0.92)).accessibilityHidden(true)
             }
-            Text(words).font(self.words).foregroundStyle(gives ? Color.black.opacity(0.92) : FleetStyle.text)
+            Text(words).font(self.words).foregroundStyle(onWhite ? Color.black.opacity(0.92) : FleetStyle.text)
                 .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if let since = sendingSince { Held(since: since) { SendingWords(onWhite: gives) } }
+            if let since = sendingSince { Held(since: since) { SendingWords(onWhite: onWhite) } }
         }
         .padding(.horizontal, onStep ? 14 : 12).padding(.vertical, onStep ? 11 : 10)
         .frame(minHeight: onStep ? FormMetrics.row : nil)
@@ -422,6 +426,13 @@ struct NeedAnswerBox: View {
             if !talk.isEmpty {
                 NeedTalkLines(talk: talk, font: words, features: store.state?.ui_features).padding(.bottom, 2)
             }
+            if atFirst, let proposal = need.proposal {
+                NeedProposalBox(needID: need.id, proposal: proposal, editable: need.isOpen && proposal.hubExecSend,
+                                draftText: $proposalDraft)
+                    .padding(.bottom, 4)
+                    .onAppear { proposalDraft = proposal.text ?? "" }
+                    .onChange(of: need.id) { _, _ in proposalDraft = need.proposal?.text ?? "" }
+            }
             if need.choices.isEmpty {
                 // **One look for an answer option** (T-22): the app's own three replies are rows like the ones an
                 // agent offers, and a press sends one as an option's press does. A page showed 24-pt dark chips under
@@ -475,8 +486,12 @@ struct NeedAnswerBox: View {
                         // goes when it can, its option saying "Sending…" meanwhile (`AnswerWaits`).
                         let sending = waiting?.choice == index
                         // the lane "Give on a card": the first option of an item that carries its grant gives it, white
-                        // on Needs you and in a chat (the owner's "Give + No" and "Yes, chat too", 19 November 2026)
+                        // on Needs you and in a chat (the owner's "Give + No" and "Yes, chat too", 19 November 2026).
+                        // Owner API 1.429 (need_proposal): white primary button ONLY for hub-executed draft sends,
+                        // never for read-only change diffs (the owner, 2 December 2026).
                         let gives = index == 0 && need.give != nil
+                        let sendsDraft = index == 0 && need.proposal?.hubExecSend == true
+                        let primary = gives || sendsDraft
                         // owner feature need_recommended: the answer that the agent recommends, with its badge
                         let marks = recommended == .option(index)
                         Button {
@@ -487,9 +502,9 @@ struct NeedAnswerBox: View {
                             answered?(false, tops[index] ?? 0)
                             holdOption(index)
                         } label: {
-                            row(option, sendingSince: sending ? waiting?.since : nil, gives: gives)
+                            row(option, sendingSince: sending ? waiting?.since : nil, gives: gives, primary: primary)
                         }
-                            .buttonStyle(NeedOptionButtonStyle(marked: marked == index, gives: gives))
+                            .buttonStyle(NeedOptionButtonStyle(marked: marked == index, gives: primary))
                             .stands(in: Self.space, on: onStep) { tops[index] = $0 }
                             .accessibilityValue(sending ? "Sending" : marks ? "Recommended" : "")
                             .accessibilityIdentifier("need-option-\(need.id)-\(index)")
@@ -670,7 +685,7 @@ struct NeedAnswerBox: View {
 
     /// The task of the press, which a held answer awaits (`AnswerHolds`); nil where the request has a press already.
     @discardableResult
-    func press(_ need: OwnerNeed, choice: Int, store: FleetStore) -> Task<Void, Never>? {
+    func press(_ need: OwnerNeed, choice: Int, store: FleetStore, proposalText: String? = nil) -> Task<Void, Never>? {
         guard presses.press(choice, need: need.id, at: .now) else { return nil }
         let hub = store.hub, database = store.state?.db
         return Task { @MainActor in
@@ -687,7 +702,7 @@ struct NeedAnswerBox: View {
                   let current = store.openNeeds.first(where: { $0.id == need.id }), current.choices == need.choices,
                   current.signsTheSame(as: need)      // the card that he pressed on, not one that a later read brought
             else { return }
-            await store.answer(current, choice: press.choice)
+            await store.answer(current, choice: press.choice, proposalText: proposalText)
         }
     }
 }
@@ -814,11 +829,15 @@ extension NeedAnswerBox {
             AnswerWaits.shared.press(need, choice: index, store: store)
             return
         }
+        let editedProposal: String? = (index == 0 && need.proposal?.hubExecSend == true &&
+                                       proposalDraft != (need.proposal?.text ?? "") &&
+                                       !proposalDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ? proposalDraft : nil
         let shown = PendingRequest(hub: store.hub, database: database, client: store.installation, needID: need.id,
-                                   choice: index, text: need.choices[index])
+                                   choice: index, proposalText: editedProposal, text: need.choices[index])
         AnswerHolds.shared.hold(need, store: store, place: holdPlace, shown: shown,
                                 names: store.cardNames(for: need)) {
-            await AnswerWaits.shared.press(need, choice: index, store: store)?.value
+            await AnswerWaits.shared.press(need, choice: index, store: store, proposalText: editedProposal)?.value
         }
     }
 
@@ -1142,12 +1161,12 @@ struct NeedTalkLines: View {
 extension FleetStore {
     /// The files that went with his answer to `need`: the ones on the message that answered it.
     func answerFiles(of need: OwnerNeed) -> [MessageAttachment] {
-        state?.messages.last { $0.need_id == need.id }?.attachments ?? []
+        state?.answers(to: need.id).last?.attachments ?? []
     }
 
     /// The look of his answer to `need`: the hand of the message that answered it (`OwnerNeed.answerLook`).
     func answerLook(of need: OwnerNeed) -> OwnerHand.Look {
-        need.answerLook(in: state?.messages ?? [], features: state?.ui_features)
+        need.answerLook(in: state?.answers(to: need.id) ?? [], features: state?.ui_features)
     }
 }
 
@@ -2055,6 +2074,142 @@ struct NeedQuestionFolds: View {
         }
         .padding(.top, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// **Proposal box above the options on a Needs-you card** (owner feature `need_proposal`, API 1.429; the owner's
+/// "Yes, build it (white only for hub-executed sends)", 2 December 2026):
+/// - `kind == "draft"` (`hubExecSend`): email header (`To`, `Cc`, `Subject`), attachment chips, and an editable body
+///   with `"Edited"` / `"Undo edits"` when modified.
+/// - `kind == "change"`: read-only diff (`where` header + `name: ~~old~~ → new` rows).
+struct NeedProposalBox: View {
+    let needID: Int
+    let proposal: NeedProposal
+    let editable: Bool
+    @Binding var draftText: String
+
+    private var edited: Bool {
+        editable && proposal.hubExecSend && draftText != (proposal.text ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if proposal.isDraft {
+                draftView
+            } else if proposal.isChange {
+                changeView
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(FleetStyle.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(FleetStyle.hairline(0.14), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("need-proposal-\(needID)")
+    }
+
+    @ViewBuilder private var draftView: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let to = proposal.to, !to.isEmpty {
+                metaRow(String(l10n: "To"), value: to.joined(separator: ", "))
+            }
+            if let cc = proposal.cc, !cc.isEmpty {
+                metaRow(String(l10n: "Cc"), value: cc.joined(separator: ", "))
+            }
+            if let subject = proposal.subject, !subject.isEmpty {
+                metaRow(String(l10n: "Subject"), value: subject, strong: true)
+            }
+            if let account = proposal.account, !account.isEmpty {
+                metaRow(String(l10n: "From"), value: account)
+            }
+        }
+        Divider().overlay(FleetStyle.hairline(0.1))
+        if editable {
+            TextEditor(text: $draftText)
+                .font(FleetStyle.body)
+                .foregroundStyle(FleetStyle.text)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 72, maxHeight: 220)
+                .accessibilityIdentifier("need-proposal-editor-\(needID)")
+            if edited {
+                HStack(spacing: 8) {
+                    Text("Edited").font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
+                    Button("Undo edits") { draftText = proposal.text ?? "" }
+                        .buttonStyle(.plain)
+                        .font(FormMetrics.detail)
+                        .foregroundStyle(FleetStyle.link)
+                        .pointerStyle(.link)
+                        .accessibilityIdentifier("need-proposal-undo-\(needID)")
+                    Spacer(minLength: 0)
+                }
+            }
+        } else if let text = proposal.sent?.text ?? proposal.text, !text.isEmpty {
+            Text(verbatim: text)
+                .font(FleetStyle.body)
+                .foregroundStyle(FleetStyle.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if let attachments = proposal.attachments, !attachments.isEmpty {
+            HStack(spacing: 6) {
+                ForEach(attachments, id: \.self) { att in
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperclip").font(IconMetrics.symbol(10, weight: .medium))
+                        Text(verbatim: att)
+                    }
+                    .font(FormMetrics.detail)
+                    .foregroundStyle(FleetStyle.muted)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(FleetStyle.hairline(0.08), in: Capsule())
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var changeView: some View {
+        if let whereText = proposal.`where`, !whereText.isEmpty {
+            Text(verbatim: whereText)
+                .font(FormMetrics.detailTitle)
+                .foregroundStyle(FleetStyle.muted)
+        }
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array((proposal.changes ?? []).enumerated()), id: \.offset) { _, item in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: item.name)
+                        .font(FormMetrics.detail)
+                        .foregroundStyle(FleetStyle.muted)
+                        .frame(minWidth: 72, alignment: .leading)
+                    if !item.old.isEmpty {
+                        Text(verbatim: item.old)
+                            .font(FleetStyle.body)
+                            .foregroundStyle(FleetStyle.muted)
+                            .strikethrough()
+                        Text(verbatim: "→")
+                            .font(FormMetrics.detail)
+                            .foregroundStyle(FleetStyle.muted)
+                    }
+                    Text(verbatim: item.new)
+                        .font(FleetStyle.body.weight(.medium))
+                        .foregroundStyle(FleetStyle.text)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private func metaRow(_ label: String, value: String, strong: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(label)
+                .font(FormMetrics.detail)
+                .foregroundStyle(FleetStyle.muted)
+                .frame(minWidth: 46, alignment: .leading)
+            Text(verbatim: value)
+                .font(strong ? FormMetrics.detail.weight(.medium) : FormMetrics.detail)
+                .foregroundStyle(strong ? FleetStyle.text : FleetStyle.muted)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 

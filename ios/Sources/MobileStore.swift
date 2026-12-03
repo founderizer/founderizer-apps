@@ -117,6 +117,8 @@ final class MobileStore {
 
     /// One agent's conversation, oldest first, and the cursor of its last page.
     var chatItems: [String: [MobileChatItem]] = [:]
+    /// In-memory edited draft email bodies for hub-executed `draft` proposals (`need_proposal`, API 1.429).
+    var proposalDrafts: [Int: String] = [:]
     /// **The agent's words that came into its chat while he had it open**, by agent, with when they came: they fade in
     /// from then, as the Mac's reply does (fix round 2, item 75; fix round 3d). The items a chat opened with, and its
     /// first read, draw at once.

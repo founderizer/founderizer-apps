@@ -75,6 +75,9 @@ public struct PendingRequest: Codable, Equatable, Sendable {
     /// hub writes that option's own words as the answer, so `text` holds them for this app to show and is not
     /// sent: `choice` and `answer` are exclusive.
     public let choice: Int?
+    /// Owner feature `need_proposal` (API 1.429): edited draft email body sent alongside `choice == 0` when the owner
+    /// edited a hub-executed draft before pressing Send; nil when unedited or on every other request.
+    public let proposalText: String?
     /// Owner feature `need_talk` (API 1.106): the options he ticked on an item whose options combine, their indexes in
     /// order. The hub joins their words as the answer, so `text` holds them for this app to show and is not sent.
     public let choices: [Int]?
@@ -142,7 +145,7 @@ public struct PendingRequest: Codable, Equatable, Sendable {
     /// for one that an older version refused (its words are in `refusal`).
     public var hubRefusal: HubRefusal?
 
-    public init(hub: URL, database: String, client: String, needID: Int? = nil, choice: Int? = nil, choices: [Int]? = nil, steps: [Int]? = nil, stepsThenWords: Bool = false, recipient: String? = nil, replacesRequestID: String? = nil, command: OwnerCommand? = nil, attachments: [Int] = [], approval: (statement: String, signature: String)? = nil, ran: NeedRunResult? = nil, clarifies: Bool = false, about: MessagePlace? = nil, mentions: [AgentTags.Mention]? = nil, skills: [MessageSkill]? = nil, ask: String? = nil, orderingTask: Int? = nil, text: String) {
+    public init(hub: URL, database: String, client: String, needID: Int? = nil, choice: Int? = nil, choices: [Int]? = nil, steps: [Int]? = nil, stepsThenWords: Bool = false, recipient: String? = nil, replacesRequestID: String? = nil, command: OwnerCommand? = nil, attachments: [Int] = [], approval: (statement: String, signature: String)? = nil, ran: NeedRunResult? = nil, clarifies: Bool = false, about: MessagePlace? = nil, mentions: [AgentTags.Mention]? = nil, skills: [MessageSkill]? = nil, ask: String? = nil, orderingTask: Int? = nil, proposalText: String? = nil, text: String) {
         requestID = UUID()
         // Only a command goes in the lane of a task that it does not name itself.
         self.orderingTask = command == nil ? nil : orderingTask
@@ -159,6 +162,7 @@ public struct PendingRequest: Codable, Equatable, Sendable {
         self.database = database
         self.needID = needID
         self.choice = needID == nil ? nil : choice
+        self.proposalText = needID != nil && choice == 0 ? proposalText : nil
         self.choices = needID == nil || choice != nil ? nil : choices.map { Array(Set($0)).sorted() }
         // Only an answer that presses no option, ticks none and runs nothing; none pressed is no list (his words at the
         // first question go as an answer of today).
@@ -190,6 +194,7 @@ public struct PendingRequest: Codable, Equatable, Sendable {
         database = try saved.decode(String.self, forKey: .database)
         needID = try saved.decodeIfPresent(Int.self, forKey: .needID)
         choice = try saved.decodeIfPresent(Int.self, forKey: .choice)
+        proposalText = (try? saved.decodeIfPresent(String.self, forKey: .proposalText)) ?? nil
         choices = try saved.decodeIfPresent([Int].self, forKey: .choices)
         // A request that a version before the steps saved has none.
         steps = (try? saved.decodeIfPresent([Int].self, forKey: .steps)) ?? nil
@@ -282,7 +287,10 @@ public struct PendingRequest: Codable, Equatable, Sendable {
             return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
         }
         var fields: [String: Any] = ["request_id": requestID.uuidString.lowercased(), "db": database]
-        if let choice, needID != nil { fields["choice"] = choice }
+        if let choice, needID != nil {
+            fields["choice"] = choice
+            if choice == 0, let proposalText { fields["proposal_text"] = proposalText }
+        }
         else if let choices, needID != nil { fields["choices"] = choices }
         else if let ran, needID != nil { fields["ran"] = ["status": ran.status, "output": ran.output] }
         else if let steps, needID != nil {

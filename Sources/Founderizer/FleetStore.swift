@@ -100,9 +100,9 @@ final class FleetStore {
             readingCount += 1
             if let asked = askedCard, state != nil {
                 askedCard = nil
-                keepDetail(DetailCard(asked).kept(in: state, before: nil))
+                keepDetail(DetailCard(asked).kept(in: state, board: state.flatMap { levelsBoard($0) }, before: nil))
             } else if let card = detail {
-                keepDetail(card.kept(in: state, before: oldValue))
+                keepDetail(card.kept(in: state, board: state.flatMap { levelsBoard($0) }, before: oldValue))
             }
         }
     }
@@ -112,8 +112,8 @@ final class FleetStore {
     /// The card that this start was asked to open on (`FleetStore.askedDetail`), until the first reading.
     @ObservationIgnored var askedCard = FleetStore.askedDetail
     @ObservationIgnored var askCache: [Ask]?
-    @ObservationIgnored var answeredCache: (reading: Int, tasks: [Int: FleetTask]?,
-                                                    byNeed: [AnsweredKey: (mark: AnsweredMark, task: FleetTask?)]) = (-1, nil, [:])
+    @ObservationIgnored var answeredCache: (reading: Int, tasks: [Int: FleetTask?],
+                                                    byNeed: [AnsweredKey: (mark: AnsweredMark, task: FleetTask?)]) = (-1, [:], [:])
     /// **The book of roles that `answered(_:)` names agents by**: the app's one book. A check can give its store a book
     /// of its own before its first read, and fills it itself: the store's readings still fill the app's book
     /// (`state`), never this one.

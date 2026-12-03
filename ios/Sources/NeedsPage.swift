@@ -811,6 +811,7 @@ struct NeedCard: View {
     /// for the words of a card whose box stands at rest (`boxAtRest`): they show there.
     private var standsOpen: Bool {
         NeedScript.text(need) != nil
+            || need.proposal != nil
             || !store.talk(of: need).isEmpty
             || (!boxAtRest && goingNow == nil && (!store.answerDraft(for: need.id).isEmpty
                 || !store.stagedFiles(for: MobileStore.stageKey(need: need.id)).isEmpty))
@@ -1030,6 +1031,10 @@ struct NeedCard: View {
             // card takes no more of it: the talk is his record of the item, and it stays whole beside his answer
             let talk = store.talk(of: need)
             if !talk.isEmpty { NeedTalkLines(talk: talk, features: store.features) }
+            if let proposal = need.proposal {
+                NeedProposalBox(store: store, needID: need.id, proposal: proposal,
+                                editable: need.isOpen && proposal.hubExecSend)
+            }
             if need.asksForSecret {
                 NeedSecretNote(need: need)
                 // Needs clarification, under the line about the Mac, for a hub that takes his words from a phone
@@ -1184,6 +1189,116 @@ private struct NeedQuestionFolds: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// **Proposal box above the options on a Needs-you card** (owner feature `need_proposal`, API 1.429): editable draft
+/// email for hub-executed sends, or read-only change diff.
+private struct NeedProposalBox: View {
+    let store: MobileStore
+    let needID: Int
+    let proposal: NeedProposal
+    let editable: Bool
+
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { store.proposalDrafts[needID] ?? proposal.text ?? "" },
+            set: { store.proposalDrafts[needID] = $0 }
+        )
+    }
+
+    private var edited: Bool {
+        editable && proposal.hubExecSend && (store.proposalDrafts[needID] ?? proposal.text ?? "") != (proposal.text ?? "")
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 8) {
+            if proposal.isDraft {
+                VStack(alignment: .leading, spacing: 3) {
+                    if let to = proposal.to, !to.isEmpty {
+                        metaRow(String(l10n: "To"), value: to.joined(separator: ", "))
+                    }
+                    if let cc = proposal.cc, !cc.isEmpty {
+                        metaRow(String(l10n: "Cc"), value: cc.joined(separator: ", "))
+                    }
+                    if let subject = proposal.subject, !subject.isEmpty {
+                        metaRow(String(l10n: "Subject"), value: subject, strong: true)
+                    }
+                    if let account = proposal.account, !account.isEmpty {
+                        metaRow(String(l10n: "From"), value: account)
+                    }
+                }
+                Divider()
+                if editable {
+                    TextEditor(text: draftBinding)
+                        .font(.subheadline)
+                        .scrollContentBackground(.hidden)
+                        .frame(minHeight: 80, maxHeight: 220)
+                        .accessibilityIdentifier("need-proposal-editor-\(needID)")
+                    if edited {
+                        HStack(spacing: 10) {
+                            Text("Edited").font(.caption).foregroundStyle(Brand.muted)
+                            Button("Undo edits") { store.proposalDrafts[needID] = proposal.text ?? "" }
+                                .buttonStyle(.plain)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Brand.accent)
+                                .accessibilityIdentifier("need-proposal-undo-\(needID)")
+                            Spacer(minLength: 0)
+                        }
+                    }
+                } else if let text = proposal.sent?.text ?? proposal.text, !text.isEmpty {
+                    Text(verbatim: text)
+                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let attachments = proposal.attachments, !attachments.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(attachments, id: \.self) { att in
+                            Label(att, systemImage: "paperclip")
+                                .font(.caption)
+                                .foregroundStyle(Brand.muted)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(Brand.bubble, in: Capsule())
+                        }
+                    }
+                }
+            } else if proposal.isChange {
+                if let whereText = proposal.`where`, !whereText.isEmpty {
+                    Text(verbatim: whereText).font(.caption.weight(.semibold)).foregroundStyle(Brand.muted)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array((proposal.changes ?? []).enumerated()), id: \.offset) { _, item in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(verbatim: item.name).font(.caption).foregroundStyle(Brand.muted)
+                            if !item.old.isEmpty {
+                                Text(verbatim: item.old).font(.subheadline).foregroundStyle(Brand.muted).strikethrough()
+                                Text(verbatim: "→").font(.caption).foregroundStyle(Brand.muted)
+                            }
+                            Text(verbatim: item.new).font(.subheadline.weight(.medium))
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Brand.canvas, in: shape)
+        .overlay(shape.strokeBorder(Brand.cardEdge, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("need-proposal-\(needID)")
+    }
+
+    private func metaRow(_ label: String, value: String, strong: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(label).font(.caption).foregroundStyle(Brand.muted)
+            Text(verbatim: value)
+                .font(strong ? .caption.weight(.semibold) : .caption)
+                .foregroundStyle(strong ? Color.primary : Brand.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -1850,12 +1965,14 @@ struct NeedOptions: View {
         let combines = need.combines
         let isTicked = combines
             && (NeedSendTicked.sent(need, store: store, given: given).map { $0.contains(index) } ?? ticked.contains(index))
+        let isPrimary = index == 0 && need.proposal?.hubExecSend == true
         // his press waits 5 seconds with Undo, then goes (`MobileStore.hold`); where options combine it ticks
         return Button { press(index) } label: {
             // The agent's words, drawn as a plain label: they are data, never markup.
             HStack(spacing: 10) {
                 if given == .option(index) { DrawnMark(symbol: "checkmark").fontWeight(.semibold) }
                 Text(verbatim: need.choices[index])
+                    .fontWeight(isPrimary ? .semibold : .regular)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: combines ? .infinity : nil, alignment: .leading)
@@ -1864,11 +1981,11 @@ struct NeedOptions: View {
                 .padding(.vertical, clear)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .padding(.horizontal, 14)
-                .background(Brand.bubble, in: shape)
+                .background(isPrimary ? Brand.accent : Brand.bubble, in: shape)
                 .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(Color.primary)
+        .foregroundStyle(isPrimary ? Brand.surface : Color.primary)
         .recommendedBadge(by: marks ? need.by : nil, inset: combines ? 14 + tickColumn : RecommendedBadge.inset)
         // it dims, with its badge, beside the answer that he gave: another option, other ticked ones, or his words
         .opacity(Self.dims(index, beside: given) ? Self.dimmed : 1)

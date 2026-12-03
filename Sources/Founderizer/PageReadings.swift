@@ -631,7 +631,7 @@ extension FleetStore {
     func prefetchTask(_ id: Int) {
         readings.prefetchAsks += 1
         guard let state, isFresh, state.ui_features?.contains("thread_events") == true,
-              state.tasks.contains(where: { $0.id == id }), detail?.shown.task != id else { return }
+              state.task(id: id) != nil, detail?.shown.task != id else { return }
         let name = TaskActivity.name(id), context = readingContext, key = context + "\n" + name
         guard reading(name) as TaskActivity? == nil else { return }
         let head = readings.taskHead(key, in: context)

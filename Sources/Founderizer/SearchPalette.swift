@@ -169,7 +169,7 @@ struct SearchPalette: View {
         // The line of its sidebar row, in the same one order (`ChatList.line`): a request that waits for him in orange,
         // the check of a saved key's card, or its words.
         let line = ChatList.line(agent.name, entries: entries, whole: entries.count >= store.chatTimeline.count(for: agent.name),
-                                 needs: store.state?.needs ?? [], tasks: store.state?.tasks ?? [],
+                                 needs: store.state?.needs ?? [], tasks: store.openTasksByAgent[agent.name] ?? [],
                                  features: store.state?.ui_features)
         let request = line?.request, savedKey = line?.isSavedKey == true, preview = line?.words
         return SearchRow(highlighted: highlighted, height: 48) { open(.agent(agent)) } content: {
@@ -257,7 +257,7 @@ struct SearchPalette: View {
             if let entry = match.chatEntry {
                 store.chatFocus = ChatFocus(agent: match.agent, entry: entry, at: match.at)
                 store.destination = .agent(match.agent)
-            } else if let task = match.taskNumber, store.state?.tasks.contains(where: { $0.id == task }) == true {
+            } else if let task = match.taskNumber, store.state?.task(id: task) != nil {
                 openTask(task)
             } else {
                 store.destination = .agent(match.agent)

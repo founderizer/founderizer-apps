@@ -362,8 +362,9 @@ internal sealed class AnswerParts
         {
             int choice = i;
             string label = model.Labels[i];
-            // the first option of an item that carries its grant: white, with the key (OptionsModel.Gives)
-            var row = Row(label, model.Kind == OptionsKind.Ticks, model.SendingWords, drawsPictures, gives: model.Gives && i == 0);
+            // the first option of an item that carries its grant or hub-executed draft send: white
+            var row = Row(label, model.Kind == OptionsKind.Ticks, model.SendingWords, drawsPictures,
+                          gives: model.Gives && i == 0, primary: model.SendsProposal && i == 0);
             // an option whose action this PC does not have yet shows its words in its place as plain words: no button, no
             // focus and no hover (OptionsModel.Absent, U5's rule; App shell's decision of 30 November 2026, the iPhone's
             // unavailable row); its row is made and not drawn, so the rows keep their indexes
@@ -533,9 +534,10 @@ internal sealed class AnswerParts
         };
     }
 
-    private Button Row(string label, bool tick, string sendingWords, bool underPicture = false, bool gives = false)
+    private Button Row(string label, bool tick, string sendingWords, bool underPicture = false, bool gives = false, bool primary = false)
     {
-        var words = Look.Words(label, step ? 15 : 14, 20, gives ? OnWhite : null);
+        bool onWhite = gives || primary;
+        var words = Look.Words(label, step ? 15 : 14, 20, onWhite ? OnWhite : null);
         var square = new Border
         {
             Width = 16,
@@ -548,7 +550,7 @@ internal sealed class AnswerParts
         check.HorizontalAlignment = HorizontalAlignment.Center;
         check.VerticalAlignment = VerticalAlignment.Center;
         square.Child = check;
-        var sending = Look.Words(sendingWords, 12, 16, gives ? OnWhiteMuted : Look.Muted, wrap: false);
+        var sending = Look.Words(sendingWords, 12, 16, onWhite ? OnWhiteMuted : Look.Muted, wrap: false);
         sending.VerticalAlignment = VerticalAlignment.Center;
         sending.Visibility = Visibility.Collapsed;
         var line = new Grid { ColumnSpacing = 10 };
@@ -581,7 +583,7 @@ internal sealed class AnswerParts
             VerticalAlignment = underPicture ? VerticalAlignment.Stretch : VerticalAlignment.Top,
             Content = new Border
             {
-                Background = gives ? GiveRest : Look.Brush(Look.White(0.05)),
+                Background = onWhite ? GiveRest : Look.Brush(Look.White(0.05)),
                 BorderBrush = Look.Brush(Look.White(0.10)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(4),
@@ -590,7 +592,7 @@ internal sealed class AnswerParts
                 Child = line,
             },
         };
-        if (gives)
+        if (onWhite)
         {
             var face = (Border)button.Content;
             button.PointerEntered += (_, _) => face.Background = GiveLit;
@@ -1122,6 +1124,7 @@ internal sealed class RequestCardView : Grid
     private readonly ContentControl todo = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly ContentControl details = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly StackPanel askedQuestions = new() { Spacing = 8, Visibility = Visibility.Collapsed };
+    private readonly ContentControl proposalBox = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
     private readonly Grid links = new();
     private readonly TextBlock more = Look.Words("", 12, 16, Look.Link, wrap: false);
     private readonly ContentControl moreChevron = new() { IsTabStop = false, VerticalAlignment = VerticalAlignment.Center };
@@ -1211,6 +1214,7 @@ internal sealed class RequestCardView : Grid
         stack.Children.Add(links);
         stack.Children.Add(from);
         stack.Children.Add(parts.Talk);
+        stack.Children.Add(proposalBox);
         stack.Children.Add(parts.Options);
         stack.Children.Add(parts.Box);
         stack.Children.Add(keyForm);
@@ -1332,9 +1336,12 @@ internal sealed class RequestCardView : Grid
         else keyForm.Visibility = keyForm.Head.Visibility = Visibility.Collapsed;
         // a folded card's model has no talk and no link
         parts.ShowClarify(next.Id, next.Talk, next.Clarify);
+        bool showProposal = !folded && !later && b.Proposal is not null;
+        proposalBox.Visibility = showProposal ? Visibility.Visible : Visibility.Collapsed;
+        if (showProposal) proposalBox.Content = BuildProposalBox(b.Proposal!);
         title.Visibility = keyHead ? Visibility.Collapsed : Visibility.Visible;
         if (keyHead)
-            foreach (var part in new UIElement[] { answered, why, task, details, todoLabel, todo, askedQuestions, links, from, parts.Talk })
+            foreach (var part in new UIElement[] { answered, why, task, details, todoLabel, todo, askedQuestions, links, from, parts.Talk, proposalBox })
                 part.Visibility = Visibility.Collapsed;
     }
 
@@ -1409,6 +1416,61 @@ internal sealed class RequestCardView : Grid
             }
             target.Children.Add(item);
         }
+    }
+
+    /// <summary>Proposal box above the options (owner feature `need_proposal`, API 1.429).</summary>
+    internal static UIElement BuildProposalBox(NeedProposal proposal)
+    {
+        var box = new StackPanel { Spacing = 8 };
+        if (proposal.IsDraft)
+        {
+            var meta = new StackPanel { Spacing = 3 };
+            void AddMeta(string label, string? value, bool strong = false)
+            {
+                if (string.IsNullOrEmpty(value)) return;
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                row.Children.Add(Look.Words(label, 12, 16, Look.Muted, wrap: false));
+                row.Children.Add(Look.Words(value, 12, 16, strong ? null : Look.Muted, semibold: strong));
+                meta.Children.Add(row);
+            }
+            AddMeta("To", proposal.To is { Count: > 0 } ? string.Join(", ", proposal.To) : null);
+            AddMeta("Cc", proposal.Cc is { Count: > 0 } ? string.Join(", ", proposal.Cc) : null);
+            AddMeta("Subject", proposal.Subject, strong: true);
+            AddMeta("From", proposal.Account);
+            box.Children.Add(meta);
+            box.Children.Add(new Border { Height = 1, Background = Look.CardEdge });
+            var body = proposal.Sent?.Text ?? proposal.Text;
+            if (!string.IsNullOrEmpty(body))
+                box.Children.Add(Look.Words(body, 13, 19));
+        }
+        else if (proposal.IsChange)
+        {
+            if (!string.IsNullOrEmpty(proposal.Where))
+                box.Children.Add(Look.Words(proposal.Where, 12, 16, Look.Muted, semibold: true));
+            foreach (var item in proposal.Changes ?? [])
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                row.Children.Add(Look.Words(item.Name, 12, 16, Look.Muted, wrap: false));
+                if (!string.IsNullOrEmpty(item.Old))
+                {
+                    var oldText = Look.Words(item.Old, 13, 19, Look.Muted, wrap: false);
+                    oldText.TextDecorations = global::Windows.UI.Text.TextDecorations.Strikethrough;
+                    row.Children.Add(oldText);
+                    row.Children.Add(Look.Words("→", 12, 16, Look.Muted, wrap: false));
+                }
+                row.Children.Add(Look.Words(item.New, 13, 19, semibold: true));
+                box.Children.Add(row);
+            }
+        }
+        return new Border
+        {
+            Background = Look.SurfaceBrush,
+            BorderBrush = Look.CardEdge,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12),
+            Child = box,
+        };
     }
 
     /// <summary>A press in words in the link's colour, with the hand, as Undo (the Mac's Undo with its link pointer).</summary>
@@ -1533,6 +1595,7 @@ internal sealed class RequestStepView : StackPanel
     private readonly TextBlock detailsWords = Look.Words("", 15, 20, Look.Link, wrap: false);
     private readonly ContentControl chevron = new() { IsTabStop = false, VerticalAlignment = VerticalAlignment.Center };
     private readonly StackPanel more = new() { Spacing = 12, Margin = new Thickness(0, 14, 0, 0) };
+    private readonly ContentControl proposalBox = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 14, 0, 0), Visibility = Visibility.Collapsed };
     private readonly StackPanel answered = new() { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 18, 0, 0) };
     private readonly TextBlock answeredWords = Look.Words("", 15, 20, Look.Muted, wrap: false);
     private readonly AnswerMarkView answeredMark = new();
@@ -1602,6 +1665,7 @@ internal sealed class RequestStepView : StackPanel
         // No Undo here: his answer at hand leaves at once, and the badge under the next request has its Undo (the Mac's F12;
         // NeedsPage's badge).
         Children.Add(answered);
+        Children.Add(proposalBox);
         Children.Add(parts.Options);
         Children.Add(parts.Box);
         Children.Add(keyForm);
@@ -1691,6 +1755,9 @@ internal sealed class RequestStepView : StackPanel
         answeredMark.Visibility = next.ShowsCheck ? Visibility.Visible : Visibility.Collapsed;
         answeredMark.Show(next.AnswerMark, next.MarkMoves);
         answeredWords.Text = next.AnswerWords;
+        bool showProposal = b.Proposal is not null;
+        proposalBox.Visibility = showProposal ? Visibility.Visible : Visibility.Collapsed;
+        if (showProposal) proposalBox.Content = RequestCardView.BuildProposalBox(b.Proposal!);
         // the request's dispatch (RequestAnswers), as on the chat's card
         bool options = !next.Ended && next.Answers == RequestAnswers.Options;
         parts.Options.Visibility = parts.Box.Visibility = options ? Visibility.Visible : Visibility.Collapsed;

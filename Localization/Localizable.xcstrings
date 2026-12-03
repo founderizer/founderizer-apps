@@ -6080,6 +6080,16 @@
         }
       }
     },
+    "Cc" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CC"
+          }
+        }
+      }
+    },
     "Change" : {
       "localizations" : {
         "es" : {
@@ -8540,6 +8550,16 @@
         }
       }
     },
+    "Edited" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Editado"
+          }
+        }
+      }
+    },
     "Edited %@" : {
       "localizations" : {
         "es" : {
@@ -10106,6 +10126,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Fremont, EE. UU."
+          }
+        }
+      }
+    },
+    "From" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De"
           }
         }
       }
@@ -21200,6 +21230,16 @@
         }
       }
     },
+    "Subject" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Asunto"
+          }
+        }
+      }
+    },
     "Subtasks" : {
       "localizations" : {
         "es" : {
@@ -27290,6 +27330,16 @@
         }
       }
     },
+    "To" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Para"
+          }
+        }
+      }
+    },
     "To answer one, say “Answer Founderizer”." : {
       "localizations" : {
         "es" : {
@@ -27566,6 +27616,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Deshacer"
+          }
+        }
+      }
+    },
+    "Undo edits" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deshacer cambios"
           }
         }
       }

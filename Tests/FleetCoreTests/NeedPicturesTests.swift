@@ -36,9 +36,9 @@ struct NeedPicturesTests {
                 guard parts.count == 2, parts[0].lowercased() == AppDraws.header.lowercased() else { return nil }
                 return Set(parts[1].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
             }
-            #expect(said == [[AppDraws.needPictures, AppDraws.keyGive, AppDraws.needSteps]], "present: \(present)")
+            #expect(said == [[AppDraws.needPictures, AppDraws.keyGive, AppDraws.needSteps, AppDraws.needProposal]], "present: \(present)")
         }
-        #expect(AppDraws.names == [AppDraws.needPictures, AppDraws.keyGive, AppDraws.needSteps],
+        #expect(AppDraws.names == [AppDraws.needPictures, AppDraws.keyGive, AppDraws.needSteps, AppDraws.needProposal],
                 "a name is said only once the build does it")
     }
 

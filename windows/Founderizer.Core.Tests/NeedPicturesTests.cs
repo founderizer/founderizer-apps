@@ -67,7 +67,7 @@ public sealed class NeedPicturesTests
         await client.SnapshotAsync(hub.Address, null, null, "\"tag0\"");
         var reads = hub.Received.ToArray();
         Assert.AreEqual(2, reads.Length);
-        foreach (var read in reads) Assert.AreEqual("need_pictures,need_steps", read.Header("X-Fleet-Draws"), read.Target);
+        foreach (var read in reads) Assert.AreEqual("need_pictures,need_steps,need_proposal", read.Header("X-Fleet-Draws"), read.Target);
     }
 
     /// <summary>Bug: a picture over an option that is not its own. With three options and two pictures no picture can be

@@ -577,6 +577,27 @@ public sealed class SetupStoreTests
         StringAssert.Contains(moves[0], "\"runtime\":\"claude\"");
     }
 
+    /// <summary>**With no reading of this PC's own Tailscale, Start again keeps a server whose machine the private network
+    /// has** (the store's two reads: the plan's, and the run's <c>OnlineAsync</c>). The bug: a status with no reading taken
+    /// as an empty set there (<c>?? new HashSet&lt;string&gt;()</c>), so the plan forgets a server that the provider's list
+    /// does not show, or the run takes its 404 as a deletion and forgets the hub of a server that still costs money.</summary>
+    [TestMethod]
+    public async Task With_no_reading_of_this_PCs_Tailscale_Start_again_keeps_a_server_whose_machine_may_run()
+    {
+        await using var rig = new SetupRig();
+        const string hub = "http://100.64.0.20:8765/";
+        var began = DateTimeOffset.UtcNow.AddMinutes(-10);
+        rig.Records.Builds.Write(BuildRecord.Begin("hetzner", "hub", hub, "worker-1", "launch-0", began).Made("101", began.AddSeconds(30)));
+        rig.Net.Devices.Add(new FleetDevice("n1", "worker-1", "worker-1", ["100.64.0.9"], [TailscaleApi.Tag], began.AddSeconds(60), true, false, false));
+        rig.Clouds[CloudProvider.Hetzner].NotThere.Add("101");
+        rig.Status.Connected = false;
+        var plan = await rig.Store.StartAgainPlanAsync(hub);
+        CollectionAssert.AreEqual(new[] { "101" }, plan.Servers.Select(s => s.ServerId).ToList(), "the list does not show it, and its machine may run");
+        var steps = await rig.Store.StartAgainRunAsync(plan);
+        Assert.AreEqual((StartAgain.StepState.Failed, "worker-1 is not deleted"), (steps[0].State, steps[0].FailedTitle), "its 404 is no deletion");
+        Assert.AreEqual(0, rig.Forgotten.Count, "the app forgets no hub");
+    }
+
     /// <summary>**Start again ends its last step for a hub recorded with a path or a query**: the manager's mark of that hub
     /// goes, with the spellings that wait for it, and the PC forgets the hub. The bug: the mark's check of the hub's address
     /// throws for such an address, and Start again stops in its last step with the hub, its records and the mark still on

@@ -299,9 +299,16 @@ public enum AgentTaskTable {
     /// Builds the agent's table rows for `periodDays`, combining `HubState.jobs(of: agent)` with `breakdown`.
     /// When `includeOrphanSpend` is true (the drilldown modal), any task id with spend in `breakdown` that is not
     /// represented by a job in `state` still appears as a fallback row so all rows + `standing` add up to `total`.
+    /// `cache`: the cache of `state`, a reading of the store. The rows then read the board's reading of `agent`
+    /// (`ClientStateDB.boardReading`, R24b): every task but the routine results, and of those the ones that a task links
+    /// to or that wait for him, the agent's own of the period and each one with spend in `breakdown`. Each other task is
+    /// a job of its own that ended, waits for nothing and has no spend, of another agent or before the period, which no
+    /// row shows. Never the whole history, which `jobs(of:)` and `ownerWaits` read at each update of the hub while the
+    /// table showed. nil, or no board's reading of `state`: `state` itself.
     public static func entries(
         agent: String,
         state: HubState?,
+        cache: ClientStateDB? = nil,
         breakdown: TaskCostBreakdown?,
         periodDays: Int,
         status: StatusFilter = .all,
@@ -326,7 +333,10 @@ public enum AgentTaskTable {
         var coveredTasks: Set<Int> = []
         var rows: [Entry] = []
 
-        if let state {
+        if let whole = state {
+            // A second early: the cache reads the cutoff from its text, and a routine result before it is in no row.
+            let state = (try? cache?.boardReading(whole, since: cutoff - 1, agent: agent, includeFolded: true,
+                                                  including: Set(byTask.keys)))?.state ?? whole
             let jobs = state.jobs(of: agent)
             let waits = state.ownerWaits
             for job in jobs {

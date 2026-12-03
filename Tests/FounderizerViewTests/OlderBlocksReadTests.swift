@@ -109,7 +109,7 @@ import Testing
                              askedForTheBlock: true))
     }
 
-    /// No block is taken here: the rows that leave are what the store sees (`FleetStore.sameRows`).
+    /// No block is taken here: the rows that leave are what the store sees (`HubState.sameRows`).
     @Test func theRowsOfABlockThatTheListNamesNoMoreLeaveBeforeTheNextReading() async throws {
         let (seen, _) = try await ViewHost.onMainLoop { try Self.read(mark: "m1", tasks: [], named: false) }
         #expect(seen == Seen(setState: true, tasks: [], readEnded: true, askedForTheBlock: false))

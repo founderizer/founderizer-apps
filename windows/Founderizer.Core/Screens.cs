@@ -533,6 +533,7 @@ public static partial class Screens
             Absent = absent,
             // the lane "Give on a card": the first option of an item that carries its grant gives it, white, with the key
             Gives = kind == OptionsKind.Press && need.Gives && !absent.Contains(0),
+            SendsProposal = kind == OptionsKind.Press && need.Proposal?.HubExecSend == true && !absent.Contains(0),
             Recommended = badge?.Index,
             RecommendedMark = badge is null ? null : MarkLook.Of(s.MarkOf(need.By), AgentState.Online, moves: false),
         };
@@ -958,6 +959,7 @@ public static partial class Screens
             TodoBehindBlocks = ValueList.Of(behindBlocks),
             TodoBehindValues = CardValues.OfBlocks(behindBlocks),
             AskedQuestions = ValueList.Of(questions),
+            Proposal = need.Proposal,
             CentredClosed = step && taskOne && (!isShort || whyOne),
             CentredOpen = step && taskOne && whyOne,
         };
@@ -1750,6 +1752,8 @@ public sealed record OptionsModel
     /// chat too" of 19 November 2026; the Mac's NeedOptionButtonStyle.gives): the card's one main action, white, with the
     /// key before its dark words.</summary>
     public bool Gives { get; init; }
+    /// <summary>True ONLY for option 0 of a hub-executed draft email proposal (`NeedProposal.HubExecSend`).</summary>
+    public bool SendsProposal { get; init; }
     /// <summary>The app's own three replies of a request with no options (the Mac's NeedAnswerBox.quickReplies).</summary>
     public static readonly ValueList<string> QuickReplies = ValueList.Of(new[] { "Done", "Not now", "Tell me more" });
 
@@ -2098,6 +2102,8 @@ public sealed record RequestBody
     /// <summary>Asking agents' own words behind Details (owner feature `need_question_fold`, API 1.427), each inside its
     /// own closed fold.</summary>
     public ValueList<RequestAskedQuestion> AskedQuestions { get; init; } = ValueList<RequestAskedQuestion>.Empty;
+    /// <summary>Optional proposal box shown above the options (owner feature `need_proposal`, API 1.429).</summary>
+    public NeedProposal? Proposal { get; init; }
     public string TodoLabel => "What it needs from you";
     /// <summary>The request at hand only: the reason and the task stand in the middle, as a step's line does, while the
     /// link is closed and while it is open. Both read from the leading edge when the task is more than one paragraph (a

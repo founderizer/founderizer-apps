@@ -532,15 +532,15 @@ Mac, and a device route is all that the PC reaches.
   a 5xx at Vultr or Akamai is asked again, at most 10 times, and there only a firewall that nothing but the deleted
   servers uses is asked. **A limit, as on the Mac:** the reads run while the app runs; the mark is not kept in the
   build's record, so a start of the app does not read for it again (the words tell the owner what to delete).
-- **Start again with no reading of this PC's own Tailscale** (the Mac's `a9205209e1` and `35369254d6` of 2 December
-  2026, on Setup's branch until its ship; Setup's fix after App shell's audit of LocalShell's callers): built.
+- **Start again with no reading of this PC's own Tailscale** (the Mac's `28c3873003` and `71b5be0ba4` of 2 December
+  2026, Setup's fix after App shell's audit of LocalShell's callers; the PC's `9447d35711`): built.
   `StartAgain.OnlineAddresses` gives null when there is no reading: no answer, an empty one, words that are not its JSON
   object, and each status whose `BackendState` is not the text "Running" (none, one of another kind, or another state);
   a Tailscale that runs and sees no device gives an empty set. `StartAgain.MayRun` (the Mac's `mayRun`) reads null as
-  "it may still run": with no reading, a server that the provider's list does not show stays a row (`IsAlive`), its
-  404 is no deletion, and the machines' step stops with "<name> is not deleted" and `Words.StillCosts`. Before, no
-  reading was an empty set, read as "offline": the app forgot a server that still cost money and removed its machine
-  (`StartAgainTests`). `OwnAddresses` did not change, as on the Mac.
+  "it may still run": with no reading, a server whose machine the private network has stays a row (`IsAlive`) when the
+  provider's list does not show it, its 404 is no deletion, and the machines' step stops with "<name> is not deleted"
+  and `Words.StillCosts`. Before, no reading was an empty set, read as "offline": the app forgot a server that still
+  cost money and removed its machine (`StartAgainTests`, and `SetupStoreTests` for the store's two reads of it). `OwnAddresses` did not change, as on the Mac.
 - **A create's success with no id, and the mark reads by name** (create-unread: the PC readers' points 1, 3, 5, 6 and 7
   of 26 November 2026; the Mac's `CloudServers.unread`, `madeBehind` and `undo`, `CloudError.unread` and
   `unreadTakenBack`, Founderizer 0.1.496, `26a1953e8` to `3bf17a142`, with the vectors of `cc751f285`): built. A success

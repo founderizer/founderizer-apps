@@ -176,7 +176,8 @@ struct FeedbackRows: View {
                         .selectable(in: selection, row: "feedback-report-\(report.id)")
                 }
                 if let ask = store.asks.first(where: { $0.id.caseInsensitiveCompare(message.request_id) == .orderedSame }) {
-                    ChatAskLine(store: store, row: ChatAskRow(ask, agent: message.chatRecipient, state: state))
+                    ChatAskLine(store: store, row: ChatAskRow(ask, agent: message.chatRecipient, state: state,
+                                                              subtaskWaits: store.subtaskWaits))
                 }
             }
             // A name's badge in his words opens what it names in this window, as in his chat (`openCardLink`): the
@@ -212,7 +213,7 @@ extension FleetStore {
                 && ($0.recipient ?? "manager") == feedback.recipient
         }
         return WordsOnTheirWay.message(to: feedback.recipient, pending: mine, kept: kept, receipt: lastReceipt(in: lane),
-                                       hub: hub, database: state?.db, messages: state?.messages ?? [])
+                                       hub: hub, reading: state)
             .flatMap { $0.about == feedback.about ? $0 : nil }
     }
 }

@@ -94,7 +94,7 @@ struct TaskPanel: View {
             serverRow
             costRow
         }
-        let subtasks = (state?.tasks ?? []).filter { $0.parent == task.id }
+        let subtasks = state?.subtasks(of: task.id) ?? []
         if !subtasks.isEmpty {
             section(String(l10n: "Subtasks")) {
                 ForEach(subtasks) { child in subtaskRow(child) }
@@ -154,7 +154,7 @@ struct TaskPanel: View {
 
     /// The agent's status as its chat panel works it out, so its glyph moves here as it moves there.
     private func presence(_ agent: FleetAgent) -> AgentPresence {
-        let open = state?.tasks.filter { $0.owner == agent.name && !$0.isTerminal } ?? []
+        let open = store.openTasksByAgent[agent.name] ?? []
         return agent.presence(isFresh: store.isFresh, serverTime: state?.time ?? 0, openTasks: open, holds: state?.holds ?? [],
                               waits: state?.ownerWaits(of: open) ?? [:], request: state?.ownKeyRequest(of: agent.name),
                               thinking: store.thinks(agent.name))
@@ -234,7 +234,7 @@ struct TaskPanel: View {
     /// A task that this one follows or is part of: its title, what it is to this one, and the chevron that opens it in
     /// this card. One that the hub lists no more has no card to open, and keeps its words alone.
     private func taskRow(_ id: Int, missing: String, line: String, symbol: String) -> some View {
-        let other = state?.tasks.first { $0.id == id }
+        let other = state?.task(id: id)
         return Button { store.show(.task(id), inCard: true) } label: {
             twoLines(other?.title ?? missing, line: other == nil ? nil : line, symbol: symbol, opens: other != nil)
         }

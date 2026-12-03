@@ -76,7 +76,7 @@ extension FleetStore {
 
     /// The owner pressed one of a Needs-you item's own options (API 1.18): the hub takes the index and writes that
     /// option's own words as the answer. Nothing else of the path changes — the same outbox, receipt and replay.
-    func answer(_ need: OwnerNeed, choice: Int) async {
+    func answer(_ need: OwnerNeed, choice: Int, proposalText: String? = nil) async {
         let scope = OutboxScope.need(need.id)
         guard canWrite(in: scope), !outboxQueue.hasPendingAnswer(for: need.id),
               let state, openNeeds.contains(where: { $0.id == need.id }) else { return }
@@ -124,7 +124,8 @@ extension FleetStore {
             destination = .settings(.servers)
         }
         let request = PendingRequest(hub: hub, database: state.db, client: installation, needID: need.id,
-                                     choice: choice, approval: approval, text: options[choice])
+                                     choice: choice, approval: approval, proposalText: proposalText,
+                                     text: options[choice])
         _ = await submit(request, failureWords: String(l10n: "Cannot save this answer. Nothing was sent."))
     }
 

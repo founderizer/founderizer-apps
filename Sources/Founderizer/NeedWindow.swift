@@ -642,7 +642,7 @@ extension FleetStore {
         guard let state else { return [:] }
         var presences: [String: AgentPresence] = [:]
         for agent in state.agents {
-            let open = state.tasks.filter { $0.owner == agent.name && !$0.isTerminal }
+            let open = openTasksByAgent[agent.name] ?? []
             presences[agent.name] = agent.presence(isFresh: marksMove, serverTime: state.time, openTasks: open,
                                                    holds: state.holds ?? [], waits: state.ownerWaits(of: open),
                                                    request: state.ownKeyRequest(of: agent.name), thinking: thinks(agent.name))

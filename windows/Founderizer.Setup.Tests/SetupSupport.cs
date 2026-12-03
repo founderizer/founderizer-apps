@@ -107,6 +107,8 @@ internal sealed class StandInCloud(CloudProvider provider, StandInStatus status)
     public List<string> DeletedServers { get; } = [];
     public List<string> FirewallsOf { get; } = [];
     public List<CloudExisting> Existing { get; } = [];
+    /// <summary>The ids of the servers that the provider does not have for the token: a deletion of one is a 404.</summary>
+    public HashSet<string> NotThere { get; } = [];
     public Func<CloudOrder, Exception?>? Refuses { get; set; }
     private int next = 100;
 
@@ -132,6 +134,7 @@ internal sealed class StandInCloud(CloudProvider provider, StandInStatus status)
 
     public Task<CloudDeletion> DeleteAsync(string id, Action? accepted = null, CancellationToken cancel = default)
     {
+        if (NotThere.Contains(id)) return Task.FromResult(new CloudDeletion(false, new CloudException(CloudFailure.Refused, Provider, "not found")));
         lock (DeletedServers) DeletedServers.Add(id);
         accepted?.Invoke();
         return Task.FromResult(new CloudDeletion(true));

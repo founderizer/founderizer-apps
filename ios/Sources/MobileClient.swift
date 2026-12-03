@@ -311,7 +311,7 @@ final class MobileClient: Sendable {
     /// **What this build of the phone draws, by the hub's names** (`hub.APP_DRAWS`): pictures as the options of a
     /// request (`NeedPictures` in the app). A name goes in only with the build that draws it. Here, and not on the
     /// view, because the share extension compiles this file and none of the app's pages.
-    static let draws = [pictureOptions]
+    static let draws = [pictureOptions, AppDraws.needProposal]
     /// The hub's name for pictures as the options of a request: what this build draws, and the feature of a hub that
     /// gives them (`ui_features`).
     static let pictureOptions = "need_pictures"

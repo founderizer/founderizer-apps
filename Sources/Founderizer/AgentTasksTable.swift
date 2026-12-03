@@ -449,7 +449,7 @@ struct AgentTasksModal: View {
         let breakdown = activeHourly.map { TaskCostBreakdown(series: $0, days: TokenStats.hours(count: 24, at: now, zone: activeZone)) }
             ?? series.map { TaskCostBreakdown(series: $0, days: TokenStats.days(count: period, at: now, zone: activeZone)) }
         let entries = AgentTaskTable.entries(
-            agent: agent, state: store.state, breakdown: breakdown, periodDays: period,
+            agent: agent, state: store.state, cache: store.clientStateDB, breakdown: breakdown, periodDays: period,
             status: .all, sort: sort, ascending: ascending, includeOrphanSpend: true, zone: activeZone, now: now
         )
         let taskCount = entries.reduce(0) { $0 + $1.taskCount }
@@ -545,7 +545,7 @@ struct AgentTasksPage: View {
         let breakdown = activeHourly.map { TaskCostBreakdown(series: $0, days: TokenStats.hours(count: 24, at: now, zone: activeZone)) }
             ?? series.map { TaskCostBreakdown(series: $0, days: TokenStats.days(count: period, at: now, zone: activeZone)) }
         let entries = AgentTaskTable.entries(
-            agent: agent, state: store.state, breakdown: breakdown, periodDays: period,
+            agent: agent, state: store.state, cache: store.clientStateDB, breakdown: breakdown, periodDays: period,
             status: status, sort: sort, ascending: ascending, includeOrphanSpend: false, zone: activeZone, now: now
         )
         let taskCount = entries.reduce(0) { $0 + $1.taskCount }

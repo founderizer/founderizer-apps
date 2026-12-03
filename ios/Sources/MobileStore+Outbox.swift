@@ -68,11 +68,19 @@ extension MobileStore {
         let files = files.filter { !away.contains($0) }
         guard !text.isEmpty || !files.isEmpty else { return nil }
         guard clearRefused(in: scope) else { return nil }
+        let editedProposal: String? = {
+            guard let needID, choice == 0,
+                  let need = snapshot.needs.first(where: { $0.id == needID }),
+                  let proposal = need.proposal, proposal.hubExecSend,
+                  let edited = proposalDrafts[needID], edited != (proposal.text ?? ""),
+                  !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return edited
+        }()
         let request = PendingRequest(hub: hub, database: snapshot.db, client: installation, needID: needID,
                                      choice: choice, choices: choices,
                                      recipient: needID == nil && supportsDirectChat ? recipient : nil,
                                      replacesRequestID: replaces, attachments: files, approval: approval,
-                                     clarifies: clarifies, text: text)
+                                     clarifies: clarifies, proposalText: editedProposal, text: text)
         // words from a voice note go marked as spoken, also after an edit (`VoiceMarks`), before the Outbox holds them
         // (the sample fleet has no marks: `put`)
         if !sample {

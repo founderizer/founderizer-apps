@@ -205,7 +205,7 @@ struct AgentPage: View {
     /// page has no Back to chat (`FleetStore.chatShowsDetail`); its name keeps its place, because the button only
     /// stands over the space above it.
     private var head: some View {
-        let tasks = store.state?.tasks.filter { $0.owner == agent && !$0.isTerminal } ?? []
+        let tasks = store.openTasksByAgent[agent] ?? []
         let presence = store.state?.agents.first { $0.name == agent }?.presence(
             isFresh: store.isFresh, serverTime: store.state?.time ?? 0, openTasks: tasks, holds: store.state?.holds ?? [],
             waits: store.state?.ownerWaits(of: tasks) ?? [:], request: store.state?.ownKeyRequest(of: agent)) ?? .unknown

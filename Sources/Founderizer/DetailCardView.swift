@@ -25,7 +25,7 @@ struct DetailCardView: View {
     var body: some View {
         Group {
             if let state = store.state, let levels = store.detailLevels {
-                if let id = card.shown.task, let task = state.tasks.first(where: { $0.id == id }) {
+                if let id = card.shown.task, let task = state.task(id: id) {
                     // the job's name, or the ask's, under a task level that a row of either opened
                     TaskDetail(store: store, task: task, state: state, back: levels.backTitle)
                 } else if let ask = card.shown.ask {

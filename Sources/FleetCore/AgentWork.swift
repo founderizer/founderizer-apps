@@ -177,7 +177,7 @@ extension HubState {
     public func ownKeyRequest(of agent: String) -> OwnerNeed? {
         let own = needs.filter { $0.isOpen && $0.secret != nil && $0.by == agent }
         guard !own.isEmpty else { return nil }
-        let waited = Set(tasks.lazy.filter { !$0.isTerminal }.compactMap(\.waiting_on))
+        let waited = Set(windowTasks.lazy.filter { !$0.isTerminal }.compactMap(\.waiting_on))   // every open task is in the window
         return own.first { need in
             !waited.contains("N-\(need.id)") && !(need.question.map { waited.contains("Q-\($0)") } ?? false)
         }

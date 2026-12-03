@@ -195,7 +195,7 @@ struct AskDetail: View {
     /// time it came into its state; one that waits for him has the orange hand, its title in orange and "Waits for
     /// you". It opens the task level in this card, over the ask, while the reading has the task.
     private func taskRow(_ head: AskCard.TaskHead) -> some View {
-        let task = state.tasks.first { $0.id == head.id }
+        let task = state.task(id: head.id)
         let waits = task.flatMap { state.ownerWaits(of: [$0])[$0.id] } != nil
         let ended = task?.isTerminal ?? head.isTerminal
         let when = Self.short(task?.stateSince ?? head.time, now: state.time)
@@ -268,7 +268,7 @@ struct AskDetail: View {
             return (request.text, request.createdAt.timeIntervalSince1970)
         }
         if let sent, !held.contains(sent.requestID.uuidString.lowercased()),
-           let copy = state.messages.first(where: { $0.request_id.caseInsensitiveCompare(sent.requestID.uuidString) == .orderedSame }) {
+           let copy = state.message(requestID: sent.requestID.uuidString) {
             return (copy.text, copy.created)
         }
         return nil

@@ -81,6 +81,14 @@ public enum WordsOnTheirWay {
         return request
     }
 
+    /// The same, with the hub's copy found in `reading` by its id alone (`HubState.message(requestID:)`), never by its
+    /// whole history of messages: a chat and a card draw it at each update (R24b).
+    public static func message(to agent: String, pending: PendingRequest?, kept: PendingRequest?, receipt: SendReceipt?,
+                               hub: URL, reading: HubState?) -> PendingRequest? {
+        message(to: agent, pending: pending, kept: kept, receipt: receipt, hub: hub, database: reading?.db, messages: [])
+            .flatMap { reading?.message(requestID: $0.requestID.uuidString) == nil ? $0 : nil }
+    }
+
     /// His answer to `need` on its way, while the reading still has the request open.
     public static func answer(to need: OwnerNeed, pending: PendingRequest?, kept: PendingRequest?, receipt: SendReceipt?,
                               hub: URL, database: String?) -> PendingRequest? {

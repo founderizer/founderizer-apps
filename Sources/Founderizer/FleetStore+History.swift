@@ -227,7 +227,7 @@ extension FleetStore {
             return
         }
         let fresh = joined(window, shown: shown)
-        guard blocksTaken != blocksDrawn || !Self.sameRows(fresh, shown) else {
+        guard blocksTaken != blocksDrawn || !fresh.sameRows(as: shown) else {
             markRepliesSeen()               // the reports' blocks may be the hub's own now
             return
         }
@@ -245,18 +245,6 @@ extension FleetStore {
             var timeline = chatTimeline
             if timeline.update(messages: fresh.messages, reports: fresh.reports) { chatTimeline = timeline }
         }
-    }
-
-    /// The same rows, by id and in their order, in each list that a join of the blocks makes (`showOlder`).
-    static func sameRows(_ one: HubState, _ other: HubState) -> Bool {
-        func same<Row: Identifiable>(_ a: [Row]?, _ b: [Row]?) -> Bool {
-            (a ?? []).lazy.map(\.id).elementsEqual((b ?? []).lazy.map(\.id))
-        }
-        return same(one.tasks, other.tasks) && same(one.notes, other.notes) && same(one.permissions, other.permissions)
-            && same(one.holds, other.holds) && same(one.outcomes, other.outcomes) && same(one.steers, other.steers)
-            && same(one.needs, other.needs) && same(one.reports, other.reports) && same(one.messages, other.messages)
-            && (one.holds == nil) == (other.holds == nil) && (one.outcomes == nil) == (other.outcomes == nil)
-            && (one.steers == nil) == (other.steers == nil)
     }
 
     /// The reading that the pages draw for a window read: joined with the blocks of older tasks, and then with the

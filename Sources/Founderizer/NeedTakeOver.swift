@@ -201,7 +201,8 @@ extension FleetStore {
         closeTakeOverTunnel(of: item.id)
         let here = hub == item.hub && state?.db == item.database
         if here, let window = item.window, openNeeds.contains(where: { $0.id == item.id }) { window.comeBack() }
-        if here, let under = item.detailUnder, detail == nil, destination == item.page, state?.has(under.shown) == true {
+        if here, let under = item.detailUnder, detail == nil, destination == item.page, let state,
+           state.has(under.shown, board: levelsBoard(state)) {
             detail = under
         }
     }

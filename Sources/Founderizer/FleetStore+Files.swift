@@ -66,7 +66,7 @@ extension FleetStore {
     func guidanceTask(_ composer: String) -> FleetTask? {
         guard let state, composer.hasPrefix("task:\(state.db):"),
               let id = Int(composer.dropFirst("task:\(state.db):".count)) else { return nil }
-        return state.tasks.first { $0.id == id }
+        return state.task(id: id)
     }
 
     /// The files that this composer takes (`FleetTask.guidanceFiles`): every kind, but in the guidance of a task whose
@@ -369,7 +369,7 @@ extension FleetStore {
         let here = "task:\(state.db):"
         for composer in Array(staged.keys) where composer.hasPrefix("task:") {
             if composer.hasPrefix(here), let id = Int(composer.dropFirst(here.count)) {
-                let task = state.tasks.first { $0.id == id }
+                let task = state.task(id: id)
                 guard task?.isTerminal == true || task?.from_conversation == true else { continue }
             }
             for file in staged[composer] ?? [] { removeStaged(file, for: composer) }

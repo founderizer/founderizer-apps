@@ -22,10 +22,21 @@ struct NeedTalkTests {
                                       ["who": "manager", "text": "Support ends tomorrow.", "ts": 3]]])
         #expect(item.details == "Leo's plan, in full." && item.combines)
         let older = try need()                                                  // a hub before the feature
-        #expect(older.details == nil && older.multi == nil && !older.combines && older.askedQuestions.isEmpty)
+        #expect(older.details == nil && older.multi == nil && !older.combines && older.askedQuestions.isEmpty && older.proposal == nil)
         #expect(try need(["multi": true, "options": ["Only one"]]).combines == false)     // one option is no choice
         let folded = try need(["asked_questions": [["agent": "scout", "text": "Which account should I use?"]]])
         #expect(folded.askedQuestions == [NeedAskedQuestion(agent: "scout", text: "Which account should I use?")])
+        let draft = try need(["proposal": ["kind": "draft", "hub_exec": true, "account": "support@shop.test",
+                                           "to": ["alice@example.com"], "subject": "Update", "text": "Hello"]])
+        #expect(draft.proposal?.hubExecSend == true && draft.proposal?.subject == "Update")
+        let diff = try need(["proposal": ["kind": "change", "hub_exec": false, "where": "Pricing",
+                                          "changes": [["name": "Pro", "old": "$29", "new": "$39"]]]])
+        #expect(diff.proposal?.isChange == true && diff.proposal?.hubExecSend == false)
+        let req = PendingRequest(hub: hub, database: "db", client: "mac", needID: 7, choice: 0,
+                                 proposalText: "Edited body", text: "Send it")
+        let reqObj = try #require(try JSONSerialization.jsonObject(with: req.body()) as? [String: Any])
+        #expect(reqObj["proposal_text"] as? String == "Edited body" && reqObj["choice"] as? Int == 0)
+        #expect(AppDraws.names.contains(AppDraws.needProposal))
     }
 
     /// Needs clarification (owner API 1.272; the owner's "Keep Your answer too", 20 November 2026): the card takes his

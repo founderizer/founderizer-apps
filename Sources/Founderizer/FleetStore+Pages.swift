@@ -117,7 +117,7 @@ extension FleetStore {
     /// job, and a task from the task level takes its place with the same job under it; every other opener opens the
     /// card fresh. A place that the reading does not list opens nothing: the card would have nothing to show.
     func show(_ place: DetailPlace, inCard: Bool = false) {
-        guard state?.has(place) == true else { return }
+        guard let state, state.has(place, board: levelsBoard(state)) else { return }
         detail = DetailCard.showing(place, over: detail, inCard: inCard)
     }
     /// The back link of the task level, and Esc: the job level it came from, else the card closes.
@@ -298,7 +298,7 @@ extension FleetStore {
     /// opens for that name by its own checks, and only for a task that the reading has.
     func keptDetail() -> DetailPlace? {
         guard let name = keptPages[hub.absoluteString], let place = Self.detail(named: name),
-              keptPage() == .activity, state?.has(place) == true else { return nil }
+              keptPage() == .activity, let state, state.has(place, board: levelsBoard(state)) else { return nil }
         return place
     }
 }

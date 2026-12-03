@@ -154,6 +154,9 @@ public sealed class StartAgainTests
         CollectionAssert.AreEqual(new[] { StartAgain.StepState.Failed, StartAgain.StepState.Waiting, StartAgain.StepState.Waiting,
                                           StartAgain.StepState.Waiting, StartAgain.StepState.Waiting }, held.Select(s => s.State).ToList());
         Assert.AreEqual("worker-1 is not deleted", held[0].FailedTitle);
+        // The provider's own words as one sentence, then that the server still costs money: the 404, and no other throw.
+        Assert.AreEqual(StartAgain.Words.Sentence(new CloudException(CloudFailure.Refused, CloudProvider.Hetzner, "not found").Message) +
+                        " " + StartAgain.Words.StillCosts, held[0].Says);
         CollectionAssert.AreEqual(new[] { "server hetzner 101", "devices" }, unread.All, "nothing after the step runs");
     }
 

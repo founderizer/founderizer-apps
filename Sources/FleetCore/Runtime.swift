@@ -251,7 +251,7 @@ public enum OwnerCommand: Codable, Equatable, Sendable {
     /// item. A schedule's title is in the schedules' own reading (`schedules`), the one Behaviour draws (the polish of 30
     /// October 2026: "Run schedule 3").
     public func label(in state: HubState?, schedules: [FleetTrigger] = []) -> String {
-        func task(_ id: Int) -> String? { state?.tasks.first { $0.id == id }.map { String(l10n: "“\($0.title)”") } }
+        func task(_ id: Int) -> String? { state?.task(id: id).map { String(l10n: "“\($0.title)”") } }
         switch self {
         case .goalState(let id, _, let action):
             if let goal = state?.goals?.first(where: { $0.id == id }) {

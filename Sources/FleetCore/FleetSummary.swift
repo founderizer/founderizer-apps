@@ -15,6 +15,8 @@ public protocol FleetSummary {
     /// The hub's feature names, which a rule reads where the hub's answer depends on them; nil: a rule reads none.
     var ui_features: [String]? { get }
     var tasks: [FleetTask] { get }
+    /// The task with this number, or nil: the Mac's reading finds it without its whole history (`HubState.task(id:)`).
+    func task(id: Int) -> FleetTask?
     var needs: [OwnerNeed] { get }
     var messages: [OwnerMessage] { get }
     var holds: [TaskHold]? { get }
@@ -33,6 +35,7 @@ public protocol FleetSummary {
 }
 
 extension FleetSummary {
+    public func task(id: Int) -> FleetTask? { tasks.first { $0.id == id } }
     /// Worked out at each use; the Mac's reading keeps its own once for each reading (`HubState.askFirsts`).
     public var askFirsts: [String: String] { Self.askFirsts(of: messages, asks: owner_asks) }
 }

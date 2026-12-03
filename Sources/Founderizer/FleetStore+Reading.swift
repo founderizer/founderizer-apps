@@ -19,9 +19,16 @@ extension FleetStore {
     var detailLevels: DetailLevels? {
         guard let detail, let state else { return nil }
         if let kept = levelsCache, kept.card == detail, kept.reading == readingCount { return kept.levels }
-        let levels = state.levels(of: detail)
+        let levels = state.levels(of: detail, board: levelsBoard(state))
         levelsCache = (detail, readingCount, levels)
         return levels
+    }
+    /// **The board's reading for a card's job levels** (`HubState.levels(of:board:)`, R24b): the tasks of every job and
+    /// thing of more than one task, and the tasks that opened a case, never the whole history, which a job or a work
+    /// level read at each update of the hub while it showed. nil with no cache of this reading: the levels then read the
+    /// reading itself.
+    func levelsBoard(_ state: HubState) -> HubState? {
+        try? clientStateDB?.boardReading(state, including: state.caseOpeners).state
     }
     /// **What he asked for (`HubState.asks`), read once for each reading**: an agent's chat reads it at each of its
     /// frames, and it walks every task of the fleet.
@@ -41,19 +48,18 @@ extension FleetStore {
     func answered(_ need: OwnerNeed) -> (mark: AnsweredMark, task: FleetTask?) {
         // A view that asks reads `state`, so a new reading draws it again.
         guard let state else { return (need.answeredMark(in: nil, names: nameBook), nil) }
-        if answeredCache.reading != readingCount { answeredCache = (readingCount, nil, [:]) }
+        if answeredCache.reading != readingCount { answeredCache = (readingCount, [:], [:]) }
         let key = AnsweredKey(need)
         if let kept = answeredCache.byNeed[key] { return kept }
-        if let db = clientStateDB {
-            func task(_ id: Int) -> FleetTask? { try? db.task(id) }
-            let answer = (need.answeredMark(in: state, names: nameBook, found: task), need.task.flatMap(task))
-            answeredCache.byNeed[key] = answer
-            return answer
+        // each task by its number, once for each reading: the window, then its one row of the cache, never every task
+        // of the history (R24b)
+        func task(_ id: Int) -> FleetTask? {
+            if let kept = answeredCache.tasks[id] { return kept }
+            let found = state.task(id: id)
+            answeredCache.tasks[id] = .some(found)
+            return found
         }
-        let tasks = answeredCache.tasks ?? Dictionary(state.tasks.map { ($0.id, $0) }) { first, _ in first }
-        answeredCache.tasks = tasks
-        let task = need.task.flatMap { tasks[$0] }
-        let answered = (mark: need.answeredMark(in: state, names: nameBook) { tasks[$0] }, task: task)
+        let answered = (mark: need.answeredMark(in: state, names: nameBook, found: task), task: need.task.flatMap(task))
         answeredCache.byNeed[key] = answered
         return answered
     }
@@ -91,12 +97,16 @@ extension FleetStore {
     struct WaitingKey: Hashable { let agent: String, sending: Bool, fresh: Bool, answers: Bool }
     /// **The card Work of each agent's panel, made once for each reading** (`WorkCard`; the owner, 26 November 2026, of
     /// typing while the fleet's readings come in): the panel drew it again at each key that he typed, and each one walks
-    /// every task of the fleet.
+    /// every task of the fleet. **From the board's reading** (R24b), with the agent's routine results of the card's 72
+    /// hours (`ClientStateDB.recentResults`) and the tasks that opened a case, which are every task that the card reads:
+    /// never the whole history, which the panel beside a chat read at each update of the hub.
     func workCard(of agent: String) -> WorkCard? {
         // The view that asks reads `state`, so a new reading draws it again.
         guard let state else { return nil }
         if let kept = workCards[agent] { return kept }
-        let card = WorkCard(state, agent: agent, asks: asks)
+        let recent = try? clientStateDB?.recentResults(owner: agent, since: state.time - WorkCard.window)
+        let reading = recent.flatMap { try? clientStateDB?.boardReading(state, including: state.caseOpeners.union($0)).state }
+        let card = WorkCard(reading ?? state, agent: agent, asks: asks)
         workCards[agent] = card
         workedOut.workCards += 1
         return card
@@ -115,14 +125,15 @@ extension FleetStore {
     /// **The badge of what his message is about, in the agent's chat** (`HubState.badge(about:jobs:)`, `AboutBadgeView`).
     /// A badge reads the jobs of the board of every agent (a job's name and mark, and whether later work took a task
     /// over), which are worked out once for each reading, and only when a message names a task or a job that the reading
-    /// has: each draw of a message would work out the whole board again.
+    /// has: each draw of a message would work out the whole board again. They come from the board's reading, as `asks`
+    /// does, never from the whole history, which an open chat with a badge read at each update of the hub (R24b).
     func aboutBadge(_ about: MessageAbout) -> AboutBadge? {
         guard let state else { return nil }
         return state.badge(about: about, jobs: jobsByTask(of: state))
     }
     func jobsByTask(of state: HubState) -> [Int: Job] {
         if let kept = jobsKept, kept.reading == readingCount { return kept.jobs }
-        let jobs = state.jobsByTask
+        let jobs = ((try? clientStateDB?.boardReading(state).state) ?? state).jobsByTask
         jobsKept = (readingCount, jobs)
         return jobs
     }

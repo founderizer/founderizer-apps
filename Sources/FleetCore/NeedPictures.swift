@@ -22,8 +22,11 @@ public enum AppDraws {
     /// at hand on Needs you (`NeedStep`), and the card (`NeedRequestCard`) in a chat, in its own window and on the job's
     /// detail card (`JobDetail`).
     public static let needSteps = "need_steps"
+    /// A proposal box on a Needs-you card (owner API 1.429; the owner's "Yes, build it (white only for hub-executed
+    /// sends)", 2 December 2026): draft email executed by the hub, or read-only change diff.
+    public static let needProposal = "need_proposal"
     /// Exactly the names that this build draws, or does.
-    public static let names = [needPictures, keyGive, needSteps]
+    public static let names = [needPictures, keyGive, needSteps, needProposal]
     /// The header's value: the names with commas between them.
     public static var value: String { names.joined(separator: ",") }
 }

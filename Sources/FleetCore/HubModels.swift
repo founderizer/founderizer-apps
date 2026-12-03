@@ -86,6 +86,59 @@ public struct HubState: Decodable, Sendable {
     public var windowTasks: [FleetTask] { _tasks.window }
     public var windowMessages: [OwnerMessage] { _messages.window }
     public var windowReports: [ManagerReport] { _reports.window }
+    var windowNotes: [ProgressNote] { _notes.window }
+    var windowPermissions: [FleetPermission] { _permissions.window }
+
+    /// **The reads of a view and of each reading's work, which never load the whole history** (R24b): a view draws at
+    /// each update of the hub, and each update is a new reading, so a read of `tasks` there decoded every task of the
+    /// fleet each time. Each reads the window first (every open task is in it), then one narrow read of the cache.
+    /// The task with this number, or nil.
+    public func task(id: Int) -> FleetTask? { _tasks.row(id: id) }
+    /// Whether this reading has a task, or a task of `owner`.
+    public func hasTask(owner: String? = nil) -> Bool {
+        guard let owner else { return _tasks.contains { _ in true } }
+        return _tasks.contains("owner", .text(owner)) { $0.owner == owner }
+    }
+    /// The tasks that a task gave (`parent`), in their order.
+    public func subtasks(of id: Int) -> [FleetTask] { _tasks.rows("parent", .integer(Int64(id))) { $0.parent == id } }
+    /// One task's notes, and its permissions, in their order.
+    public func notes(ofTask id: Int) -> [ProgressNote] { _notes.rows("task", .integer(Int64(id))) { $0.task == id } }
+    public func permissions(ofTask id: Int) -> [FleetPermission] {
+        _permissions.rows("task", .integer(Int64(id))) { $0.task == id }
+    }
+    /// His messages that answer the request `need`, oldest first.
+    public func answers(to need: Int) -> [OwnerMessage] {
+        _messages.rows("need_id", .integer(Int64(need))) { $0.need_id == need }
+    }
+    /// His messages about a task or a job (`MessageAbout`), in their order.
+    func messages(about place: MessagePlace) -> [OwnerMessage] {
+        let (field, id) = switch place { case .task(let task): ("about.task", task); case .job(let job): ("about.job", job) }
+        return _messages.rows(field, .integer(Int64(id))) { $0.about?.place == place }
+    }
+    /// The reports whose `link` (`in_reply_to`, `turn`) is `id`, that `matches`.
+    func reports(_ link: String, _ id: String, matches: (ManagerReport) -> Bool) -> [ManagerReport] {
+        _reports.rows(link, .text(id), matches: matches)
+    }
+    /// His message whose request id is `id`, in any case: the hub keeps the id that this app sends in lower case.
+    public func message(requestID id: String) -> OwnerMessage? {
+        let matches = { (message: OwnerMessage) in message.request_id.caseInsensitiveCompare(id) == .orderedSame }
+        return _messages.row(key: id.lowercased(), matches: matches) ?? _messages.row(key: id.uppercased(), matches: matches)
+    }
+
+    /// **The same rows, by id and in their order, in each list** (`FleetStore.showOlder`), with no load of a list whose
+    /// history is in the cache: two readings of one reading of the cache hold the same rows, and a list of the cache
+    /// and one in memory are taken as different, so the pages draw again.
+    public func sameRows(as other: HubState) -> Bool {
+        func same<Row: Identifiable>(_ a: [Row]?, _ b: [Row]?) -> Bool {
+            (a ?? []).lazy.map(\.id).elementsEqual((b ?? []).lazy.map(\.id))
+        }
+        return _tasks.sameRows(as: other._tasks) && _notes.sameRows(as: other._notes)
+            && _permissions.sameRows(as: other._permissions) && _reports.sameRows(as: other._reports)
+            && _messages.sameRows(as: other._messages)
+            && same(holds, other.holds) && same(outcomes, other.outcomes) && same(steers, other.steers) && same(needs, other.needs)
+            && (holds == nil) == (other.holds == nil) && (outcomes == nil) == (other.outcomes == nil)
+            && (steers == nil) == (other.steers == nil)
+    }
 
     /// The complete historical arrays remain available to existing consumers. A paged screen uses the
     /// WAL cursor directly. All scalar metadata and the bounded current reading stay ordinary values.
@@ -97,13 +150,20 @@ public struct HubState: Decodable, Sendable {
             result._permissions.withHistory(version, kind: "permissions")
             result.older_tasks = nil
         }
-        if older_rows?.messages != nil { result._messages.withHistory(version, kind: "messages") }
+        if older_rows?.messages != nil {
+            result._messages.withHistory(version, kind: "messages") { ($0.created, $0.id) < ($1.created, $1.id) }
+        }
         if older_rows?.reports != nil { result._reports.withHistory(version, kind: "reports") }
         if older_rows != nil { result.older_rows = nil }
         // A row of older guidance and an answered card can still appear in legacy screens. Keep
         // their ordinary value representation and reuse it across frames that do not touch them.
-        func retained<R: Decodable>(_ name: String, _ old: [R]?, _ current: [R]) -> [R] {
-            if let changed, changed[name] == nil, let old { return old }
+        // A frame that changes some of them changes those rows alone: each from the window, else its copy in an older
+        // block, by its key (R24b). The whole list is read again only with no list of before.
+        func retained<R: Decodable & Identifiable>(_ name: String, _ old: [R]?, _ current: [R]) -> [R] where R.ID == Int {
+            if let changed, let old {
+                let ids = Set((changed[name] ?? []).compactMap(Int.init))
+                return Self.replacing(old, with: current, ids: ids, by: \.id) { try? version.one(R.self, kind: name, key: String($0)) }
+            }
             return (try? version.complete(R.self, kind: name)) ?? current
         }
         if older_tasks != nil {
@@ -176,7 +236,7 @@ public struct HubState: Decodable, Sendable {
 
     /// Whether an agent answered this message of the owner.
     public func wasAnswered(_ message: OwnerMessage) -> Bool {
-        reports.contains { $0.in_reply_to == message.request_id }
+        _reports.contains("in_reply_to", .text(message.request_id)) { $0.in_reply_to == message.request_id }
     }
 
     /// What the edit button says it will do to this message, in plain terms: a message nothing has read changes
@@ -190,16 +250,17 @@ public struct HubState: Decodable, Sendable {
     }
 
     public func receipt(for request: PendingRequest) -> OwnerMessage? {
-        guard request.command == nil, db == request.database else { return nil }
-        return messages.first {
-            $0.request_id.caseInsensitiveCompare(request.requestID.uuidString) == .orderedSame
-                && $0.kind == (request.needID == nil ? "message" : "answer")
-                && $0.need_id == request.needID && $0.text == request.text && $0.client == request.client
-                && (request.needID != nil || $0.chatRecipient == (request.recipient ?? "manager"))
-                && $0.replaces_request_id == request.replacesRequestID
+        // one message by its id, never the whole history: this runs at each reading while a request waits (R24b)
+        guard request.command == nil, db == request.database,
+              let message = self.message(requestID: request.requestID.uuidString),
+              message.kind == (request.needID == nil ? "message" : "answer")
+                && message.need_id == request.needID && message.text == request.text && message.client == request.client
+                && (request.needID != nil || message.chatRecipient == (request.recipient ?? "manager"))
+                && message.replaces_request_id == request.replacesRequestID
                 // The same files: the reading lists them by number, the request in the order of its chips.
-                && $0.attachmentIDs.sorted() == request.attachments.sorted()
-        }
+                && message.attachmentIDs.sorted() == request.attachments.sorted()
+        else { return nil }
+        return message
     }
 }
 
@@ -531,7 +592,7 @@ extension FleetSummary {
     /// task's agent does not check it first (`TaskOutcome.waitsOnOwner`).
     public func outcomeUnknown(_ task: Int) -> Bool {
         guard outcomes?.contains(where: { $0.task == task && $0.state == "unknown" }) == true else { return false }
-        return ownerChecks(task, row: tasks.first { $0.id == task })
+        return ownerChecks(task, row: self.task(id: task))
     }
 
     /// The same for the task `row` of this reading, with no search of the tasks.
@@ -544,7 +605,7 @@ extension FleetSummary {
         let unknown = (outcomes ?? []).filter { $0.state == "unknown" }
         guard !unknown.isEmpty else { return [] }
         let ids = Set(unknown.map(\.task))
-        let rows = Dictionary(tasks.filter { ids.contains($0.id) }.map { ($0.id, $0) }) { first, _ in first }
+        let rows = Dictionary(ids.compactMap { task(id: $0) }.map { ($0.id, $0) }) { first, _ in first }
         let routed = routesOutcomes
         return unknown.filter { outcome in
             let row = rows[outcome.task]
@@ -689,6 +750,48 @@ public struct NeedAskedQuestion: Decodable, Equatable, Sendable {
     public let agent: String
     public let text: String
     public init(agent: String, text: String) { self.agent = agent; self.text = text }
+}
+
+/// A structured proposal shown above the options on a Needs-you card (owner feature `need_proposal`, API 1.429):
+/// - `kind == "draft"` (`hub_exec == true`): hub-executed Gmail send; editable body, white primary option 0.
+/// - `kind == "change"` (`hub_exec == false`): read-only diff; neutral grey option rows.
+public struct NeedProposal: Decodable, Equatable, Sendable {
+    public struct Change: Decodable, Equatable, Sendable {
+        public let name: String
+        public let old: String
+        public let new: String
+        public init(name: String, old: String, new: String) { self.name = name; self.old = old; self.new = new }
+    }
+
+    public struct Sent: Decodable, Equatable, Sendable {
+        public let state: String
+        public let gmail_id: String?
+        public let thread: String?
+        public let account: String?
+        public let to: [String]?
+        public let edited: Bool?
+        public let text: String?
+        public let error: String?
+    }
+
+    public let kind: String
+    public let hub_exec: Bool?
+    public let account: String?
+    public let to: [String]?
+    public let cc: [String]?
+    public let bcc: [String]?
+    public let reply_to: String?
+    public let subject: String?
+    public let text: String?
+    public let attachments: [String]?
+    public let `where`: String?
+    public let changes: [Change]?
+    public let sent: Sent?
+
+    public var isDraft: Bool { kind == "draft" }
+    public var isChange: Bool { kind == "change" }
+    /// White primary button ONLY for hub-executed sends (the owner's "Yes, build it (white only for hub-executed sends)").
+    public var hubExecSend: Bool { isDraft && hub_exec == true }
 }
 
 /// What the first option of an item for access gives at his press (API 1.235): the agent, the level, and each
@@ -839,6 +942,9 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// item with steps; nil while it is open, for his words at the first question and for an item with none. `chosen`
     /// is the first of them.
     public var steps_chosen: [Int]? = nil
+    /// Owner feature `need_proposal` (API 1.429): draft email (hub-executed) or read-only change diff shown above the
+    /// options; nil when none or from a hub before that version. Not in `signsTheSame`.
+    public var proposal: NeedProposal? = nil
     /// **The options that only Founderizer on a Mac or a PC can press, by their index in `choices`** (the lane "Give on
     /// the iPhone": the owner's "Line to the Mac" of 19 November 2026 to the phone's picture, and his "Yes, add it" of
     /// the same day for the door's card). The hub refuses them from a phone: Give, the first option of an item that

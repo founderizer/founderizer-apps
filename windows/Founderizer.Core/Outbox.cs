@@ -118,6 +118,8 @@ public sealed record PendingRequest
     public long? NeedId { get; init; }
     /// <summary>An option of the item pressed: its 0-based index. `choice` and `answer` are exclusive.</summary>
     public long? Choice { get; init; }
+    /// <summary>Edited draft email body sent alongside Choice == 0 on a hub-executed draft proposal (API 1.429).</summary>
+    public string? ProposalText { get; init; }
     /// <summary>The options ticked on an item whose options combine, in order.</summary>
     public IReadOnlyList<long>? Choices { get; init; }
     /// <summary>On a card with steps (owner API 1.404, owner feature `need_steps`), the index that he pressed at each
@@ -223,7 +225,11 @@ public sealed record PendingRequest
             }
             return Write(fields);
         }
-        if (Choice is { } choice && NeedId is not null) fields["choice"] = choice;
+        if (Choice is { } choice && NeedId is not null)
+        {
+            fields["choice"] = choice;
+            if (choice == 0 && ProposalText is { Length: > 0 }) fields["proposal_text"] = ProposalText;
+        }
         else if (Choices is { } choices && NeedId is not null) fields["choices"] = choices;
         else if (Steps is { } steps && NeedId is not null)
         {

@@ -1042,7 +1042,7 @@ private struct NeedAnswered: View {
     @State private var quiet = false
 
     private var files: [MessageAttachment] {
-        store.state?.messages.last { $0.need_id == need.id }?.attachments ?? []
+        store.answerFiles(of: need)
     }
 
     var body: some View {

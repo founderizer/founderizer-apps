@@ -125,7 +125,7 @@ public sealed partial class HubClient : IDisposable
     /// of <see cref="CardQuestions.Places"/> draws: the name goes in only while every place of the window that draws a
     /// request's options draws them (steps-build-design.md, section 6). A name goes in only with the build that draws
     /// it.</summary>
-    public static readonly IReadOnlyList<string> Draws = [NeedPictures.Feature, CardQuestions.Feature];
+    public static readonly IReadOnlyList<string> Draws = [NeedPictures.Feature, CardQuestions.Feature, NeedProposal.Feature];
 
     /// <summary>GET /ui/mobile, with the generation that the device holds and the ETag of its last body. Null when the
     /// hub answers 304: the fleet did not change and the device keeps what it has. A hub without the route answers 404,

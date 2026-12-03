@@ -108,7 +108,7 @@ extension FleetStore {
     /// The task of the card's task level, for its thread's reading (`taskFiles` and its kin).
     var currentTask: FleetTask? {
         guard let id = detail?.shown.task else { return nil }
-        return state?.tasks.first { $0.id == id }
+        return state?.task(id: id)
     }
     var canRetry: Bool { pending.map { canRetry($0) } ?? false }
     var connectionLabel: String {

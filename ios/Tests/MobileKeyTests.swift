@@ -56,7 +56,7 @@ struct MobileKeyTests {
     func theReadSaysWhatThisBuildDraws() {
         for etag in [nil, "\"abc\""] {
             let keyed = MobileClient.snapshotRequest(hub: hub, key: "a-key", database: "gen-1", etag: etag)
-            #expect(keyed.value(forHTTPHeaderField: "X-Fleet-Draws") == "need_pictures")
+            #expect(keyed.value(forHTTPHeaderField: "X-Fleet-Draws") == "need_pictures,need_proposal")
             for key in [nil, ""] as [String?] {
                 let unkeyed = MobileClient.snapshotRequest(hub: hub, key: key, database: "gen-1", etag: etag)
                 #expect(unkeyed.value(forHTTPHeaderField: "X-Fleet-Draws") == nil)

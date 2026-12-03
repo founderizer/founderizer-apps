@@ -275,10 +275,14 @@ public struct Job: Identifiable, Sendable {
             && standing.open.allSatisfy { $0.parkedOnly && !held.contains($0.id) && !limited.contains($0.id) }
     }
 
+    /// The id of the job that the task `task` begins (`Key.task`), and that task back from such an id, else nil.
+    static func idBegun(by task: Int) -> String { "task \(task)" }
+    static func task(of id: String) -> Int? { id.hasPrefix("task ") ? Int(id.dropFirst(5)) : nil }
+
     /// **One ended task as a job of its own**, for a column of tasks alone (`EndedTasks.init(_:calendar:)`).
     init(ended task: FleetTask) {
         key = .task(task.id)
-        id = "task \(task.id)"
+        id = Self.idBegun(by: task.id)
         title = task.title
         agent = task.owner
         asked = false
@@ -440,7 +444,7 @@ extension HubState {
                 id = "case \(caseID)"
                 if let head = responsibilities?.byID[caseID] { title = head.title }
             case .task(let first):
-                id = "task \(first)"
+                id = Job.idBegun(by: first)
                 // The task that begins it, also when this reading's tasks of it are only later ones.
                 let begins = byID[first] ?? oldest
                 title = Job.words(begins.job_name) ?? begins.title

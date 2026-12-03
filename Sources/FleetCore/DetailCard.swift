@@ -26,6 +26,13 @@ public enum DetailPlace: Hashable, Sendable {
 
     /// The task of the task level, or nil for a job level.
     public var task: Int? { if case .task(let id) = self { id } else { nil } }
+    /// A job level: of a card of the board, or of a thing of an agent's work.
+    var isJobLevel: Bool {
+        switch self {
+        case .job, .work: true
+        case .task, .ask: false
+        }
+    }
     /// The ask of an ask's card (the request id of its first message), or nil for any other level.
     public var ask: String? { if case .ask(let id) = self { id } else { nil } }
 }
@@ -67,10 +74,11 @@ public struct DetailCard: Identifiable, Equatable, Sendable {
     /// more closes the card, and so does a reading of another hub or of another generation of it, whose tasks are
     /// other tasks under the same numbers, and a moment with no reading: a card that only Esc ends would show nothing.
     /// A job under a task that the hub lists no more goes, with its back link. `before`: the reading that this one
-    /// takes the place of, or nil for the first one.
-    public func kept(in state: HubState?, before: HubState?) -> (card: DetailCard, levels: DetailLevels)? {
+    /// takes the place of, or nil for the first one. `board`: the board's reading of `state` (`HubState.levels`).
+    public func kept(in state: HubState?, board: @autoclosure () -> HubState? = nil,
+                     before: HubState?) -> (card: DetailCard, levels: DetailLevels)? {
         guard let state, before.map({ $0.db == state.db }) ?? true else { return nil }
-        let levels = state.levels(of: self)
+        let levels = state.levels(of: self, board: board())
         guard levels.listed else { return nil }
         guard under != nil, levels.under == nil, levels.underAsk == nil else { return (self, levels) }
         return (DetailCard(shown), DetailLevels(shown: levels.shown, under: nil, listed: true))
@@ -160,22 +168,39 @@ extension HubState {
     /// that board has it no more: a job that a task of it moved to a case is the case's card now.
     public func job(_ id: String, board: String?) -> Job? { jobs(of: board).first { $0.id == id } }
 
-    /// Whether this reading lists what a place shows.
-    public func has(_ place: DetailPlace) -> Bool { levels(of: DetailCard(place)).listed }
+    /// Whether this reading lists what a place shows. `board`: as `levels(of:board:)`.
+    public func has(_ place: DetailPlace, board: @autoclosure () -> HubState? = nil) -> Bool {
+        levels(of: DetailCard(place), board: board()).listed
+    }
 
     /// **The job levels of a card, as this reading has them** (`DetailLevels`): each board that a level of it names is
     /// worked out once. They are read again at each reading, never kept from the press that opened the card.
-    public func levels(of card: DetailCard) -> DetailLevels {
+    ///
+    /// **`board`: the board's reading of this reading** (`ClientStateDB.boardReading`, with the tasks that opened a case,
+    /// `caseOpeners`; R24b), read only for a job or a work level: every task of a job or a thing of more than one task,
+    /// never the whole history, which a card read at each update of the hub. The tasks that it leaves out are routine
+    /// results that no task names: each one a job and a thing of its own, which its reading alone gives (`alone`). nil:
+    /// this reading itself, with every task.
+    public func levels(of card: DetailCard, board: @autoclosure () -> HubState? = nil) -> DetailLevels {
         var boards: [String?: [Job]] = [:]
+        let reading = card.shown.isJobLevel || card.under?.isJobLevel == true ? board() ?? self : self
+        /// This reading with the task `id` alone, when the board's reading leaves it out.
+        func leftOut(_ id: Int?) -> HubState? {
+            guard let id, reading.task(id: id) == nil else { return nil }
+            return alone(id)
+        }
         func level(_ place: DetailPlace) -> JobLevel? {
             switch place {
             case .task, .ask: return nil
             case .job(let id, let board):
-                let jobs = boards[board] ?? jobs(of: board)
+                let jobs = boards[board] ?? reading.jobs(of: board)
                 boards[board] = jobs
-                return jobs.first { $0.id == id }.map(jobLevel)
+                let job = jobs.first { $0.id == id } ?? leftOut(Job.task(of: id))?.jobs(of: board).first { $0.id == id }
+                return job.map(jobLevel)
             case .work(let agent, let key):
-                guard let item = workItem(key) else { return nil }
+                var source = reading
+                if case .task(let id) = key, let single = leftOut(id) { source = single }
+                guard let item = source.workItem(key) else { return nil }
                 let open = item.isOver ? [] : item.tasks.filter { !$0.isTerminal }
                 let waits = ownerWaits(of: open).sorted { $0.key < $1.key }.map(\.value)
                 // the sessions that opened a case of it, which its page lists (`workItem`), and which are not its own
@@ -183,7 +208,7 @@ extension HubState {
                 if case .dutyCase(let id) = item.id {
                     openers = Set((responsibilities?.cases[id] ?? []).compactMap(\.opened_in)).subtracting(item.tasks.map(\.id))
                 }
-                let replaced = JobStanding(item.tasks, columns: taskColumns, waits: ownerWaits(of: item.tasks)).replaced
+                let replaced = JobStanding(item.tasks, columns: source.taskColumns, waits: ownerWaits(of: item.tasks)).replaced
                 return JobLevel(title: item.title, agent: agent, request: request(of: waits),
                                 lines: item.lines, taskIDs: Set((item.tasks + item.shown).map(\.id)).subtracting(openers),
                                 replaced: replaced, open: open, result: item.result, recorded: item.recorded,
@@ -191,12 +216,29 @@ extension HubState {
             }
         }
         let shown = level(card.shown)
-        var listed = card.shown.task.map { id in tasks.contains { $0.id == id } } ?? (shown != nil)
+        var listed = card.shown.task.map { task(id: $0) != nil } ?? (shown != nil)
         // An ask's card shows while his list has the ask (`owner_asks`).
         if case .ask(let id) = card.shown { listed = askName(id) != nil }
         var levels = DetailLevels(shown: shown, under: card.under.flatMap(level), listed: listed)
         if case .ask(let id)? = card.under { levels.underAsk = askName(id) }
         return levels
+    }
+
+    /// **This reading with the task `id` alone**, or nil when it has no such task: the job and the thing of a task that
+    /// the board's reading leaves out, a routine result that no task names (`ClientStateDB.boardReading`), are that task
+    /// alone, so they read the same from it (R24b).
+    func alone(_ id: Int) -> HubState? {
+        guard let task = task(id: id) else { return nil }
+        var alone = self
+        alone.tasks = [task]
+        alone.messages = []
+        return alone
+    }
+
+    /// The tasks that opened a case of a duty, which its job level lists (`workItem`): the board's reading for a card's
+    /// levels holds them by their number (`levels(of:board:)`).
+    public var caseOpeners: Set<Int> {
+        Set((responsibilities?.cases.values.joined()).map { $0.compactMap(\.opened_in) } ?? [])
     }
 
     /// The name of the ask of his list whose first message is `id`, or nil when the list does not have it.

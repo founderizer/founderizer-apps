@@ -153,9 +153,9 @@ struct ManagerView: View {
     private var formsAnsweredHere: Int {
         let forms = Set(mine.filter(\.asksForSecret).map(\.id))
         guard !forms.isEmpty else { return 0 }
-        return (store.state?.messages ?? []).reduce(0) { count, message in
-            count + (message.kind == "answer" && message.client == store.installation
-                     && message.need_id.map(forms.contains) == true ? 1 : 0)
+        // the answers of those requests alone, never every message of the history (R24b)
+        return forms.reduce(0) { count, form in
+            count + (store.state?.answers(to: form) ?? []).filter { $0.kind == "answer" && $0.client == store.installation }.count
         }
     }
     /// **The chat as it draws: the hub's entries, and his words on their way at their end** (fix round 3, item 11), a
@@ -725,7 +725,7 @@ extension FleetStore {
         }
         guard mine != nil || kept != nil else { return nil }
         return WordsOnTheirWay.message(to: agent, pending: mine, kept: kept, receipt: lastReceipt(in: lane), hub: hub,
-                                       database: state?.db, messages: state?.messages ?? [])
+                                       reading: state)
     }
 
     /// **What an agent's chat waits for, or nil**: one rule for the chat's own line and for the agent's row of the
@@ -887,8 +887,8 @@ struct TaskView<After: View>: View {
     @State private var readFailedSince: ContinuousClock.Instant?
     /// The rows whose words can be selected: the row under the pointer and the row whose words he pressed last.
     @State private var selection = ChatSelection()
-    private var notes: [ProgressNote] { state.notes.filter { $0.task == task.id } }
-    private var permissions: [FleetPermission] { state.permissions.filter { $0.task == task.id } }
+    private var notes: [ProgressNote] { state.notes(ofTask: task.id) }
+    private var permissions: [FleetPermission] { state.permissions(ofTask: task.id) }
     private var threadEvents: Bool { state.ui_features?.contains("thread_events") == true }
     /// **The room under the thread's last row**: the chat's (`ManagerView.endRoom`) as the thread's last block, which the
     /// thread scrolls to, and the gap between two blocks over it, so the last words stand as far over the guidance box

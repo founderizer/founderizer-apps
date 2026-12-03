@@ -56,7 +56,7 @@ extension OwnerNeed {
     /// own, because the stores of other checks fill the app's book while the checks run side by side (App shell, 29
     /// November 2026: "Fleet Manager has your answer" came out as "Manager has your answer" by timing).
     public func answeredMark(in state: (any FleetSummary)?, names: AgentNames) -> AnsweredMark {
-        answeredMark(in: state, names: names) { id in state?.tasks.first { $0.id == id } }
+        answeredMark(in: state, names: names) { id in state?.task(id: id) }
     }
 
     /// The same, with its task found by `found` in place of a search of every task of the reading (the Mac's index of
