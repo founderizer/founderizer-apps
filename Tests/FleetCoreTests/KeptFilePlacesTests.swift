@@ -258,7 +258,7 @@ struct KeptFilePlacesTests {
 
     /// **The Mac app reads its kept files through the reader too**: the readings that it kept for a window's first
     /// frame (read on the main thread at the app's start) and the staged files of a message (read in `upload`, and
-    /// when making the small picture). The app's target has no tests, so its source is read, as
+    /// when making the small picture). The app's target has no tests, so its source is read (the store's files), as
     /// `InstallStartTests` reads it, with each run of spaces and line ends as one space, so a line that is wrapped
     /// anew is the same line. The system's own reader stays for the file that the owner picks himself.
     @Test func theMacAppReadsItsKeptFilesThroughTheReader() throws {
@@ -267,7 +267,11 @@ struct KeptFilePlacesTests {
             try String(contentsOf: app.appendingPathComponent("Sources/Founderizer/" + file), encoding: .utf8)
                 .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         }
-        let store = try source("FleetStore.swift"), views = try source("AttachmentViews.swift")
+        // The store is `FleetStore.swift` and its extensions, `FleetStore+<part>.swift` (R25), read as one text.
+        let parts = try FileManager.default.contentsOfDirectory(atPath: app.appendingPathComponent("Sources/Founderizer").path)
+            .filter { $0 == "FleetStore.swift" || ($0.hasPrefix("FleetStore+") && $0.hasSuffix(".swift")) }.sorted()
+        #expect(parts.count > 1, "the store's files: \(parts)")
+        let store = try parts.map(source).joined(separator: " "), views = try source("AttachmentViews.swift")
         // No read of the system's own of one of these files.
         for own in ["contentsOf: lastReadingFile", "contentsOf: keptFile(", "contentsOf: stagedURL(", "contentsOf: store.stagedURL("] {
             #expect(!store.contains(own) && !views.contains(own), "\(own)")

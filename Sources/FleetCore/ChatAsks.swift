@@ -41,7 +41,7 @@ public struct ChatAskRow: Identifiable, Sendable, Equatable {
     /// `agent`: the agent of the chat. `state`: the reading that `ask` came from, for the holds and the usage limits
     /// that a task's mark reads. `subtaskWaits`: that reading's `HubState.subtaskWaits` when the caller has it already
     /// (the Mac's store works it out once for each reading), which walks every task of the fleet; nil works it out here.
-    public init(_ ask: Ask, agent: String, state: HubState?, subtaskWaits: [Int: [String]]? = nil) {
+    public init(_ ask: Ask, agent: String, state: (any FleetSummary)?, subtaskWaits: [Int: [String]]? = nil) {
         id = ask.id
         title = ask.title
         if let wait = ask.wait {

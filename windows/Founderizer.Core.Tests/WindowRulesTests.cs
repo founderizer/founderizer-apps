@@ -48,12 +48,12 @@ public sealed class WindowRulesTests
     /// <summary>**The badge under the request at hand reads the request's own height** (the Mac's NeedsBoard.answerBadge:
     /// 20 under its end). The bug that this catches (lane run 1 of U5a): the request at hand and "Nothing needs you"
     /// stretch to the height of their column, which a scroll gives to what stretches in it, so the badge stands at the
-    /// column's foot, far from where he answered.</summary>
+    /// column's foot, far from where he answered. Its margin under it is 56, the Mac's NeedsBoard padding (6d14a904e9).</summary>
     [TestMethod]
     public void TheBadgeUnderTheRequestAtHandReadsItsOwnHeight()
     {
         var page = Source("Pages/NeedsPage.cs");
-        Assert.Contains("step = new RequestStepView(this) { Margin = new Thickness(0, 66, 0, 24), VerticalAlignment = VerticalAlignment.Top };", page);
+        Assert.Contains("step = new RequestStepView(this) { Margin = new Thickness(0, 66, 0, 56), VerticalAlignment = VerticalAlignment.Top };", page);
         Assert.Contains("HorizontalAlignment = HorizontalAlignment.Center,\n        VerticalAlignment = VerticalAlignment.Top,\n    };", page);
         Assert.Contains("double end = step.Visibility == Visibility.Visible ? top + step.ActualHeight + gap", Method(page, "private void PlaceBadge("));
     }

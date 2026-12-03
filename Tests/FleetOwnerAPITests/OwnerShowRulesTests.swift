@@ -917,6 +917,18 @@ struct OwnerShowRulesTests {
 
     static func source(_ path: String) throws -> String { try OwnerAppPlaceTests.source(path) }
 
+    /// **The Mac's store, as one text**: `FleetStore.swift` and its extensions `FleetStore+<part>.swift` (R25), in the
+    /// order of their names, so a rule of the store is found in whichever of its files holds it.
+    static func storeSource() throws -> String {
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/Founderizer")
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0 == "FleetStore.swift" || ($0.hasPrefix("FleetStore+") && $0.hasSuffix(".swift")) }.sorted()
+        #expect(names.count > 1, "the store's files: \(names)")
+        return try names.map { try String(contentsOf: folder.appendingPathComponent($0), encoding: .utf8) }
+            .joined(separator: "\n")
+    }
+
     /// The body of the function that starts with `head`, to the first line that closes it at its own indent.
     static func body(of head: String, in text: String) throws -> String {
         let start = try #require(text.range(of: head))
@@ -1041,7 +1053,7 @@ struct OwnerShowRulesTests {
     /// the handling of the owner's click or key goes to the rule as the watch told it, and a new name of an agent is
     /// told before the page moves.
     @Test func theStoreKeepsWhatAShowLeavesOpen() throws {
-        let store = try Self.source("Sources/Founderizer/FleetStore.swift")
+        let store = try Self.storeSource()
         let show = try Self.body(of: "func show(_ page: Destination) {", in: store)
         let tells = try #require(show.range(of: "shown.shows(page.agentTab == .chat ? page.agentName : nil)"))
         let changes = try #require(show.range(of: "destination = page"))
@@ -1049,7 +1061,7 @@ struct OwnerShowRulesTests {
         #expect(store.contains("if shown.chat != nil { shown.went(to: destination.agentTab == .chat ? destination.agentName : nil) }"))
         // **A chat under the detail card does not show**: it is marked read only with no card over it, and an act of
         // the owner's in the card marks it not read; it is read once the card closes.
-        let marks = try Self.body(of: "private func markRepliesSeen() {", in: store)
+        let marks = try Self.body(of: "func markRepliesSeen() {", in: store)
         #expect(marks.contains("if detail == nil, case .agent(let name) = destination, name != keptUnread, shown.countsAsRead(name) {"))
         let handled = try Self.body(of: "func ownerHandled(_ act: ShownPage.Act) {", in: store)
         #expect(handled.contains("let chat = detail == nil && destination.agentTab == .chat ? destination.agentName : nil"))

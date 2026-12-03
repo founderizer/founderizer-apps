@@ -6,7 +6,7 @@ extension FleetTask {
     /// limit (`HubState.limit(of:)`); nil for every other task, which says its own wait. The rule of the row of an ask in a chat
     /// (`ChatAskRow`) and of the task's own panel (`TaskPanel`), which say "Resumes at 02:30"; the Tasks board's words
     /// (`ActivityBoard.why`) keep the same rule on their own list of the holds that are not released.
-    public func parkedUntil(in state: HubState?) -> Double? {
+    public func parkedUntil(in state: (any FleetSummary)?) -> Double? {
         guard parkedOnly, let until = parked_until,
               state?.holds?.contains(where: { $0.task == id && $0.state != "released" }) != true,
               state?.limit(of: self) == nil else { return nil }
@@ -82,19 +82,18 @@ public enum TaskLimit {
     }
 }
 
-extension HubState {
+extension FleetSummary {
     /// **The usage limit that holds `task` now**, or nil (`TaskLimit`): the reading of every task's "Usage limit", its
     /// mark, its column on the board and the limit line of its thread.
     public func limit(of task: FleetTask) -> RuntimeLimit? {
-        TaskLimit.holding(task: task.limit, agent: agents.first { $0.name == task.owner }?.limit,
-                          served: TaskLimit.served(ui_features))
+        TaskLimit.holding(task: task.limit, agent: agentLimit(task.owner), served: TaskLimit.served(ui_features))
     }
 
     /// **The tasks that a usage limit holds now**, by id: `limit(of:)` for each task of this reading, with one look at
     /// the features and the agents, for a list that reads many tasks (the board, the jobs).
     public var limitedTasks: Set<Int> {
         let served = TaskLimit.served(ui_features)
-        let agents = Dictionary(self.agents.compactMap { agent in agent.limit.map { (agent.name, $0) } }) { first, _ in first }
+        let agents = agentLimits
         return Set(tasks.lazy.filter { TaskLimit.holding(task: $0.limit, agent: agents[$0.owner], served: served) != nil }.map(\.id))
     }
 }

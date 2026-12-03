@@ -745,14 +745,15 @@ private struct NeedStep: View {
     /// What it needs from him. A secret request's is the hub's one sentence about its form, which is right below it, and
     /// an item that carries its grant has none: Give is its step (`OwnerNeed.give`).
     private var todo: String { need.asksForSecret || need.give != nil ? "" : need.todo }
+    private var hasDetailsBehind: Bool { need.details != nil || !need.askedQuestions.isEmpty }
     /// A reason of one or two sentences, shown whole (`NeedTalk.why`); a longer one, of a request for a key or of an
     /// item from before the rule, shows its first three lines until Show all.
-    private var short: Bool { need.details != nil || need.why.count <= NeedTalk.why }
+    private var short: Bool { hasDetailsBehind || need.why.count <= NeedTalk.why }
     /// **His task stands on the step, under the reason** (the owner, 15 November 2026: "the task itself need to be
     /// very clear"; `OwnerNeed.taskInFront`): it stood behind Details, under "What it needs from you". An item with a
     /// door call keeps its words there, and so does a conversation's item.
     private var task: String { need.taskInFront ? todo : "" }
-    private var hasMore: Bool { need.details != nil || !short || (!todo.isEmpty && task.isEmpty) }
+    private var hasMore: Bool { hasDetailsBehind || !short || (!todo.isEmpty && task.isEmpty) }
     /// One paragraph, or nothing: a text that can stand in the middle, as a step's line does.
     private static func oneParagraph(_ text: String) -> Bool {
         let blocks = MessageBlock.parse(text)
@@ -804,7 +805,7 @@ private struct NeedStep: View {
                 CardPageButton(store: store, need: need, names: names, task: task, top: 12, centred: centred)
             }
             if first, hasMore { moreLink.padding(.top, 10) }
-            if first, expanded, need.details != nil || (!todo.isEmpty && task.isEmpty) { more(names: names).padding(.top, 14) }
+            if first, expanded, hasDetailsBehind || (!todo.isEmpty && task.isEmpty) { more(names: names).padding(.top, 14) }
             answers(names: names, first: first).padding(.top, 24)
         }
         .frame(maxWidth: SetupMetrics.cardsWidth)
@@ -931,6 +932,9 @@ private struct NeedStep: View {
             if !todo.isEmpty, task.isEmpty {
                 Text("What it needs from you").font(FormMetrics.detailTitle).foregroundStyle(FleetStyle.muted)
                 MessageText(text: todo, names: names, values: true).foregroundStyle(FleetStyle.text)
+            }
+            if !need.askedQuestions.isEmpty {
+                NeedQuestionFolds(needID: need.id, questions: need.askedQuestions, card: false, names: names)
             }
         }
         .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)

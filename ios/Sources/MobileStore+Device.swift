@@ -1,0 +1,248 @@
+import CoreGraphics
+import FleetCore
+import Foundation
+import Observation
+import UIKit
+import UserNotifications
+
+// This device: its hub address, its key, its enrolment and the Mac's code.
+extension MobileStore {
+    /// **This phone has no hub yet** (the owner's yes of 11 November 2026 to its picture): no address was ever set, and
+    /// the sample is not open. It reads nothing and says nothing about a hub, and Chats says how to add one.
+    var hasNoHub: Bool { !sample && hub == Self.noHub }
+    /// **This phone is in no fleet**: it has no hub, or only the sample open, which a phone with no hub opens and which
+    /// saves no address (`connect` saves the first one).
+    var inNoFleet: Bool { hasNoHub || (sample && Self.savedHub() == Self.noHub) }
+    /// **Gives the share extension the hub, this installation's label and the agents** as this app reads them now:
+    /// at the launch, after each read that brought a new body, and when the owner chose another hub. A roster that did
+    /// not change is not written again, and the app that hosts the unit tests writes none. **The sample fleet gives it
+    /// nothing**: a share never goes to an agent of the sample.
+    func shareRoster() {
+        guard !Self.hostsTests, !sample else { return }
+        let roster = SharedRoster(hub: hub, installation: installation, snapshot: snapshot, features: features)
+        guard roster != sharedRoster else { return }
+        if SharedPlace.keep(roster) { sharedRoster = roster }
+    }
+
+    /// The client label of this installation, made once and kept. A press on a notification sends it too, from a
+    /// launch that may have no store (`PushNotifications.swift`), so it is made here and not inside the store.
+    nonisolated static func installationLabel() -> String {
+        let installationID = UserDefaults.standard.string(forKey: "installationID") ?? UUID().uuidString.lowercased()
+        UserDefaults.standard.set(installationID, forKey: "installationID")
+        return "founderizer-ios/1/\(installationID)"
+    }
+
+    /// The hub that the owner chose, or the default one. A press on a notification answers there too.
+    nonisolated static func savedHub() -> URL {
+        let address = UserDefaults.standard.string(forKey: "hubAddress") ?? HubClient.defaultAddress
+        return (try? MobileClient.address(address)) ?? (try! MobileClient.address(HubClient.defaultAddress))
+    }
+
+    // MARK: This phone's key
+
+    /// Takes the key out of the keychain, behind the owner's presence, for as long as the app is in front. A phone
+    /// with no key sends no token, which is what the owner's own Mac address needs.
+    /// The read itself is the authority: a question that only asks whether an item is there answers differently on
+    /// different iOS versions, and a phone that holds a key must never conclude from one that it holds none.
+    func unlock() async {
+        guard key == nil, !unlocking else { return }
+        unlocking = true
+        defer { unlocking = false }
+        let keptBefore = enrolmentsKept, takenBefore = enrolmentsTaken
+        do {
+            let read = try await deviceKey.key(reason: String(l10n: "Founderizer uses this phone's own key to reach the hub."))
+            // **A key that an enrolment kept while Face ID waited stays** (the second reader's round 4, item 3, and
+            // round 5, N3): the late read of the old key set it back, and wrote the old key into the copy for a press,
+            // so the phone read the hub with a key that the hub no longer takes; also after the leave of the front had
+            // taken the new one out of memory again. Only a code whose keys the phone kept counts (round 6): after one
+            // that it could not keep, the read's key goes on, and the hub's refusal of it asks for a new code.
+            guard key == nil, enrolmentsKept == keptBefore else { return }
+            key = read
+            keyState = read == nil ? .none : .ready
+            // the lanes that a lock held in line go now (`drainAllReadyLanes`)
+            drainAllReadyLanes()
+            // A phone that enrolled before the pings has no copy for a press on a notification yet. Not after a code
+            // that the hub took while Face ID waited (the second reader's round 7): the read's key is then one that
+            // the hub refuses, and a copy of it was all that the keychain held.
+            if let read, enrolmentsTaken == takenBefore { try? deviceKey.keepForPress(read) }
+        } catch {
+            guard key == nil, enrolmentsKept == keptBefore else { return }
+            keyState = .failed(error.localizedDescription)
+        }
+    }
+
+    /// The keychain's own words for a key that did not open, as a value for VoiceOver, or nil.
+    var keyDetail: String? {
+        if case .failed(let reason) = keyState { return reason }
+        return nil
+    }
+
+    /// A read of the hub can answer now: none failed, and nothing that only the owner can give (his key in hand, a new
+    /// code) stands before it. A page shows its loading line only then: during an outage nothing is on its way, and
+    /// the line over the page says why.
+    var readCanCome: Bool { readError == nil && !keyIsHeldBack && authProblem == nil }
+
+    /// This phone holds a key that is not in hand, so a read now would go without it and the hub would refuse it.
+    /// Reading anyway would blame the hub for something only the owner's presence can give.
+    var keyIsHeldBack: Bool {
+        // A phone with no hub, or in the sample fleet, has no hub to reach with a key (a key outlives a reinstall).
+        guard !hasNoHub, !sample else { return false }
+        return switch keyState {
+        case .locked, .failed: true
+        case .none, .ready: false
+        }
+    }
+
+    /// What the owner must know about the key, or nil while it is in hand or not wanted.
+    var keyWords: String? {
+        guard !hasNoHub, !sample else { return nil }
+        return switch keyState {
+        case .none, .ready: nil
+        case .locked: String(l10n: "This phone's key is locked. Unlock it in Settings to read the hub.")
+        // The keychain's own words go to VoiceOver (`keyDetail`), not on the screen.
+        case .failed: String(l10n: "This phone's key did not open. Unlock it in Settings to read the hub.")
+        }
+    }
+
+    /// The hub refused this phone, so the owner must enroll it again. The Settings page offers the step.
+    var needsEnrollment: Bool {
+        ["device_not_enrolled", "device_key_required", "device_key_mismatch"].contains(authProblem ?? "")
+    }
+
+    /// Takes the one-time code that the owner read in the Mac app and keeps the key that the hub gives for it. The
+    /// hub gives that key once: if this phone cannot keep it, the code is spent and the owner makes a new one.
+    /// Gives nil when the phone is enrolled, else what went wrong in the owner's words. With `read` false, the hub is
+    /// not read after it: the Mac's code link reads when its join has ended (`openLink`).
+    func enroll(code: String, bind: String? = nil, read: Bool = true) async -> String? {
+        // **One enrolment at a time** (the second reader's round 4, items 6 and 7): a second scan while the first
+        // waits, or a scan and a typed code at once, ran side by side, and the last answer's keys moved in, not the
+        // keys of the hub's last yes. Now each waits for the one before it, and one that waited behind a code that the
+        // hub took does not go: the phone is in its fleet, and its refusal would say "This code did not work" on a
+        // phone that just joined. **It gives back the result of that one** (the second reader's round 5, N1), also
+        // when the phone could not keep its keys: the second code was the same, and the hub had used it.
+        // **The hub is the one of the call** (the validator's round 4): one that waited read the phone's hub at its
+        // turn, so a code went to another hub when the phone had moved meanwhile.
+        let before = enrolment, takenBefore = enrolmentsTaken, requested = hub
+        let mine = Task { [weak self] () -> String? in
+            _ = await before?.value
+            guard let self else { return nil }
+            if self.enrolmentsTaken != takenBefore { return self.takenResult }
+            return await self.enrollAlone(code: code, bind: bind, read: read, at: requested)
+        }
+        enrolment = mine
+        return await mine.value
+    }
+
+    func enrollAlone(code: String, bind: String?, read: Bool, at requested: URL) async -> String? {
+        enrollDetail = nil
+        // **A phone with no hub sends no code** (F7, piece A4): the only address that it had was the built-in one, which
+        // names no hub, and after the request's 10 seconds it said "Your hub did not answer. Check that its server is
+        // on." about a server that was on. Only the Mac's picture gives this phone its fleet (`openLink`).
+        guard !hasNoHub else {
+            return String(l10n: "This phone has no fleet yet. Point its camera at the picture on your Mac.")
+        }
+        guard MobileClient.normalizedCode(code) != nil else {
+            return String(l10n: "A code is eight characters, as the Mac app shows it (XXXX-XXXX).")
+        }
+        // The phone went to another hub while this enrolment waited: its code goes nowhere.
+        guard requested == hub else { return String(l10n: "The hub did not take the code.") }
+        do {
+            // owner feature door_calls: the QR's one-time value binds a new signing key of this phone, which the Mac
+            // then certifies. A typed code carries none: the hub then drops the phone's signing key, and so does the
+            // phone (below), so its yes to a door call goes unsigned, which the hub refuses. Before, the phone kept
+            // its old key and signed with it, and the hub refused that key.
+            // **The new keys stay in this call until the hub has taken the code** (the read of F9 piece 3, finding 2,
+            // and the validator's finding 1 of its fix): they went into this phone's own items before the hub
+            // answered, so any link with a wrong code took away the key that signs the owner's yes to a door call and
+            // the recovery copy that the hub's record still named; then into one pending item, which a second
+            // enrolment while the first waited took over. Now a refusal or an error changes nothing of the phone's.
+            let signing = bind.flatMap { bind -> (key: NewDeviceKey, binding: String)? in
+                guard let key = try? signingKey.new(),
+                      let binding = DeviceBinding.binding(bind: bind, key: key.publicKey) else { return nil }
+                return (key, binding)
+            }
+            // owner feature recovery_copy (UI-API 1.95): a second key of this phone's, bound to the same value, that
+            // the Mac seals the recovery code to.
+            let recovery = signing == nil ? nil : bind.flatMap { bind -> (key: NewDeviceKey, binding: String)? in
+                guard let key = try? recoveryKey.new(),
+                      let binding = DeviceBinding.binding(bind: bind, key: key.publicKey) else { return nil }
+                return (key, binding)
+            }
+            let enrollment = try await client.enroll(
+                at: requested, code: code, signing: signing.map { (key: $0.key.publicKey, binding: $0.binding) },
+                recovery: recovery.map { (key: $0.key.publicKey, binding: $0.binding) })
+            // The phone went to another hub while this one answered: nothing of that hub's moves in.
+            guard requested == hub else { return String(l10n: "This phone could not keep its key. Make a new code.") }
+            // The hub took the code: one that waits behind this enrolment does not go, and gives this one's result.
+            enrolmentsTaken += 1
+            takenResult = String(l10n: "This phone could not keep its key. Make a new code.")
+            // The hub took the code. The phone keeps what the hub keeps now (the second reader's round 4, items 1 and
+            // 2): the keys that went with it, no key where none went, and no recovery copy, whose record the hub drops
+            // at each enrolment. They and the hub's key move in all together or not at all, and a failure says so
+            // (the validator's finding 2): a key that could not move in went with no word, and the phone signed its
+            // yes to a door call with a key that the hub no longer named.
+            do {
+                let undo = try EnrolmentKeys.moveIn(signing: (holder: signingKey, bytes: signing?.key.bytes),
+                                                    recovery: (holder: recoveryKey, bytes: recovery?.key.bytes))
+                do { try deviceKey.save(enrollment.key) }
+                catch is DeviceKey.KeyStays {
+                    // The hub's key stays (item 5), so the keys that go with it stay too.
+                } catch {
+                    undo()
+                    throw error
+                }
+            } catch {
+                enrollDetail = error.localizedDescription
+                return takenResult
+            }
+            recoveryCopy.remove()
+            recoveryTaken = false
+            takenResult = nil
+            enrolmentsKept += 1
+            key = enrollment.key
+            keyState = .ready
+            authProblem = nil
+            readError = nil
+            // the lanes that a locked or failed key held in line go now, as at an unlock (`drainAllReadyLanes`)
+            drainAllReadyLanes()
+            if read { await refresh() }
+            return nil
+        } catch let error as MobileError {
+            return MobileError.enrollWords(error)
+        } catch {
+            enrollDetail = error.localizedDescription
+            return String(l10n: "The hub did not take the code.")
+        }
+    }
+
+    func showEnrollment(_ code: String, problem: String, otherHub: Bool = false) {
+        linkedCode = (code, problem, otherHub)
+        tab = .chats
+        chatRoute = [.settings, .enroll]
+    }
+
+    /// Add this phone takes the code that a link brought, once.
+    func takeLinkedCode() -> (code: String, problem: String, otherHub: Bool)? {
+        defer { linkedCode = nil }
+        return linkedCode
+    }
+
+    /// Takes this phone's key off the phone. The hub keeps its own record until the owner removes the device in the
+    /// Mac app, so enrolling again needs a new code.
+    /// Gives nil when the key is gone, else the plain words and the keychain's own words for VoiceOver.
+    func forgetKey() -> (words: String, detail: String)? {
+        do {
+            try deviceKey.remove()
+            // **The recovery key and the copy stay** (the second reader's round 6): they are the phone's only copy of
+            // the vault's recovery code, which the hub's record still names, and A1's drop of a kept key runs before
+            // the hub answers, so a link that then failed lost it. The next code that the hub takes replaces or removes
+            // them, as the hub replaces or drops its records (`EnrolmentKeys.moveIn`).
+            try? signingKey.remove()
+            key = nil
+            keyState = .none
+            device = nil
+            Self.setIconCount(0)
+            return nil
+        } catch { return (String(l10n: "Cannot take the key off this phone."), error.localizedDescription) }
+    }
+}

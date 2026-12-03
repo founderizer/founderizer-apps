@@ -37,7 +37,8 @@ public enum AnsweredMark: Sendable, Equatable {
 }
 
 extension OwnerNeed {
-    /// **The mark of this card once he answered it with an option** (`AnsweredMark`), from the reading that holds it:
+    /// **The mark of this card once he answered it with an option** (`AnsweredMark`), from the reading that holds it,
+    /// the Mac's or the iPhone's (`FleetSummary`):
     /// - a team card says where its plan stands: the hub makes it ("The hub makes the change"), made ("Changed"), or
     ///   not made (the hub's own sentences);
     /// - Give that he pressed is made with his answer ("Given");
@@ -54,13 +55,14 @@ extension OwnerNeed {
     /// (`AgentNames.shared`). It has no default, so a call that forgets it does not build: a check gives a book of its
     /// own, because the stores of other checks fill the app's book while the checks run side by side (App shell, 29
     /// November 2026: "Fleet Manager has your answer" came out as "Manager has your answer" by timing).
-    public func answeredMark(in state: HubState?, names: AgentNames) -> AnsweredMark {
+    public func answeredMark(in state: (any FleetSummary)?, names: AgentNames) -> AnsweredMark {
         answeredMark(in: state, names: names) { id in state?.tasks.first { $0.id == id } }
     }
 
     /// The same, with its task found by `found` in place of a search of every task of the reading (the Mac's index of
     /// a reading's tasks, `FleetStore.answered(_:)`).
-    public func answeredMark(in state: HubState?, names: AgentNames, found taskOf: (Int) -> FleetTask?) -> AnsweredMark {
+    public func answeredMark(in state: (any FleetSummary)?, names: AgentNames,
+                             found taskOf: (Int) -> FleetTask?) -> AnsweredMark {
         let received = AnsweredMark.done(words: String(l10n: "\(names.label(by)) has your answer"))
         guard let state, state.ui_features?.contains(AnsweredMark.feature) == true else { return received }
         switch team_state {

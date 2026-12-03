@@ -22,8 +22,10 @@ struct NeedTalkTests {
                                       ["who": "manager", "text": "Support ends tomorrow.", "ts": 3]]])
         #expect(item.details == "Leo's plan, in full." && item.combines)
         let older = try need()                                                  // a hub before the feature
-        #expect(older.details == nil && older.multi == nil && !older.combines)
+        #expect(older.details == nil && older.multi == nil && !older.combines && older.askedQuestions.isEmpty)
         #expect(try need(["multi": true, "options": ["Only one"]]).combines == false)     // one option is no choice
+        let folded = try need(["asked_questions": [["agent": "scout", "text": "Which account should I use?"]]])
+        #expect(folded.askedQuestions == [NeedAskedQuestion(agent: "scout", text: "Which account should I use?")])
     }
 
     /// Needs clarification (owner API 1.272; the owner's "Keep Your answer too", 20 November 2026): the card takes his

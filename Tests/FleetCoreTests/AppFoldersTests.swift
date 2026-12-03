@@ -128,10 +128,16 @@ struct AppFoldersTests {
     }
 
     @Test func pollingCannotStartInfrastructureWork() throws {
-        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let store = try String(contentsOf: app.appendingPathComponent("Sources/Founderizer/FleetStore.swift"),
-                               encoding: .utf8)
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/Founderizer")
+        // The store is `FleetStore.swift` and its extensions, `FleetStore+<part>.swift` (R25), read as one text, so a
+        // call that moves to another of its files is still found.
+        let parts = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0 == "FleetStore.swift" || ($0.hasPrefix("FleetStore+") && $0.hasSuffix(".swift")) }.sorted()
+        #expect(parts.count > 1, "the store's files: \(parts)")
+        let store = try parts.map { try String(contentsOf: folder.appendingPathComponent($0), encoding: .utf8) }
+            .joined(separator: "\n")
+        #expect(store.components(separatedBy: "func start() {").count == 2, "the store has one poll")
         let pollStart = try #require(store.range(of: "func start() {"))
         let poll = try #require(store[pollStart.upperBound...].components(separatedBy: "\n    }").first)
         for helper in ["copies", "vaultModel", "keyModel", "accessModel", "hardeningModel", "doorModel", "madeModel",

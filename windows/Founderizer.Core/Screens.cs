@@ -399,7 +399,7 @@ public static partial class Screens
             Answers = need.AsksForSecret ? RequestAnswers.KeyForm : RequestAnswers.Options,
             SavedKey = need.AsksForSecret && !need.IsOpen && need.Secret?.Saved is not null,
             AnswerFiles = ValueList.Of(items.LastOrDefault(i => i.AnswerTo == need.Id)?.Attachments ?? []),
-            Body = later ? new RequestBody { Short = true } : BodyOf(need, step: false),
+            Body = later ? new RequestBody { Short = true } : BodyOf(need, step: false, s.Names),
             // owner feature need_clarify: the talk over the answers of an open card, and the link under them; a folded
             // card in a chat shows neither (the Mac shows the talk only in an answered card that he opened), nor does a
             // later question of a card with steps
@@ -892,7 +892,7 @@ public static partial class Screens
             AsksForSecret = need.AsksForSecret,
             Answers = need.AsksForSecret ? RequestAnswers.KeyForm : RequestAnswers.Options,
             AnswerFiles = ValueList.Of(s.Items(need.By).LastOrDefault(i => i.AnswerTo == need.Id)?.Attachments ?? []),
-            Body = later ? new RequestBody { Short = true } : BodyOf(need, step: true),
+            Body = later ? new RequestBody { Short = true } : BodyOf(need, step: true, s.Names),
             // owner feature need_clarify: the talk over the answers, and over his answer once the request ended, read
             // only (the Mac's NeedStep.answers); the link under the answers while it is open; neither at a later
             // question of a card with steps
@@ -905,19 +905,28 @@ public static partial class Screens
     /// and the task as message text, the task on the front when <see cref="OwnerNeed.TaskInFront"/>, and the link and
     /// what stays behind it. <paramref name="step"/> is the request at hand (NeedStep), else the card in a chat
     /// (NeedRequestCard): their links have their own words.</summary>
-    public static RequestBody BodyOf(OwnerNeed need, bool step)
+    public static RequestBody BodyOf(OwnerNeed need, bool step, AgentBook? names = null)
     {
         var todo = need.AsksForSecret || need.Gives ? "" : need.Todo;
         var task = need.TaskInFront ? todo : "";
         var behind = task.Length == 0 ? todo : "";
-        var isShort = need.Details is not null || Characters(need.Why) <= NeedTalkWhy;
-        var hasMore = need.Details is not null || !isShort || behind.Length > 0;
+        var questions = (need.AskedQuestions ?? [])
+            .Select(q =>
+            {
+                var blocks = MessageBlock.Parse(q.Text);
+                var label = names is not null ? names.Label(q.Agent) : q.Agent;
+                return new RequestAskedQuestion($"{label}'s question", q.Text, ValueList.Of(blocks), CardValues.OfBlocks(blocks));
+            })
+            .ToArray();
+        var hasDetailsBehind = need.Details is not null || questions.Length > 0;
+        var isShort = hasDetailsBehind || Characters(need.Why) <= NeedTalkWhy;
+        var hasMore = hasDetailsBehind || !isShort || behind.Length > 0;
         var script = need.DoorHost is not null && need.Details is not null;
         string? closed = null, open = null;
         if (hasMore && step)
             (closed, open) = isShort ? (script ? ("Script", "Script") : ("Details", "Details")) : ("Show all", "Show less");
         else if (hasMore)
-            (closed, open) = need.Details is not null ? (need.DoorHost is not null ? ("Script", "Script") : ("Details", "Details"))
+            (closed, open) = hasDetailsBehind ? (script ? ("Script", "Script") : ("Details", "Details"))
                 : ("Show all", "Show less");
         static bool OneParagraph(string text) =>
             MessageBlock.Parse(text) is var blocks && (blocks.Count == 0 || blocks is [{ Kind: MessageBlock.Kinds.Paragraph }]);
@@ -939,7 +948,7 @@ public static partial class Screens
             TaskValues = CardValues.OfBlocks(taskBlocks),
             MoreClosed = closed,
             MoreOpen = open,
-            MoreChevron = hasMore && (step ? isShort : need.Details is not null),
+            MoreChevron = hasMore && (step ? isShort : hasDetailsBehind),
             Details = need.Details,
             DetailsBlocks = ValueList.Of(detailsBlocks),
             // a door's script: the Mac's MessageText(values: need.door_script == nil)
@@ -948,6 +957,7 @@ public static partial class Screens
             TodoBehind = behind.Length > 0 ? behind : null,
             TodoBehindBlocks = ValueList.Of(behindBlocks),
             TodoBehindValues = CardValues.OfBlocks(behindBlocks),
+            AskedQuestions = ValueList.Of(questions),
             CentredClosed = step && taskOne && (!isShort || whyOne),
             CentredOpen = step && taskOne && whyOne,
         };
@@ -2031,6 +2041,14 @@ public sealed class ClarifyField
     }
 }
 
+/// <summary>One asking agent's own words behind Details (owner feature `need_question_fold`, API 1.427), shown inside a
+/// closed fold (`&lt;Agent&gt;'s question`).</summary>
+public sealed record RequestAskedQuestion(
+    string Label,
+    string Text,
+    ValueList<MessageBlock> Blocks,
+    ValueList<ValueList<CardValue>> Values);
+
 /// <summary>The body of a request's card in a chat and of the request at hand as the Mac draws them since Founderizer
 /// 0.1.239 (app commit 95811d21b; the owner, 15 November 2026: "the task itself need to be very clear and also formatted
 /// like the chat messages (links, code format etc)"). The reason and the task are message text (the blocks of
@@ -2077,6 +2095,9 @@ public sealed record RequestBody
     public ValueList<ValueList<CardValue>> TaskValues { get; init; } = ValueList<ValueList<CardValue>>.Empty;
     public ValueList<ValueList<CardValue>> DetailsValues { get; init; } = ValueList<ValueList<CardValue>>.Empty;
     public ValueList<ValueList<CardValue>> TodoBehindValues { get; init; } = ValueList<ValueList<CardValue>>.Empty;
+    /// <summary>Asking agents' own words behind Details (owner feature `need_question_fold`, API 1.427), each inside its
+    /// own closed fold.</summary>
+    public ValueList<RequestAskedQuestion> AskedQuestions { get; init; } = ValueList<RequestAskedQuestion>.Empty;
     public string TodoLabel => "What it needs from you";
     /// <summary>The request at hand only: the reason and the task stand in the middle, as a step's line does, while the
     /// link is closed and while it is open. Both read from the leading edge when the task is more than one paragraph (a

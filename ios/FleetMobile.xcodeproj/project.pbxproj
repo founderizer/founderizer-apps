@@ -9,6 +9,20 @@
 /* Begin PBXBuildFile section */
 		AC00000000000000000001 /* MobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000001 /* MobileApp.swift */; };
 		AC00000000000000000002 /* MobileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000002 /* MobileStore.swift */; };
+		AC00000000000000000110 /* MobileStore+Answers.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000110 /* MobileStore+Answers.swift */; };
+		AC00000000000000000111 /* MobileStore+Compose.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000111 /* MobileStore+Compose.swift */; };
+		AC00000000000000000112 /* MobileStore+Device.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000112 /* MobileStore+Device.swift */; };
+		AC00000000000000000113 /* MobileStore+Files.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000113 /* MobileStore+Files.swift */; };
+		AC00000000000000000114 /* MobileStore+Front.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000114 /* MobileStore+Front.swift */; };
+		AC00000000000000000115 /* MobileStore+Kept.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000115 /* MobileStore+Kept.swift */; };
+		AC00000000000000000116 /* MobileStore+Lists.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000116 /* MobileStore+Lists.swift */; };
+		AC00000000000000000117 /* MobileStore+Live.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000117 /* MobileStore+Live.swift */; };
+		AC00000000000000000118 /* MobileStore+Outbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000118 /* MobileStore+Outbox.swift */; };
+		AC00000000000000000119 /* MobileStore+Pause.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000119 /* MobileStore+Pause.swift */; };
+		AC0000000000000000011A /* MobileStore+Read.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000011A /* MobileStore+Read.swift */; };
+		AC0000000000000000011B /* MobileStore+Sample.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000011B /* MobileStore+Sample.swift */; };
+		AC0000000000000000011C /* MobileStore+Summary.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000011C /* MobileStore+Summary.swift */; };
+		AC0000000000000000011D /* MobileStore+Talk.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000011D /* MobileStore+Talk.swift */; };
 		AC00000000000000000003 /* MobileStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000003 /* MobileStyle.swift */; };
 		AC00000000000000000004 /* DeviceKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000004 /* DeviceKey.swift */; };
 		AC00000000000000000005 /* ChatsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000005 /* ChatsPage.swift */; };
@@ -111,6 +125,20 @@
 		AA00000000000000000011 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		AB00000000000000000001 /* MobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileApp.swift; sourceTree = "<group>"; };
 		AB00000000000000000002 /* MobileStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileStore.swift; sourceTree = "<group>"; };
+		AB00000000000000000110 /* MobileStore+Answers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Answers.swift"; sourceTree = "<group>"; };
+		AB00000000000000000111 /* MobileStore+Compose.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Compose.swift"; sourceTree = "<group>"; };
+		AB00000000000000000112 /* MobileStore+Device.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Device.swift"; sourceTree = "<group>"; };
+		AB00000000000000000113 /* MobileStore+Files.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Files.swift"; sourceTree = "<group>"; };
+		AB00000000000000000114 /* MobileStore+Front.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Front.swift"; sourceTree = "<group>"; };
+		AB00000000000000000115 /* MobileStore+Kept.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Kept.swift"; sourceTree = "<group>"; };
+		AB00000000000000000116 /* MobileStore+Lists.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Lists.swift"; sourceTree = "<group>"; };
+		AB00000000000000000117 /* MobileStore+Live.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Live.swift"; sourceTree = "<group>"; };
+		AB00000000000000000118 /* MobileStore+Outbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Outbox.swift"; sourceTree = "<group>"; };
+		AB00000000000000000119 /* MobileStore+Pause.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Pause.swift"; sourceTree = "<group>"; };
+		AB0000000000000000011A /* MobileStore+Read.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Read.swift"; sourceTree = "<group>"; };
+		AB0000000000000000011B /* MobileStore+Sample.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Sample.swift"; sourceTree = "<group>"; };
+		AB0000000000000000011C /* MobileStore+Summary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Summary.swift"; sourceTree = "<group>"; };
+		AB0000000000000000011D /* MobileStore+Talk.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileStore+Talk.swift"; sourceTree = "<group>"; };
 		AB00000000000000000003 /* MobileStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileStyle.swift; sourceTree = "<group>"; };
 		AB00000000000000000004 /* DeviceKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceKey.swift; sourceTree = "<group>"; };
 		AB00000000000000000005 /* ChatsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatsPage.swift; sourceTree = "<group>"; };
@@ -274,6 +302,20 @@
 			children = (
 				AB00000000000000000001 /* MobileApp.swift */,
 				AB00000000000000000002 /* MobileStore.swift */,
+				AB00000000000000000110 /* MobileStore+Answers.swift */,
+				AB00000000000000000111 /* MobileStore+Compose.swift */,
+				AB00000000000000000112 /* MobileStore+Device.swift */,
+				AB00000000000000000113 /* MobileStore+Files.swift */,
+				AB00000000000000000114 /* MobileStore+Front.swift */,
+				AB00000000000000000115 /* MobileStore+Kept.swift */,
+				AB00000000000000000116 /* MobileStore+Lists.swift */,
+				AB00000000000000000117 /* MobileStore+Live.swift */,
+				AB00000000000000000118 /* MobileStore+Outbox.swift */,
+				AB00000000000000000119 /* MobileStore+Pause.swift */,
+				AB0000000000000000011A /* MobileStore+Read.swift */,
+				AB0000000000000000011B /* MobileStore+Sample.swift */,
+				AB0000000000000000011C /* MobileStore+Summary.swift */,
+				AB0000000000000000011D /* MobileStore+Talk.swift */,
 				AB00000000000000000003 /* MobileStyle.swift */,
 				AB00000000000000000004 /* DeviceKey.swift */,
 				AB00000000000000000005 /* ChatsPage.swift */,
@@ -614,6 +656,20 @@
 			files = (
 				AC00000000000000000001 /* MobileApp.swift in Sources */,
 				AC00000000000000000002 /* MobileStore.swift in Sources */,
+				AC00000000000000000110 /* MobileStore+Answers.swift in Sources */,
+				AC00000000000000000111 /* MobileStore+Compose.swift in Sources */,
+				AC00000000000000000112 /* MobileStore+Device.swift in Sources */,
+				AC00000000000000000113 /* MobileStore+Files.swift in Sources */,
+				AC00000000000000000114 /* MobileStore+Front.swift in Sources */,
+				AC00000000000000000115 /* MobileStore+Kept.swift in Sources */,
+				AC00000000000000000116 /* MobileStore+Lists.swift in Sources */,
+				AC00000000000000000117 /* MobileStore+Live.swift in Sources */,
+				AC00000000000000000118 /* MobileStore+Outbox.swift in Sources */,
+				AC00000000000000000119 /* MobileStore+Pause.swift in Sources */,
+				AC0000000000000000011A /* MobileStore+Read.swift in Sources */,
+				AC0000000000000000011B /* MobileStore+Sample.swift in Sources */,
+				AC0000000000000000011C /* MobileStore+Summary.swift in Sources */,
+				AC0000000000000000011D /* MobileStore+Talk.swift in Sources */,
 				AC00000000000000000003 /* MobileStyle.swift in Sources */,
 				AC00000000000000000004 /* DeviceKey.swift in Sources */,
 				AC00000000000000000005 /* ChatsPage.swift in Sources */,

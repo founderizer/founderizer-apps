@@ -2248,6 +2248,16 @@
         }
       }
     },
+    "%@'s question" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La pregunta de %@"
+          }
+        }
+      }
+    },
     "%@'s screen cannot be opened now: its server or its Founderizer is not ready for it" : {
       "localizations" : {
         "es" : {

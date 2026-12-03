@@ -893,9 +893,13 @@ struct NeedCard: View {
     private var longPartBehind: Bool {
         NeedScript.text(need) == nil && !(need.details ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    /// The link shows only where there is more: the reason is cut, or there is a task or a long part behind it, or the
-    /// door card's script.
-    private var hasMore: Bool { reasonCut || taskBehind || longPartBehind || NeedScript.text(need) != nil }
+    /// Asking agents' own words behind Details (owner feature `need_question_fold`, API 1.427), shown inside closed folds.
+    private var questionsBehind: Bool {
+        NeedScript.text(need) == nil && !need.askedQuestions.isEmpty
+    }
+    /// The link shows only where there is more: the reason is cut, or there is a task, a long part, or an asking
+    /// agent's question behind it, or the door card's script.
+    private var hasMore: Bool { reasonCut || taskBehind || longPartBehind || questionsBehind || NeedScript.text(need) != nil }
 
     /// What Details opens, under the link, 12 points apart and with no labels, in the reason's type. **On the door's
     /// card of a run the link is Script, and it opens the script in its well** (the owner's "Yes, as drawn" to picture
@@ -906,6 +910,9 @@ struct NeedCard: View {
         if taskBehind { NeedPlainWords(words: need.todo).accessibilityIdentifier("need-task-\(need.id)") }
         if longPartBehind {
             NeedPlainWords(words: need.details ?? "").accessibilityIdentifier("need-long-\(need.id)")
+        }
+        if questionsBehind {
+            NeedQuestionFolds(needID: need.id, questions: need.askedQuestions, reduceMotion: reduceMotion)
         }
     }
 
@@ -1129,6 +1136,54 @@ struct NeedPlainWords: View {
             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .wholePoints()
+    }
+}
+
+/// **Closed folds for asking agents' own words inside Details** (owner feature `need_question_fold`, API 1.427; the
+/// owner's "Yes, closed fold inside Details", 2 December 2026): each starts closed (`<Agent>'s question`) and opens in
+/// place with a subtle left border.
+private struct NeedQuestionFolds: View {
+    let needID: Int
+    let questions: [NeedAskedQuestion]
+    var reduceMotion = false
+    @State private var open: Set<Int> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(questions.enumerated()), id: \.offset) { index, item in
+                let isOpen = open.contains(index)
+                VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            if isOpen { open.remove(index) } else { open.insert(index) }
+                        }
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("\(agentName(item.agent))'s question")
+                            Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.vertical, 15).padding(.horizontal, 7)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, -15).padding(.horizontal, -7)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Brand.muted)
+                    .accessibilityValue(isOpen ? Text("Expanded") : Text("Collapsed"))
+                    .accessibilityIdentifier("need-question-fold-\(needID)-\(index)")
+                    if isOpen {
+                        NeedPlainWords(words: item.text)
+                            .padding(.leading, 10)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(Brand.cardEdge).frame(width: 2)
+                            }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

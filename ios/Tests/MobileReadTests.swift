@@ -82,7 +82,7 @@ struct MobileReadTests {
         let cases: [([String], Bool)] = [([TaskOutcome.routedFeature], false), ([], true)]
         for (features, asks) in cases {
             let read = try snapshot(agents: [agentFields()], ["holds": [held], "outcomes": [row], "ui_features": features])
-            #expect(MobileStore.askReading(read, tasks: [task], messages: []).outcomeUnknown(7) == asks)
+            #expect(MobileStore.askSummary(read, tasks: [task], messages: []).outcomeUnknown(7) == asks)
         }
     }
 
@@ -186,7 +186,7 @@ struct MobileReadTests {
                                 ["tasks": [headFields(["needs": "screen", "limit": taskHeld ? hold : nil])],
                                  "ui_features": features])
         let head = try #require(read.tasks.first)
-        // The ask rows read the head as FleetCore's task, with the same hold (`askReading`, `markReading`).
+        // The ask rows read the head as FleetCore's task, with the same hold (`askSummary`, `markSummary`).
         #expect(head.fleetTask?.limit?.until == head.limit?.until)
         return head.stateWord(holds: read.holds, limited: MobileStore.limit(head.limit, owner: head.owner, in: read) != nil)
     }
@@ -648,23 +648,23 @@ struct MobileReadTests {
         // side, so a mark that named agents by that book said "Fleet Manager" or "Manager" by chance
         let names = AgentNames()
         names.read([(name: "manager", title: "Shop Manager"), (name: "vps", title: "Shop VPS")])
-        let red = need.answeredMark(in: MobileStore.markReading(read, ended: [], of: need), names: names)
+        let red = need.answeredMark(in: MobileStore.markSummary(read, ended: [], of: need), names: names)
         #expect(red == .failed(words: "Failed"))
         let redLook = AnsweredMarkView.look(of: red)
         #expect(redLook.symbol == "exclamationmark.circle.fill" && redLook.tint == .failed)
         // an ended head that a chat's read of the ended tasks brought, and an open task in work
         let ended = try head(["id": 41, "title": "Move the shop", "state": "failed", "delivered": 40.0])
         let alone = try snapshot(agents: agents, ["ui_features": features])
-        #expect(need.answeredMark(in: MobileStore.markReading(alone, ended: [ended], of: need), names: names) == red)
+        #expect(need.answeredMark(in: MobileStore.markSummary(alone, ended: [ended], of: need), names: names) == red)
         let working = headFields(["id": 41, "title": "Move the shop", "works": true])
         let open = try snapshot(agents: agents, ["ui_features": features, "tasks": [working]])
-        let green = need.answeredMark(in: MobileStore.markReading(open, ended: [], of: need), names: names)
+        let green = need.answeredMark(in: MobileStore.markSummary(open, ended: [], of: need), names: names)
         #expect(green == .working(words: "Shop VPS · Move the shop", agent: "vps", title: "Move the shop"))
         let greenLook = AnsweredMarkView.look(of: green)
         #expect(greenLook.symbol == "circle.dotted" && greenLook.tint == .work)
         // a hub before the feature: the check, as before
         let older = try snapshot(agents: agents, ["ui_features": ["mobile"], "recent": [failed]])
-        let check = need.answeredMark(in: MobileStore.markReading(older, ended: [], of: need), names: names)
+        let check = need.answeredMark(in: MobileStore.markSummary(older, ended: [], of: need), names: names)
         #expect(check == .done(words: "Shop Manager has your answer"))
         #expect(AnsweredMarkView.look(of: check).symbol == "checkmark" && AnsweredMarkView.look(of: check).tint == nil)
         // a task that needs him: its own row's mark, in orange
@@ -1187,10 +1187,10 @@ struct MobileAskTests {
         let lines = [asked, reply, later]
         let entries = ChatPage.entries(lines, agent: "vps", names: ["abc-1": "Show the UTC time"])
         let task = try #require(try head(["ask": "abc-1", "works": true, "doing": "Reads the clock"]).fleetTask)
-        let reading = HubState(phoneTime: 40, db: "gen-1", agents: [FleetAgent(phoneName: "vps", role: "worker",
-                               runtime: "claude", limit: nil)], tasks: [task], needs: [],
-                               messages: entries.compactMap { if case .message(let message) = $0 { message } else { nil } },
-                               holds: [], outcomes: [])
+        let reading = MobileState(time: 40, db: "gen-1", features: nil,
+                                  agents: [SummaryAgent(name: "vps", role: "worker", can: [], limit: nil)], tasks: [task],
+                                  needs: [], messages: entries.compactMap { if case .message(let message) = $0 { message } else { nil } },
+                                  holds: [], outcomes: [])
         let asks = ChatPage.asks(in: entries, places: ChatRequestPlaces(), agent: "vps", reading: reading)
         let rows = ChatPage.rows(lines, needs: [], places: ChatRequestPlaces(), asks: asks)
         #expect(rows.map(\.id) == ["run-message-abc-1", "run-report-5", "ask-abc-1", "run-message-abc-2"])
@@ -1214,9 +1214,9 @@ struct MobileAskTests {
         let lines = [asked, line, reply]
         let entries = ChatPage.entries(lines, agent: "manager", names: ["abc-1": "Move the images"])
         let task = try #require(try head(["ask": "abc-1"]).fleetTask)
-        let reading = HubState(phoneTime: 40, db: "gen-1", agents: [], tasks: [task], needs: [],
-                               messages: entries.compactMap { if case .message(let message) = $0 { message } else { nil } },
-                               holds: [], outcomes: [])
+        let reading = MobileState(time: 40, db: "gen-1", features: nil, agents: [], tasks: [task], needs: [],
+                                  messages: entries.compactMap { if case .message(let message) = $0 { message } else { nil } },
+                                  holds: [], outcomes: [])
         let rows = ChatPage.rows(lines, needs: [], places: ChatRequestPlaces(),
                                  asks: ChatPage.asks(in: entries, places: ChatRequestPlaces(), agent: "manager", reading: reading))
         #expect(rows.map(\.id) == ["run-message-abc-1", "run-report-4", "ask-abc-1"])

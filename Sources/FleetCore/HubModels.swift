@@ -26,8 +26,7 @@ public struct HubState: Decodable, Sendable {
     /// The Needs-you items, the messages and the reports: the hub's own rows of one read, or those rows with the blocks
     /// of older rows that this Mac holds (`OlderRows.join`, owner API 1.258), which only FleetCore sets. An item that
     /// does not decode is left out with a log line, and the rest of the reading stays (`SoftList`, which says the risk).
-    /// The empty default is only for `init(phoneTime:)` in another file, which cannot reach the wrapper's private storage
-    /// and sets the items at its end: a decode still needs the key.
+    /// A decode still needs the key: the empty default is the wrapper's own.
     @SoftList public internal(set) var needs: [OwnerNeed] = []
     @CursorList public internal(set) var permissions: [FleetPermission] = []
     @CursorList public internal(set) var messages: [OwnerMessage] = [] {
@@ -62,29 +61,25 @@ public struct HubState: Decodable, Sendable {
     /// Owner feature `chat_apps`: Pause all, and the accounts that are not connected or not linked.
     public let chat_apps: ChatAppsSummary?
     /// The time of the newest repository grant that the door may not hold yet, or nil: the Mac's door round starts once
-    /// for each new value (`DoorAccess.roundDue`). nil also from a hub before it; an optional var, so the phone's reading
-    /// (`init(phoneTime:)`) has none by itself.
+    /// for each new value (`DoorAccess.roundDue`). nil also from a hub before it.
     public private(set) var door_grant_waits: Double?
     /// Owner feature `live_changes`: the hub's change count at the moment of this snapshot, `<boot>.<state>.<activity>`,
     /// read under the same lock as the snapshot. The app's watcher of `/ui/wait` starts from it.
     public let token: String?
     /// **The cases of the duties** (UI-API.md, newest finished work): the open ones and the ones that closed in the
-    /// last 72 hours, by which the card Work names an agent's work (`WorkItem`). nil on a hub that sends no duties; a
-    /// var, so the phone's reading (`init(phoneTime:)`) has none by itself.
+    /// last 72 hours, by which the card Work names an agent's work (`WorkItem`). nil on a hub that sends no duties.
     public private(set) var responsibilities: DutyCaseLists?
     /// **This fleet's licence of Founderizer for Teams** (teams-design-1-shop-and-licence.md, 3.12): there only while
     /// the hub holds a token that our key signed with plan `teams`, so nil on a fleet with no licence and from a hub
-    /// before it. A var, so the phone's reading (`init(phoneTime:)`) has none by itself. The key of the platform's link
-    /// reads `on` (`ClaimKey.goesTo`).
+    /// before it. The key of the platform's link reads `on` (`ClaimKey.goesTo`).
     public private(set) var teams: TeamsLicence?
     /// **His list "Asked by me"** (owner feature `ask_follow_ups`, UI-API.md 1.360; the owner's "Yes, this" of 25
     /// November 2026 to round 2 of its pictures): the asks of his own hand that the hub keeps for it, the newest move
     /// first, because the Mac's window of messages holds about three days. nil from a hub before it, and then the Tasks
     /// page shows nothing new. A row that this app cannot read is no row (`OwnerAsk.isValid`), and the rest of the
-    /// reading stays. A var, so the phone's reading (`init(phoneTime:)`) has none by itself.
+    /// reading stays. The phone reads none (`MobileState`).
     public private(set) var owner_asks: [OwnerAsk]?
-    /// **The marks of this Mac's own work with the owner key** (`OwnerWorkMarks`, R22): nil from a hub before them, and
-    /// in the phone's reading, which has none by itself.
+    /// **The marks of this Mac's own work with the owner key** (`OwnerWorkMarks`, R22): nil from a hub before them.
     public private(set) var owner_work: OwnerWorkMarks?
 
     /// The open tasks are always in the window. A sidebar summary can use them without reading ended history.
@@ -492,7 +487,7 @@ extension FleetTask {
 
     /// Its mark from the fleet's state: an outcome that is not known, the owner's holds, and whether a usage limit
     /// holds it (`HubState.limit(of:)`).
-    public func mark(in state: HubState?) -> (symbol: String, words: String, attention: Bool, inWork: Bool) {
+    public func mark(in state: (any FleetSummary)?) -> (symbol: String, words: String, attention: Bool, inWork: Bool) {
         mark(holds: state?.holds ?? [], limited: state?.limit(of: self) != nil,
              outcomeUnknown: state?.outcomeUnknown(id) == true)
     }
@@ -513,13 +508,13 @@ extension FleetTask {
     }
 
     /// Its mark's colour from the fleet's state, as `mark(in:)`.
-    public func tint(in state: HubState?) -> MarkTint {
+    public func tint(in state: (any FleetSummary)?) -> MarkTint {
         tint(holds: state?.holds ?? [], limited: state?.limit(of: self) != nil,
              outcomeUnknown: state?.outcomeUnknown(id) == true)
     }
 }
 
-extension HubState {
+extension FleetSummary {
     /// Whether the owner must check if an action of the task `task` took effect: its outcome is not known, and the
     /// task's agent does not check it first (`TaskOutcome.waitsOnOwner`).
     public func outcomeUnknown(_ task: Int) -> Bool {
@@ -541,8 +536,7 @@ extension HubState {
         let routed = routesOutcomes
         return unknown.filter { outcome in
             let row = rows[outcome.task]
-            let shellOff = row.flatMap { row in agents.first { $0.name == row.owner } }
-                .map { TaskOutcome.shellOff(role: $0.role, can: $0.can) } ?? false
+            let shellOff = row.map { agentShellOff($0.owner) } ?? false
             return outcome.waitsOnOwner(holds: holds ?? [], taskEnded: row?.isTerminal, shellOff: shellOff,
                                         routed: routed)
         }
@@ -550,8 +544,7 @@ extension HubState {
 
     /// Whether an unknown outcome of the task `task` (its row `row`, nil when the reading has none) waits on the owner.
     private func ownerChecks(_ task: Int, row: FleetTask?) -> Bool {
-        let shellOff = row.flatMap { row in agents.first { $0.name == row.owner } }
-            .map { TaskOutcome.shellOff(role: $0.role, can: $0.can) } ?? false
+        let shellOff = row.map { agentShellOff($0.owner) } ?? false
         let routed = routesOutcomes
         return (outcomes ?? []).contains {
             $0.task == task && $0.waitsOnOwner(holds: holds ?? [], taskEnded: row?.isTerminal, shellOff: shellOff,
@@ -677,6 +670,15 @@ public struct NeedMessage: Decodable, Equatable, Sendable {
     public var fromOwner: Bool { who == "owner" }
 }
 
+/// One asking agent's own words behind Details (owner feature `need_question_fold`, API 1.427), shown inside a closed
+/// fold (`<Agent>'s question`) so the manager's short Details stay readable while the original question stays one click
+/// away.
+public struct NeedAskedQuestion: Decodable, Equatable, Sendable {
+    public let agent: String
+    public let text: String
+    public init(agent: String, text: String) { self.agent = agent; self.text = text }
+}
+
 /// What the first option of an item for access gives at his press (API 1.235): the agent, the level, and each
 /// repository as owner/name; or, in `resources`, the one other thing that it gives, as its resource id (`gmail:`,
 /// `drive:`, `tool:`, and `secret:<reference>`, a key whose grant this Mac signs before the press:
@@ -750,6 +752,11 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     public let add_device: Int?
     /// Owner feature `need_talk` (API 1.106): the long part of the item, which the card shows behind Details, or nil.
     public let details: String?
+    /// Owner feature `need_question_fold` (API 1.427): each asking agent's own words, shown inside a closed fold inside
+    /// Details; nil when none or from a hub before that version. Not in `signsTheSame`, as `recommended`.
+    public var asked_questions: [NeedAskedQuestion]? = nil
+    /// The asking agents' own words behind Details, empty when none.
+    public var askedQuestions: [NeedAskedQuestion] { asked_questions ?? [] }
     /// True when the owner may tick several of the options and send them together; nil or false: he presses one.
     public let multi: Bool?
     /// The indexes of the options he ticked, once he answered an item whose options combine.

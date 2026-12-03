@@ -1018,7 +1018,7 @@ struct ChatPage: View {
             .joined(separator: "|")
         return store.askRows(agent, made: made) {
             let entries = Self.entries(lines, agent: agent, written: written, names: store.askNames)
-            return Self.asks(in: entries, places: places, agent: agent, reading: store.askReading(in: entries),
+            return Self.asks(in: entries, places: places, agent: agent, reading: store.askSummary(in: entries),
                              waitsOn: waitsOn)
         }
     }
@@ -1027,7 +1027,7 @@ struct ChatPage: View {
     /// rule; the owner, 16 November 2026: "this tasks should also show inside the conversation!!"): by the id of the row
     /// it stands under, with what it says (`ChatAskRow`). Nothing without a reading that holds an ask of this chat.
     static func asks(in entries: [ChatEntry], places: ChatRequestPlaces, agent: String,
-                     reading: HubState?, waitsOn: String? = nil) -> [String: [ChatAskRow]] {
+                     reading: (any FleetSummary)?, waitsOn: String? = nil) -> [String: [ChatAskRow]] {
         guard let reading else { return [:] }
         let asks = reading.asks
         let byID = Dictionary(asks.map { ($0.id, $0) }) { first, _ in first }

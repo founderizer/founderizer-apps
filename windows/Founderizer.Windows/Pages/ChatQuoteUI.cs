@@ -173,6 +173,7 @@ internal sealed class QuoteOverlay
         var input = new TextBox
         {
             PlaceholderText = "Add your reply…",
+            PlaceholderForeground = Look.Muted,
             FontSize = 13.5,
             FontFamily = Look.TextFont,
             AcceptsReturn = false,
@@ -296,8 +297,9 @@ internal sealed class QuoteOverlay
 }
 
 /// <summary>Compact quoted chip rendered inside <see cref="Field"/> above the text input; click to edit inline or press
-/// the cross to remove.</summary>
-internal sealed class QuoteChipView : Border
+/// the cross to remove. The chip is <see cref="View"/>, which the caller places: WinUI's Border is sealed, so the view
+/// holds one.</summary>
+internal sealed class QuoteChipView
 {
     private static readonly Color LinkColor = Color.FromArgb(255, 0x8F, 0x88, 0xFF);
     private readonly ChatQuote item;
@@ -305,22 +307,27 @@ internal sealed class QuoteChipView : Border
     private readonly Action<Guid> onRemove;
     private bool editing;
 
+    /// <summary>The chip itself.</summary>
+    public Border View { get; } = new()
+    {
+        CornerRadius = new CornerRadius(10),
+        Padding = new Thickness(8, 5, 6, 5),
+        BorderThickness = new Thickness(1),
+        MaxWidth = 360,
+    };
+
     public QuoteChipView(ChatQuote item, Action<Guid, string> onSave, Action<Guid> onRemove)
     {
         this.item = item;
         this.onSave = onSave;
         this.onRemove = onRemove;
-        CornerRadius = new CornerRadius(10);
-        Padding = new Thickness(8, 5, 6, 5);
-        BorderThickness = new Thickness(1);
-        MaxWidth = 360;
         Render();
     }
 
     private void Render()
     {
-        Background = editing ? Look.Brush(Color.FromArgb(255, 0x2C, 0x2C, 0x2C)) : Look.SurfaceBrush;
-        BorderBrush = editing
+        View.Background = editing ? Look.Brush(Color.FromArgb(255, 0x2C, 0x2C, 0x2C)) : Look.SurfaceBrush;
+        View.BorderBrush = editing
             ? new SolidColorBrush(Color.FromArgb(115, 0x8F, 0x88, 0xFF))
             : new SolidColorBrush(Color.FromArgb(36, 255, 255, 255));
 
@@ -342,6 +349,7 @@ internal sealed class QuoteChipView : Border
             {
                 Text = item.Reply,
                 PlaceholderText = "Add your reply…",
+                PlaceholderForeground = Look.Muted,
                 FontSize = 13,
                 FontFamily = Look.TextFont,
                 MinWidth = 180,
@@ -406,7 +414,7 @@ internal sealed class QuoteChipView : Border
         grid.Children.Add(body);
         Grid.SetColumn(remove, 2);
         grid.Children.Add(remove);
-        Child = grid;
+        View.Child = grid;
 
         if (!editing)
         {

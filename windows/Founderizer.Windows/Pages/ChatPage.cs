@@ -258,7 +258,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         composer.ShowQuoteChips(model.Composer.Quotes.Select(q => (UIElement)new QuoteChipView(
             q,
             (qid, reply) => source.UpdateQuote(composerKey, qid, reply),
-            qid => source.RemoveQuote(composerKey, qid))).ToList());
+            qid => source.RemoveQuote(composerKey, qid)).View).ToList());
         composer.ShowChips(model.Composer.Chips.Select(chip => (UIElement)new FileChipView(chip, Chip, Thumb(chip))).ToList());
         var tint = Look.Tint(MarkLook.Of(next.MarkOf(agent), AgentState.Online, moves: false));
         composer.Tint(tint.Fill, tint.Ink);

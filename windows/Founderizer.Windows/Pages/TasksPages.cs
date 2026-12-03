@@ -367,7 +367,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
             guidance.ShowQuoteChips(next.QuotesFor(composerKey).Select(q => (UIElement)new QuoteChipView(
                 q,
                 (qid, reply) => source.UpdateQuote(composerKey, qid, reply),
-                qid => source.RemoveQuote(composerKey, qid))).ToList());
+                qid => source.RemoveQuote(composerKey, qid)).View).ToList());
             guidance.Show(g.Placeholder, false, GuidanceModel.CanSend(next, at, id, guidance.Box.Text));
         }
 

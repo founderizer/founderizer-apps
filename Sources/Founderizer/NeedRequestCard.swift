@@ -1357,12 +1357,16 @@ struct NeedRequestCard: View {
     /// door call keeps its words there, and so does a conversation's item.
     private var task: String { need.taskInFront ? todo : "" }
 
+    private var hasDetailsBehind: Bool {
+        need.details != nil || !need.askedQuestions.isEmpty
+    }
+
     private var hasMore: Bool {
-        need.details != nil || !short || (!todo.isEmpty && task.isEmpty)
+        hasDetailsBehind || !short || (!todo.isEmpty && task.isEmpty)
     }
     /// **A short card** (the owner's yes of 9 November 2026): an item from a hub with `need_talk` has a why of one or two
     /// sentences, shown whole, and its long part behind Details. An older item keeps Show all.
-    private var short: Bool { need.details != nil || need.why.count <= NeedTalk.why }
+    private var short: Bool { hasDetailsBehind || need.why.count <= NeedTalk.why }
     /// The request's title, folded or whole, **without its number** (D-2, the owner's yes of 28 October 2026): "N-3" is
     /// the hub's bookkeeping, and the agents' own words name a request by what it asks.
     private var heading: String { need.shownTitle }
@@ -1856,9 +1860,9 @@ struct NeedRequestCard: View {
                     Button { toggleLongPart(pressedOver: need.isOpen && short) } label: {
                         HStack(spacing: 3) {
                             // the door's card shows its script there, as the owner approved it ("Yes, as shown")
-                            Text(need.details != nil ? (need.door_host != nil ? "Script" : "Details")
+                            Text(hasDetailsBehind ? (need.door_host != nil && need.details != nil ? "Script" : "Details")
                                  : expanded ? "Show less" : "Show all")
-                            if need.details != nil {
+                            if hasDetailsBehind {
                                 // down while a press opens in place, up while it folds: a right chevron would say
                                 // another page (the owner, 20 November 2026: "taht chevron looks like gooing to a
                                 // different page, not Expand")
@@ -1889,6 +1893,9 @@ struct NeedRequestCard: View {
                 Text("What it needs from you").font(FormMetrics.detailTitle)
                     .foregroundStyle(FleetStyle.muted).padding(.top, 2)
                 MessageText(text: todo, chat: true, card: true, names: names, values: true)
+            }
+            if first, expanded, !need.askedQuestions.isEmpty {
+                NeedQuestionFolds(needID: need.id, questions: need.askedQuestions, card: true, names: names)
             }
             // owner feature need_clarify: **an answered card keeps his talk with the manager, read only**, before his
             // answer as it came (the area of Needs-you, 20 November 2026: "the talk stands in the card" holds after his
@@ -1988,6 +1995,63 @@ struct CardFoldStyle: ButtonStyle {
                 .onHover { hovered = $0 }
                 .pointerStyle(isEnabled ? .link : nil)
         }
+    }
+}
+
+/// **Closed folds for asking agents' own words inside Details** (owner feature `need_question_fold`, API 1.427; the
+/// owner's "Yes, closed fold inside Details", 2 December 2026): each starts closed (`<Agent>'s question`) so the
+/// manager's short Details stay easy to scan, and opens in place with a subtle left border.
+struct NeedQuestionFolds: View {
+    let needID: Int
+    let questions: [NeedAskedQuestion]
+    let card: Bool
+    let names: CardNames?
+    @State private var open: Set<Int> = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(questions.enumerated()), id: \.offset) { index, item in
+                let isOpen = open.contains(index)
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.12)) {
+                            if isOpen { open.remove(index) } else { open.insert(index) }
+                        }
+                    } label: {
+                        AgentNamed(agent: item.agent) {
+                            HStack(spacing: 4) {
+                                Text("\(item.agent.agentLabel)'s question")
+                                Image(systemName: isOpen ? "chevron.up" : "chevron.down")
+                                    .font(IconMetrics.symbol(9, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .padding(.vertical, IconMetrics.reach).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .pointerStyle(.link)
+                    .padding(.vertical, -IconMetrics.reach)
+                    .font(FormMetrics.detail)
+                    .foregroundStyle(FleetStyle.muted)
+                    .accessibilityValue(isOpen
+                        ? String(localized: "Open (a state)", defaultValue: "Open",
+                                 bundle: Localized.bundle, locale: Localized.digits)
+                        : String(l10n: "Closed"))
+                    .accessibilityIdentifier("need-question-fold-\(needID)-\(index)")
+                    if isOpen {
+                        MessageText(text: item.text, card: card, names: names, values: true)
+                            .foregroundStyle(FleetStyle.text)
+                            .padding(.leading, 10)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(FleetStyle.hairline(0.16)).frame(width: 2)
+                            }
+                    }
+                }
+            }
+        }
+        .padding(.top, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

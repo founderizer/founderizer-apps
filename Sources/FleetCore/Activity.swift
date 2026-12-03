@@ -122,7 +122,7 @@ extension FleetTask {
     public var endedBadly: Bool { state == "failed" || state == "rejected" || (state == "completed" && accepted == 0) }
 }
 
-extension HubState {
+extension FleetSummary {
     /// The tasks of one agent (nil: all agents) in one period, one by one, newest activity first in each column (the
     /// Tasks page reads `HubState.board`, which keeps these rules and shows each thing that he asked for as one card), **and in Waiting the tasks that wait for the owner before the others** (`ownerWaits`). The hub's time is
     /// the present; the period starts at a calendar day of this Mac. **A task that waits for the owner shows whatever
@@ -242,7 +242,9 @@ extension HubState {
         let owner = ownerOnly
         return tasks.filter { owner.contains($0.id) }.sorted { $0.id > $1.id }
     }
+}
 
+extension HubState {
     /// The choices of the agent filter: the hub's agents in its order, then other owners of tasks, then the saved
     /// choice when the hub no longer has it.
     public func activityAgents(saved: String) -> [String] {

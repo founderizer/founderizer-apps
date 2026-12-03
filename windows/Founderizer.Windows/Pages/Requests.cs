@@ -1121,6 +1121,7 @@ internal sealed class RequestCardView : Grid
     private readonly TextBlock todoLabel = Look.Words("", 12, 16, Look.Muted, semibold: true);
     private readonly ContentControl todo = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly ContentControl details = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+    private readonly StackPanel askedQuestions = new() { Spacing = 8, Visibility = Visibility.Collapsed };
     private readonly Grid links = new();
     private readonly TextBlock more = Look.Words("", 12, 16, Look.Link, wrap: false);
     private readonly ContentControl moreChevron = new() { IsTabStop = false, VerticalAlignment = VerticalAlignment.Center };
@@ -1206,6 +1207,7 @@ internal sealed class RequestCardView : Grid
         stack.Children.Add(details);
         stack.Children.Add(todoLabel);
         stack.Children.Add(todo);
+        stack.Children.Add(askedQuestions);
         stack.Children.Add(links);
         stack.Children.Add(from);
         stack.Children.Add(parts.Talk);
@@ -1297,6 +1299,17 @@ internal sealed class RequestCardView : Grid
         todoLabel.Text = b.TodoLabel;
         todoLabel.Visibility = todo.Visibility = todoShows ? Visibility.Visible : Visibility.Collapsed;
         if (todoShows && b.TodoBehind != shownTodo) { shownTodo = b.TodoBehind!; todo.Content = Blocks.Of(b.TodoBehindBlocks, b.TodoBehind!, card: true, copies: true, values: b.TodoBehindValues); }
+        bool questionsShow = !folded && whole && b.AskedQuestions.Count > 0;
+        askedQuestions.Children.Clear();
+        askedQuestions.Visibility = questionsShow ? Visibility.Visible : Visibility.Collapsed;
+        if (questionsShow)
+        {
+            FillAskedQuestions(askedQuestions, next.Id, b.AskedQuestions, answers, step: false, () =>
+            {
+                Grows?.Invoke();
+                if (card is { } c) Show(c, canSend);
+            });
+        }
         more.Text = (whole ? b.MoreOpen : b.MoreClosed) ?? "";
         moreChevron.Content = Icons.Of(whole ? Icons.ChevronDown : Icons.ChevronRight, Look.Link, 12);
         moreChevron.Visibility = b.MoreChevron ? Visibility.Visible : Visibility.Collapsed;
@@ -1321,7 +1334,7 @@ internal sealed class RequestCardView : Grid
         parts.ShowClarify(next.Id, next.Talk, next.Clarify);
         title.Visibility = keyHead ? Visibility.Collapsed : Visibility.Visible;
         if (keyHead)
-            foreach (var part in new UIElement[] { answered, why, task, details, todoLabel, todo, links, from, parts.Talk })
+            foreach (var part in new UIElement[] { answered, why, task, details, todoLabel, todo, askedQuestions, links, from, parts.Talk })
                 part.Visibility = Visibility.Collapsed;
     }
 
@@ -1342,6 +1355,59 @@ internal sealed class RequestCardView : Grid
             markPress.Content = null;
             answered.Children.Remove(markPress);
             answered.Children.Insert(0, answeredMark);
+        }
+    }
+
+    /// <summary>Closed folds for asking agents' own words inside Details (owner feature `need_question_fold`, API 1.427).</summary>
+    internal static void FillAskedQuestions(
+        StackPanel target,
+        long needId,
+        ValueList<RequestAskedQuestion> questions,
+        IAnswers answers,
+        bool step,
+        Action onToggle)
+    {
+        for (int i = 0; i < questions.Count; i++)
+        {
+            var q = questions[i];
+            var key = $"question-{i}";
+            var isOpen = answers.IsOpen(needId, key);
+            var item = new StackPanel { Spacing = 6 };
+            var label = Look.Words(q.Label, 12, 16, Look.Muted, wrap: false);
+            var chev = new ContentControl
+            {
+                IsTabStop = false,
+                VerticalAlignment = VerticalAlignment.Center,
+                Content = Icons.Of(isOpen ? Icons.ChevronDown : Icons.ChevronRight, Look.Muted, 11),
+            };
+            var toggle = new HandButton
+            {
+                Style = (Style)Application.Current.Resources["QuietButtonStyle"],
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { label, chev } },
+            };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, q.Label);
+            toggle.Click += (_, _) =>
+            {
+                answers.SetOpen(needId, key, !answers.IsOpen(needId, key));
+                onToggle();
+            };
+            item.Children.Add(toggle);
+            if (isOpen)
+            {
+                var content = step
+                    ? Blocks.Of(q.Blocks, q.Text, measure: Blocks.Measure.Step, copies: true, values: q.Values)
+                    : Blocks.Of(q.Blocks, q.Text, card: true, copies: true, values: q.Values);
+                item.Children.Add(new Border
+                {
+                    BorderBrush = Look.CardEdge,
+                    BorderThickness = new Thickness(2, 0, 0, 0),
+                    Padding = new Thickness(10, 0, 0, 0),
+                    Child = content,
+                });
+            }
+            target.Children.Add(item);
         }
     }
 
@@ -1607,6 +1673,15 @@ internal sealed class RequestStepView : StackPanel
             {
                 more.Children.Add(Look.Words(b.TodoLabel, 15, 23, Look.Muted, semibold: true));
                 more.Children.Add(Blocks.Of(b.TodoBehindBlocks, behind, measure: Blocks.Measure.Step, copies: true, values: b.TodoBehindValues));
+            }
+            if (b.AskedQuestions.Count > 0)
+            {
+                var folds = new StackPanel { Spacing = 8 };
+                RequestCardView.FillAskedQuestions(folds, next.Id, b.AskedQuestions, answers, step: true, () =>
+                {
+                    if (step is { } s) Show(s, canSend);
+                });
+                more.Children.Add(folds);
             }
         }
         more.Visibility = more.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;

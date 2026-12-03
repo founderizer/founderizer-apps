@@ -77,7 +77,9 @@ extension HubState {
     /// is older than this reading (the Mac validator, 26 November 2026: a follow-up to an ask older than the reading's
     /// messages was a second card on the board and one row on his list).
     public var askFirsts: [String: String] { keptAskFirsts ?? Self.askFirsts(of: messages, asks: owner_asks) }
+}
 
+extension FleetSummary {
     /// The map of `askFirsts` for these messages and his list.
     static func askFirsts(of messages: [OwnerMessage], asks list: [OwnerAsk]?) -> [String: String] {
         var firsts: [String: String] = [:]
@@ -101,7 +103,7 @@ extension HubState {
     }
 
     /// The links of `ask` that `askFirsts` follows: a join writes the first message, so one is usual (hub.ASK_HOPS).
-    static let askHops = 4
+    static var askHops: Int { 4 }
 
     /// **The things that he asked for**, the newest first. A task with an `ask` whose message this reading does not
     /// hold still makes one, under its oldest task's title and agent, so that no work of his is left out. **A follow-up
@@ -234,7 +236,8 @@ public struct AskedCard: Sendable, Equatable {
     /// reading that `asks` came from, for the marks and the words of the things that only wait (the holds, the usage
     /// limits and the subtasks that a task's wait reads). `subtaskWaits`: that reading's `HubState.subtaskWaits` when
     /// the caller has it already; nil works it out here, once for the card.
-    public init(_ asks: [Ask], agent: String, after: Double, state: HubState? = nil, subtaskWaits: [Int: [String]]? = nil) {
+    public init(_ asks: [Ask], agent: String, after: Double, state: (any FleetSummary)? = nil,
+                subtaskWaits: [Int: [String]]? = nil) {
         var rows: [Row] = [], waits: [Row] = []
         var subtasks = subtaskWaits
         for ask in asks where ask.isIn(chatOf: agent) {

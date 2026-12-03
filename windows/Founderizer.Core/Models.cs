@@ -324,6 +324,10 @@ public enum FileSymbol { Picture, Pdf, Zip, Text }
 /// `recommended` (owner API 1.269, feature `need_recommended`): the answer that the agent that raised the item
 /// recommends, one of `options` word for word or, on an item with no options, a line of its own words; null on an item
 /// with none (<see cref="NeedRecommended"/>). No check of a pressed card compares it.</summary>
+/// <summary>One asking agent's own words behind Details (owner feature `need_question_fold`, API 1.427), shown inside a
+/// closed fold (`&lt;Agent&gt;'s question`).</summary>
+public sealed record NeedAskedQuestion(string Agent, string Text);
+
 public sealed record OwnerNeed(
     long Id,
     string Title,
@@ -346,6 +350,7 @@ public sealed record OwnerNeed(
     string? GithubApp = null,
     long? AddDevice = null,
     string? Details = null,
+    IReadOnlyList<NeedAskedQuestion>? AskedQuestions = null,
     bool? Multi = null,
     IReadOnlyList<long>? Chose = null,
     long? ReplacedBy = null,

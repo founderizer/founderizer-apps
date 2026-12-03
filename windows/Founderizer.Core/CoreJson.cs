@@ -29,6 +29,7 @@ namespace Founderizer.Core;
 [JsonSerializable(typeof(MobileAgent))]
 [JsonSerializable(typeof(OwnerNeed))]
 [JsonSerializable(typeof(OwnerNeed[]))]
+[JsonSerializable(typeof(NeedAskedQuestion))]
 [JsonSerializable(typeof(MobileTaskHead))]
 [JsonSerializable(typeof(MobileTaskHead[]))]
 [JsonSerializable(typeof(MobileChatItem))]
