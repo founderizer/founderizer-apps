@@ -143,8 +143,11 @@ struct FleetView: View {
         .windowButtonsCentred(inBand: FleetSpace.lights * zoom)
         // The glyphs of the agents come from the hub's list of agents, in its order.
         .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-        .environment(\.glyphPresence, glyphPresences)
+        .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
         .environment(\.glyphAdding, Set((store.state?.agents ?? []).map(\.name).filter(store.isAdding)))
+        // a task from one agent to another: their avatars look at each other (`AvatarGaze.see`); the reading's window
+        // holds each new task, and `tasks` would load the whole history at each body evaluation (R24's cursor list)
+        .onChange(of: store.state?.windowTasks.lazy.map(\.id).max()) { AvatarGaze.see(store.state) }
         .ignoresSafeArea(.container, edges: .top)
         .onAppear { store.notifications.showWindow = { openWindow(id: "fleet") } }
         .onAppear { store.openReportWindow = { openWindow(id: FounderizerApp.reportWindow) } }
@@ -196,14 +199,14 @@ struct FleetView: View {
         .fleetModal(item: $store.deleting) { request in
             AgentDeleteCard(store: store, agent: request.agent) { store.deleting = nil }
                 .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences)
+                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
         }
         // The search card, from the sidebar's magnifier and ⌘K. It stands in a window of its own, so the glyphs get
         // the team and the presences the window gives every other glyph.
         .fleetModal(item: $searching) { _ in
             SearchPalette(store: store) { searching = nil }
                 .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences)
+                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
         }
         // **Shared agent task-cost drilldown modal** (`FleetStore.agentTasks`, `AgentTasksModal`), opened by clicking
         // an agent row on `Agents` or `Settings › Stats`. Attached before `detail` so clicking a task row inside it
@@ -218,7 +221,7 @@ struct FleetView: View {
                             done: { store.agentTasks = nil })
                 .id("\(store.hub)/\(card.agent)")
                 .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences)
+                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
         }
         // **A task and a job open as one card over the window** (`FleetStore.detail`, `DetailCardView`): the job level
         // as high as its content, the task level and an ask's card at their own size, built once (`sized`). Esc goes one
@@ -228,7 +231,7 @@ struct FleetView: View {
                     keepsTop: { String(describing: $0.shown) }, name: SetupChannel.detailWindow) { card in
             DetailCardView(store: store, card: card)
                 .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences)
+                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
                 // The card's window is in no scene of SwiftUI's: it takes the main window's phase, by which the live
                 // view of a task's desktop runs (`DesktopView`).
                 .environment(\.scenePhase, scenePhase)
@@ -239,7 +242,7 @@ struct FleetView: View {
         .fleetModal(item: $store.secretCard) { card in
             SecretsPage(store: store, card: card)
                 .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences)
+                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
         }
         // **The take-over card** (`TakeOverCard`; the owner's "Yes, build it" of 21 November 2026): as large as the
         // window allows, so the agent's screen is as large as it can be. Esc and a click on the dimmed window close it
@@ -250,7 +253,7 @@ struct FleetView: View {
                 // one view for each card: a second card never keeps the first one's state
                 TakeOverCard(store: store, screen: screen).id(item.id)
                     .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                    .environment(\.glyphPresence, glyphPresences)
+                    .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
             }
         }
     }
@@ -382,6 +385,9 @@ struct FleetView: View {
     }
 
     /// Every agent's presence as its sidebar row reads it, for the glyphs that are given none (`AgentGlyph`).
+    /// The agents that think on his newest chat message, for the avatars (`glyphThinks`).
+    private var glyphThinks: Set<String> { Set((store.state?.agents ?? []).map(\.name).filter(store.thinks)) }
+
     private var glyphPresences: [String: AgentPresence] {
         guard let state = store.state else { return [:] }
         var presences: [String: AgentPresence] = [:]
@@ -1116,6 +1122,8 @@ struct FleetView: View {
             // (D-7), which takes a pasted picture while the owner writes in it, as on Needs you.
             .pasteAttachments(store: store, composer: composerFocused ? composer : nil)
             .keyPasteGuard(store: store, composer: composerFocused && SecretEntryView.isOffered(by: store) ? composer : nil)
+            // while he writes, the agent's avatar watches the box (`AvatarGaze`)
+            .background(AvatarGazeSpot(agent: store.chatAgent, watching: composerFocused))
             // A file dropped on the composer is picked, as one chosen with the plus.
             .stageDroppedFiles(store: store, composer: composer)
             .chatColumn().padding(.top, 10).padding(.bottom, FleetSpace.under)
@@ -1150,6 +1158,8 @@ struct FleetView: View {
             store.heldKey = HeldKey(composer: composer, hold: .text)
             return
         }
+        // its avatar reads his message, then thinks (`AvatarGaze`)
+        AvatarGaze.sent(to: store.chatAgent)
         Task { await store.send() }
     }
 

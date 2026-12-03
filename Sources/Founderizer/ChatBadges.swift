@@ -2,6 +2,7 @@ import AppKit
 import FleetCore
 import FleetMark
 import SwiftUI
+import os
 import Synchronization
 
 /// **A name in a chat's message is a badge, as on a request's card** (the owner, 20 November 2026: "ok but use always
@@ -107,13 +108,15 @@ enum ChatBadgeText {
             kern(at: badge.end, end)
             if badge.room { kern(at: badge.characters.lowerBound - 1, width) }
         }
-        // the characters, only where a badge ends on the character after its name (a line written right to left)
-        let characters = words.badges.contains(where: \.endAfter) ? Array(words.text.characters) : []
+        // the characters: the words of each badge (`Entry.words`), and the character after a name, where a badge ends
+        // on it (a line written right to left)
+        let characters = Array(words.text.characters)
         let badges = words.badges.map {
             ChatBadgeMap.Entry(index: $0.index, target: $0.target, utf16: moved($0.utf16),
                                room: $0.room || $0.leads ? width : nil,
                                before: spaced && $0.leads ? 0..<1 : moved($0.before), leads: $0.leads && !spaced,
-                               endAfter: $0.endAfter ? end : 0, endSpace: $0.endAfter && characters[$0.end].isWhitespace)
+                               endAfter: $0.endAfter ? end : 0, endSpace: $0.endAfter && characters[$0.end].isWhitespace,
+                               words: String(characters[$0.characters]))
         }
         guard links else { return Part(text: Text(text), badges: badges) }
         // the links of the words' own: each a part with its mark, all joined in one key
@@ -179,6 +182,10 @@ enum ChatBadgeMap {
         let endAfter: CGFloat
         /// That character is a space, where a line can break: a line that ends with it hangs it past its edge.
         var endSpace = false
+        /// The badge's words as they show: the name, and the role beside it where the message shows it. The view
+        /// test's probe of what a drawing drew (`BadgeDraws`); no drawing reads them. The text draws the words, and a
+        /// new name or role changes the text and the badge's ranges (`utf16`), so its renderer is another one anyway.
+        var words = ""
     }
 
     /// The badge of `run`, among `entries`: its first character's offset in the words (a layout's
@@ -281,8 +288,8 @@ struct ChatBadgeIcon: Equatable {
                               servers: [String: String]) -> ChatBadgeIcon {
         switch CardBadgeIcon.of(target, servers: servers) {
         case .glyph(let name):
-            return ChatBadgeIcon(room: .agent(GlyphTeams.look(of: name, in: team),
-                                              absent: presences[name] == .offline || presences[name] == .unknown))
+            return ChatBadgeIcon(room: .agent(AvatarTeams.look(of: name, in: team),
+                                              absent: CardBadge.away(presences[name])))
         case .symbol(let name):
             return ChatBadgeIcon(room: .symbol(name))
         case .skill:
@@ -313,13 +320,13 @@ struct ChatBadgeIcon: Equatable {
     }
 
     /// The badge in `frame`, with this icon in the room of `room`'s line, as the card draws it (`CardBadge.draw`); an
-    /// agent's glyph from its kept paths (`ChatGlyph`), and a symbol resolved once in a drawing (`drawn`).
+    /// agent's avatar from its kept picture (`AvatarBadges`), and a symbol resolved once in a drawing (`drawn`).
     func draw(_ frame: CGRect, room: CGRect?, over: Bool, in context: inout GraphicsContext, drawn: inout Drawn) {
         let place = room.map { CardBadge.icon(room: $0, frame: frame) }
         switch self.room {
-        case .glyph(let kind, let light, let deep):
+        case .avatar(let index, let asleep):
             CardBadge.draw(frame, over: over, room: .mark, at: place, in: &context) { context, place in
-                ChatGlyph.draw(kind, light: light, deep: deep, in: place, context: &context)
+                AvatarBadges.draw(index, asleep: asleep, in: place, context: &context)
             }
         case .symbol(let name):
             CardBadge.draw(frame, over: over, room: .mark, at: place, in: &context) { context, place in
@@ -350,36 +357,26 @@ struct ChatBadgeIcon: Equatable {
     }
 }
 
-/// **An agent's glyph in a chat's badge**, drawn as a card draws it (`CardBadge.draw`), from its outline and core made
-/// once for each kind: making them, where the lobes and the moon join and cut paths, took two thirds of the drawing of
-/// a message of 150 badges (4.3 of 6.6 ms, a debug build, 21 November 2026).
-enum ChatGlyph {
-    /// The side of the square that the kept paths fill.
-    private static let side: CGFloat = 100
-    private static let kept = Mutex<[GlyphKind: (outline: Path, core: Path)]>([:])
-
-    static func draw(_ kind: GlyphKind, light: Color, deep: Color, in place: CGRect, context: inout GraphicsContext) {
-        let paths = kept.withLock { kept in
-            if let paths = kept[kind] { return paths }
-            let square = CGRect(x: 0, y: 0, width: side, height: side)
-            let paths = (outline: GlyphOutline(kind: kind).path(in: square), core: GlyphCore(kind: kind).path(in: square))
-            kept[kind] = paths
-            return paths
-        }
-        // the shapes stand in the square in the middle of their place
-        let scale = min(place.width, place.height) / side
-        let move = CGAffineTransform(translationX: place.midX - side * scale / 2, y: place.midY - side * scale / 2)
-            .scaledBy(x: scale, y: scale)
-        context.fill(paths.outline.applying(move),
-                     with: .linearGradient(Gradient(colors: [light, deep]), startPoint: place.origin,
-                                           endPoint: CGPoint(x: place.maxX, y: place.maxY)))
-        context.fill(paths.core.applying(move), with: .color(kind == .moon ? light : .white.opacity(GlyphLook.coreOpacity)))
+/// **How many times the badges of the app's words were drawn**, by a chat's renderer (`ChatBadgeRenderer`) and by a
+/// card's canvas (`CardBadgeCanvas`): each drawing is on the GPU. **A hook for a view test, in the app that ships**: the
+/// test reads them, to see that a new presence of an agent that the words do not name draws none of their badges again,
+/// and that a badge whose own agent or role changed draws again (`BadgeRedrawTests`). Its cost is small: one lock that
+/// nothing else holds, a count and the words of the badges of one drawing (a few short strings), at each drawing of
+/// badges, which comes only when a badge changes.
+enum BadgeDraws {
+    /// The drawings, and the words of the badges of the last one.
+    struct Seen: Sendable {
+        var count = 0
+        var words: [String] = []
     }
+
+    static let chat = OSAllocatedUnfairLock(initialState: Seen())
+    static let card = OSAllocatedUnfairLock(initialState: Seen())
 }
 
 /// **The badges of a chat's words, drawn with the words** (`chatBadges`): SwiftUI calls it when it draws the text, never
 /// at a frame of a scroll that only moves the text.
-private struct ChatBadgeRenderer: TextRenderer {
+private struct ChatBadgeRenderer: TextRenderer, Equatable {
     /// The text's badges (`ChatBadgeText`).
     let badges: [ChatBadgeMap.Entry]
     /// The block's place in its message (`ChatBadgePart.badge`).
@@ -402,7 +399,20 @@ private struct ChatBadgeRenderer: TextRenderer {
     /// a column of 780 points ended at 795 points with that padding, and at 775.5 with none and in the field).
     var displayPadding: EdgeInsets { EdgeInsets(top: CardBadge.bleed, leading: lead, bottom: CardBadge.bleed, trailing: 0) }
 
+    /// **Two renderers that draw the same badges are equal, so SwiftUI draws the words again only when one of these
+    /// changed**: a badge's place in the words (its ranges, which a new name or role moves) and its icon (the agent's
+    /// look and whether it is away). A renderer that was not equatable was new at each update of its block, and every agent's presence
+    /// is in the block's environment: a new presence of any agent of the team drew the badges of every block of the
+    /// chat again, those far out of view too, and each drawing used the GPU, which held about 224 MiB of the app's
+    /// graphics memory for over a second (item 9e of the Mac app's performance plan, 28 November 2026).
+    nonisolated static func == (lhs: ChatBadgeRenderer, rhs: ChatBadgeRenderer) -> Bool {
+        lhs.badges == rhs.badges && lhs.block == rhs.block && lhs.lead == rhs.lead && lhs.icons == rhs.icons
+            && lhs.found === rhs.found
+    }
+
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        let shown = badges.map(\.words)
+        BadgeDraws.chat.withLock { $0.count += 1; $0.words = shown }
         var drawn = ChatBadgeIcon.Drawn(), parts: [ChatBadgePart] = []
         for line in layout {
             for badge in ChatBadgeMap.badges(of: line, entries: badges, offset: .zero, leading: lead > 0) {
@@ -591,6 +601,8 @@ private struct ChatBadgeLayer: ViewModifier {
     @Environment(\.glyphTeam) private var team
     @Environment(\.glyphPresence) private var presences
     @Environment(\.cardServerSymbols) private var servers
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.avatarsStill) private var still
 
     func body(content: Content) -> some View {
         if on {
@@ -598,15 +610,22 @@ private struct ChatBadgeLayer: ViewModifier {
                 .backgroundPreferenceValue(ChatBadgeSpots.self) { blocks in
                     if !blocks.isEmpty {
                         GeometryReader { proxy in
-                            ChatBadgeCanvas(blocks: ChatBadgeSpots.placed(blocks, in: proxy), team: team, presences: presences,
-                                            servers: servers, hovered: hovered, folded: fold != nil).equatable()
+                            let placed = ChatBadgeSpots.placed(blocks, in: proxy)
+                            ChatBadgeCanvas(blocks: placed, icons: ChatBadgeIcon.of(placed.flatMap { $0.parts.map(\.target) }, team: team,
+                                                                                     presences: presences, servers: servers),
+                                            hovered: hovered, folded: fold != nil).equatable()
                         }
                     }
                 }
                 .overlayPreferenceValue(ChatBadgeSpots.self) { blocks in
                     if !blocks.isEmpty {
                         GeometryReader { proxy in
-                            ChatBadgePress(blocks: ChatBadgeSpots.placed(blocks, in: proxy), cut: fold, open: { openURL($0) },
+                            let placed = ChatBadgeSpots.placed(blocks, in: proxy)
+                            // the agents' avatars that a press makes react, none under Reduce Motion
+                            let icons: [CardNames.Target: ChatBadgeIcon] = reduceMotion || still ? [:]
+                                : ChatBadgeIcon.of(placed.flatMap { $0.parts.map(\.target) }, team: team, presences: presences,
+                                                   servers: servers).filter { if case .avatar = $0.value.room { true } else { false } }
+                            ChatBadgePress(blocks: placed, cut: fold, icons: icons, open: { openURL($0) },
                                            hover: { hovered = $0 }).equatable()
                         }
                         // the names keep their links for the keyboard and VoiceOver, as a card's press (`LinkPresses`)
@@ -622,25 +641,23 @@ private struct ChatBadgeLayer: ViewModifier {
 }
 
 /// **The card's canvas behind a message's badges** (`CardBadges`), drawn again only when its badges move within the
-/// message or the pointer comes onto one: a frame of the chat's scroll gives it the same badges. Folded words have no
+/// message, an icon that it draws changes or the pointer comes onto one: a frame of the chat's scroll gives it the same
+/// badges, and a new presence of an agent that none of its badges names gives it the same icons. Folded words have no
 /// field: the renderer draws their badges, and the canvas only adds to the one under the pointer, so that it fills as
 /// much as a card's.
 private struct ChatBadgeCanvas: View, Equatable {
     let blocks: [ChatBadgeSpots.Placed]
-    let team: [String]
-    let presences: [String: AgentPresence]
-    let servers: [String: String]
+    /// What each badge shows before its name: only the agents that its badges name, by their look and presence.
+    let icons: [CardNames.Target: ChatBadgeIcon]
     let hovered: String?
     let folded: Bool
 
     nonisolated static func == (lhs: ChatBadgeCanvas, rhs: ChatBadgeCanvas) -> Bool {
-        lhs.blocks == rhs.blocks && lhs.team == rhs.team && lhs.presences == rhs.presences && lhs.servers == rhs.servers
-            && lhs.hovered == rhs.hovered && lhs.folded == rhs.folded
+        lhs.blocks == rhs.blocks && lhs.icons == rhs.icons && lhs.hovered == rhs.hovered && lhs.folded == rhs.folded
     }
 
     var body: some View {
         let parts = ChatBadgeSpots.parts(blocks)
-        let icons = ChatBadgeIcon.of(parts.map(\.target), team: team, presences: presences, servers: servers)
         Canvas { context, _ in
             context.translateBy(x: CardBadge.bleed, y: CardBadge.bleed)     // the message's own places
             var drawn = ChatBadgeIcon.Drawn()
@@ -671,17 +688,21 @@ private struct ChatBadgePress: NSViewRepresentable, Equatable {
         let badge: String
         let frame: CGRect
         let url: URL?
+        /// The agent's avatar that it shows, which a press makes react (`AvatarReaction`).
+        var avatar: AvatarReaction.Target? = nil
     }
 
     let blocks: [ChatBadgeSpots.Placed]
     /// Where a fold cuts the words: no press stands under it (`LinkPresses.shown`).
     let cut: CGFloat?
+    /// The icons of the badges that show an agent's avatar (none under Reduce Motion).
+    let icons: [CardNames.Target: ChatBadgeIcon]
     let open: (URL) -> Void
     /// The pointer came onto a badge, or left every badge (nil).
     let hover: (String?) -> Void
 
     nonisolated static func == (lhs: ChatBadgePress, rhs: ChatBadgePress) -> Bool {
-        lhs.blocks == rhs.blocks && lhs.cut == rhs.cut
+        lhs.blocks == rhs.blocks && lhs.cut == rhs.cut && lhs.icons == rhs.icons
     }
 
     func makeNSView(context: Context) -> PressView { PressView() }
@@ -690,7 +711,11 @@ private struct ChatBadgePress: NSViewRepresentable, Equatable {
         view.open = open
         view.hover = hover
         let spots = ChatBadgeSpots.parts(blocks).compactMap { part in
-            LinkPresses.shown(part.frame, above: cut).map { Spot(badge: part.badge, frame: $0, url: part.target.url) }
+            LinkPresses.shown(part.frame, above: cut).map {
+                Spot(badge: part.badge, frame: $0, url: part.target.url,
+                     avatar: CardBadge.avatar(icons[part.target]?.room,
+                                              at: part.room.map { CardBadge.icon(room: $0, frame: part.frame) }))
+            }
         }
         if view.spots != spots {
             view.spots = spots
@@ -698,15 +723,45 @@ private struct ChatBadgePress: NSViewRepresentable, Equatable {
         }
     }
 
-    final class PressView: NSView {
-        var spots: [Spot] = []
+    final class PressView: NSView, AvatarSpot {
+        var spots: [Spot] = [] {
+            didSet { if window != nil, spots.contains(where: { $0.avatar != nil }) { AvatarClock.shared.add(spot: self) } }
+        }
         var open: (URL) -> Void = { _ in }
         var hover: (String?) -> Void = { _ in }
         /// The badge that a press began on, which a release on it opens.
         private var pressed: Spot?
         private var current: String?
+        /// The reaction of each badge's avatar, by the badge.
+        private var reactions: [String: AvatarReaction] = [:]
 
         override var isFlipped: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                reactions.values.forEach { $0.end() }
+            } else if spots.contains(where: { $0.avatar != nil }) {
+                AvatarClock.shared.add(spot: self)
+            }
+        }
+
+        func poke(at windowPoint: NSPoint) {
+            let point = convert(windowPoint, from: nil)
+            for spot in spots {
+                guard let avatar = spot.avatar, AvatarReaction.hits(point, avatar) else { continue }
+                let reaction = reactions[spot.badge] ?? AvatarReaction(host: self)
+                reactions[spot.badge] = reaction
+                reaction.play(avatar)
+            }
+        }
+
+        var middles: [NSPoint] { spots.compactMap { $0.avatar }.map { convert(AvatarReaction.middle(of: $0), to: nil) } }
+
+        func holds(_ windowPoint: NSPoint) -> Bool {
+            let point = convert(windowPoint, from: nil)
+            return spots.contains { $0.avatar?.square.contains(point) ?? false }
+        }
         private func spot(at event: NSEvent) -> Spot? {
             let point = convert(event.locationInWindow, from: nil)
             return spots.first { $0.frame.contains(point) }

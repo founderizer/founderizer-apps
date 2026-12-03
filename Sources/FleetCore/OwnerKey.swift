@@ -81,6 +81,15 @@ public enum OwnerStatement {
                    "agent": .text(agent), "machine": .text(machine), "at": .number(at)])
     }
 
+    /// **The typed grant of a model account's key** (the typed model-key grant, 1 December 2026): a `grant` that also
+    /// names `site`, the site of the account's provider from this app's own table (`ModelProvider.keySite`), never text
+    /// from the hub. The central vault keeps it as a grant only for a key whose own saved site is that one, so a hub
+    /// that names another secret as the account's key gets no grant of it (`vault.py` `check_model_grant`).
+    public static func modelGrant(fleet: String, login: String, agent: String, machine: String, site: String, at: Int) -> String {
+        canonical(["v": .number(1), "kind": .text("model_grant"), "fleet": .text(fleet), "login": .text(login.lowercased()),
+                   "agent": .text(agent), "machine": .text(machine), "site": .text(site), "at": .number(at)])
+    }
+
     /// The owner took the secret back from the agent: its grant no longer lets the vault seal it.
     public static func ungrant(fleet: String, login: String, agent: String, at: Int) -> String {
         canonical(["v": .number(1), "kind": .text("ungrant"), "fleet": .text(fleet), "login": .text(login.lowercased()),

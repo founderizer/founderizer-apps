@@ -9,6 +9,9 @@ import SwiftUI
 // `Shape` and `Color` and nothing else, which is why it is its own target rather than a part of `FleetCore`: the hub
 // client and the models stay free of a UI framework.
 //
+// **The Mac app draws an agent's avatar in its place** (`AvatarLook`, the owner's "Yes, use these" of 28 November 2026);
+// the iPhone app and the Windows app draw the glyph until their avatars come, and a text's badges on the Mac still do.
+//
 // Nothing here may change without changing both apps' pictures. `FleetMarkTests` holds the marks of the owner's
 // fleet, so a change to the hash or to the tables fails the build instead of quietly giving an agent a new face.
 

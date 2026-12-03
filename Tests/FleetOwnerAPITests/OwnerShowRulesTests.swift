@@ -1103,11 +1103,14 @@ struct OwnerShowRulesTests {
                 found.append("\(file.lastPathComponent): \(events)")
             }
         }
-        // **The eleven watches of the app's own events**, by file and by the events that each takes.
+        // **The fourteen watches of the app's own events**, by file and by the events that each takes.
         #expect(found == [
             // an answered mark's hover tag goes: it only draws, so it asks nothing, and a dropped click takes it too
             "AnsweredMarkView.swift: [.scrollWheel, .leftMouseDown, .rightMouseDown, .keyDown]",
             "AttachmentViews.swift: .keyDown",                      // Command and V with a file: asks `holdsKeys`
+            // a press pokes the avatar under it: it only draws and hands the press back untouched, so it asks nothing,
+            // and a dropped click pokes it too
+            "AvatarViews.swift: .leftMouseDown",
             "ChatQuoteUI.swift: [.leftMouseUp, .keyUp, .leftMouseDown, .rightMouseDown, .scrollWheel]",  // Quote pill and inline popover: asks `reaches` and `holdsKeys`
             "ChatSelection.swift: [.leftMouseDown, .rightMouseDown, .otherMouseDown]",   // a chat's pressed row: asks `reaches` and its window
             "FleetMenu.swift: kinds",                               // the app's menu while it is open (four, below)

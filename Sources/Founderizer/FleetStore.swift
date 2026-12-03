@@ -74,6 +74,7 @@ final class FleetStore {
         didSet {
             if oldValue?.db != state?.db { copies.show(hub: hub, database: state?.db) }
             AgentNames.shared.read((state?.agents ?? []).map { ($0.name, $0.title) })
+            AvatarTeams.read(state?.agents ?? [])     // the avatar that the hub keeps for each agent (UI-API 1.426)
             askedByMeCache = nil
             askCache = nil; subtaskWaitsCache = nil; waitingCache = [:]; workCards = [:]
             openTasksByAgent = Dictionary(grouping: (state?.windowTasks ?? []).lazy.filter { !$0.isTerminal }, by: \.owner)

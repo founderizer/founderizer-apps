@@ -116,13 +116,42 @@ public static class StartAgain
         created >= build.Began - DeviceSlack && created <= (build.MadeAt ?? build.Began) + DeviceWindow;
 
     /// <summary>**The machine that this build made still runs**: its one device is there, and Tailscale says that it
-    /// holds its connection, or this PC's own Tailscale shows one of its addresses online.</summary>
-    public static bool IsAlive(BuildRecord build, IReadOnlyList<FleetDevice> devices, IReadOnlySet<string> online,
+    /// holds its connection, or this PC's own Tailscale shows one of its addresses online. A server that runs is not a
+    /// server that is gone, whatever one token's list says. With no reading of this PC's own Tailscale (<paramref
+    /// name="online"/> null) the device may still run (<see cref="MayRun"/>).</summary>
+    public static bool IsAlive(BuildRecord build, IReadOnlyList<FleetDevice> devices, IReadOnlySet<string>? online,
                                IReadOnlySet<string>? thisPc = null, string? thisPcName = null, IReadOnlyList<BuildRecord>? rivals = null) =>
-        Device(build, devices, thisPc, thisPcName, rivals) is { } device && (device.Connected || online.Overlaps(device.Addresses));
+        Device(build, devices, thisPc, thisPcName, rivals) is { } device && MayRun(device, online);
 
-    /// <summary>The addresses that this PC's own Tailscale shows online now, out of its <c>tailscale status --json</c>.</summary>
-    public static IReadOnlySet<string> OnlineAddresses(string? json) => Addresses(json, peers: true);
+    /// <summary>**This device may still run** (the Mac's <c>mayRun</c>): Tailscale says that it holds its connection, or
+    /// this PC's own Tailscale shows one of its addresses online. With no reading of this PC's own Tailscale (<paramref
+    /// name="online"/> null) that is not known, and not known is never "off": the device is then one that may still
+    /// run.</summary>
+    internal static bool MayRun(FleetDevice device, IReadOnlySet<string>? online) =>
+        online is null || device.Connected || online.Overlaps(device.Addresses);
+
+    /// <summary>The addresses that this PC's own Tailscale shows online now, out of its <c>tailscale status --json</c>.
+    /// **Null when there is no reading** (the Mac's <c>onlineAddresses</c>): no answer, an empty one, words that are not
+    /// its JSON object, and every status whose <c>BackendState</c> is not the text "Running" (none, one of another kind,
+    /// or another state: a Tailscale that does not run sees no device online). No reading says nothing of a device: it
+    /// is not known, never "offline". A Tailscale that runs and sees no device gives an empty set.</summary>
+    public static IReadOnlySet<string>? OnlineAddresses(string? json)
+    {
+        if (string.IsNullOrEmpty(json)) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("BackendState", out var state) ||
+                state.ValueKind != JsonValueKind.String || state.GetString() != "Running")
+                return null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+        return Addresses(json, peers: true);
+    }
 
     /// <summary>This PC's own addresses on the private network, out of its <c>tailscale status --json</c>.</summary>
     public static IReadOnlySet<string> OwnAddresses(string? json) => Addresses(json, peers: false);
@@ -342,8 +371,9 @@ public static class StartAgain
         Task DeleteDeviceAsync(string id, CancellationToken cancel);
         /// <summary>This PC's own addresses on the private network, and its own name.</summary>
         Task<(IReadOnlySet<string> Addresses, string? Name)> ThisPcAsync(CancellationToken cancel);
-        /// <summary>The addresses that this PC's own Tailscale shows online now.</summary>
-        Task<IReadOnlySet<string>> OnlineAsync(CancellationToken cancel);
+        /// <summary>The addresses that this PC's own Tailscale shows online now (<see cref="OnlineAddresses"/>), or null
+        /// when there is no reading: a device then may still run (<see cref="MayRun"/>).</summary>
+        Task<IReadOnlySet<string>?> OnlineAsync(CancellationToken cancel);
         /// <summary>A provider took a deletion of this server from this app, in this start of the app.</summary>
         void NoteDeleted(CloudProvider provider, string id);
         void ForgetDeleted(CloudProvider provider, string id);
@@ -363,7 +393,9 @@ public static class StartAgain
     /// fails** (the Mac's <c>run</c>). A step that is done never runs again, so Try again goes on at the step that
     /// failed. Nothing after a failed step runs, and **the app's own step runs last and only when every step before it is
     /// done**. A server that the provider does not have for this token, and whose machine still runs, is not deleted:
-    /// its step fails with the provider's own answer. It asks the hub nothing, and no clock ends a step.</summary>
+    /// its step fails with the provider's own answer. With no reading of this PC's own Tailscale, a machine that the
+    /// private network has may still run (<see cref="MayRun"/>): its server's 404 is no deletion, and the machines' step
+    /// does not remove it. It asks the hub nothing, and no clock ends a step.</summary>
     public static async Task<IReadOnlyList<Step>> RunAsync(IReadOnlyList<Step> given, IReadOnlyList<BuildRecord> builds,
                                                            IReadOnlyList<BuildRecord> rivals, IWork work, Action<IReadOnlyList<Step>>? tell = null,
                                                            CancellationToken cancel = default)
@@ -457,8 +489,10 @@ public static class StartAgain
                                 var id = build.ServerId ?? "";
                                 var provider = CloudProviders.FromRaw(build.Provider);
                                 var deletedHere = provider is { } p && gone.Contains(p.Raw() + "|" + id);
-                                if (!deletedHere && (device.Connected || online.Overlaps(device.Addresses)) &&
-                                    !(provider is { } q && work.DeletedBefore(q, id)))
+                                // A machine that runs is not removed, unless the provider took its server's deletion
+                                // (in this run, or from this app before). With no reading of this PC's own Tailscale, it
+                                // may still run.
+                                if (!deletedHere && MayRun(device, online) && !(provider is { } q && work.DeletedBefore(q, id)))
                                     throw new Stop($"{current} is not deleted", Words.StillCosts);
                                 await work.DeleteDeviceAsync(device.Id, cancel).ConfigureAwait(false);
                             }

@@ -280,7 +280,8 @@ struct ChatRow<Mark: View, Trailing: View>: View {
             // The name begins where the title of every navigation row above it begins, as the agent's name does
             // on the first card of its chat's panel, which is this row's size.
             HStack(spacing: FormMetrics.markColumn + FormMetrics.markGap - Self.glyph) {
-                mark.frame(width: Self.glyph, height: Self.glyph)
+                // the pointer on the row: its avatar notices him
+                mark.frame(width: Self.glyph, height: Self.glyph).environment(\.glyphRowHovered, hovered)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         AgentNameLine(agent: agent, emphasized: emphasized)

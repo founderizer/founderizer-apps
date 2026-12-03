@@ -8,9 +8,11 @@ import SwiftUI
 // to create the agent I think?", and "Yes, build it" to the full sequence of the moving mock-up in
 // `founderizer-plans/agent-icon-making-2026-11-20/mock.html`, the reference for every time and size).
 //
-// On "Adding <agent>" and "Setting up <agent>" the glyph draws itself as a designer would: a point of light, a dotted
-// circle and hairlines, the construction lines of its own shape (`GlyphSketch`), the point drawing the outline over
-// them, the colour growing from the middle, the point becoming the inner mark, one jump with a ring and six rays.
+// On "Adding <agent>" and "Setting up <agent>" the agent's avatar draws itself as a designer would: a point of light, a
+// dotted circle and hairlines, the construction lines of its own shape (`GlyphSketch(avatar:in:)`: the rays from its
+// centre that its outline is cast with, and the line of its eyes), the point drawing the outline over them, the colour
+// growing from the middle, the point landing between its closed eyes, one jump with a ring and six rays, and **the eyes
+// open for the first time** (the owner's "Yes, use these" of 28 November 2026; then they blink on their own).
 // That plays one time, in about 11 s. Then, until the chat opens, the light of the moving words passes over it too, a
 // short light goes round its outline, and a soft ring goes out every 5.6 s. The chat opens the moment it is ready,
 // also in the middle of the sequence. Under Reduce Motion the glyph stands still, as it did (`AgentGlyph`).
@@ -31,15 +33,14 @@ import SwiftUI
 /// `GlyphSize.making`).
 struct MakingGlyph: View {
     let name: String
-    let kind: GlyphKind
-    let light: Color
-    let deep: Color
+    /// The agent's avatar, which makes itself: its outline, its colour and its eyes.
+    let look: AvatarLook
     /// The step's moving words, whose light passes over the glyph too.
     let words: String
     let size: CGFloat
 
     var body: some View {
-        MakingLayers(name: name, kind: kind, light: NSColor(light), deep: NSColor(deep), words: words)
+        MakingLayers(name: name, look: look, words: words)
             .frame(width: size * 2, height: size * 2)
             .padding(-size / 2)
             .allowsHitTesting(false)
@@ -92,6 +93,16 @@ struct MakingGlyph: View {
         makings[name] = making
     }
 
+    /// **A making that began `elapsed` seconds ago and went on all the time** (`AvatarCreation`'s `startedAt`): the
+    /// glyph that shows it now goes on from that frame, and so does one that shows again later with the same start.
+    static func resume(_ name: String, elapsed: CFTimeInterval) {
+        var making = makings[name] ?? Making()
+        making.shown = max(0, elapsed)
+        making.since = making.views > 0 ? CACurrentMediaTime() : nil
+        makings[name] = making
+        for view in live.allObjects where view.name == name { view.play() }
+    }
+
     /// **A new making begins now**: his press on Add agent, also for a name that an agent had before (one removed and
     /// added again). The glyph that shows it starts again from its first part.
     static func restart(_ name: String) {
@@ -105,14 +116,12 @@ struct MakingGlyph: View {
 
 private struct MakingLayers: NSViewRepresentable {
     let name: String
-    let kind: GlyphKind
-    let light: NSColor
-    let deep: NSColor
+    let look: AvatarLook
     let words: String
 
     func makeNSView(context: Context) -> GlyphMakingView { GlyphMakingView() }
     func updateNSView(_ view: GlyphMakingView, context: Context) {
-        view.show(name: name, kind: kind, light: light, deep: deep, words: words)
+        view.show(name: name, look: look, words: words)
     }
 }
 
@@ -337,11 +346,10 @@ private struct Play {
 /// The layers of a glyph that makes itself, on a square twice the glyph's side with the glyph in its middle.
 final class GlyphMakingView: NSView {
     private(set) var name = ""
-    private var kind: GlyphKind?
-    private var light = NSColor.white, deep = NSColor.gray
+    private var look: AvatarLook?
     private var words = ""
-    /// What the layers are drawn for: its kind, its colours and its size.
-    private var drawn: (kind: GlyphKind, light: NSColor, deep: NSColor, size: CGSize)?
+    /// What the layers are drawn for: its avatar, its size and the screen's scale.
+    private var drawn: (look: AvatarLook, size: CGSize, scale: CGFloat)?
     private let stage = CALayer()
     private var plays: [Play] = []
     /// The light of the moving words: its band, the words' width, and the width that its pass was made for.
@@ -368,7 +376,7 @@ final class GlyphMakingView: NSView {
     /// A click goes to what is under the glyph.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func show(name: String, kind: GlyphKind, light: NSColor, deep: NSColor, words: String) {
+    func show(name: String, look: AvatarLook, words: String) {
         if name != self.name {
             // Another agent in the same place goes on from its own clock.
             if counted { GlyphMakingClock.hides(self.name); GlyphMakingClock.shows(self, name) }
@@ -382,23 +390,22 @@ final class GlyphMakingView: NSView {
             wordsWidth = ceil((words as NSString).size(withAttributes: [.font: font]).width)
             needsLayout = true
         }
-        if kind != self.kind || light != self.light || deep != self.deep {
-            self.kind = kind
-            self.light = light
-            self.deep = deep
+        if look != self.look {
+            self.look = look
             needsLayout = true
         }
     }
 
     override func layout() {
         super.layout()
-        guard let kind, bounds.width > 0, bounds.height > 0 else { return }
-        if let drawn, drawn.kind == kind, drawn.light == light, drawn.deep == deep, drawn.size == bounds.size {
+        let scale = window?.backingScaleFactor ?? 2
+        guard let look, bounds.width > 0, bounds.height > 0 else { return }
+        if let drawn, drawn.look == look, drawn.size == bounds.size, drawn.scale == scale {
             sweep()
             return
         }
-        drawn = (kind, light, deep, bounds.size)
-        build(kind)
+        drawn = (look, bounds.size, scale)
+        build(look)
         play()
         sweep()
     }
@@ -425,6 +432,8 @@ final class GlyphMakingView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         let scale = window?.backingScaleFactor ?? 2
+        // the avatar's pictures are painted for one scale
+        if let drawn, drawn.scale != scale { needsLayout = true }
         func set(_ layer: CALayer) {
             layer.contentsScale = scale
             if let mask = layer.mask { set(mask) }
@@ -478,18 +487,22 @@ final class GlyphMakingView: NSView {
 
     // MARK: building
 
-    /// The layers of one kind at one size, with the timeline of each property.
-    private func build(_ kind: GlyphKind) {
+    /// The layers of one avatar at one size, with the timeline of each property.
+    private func build(_ look: AvatarLook) {
         stage.sublayers?.forEach { $0.removeFromSuperlayer() }
         plays = []
         let side = bounds.width / 2, u = side / 100, scale = window?.backingScaleFactor ?? 2
         let glyph = CGRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
         let c = CGPoint(x: glyph.midX, y: glyph.midY)
-        let sketch = GlyphSketch(kind: kind, in: glyph)
+        let sketch = GlyphSketch(avatar: look, in: glyph)
         let times = FleetMotion.Making.self
-        let lightPaint = Paint(light), tip = lightPaint.lighter(saturation: 0.5, brightness: 0.97)
+        let lightPaint = Paint(red: look.top.red / 255, green: look.top.green / 255, blue: look.top.blue / 255, alpha: 1)
+        let tip = lightPaint.lighter(saturation: 0.5, brightness: 0.97)
         let hot = lightPaint.lighter(saturation: 0.38, brightness: 1)
-        let core = kind == .moon ? lightPaint : Paint.white(GlyphLook.coreOpacity)
+        // the avatar at rest in the glyph's square: its outline, and its eyes where they open
+        let still = AvatarSim.still(look, size: Double(side), state: .idle)
+        let outline = AvatarPainter.path(still.outline.map { CGPoint(x: $0.x + glyph.minX, y: $0.y + glyph.minY) })
+        let box = outline.boundingBoxOfPath
         // The time at which the pen has drawn a share of the way.
         let pen = { (share: CGFloat) in times.pen.at + times.pen.takes * Curve.pen.time(of: Double(share)) }
 
@@ -528,17 +541,28 @@ final class GlyphMakingView: NSView {
             opacity.move(at.at, at.takes, [(0, 1), (1, 0)])
             plays.append(Play(layer, "opacity", opacity))
         }
-        /// Each the colour of the glyph: its gradient from the light step at the top left to the deep step at the
-        /// bottom right of its square, as the glyph at rest (`AgentGlyph.figure`).
+        /// Each the colour of the avatar: its gradient from the top of its outline to the bottom, as its body.
         func colour(_ mask: CALayer) -> CAGradientLayer {
             let gradient = CAGradientLayer()
             gradient.frame = bounds
             gradient.contentsScale = scale
-            gradient.colors = [light.cgColor, deep.cgColor]
-            gradient.startPoint = CGPoint(x: glyph.minX / bounds.width, y: glyph.minY / bounds.height)
-            gradient.endPoint = CGPoint(x: glyph.maxX / bounds.width, y: glyph.maxY / bounds.height)
+            gradient.colors = [look.top.cgColor(), look.bottom.cgColor()]
+            gradient.startPoint = CGPoint(x: 0.5, y: box.minY / bounds.height)
+            gradient.endPoint = CGPoint(x: 0.5, y: box.maxY / bounds.height)
             gradient.mask = mask
             return gradient
+        }
+        /// A picture of the avatar's own painting, over the whole stage.
+        func picture(_ paint: (CGContext) -> Void) -> CALayer {
+            let layer = CALayer()
+            layer.frame = bounds
+            layer.contentsScale = scale
+            if let context = AvatarPainter.context(side: Double(bounds.width), scale: Double(scale)) {
+                context.translateBy(x: glyph.minX, y: glyph.minY)
+                paint(context)
+                layer.contents = context.makeImage()
+            }
+            return layer
         }
 
         // Part 1 and 2: the frame of lines and the sketch, which go together at the end.
@@ -634,7 +658,7 @@ final class GlyphMakingView: NSView {
         plays.append(Play(body, "transform.scale", jump))
 
         let fill = container(body)
-        fill.addSublayer(colour(shape(GlyphOutline(kind: kind).path(in: glyph), fill: .white(1))))
+        fill.addSublayer(picture { AvatarPainter.paintBody(still, in: $0, scale: Double(scale)) })
         var grows = Track(0.1), shows = Track(0.0)
         grows.move(times.colour.at, times.colour.takes, [(0, 0.1), (1, 1)], .grows)
         shows.move(times.colour.at, times.colour.takes, [(0, 0), (0.3, 1), (1, 1)], .grows)
@@ -678,23 +702,47 @@ final class GlyphMakingView: NSView {
             plays.append(Play(spark, "opacity", sparkOpacity))
         }
 
-        // The inner mark, at its place: a round one is the point itself, grown; any other shape takes the point's place
-        // as the point goes.
-        let round = [GlyphKind.clover, .flower, .squircle, .triangle, .drop].contains(kind)
-        let coreBox = GlyphCore(kind: kind).path(in: glyph).boundingRect
-        let grown = max(coreBox.width, coreBox.height) / 2 / (Units.point * u)
-        if !round {
-            let mark = shape(GlyphCore(kind: kind).path(in: glyph), fill: core)
-            mark.anchorPoint = CGPoint(x: sketch.end.x / bounds.width, y: sketch.end.y / bounds.height)
-            mark.position = sketch.end
-            body.addSublayer(mark)
-            var markScale = Track(1 / grown), markOpacity = Track(0.0), markPaint = Track(tip)
-            markScale.move(times.core.at, times.core.takes, [(0, 1 / grown), (0.65, 1.135), (1, 1)], .out)
-            markOpacity.move(times.core.at, times.core.takes * 0.4, [(0, 0), (1, 1)])
-            markPaint.move(times.core.at, times.core.takes, [(0, tip), (1, core)], .out)
-            plays.append(Play(mark, "transform.scale", markScale))
-            plays.append(Play(mark, "opacity", markOpacity))
-            plays.append(Play(mark, "fillColor", markPaint))
+        // **The eyes, where the point lands between them**: two sleeping curves, which open for the first time with the
+        // jump, blink once, and then blink on their own until the chat opens.
+        for (index, eye) in still.eyes.enumerated() {
+            let middle = CGPoint(x: eye.centre.x + glyph.minX, y: eye.centre.y + glyph.minY), a = eye.width * 0.95
+            var curve = Path()
+            curve.move(to: CGPoint(x: middle.x - a, y: middle.y - a * 0.1))
+            curve.addQuadCurve(to: CGPoint(x: middle.x + a, y: middle.y - a * 0.1),
+                               control: CGPoint(x: middle.x, y: middle.y + a * 0.75))
+            let closed = shape(curve, line: max(eye.width * 0.42, 1.1),
+                               stroke: Paint(red: AvatarColour.ink.red / 255, green: AvatarColour.ink.green / 255,
+                                             blue: AvatarColour.ink.blue / 255, alpha: 1))
+            closed.lineCap = .round
+            body.addSublayer(closed)
+            var closedOpacity = Track(0.0)
+            closedOpacity.move(times.eyesClosed.at, times.eyesClosed.takes, [(0, 0), (1, 1)])
+            closedOpacity.move(times.eyesOpen.at, times.eyesOpen.takes * 0.3, [(0, 1), (1, 0)])
+            plays.append(Play(closed, "opacity", closedOpacity))
+            // the open eye, which scales from its middle: a holder that blinks on its own, and the eye that opens in it
+            let blinker = container(body)
+            blinker.anchorPoint = CGPoint(x: middle.x / bounds.width, y: middle.y / bounds.height)
+            blinker.position = middle
+            var one = still
+            one.eyes = [eye]
+            let open = picture { AvatarPainter.paintEyes(one, in: $0) }
+            open.anchorPoint = blinker.anchorPoint
+            open.position = middle
+            blinker.addSublayer(open)
+            var opens = Track(0.08), openOpacity = Track(0.0)
+            opens.move(times.eyesOpen.at, times.eyesOpen.takes, [(0, 0.08), (1, 1)], .out)
+            opens.move(times.firstBlink.at, times.firstBlink.takes, [(0, 1), (0.42, 0.08), (1, 1)])
+            openOpacity.move(times.eyesOpen.at, times.eyesOpen.takes * 0.3, [(0, 0), (1, 1)])
+            plays.append(Play(open, "transform.scale.y", opens))
+            plays.append(Play(open, "opacity", openOpacity))
+            // the two eyes blink together, a little after each other's start: one clock
+            plays.append(Play(blinker, "transform.scale.y", rest: 1, from: times.blinks.at + Double(index) * 0.004) {
+                let blink = CAKeyframeAnimation(keyPath: "transform.scale.y")
+                blink.values = [1, 1, 0.08, 1].map { NSNumber(value: $0) }
+                blink.keyTimes = [0, 0.965, 0.98, 1]
+                blink.duration = times.blinks.every
+                return blink
+            })
         }
 
         // The point: from the middle to the outline's start, round the outline, and to the inner mark's place.
@@ -720,17 +768,12 @@ final class GlyphMakingView: NSView {
         point.addSublayer(dot)
         var dotScale = Track(0.0)
         dotScale.move(times.point.at, times.point.takes, [(0, 0), (0.6, 1.4), (1, 1)], .out)
-        dotScale.move(times.core.at, times.core.takes, [(0, 1), (0.65, 1.135 * grown), (1, grown)], .out)
+        dotScale.move(times.core.at, times.core.takes, [(0, 1), (0.65, 1.135), (1, 0.4)], .out)
         plays.append(Play(dot, "transform.scale", dotScale))
-        if round {
-            var dotPaint = Track(tip)
-            dotPaint.move(times.core.at, times.core.takes, [(0, tip), (1, core)], .out)
-            plays.append(Play(dot, "fillColor", dotPaint))
-        } else {
-            var dotOpacity = Track(1.0)
-            dotOpacity.move(times.core.at, times.core.takes * 0.4, [(0, 1), (1, 0)])
-            plays.append(Play(dot, "opacity", dotOpacity))
-        }
+        // the point goes as the two eyes come where it landed
+        var dotOpacity = Track(1.0)
+        dotOpacity.move(times.core.at, times.core.takes * 0.4, [(0, 1), (1, 0)])
+        plays.append(Play(dot, "opacity", dotOpacity))
 
         // Six short rays that go out with the ring.
         for index in 0..<6 {
@@ -752,7 +795,7 @@ final class GlyphMakingView: NSView {
 
         // Part 6: the words' light over the glyph, inside its outline.
         let lit = container(stage)
-        lit.mask = shape(GlyphOutline(kind: kind).path(in: glyph), fill: .white(1))
+        lit.mask = shape(Path(outline), fill: .white(1))
         band.colors = [Paint.white(0).cgColor, Paint.white(0.45).cgColor, Paint.white(0).cgColor]
         band.locations = [0, 0.5, 1]
         band.startPoint = CGPoint(x: 0, y: 0.5)

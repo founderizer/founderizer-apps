@@ -71,6 +71,11 @@ enum FleetMotion {
         /// round its outline, and a soft ring goes out every 5.6 s.
         static let light = (at: 10.9, takes: 0.4), comet = (at: 11.3, takes: 0.5, round: 4.2)
         static let pulse = (at: 13.4, every: 5.6)
+        /// **The avatar's eyes** (the owner's "Yes, use these" of 28 November 2026): closed, as two sleeping curves,
+        /// where the point lands between them; they open for the first time with the jump, blink once, and then blink
+        /// on their own every 4.6 s until the chat opens. A blink is 0.16 s, as the live eyes' (`AvatarSim`).
+        static let eyesClosed = (at: 9.55, takes: 0.3), eyesOpen = (at: 10.05, takes: 0.45)
+        static let firstBlink = (at: 11.1, takes: 0.16), blinks = (at: 13.0, every: 4.6)
     }
 }
 

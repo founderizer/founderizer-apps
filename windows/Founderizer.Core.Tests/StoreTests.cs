@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
@@ -398,6 +399,51 @@ public sealed class StoreTests
         var write = hub.Writes.Last();
         Assert.AreEqual(7, write.Body.GetProperty("attachments")[0].GetInt64());
         Assert.IsFalse(store.State.Staged.ContainsKey("agent:manager"), "a file that went leaves its composer");
+    }
+
+    /// <summary>**The X of a file that goes up takes it out at once and stops its upload** (the Mac's removeStaged, the
+    /// iPhone's theXStopsAnUpload of e557464c3e). The bug: the X did nothing while the file went up, so the file, and the
+    /// composer's Send with it, held for up to a file's whole limit (10 minutes) on a slow link; or the stopped upload
+    /// shows failure words on a file that he took out himself.</summary>
+    [TestMethod]
+    public async Task TheXOfAFileThatGoesUpTakesItOutAndStopsItsUpload()
+    {
+        // (5 s with no data: an upload that the X did not stop ends there, before the wait of 10 s below)
+        await using var store = await Store(options: new HubClientOptions { FileIdle = TimeSpan.FromSeconds(5) });
+        hub.SilentUploads = true;
+        var adding = store.AddFileAsync("agent:manager", "note.txt", "a note"u8.ToArray());
+        for (var i = 0; i < 500 && store.State.Uploading.IsEmpty; i++) await Task.Delay(10);
+        var file = store.State.Staged["agent:manager"].Single();
+        Assert.IsTrue(store.State.Uploading.Contains(file.RequestId), "the file goes up");
+        var clock = Stopwatch.StartNew();
+        store.RemoveFile("agent:manager", file.RequestId);
+        Assert.IsFalse(store.State.Staged.ContainsKey("agent:manager"), "the X takes the file out at once");
+        var words = await adding.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsTrue(clock.Elapsed < TimeSpan.FromSeconds(1), $"the upload ended after {clock.Elapsed.TotalSeconds:0.0} s");
+        Assert.IsNull(words, "no failure words for a file that he took out");
+        Assert.AreEqual((true, false, (string?)null),
+                        (store.State.Uploading.IsEmpty, store.State.Staged.ContainsKey("agent:manager"), store.State.FileError),
+                        "the stopped upload puts nothing back");
+    }
+
+    /// <summary>**A change of hub stops an upload to the hub of before** (the Mac's forgetFilesOfAnotherFleet): its number
+    /// would name a file of no fleet that this PC reads now. The bug: the upload holds on for up to a file's whole limit,
+    /// or its answer marks the file as on a hub that this PC left. The file stays, says that it did not go, and Send again
+    /// takes it to the hub of now.</summary>
+    [TestMethod]
+    public async Task AChangeOfHubStopsAnUploadAndItsFileStaysForSendAgain()
+    {
+        // (5 s with no data: an upload that the change did not stop ends there, before the wait of 10 s below)
+        await using var store = await Store(options: new HubClientOptions { FileIdle = TimeSpan.FromSeconds(5) });
+        hub.SilentUploads = true;
+        var adding = store.AddFileAsync("agent:manager", "note.txt", "a note"u8.ToArray());
+        for (var i = 0; i < 500 && store.State.Uploading.IsEmpty; i++) await Task.Delay(10);
+        using var other = new FakeHub();
+        Assert.IsNull(await store.ConnectAsync(other.Address.ToString()));
+        Assert.AreEqual(StoreState.ConnectionChanged, await adding.WaitAsync(TimeSpan.FromSeconds(10)));
+        var file = store.State.Staged["agent:manager"].Single();
+        Assert.AreEqual(((MessageAttachment?)null, StoreState.ConnectionChanged), (file.File, file.Failure));
+        Assert.IsTrue(Screens.Chip(store.State, file).ShowsSendAgain);
     }
 
     [TestMethod]

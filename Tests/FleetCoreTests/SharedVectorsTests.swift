@@ -69,6 +69,39 @@ struct SharedVectorsTests {
         #expect(key.isValidSignature(mine, for: Data(statement.utf8)))
     }
 
+    /// **The typed grant of a model account's key** (`owner-model-grant.json`, made with `vault.canonical` and checked
+    /// with `vault.owner_signed`): for each provider of `lifecycle.KEY_PROVIDERS`, the Mac's statement is the vault's
+    /// text, with the site of the app's own table (`ModelProvider.keySite`), and its signature verifies. Bugs: the app's
+    /// site of a provider is not the vault's, so the vault refuses each grant of that provider's key; a provider that the
+    /// hub has is missing here; the statement's text differs by a byte.
+    @Test func eachModelGrantIsTheVaultsTextWithTheAppsOwnSiteOfItsProvider() throws {
+        let v = try vector("owner-model-grant.json")
+        let publicKey = try #require(v["public_key"] as? String)
+        let point = try #require(Data(base64Encoded: publicKey))
+        let key = try P256.Signing.PublicKey(x963Representation: point)
+        let cases = try #require(v["cases"] as? [[String: Any]])
+        var providers: [String] = []
+        for item in cases {
+            let name = try #require(item["provider"] as? String)
+            let fields = try #require(item["fields"] as? [String: Any])
+            let statement = try #require(item["statement"] as? String)
+            let site = try #require(fields["site"] as? String)
+            let provider = try #require(ModelProvider(rawValue: name), "\(name)")
+            #expect(provider.keySite == site, "\(name)")
+            #expect(OwnerStatement.modelGrant(fleet: try #require(fields["fleet"] as? String),
+                                              login: try #require(item["login_given"] as? String),
+                                              agent: try #require(fields["agent"] as? String),
+                                              machine: try #require(fields["machine"] as? String), site: provider.keySite,
+                                              at: try #require(fields["at"] as? NSNumber).intValue) == statement, "\(name)")
+            let signature = try #require(item["signature"] as? String)
+            let der = try #require(Data(base64Encoded: signature))
+            #expect(key.isValidSignature(try P256.Signing.ECDSASignature(derRepresentation: der), for: Data(statement.utf8)))
+            providers.append(name)
+        }
+        #expect(Set(providers) == Set(ModelProvider.allCases.filter { $0 != .own }.map(\.rawValue)))
+        #expect(providers.count == Set(providers).count)
+    }
+
     @Test func theDeviceBindingIsTheHMACOfTheKeyUnderTheQRsValue() throws {
         let v = try vector("device-binding.json")
         let bind = try #require(v["bind"] as? String)

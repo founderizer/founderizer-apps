@@ -1,5 +1,5 @@
 {
-  "about": "The code that carries its hub (FleetCore PairingCode, F7 B3): for a hub at http://<an IPv4 address in 100.64.0.0/10>:8765 the Mac shows 13 characters, AAAAA-CCCC-CCCC: 5 for the address, then the hub's own code of 8, which is what a device sends to POST /ui/owner/enroll. Each character is 5 bits, its place in alphabet. The 5 hold 25 bits, highest first: the 22 bits of the address minus 100.64.0.0, then 3 check bits: the CRC-3 with x^3 + x + 1 (1011) of those 22 bits followed by the 40 bits of the code's 8 characters, each from its highest bit (the remainder of those 62 bits followed by three zeros). Any other hub (another port, a name, https, an address outside the network, a path) keeps the code of 8. A reader drops spaces and hyphens, takes small letters as capitals, refuses any other character, takes 8 characters as a code for the hub that it knows, and 13 as a hub and a code when the check bits match; anything else it refuses before any request.",
+  "about": "The code that carries its hub (FleetCore PairingCode, F7 B3): for a hub at http://<an IPv4 address in 100.64.0.0/10>:8765 the Mac shows 13 characters, AAAAA-CCCC-CCCC: 5 for the address, then the hub's own code of 8, which is what a device sends to POST /ui/owner/enroll. Each character is 5 bits, its place in alphabet. The 5 hold 25 bits, highest first: the 22 bits of the address minus 100.64.0.0, then 3 check bits: the CRC-3 with x^3 + x + 1 (1011) of those 22 bits followed by the 40 bits of the code's 8 characters, each from its highest bit (the remainder of those 62 bits followed by three zeros). Only the hub's text http://<the address's own dotted form>:8765, with one / at its end or none, gives 13 characters; any other text keeps the code of 8: another port or another form of it (08765), a name, https or HTTP, an address outside the network or in another form (one number, hexadecimal, three numbers, a zero in front of a number, percent-encoded digits), a path, a user, a query or a fragment, also an empty one. A reader reads one code point at a time: it drops - and Unicode's White_Space characters (U+0009 to U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000), takes only a to z as capitals, and refuses every other character outside the alphabet (no wider upper case, no canonical equivalence, no whole characters of several code points). It takes 8 characters as a code for the hub that it knows, and 13 as a hub and a code when the check bits match; anything else it refuses before any request.",
   "made_by": "app/vectors/makers/join_code.py",
   "alphabet": "ABCDEFGHJKLMNPQRSTUVWXYZ23456789",
   "port": 8765,
@@ -289,6 +289,69 @@
       "code": "YD92-MYTA",
       "shown": "YD92-MYTA",
       "reads_as": null
+    },
+    {
+      "name": "the address as one number",
+      "hub": "http://1683226900:8765",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "the address in hexadecimal",
+      "hub": "http://0x64.0x54.0x1.0x14:8765",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "the address in three numbers",
+      "hub": "http://100.84.276:8765",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "an address with percent-encoded digits",
+      "hub": "http://100.84.1.%32%30:8765",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "two slashes as the path",
+      "hub": "http://100.84.1.20:8765//",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "a zero in front of the port",
+      "hub": "http://100.84.1.20:08765",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "the scheme in capitals",
+      "hub": "HTTP://100.84.1.20:8765",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "an empty query",
+      "hub": "http://100.84.1.20:8765?",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
+    },
+    {
+      "name": "an empty fragment",
+      "hub": "http://100.84.1.20:8765#",
+      "code": "YD92-MYTA",
+      "shown": "YD92-MYTA",
+      "reads_as": null
     }
   ],
   "read": [
@@ -327,6 +390,12 @@
       "typed": "LAKFB-YD92-MYTA",
       "hub": "http://100.84.4.148:8765",
       "code": "YD92-MYTA"
+    },
+    {
+      "name": "each white space that a reader drops, between the groups",
+      "hub": "http://100.84.1.20:8765",
+      "code": "YD92-MYTA",
+      "typed": "LACFB\t\n\u000b\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000YD92-MYTA"
     }
   ],
   "refused": [
@@ -385,6 +454,34 @@
     {
       "name": "nothing",
       "typed": ""
+    },
+    {
+      "name": "the sharp s, which an upper case makes SS",
+      "typed": "\u00df92MYTA"
+    },
+    {
+      "name": "the long s, which an upper case makes S",
+      "typed": "\u017fD92MYTA"
+    },
+    {
+      "name": "the ligature ff, which an upper case makes FF",
+      "typed": "\ufb0092MYTA"
+    },
+    {
+      "name": "the ligature st, which an upper case makes ST",
+      "typed": "\ufb0692MYTA"
+    },
+    {
+      "name": "the Kelvin sign, which a comparison by canonical equivalence takes as K",
+      "typed": "\u212aD92MYTA"
+    },
+    {
+      "name": "a space with a combining mark, which a reader of whole characters (graphemes) drops as one space",
+      "typed": "YD92 \u0301MYTA"
+    },
+    {
+      "name": "the separator U+001C, which Python's isspace takes as a space",
+      "typed": "YD92\u001cMYTA"
     }
   ],
   "single_changes": {

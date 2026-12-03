@@ -46,6 +46,10 @@ struct CentralVaultTests {
                 == #"{"at":1761300005,"fleet":"0f1e2d3c4b5a6978","kind":"pool","login":"bws://12345678-1234-4234-8234-123456789012","v":1}"#)
         #expect(OwnerStatement.unpool(fleet: Self.fleet, login: Self.reference, at: 1_761_300_006)
                 == #"{"at":1761300006,"fleet":"0f1e2d3c4b5a6978","kind":"unpool","login":"bws://12345678-1234-4234-8234-123456789012","v":1}"#)
+        // the typed grant of a model account's key: a grant's fields and the provider's site (vault.py `model_grant`)
+        #expect(OwnerStatement.modelGrant(fleet: Self.fleet, login: upper, agent: "vps", machine: "worker-1",
+                                          site: "https://api.x.ai", at: 1_761_300_007)
+                == #"{"agent":"vps","at":1761300007,"fleet":"0f1e2d3c4b5a6978","kind":"model_grant","login":"bws://12345678-1234-4234-8234-12345678abcd","machine":"worker-1","site":"https://api.x.ai","v":1}"#)
     }
 
     /// The owner's yes to a door call (owner feature `door_calls`), byte for byte as the door's check reads it

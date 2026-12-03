@@ -87,8 +87,9 @@ enum CardBadgeText {
             var name = piece.words.mutedRole()
             for (mark, range) in name.runs[RoleNames.RolePart.self] where mark == true { name[range].link = nil }
             if let last = name.characters.indices.last { name[last..<name.endIndex].swiftUI.kern = size * end }
-            drawn.append(Text(room).customAttribute(CardBadge(index: index, icon: true, target: target)))
-            drawn.append(Text(name).customAttribute(CardBadge(index: index, icon: false, target: target)))
+            let shown = String(piece.words.characters)
+            drawn.append(Text(room).customAttribute(CardBadge(index: index, icon: true, target: target, words: shown)))
+            drawn.append(Text(name).customAttribute(CardBadge(index: index, icon: false, target: target, words: shown)))
             index += 1
         }
         if pieces.isEmpty { words(text) }
@@ -102,14 +103,20 @@ struct CardBadge: TextAttribute {
     let index: Int
     let icon: Bool
     let target: CardNames.Target
+    /// The badge's words as they show: the name, and the role beside it where the words write it. The view test's
+    /// probe of what a drawing drew (`BadgeDraws`); no drawing reads them.
+    let words: String
 
     /// One badge on one line: a name that breaks at a hyphen at a line's end is a badge on each line, and only the
     /// first has the icon.
-    struct Part: Identifiable {
+    struct Part: Identifiable, Equatable {
         /// The text's place in the view and the badge's in the text, which both lines of one badge share.
         let badge: String
         let line: Int
         let target: CardNames.Target
+        /// The badge's words (`CardBadge.words`): the view test's probe; the canvas draws no words, and reads the
+        /// frames, the rooms and the pointer's badge.
+        let words: String
         /// In the coordinates of the view that holds the texts.
         let frame: CGRect
         /// The room of the icon, where this line has it.
@@ -137,7 +144,7 @@ struct CardBadge: TextAttribute {
             let origin = proxy[anchored.origin]
             for (number, line) in anchored.layout.enumerated() {
                 for badge in badges(of: line, offset: origin) {
-                    parts.append(Part(badge: "\(place)-\(badge.index)", line: number, target: badge.target,
+                    parts.append(Part(badge: "\(place)-\(badge.index)", line: number, target: badge.target, words: badge.words,
                                       frame: badge.frame, room: badge.room))
                 }
             }
@@ -149,9 +156,9 @@ struct CardBadge: TextAttribute {
     /// and under it, and the room of its icon where the line has it, moved by `offset` (the text's place in a view).
     /// The card's canvas reads them from the layout of its texts (`parts`).
     static func badges(of line: Text.Layout.Line, offset: CGPoint)
-        -> [(index: Int, target: CardNames.Target, frame: CGRect, room: CGRect?)] {
+        -> [(index: Int, target: CardNames.Target, words: String, frame: CGRect, room: CGRect?)] {
         var order: [Int] = [], frames: [Int: CGRect] = [:], rooms: [Int: CGRect] = [:]
-        var targets: [Int: CardNames.Target] = [:]
+        var targets: [Int: CardNames.Target] = [:], words: [Int: String] = [:]
         for run in line {
             guard let badge = run[CardBadge.self] else { continue }
             let frame = run.typographicBounds.rect.offsetBy(dx: offset.x, dy: offset.y)
@@ -159,27 +166,42 @@ struct CardBadge: TextAttribute {
                 order.append(badge.index)
                 frames[badge.index] = frame
                 targets[badge.index] = badge.target
+                words[badge.index] = badge.words
             }
             if badge.icon { rooms[badge.index] = frame }
         }
         return order.compactMap { index in
             guard let frame = frames[index], let target = targets[index] else { return nil }
-            return (index, target, frame.insetBy(dx: 0, dy: -frame.height * 0.06), rooms[index])
+            return (index, target, words[index] ?? "", frame.insetBy(dx: 0, dy: -frame.height * 0.06), rooms[index])
         }
     }
 
-    /// What a badge shows in the room before its name, ready to draw: an agent's glyph in its colours, a symbol in the
-    /// link's colour, or a mark that is a view of its own (`CardBadgeIcon.isMark`), which the caller draws.
+    /// What a badge shows in the room before its name, ready to draw: an agent's avatar, a symbol in the link's colour,
+    /// or a mark that is a view of its own (`CardBadgeIcon.isMark`), which the caller draws.
     enum Room: Equatable {
-        case glyph(GlyphKind, light: Color, deep: Color)
+        /// An agent's avatar at rest (`AvatarBadges`), by its three parts in one number (`AvatarLook.code`), with its
+        /// eyes closed while it is away.
+        case avatar(Int, asleep: Bool)
         case symbol(String)
         case mark
 
-        /// An agent's glyph in its own colours, or in grey while the agent is not there (`AgentGlyph.absentLight`).
-        @MainActor static func agent(_ look: GlyphLook, absent: Bool) -> Room {
-            .glyph(look.kind, light: absent ? AgentGlyph.absentLight : look.light,
-                   deep: absent ? AgentGlyph.absentDeep : look.deep)
-        }
+        /// **An agent's own avatar, as its marks wear it** (the validator's AV-S3, 29 November 2026: one agent, one
+        /// mark on a screen), with its eyes closed while the agent is not there, as its mark shows it.
+        static func agent(_ look: AvatarLook, absent: Bool) -> Room { .avatar(look.code, asleep: absent) }
+    }
+
+    /// **An agent that its badge shows with closed eyes**: away, with no reading, or in setup, as its mark shows it
+    /// (`AgentGlyph.avatarState`; the reader's S8).
+    static func away(_ presence: AgentPresence?) -> Bool { presence == .offline || presence == .unknown || presence == .setup }
+
+    /// **The avatar that a badge shows in `place`, for its reaction to a press** (`AvatarReaction`): its square as
+    /// `AvatarBadges` draws it, moved by `offset` (the press's place among the texts). Nil for a badge with no avatar.
+    static func avatar(_ room: Room?, at place: CGRect?, offset: CGPoint = .zero) -> AvatarReaction.Target? {
+        guard case .avatar(let code, let asleep)? = room, let place else { return nil }
+        let side = max(1, min(place.width, place.height).rounded())
+        return AvatarReaction.Target(look: AvatarLook(code: code), size: side, state: asleep ? .asleep : .idle,
+                                     square: CGRect(x: place.midX - side / 2 - offset.x, y: place.midY - side / 2 - offset.y,
+                                                    width: side, height: side))
     }
 
     /// **One badge**, as the card's canvas (`CardBadges`) and a chat's (`ChatBadgeIcon.draw`) both draw it: a
@@ -194,12 +216,8 @@ struct CardBadge: TextAttribute {
                        with: .color(FleetStyle.link.opacity(over ? 0.5 : 0.3)), lineWidth: 1)
         guard let place, let room else { return }
         switch room {
-        case .glyph(let kind, let light, let deep):
-            context.fill(GlyphOutline(kind: kind).path(in: place),
-                         with: .linearGradient(Gradient(colors: [light, deep]), startPoint: place.origin,
-                                               endPoint: CGPoint(x: place.maxX, y: place.maxY)))
-            context.fill(GlyphCore(kind: kind).path(in: place),
-                         with: .color(kind == .moon ? light : .white.opacity(GlyphLook.coreOpacity)))
+        case .avatar(let index, let asleep):
+            AvatarBadges.draw(index, asleep: asleep, in: place, context: &context)
         case .symbol(let name):
             let symbol = Text(Image(systemName: name))
                 .font(.system(size: place.width * 0.86, weight: .medium)).foregroundColor(FleetStyle.link)
@@ -285,6 +303,8 @@ private struct CardBadges: ViewModifier {
     @Environment(\.glyphTeam) private var team
     @Environment(\.glyphPresence) private var presences
     @Environment(\.cardServerSymbols) private var symbols
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.avatarsStill) private var still
 
     func body(content: Content) -> some View {
         if on {
@@ -295,18 +315,9 @@ private struct CardBadges: ViewModifier {
                         let icons = parts.reduce(into: [String: CardBadgeIcon]()) { icons, part in
                             icons[part.id] = CardBadgeIcon.of(part.target, servers: symbols)
                         }
-                        let looks = parts.reduce(into: [String: GlyphLook]()) { looks, part in
-                            if case .agent(let name) = part.target { looks[name] = GlyphTeams.look(of: name, in: team) }
-                        }
-                        Canvas { context, _ in
-                            context.translateBy(x: CardBadge.bleed, y: CardBadge.bleed)     // the text's own places
-                            for part in parts { draw(part, icon: icons[part.id], look: looks, in: &context) }
-                        } symbols: {
-                            ForEach(parts.filter { $0.icon != nil && icons[$0.id]?.isMark == true }) { part in
-                                if let icon = icons[part.id], let frame = part.icon { mark(icon, side: frame.width).tag(part.id) }
-                            }
-                        }
-                        .padding(-CardBadge.bleed)      // the canvas reaches past the text, so no badge edge is cut
+                        CardBadgeCanvas(parts: parts, rooms: icons.mapValues { room($0) }, marks: icons.filter { $0.value.isMark },
+                                        hovered: hovered).equatable()
+                            .padding(-CardBadge.bleed)      // the canvas reaches past the text, so no badge edge is cut
                     }
                 }
                 .overlayPreferenceValue(Text.LayoutKey.self) { layouts in
@@ -324,27 +335,61 @@ private struct CardBadges: ViewModifier {
     private func press(_ part: CardBadge.Part) -> some View {
         BadgePress(open: { if let url = part.target.url { openURL(url) } }, hover: { inside in
             if inside { hovered = part.badge } else if hovered == part.badge { hovered = nil }
-        })
+        }, avatar: reduceMotion || still ? nil
+            : CardBadge.avatar(room(CardBadgeIcon.of(part.target, servers: symbols)), at: part.icon, offset: part.frame.origin))
         .frame(width: part.frame.width, height: part.frame.height)
         .accessibilityHidden(true)
         // last: a modifier after it takes the whole text, and the press of the last badge then took every press on it
         .position(x: part.frame.midX, y: part.frame.midY)
     }
 
-    /// A badge with its icon in the room before its name (`CardBadge.draw`, `CardBadgeIcon`): a mark that is a view of
-    /// its own is the canvas's symbol.
-    private func draw(_ part: CardBadge.Part, icon: CardBadgeIcon?, look: [String: GlyphLook],
-                      in context: inout GraphicsContext) {
-        let room: CardBadge.Room? = switch icon {
-        case .glyph(let name)?:
-            look[name].map { .agent($0, absent: presences[name] == .offline || presences[name] == .unknown) }
-        case .symbol(let name)?: .symbol(name)
-        case .skill?: .symbol(CardBadgeIcon.skillSymbol)
-        case .github?, .service?: .mark
-        case nil: nil
+    /// What a badge shows in the room before its name, ready to draw (`CardBadge.Room`): an agent's avatar, its eyes
+    /// closed while the agent is away, a symbol, or the room of a mark that is a view of its own (the canvas's symbol).
+    private func room(_ icon: CardBadgeIcon) -> CardBadge.Room {
+        switch icon {
+        case .glyph(let name):
+            .agent(AvatarTeams.look(of: name, in: team), absent: CardBadge.away(presences[name]))
+        case .symbol(let name): .symbol(name)
+        case .skill: .symbol(CardBadgeIcon.skillSymbol)
+        case .github, .service: .mark
         }
-        CardBadge.draw(part.frame, over: hovered == part.badge, room: room, at: part.icon, in: &context) { context, place in
-            if let mark = context.resolveSymbol(id: part.id) { context.draw(mark, in: place) }
+    }
+}
+
+/// **The canvas behind the badges of a view's texts** (`CardBadges`), as the values that it draws: SwiftUI draws it again
+/// only when a badge moves, what one shows before its name changes, or the pointer comes onto one or leaves it. A
+/// canvas that only a closure described was drawn again at every update of the view that held it, and every agent's
+/// presence is in that view's environment: a new presence of any agent of the team drew the badges of every card
+/// again, each drawing on the GPU, which held about 224 MiB of the app's graphics memory for over a second (item 9e of
+/// the Mac app's performance plan, 28 November 2026).
+private struct CardBadgeCanvas: View, Equatable {
+    let parts: [CardBadge.Part]
+    /// What each badge shows before its name, by the part's id.
+    let rooms: [String: CardBadge.Room]
+    /// The badges whose mark is a view of its own (`CardBadgeIcon.isMark`), by the part's id.
+    let marks: [String: CardBadgeIcon]
+    let hovered: String?
+
+    nonisolated static func == (lhs: CardBadgeCanvas, rhs: CardBadgeCanvas) -> Bool {
+        lhs.parts == rhs.parts && lhs.rooms == rhs.rooms && lhs.marks == rhs.marks && lhs.hovered == rhs.hovered
+    }
+
+    var body: some View {
+        Canvas { context, _ in
+            let shown = parts.map(\.words)
+            BadgeDraws.card.withLock { $0.count += 1; $0.words = shown }
+            context.translateBy(x: CardBadge.bleed, y: CardBadge.bleed)     // the text's own places
+            // a badge with its icon in the room before its name (`CardBadge.draw`): a mark that is a view of its own is
+            // the canvas's symbol
+            for part in parts {
+                CardBadge.draw(part.frame, over: hovered == part.badge, room: rooms[part.id], at: part.icon, in: &context) { context, place in
+                    if let mark = context.resolveSymbol(id: part.id) { context.draw(mark, in: place) }
+                }
+            }
+        } symbols: {
+            ForEach(parts.filter { $0.icon != nil && marks[$0.id] != nil }) { part in
+                if let icon = marks[part.id], let frame = part.icon { mark(icon, side: frame.width).tag(part.id) }
+            }
         }
     }
 
@@ -368,17 +413,35 @@ private struct CardBadges: ViewModifier {
 struct BadgePress: NSViewRepresentable {
     let open: () -> Void
     let hover: (Bool) -> Void
+    /// The agent's avatar that the badge shows, in this view's place, which a press makes react (`AvatarReaction`).
+    var avatar: AvatarReaction.Target? = nil
 
     func makeNSView(context: Context) -> PressView { PressView() }
 
     func updateNSView(_ view: PressView, context: Context) {
         view.open = open
         view.hover = hover
+        view.avatar = avatar
     }
 
-    final class PressView: NSView {
+    final class PressView: NSView, AvatarSpot {
         var open: () -> Void = {}
         var hover: (Bool) -> Void = { _ in }
+        var avatar: AvatarReaction.Target? {
+            didSet { if avatar != nil, window != nil { AvatarClock.shared.add(spot: self) } }
+        }
+        private lazy var reaction = AvatarReaction(host: self)
+
+        override var isFlipped: Bool { true }
+
+        func poke(at windowPoint: NSPoint) {
+            guard let avatar, AvatarReaction.hits(convert(windowPoint, from: nil), avatar) else { return }
+            reaction.play(avatar)
+        }
+
+        var middles: [NSPoint] { avatar.map { [convert(AvatarReaction.middle(of: $0), to: nil)] } ?? [] }
+
+        func holds(_ windowPoint: NSPoint) -> Bool { avatar?.square.contains(convert(windowPoint, from: nil)) ?? false }
         /// A press that began here, which a release here opens.
         private var pressed = false
         /// The pointer is over this view by its last event: what a window that loses the keyboard ends (`hovers`).
@@ -408,6 +471,7 @@ struct BadgePress: NSViewRepresentable {
             resigned = nil
             hovers(false)
             updateTrackingAreas()
+            if window == nil { reaction.end() } else if avatar != nil { AvatarClock.shared.add(spot: self) }
             guard let window, !tracksAlways else { return }
             // no queue: the window posts it on the main thread, and the block runs there at once
             resigned = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: window,

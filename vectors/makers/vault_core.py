@@ -6,8 +6,12 @@
   `canonical`, so the Swift rule, the C# rule and the vault give one answer.
 - `owner-replace.json`: the owner's signed replace of a value (`OwnerStatement.replace`, vault.py STATEMENTS "replace"),
   made with the vault's own canonical text and checked with its own `owner_signed`, as owner-statement.json is.
+- `owner-model-grant.json`: the owner's signed model_grant of a model account's key (`OwnerStatement.modelGrant`,
+  vault.py STATEMENTS "model_grant"), one for each provider of `lifecycle.KEY_PROVIDERS` with its site, which must be
+  vault.MODEL_SITES. The Mac's test (SharedVectorsTests) holds the app's own table of sites (`ModelProvider.keySite`)
+  to it, and the PC's signer is ported from it.
 
-The C# tests of windows/Founderizer.Owner.Tests read both. The keys are test keys of fixed labels."""
+The C# tests of windows/Founderizer.Owner.Tests read them. The keys are test keys of fixed labels."""
 import hashlib
 import importlib.util
 import json
@@ -85,6 +89,33 @@ def owner_replace(vault):
             "statement": statement, "signature": signature}
 
 
+def owner_model_grant(hub, vault):
+    make = tools()
+    d = make.scalar("owner key", vault.P256_N)
+    public = make.point_b64(vault, d)
+    sites = tuple(row["site"] for row in hub.lifecycle.KEY_PROVIDERS.values())
+    if sites != vault.MODEL_SITES:
+        raise SystemExit("vault.MODEL_SITES is not the sites of lifecycle.KEY_PROVIDERS")
+    cases = []
+    for n, (provider, row) in enumerate(hub.lifecycle.KEY_PROVIDERS.items()):
+        given = f"bws://0000000B-0000-4000-8000-00000000000{n}"
+        fields = {"v": 1, "kind": "model_grant", "fleet": "0123456789abcdef", "login": given.lower(),
+                  "agent": "worker-1", "machine": "app-1", "site": row["site"], "at": 1790000000 + n}
+        if set(fields) != vault.STATEMENTS["model_grant"]:
+            raise SystemExit("the model_grant statement's fields are not vault.STATEMENTS['model_grant']")
+        statement = vault.canonical(fields)
+        signature = make.b64(make.der(*make.ecdsa_sign(vault, d, statement)))
+        if not vault.owner_signed({"owner_keys": [public]}, statement, signature):
+            raise SystemExit("vault.owner_signed refuses a model_grant vector's own signature")
+        cases.append({"provider": provider, "login_given": given, "fields": fields, "statement": statement,
+                      "signature": signature})
+    return {"about": "The owner's signed model_grant of a model account's key (vault.py STATEMENTS 'model_grant', "
+                     "OwnerStatement.modelGrant): one case for each provider of lifecycle.KEY_PROVIDERS, with its "
+                     "site, which is vault.MODEL_SITES; the login in small letters, the canonical statement and its "
+                     "ECDSA P-256 signature (RFC 6979), which vault.owner_signed takes.",
+            "made_by": MADE_BY, "public_key": public, "cases": cases}
+
+
 def python(hub, vault, releases, autopublish):
     check_seal_file(vault)
-    return {"owner-replace.json": owner_replace(vault)}
+    return {"owner-replace.json": owner_replace(vault), "owner-model-grant.json": owner_model_grant(hub, vault)}

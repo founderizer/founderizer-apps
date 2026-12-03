@@ -47,7 +47,12 @@ enum GrantSigning {
     /// can name another machine, which gets the secret only while the owner pinned its key (`OwnerStatement.grant`).
     /// A give waits for the clock (`checkClock`); a take-back does not: its hub step came first, and an end only
     /// narrows, so a stop here would leave the vault's grant that the list no longer has.
-    static func grant(_ level: SecretGrant?, login: String, agent: String, store: FleetStore, hub: URL, database: String) async throws {
+    ///
+    /// `typed`: the statement of a give that is no plain `grant`, from the machine, the fleet and the time
+    /// (`ModelAccountGrant.statement`: a `model_grant` where the hub names a model account's key). Nothing falls back to
+    /// a plain `grant`: when it throws, nothing is signed or sent.
+    static func grant(_ level: SecretGrant?, login: String, agent: String, store: FleetStore, hub: URL, database: String,
+                      typed: ((_ machine: String, _ fleet: String, _ at: Int) throws -> String)? = nil) async throws {
         guard offered(store) else { return }
         if level != nil { try checkClock(store) }
         let (fleet, key) = try await owner(hub: hub, database: database)
@@ -64,21 +69,35 @@ enum GrantSigning {
                 machine = placed
             }
         }
-        let made = try signed(grantOn: machine, login: login, agent: agent, fleet: fleet, key: key)
+        let made = try signed(grantOn: machine, login: login, agent: agent, fleet: fleet, key: key, typed: typed)
         _ = try await VaultClient().grant(hub: hub, database: database, client: store.installation, statement: made.statement,
                                           signature: made.signature)
     }
 
     /// **The statement of one agent's grant of one secret, and its signature, with the key that the caller gives**:
-    /// `grant` for a machine, `ungrant` for nil, at this Mac's next time for the fleet (`GrantClock.next`). It
-    /// reads no key and sends nothing: `grant` above gives it the key of its one read (`owner`), and `send` below
-    /// the key that it read itself.
-    private static func signed(grantOn machine: String?, login: String, agent: String, fleet: String,
-                               key: any OwnerKey) throws -> (statement: String, signature: String) {
+    /// `typed`'s statement for a machine when the caller gives one, else `grant` for a machine and `ungrant` for nil
+    /// (`statement`), at this Mac's next time for the fleet (`GrantClock.next`). It reads no key and sends nothing:
+    /// `grant` above gives it the key of its one read (`owner`), and `send` below the key that it read itself.
+    private static func signed(grantOn machine: String?, login: String, agent: String, fleet: String, key: any OwnerKey,
+                               typed: ((String, String, Int) throws -> String)? = nil) throws -> (statement: String, signature: String) {
         let at = GrantClock.next(fleet: fleet)
-        let statement = machine.map { OwnerStatement.grant(fleet: fleet, login: login, agent: agent, machine: $0, at: at) }
-            ?? OwnerStatement.ungrant(fleet: fleet, login: login, agent: agent, at: at)
+        let made = try typed.flatMap { make in try machine.map { try make($0, fleet, at) } }
+        let statement = made ?? Self.statement(grantOn: machine, login: login, agent: agent, site: nil, fleet: fleet, at: at)
         return (statement, try key.sign(statement))
+    }
+
+    /// **The text of one agent's grant of one secret** (pure, so a test reads it): `model_grant` for a machine with a
+    /// `site`, `grant` for a machine with none, and `ungrant` for no machine.
+    nonisolated static func statement(grantOn machine: String?, login: String, agent: String, site: String?, fleet: String,
+                                      at: Int) -> String {
+        switch (machine, site) {
+        case (let machine?, let site?):
+            OwnerStatement.modelGrant(fleet: fleet, login: login, agent: agent, machine: machine, site: site, at: at)
+        case (let machine?, nil):
+            OwnerStatement.grant(fleet: fleet, login: login, agent: agent, machine: machine, at: at)
+        case (nil, _):
+            OwnerStatement.ungrant(fleet: fleet, login: login, agent: agent, at: at)
+        }
     }
 
     /// **The error of `send` that says "not signed, and nothing was sent"**: the owner key of this Mac could not
@@ -279,10 +298,41 @@ enum GrantSigning {
 /// then the hub's, as `GrantSigning` says, so that the vault never seals a key that team.json does not give. A
 /// signature that fails stops it, and the hub's grant is not written (review M4). The add calls it after the agent
 /// exists, and the agent's setup page calls it again under the hood when its check found no key.
+///
+/// **The key's reference comes from the hub there** (the typed model-key grant, 1 December 2026), and the owner sees
+/// no key name before the press. So the grant of a provider's key is a `model_grant` with the provider's site from
+/// this app's own table (`ModelProvider.keySite`), which the central vault keeps only for a model key saved for that
+/// site. No plain `grant` takes its place: a vault from before `model_grant` refuses it, nothing is signed in its place,
+/// and the agent's check says, in its words of before, that the vault gave no key, until Try again after the vault's
+/// update. The owner's own model server has no provider site: its key gets a plain `grant` only where the form made
+/// that key in the same flow (`madeByTheForm`, Add agent), and none where the hub names it (`namedByTheHub`, Try again)
+/// while the hub offers signed grants. A hub without `signed_grants` signs nothing here (`GrantSigning.grant` returns
+/// first), so its own read grant is written as before, and the vault still seals nothing without the owner's signature.
 @MainActor
 enum ModelAccountGrant {
-    static func give(_ secret: String, to agent: String, store: FleetStore, hub: URL, database: String) async throws {
-        try await GrantSigning.grant(.read, login: secret, agent: agent, store: store, hub: hub, database: database)
+    /// Where the key's reference comes from: the key page of the same flow, which made it (Add agent), or the hub's
+    /// account (the agent's setup page, Try again).
+    enum KeySource: Sendable { case madeByTheForm, namedByTheHub }
+
+    /// No grant: the owner's model server's key, which the hub named. It has no words: its callers show none.
+    struct NotSigned: Error {}
+
+    /// **The statement that a give of this account's key signs** (pure, so a test reads it): a `model_grant` with the
+    /// provider's own site; for the owner's model server, which has none, a plain `grant` only for a key that the form
+    /// made, else `NotSigned`.
+    nonisolated static func statement(_ secret: String, provider: ModelProvider, key: KeySource, agent: String,
+                                      machine: String, fleet: String, at: Int) throws -> String {
+        let site = provider.keySite.isEmpty ? nil : provider.keySite
+        guard site != nil || key == .madeByTheForm else { throw NotSigned() }
+        return GrantSigning.statement(grantOn: machine, login: secret, agent: agent, site: site, fleet: fleet, at: at)
+    }
+
+    static func give(_ secret: String, provider: ModelProvider, key: KeySource, to agent: String, store: FleetStore,
+                     hub: URL, database: String) async throws {
+        try await GrantSigning.grant(.read, login: secret, agent: agent, store: store, hub: hub, database: database) {
+            machine, fleet, at in
+            try Self.statement(secret, provider: provider, key: key, agent: agent, machine: machine, fleet: fleet, at: at)
+        }
         _ = try await SecretsClient().grant(hub: hub, database: database, client: store.installation, login: secret,
                                            agent: agent, grant: .read)
     }

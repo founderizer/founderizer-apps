@@ -18,8 +18,8 @@ import SwiftUI
 /// value goes too far and comes back, and a turn never stops or goes backward, its speed only goes up and down. The
 /// tracks of one part move at different rhythms in one loop of 6 to 9.6 s, so a glyph repeats itself only after that.
 /// Turns are in degrees, clockwise on the screen; a move is in units of the glyph's square (100 is its side), to the
-/// right and down (up is negative). The Mac app and the iPhone app play the tracks in their own layers
-/// (`GlyphLayerView`, `MarkLayerView`), each glyph at its own pace (`GlyphLook.phase`), from the glyph at rest
+/// right and down (up is negative). The iPhone app plays the tracks in its own layers (`MarkLayerView`; the
+/// Mac app draws its agents' avatars since 29 November 2026, `AvatarSim`), each glyph at its own pace (`GlyphLook.phase`), from the glyph at rest
 /// (`value(after:from:loop:)`). The Windows app keeps the three earlier moves (`GlyphKind.motion`).
 public struct GlyphMotion: Sendable {
     public enum Part: Sendable, CaseIterable { case holder, figure, orbit, core }

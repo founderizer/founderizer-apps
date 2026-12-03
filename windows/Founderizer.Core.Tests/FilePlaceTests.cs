@@ -240,4 +240,39 @@ public sealed class FilePlaceTests
         CollectionAssert.AreEqual(new long[] { 11, 11 }, Files(c.Writes.Single(w => w.Path == "/ui/messages").Body));
         Assert.IsFalse(a.Writes.Concat(b.Writes).Any(w => w.Path == "/ui/messages"), "the message went to hub C only");
     }
+
+    /// <summary>**A Send stops when a file of its box goes while another goes up again** (the Mac's freshFiles gives nil):
+    /// two files of hub A, Use of hub B, and Send; while the first goes up to B, the X takes the second out (the X shows
+    /// while a Send runs). No message goes. The bug that this catches: the Send goes on, and sends a message that is no
+    /// longer the one in the box, without the file that he took out.</summary>
+    [TestMethod]
+    public async Task TheXOfAFileWhileItsSendTakesAnotherUpStopsTheSend()
+    {
+        await using var store = await At(a);
+        Assert.IsNull(await store.AddFileAsync("agent:manager", "note.txt", "a note for the manager"u8.ToArray()));
+        Assert.IsNull(await store.AddFileAsync("agent:manager", "plan.md", "# The plan"u8.ToArray()));
+        Assert.IsNull(await store.ConnectAsync(b.Address.ToString()));
+        using var arrived = new System.Threading.ManualResetEventSlim(false);
+        using var goOn = new System.Threading.ManualResetEventSlim(false);
+        var answer = b.Gate!;
+        b.Gate = seen =>
+        {
+            if (IsUpload(seen)) { arrived.Set(); goOn.Wait(TimeSpan.FromSeconds(20)); }
+            return answer(seen);
+        };
+        Task<string?> sending;
+        try
+        {
+            sending = store.SendMessageAsync("manager", "Here it is");
+            Assert.IsTrue(arrived.Wait(TimeSpan.FromSeconds(20)), "the first file goes up to hub B");
+            store.RemoveFile("agent:manager", store.State.Staged["agent:manager"].Last().RequestId);
+        }
+        finally
+        {
+            goOn.Set();
+        }
+        Assert.IsNotNull(await sending, "the Send stops");
+        Assert.IsFalse(b.Writes.Any(w => w.Path == "/ui/messages"), "no message went");
+        Assert.AreEqual("note.txt", store.State.Staged["agent:manager"].Single().Name);
+    }
 }

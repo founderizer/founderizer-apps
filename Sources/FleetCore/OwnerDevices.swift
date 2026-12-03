@@ -341,7 +341,7 @@ public enum PairingCode {
         return String((0..<5).map { alphabet[Int(head >> (20 - 5 * UInt32($0)) & 31)] }) + "-" + code
     }
 
-    /// What a person typed, read: spaces and hyphens drop out, and the case does not count.
+    /// What a person typed, read: hyphens and white space drop out, and a to z count as capitals.
     public enum Typed: Equatable, Sendable {
         /// 13 characters: the hub that they carry, and its code as `XXXX-XXXX`.
         case withHub(URL, code: String)
@@ -349,12 +349,28 @@ public enum PairingCode {
         case code(String)
     }
 
+    /// The code points that `read` drops between the groups of a code: "-" and Unicode's White_Space characters, the
+    /// set of .NET's `char.IsWhiteSpace` on the PC (PairingCode.cs) and of the vector's maker.
+    static let gaps: Set<UInt32> = {
+        var all: Set<UInt32> = [0x2D, 0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000]
+        all.formUnion(0x09...0x0D)
+        all.formUnion(0x2000...0x200A)
+        return all
+    }()
+    /// The alphabet's code points, in its order.
+    static let points: [UInt32] = alphabet.flatMap { $0.unicodeScalars.map(\.value) }
+
     /// The hub and the code that `typed` holds, or nil: a character outside the hub's alphabet, a length that is not
-    /// 8 or 13, or 13 characters whose check bits do not match (a typing fault, which goes to no address).
+    /// 8 or 13, or 13 characters whose check bits do not match (a typing fault, which goes to no address). It reads one
+    /// code point at a time, as the PC and the vector's maker do: `gaps` drop out, only a to z become capitals, and
+    /// every other code point outside the alphabet is refused. A reader of Characters takes more: `uppercased()` makes
+    /// the sharp s SS and the long s S, a Character compares by canonical equivalence (the Kelvin sign U+212A is K),
+    /// and a space with a combining mark is one Character that `isWhitespace` drops.
     public static func read(_ typed: String) -> Typed? {
         var values: [Int] = []
-        for character in typed.uppercased() where !character.isWhitespace && character != "-" {
-            guard let value = alphabet.firstIndex(of: character) else { return nil }
+        for scalar in typed.unicodeScalars where !gaps.contains(scalar.value) {
+            let point = (0x61...0x7A).contains(scalar.value) ? scalar.value - 0x20 : scalar.value
+            guard let value = points.firstIndex(of: point) else { return nil }
             values.append(value)
         }
         switch values.count {
@@ -370,15 +386,17 @@ public enum PairingCode {
         }
     }
 
-    /// The place of `hub`'s address in 100.64.0.0/10 (22 bits), or nil for a hub that the rule does not take: only
-    /// `http`, a dotted IPv4 address in that network, the port 8765, and no path, user, query or fragment.
+    /// The place of `hub`'s address in 100.64.0.0/10 (22 bits), or nil for a hub that the rule does not take. The rule
+    /// takes only the text `http://<the address's own dotted form>:8765`, with one "/" at its end or none, as the PC
+    /// and the vector's maker read it: no path, user, query or fragment, also an empty one. `URL` takes a
+    /// percent-encoded host, the port 08765 and the path "//" as the same host, port and path, and the 13 characters
+    /// would then give back another text: so the URL's whole text is compared, byte by byte.
     static func place(of hub: URL) -> UInt32? {
-        guard hub.scheme == "http", hub.port == port, hub.user == nil, hub.password == nil, hub.query == nil,
-              hub.fragment == nil, hub.path.isEmpty || hub.path == "/", let host = hub.host,
-              let address = IPv4Address(host), address.rawValue.count == 4 else { return nil }
+        guard let host = hub.host, let address = IPv4Address(host), address.rawValue.count == 4 else { return nil }
         let value = address.rawValue.reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
-        // The text must be the address's own dotted form, so that the 13 characters give back the same hub.
-        guard dotted(value) == host, value >> 22 == network >> 22 else { return nil }
+        let written = "http://\(dotted(value)):\(port)", text = hub.absoluteString.utf8
+        guard text.elementsEqual(written.utf8) || text.elementsEqual((written + "/").utf8),
+              value >> 22 == network >> 22 else { return nil }
         return value & 0x3F_FFFF
     }
 

@@ -24,6 +24,16 @@ public sealed record HubClientOptions
     public TimeSpan WaitTimeout { get; init; } = TimeSpan.FromSeconds(40);
     /// <summary>One knowledge file with its text (the Mac: 90).</summary>
     public TimeSpan KnowledgeTimeout { get; init; } = TimeSpan.FromSeconds(90);
+    /// <summary>A request that moves a file's bytes, an upload or a download, from the request to the last byte (the
+    /// Mac's <see cref="MessageAttachment.FileWhole"/>, 600 seconds). Only the two file requests take it.</summary>
+    public TimeSpan FileWhole { get; init; } = MessageAttachment.FileWhole;
+    /// <summary>The time with no data after which a download of a file ends (the Mac's <see
+    /// cref="MessageAttachment.FileIdle"/>, 30 seconds); an upload has more, by its size (<see
+    /// cref="MessageAttachment.UploadIdle(long)"/>).</summary>
+    public TimeSpan FileIdle { get; init; } = MessageAttachment.FileIdle;
+    /// <summary>The floor of an upload's rate for its limit with no data, in bytes each second (the Mac's 0.2 Mbit/s,
+    /// <see cref="MessageAttachment.UploadFloor"/>): a test sets it high, so that the held bytes add nothing.</summary>
+    internal double UploadFloor { get; init; } = MessageAttachment.UploadFloor;
     /// <summary>Opening the connection (the Mac: 10 seconds without a byte).</summary>
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(10);
 }
@@ -579,9 +589,10 @@ public sealed partial class HubClient : IDisposable
         request.Headers.TryAddWithoutValidation("X-Fleet-Client", client);
         request.Headers.TryAddWithoutValidation("X-Fleet-Request-Id", requestId.ToString("D"));
         request.Headers.TryAddWithoutValidation("X-Fleet-Name", MessageAttachment.SafeName(name, mime, textFiles));
-        request.Content = new ByteArrayContent(data);
+        request.Content = new FileContent(data);
         request.Content.Headers.ContentType = new MediaTypeHeaderValue(mime);
-        var answer = await SendAsync(request, HubDecode.ReceiptLimit, options.KnowledgeTimeout, cancel);
+        var idle = MessageAttachment.UploadIdle(data.Length, options.FileIdle, options.FileWhole, options.UploadFloor);
+        var answer = await SendAsync(request, HubDecode.ReceiptLimit, new FileLimit(options.FileWhole, idle), cancel);
         var file = HubDecode.Attachment(answer.Body, textFiles);
         if ((!textFiles && file.Mime != mime) || !file.Matches(data)) throw new AttachmentException(AttachmentException.Problem.Bytes);
         return file;
@@ -596,7 +607,8 @@ public sealed partial class HubClient : IDisposable
     {
         if (!file.IsValidOn(textFiles)) throw new AttachmentException(AttachmentException.Problem.Metadata);
         using var request = Request(HttpMethod.Get, hub, $"ui/attachments/{file.Id}", key, [("db", database)]);
-        var answer = await SendAsync(request, (int)MessageAttachment.SizeLimit, options.KnowledgeTimeout, cancel);
+        var answer = await SendAsync(request, (int)MessageAttachment.SizeLimit, new FileLimit(options.FileWhole, options.FileIdle),
+                                     cancel);
         if (!file.Matches(answer.Body)) throw new AttachmentException(AttachmentException.Problem.Bytes);
         return answer.Body;
     }
@@ -636,19 +648,39 @@ public sealed partial class HubClient : IDisposable
 
     private readonly record struct Answer(int Status, byte[] Body, string? ETag);
 
+    /// <summary>**The limits of a request that moves a file's bytes** (the Mac's <c>files</c> session): <c>Whole</c> in
+    /// all, and <c>Idle</c> with no data (<see cref="NoDataLimit"/>).</summary>
+    private readonly record struct FileLimit(TimeSpan Whole, TimeSpan Idle);
+
     /// <summary>Sends one request with its own timeout, reads at most <paramref name="limit"/> bytes of the answer, and
     /// turns every status but 200 (and 304 where it is asked for) into a refusal with the hub's own words.</summary>
-    private async Task<Answer> SendAsync(HttpRequestMessage request, int limit, TimeSpan timeout,
-                                         CancellationToken cancel, bool allow304 = false)
+    private Task<Answer> SendAsync(HttpRequestMessage request, int limit, TimeSpan timeout,
+                                   CancellationToken cancel, bool allow304 = false) =>
+        SendWithinAsync(request, limit, timeout, null, cancel, allow304);
+
+    /// <summary>One request that moves a file's bytes: as the others, with <paramref name="file"/>'s limits.</summary>
+    private Task<Answer> SendAsync(HttpRequestMessage request, int limit, FileLimit file, CancellationToken cancel) =>
+        SendWithinAsync(request, limit, file.Whole, file.Idle, cancel, allow304: false);
+
+    /// <summary>One request that ends after <paramref name="whole"/>, and, with <paramref name="idle"/>, after that time
+    /// with no data. Each end is the failure of a hub that did not answer; a cancel of the caller ends it at once, as
+    /// itself.</summary>
+    private async Task<Answer> SendWithinAsync(HttpRequestMessage request, int limit, TimeSpan whole, TimeSpan? idle,
+                                               CancellationToken cancel, bool allow304)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        deadline.CancelAfter(timeout);
+        deadline.CancelAfter(whole);
+        using var quiet = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var noData = new NoDataLimit(quiet, idle);
+        noData.Moved();
+        if (request.Content is FileContent upload) upload.Moved = noData.Moved;
         try
         {
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, quiet.Token);
+            noData.Moved();
             var status = (int)response.StatusCode;
             if (allow304 && status == 304) return new Answer(304, [], response.Headers.ETag?.ToString());
-            var body = await ReadAsync(response.Content, status == 200 ? limit : 65_536, deadline.Token);
+            var body = await ReadAsync(response.Content, status == 200 ? limit : 65_536, quiet.Token, noData.Moved);
             if (status != 200)
             {
                 var (error, auth, code) = HubDecode.Refusal(body ?? []);
@@ -674,11 +706,65 @@ public sealed partial class HubClient : IDisposable
         {
             throw HubException.NoAnswer(e);
         }
+        finally
+        {
+            noData.End();
+        }
+    }
+
+    /// <summary>**A file request's limit with no data** (the Mac's <c>timeoutIntervalForRequest</c> of its <c>files</c>
+    /// session; <see cref="HttpClient"/> has none): it ends the request when no data moved for its time. The start of the
+    /// request, each chunk that the socket takes (<see cref="FileContent"/>), the answer's head and each read of its body
+    /// start it again. A request with no time here has none, and its whole limit ends it.</summary>
+    private sealed class NoDataLimit(CancellationTokenSource source, TimeSpan? time)
+    {
+        private int ended;
+
+        public void Moved()
+        {
+            if (time is not { } wait || Volatile.Read(ref ended) == 1) return;
+            try
+            {
+                source.CancelAfter(wait);
+            }
+            catch (ObjectDisposedException) { }
+        }
+
+        /// <summary>The request ended: a late chunk of its upload moves nothing.</summary>
+        public void End() => Volatile.Write(ref ended, 1);
+    }
+
+    /// <summary>**The bytes of an upload, in chunks of 64 KiB**: once the socket takes each one, <see cref="Moved"/>
+    /// starts the request's limit with no data again (<see cref="NoDataLimit"/>), as URLSession counts an upload's data.
+    /// Its length goes in the request's head, as the bytes' own content gave it.</summary>
+    private sealed class FileContent(byte[] data) : HttpContent
+    {
+        private const int Chunk = 65_536;
+
+        public Action? Moved { get; set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+            SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancel)
+        {
+            for (var at = 0; at < data.Length; at += Chunk)
+            {
+                await stream.WriteAsync(data.AsMemory(at, Math.Min(Chunk, data.Length - at)), cancel);
+                Moved?.Invoke();
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = data.Length;
+            return true;
+        }
     }
 
     /// <summary>The body, or null when it is longer than <paramref name="limit"/>: a body that is too large is never held
-    /// in memory whole.</summary>
-    private static async Task<byte[]?> ReadAsync(HttpContent content, int limit, CancellationToken cancel)
+    /// in memory whole. <paramref name="moved"/> hears of each read that gave data.</summary>
+    private static async Task<byte[]?> ReadAsync(HttpContent content, int limit, CancellationToken cancel, Action? moved = null)
     {
         await using var stream = await content.ReadAsStreamAsync(cancel);
         var buffer = new MemoryStream();
@@ -687,6 +773,7 @@ public sealed partial class HubClient : IDisposable
         {
             var read = await stream.ReadAsync(chunk, cancel);
             if (read == 0) return buffer.ToArray();
+            moved?.Invoke();
             if (buffer.Length + read > limit) return null;
             buffer.Write(chunk, 0, read);
         }

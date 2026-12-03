@@ -225,8 +225,10 @@ final class AddAgentModel {
                 if let secret {
                     // The grant needs the agent, so it comes after it (`ModelAccountGrant`: signed first, then the
                     // hub's). One that fails leaves the agent added: its check then says that the vault gave no key, and
-                    // Try again on its setup page gives the grant again before it asks for the check (review M4).
-                    try? await ModelAccountGrant.give(secret, to: name, store: store, hub: hub, database: database)
+                    // Try again on its setup page gives the grant again before it asks for the check (review M4). The
+                    // key page of this flow made this key (`madeByTheForm`), for the owner's own model server too.
+                    try? await ModelAccountGrant.give(secret, provider: provider, key: .madeByTheForm, to: name,
+                                                      store: store, hub: hub, database: database)
                 }
                 await store.refresh()
                 return nil

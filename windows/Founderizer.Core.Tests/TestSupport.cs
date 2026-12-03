@@ -38,12 +38,20 @@ internal sealed class LoopbackHub : IDisposable
 {
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
     private readonly Func<Seen, byte[]?> answer;
+    private readonly Func<Seen, Stream, CancellationToken, Task>? write;
     private readonly CancellationTokenSource stop = new();
     public ConcurrentQueue<Seen> Received { get; } = new();
 
-    public LoopbackHub(Func<Seen, byte[]?> answer)
+    public LoopbackHub(Func<Seen, byte[]?> answer) : this(answer, null) { }
+
+    /// <summary>A hub whose answer the test writes itself, after the whole request came: in parts, with waits between
+    /// them, or none.</summary>
+    public LoopbackHub(Func<Seen, Stream, CancellationToken, Task> write) : this(_ => null, write) { }
+
+    private LoopbackHub(Func<Seen, byte[]?> answer, Func<Seen, Stream, CancellationToken, Task>? write)
     {
         this.answer = answer;
+        this.write = write;
         listener.Start();
         _ = Task.Run(Serve);
     }
@@ -78,6 +86,11 @@ internal sealed class LoopbackHub : IDisposable
                         var stream = client.GetStream();
                         var seen = await ReadRequest(stream);
                         Received.Enqueue(seen);
+                        if (write is not null)
+                        {
+                            await write(seen, stream, stop.Token);
+                            return;
+                        }
                         var reply = answer(seen);
                         if (reply is null)
                         {

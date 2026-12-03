@@ -77,7 +77,7 @@ struct RecommendedBadge: View {
     /// first line that wraps stands under the badge, as on any other row, and one line stays in its tick's middle.
     static let wordsRoom: CGFloat = 6
 
-    /// The agent's own colour, as a control that speaks to it wears it (`AgentTint`): the middle of its glyph's gradient.
+    /// The agent's own colour, as a control that speaks to it wears it (`AgentTint`): its avatar's colour.
     @MainActor static func colour(of agent: String, team: [String]) -> Color { AgentTint(agent: agent, team: team).fill }
 
     var body: some View {
@@ -86,7 +86,7 @@ struct RecommendedBadge: View {
             AgentGlyph(name: agent, presence: .online, size: Self.glyph, dot: false)
             Text("Recommended").font(FormMetrics.detail).lineLimit(1)
         }
-        .foregroundStyle(GlyphTeams.look(of: agent, in: team).light.mix(with: .white, by: 0.5))
+        .foregroundStyle(colour.mix(with: .white, by: 0.5))
         .padding(.leading, 4).padding(.trailing, 9).padding(.vertical, 2)
         .background(Capsule().fill(ground).overlay(Capsule().fill(colour.opacity(0.25))))
         .overlay(Capsule().strokeBorder(colour.opacity(0.8), lineWidth: 1))

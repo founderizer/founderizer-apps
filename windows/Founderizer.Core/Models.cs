@@ -299,6 +299,10 @@ public sealed record ManagerWarning(string Kind, double Since);
 public enum FileSymbol { Picture, Pdf, Zip, Text }
 
 
+/// <summary>One asking agent's own words behind Details (owner feature `need_question_fold`, API 1.427), shown inside a
+/// closed fold (`&lt;Agent&gt;'s question`).</summary>
+public sealed record NeedAskedQuestion(string Agent, string Text);
+
 /// <summary>One Needs-you item (FleetCore's OwnerNeed). `secret` is read leniently, as Swift's NeedSecret reads it: see
 /// <see cref="NeedSecret.From"/>. `replaced_by` (owner API 1.274) is the id of the item that took this one's place (the
 /// manager raised it again with `replaces`, or a new plan of team changes replaced it), whose answer is the hub's own
@@ -324,10 +328,6 @@ public enum FileSymbol { Picture, Pdf, Zip, Text }
 /// `recommended` (owner API 1.269, feature `need_recommended`): the answer that the agent that raised the item
 /// recommends, one of `options` word for word or, on an item with no options, a line of its own words; null on an item
 /// with none (<see cref="NeedRecommended"/>). No check of a pressed card compares it.</summary>
-/// <summary>One asking agent's own words behind Details (owner feature `need_question_fold`, API 1.427), shown inside a
-/// closed fold (`&lt;Agent&gt;'s question`).</summary>
-public sealed record NeedAskedQuestion(string Agent, string Text);
-
 public sealed record OwnerNeed(
     long Id,
     string Title,
@@ -709,6 +709,32 @@ public sealed record MessageAttachment(long Id, string Name, string Mime, long S
     };
     public const long SizeLimit = 25L * 1024 * 1024;
     public const int PerMessage = 4;
+
+    /// <summary>**The time limits of a request that moves a file's bytes** (<see cref="HubClient.UploadAsync"/>, <see
+    /// cref="HubClient.AttachmentAsync"/>): the Mac's <c>MessageAttachment.fileWhole</c> and <c>fileIdle</c>
+    /// (<c>app/Sources/FleetCore/Attachments.swift</c>), the numbers of every app. A file has 10 minutes in all, so the
+    /// largest one goes at 0.35 Mbit/s; a connection with no data ends after 30 s. A knowledge file's 90 s in all, which
+    /// the PC gave a file before, stopped a file of 25 MiB below about 2.3 Mbit/s, and its Try again too.</summary>
+    public static readonly TimeSpan FileWhole = TimeSpan.FromSeconds(600), FileIdle = TimeSpan.FromSeconds(30);
+
+    /// <summary>**The time with no data after which an upload of <paramref name="bytes"/> ends** (the Mac's
+    /// <c>uploadIdle</c>). The data of an upload counts when the socket takes it, and the socket holds megabytes that
+    /// did not go out yet, while which no data counts. So an upload has <see cref="FileIdle"/>, and the time that those
+    /// bytes (at most 4 MiB) need at 0.2 Mbit/s: about 198 s at most, and never more than <see cref="FileWhole"/>.</summary>
+    public static TimeSpan UploadIdle(long bytes) => UploadIdle(bytes, FileIdle, FileWhole, UploadFloor);
+
+    /// <summary>The rate at which <see cref="UploadIdle(long)"/> counts the held bytes to go out, in bytes each second:
+    /// 0.2 Mbit/s, the Mac's floor.</summary>
+    internal const double UploadFloor = 0.2e6 / 8;
+
+    /// <summary><see cref="UploadIdle(long)"/> with a client's own limits and floor (<see cref="HubClientOptions.FileIdle"/>,
+    /// <see cref="HubClientOptions.FileWhole"/> and <see cref="HubClientOptions.UploadFloor"/>, which a test sets).</summary>
+    internal static TimeSpan UploadIdle(long bytes, TimeSpan idle, TimeSpan whole, double floor)
+    {
+        const double heldAtMost = 4 << 20;
+        var held = Math.Min(Math.Max(bytes, 0), heldAtMost);
+        return TimeSpan.FromSeconds(Math.Min(whole.TotalSeconds, idle.TotalSeconds + held / floor));
+    }
 
     /// <summary>The owner feature of a hub that keeps a text file of any name as text under its own name (owner API
     /// 1.361): with it the app sends a file of any name (<see cref="ToSend"/>) and reads a file of any type.</summary>

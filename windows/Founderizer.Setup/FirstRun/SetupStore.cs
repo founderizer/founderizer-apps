@@ -1388,7 +1388,7 @@ public sealed class SetupStore
             return (StartAgain.OwnAddresses(status), status is null ? null : PcNetwork.OwnName(status));
         }
 
-        public async Task<IReadOnlySet<string>> OnlineAsync(CancellationToken cancel) =>
+        public async Task<IReadOnlySet<string>?> OnlineAsync(CancellationToken cancel) =>
             StartAgain.OnlineAddresses(await S.Status(cancel).ConfigureAwait(false));
 
         public void NoteDeleted(CloudProvider provider, string id) { lock (store.deletedHere) store.deletedHere.Add(provider.Raw() + "|" + id); }

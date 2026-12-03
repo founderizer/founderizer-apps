@@ -128,6 +128,8 @@ internal sealed class FakeHub : IDisposable
     public ManualResetEventSlim? HoldEnroll;
     /// <summary>The refusal of each upload while it is set: its status and body.</summary>
     public (int Status, string Body)? RefuseUpload;
+    /// <summary>The uploads go unanswered (the hub holds the connection): a file on a link that stalls.</summary>
+    public bool SilentUploads;
     public int MobileReads;
     public int WaitReads;
     public string? WaitToken;
@@ -255,6 +257,7 @@ internal sealed class FakeHub : IDisposable
         if (path == "/health") return LoopbackHub.Json(200, """{"ok":true}""");
         if (path == "/ui/attachments" && seen.Method == "POST")
         {
+            if (SilentUploads) return null;
             if (RefuseUpload is { } refused) return LoopbackHub.Json(refused.Status, refused.Body);
             var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(seen.Body));
             return LoopbackHub.Json(200, $$"""{"id":7,"name":"{{seen.Header("X-Fleet-Name")}}","mime":"{{seen.Header("Content-Type")}}","size":{{seen.Body.Length}},"sha256":"{{hash}}","created":{{TimeText}}}""");

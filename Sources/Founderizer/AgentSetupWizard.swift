@@ -866,12 +866,15 @@ struct AgentSetupWizard: View {
     }
 
     private func grantAgain(_ secret: String) async {
-        guard !busy, let database = store.state?.db else { return }
+        guard !busy, let database = store.state?.db, let provider = modelProvider else { return }
         busy = true
         defer { busy = false }
         guard await store.writable() else { return }
-        // A failure here leaves the check to say it again: no line of its own (no new element).
-        try? await ModelAccountGrant.give(secret, to: agent, store: store, hub: store.hub, database: database)
+        // A failure here leaves the check to say it again: no line of its own (no new element). The hub names this
+        // key, so it is a `model_grant`, which a vault from before it refuses, and the owner's model server's key gets
+        // none here (`ModelAccountGrant`).
+        try? await ModelAccountGrant.give(secret, provider: provider, key: .namedByTheHub, to: agent, store: store,
+                                          hub: store.hub, database: database)
     }
 
     /// The install of an agent on a key or a model server again: the same command, server and account. The server

@@ -203,6 +203,54 @@ public struct GlyphSketch {
         self.last = Line(path: last.path, dots: last.dots, builds: nil)
     }
 
+    /// **The making of an avatar** (`AvatarLook`, the owner's "Yes, use these" of 28 November 2026): its outline is made
+    /// as the code makes it, by rays from the centre of its shape out to its edge, so its construction lines are those
+    /// rays, one for every fourth outline point, each with a dot where it meets the edge; the pen goes round the outline
+    /// from its top, clockwise; and the last line is the line of its eyes, with a dot at each eye, where the point ends
+    /// between them and the eyes open for the first time (`MakingGlyph`).
+    public init(avatar look: AvatarLook, in rect: CGRect) {
+        let side = min(rect.width, rect.height), figure = look.figure
+        let anchor = CGPoint(x: rect.minX + AvatarFigure.anchor.x * side, y: rect.minY + AvatarFigure.anchor.y * side)
+        func place(_ point: CGPoint) -> CGPoint { CGPoint(x: anchor.x + point.x * side, y: anchor.y + point.y * side) }
+        let points = figure.rest.map(place), origin = place(figure.origin), every = 4
+        var outline = Self.flattened(Path(AvatarPainter.path(points)), step: side / 200)
+        if Self.area(outline) < 0 { outline.reverse() }
+        let start = points[0]
+        let steps = Self.rotated(outline, to: start)
+        var lengths: [CGFloat] = [0]
+        for index in 1..<steps.count {
+            lengths.append(lengths[index - 1] + Self.distance(steps[index - 1], steps[index]))
+        }
+        let length = lengths[lengths.count - 1] + Self.distance(steps[steps.count - 1], steps[0])
+        self.steps = steps
+        self.lengths = lengths
+        self.length = length
+        self.start = steps[0]
+        var way = Path()
+        way.move(to: steps[0])
+        for point in steps.dropFirst() { way.addLine(to: point) }
+        way.closeSubpath()
+        self.way = way
+        // the joints: the end of each ray but the first, and the start again, where the way closes
+        let ends = stride(from: every, to: points.count, by: every).map { points[$0] }
+        let shares = ends.map { Self.share(of: $0, on: steps, lengths: lengths, length: length) } + [1]
+        joints = zip(ends + [start], shares).map { Joint(point: $0, at: $1) }
+        lines = stride(from: 0, to: points.count, by: every).enumerated().map { part, index in
+            var ray = Path()
+            ray.move(to: origin)
+            ray.addLine(to: points[index])
+            let from = part == 0 ? 0 : shares[part - 1]
+            return Line(path: ray, dots: [points[index]], builds: from...max(from, shares[part]))
+        }
+        let eyes = figure.seats.map { place(CGPoint(x: $0.x, y: $0.y)) }
+        let reach = (eyes[1].x - eyes[0].x) * 0.9
+        var line = Path()
+        line.move(to: CGPoint(x: eyes[0].x - reach, y: eyes[0].y))
+        line.addLine(to: CGPoint(x: eyes[1].x + reach, y: eyes[1].y))
+        last = Line(path: line, dots: eyes, builds: nil)
+        end = CGPoint(x: (eyes[0].x + eyes[1].x) / 2, y: (eyes[0].y + eyes[1].y) / 2)
+    }
+
     /// The pen's place when it has drawn `share` of the way.
     public func point(at share: CGFloat) -> CGPoint {
         let along = min(max(share, 0), 1) * length

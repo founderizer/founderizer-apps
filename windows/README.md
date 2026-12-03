@@ -180,7 +180,9 @@ renamed or removed without a word to the screens lane.
   - the inline marks of a reply as runs: `InlineMarks.Runs(text)` gives each `InlineRun` (`Text`, `Bold`, `Italic`,
     `Struck`, `Code`, `Link`), read as FleetCore's `MessageBlock.inline` reads them (the Mac's MessageText draws those
     runs); their words joined are always `InlineMarks.Plain(text)`. `Link` is only an address that `LinkRule.Opens`
-    takes (https with a host and no user info); any other link is its words with no link. A bare address is found as
+    takes (https with no user info, on a host that is a public DNS name: `LinkRule.PublicName`, as the Mac's
+    `CardNames.publicName`, so no IP literal, no single label and no name of a network's own such as `.local` or
+    `.ts.net`); any other link is its words with no link. A bare address is found as
     Apple's reader on the Mac finds one (the autolinks of GitHub's Markdown, measured on 15 November 2026): an http,
     https or ftp address, a `www.` address (to http) and an email address (to mailto), without a final `.`, `,`,
     `_` or other mark that ends a sentence, with its balanced parentheses, and never in inline code or in a link's

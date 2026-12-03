@@ -254,6 +254,10 @@ public struct FleetAgent: Decodable, Identifiable, Sendable {
     public let account_problem: AccountProblem?
     /// Owner API 1.275: the number of its active KPIs (`GET /ui/kpis` has them), or nil from a hub before it.
     public let kpis: Int?
+    /// **The avatar that the hub keeps for it** (UI-API 1.426, AV-S2): its shape, the index of its colour and its eyes'
+    /// personality. nil while its row holds none, and from a hub before it: the app then draws it by its own rule over
+    /// the order of the agents. A field that will not read is none.
+    public let avatar: AgentAvatarParts?
     public var id: String { name }
     /// The AI that the owner picked for an agent on a key or a model server, which the app names in the place of its
     /// program (his answer 12 of 14 November 2026); nil for an agent on a plan.
@@ -266,7 +270,7 @@ public struct FleetAgent: Decodable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case name, role, title, runtime, active, direct_chat, local_model, reports_to, can, last_seen, alive_ts, client_seen, alive, client, usage, limit,
-             signed_in, chat_ready, placed, turn_ended_after, chat_undelivered, model_account, account_problem, kpis
+             signed_in, chat_ready, placed, turn_ended_after, chat_undelivered, model_account, account_problem, kpis, avatar
     }
 
     public init(from decoder: Decoder) throws {
@@ -296,6 +300,7 @@ public struct FleetAgent: Decodable, Identifiable, Sendable {
         model_account = (try? data.decodeIfPresent(AgentModelAccount.self, forKey: .model_account)) ?? nil
         account_problem = (try? data.decodeIfPresent(AccountProblem.self, forKey: .account_problem)) ?? nil
         kpis = (try? data.decodeIfPresent(Int.self, forKey: .kpis)) ?? nil
+        avatar = (try? data.decodeIfPresent(AgentAvatarParts.self, forKey: .avatar)) ?? nil
         // Bad telemetry must not block chat or hide the rest of the fleet state.
         do {
             let reading = try data.decodeIfPresent(AgentUsage.self, forKey: .usage)
@@ -312,6 +317,13 @@ public struct FleetAgent: Decodable, Identifiable, Sendable {
         guard let last_seen else { return false }
         return serverTime - last_seen >= -5 && serverTime - last_seen < 60
     }
+}
+
+/// An agent's avatar as the hub keeps it (UI-API 1.426): three indices, which FleetMark's `AvatarLook(stored:...)` reads.
+public struct AgentAvatarParts: Decodable, Equatable, Sendable {
+    public let shape: Int
+    public let colour: Int
+    public let personality: Int
 }
 
 public struct FleetTask: Decodable, Identifiable, Sendable {

@@ -17,7 +17,12 @@ public sealed class LinkRuleTests
     /// it; a relative link; <c>https:\\host\x</c>, with backslashes (.NET refuses a backslash just after an https
     /// host). Each opens nothing, and its words stay as plain text with no link (so a code in them is a card's value);
     /// an https link stays a link, and the press gets its canonical address in ASCII (an IDNA host), which Windows
-    /// parses as .NET did; an address with no such form opens nothing, and none throws.</summary>
+    /// parses as .NET did; an address with no such form opens nothing, and none throws. And an https link whose host is no
+    /// public DNS name (Door's ruling of 2 December 2026, the Mac's <c>CardNames.publicName</c>), where a GET from the
+    /// owner's computer can act on a service of the owner's LAN or tailnet: an IP literal (IPv4, IPv6), a name of a
+    /// network's own (<c>.local</c>, <c>.localdomain</c>, <c>.intranet</c>, <c>.corp</c>, <c>.ts.net</c> and the rest of
+    /// <see cref="LinkRule.OwnNetwork"/>), a single label (<c>nas</c>, which no list names), a label of other
+    /// characters; a public page opens, also with a port, a final dot or an IDNA host.</summary>
     [TestMethod]
     public void OnlyAnHttpsLinkWithNoUserInfoOpens()
     {
@@ -39,12 +44,32 @@ public sealed class LinkRuleTests
             "mailto:help@example.com",
             "https://user:secret@example.com/x",
             "https://user@example.com/x",
+            "https://192.168.1.1/admin",
+            "https://100.64.1.1/",
+            "https://203.0.113.5/x",
+            "https://[fe80::1]/",
+            "https://router.local/",
+            "https://hub.tail1234.ts.net/ui",
+            "https://localhost/",
+            "https://intranet/x",
+            "https://nas/x",
+            "https://printer.localdomain/",
+            "https://wiki.intranet/x",
+            "https://mail.corp/",
             "docs/page",
             "/docs/page",
             "",
             null,
         ];
         CollectionAssert.AreEqual(new[] { "https" }, LinkRule.Schemes.ToArray(), "Door's ruling: https alone");
+        // The host's rule itself: each name of a network's own, with a label before it or alone, an IP literal in each
+        // form, a single label and a label of other characters are no public name; a public one is, with a final dot.
+        foreach (var own in LinkRule.OwnNetwork)
+            Assert.IsFalse(LinkRule.PublicName("box." + own) || LinkRule.PublicName(own), own);
+        foreach (var host in new[] { "192.168.1.1", "100.64.1.1", "0x7f.1", "[fe80::1]", "fe80::1", "localhost", "intranet", "nas", "my_host.example.com", "example..com", "" })
+            Assert.IsFalse(LinkRule.PublicName(host), host);
+        foreach (var host in new[] { "example.com", "docs.example.com.", "Example.COM", "xn--mnchen-3ya.example", "a-b.example.org" })
+            Assert.IsTrue(LinkRule.PublicName(host), host);
         foreach (var address in discarded) Assert.IsNull(LinkRule.Opens(address), address ?? "null");
         foreach (var scheme in LinkRule.Schemes)
         {
@@ -60,6 +85,8 @@ public sealed class LinkRuleTests
             // allows), an empty user before the host, and a path whose escaped form is past MaxLength: none throws, and
             // what opens is ASCII with no user info and no "@".
             Assert.AreEqual($"{scheme}://xn--mnchen-3ya.example/x", LinkRule.Opens($"{scheme}://m\u00FCnchen.example/x")?.OriginalString, scheme + ": an IDNA host");
+            Assert.AreEqual($"{scheme}://docs.example.com:8443/x", LinkRule.Opens($"{scheme}://docs.example.com:8443/x")?.OriginalString, scheme + ": a port");
+            Assert.IsNotNull(LinkRule.Opens($"{scheme}://example.com./x"), scheme + ": a final dot");
             foreach (var odd in new[] { $"{scheme}://a\u2100b.example/x", $"{scheme}://x\uFF20evil.example/", $"{scheme}://_m\u00FCnchen.example/x", $"{scheme}://" + new string('\u0436', 40) + ".example/", $"{scheme}://example.com/" + new string('\u20AC', 8000), $"{scheme}://@example.com/x" })
                 Assert.IsTrue(LinkRule.Opens(odd) is not { } o || (o.OriginalString.All(char.IsAscii) && o.UserInfo.Length == 0 && !o.OriginalString.Contains('@')),
                               scheme + ": " + odd[..Math.Min(40, odd.Length)]);

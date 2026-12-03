@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -100,8 +101,14 @@ public sealed class ClientTests
     public void AHubThatDoesNotAnswerInTimeIsNoAnswer()
     {
         using var hub = new LoopbackHub(_ => null);
-        using var client = new HubClient(new HubClientOptions { RequestTimeout = TimeSpan.FromMilliseconds(300) });
+        using var client = new HubClient(new HubClientOptions
+        {
+            RequestTimeout = TimeSpan.FromMilliseconds(300), FileIdle = TimeSpan.FromSeconds(4), FileWhole = TimeSpan.FromSeconds(8),
+        });
+        var clock = Stopwatch.StartNew();
         Assert.AreEqual(HubErrorKind.NoAnswer, Expect.Hub(() => client.DevicesAsync(hub.Address, "k", "gen")).Kind);
+        // At a read's own limit, never at a file's (MessageAttachment.FileIdle and FileWhole: 30 s and 10 minutes).
+        Assert.IsTrue(clock.Elapsed < TimeSpan.FromSeconds(2.5), $"the read ended after {clock.Elapsed.TotalSeconds:0.0} s");
     }
 
     [TestMethod]
@@ -192,6 +199,8 @@ public sealed class ClientTests
         var options = new HubClientOptions();
         Assert.AreEqual((15, 40, 90), ((int)options.RequestTimeout.TotalSeconds, (int)options.WaitTimeout.TotalSeconds,
                                        (int)options.KnowledgeTimeout.TotalSeconds));
+        // A file's limits are the Mac's (MessageAttachment.fileWhole and fileIdle), not a read's.
+        Assert.AreEqual((600, 30, 25_000.0), ((int)options.FileWhole.TotalSeconds, (int)options.FileIdle.TotalSeconds, options.UploadFloor));
     }
 
     [TestMethod]

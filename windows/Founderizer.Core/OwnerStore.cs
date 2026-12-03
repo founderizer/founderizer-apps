@@ -82,6 +82,10 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private Guid? talkReplayed;
     /// <summary>The words of each quick reply that waits for the store (<see cref="Reply"/>).</summary>
     private readonly Dictionary<long, string> replyWaits = new();
+    /// <summary>The stop of each upload that runs now, by the file's own number (the Mac's and the iPhone's
+    /// <c>uploadSends</c>): the X of a file that goes up stops it (<see cref="RemoveFile"/>), and a change of hub or
+    /// database stops them all (<see cref="ForgetGeneration"/>).</summary>
+    private readonly Dictionary<Guid, CancellationTokenSource> uploadSends = new();
     private string? key;
     /// <summary>The key in hand is the owner's computer key that waits for its hub's answer (a claim whose answer was
     /// lost): the first read that the hub takes with it makes it the key.</summary>
@@ -548,6 +552,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
         StopEvents();
         lock (timelines) timelines.Clear();
         EndOutputs(null);
+        // An upload to the hub or database of before stops (the Mac's forgetFilesOfAnotherFleet): its number would name a
+        // file of no fleet that this PC reads now.
+        StopUploads();
         keptDatabase = null;
         Remove("chats.json");
         Update(x => x with
@@ -1359,6 +1366,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
         string? failure = null;
         string? auth = null;
         MessageAttachment? sent = null;
+        using var stop = new CancellationTokenSource();
+        lock (uploadSends) uploadSends[file] = stop;
+        var stopped = false;
         try
         {
             byte[]? bytes = null;
@@ -1380,14 +1390,22 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 try
                 {
                     sent = await client.UploadAsync(hub, key, database, bytes, staged.Name, staged.Mime, file, settings.ClientLabel,
-                                                    textFiles: s.Offers(MessageAttachment.TextFilesFeature));
+                                                    textFiles: s.Offers(MessageAttachment.TextFilesFeature), cancel: stop.Token);
                 }
                 catch (AttachmentException e) { failure = e.Message; }
                 catch (HubException e) { failure = e.NotSentWords; auth = e.Auth; }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { stopped = true; }
             }
         }
         finally
         {
+            lock (uploadSends)
+                if (uploadSends.TryGetValue(file, out var mine) && mine == stop) uploadSends.Remove(file);
+            // **A stopped upload** (the Mac's removeStaged and forgetFilesOfAnotherFleet): a file that he took out is gone,
+            // with no words; a file that stays (the hub or its database changed) did not go, and the next Send takes it up
+            // to the hub of now (FreshFilesAsync), as its Send again does.
+            if (stopped)
+                failure = State.Staged.GetValueOrDefault(composer)?.Any(f => f.RequestId == file) == true ? StoreState.ConnectionChanged : null;
             // One change: the upload ends and the file says how it went. The hub's answer names the file: its name and
             // its type are the file's from now on (owner API 1.361: the hub's safe form of the name, cut to 80
             // characters, and the type that it keeps).
@@ -1403,16 +1421,38 @@ public sealed partial class OwnerStore : IAsyncDisposable
         return failure;
     }
 
-    /// <summary>Takes a picked file out of a composer, with its bytes. A file that goes up now stays until its upload has
-    /// answered; one that is on the hub stays there until the hub drops it, but no message of this PC names it.</summary>
+    /// <summary>Takes a picked file out of a composer, with its bytes. **A file that goes up leaves at once, and its upload
+    /// stops** (the Mac's and the iPhone's removeStaged): the X did nothing while it went, which was 90 s at most and is
+    /// minutes now on a slow link (<see cref="MessageAttachment.FileWhole"/>). A file that is on the hub stays there until
+    /// the hub drops it, but no message of this PC names it.</summary>
     public void RemoveFile(string composer, Guid file)
     {
-        if (State.Uploading.Contains(file)) return;
+        CancellationTokenSource? send;
+        lock (uploadSends) uploadSends.TryGetValue(file, out send);
+        Stop(send);
         try { File.Delete(StagedPath(file)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         Update(x => x.Staged.TryGetValue(composer, out var files)
             ? x with { Staged = Without(x.Staged, composer, files.Where(f => f.RequestId != file)) }
             : x);
         KeepStaged();
+    }
+
+    /// <summary>Stops every upload that runs now (<see cref="uploadSends"/>).</summary>
+    private void StopUploads()
+    {
+        CancellationTokenSource[] all;
+        lock (uploadSends) all = [.. uploadSends.Values];
+        foreach (var send in all) Stop(send);
+    }
+
+    /// <summary>Stops one upload; one that ended meanwhile has nothing to stop.</summary>
+    private static void Stop(CancellationTokenSource? send)
+    {
+        try
+        {
+            send?.Cancel();
+        }
+        catch (ObjectDisposedException) { }
     }
 
     /// <summary>The bytes of a file that a message carries, checked against its size and SHA-256; a file that this
@@ -1572,19 +1612,31 @@ public sealed partial class OwnerStore : IAsyncDisposable
     {
         var s = State;
         if (s.FilesPlace is not { } here || s.Fleet is not { } fleet) return null;
+        // **A file of the composer that went meanwhile stops the send** (the Mac's freshFiles gives nil): he took it out
+        // while a file went up again, so the message that he pressed Send for is no longer the one in the box. Nothing
+        // goes, with no words: his draft stays.
+        var picked = (s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty).Select(f => f.RequestId).ToList();
+        bool Left() => picked.Except((State.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty).Select(f => f.RequestId)).Any();
         // (a file that a request of the outbox carries goes with it, under its number, and never up again for another)
         var away = FilesOnTheirWay(s, composer);
         foreach (var file in s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty)
         {
-            if (file.File is not { } on || s.Uploading.Contains(file.RequestId) ||
-                file.Id is { } carried && away.Contains(carried))
-                continue;
-            if (file.Place == here && fleet.Time - on.Created <= StoreState.UploadStaysFor) continue;
+            if (s.Uploading.Contains(file.RequestId) || file.Id is { } carried && away.Contains(carried)) continue;
+            // **A file whose upload a change of hub or database stopped** (UploadAsync: no number, and "Not sent. The hub
+            // connection changed.") goes up to the hub of now at this Send. The Mac sends it there by itself (its upload's
+            // again()); the PC at the next Send.
+            if (!(file.File is null && file.Failure == StoreState.ConnectionChanged))
+            {
+                if (file.File is not { } on) continue;
+                if (file.Place == here && fleet.Time - on.Created <= StoreState.UploadStaysFor) continue;
+            }
             if (State.FilesPlace != here) return StoreState.ConnectionChanged;
-            Update(x => Change(x, composer, file.RequestId, f => f with { File = null, Place = null }));
+            Update(x => Change(x, composer, file.RequestId, f => f with { File = null, Place = null, Failure = null }));
             KeepStaged();
             if (await UploadAsync(composer, file.RequestId) is { } failed) return failed;
+            if (Left()) return "";
         }
+        if (Left()) return "";
         var now = State;
         if (now.FilesWait(composer)) return now.FileWaitWords(composer)?.Words;
         var still = FilesOnTheirWay(now, composer);

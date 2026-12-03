@@ -31,7 +31,7 @@ public sealed class PairingCodeTests
                         (vectors.GetProperty("alphabet").GetString(), vectors.GetProperty("port").GetInt32(),
                          vectors.GetProperty("network").GetString(), vectors.GetProperty("polynomial").GetString()));
         var shown = vectors.GetProperty("shown").EnumerateArray().ToList();
-        Assert.AreEqual(32, shown.Count);
+        Assert.AreEqual(41, shown.Count);
         foreach (var c in shown)
         {
             var name = c.GetProperty("name").GetString();
@@ -44,12 +44,12 @@ public sealed class PairingCodeTests
                 Assert.AreEqual(new PairingCode.Reading(null, c.GetProperty("code").GetString()!), reading, name + ": the 8 of another hub");
         }
         var read = vectors.GetProperty("read").EnumerateArray().ToList();
-        Assert.AreEqual(6, read.Count);
+        Assert.AreEqual(7, read.Count);
         foreach (var c in read)
             Assert.AreEqual(new PairingCode.Reading(Hub(c.GetProperty("hub")), c.GetProperty("code").GetString()!),
                             PairingCode.Read(c.GetProperty("typed").GetString()!), c.GetProperty("name").GetString());
         var refused = vectors.GetProperty("refused").EnumerateArray().ToList();
-        Assert.AreEqual(14, refused.Count);
+        Assert.AreEqual(21, refused.Count);
         foreach (var c in refused)
             Assert.IsNull(PairingCode.Read(c.GetProperty("typed").GetString()!), c.GetProperty("name").GetString());
         var singles = vectors.GetProperty("single_changes");

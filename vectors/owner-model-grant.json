@@ -1,0 +1,87 @@
+{
+  "about": "The owner's signed model_grant of a model account's key (vault.py STATEMENTS 'model_grant', OwnerStatement.modelGrant): one case for each provider of lifecycle.KEY_PROVIDERS, with its site, which is vault.MODEL_SITES; the login in small letters, the canonical statement and its ECDSA P-256 signature (RFC 6979), which vault.owner_signed takes.",
+  "made_by": "app/vectors/makers/vault_core.py",
+  "public_key": "BPPKvE7UEoCSaPCciMG/FVQYpHgSdcb4f0cd78oDMD/xThTDJYTuBvz3BdaUuA8h/82Q9DhSeWYvvA/ig492DSc=",
+  "cases": [
+    {
+      "provider": "google",
+      "login_given": "bws://0000000B-0000-4000-8000-000000000000",
+      "fields": {
+        "v": 1,
+        "kind": "model_grant",
+        "fleet": "0123456789abcdef",
+        "login": "bws://0000000b-0000-4000-8000-000000000000",
+        "agent": "worker-1",
+        "machine": "app-1",
+        "site": "https://generativelanguage.googleapis.com",
+        "at": 1790000000
+      },
+      "statement": "{\"agent\":\"worker-1\",\"at\":1790000000,\"fleet\":\"0123456789abcdef\",\"kind\":\"model_grant\",\"login\":\"bws://0000000b-0000-4000-8000-000000000000\",\"machine\":\"app-1\",\"site\":\"https://generativelanguage.googleapis.com\",\"v\":1}",
+      "signature": "MEUCIE0VuZYKwbZMAqCwKZAVOOItPvT3RtHo5yzN2Tx3TQZQAiEAm6RPJsosJp2ss7f/ToJHNroJ1JmG7F5OaD0fvlbQ3OI="
+    },
+    {
+      "provider": "xai",
+      "login_given": "bws://0000000B-0000-4000-8000-000000000001",
+      "fields": {
+        "v": 1,
+        "kind": "model_grant",
+        "fleet": "0123456789abcdef",
+        "login": "bws://0000000b-0000-4000-8000-000000000001",
+        "agent": "worker-1",
+        "machine": "app-1",
+        "site": "https://api.x.ai",
+        "at": 1790000001
+      },
+      "statement": "{\"agent\":\"worker-1\",\"at\":1790000001,\"fleet\":\"0123456789abcdef\",\"kind\":\"model_grant\",\"login\":\"bws://0000000b-0000-4000-8000-000000000001\",\"machine\":\"app-1\",\"site\":\"https://api.x.ai\",\"v\":1}",
+      "signature": "MEYCIQC5HsrXVLjpPVDNOliNUCgil9BL4AmcvVroozOrNH7TNwIhAPdtTSjZnFTqBG3UMeMOM96HTAPehdwWuuJtn+N6IlUK"
+    },
+    {
+      "provider": "opencode-go",
+      "login_given": "bws://0000000B-0000-4000-8000-000000000002",
+      "fields": {
+        "v": 1,
+        "kind": "model_grant",
+        "fleet": "0123456789abcdef",
+        "login": "bws://0000000b-0000-4000-8000-000000000002",
+        "agent": "worker-1",
+        "machine": "app-1",
+        "site": "https://opencode.ai",
+        "at": 1790000002
+      },
+      "statement": "{\"agent\":\"worker-1\",\"at\":1790000002,\"fleet\":\"0123456789abcdef\",\"kind\":\"model_grant\",\"login\":\"bws://0000000b-0000-4000-8000-000000000002\",\"machine\":\"app-1\",\"site\":\"https://opencode.ai\",\"v\":1}",
+      "signature": "MEUCIB3L+fL4tP2/Vs7uGKBIaGuJpcaG2SuUYNXXimSXWFJyAiEA0TbsiZZnSS4MlwuMo1hi22rDjVDZANvImfp9gsCpB2k="
+    },
+    {
+      "provider": "openrouter",
+      "login_given": "bws://0000000B-0000-4000-8000-000000000003",
+      "fields": {
+        "v": 1,
+        "kind": "model_grant",
+        "fleet": "0123456789abcdef",
+        "login": "bws://0000000b-0000-4000-8000-000000000003",
+        "agent": "worker-1",
+        "machine": "app-1",
+        "site": "https://openrouter.ai",
+        "at": 1790000003
+      },
+      "statement": "{\"agent\":\"worker-1\",\"at\":1790000003,\"fleet\":\"0123456789abcdef\",\"kind\":\"model_grant\",\"login\":\"bws://0000000b-0000-4000-8000-000000000003\",\"machine\":\"app-1\",\"site\":\"https://openrouter.ai\",\"v\":1}",
+      "signature": "MEYCIQDffYmdHDLD8Q4GFh6+cILhFLML8PZNZ7bB9+r6Dlwi6QIhAJdofgg3uiiJbb4Wexa8ujPBQtGvFx6nyiPMOFNiCydo"
+    },
+    {
+      "provider": "ollama-cloud",
+      "login_given": "bws://0000000B-0000-4000-8000-000000000004",
+      "fields": {
+        "v": 1,
+        "kind": "model_grant",
+        "fleet": "0123456789abcdef",
+        "login": "bws://0000000b-0000-4000-8000-000000000004",
+        "agent": "worker-1",
+        "machine": "app-1",
+        "site": "https://ollama.com",
+        "at": 1790000004
+      },
+      "statement": "{\"agent\":\"worker-1\",\"at\":1790000004,\"fleet\":\"0123456789abcdef\",\"kind\":\"model_grant\",\"login\":\"bws://0000000b-0000-4000-8000-000000000004\",\"machine\":\"app-1\",\"site\":\"https://ollama.com\",\"v\":1}",
+      "signature": "MEYCIQCkmKNEhVrpckMV+Wl8/2WRo6baSLkR7mG9xfALNRxDmQIhAK8dCQjpCsgvxquoLV0u5GYccNdna9WkIU2onQAYyoII"
+    }
+  ]
+}
