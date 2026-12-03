@@ -162,10 +162,13 @@ struct ReportProblemView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             HStack(spacing: 8) {
+                                // **The copy icon and the Do it icons for his own agent** (the owner's "Yes, all of
+                                // them" of 28 November 2026; `PromptIcons`), in the place of the button "Copy a prompt
+                                // for your agent"
                                 if finding.takesAnAgent {
-                                    Button(model.promptCopied == finding.id ? "Copied" : "Copy a prompt for your agent") {
-                                        model.copyPrompt(for: finding)
-                                    }.buttonStyle(FleetOutlineButtonStyle()).help(TroublePrompt.says)
+                                    PromptIcons(identifier: "report-prompt-\(finding.id)", side: IconMetrics.side) {
+                                        model.prompt(for: finding)
+                                    }
                                 }
                                 if let machine = finding.machine {
                                     // **The button names the page it opens** (fix round 3c, as on System status), and
@@ -316,8 +319,6 @@ final class ReportProblemModel {
     /// The system's own words for a send that got no answer: behind the line, never in it.
     private(set) var cause: String?
     var copied = false
-    /// The finding whose prompt is on the clipboard now.
-    private(set) var promptCopied: String?
     /// The screen he pressed Report on, read once so it does not follow him about while he types.
     private var screen: String?
     /// The checks: a press while one is on its way waits for it, and one more runs after it (`RunAgain`).
@@ -404,9 +405,9 @@ final class ReportProblemModel {
         reference = nil; sentText = nil; failure = nil; cause = nil; copied = false
     }
 
-    func copyPrompt(for finding: Trouble) {
-        copyMessage(TroublePrompt.text(for: finding, fleet: fleet, revision: revision))
-        promptCopied = finding.id
+    /// The prompt of a finding for his own agent, with the fleet and the revision that the last check read.
+    func prompt(for finding: Trouble) -> String {
+        TroublePrompt.text(for: finding, fleet: fleet, revision: revision)
     }
 
     /// Opens the machine's own page in the main window, where its checks and its controls are.

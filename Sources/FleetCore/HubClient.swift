@@ -750,6 +750,31 @@ public final class HubClient: Sendable {
         return series
     }
 
+    /// **Rolling 24-hour fleet tokens by hour, agent and model** (`GET /ui/costs?by=hour,agent,model`, `costs_by_hour`).
+    public func hourlyTokenSeries(hub: URL, database: String, from: String) async throws -> TokenSeries {
+        var parts = URLComponents(url: hub.appendingPathComponent("ui/costs"), resolvingAgainstBaseURL: false)!
+        parts.queryItems = [.init(name: "db", value: database), .init(name: "from", value: from),
+                            .init(name: "by", value: TokenSeries.hourlyParts.joined(separator: ","))]
+        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: 16_777_216)
+        guard let series = try JSONDecoder().decode(TokenSeries.self, from: data).checkedHourly(database: database) else {
+            throw HubError.invalidResponse
+        }
+        return series
+    }
+
+    /// **Rolling 24-hour per-task tokens of one agent by hour, task and model** (`GET /ui/costs?by=hour,task,model`).
+    public func hourlyTaskTokenSeries(hub: URL, database: String, agent: String, from: String) async throws -> TaskTokenSeries {
+        var parts = URLComponents(url: hub.appendingPathComponent("ui/costs"), resolvingAgainstBaseURL: false)!
+        parts.queryItems = [.init(name: "db", value: database), .init(name: "agent", value: agent),
+                            .init(name: "from", value: from),
+                            .init(name: "by", value: TaskTokenSeries.hourlyParts.joined(separator: ","))]
+        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: 16_777_216)
+        guard let series = try JSONDecoder().decode(TaskTokenSeries.self, from: data).checkedHourly(database: database) else {
+            throw HubError.invalidResponse
+        }
+        return series
+    }
+
     /// **The hub's record of its own server** (`GET /ui/vault`, its `hub`: the machine's name, its address and the
     /// fleet's `access` entry for it), or nil from a hub that names none. The key of this Mac needs it for a hub's
     /// server that runs no agent, which `machines` does not name (`OwnerKeyPlan.record`). It reads these two fields of

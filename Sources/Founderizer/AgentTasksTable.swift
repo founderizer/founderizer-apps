@@ -9,11 +9,13 @@ struct AgentTasksCard: Identifiable, Equatable {
     var id: String { agent }
 }
 
-/// **Shared per-agent 90-day task token reader** (`GET /ui/costs?by=day,task,model&agent=...`, owner feature
-/// `costs_by_task`), cached in `FleetStore` under `costs.tasks.<agent>` so `AgentTasksModal`, `AgentTasksPage`, and
-/// `TaskPanel` all share one reading and draw on their first frame.
+/// **Shared per-agent task token reader** (`GET /ui/costs?by=day,task,model&agent=...` for 90 days and
+/// `by=hour,task,model` for the rolling 24-hour window), cached in `FleetStore` under `costs.tasks.<agent>` and
+/// `costs.tasks.24h.<agent>` so `AgentTasksModal`, `AgentTasksPage`, and `TaskPanel` all share one reading and draw on
+/// their first frame.
 enum AgentTaskCostsReader {
     static func name(for agent: String) -> String { "costs.tasks.\(agent)" }
+    static func hourlyName(for agent: String) -> String { "costs.tasks.24h.\(agent)" }
 
     /// Fetches the last 90 days once (if the hub offers `costs_by_task` and the store has a fresh state).
     @MainActor static func readOnce(store: FleetStore, agent: String) async throws -> TaskTokenSeries? {
@@ -41,6 +43,38 @@ enum AgentTaskCostsReader {
         return answer
     }
 
+    /// Fetches the rolling 24-hour hourly series once (when the hub offers both `costs_by_task` and `costs_by_hour`).
+    @MainActor static func readHourlyOnce(store: FleetStore, agent: String,
+                                          zoneIdentifier: String? = nil) async throws -> TaskTokenSeries? {
+        let features = store.state?.ui_features ?? []
+        guard features.contains(TaskTokenSeries.feature),
+              features.contains(TaskTokenSeries.hourlyFeature),
+              store.isFresh, let database = store.state?.db else { return nil }
+        let hub = store.hub
+        let key = hourlyName(for: agent)
+        let asked = zoneIdentifier
+            ?? (store.reading(key) as TaskTokenSeries?)?.zone
+            ?? (store.reading(name(for: agent)) as TaskTokenSeries?)?.zone
+            ?? TimeZone.current.identifier
+        let answer = try await HubClient().hourlyTaskTokenSeries(
+            hub: hub, database: database, agent: agent,
+            from: StatsPage.from24h(zone: TimeZone(identifier: asked) ?? .current)
+        )
+        guard !Task.isCancelled else { return nil }
+        guard store.hub == hub, store.state?.db == database else { return nil }
+        store.keep(answer, as: key)
+        if answer.zone != asked && TimeZone(identifier: answer.zone) != nil {
+            let aligned = try await HubClient().hourlyTaskTokenSeries(
+                hub: hub, database: database, agent: agent,
+                from: StatsPage.from24h(zone: TimeZone(identifier: answer.zone) ?? .current)
+            )
+            guard !Task.isCancelled, store.hub == hub, store.state?.db == database else { return nil }
+            store.keep(aligned, as: key)
+            return aligned
+        }
+        return answer
+    }
+
     /// Polls every minute while an agent task-cost view is open (matching `StatsPage.poll`).
     @MainActor static func poll(store: FleetStore, agent: String,
                                 onResult: @escaping @MainActor (String?) -> Void) async {
@@ -50,7 +84,9 @@ enum AgentTaskCostsReader {
             if store.state?.ui_features?.contains(TaskTokenSeries.feature) == true,
                store.isFresh, store.state?.db != nil {
                 do {
-                    _ = try await readOnce(store: store, agent: agent)
+                    let daily = try await readOnce(store: store, agent: agent)
+                    guard !Task.isCancelled else { return }
+                    _ = try await readHourlyOnce(store: store, agent: agent, zoneIdentifier: daily?.zone)
                     guard !Task.isCancelled else { return }
                     onResult(nil)
                 } catch {
@@ -301,7 +337,7 @@ struct AgentTaskCostTable: View {
             .gridColumnAlignment(.leading)
 
             Text(verbatim: "–").foregroundStyle(FleetStyle.muted).padding(.leading, 14)
-            Text(verbatim: String(l10n: "\(periodDays)d")).foregroundStyle(FleetStyle.muted).padding(.leading, 14)
+            Text(verbatim: periodDays == 1 ? String(l10n: "24h") : String(l10n: "\(periodDays)d")).foregroundStyle(FleetStyle.muted).padding(.leading, 14)
             tokensCell(totals, muted: true).padding(.leading, 14)
             callsCell(totals, muted: true).padding(.leading, 14)
             costCell(totals, muted: true).padding(.leading, 14).padding(.trailing, FormMetrics.rowInset)
@@ -398,21 +434,23 @@ struct AgentTasksModal: View {
     init(store: FleetStore, agent: String, initialPeriod: Int, openChat: @escaping () -> Void, done: @escaping () -> Void) {
         self.store = store; self.agent = agent; self.initialPeriod = initialPeriod
         self.openChat = openChat; self.done = done
-        _period = State(initialValue: [7, 30, 90].contains(initialPeriod) ? initialPeriod : 30)
+        _period = State(initialValue: [1, 7, 30, 90].contains(initialPeriod) ? initialPeriod : 30)
     }
 
     private var now: Double { store.state?.time ?? Date().timeIntervalSince1970 }
     private var features: [String] { store.state?.ui_features ?? [] }
     private var series: TaskTokenSeries? { store.reading(AgentTaskCostsReader.name(for: agent)) }
+    private var hourlySeries: TaskTokenSeries? { store.reading(AgentTaskCostsReader.hourlyName(for: agent)) }
     private var fresh: Bool { store.isFresh && !store.pageReadingIsOld(failedSince: failedSince) }
-    private var zone: TimeZone { series.flatMap { TimeZone(identifier: $0.zone) } ?? .current }
 
     var body: some View {
-        let days = TokenStats.days(count: period, at: now, zone: zone)
-        let breakdown = series.map { TaskCostBreakdown(series: $0, days: days) }
+        let activeHourly = period == 1 ? hourlySeries : nil
+        let activeZone = (activeHourly ?? series).flatMap { TimeZone(identifier: $0.zone) } ?? .current
+        let breakdown = activeHourly.map { TaskCostBreakdown(series: $0, days: TokenStats.hours(count: 24, at: now, zone: activeZone)) }
+            ?? series.map { TaskCostBreakdown(series: $0, days: TokenStats.days(count: period, at: now, zone: activeZone)) }
         let entries = AgentTaskTable.entries(
             agent: agent, state: store.state, breakdown: breakdown, periodDays: period,
-            status: .all, sort: sort, ascending: ascending, includeOrphanSpend: true, zone: zone, now: now
+            status: .all, sort: sort, ascending: ascending, includeOrphanSpend: true, zone: activeZone, now: now
         )
         let taskCount = entries.reduce(0) { $0 + $1.taskCount }
         let summaryTotals = breakdown?.total ?? TaskCostTotals()
@@ -465,7 +503,9 @@ struct AgentTasksModal: View {
             }
             Spacer(minLength: 8)
             FleetSegmented(String(l10n: "Period"), selection: $period,
-                           options: [7, 30, 90].map { FleetOption($0, String(l10n: "\($0) days")) })
+                           options: [1, 7, 30, 90].map {
+                               FleetOption($0, $0 == 1 ? String(l10n: "24 hours") : String(l10n: "\($0) days"))
+                           })
             Button(String(l10n: "Open chat"), action: openChat)
                 .buttonStyle(FleetOutlineButtonStyle())
                 .accessibilityIdentifier("agent-tasks-open-chat")
@@ -496,15 +536,17 @@ struct AgentTasksPage: View {
     private var now: Double { store.state?.time ?? Date().timeIntervalSince1970 }
     private var features: [String] { store.state?.ui_features ?? [] }
     private var series: TaskTokenSeries? { store.reading(AgentTaskCostsReader.name(for: agent)) }
+    private var hourlySeries: TaskTokenSeries? { store.reading(AgentTaskCostsReader.hourlyName(for: agent)) }
     private var fresh: Bool { store.isFresh && !store.pageReadingIsOld(failedSince: failedSince) }
-    private var zone: TimeZone { series.flatMap { TimeZone(identifier: $0.zone) } ?? .current }
 
     var body: some View {
-        let days = TokenStats.days(count: period, at: now, zone: zone)
-        let breakdown = series.map { TaskCostBreakdown(series: $0, days: days) }
+        let activeHourly = period == 1 ? hourlySeries : nil
+        let activeZone = (activeHourly ?? series).flatMap { TimeZone(identifier: $0.zone) } ?? .current
+        let breakdown = activeHourly.map { TaskCostBreakdown(series: $0, days: TokenStats.hours(count: 24, at: now, zone: activeZone)) }
+            ?? series.map { TaskCostBreakdown(series: $0, days: TokenStats.days(count: period, at: now, zone: activeZone)) }
         let entries = AgentTaskTable.entries(
             agent: agent, state: store.state, breakdown: breakdown, periodDays: period,
-            status: status, sort: sort, ascending: ascending, includeOrphanSpend: false, zone: zone, now: now
+            status: status, sort: sort, ascending: ascending, includeOrphanSpend: false, zone: activeZone, now: now
         )
         let taskCount = entries.reduce(0) { $0 + $1.taskCount }
         let filteredTotals = entries.reduce(into: TaskCostTotals()) { $0.add($1.totals) }
@@ -529,7 +571,10 @@ struct AgentTasksPage: View {
         } actions: {
             HStack(spacing: 8) {
                 FleetSelect(String(l10n: "Period"), selection: $period,
-                            options: [7, 30, 90].map { FleetOption($0, String(l10n: "Last \($0) days"), mark: .symbol("calendar")) })
+                            options: [1, 7, 30, 90].map {
+                                FleetOption($0, $0 == 1 ? String(l10n: "Last 24 hours") : String(l10n: "Last \($0) days"),
+                                            mark: .symbol("calendar"))
+                            })
                     .accessibilityIdentifier("agent-tasks-period")
                 FleetSelect(String(l10n: "Status"), selection: $status,
                             options: AgentTaskTable.StatusFilter.allCases.map { FleetOption($0, $0.title) })

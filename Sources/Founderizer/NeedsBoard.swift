@@ -846,13 +846,19 @@ private struct NeedStep: View {
             .animation(.easeOut(duration: 0.25), value: took)
     }
 
-    /// **Copy prompt and Open in its own window, as on the request's card** (`NeedRequestCard`, `NeedPromptButton`,
-    /// `NeedWindows`; the owner's "Yes, ship it" of 22 November 2026 to the picture of this page with both): at the
-    /// right end of the line of who asks and when, while the request is open and no answer of his is on its way;
-    /// Copy prompt only on a request with steps for him outside the app (`NeedPrompt.offers`).
-    private var tools: some View {
+    /// **The copy icon, the Do it icons and Open in its own window, as on the request's card** (`NeedRequestCard`,
+    /// `PromptIcons`, `NeedWindows`; the owner's "Yes, ship it" of 22 November 2026 to the picture of this page with
+    /// Copy prompt and the window's icon, and his "Yes, build it" of 28 November 2026 to the Do it icons before the
+    /// window's icon): at the right end of the line of who asks and when, while the request is open and no answer of his
+    /// is on its way; the prompt's icons only on a request with steps for him outside the app (`NeedPrompt.offers`).
+    /// `shown`: false for a copy that only keeps the room of the tools, which reads nothing when it appears.
+    private func tools(shown: Bool = true) -> some View {
         HStack(spacing: 12) {
-            if NeedPrompt.offers(need) { NeedPromptButton(need: need) }
+            if NeedPrompt.offers(need) {
+                PromptIcons(identifier: "need-prompt-\(need.id)", reads: shown) {
+                    NeedPrompt.text(need: need, from: need.by.agentLabel)
+                }
+            }
             IconButton(symbol: "rectangle.inset.topright.filled", words: String(l10n: "Open in its own window"),
                        size: 12, side: IconMetrics.small) { NeedWindows.open(store: store, need: need) }
                 .accessibilityIdentifier("need-window-\(need.id)")
@@ -864,11 +870,11 @@ private struct NeedStep: View {
     /// at both ends of the line: it keeps its middle, and a long name wraps before it reaches the tools.
     private var fromLine: some View {
         HStack(spacing: 8) {
-            if !ended { tools.hidden().frame(height: 0) }
+            if !ended { tools(shown: false).hidden().frame(height: 0) }
             from.frame(maxWidth: .infinity)
-            if !ended { tools.hidden().frame(height: 0) }
+            if !ended { tools(shown: false).hidden().frame(height: 0) }
         }
-        .overlay(alignment: .trailing) { if !ended { tools } }
+        .overlay(alignment: .trailing) { if !ended { tools() } }
     }
 
     @ViewBuilder private func why(names: CardNames) -> some View {

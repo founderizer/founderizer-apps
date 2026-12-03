@@ -3400,6 +3400,26 @@
     },
     "203.0.113.9" : {},
     "22" : {},
+    "24 hours" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "24 horas"
+          }
+        }
+      }
+    },
+    "24h" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "24 h"
+          }
+        }
+      }
+    },
     "2FA code" : {
       "localizations" : {
         "es" : {
@@ -7400,16 +7420,6 @@
         }
       }
     },
-    "Copy a prompt for your agent" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copiar un prompt para tu agente"
-          }
-        }
-      }
-    },
     "Copy code" : {
       "localizations" : {
         "es" : {
@@ -7466,16 +7476,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copiar prompt"
-          }
-        }
-      }
-    },
-    "Copy prompt to fix" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copiar prompt para arreglarlo"
           }
         }
       }
@@ -8236,6 +8236,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Espacio en disco"
+          }
+        }
+      }
+    },
+    "Do it in Claude Code" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hazlo en Claude Code"
+          }
+        }
+      }
+    },
+    "Do it in Codex" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hazlo en Codex"
           }
         }
       }
@@ -10510,6 +10530,16 @@
         }
       }
     },
+    "Give the prompt to your agent, then try again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dale el prompt a tu agente y luego reintenta."
+          }
+        }
+      }
+    },
     "Give the user name." : {
       "localizations" : {
         "es" : {
@@ -12256,6 +12286,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Últimos %lld días"
+          }
+        }
+      }
+    },
+    "Last 24 hours" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Últimas 24 horas"
           }
         }
       }
@@ -16510,16 +16550,6 @@
         }
       }
     },
-    "Paste the prompt into your agent, then try again." : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pega el prompt en tu agente y luego reintenta."
-          }
-        }
-      }
-    },
     "Paste the token" : {
       "localizations" : {
         "es" : {
@@ -16546,16 +16576,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Pega esto en el agente que ya usas: Claude Code, o cualquier agente con una shell. Te pide el servidor y la ruta de un archivo de clave, añade ese servidor a tu red privada y te devuelve su dirección. La clave nunca sale del archivo, y el prompt se niega a mostrarla."
-          }
-        }
-      }
-    },
-    "Paste this into the agent you already run. It fixes this one thing and tells you what it did. It signs nothing in: your provider account stays yours." : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pega esto en el agente que ya usas. Arregla solo esta cosa y te dice qué hizo. No inicia ninguna sesión: tu cuenta del proveedor sigue siendo tuya."
           }
         }
       }
@@ -16736,6 +16756,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Por día"
+          }
+        }
+      }
+    },
+    "Per hour" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Por hora"
           }
         }
       }

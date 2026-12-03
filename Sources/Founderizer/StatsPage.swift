@@ -23,9 +23,15 @@ struct StatsPage: View {
     /// The name of the page's reading in the store (`PageReadings`): the last 90 days, read once for every period, so
     /// a change of period draws at once and the page is whole in its first frame.
     static let name = "stats.tokens"
+    /// The name of the rolling 24-hour hourly reading in the store (`GET /ui/costs?by=hour,agent,model`).
+    static let hourlyName = "stats.tokens.24h"
     /// Read before the page first opens (`PagePrefetch.fleet`), with this Mac's own days.
     static let prefetch = PagePrefetch(name, feature: TokenSeries.feature) {
         try await HubClient().tokenSeries(hub: $0, database: $1, from: from(zone: .current))
+    }
+    /// Read before the page first opens (`PagePrefetch.fleet`), so switching to 24 hours draws on its first frame.
+    static let hourlyPrefetch = PagePrefetch(hourlyName, feature: TokenSeries.hourlyFeature) {
+        try await HubClient().hourlyTokenSeries(hub: $0, database: $1, from: from24h(zone: .current))
     }
 
     private var time: Double { store.state?.time ?? Date().timeIntervalSince1970 }
@@ -36,9 +42,14 @@ struct StatsPage: View {
     var body: some View {
         FleetPage(String(l10n: "Stats"), board: true) {
             // the store keeps a reading for this hub and these records alone: after a change of either, the next read
-            if let series: TokenSeries = store.reading(Self.name) {
+            let hourlySeries: TokenSeries? = period == 1 ? store.reading(Self.hourlyName) : nil
+            if let series: TokenSeries = hourlySeries ?? store.reading(Self.name) {
+                let hourly = period == 1 && hourlySeries != nil
+                let buckets = hourly
+                    ? TokenStats.hours(count: 24, at: time, zone: zone(of: series))
+                    : TokenStats.days(count: period, at: time, zone: zone(of: series))
                 let stats = TokenStats(series: series,
-                                       days: TokenStats.days(count: period, at: time, zone: zone(of: series)),
+                                       days: buckets,
                                        team: Set(store.state?.agents.map(\.name) ?? []))
                 if stats.totals.tokens == 0 {
                     FormSection { FormEmpty(String(l10n: "No tokens"), symbol: "chart.bar.xaxis") }
@@ -46,8 +57,8 @@ struct StatsPage: View {
                     // a new period draws at once, as another list of Tasks stands at once; only a new reading of the
                     // same period rolls its numbers (UI-PATTERNS, "Short motions")
                     totals(stats.totals).id(period)
-                    chart(stats)
-                    table(stats).id(period)
+                    chart(stats, hourly: hourly)
+                    table(stats, hourly: hourly).id(period)
                 }
             } else if let failure {
                 // said once, over the page, while the window's notice says that the hub does not answer
@@ -57,7 +68,9 @@ struct StatsPage: View {
             }
         } actions: {
             FleetSegmented(String(l10n: "Period"), selection: $period,
-                           options: [7, 30, 90].map { FleetOption($0, String(l10n: "\($0) days")) })
+                           options: [1, 7, 30, 90].map {
+                               FleetOption($0, $0 == 1 ? String(l10n: "24 hours") : String(l10n: "\($0) days"))
+                           })
         }
         .task(id: "\(store.hub)/\(store.state?.db ?? "")") { await poll() }
     }
@@ -91,12 +104,13 @@ struct StatsPage: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// The card of the days, with the switch of the chart and the table over it: the columns, or the empty card where no
-    /// token has a price (a fleet of the owner's own models), so that the switch stays for the table.
-    private func chart(_ stats: TokenStats) -> some View {
-        FormSection(String(l10n: "Per day")) {
+    /// The card of the days (or hours, for the 24-hour window), with the switch of the chart and the table over it:
+    /// the columns, or the empty card where no token has a price (a fleet of the owner's own models), so that the
+    /// switch stays for the table.
+    private func chart(_ stats: TokenStats, hourly: Bool) -> some View {
+        FormSection(hourly ? String(l10n: "Per hour") : String(l10n: "Per day")) {
             if (stats.totals.cost ?? 0) > 0 {
-                perDay(stats)
+                perDay(stats, hourly: hourly)
             } else {
                 FormEmpty(String(l10n: "No list prices"), symbol: "chart.bar.xaxis")
             }
@@ -106,9 +120,9 @@ struct StatsPage: View {
         }
     }
 
-    /// The list dollars of each day, a column a day, its parts stacked from the bottom in the order of the series,
-    /// under the series' names and over three dates: the first day's, the middle one's, and Today.
-    private func perDay(_ stats: TokenStats) -> some View {
+    /// The list dollars of each day or hour, a column a bucket, its parts stacked from the bottom in the order of the
+    /// series, under the series' names and over three labels: the first, the middle, and Today (or Now).
+    private func perDay(_ stats: TokenStats, hourly: Bool) -> some View {
         let (series, columns) = stats.chart(split)
         let colors = tints(series, models: stats.models)
         let top = max(columns.map { $0.costs.reduce(0, +) }.max() ?? 0, 0.01)
@@ -121,7 +135,7 @@ struct StatsPage: View {
             HStack(alignment: .top, spacing: 8) {
                 HStack(alignment: .bottom, spacing: gap) {
                     ForEach(columns.indices, id: \.self) { at in
-                        column(columns[at], series: series, colors: colors, top: top).frame(maxWidth: .infinity)
+                        column(columns[at], series: series, colors: colors, top: top, hourly: hourly).frame(maxWidth: .infinity)
                     }
                 }
                 .frame(height: Self.chartHeight, alignment: .bottom)
@@ -140,8 +154,11 @@ struct StatsPage: View {
                     ForEach(columns.indices, id: \.self) { at in
                         Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                             .overlay(alignment: at == 0 ? .leading : at == middle ? .center : .trailing) {
-                                if at == 0 || at == middle { Text(verbatim: Self.date(columns[at].day)).fixedSize() }
-                                else if at == columns.count - 1 { Text("Today").fixedSize() }
+                                if at == 0 || at == middle {
+                                    Text(verbatim: hourly ? Self.hourAxis(columns[at].day) : Self.date(columns[at].day)).fixedSize()
+                                } else if at == columns.count - 1 {
+                                    Text(verbatim: hourly ? String(l10n: "Now") : String(l10n: "Today")).fixedSize()
+                                }
                             }
                     }
                 }
@@ -172,10 +189,10 @@ struct StatsPage: View {
         .font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
     }
 
-    /// One day: each series' part from the bottom, its height its list dollars on the chart's one scale, and the day's
-    /// numbers on hover.
+    /// One day or hour: each series' part from the bottom, its height its list dollars on the chart's one scale, and
+    /// its numbers on hover.
     private func column(_ day: TokenStats.Column, series: [TokenStats.Series], colors: [Color],
-                        top: Double) -> some View {
+                        top: Double, hourly: Bool) -> some View {
         let total = day.costs.reduce(0, +)
         let parts = series.indices.filter { day.costs[$0] > 0 }
         let height = total <= 0 ? 0 : max(2, Self.chartHeight * CGFloat(total / top))
@@ -189,14 +206,15 @@ struct StatsPage: View {
         }
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
-        .help(words(day, series: series))
+        .help(words(day, series: series, hourly: hourly))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(words(day, series: series))
+        .accessibilityLabel(words(day, series: series, hourly: hourly))
     }
 
-    /// A day's hover words: its date and its list price, then each part's, the most first, then its tokens.
-    private func words(_ day: TokenStats.Column, series: [TokenStats.Series]) -> String {
-        var lines = [String(l10n: "\(Self.date(day.day)) · \(TokenFormat.money(day.totals.cost))")]
+    /// A day's or hour's hover words: its label and its list price, then each part's, the most first, then its tokens.
+    private func words(_ day: TokenStats.Column, series: [TokenStats.Series], hourly: Bool) -> String {
+        let label = hourly ? Self.hourLabel(day.day) : Self.date(day.day)
+        var lines = [String(l10n: "\(label) · \(TokenFormat.money(day.totals.cost))")]
         lines += series.indices.filter { day.costs[$0] > 0 }.sorted { day.costs[$0] > day.costs[$1] }
             .map { "\(name(series[$0])) \(TokenFormat.money(day.costs[$0]))" }
         lines.append(String(l10n: "\(TokenFormat.tokens(day.totals.tokens)) tokens, \(TokenFormat.count(day.totals.calls)) calls"))
@@ -211,7 +229,7 @@ struct StatsPage: View {
     /// millions show 1.45M", `TokenFormat.column`), and the dollars with their cents, right-aligned in tabular digits, so
     /// the decimal marks of a column's short counts, and of its dollars, line up ("column units should be properly
     /// aligned ... like in excel"); a whole count under a million has none. A new reading rolls each number to its digits.
-    private func table(_ stats: TokenStats) -> some View {
+    private func table(_ stats: TokenStats, hourly: Bool) -> some View {
         let groups = stats.groups(split)
         let days = stats.dayCosts(split)
         let most = days.values.lazy.flatMap { $0 }.max() ?? 0
@@ -223,7 +241,10 @@ struct StatsPage: View {
             Grid(alignment: .trailing, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     Color.clear.frame(height: 1).padding(.leading, FormMetrics.rowInset).gridColumnAlignment(.leading)
-                    if most > 0 { Text(verbatim: String(l10n: "Per day")).padding(.leading, 16).gridColumnAlignment(.leading) }
+                    if most > 0 {
+                        Text(verbatim: hourly ? String(l10n: "Per hour") : String(l10n: "Per day"))
+                            .padding(.leading, 16).gridColumnAlignment(.leading)
+                    }
                     ForEach(Array(Self.columns.enumerated()), id: \.offset) { idx, title in
                         Text(title)
                             .padding(.leading, 16)
@@ -378,6 +399,18 @@ struct StatsPage: View {
         return date.formatted(.dateTime.day().month(.abbreviated))
     }
 
+    /// An hour of the hub (`2026-12-02T14:00`) on the chart's X-axis: `14:00`.
+    static func hourAxis(_ hour: String) -> String {
+        hour.split(separator: "T").last.map(String.init) ?? hour
+    }
+
+    /// An hour of the hub (`2026-12-02T14:00`) on hover: `2 Dec 14:00`.
+    static func hourLabel(_ hour: String) -> String {
+        let parts = hour.split(separator: "T")
+        guard parts.count == 2 else { return date(hour) }
+        return "\(date(String(parts[0]))) \(parts[1])"
+    }
+
     private func zone(of series: TokenSeries) -> TimeZone { TimeZone(identifier: series.zone) ?? .current }
 
     /// The first of the 90 days that the page reads, a date in `zone`.
@@ -385,10 +418,16 @@ struct StatsPage: View {
         TokenStats.days(count: 90, at: Date().timeIntervalSince1970, zone: zone).first ?? ""
     }
 
-    /// Reads the last 90 days when the page opens and then every minute, on a clock of its own (`keepAccountShares`
-    /// says why not the store's nap), and keeps them in the store. Its first read asks for this Mac's days; when the
-    /// hub's own time zone is another, it reads again at once with that zone's days. A read that failed keeps the last
-    /// reading, gray once the reads have failed for a whole break, and says the hub's words where there is none.
+    /// The first of the 24 hours that the page reads, a wall-clock hour in `zone` (`YYYY-MM-DDTHH:00`).
+    static func from24h(zone: TimeZone) -> String {
+        TokenStats.hours(count: 24, at: Date().timeIntervalSince1970, zone: zone).first ?? ""
+    }
+
+    /// Reads the last 90 days (and the rolling 24-hour hourly series when the hub offers `costs_by_hour`) when the page
+    /// opens and then every minute, on a clock of its own (`keepAccountShares` says why not the store's nap), and keeps
+    /// them in the store. Its first read asks for this Mac's days; when the hub's own time zone is another, it reads
+    /// again at once with that zone's days. A read that failed keeps the last reading, gray once the reads have failed
+    /// for a whole break, and says the hub's words where there is none.
     private func poll() async {
         let clock = ContinuousClock()
         while !Task.isCancelled {
@@ -402,6 +441,15 @@ struct StatsPage: View {
                     guard !Task.isCancelled else { return }
                     guard store.hub == hub, store.state?.db == database else { continue }
                     store.keep(answer, as: Self.name)
+                    if features.contains(TokenSeries.hourlyFeature) {
+                        let hourlyZone = TimeZone(identifier: answer.zone) ?? .current
+                        let hourlyAnswer = try await HubClient().hourlyTokenSeries(
+                            hub: hub, database: database, from: Self.from24h(zone: hourlyZone)
+                        )
+                        guard !Task.isCancelled else { return }
+                        guard store.hub == hub, store.state?.db == database else { continue }
+                        store.keep(hourlyAnswer, as: Self.hourlyName)
+                    }
                     failure = nil; failedSince = nil
                     if answer.zone != asked && TimeZone(identifier: answer.zone) != nil { continue }
                 } catch {

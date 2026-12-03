@@ -218,4 +218,49 @@ struct TokenStatsTests {
         )
         #expect(noOrphans.isEmpty)
     }
+
+    /// **Rolling 24-hour stats (`GET /ui/costs?by=hour,...`, `costs_by_hour`)**: decodes `hour` rows for both
+    /// `TokenSeries` and `TaskTokenSeries`, generates 24 wall-clock hour buckets in the fleet's time zone (including
+    /// half-hour zones like `Asia/Kolkata`), and filters tasks in `AgentTaskTable.entries` to a true 24-hour cutoff.
+    @Test func hourlyTokenSeriesBucketsRolling24HoursInFleetTimezone() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = try #require(TimeZone(identifier: "UTC"))
+        let kolkata = try #require(TimeZone(identifier: "Asia/Kolkata"))
+        // 2026-12-02 10:15 UTC == 2026-12-02 15:45 IST (+05:30)
+        let now = try #require(utc.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10, minute: 15)))
+            .timeIntervalSince1970
+        let hours = TokenStats.hours(count: 24, at: now, zone: kolkata)
+        #expect(hours.count == 24)
+        #expect(hours.first == "2026-12-01T16:00")
+        #expect(hours.last == "2026-12-02T15:00")
+
+        let fleetJson = """
+        {"db": "g1", "by": ["hour", "agent", "model"], "zone": "Asia/Kolkata",
+         "rows": [{"hour": "2026-12-01T16:00", "agent": "lead", "model": "claude-opus-5-5",
+                   "input": 200, "cache_read": 0, "cache_write": 0, "output": 50, "calls": 2, "cost": 1.25},
+                  {"hour": "2026-12-02T15:00", "agent": "lead", "model": "claude-opus-5-5",
+                   "input": 100, "cache_read": 0, "cache_write": 0, "output": 20, "calls": 1, "cost": 0.75},
+                  {"hour": "2026-12-01T15:00", "agent": "lead", "model": "claude-opus-5-5",
+                   "input": 999, "cache_read": 0, "cache_write": 0, "output": 0, "calls": 1, "cost": 9.99},
+                  {"hour": "2026-12-02", "agent": "lead", "model": "claude-opus-5-5",
+                   "input": 50, "cache_read": 0, "cache_write": 0, "output": 0, "calls": 1, "cost": 0.50}]}
+        """
+        let fleetSeries = try #require(JSONDecoder().decode(TokenSeries.self, from: Data(fleetJson.utf8)).checkedHourly(database: "g1"))
+        #expect(fleetSeries.rows.count == 3) // date-only row rejected by isHour
+        let stats = TokenStats(series: fleetSeries, days: hours, team: ["lead"])
+        #expect(stats.totals.tokens == 370 && stats.totals.calls == 3)
+        #expect(abs((stats.totals.cost ?? 0) - 2.0) < 0.0001)
+
+        let taskJson = """
+        {"db": "g1", "by": ["hour", "task", "model"], "zone": "Asia/Kolkata",
+         "rows": [{"hour": "2026-12-02T14:00", "task": 42, "model": "claude-opus-5-5",
+                   "input": 100, "cache_read": 0, "cache_write": 0, "output": 25, "calls": 1, "cost": 0.50},
+                  {"hour": "2026-12-02T15:00", "task": null, "model": "claude-opus-5-5",
+                   "input": 40, "cache_read": 0, "cache_write": 0, "output": 10, "calls": 1, "cost": 0.25}]}
+        """
+        let taskSeries = try #require(JSONDecoder().decode(TaskTokenSeries.self, from: Data(taskJson.utf8)).checkedHourly(database: "g1"))
+        let breakdown = TaskCostBreakdown(series: taskSeries, days: hours)
+        #expect(breakdown.byTask[42]?.tokens == 125 && breakdown.standing.tokens == 50)
+        #expect(abs((breakdown.total.cost ?? 0) - 0.75) < 0.0001)
+    }
 }

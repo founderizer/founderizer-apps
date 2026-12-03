@@ -193,19 +193,32 @@ public enum StartAgain {
 
     /// **The machine that this build made still runs**: its one device of the private network (`device`) is there,
     /// and Tailscale says that it holds its connection, or this Mac's own Tailscale shows one of its addresses online
-    /// (`online`). A server that runs is not a server that is gone, whatever one token's list says.
-    public static func isAlive(_ build: BuildRecord, devices: [FleetDevice], online: Set<String>, thisMac: Set<String> = [],
+    /// (`online`). A server that runs is not a server that is gone, whatever one token's list says. With no reading
+    /// of this Mac's own Tailscale (`online` nil) the device may still run (`mayRun`).
+    public static func isAlive(_ build: BuildRecord, devices: [FleetDevice], online: Set<String>?, thisMac: Set<String> = [],
                                thisMacName: String? = nil, rivals: [BuildRecord] = []) -> Bool {
         guard let device = device(of: build, in: devices, thisMac: thisMac, thisMacName: thisMacName, rivals: rivals)
         else { return false }
+        return mayRun(device, online: online)
+    }
+
+    /// **This device may still run**: Tailscale says that it holds its connection, or this Mac's own Tailscale shows
+    /// one of its addresses online. With no reading of this Mac's own Tailscale (`online` nil) that is not known, and
+    /// not known is never "off": the device is then one that may still run.
+    static func mayRun(_ device: FleetDevice, online: Set<String>?) -> Bool {
+        guard let online else { return true }
         return device.connected || !online.isDisjoint(with: device.addresses)
     }
 
-    /// The addresses that this Mac's own Tailscale shows online now, out of its `tailscale status --json`.
-    public static func onlineAddresses(in json: String?) -> Set<String> {
+    /// The addresses that this Mac's own Tailscale shows online now, out of its `tailscale status --json`. **nil when
+    /// there is no reading**: no answer, an empty one, words that are not its JSON, or a Tailscale that does not run
+    /// (it sees no device online). No reading says nothing of a device: it is not known, never "offline".
+    public static func onlineAddresses(in json: String?) -> Set<String>? {
         guard let data = json?.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let peers = object["Peer"] as? [String: Any] else { return [] }
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        // A status with no BackendState, or with one that is not a string, says no more than none (App shell's read)
+        guard object["BackendState"] as? String == "Running" else { return nil }
+        guard let peers = object["Peer"] as? [String: Any] else { return [] }
         var online = Set<String>()
         for case let peer as [String: Any] in peers.values where peer["Online"] as? Bool == true {
             online.formUnion((peer["TailscaleIPs"] as? [String]) ?? [])
@@ -488,8 +501,9 @@ public enum StartAgain {
         public var deleteDevice: @Sendable (String) async throws -> Void
         /// This Mac's own addresses on the private network, and its own name.
         public var thisMac: @Sendable () async -> (addresses: Set<String>, name: String?)
-        /// The addresses that this Mac's own Tailscale shows online now (`onlineAddresses`).
-        public var online: @Sendable () async -> Set<String>
+        /// The addresses that this Mac's own Tailscale shows online now (`onlineAddresses`), or nil when there is no
+        /// reading: a device then may still run (`mayRun`).
+        public var online: @Sendable () async -> Set<String>?
         /// A provider took a deletion of this server from this app, in this start of the app (`noteDeleted` keeps it,
         /// `deletedBefore` asks): Tailscale shows the machine of a deleted server connected for a while longer, and
         /// that is no machine that runs. `forgetDeleted` takes a server out again, when its provider said after all
@@ -506,7 +520,7 @@ public enum StartAgain {
                     devices: @escaping @Sendable () async throws -> [FleetDevice],
                     deleteDevice: @escaping @Sendable (String) async throws -> Void,
                     thisMac: @escaping @Sendable () async -> (addresses: Set<String>, name: String?),
-                    online: @escaping @Sendable () async -> Set<String> = { [] },
+                    online: @escaping @Sendable () async -> Set<String>? = { [] },
                     noteDeleted: @escaping @Sendable (CloudProvider, String) -> Void = { _, _ in },
                     forgetDeleted: @escaping @Sendable (CloudProvider, String) -> Void = { _, _ in },
                     deletedBefore: @escaping @Sendable (CloudProvider, String) -> Bool = { _, _ in false },
@@ -550,7 +564,8 @@ public enum StartAgain {
     ///   is said to run and again right before its call.
     /// - **A server that the provider does not have for this token, and whose machine still runs, is not deleted**
     ///   (`isAlive`): its step fails with the provider's own answer. Without this, a token of another project or
-    ///   account would end the run with the servers still there, off the private network, and still paid for.
+    ///   account would end the run with the servers still there, off the private network, and still paid for. With
+    ///   no reading of this Mac's own Tailscale, a machine that the private network has may still run (`mayRun`).
     /// - **A server that the provider did not have (404) is done, and this run did not delete it** (`Step.deleted`):
     ///   the firewalls, the app's key and this Mac's key for the hub go only for a server whose deletion the provider
     ///   took in this run. And the machines' step removes no machine that runs, unless the provider took its
@@ -654,11 +669,11 @@ public enum StartAgain {
                                                       rivals: rivals),
                                   removed.insert(device.id).inserted else { continue }
                             // **A machine that runs is not removed, unless the provider took its server's deletion**
-                            // (in this run, or from this app before): its server is there, whatever a list said.
+                            // (in this run, or from this app before): its server is there, whatever a list said. With
+                            // no reading of this Mac's own Tailscale, it may still run.
                             let id = build.serverID ?? ""
                             let gone = took.contains("\(build.provider.rawValue)|\(id)")
-                            if !gone, device.connected || !online.isDisjoint(with: device.addresses),
-                               !work.deletedBefore(build.provider, id) {
+                            if !gone, mayRun(device, online: online), !work.deletedBefore(build.provider, id) {
                                 throw Stop(title: String(l10n: "\(name) is not deleted"), says: Words.stillCosts)
                             }
                             try await work.deleteDevice(device.id)

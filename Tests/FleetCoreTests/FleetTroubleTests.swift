@@ -374,14 +374,30 @@ struct FleetTroubleTests {
         #expect(found.reportLine == "Nothing wrong from the app; 1 server checks read")
     }
 
-    // ------------------------------------------------------------ the block he pastes into his agent
+    // ------------------------------------------------------------ the prompt for his own agent
 
+    /// The end of step 3: a step of the ask-first rule waits for the owner's yes, and the work goes on after it.
+    private static let askAndGoOn = " Before a step of the ask-first rule above (\"Before you delete something …\") "
+        + "that the fix line leaves open, ask and wait; after a yes, go on."
+
+    /// The finding's facts and its own fix, every refusal, and **the order to make the fix itself, now, in the request
+    /// card's voice** (`DoItVoice`; the owner, 27 November 2026: "directed for the agent to DO it itself, not as an
+    /// explanation", and his "Yes, all of them" of 28 November 2026), with the card's stops among the refusals: a step
+    /// that the fix line or its command names is the owner's yes, and a step that it leaves open is not. The bug: a
+    /// prompt that asks the agent again to help, whose agent explains the fix and makes none; one that asks the owner
+    /// again for the step that the hub's own check named; or one that deletes what a fix line leaves open unasked.
     @Test func thePromptCarriesTheChecksOwnFixAndNoAdviceOfOurs() {
         let finding = Trouble(id: "vps/tailnet", title: "Private network · vps",
                               says: "This machine is not on your private network.",
                               fix: "Run `tailscale up` on it and join your own network.",
                               machine: "vps", server: "vps", kind: .check)
         let text = TroublePrompt.text(for: finding, fleet: "0123456789abcdef", revision: "1f43dab42994")
+        #expect(text.hasPrefix("Do this fix for the owner of a Founderizer fleet, now, from this computer: put right the "
+                               + "one thing that Founderizer reported below."))
+        #expect(text.contains("they want you to make this fix for them: " + DoItVoice.yourself))
+        #expect(text.contains(DoItVoice.askFirst + " A step that the fix line or its command names is the owner's yes. "
+                              + "A step that it leaves open (for example, what to delete to free disk space) is not."))
+        #expect(!text.contains("You are helping"))
         #expect(text.contains("Server: vps"))
         #expect(text.contains("Check: vps/tailnet"))
         #expect(text.contains("This machine is not on your private network."))
@@ -415,7 +431,7 @@ struct FleetTroubleTests {
         #expect(text.components(separatedBy: "systemctl --user restart fleet-hub").count == 2)
         #expect(!text.contains("The command Founderizer gives"))
         #expect(text.contains("\n3. Carry out the fix line above, and nothing else. If it cannot be done without one "
-                              + "of the refusals, stop and say so.\n"))
+                              + "of the refusals, stop and say so." + Self.askAndGoOn + "\n"))
     }
 
     /// A hub since 30 October 2026 keeps `fix` in his words and the exact command apart, in `command`. Review A of
@@ -438,7 +454,8 @@ struct FleetTroubleTests {
                               + "The command Founderizer gives: systemctl --user restart fleet-hub\n\n"))
         #expect(text.components(separatedBy: "systemctl --user restart fleet-hub").count == 2)
         #expect(text.contains("\n3. Carry out the fix line above, with the command Founderizer gives for it, and "
-                              + "nothing else. If it cannot be done without one of the refusals, stop and say so.\n"))
+                              + "nothing else. If it cannot be done without one of the refusals, stop and say so."
+                              + Self.askAndGoOn + "\n"))
         for refusal in TroublePrompt.refusals { #expect(text.contains(refusal)) }
         for shown in [finding.title, finding.says, finding.fix ?? "", found.reportLine] {
             #expect(!shown.contains("systemctl"))
@@ -460,7 +477,8 @@ struct FleetTroubleTests {
         #expect(text.contains("\nThe fix Founderizer gives: Look at the hub's service on this server.\n"
                               + "The command Founderizer gives: systemctl --user status fleet-hub\n\n"))
         #expect(text.contains("\n3. Carry out the fix line above, with the command Founderizer gives for it, and "
-                              + "nothing else. If it cannot be done without one of the refusals, stop and say so.\n"))
+                              + "nothing else. If it cannot be done without one of the refusals, stop and say so."
+                              + Self.askAndGoOn + "\n"))
         #expect(!text.contains("Run the command"))
     }
 

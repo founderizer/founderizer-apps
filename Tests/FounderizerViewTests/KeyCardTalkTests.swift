@@ -94,9 +94,9 @@ import Testing
 
     /// **A key card's parts end at one right edge, and its values start at one place** (the owner, 26 November 2026, of
     /// a key request's card in a chat: "also on a card, alignment is very important and this does not look good at
-    /// all"). The bugs that this catches: the form stops at a width of its own while Copy prompt and the steps run to the
-    /// card's edge, so the card has two right edges; or the variable name stands right-aligned over a Key field of a
-    /// fixed width, so the name and the field start at two places.
+    /// all"). The bugs that this catches: the form stops at a width of its own while the prompt icons and the steps run
+    /// to the card's edge, so the card has two right edges; or the variable name stands right-aligned over a Key field
+    /// of a fixed width, so the name and the field start at two places.
     @Test func aKeyCardsPartsEndAtOneRightEdgeAndItsValuesStartAtOnePlace() async throws {
         let (seen, screen) = try await ViewHost.onMainLoop { () -> [CGFloat]? in
             try Self.keyStore([Self.keyNeed(73, env: "EXAMPLE_REPORT_READ_KEY", site: "https://reports.example.com")]) { store in
@@ -107,25 +107,33 @@ import Testing
                 ViewHost.turn(20) { Self.element(in: window, { $0.identifier == "secret-password" }) != nil }
                 // the steps under Details, open, as in his picture
                 if let details = Self.element(in: window, { $0.identifier == "need-more-73" }) { Self.press(details) }
-                // Copy prompt's, Save's and the Key field's right edges, then where the variable name and the Key field
-                // start
+                // the right edges of the row of prompt icons, of Save and of the Key field, then where the variable
+                // name and the Key field start
                 let edges = Self.steady(window) {
-                    guard let prompt = Self.element(in: window, { $0.identifier == "need-prompt-73" }),
+                    guard let copy = Self.element(in: window, { $0.identifier == "need-prompt-73" }),
                           let save = Self.element(in: window, { $0.identifier == "secret-save" }),
                           let name = Self.element(in: window, { $0.identifier == "secret-env" }),
                           let key = Self.box(of: "secret-password", in: window) else { return nil }
-                    return [Self.frame(of: prompt).maxX, Self.frame(of: save).maxX, key.right, Self.frame(of: name).minX, key.left]
+                    // the row is the copy icon, then a Do it icon for each agent app that the Mac has (`PromptIcons`;
+                    // the host's are both): its right end is the right-most of the icons that the card shows
+                    let row = DoItApp.allCases
+                        .compactMap { app in
+                            Self.element(in: window, { $0.identifier == "need-prompt-73-\(app.rawValue)" })
+                        }
+                        .reduce(Self.frame(of: copy).maxX) { max($0, Self.frame(of: $1).maxX) }
+                    return [row, Self.frame(of: save).maxX, key.right, Self.frame(of: name).minX, key.left]
                 }
                 try ViewHost.picture(of: window, as: "key-card.png")
                 return edges
             }
         }
-        let edges = try #require(seen, "the chat's card shows Copy prompt, the variable name, the Key field and Save")
-        let (prompt, save, key, name, field) = (edges[0], edges[1], edges[2], edges[3], edges[4])
-        // Copy prompt is the app's icon button (main, 27 November 2026): its circle, `IconMetrics.small` wide, stands in
-        // the middle of its frame, `IconMetrics.side` wide, so the circle ends 3 points before the frame
-        let circle = prompt - (IconMetrics.side - IconMetrics.small) / 2
-        #expect(abs(circle - save) <= 1, "Copy prompt's circle ends at \(circle), Save at \(save)")
+        let edges = try #require(seen, "the chat's card shows the copy icon, the variable name, the Key field and Save")
+        let (row, save, key, name, field) = (edges[0], edges[1], edges[2], edges[3], edges[4])
+        // each prompt icon is the app's icon button (main, 27 November 2026): its circle, `IconMetrics.small` wide,
+        // stands in the middle of its frame, `IconMetrics.side` wide, so the row's last circle ends 3 points before the
+        // last icon's frame
+        let circle = row - (IconMetrics.side - IconMetrics.small) / 2
+        #expect(abs(circle - save) <= 1, "the prompt icons' last circle ends at \(circle), Save at \(save)")
         // the form's card ends where Save ends, and the Key field 16 points inside it, as every row of a card
         #expect(abs(key + FormMetrics.rowInset - save) <= 1.5, "the Key field ends at \(key), Save at \(save)")
         #expect(abs(name - field) <= 1, "the variable name starts at \(name), the Key field at \(field)")

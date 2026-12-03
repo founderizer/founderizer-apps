@@ -23,10 +23,22 @@ import Testing
 
     /// The facts, the server's words in a block that the prompt calls data, the test of the port on the hub's own
     /// address with what each answer means, the rules that Founderizer writes now (the app's own grants, word for word),
-    /// every refusal, the guide's one exception, the step that waits for the owner, and Try again at the end.
+    /// every refusal, the guide's one exception, the step that waits for the owner, and Try again at the end. **It
+    /// orders the owner's agent to make the fix itself, now, in the request card's voice** (`DoItVoice`; the owner,
+    /// 27 November 2026: "directed for the agent to DO it itself, not as an explanation", and his "Yes, all of them" of
+    /// 28 November 2026), with the card's stops among its refusals and the one change of the policy as no such stop:
+    /// the bug, a prompt that asks the agent again to help, whose agent explains the fix and makes none, or that stops it
+    /// before the very change that the owner asked for.
     @Test func itHoldsTheFactsTheTestTheRulesAndTheRefusals() {
         let text = InstallFixPrompt.text(server: "worker-2", address: "100.64.0.20", hub: hub, said: said,
                                          lines: ["fatal: unable to connect to 100.64.0.1:", "", "errno=Connection timed out"])
+        #expect(text.hasPrefix("Do this fix for the owner of a Founderizer fleet, now, on this computer: a server could "
+                               + "not join the fleet."))
+        #expect(text.contains("they want you to make this one fix for them: " + DoItVoice.yourself))
+        #expect(text.contains(DoItVoice.askFirst + " The one change of the policy that this fix needs (port 9418 for the "
+                              + "fleet) is no such step: the owner asks for it with this prompt."))
+        #expect(text.contains("and go on. " + DoItVoice.noTool + "\n"))
+        #expect(!text.contains("You are helping"))
         #expect(text.contains("Server: worker-2 at 100.64.0.20\n"))
         #expect(text.contains("Hub: 100.64.0.1. The server reached the hub's own port, 8765.\n"))
         #expect(text.contains("""

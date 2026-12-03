@@ -12,7 +12,8 @@ import Vision
 /// - Once for each test process, before anything reads them: the app's defaults are a test's own (`TestDefaults`, in a
 ///   temporary folder) and its folder is that folder (`AppDefaults`, `AppFolders`), so no test reads or writes the
 ///   owner's settings, outbox or kept readings. The hub's address is one where no server answers (port 9 of this
-///   Mac), so no read reaches a hub. The folder goes when the process ends.
+///   Mac), so no read reaches a hub. The folder goes when the process ends. The Do it icons' agent apps are the
+///   host's own (`AgentApps.use`): both, and a press opens nothing.
 /// - Each test has one window (`window`), and closes it at its end (`close`): borderless, clear (alpha 0) and far off
 ///   every screen, with the identifier of the app's main window, as the code that looks for the main window finds it.
 ///   It is the key window by its own word, so the app is never activated. Events go to it through `NSApp.sendEvent`,
@@ -38,6 +39,16 @@ import Vision
         defaults.set("http://127.0.0.1:9", forKey: "hubAddress")
         kept = defaults
         madeFolder = defaults.folder.path
+        // **No view reads this Mac's agent apps, and no Do it icon opens one** (`PromptIcons`): the host's apps are
+        // Claude Code and Codex at a place that is not on the Mac, so each picture holds both icons, whatever the Mac
+        // has, and a press opens nothing. When a test read the apps before this host was ready, the views keep this
+        // Mac's: that test fails with these words, not the whole process.
+        let place = URL(fileURLWithPath: "/Applications/Example.app")
+        if !AgentApps.use(AgentApps(find: { [.claude: place, .codex: place] }, open: { _, _ in })) {
+            Issue.record(Comment(rawValue: "ViewHost: the Do it apps were read before the host was ready "
+                                 + "(AgentApps.shared), so the views keep this Mac's apps: build each view of the "
+                                 + "test inside ViewHost"))
+        }
         // **The executor's run of the main run loop that ends under the tests fails the process with these words**,
         // in place of a silent exit 0 with half of its tests not run (`keepTheMainLoop`, `MainLoopKeeperTests`). The
         // end is judged by the code that called exit (`endFails`), not by its thread. It comes before the folder's

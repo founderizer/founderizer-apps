@@ -29,18 +29,40 @@ public struct TokenSeries: Decodable, Sendable, Equatable {
             self.cache_read = cache_read; self.cache_write = cache_write; self.output = output; self.calls = calls
             self.cost = cost
         }
+
+        private enum CodingKeys: String, CodingKey {
+            case day, hour, agent, model, deleted, input, cache_read, cache_write, output, calls, cost
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            day = try c.decodeIfPresent(String.self, forKey: .day) ?? c.decode(String.self, forKey: .hour)
+            agent = try c.decode(String.self, forKey: .agent)
+            model = try c.decodeIfPresent(String.self, forKey: .model)
+            deleted = try c.decodeIfPresent(Double.self, forKey: .deleted)
+            input = try c.decode(Int.self, forKey: .input)
+            cache_read = try c.decode(Int.self, forKey: .cache_read)
+            cache_write = try c.decode(Int.self, forKey: .cache_write)
+            output = try c.decode(Int.self, forKey: .output)
+            calls = try c.decode(Int.self, forKey: .calls)
+            cost = try c.decodeIfPresent(Double.self, forKey: .cost)
+        }
     }
 
     public let db: String
     public let by: [String]
-    /// The fleet's own time zone, of which the days are dates.
+    /// The fleet's own time zone, of which the days or hours are dates/times.
     public let zone: String
     public let rows: [Row]
 
     /// The parts that the page asks for, in their order.
     public static let parts = ["day", "agent", "model"]
+    /// The parts for the rolling 24-hour view (`GET /ui/costs?by=hour,agent,model`).
+    public static let hourlyParts = ["hour", "agent", "model"]
     /// The hub feature that answers `by` (UI-API.md 1.260).
     public static let feature = "costs_by"
+    /// The hub feature that answers `by=hour`.
+    public static let hourlyFeature = "costs_by_hour"
 
     public init(db: String, by: [String] = parts, zone: String, rows: [Row]) {
         self.db = db; self.by = by; self.zone = zone; self.rows = rows
@@ -53,6 +75,16 @@ public struct TokenSeries: Decodable, Sendable, Equatable {
         let kept = rows.filter { row in
             [row.input, row.cache_read, row.cache_write, row.output, row.calls].allSatisfy { $0 >= 0 }
                 && (row.cost.map { $0.isFinite && $0 >= 0 } ?? true) && TokenStats.isDate(row.day)
+        }
+        return TokenSeries(db: db, by: by, zone: zone, rows: kept)
+    }
+
+    /// The validated answer for `by=hour,agent,model`, keeping only rows with valid counts and `YYYY-MM-DDTHH:00` hours.
+    public func checkedHourly(database: String) -> TokenSeries? {
+        guard db == database, by == Self.hourlyParts, rows.count <= 1_000_000 else { return nil }
+        let kept = rows.filter { row in
+            [row.input, row.cache_read, row.cache_write, row.output, row.calls].allSatisfy { $0 >= 0 }
+                && (row.cost.map { $0.isFinite && $0 >= 0 } ?? true) && TokenStats.isHour(row.day)
         }
         return TokenSeries(db: db, by: by, zone: zone, rows: kept)
     }
@@ -244,8 +276,37 @@ public struct TokenStats: Sendable, Equatable {
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
+    /// The `count` wall-clock hours ending with the hour of `time` in `zone`, oldest first (`YYYY-MM-DDTHH:00`).
+    public static func hours(count: Int = 24, at time: Double, zone: TimeZone) -> [String] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let nowDate = Date(timeIntervalSince1970: time)
+        let current = calendar.dateInterval(of: .hour, for: nowDate)?.start ?? nowDate
+        return (0..<max(count, 1)).reversed().compactMap { back in
+            calendar.date(byAdding: .hour, value: -back, to: current).map { hourString(of: $0, in: calendar) }
+        }
+    }
+
+    static func hourString(of date: Date, in calendar: Calendar) -> String {
+        let p = calendar.dateComponents([.year, .month, .day, .hour], from: date)
+        return String(format: "%04d-%02d-%02dT%02d:00", p.year ?? 0, p.month ?? 0, p.day ?? 0, p.hour ?? 0)
+    }
+
     static func isDate(_ text: String) -> Bool {
         text.utf8.count == 10 && text.enumerated().allSatisfy { at, c in at == 4 || at == 7 ? c == "-" : c.isASCII && c.isNumber }
+    }
+
+    static func isHour(_ text: String) -> Bool {
+        guard text.utf8.count == 16 else { return false }
+        for (at, c) in text.enumerated() {
+            switch at {
+            case 4, 7: if c != "-" { return false }
+            case 10: if c != "T" { return false }
+            case 13: if c != ":" { return false }
+            default: if !(c.isASCII && c.isNumber) { return false }
+            }
+        }
+        return true
     }
 }
 

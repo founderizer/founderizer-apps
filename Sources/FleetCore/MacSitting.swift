@@ -415,10 +415,28 @@ public struct MacSittingRecord: Codable, Equatable, Sendable {
     }
 }
 
+/// **What `fdesetup status` says of FileVault: on, off, or not known.** A sitting takes the path of a Mac with
+/// FileVault on (no restart, and no page for automatic login, which macOS does not give there) for every state but
+/// `off`: a restart of a Mac with FileVault on stops it at the unlock screen, off the network, until a person types
+/// the password.
+public enum MacFileVault: Equatable, Sendable {
+    case on, off, notKnown
+
+    /// The sitting takes the path of FileVault on: in every state but `off`.
+    public var takesOnPath: Bool { self != .off }
+}
+
 /// What the commands of that Mac answer, read in one place so that a test can give each answer.
 public enum MacSittingRead {
-    /// `fdesetup status`.
-    public static func fileVaultOn(_ output: String) -> Bool { output.contains("FileVault is On") }
+    /// `fdesetup status`, or nil when the command gave no good answer (it did not start, it failed, or the read of its
+    /// output did not end). **Only an answer that says "FileVault is Off." and nothing more is off.** No answer, an empty
+    /// one (a read that a wait cut off gives "") and any other words (a FileVault that comes on at the next restart, or
+    /// one that is still at its work) are not known.
+    public static func fileVault(_ output: String?) -> MacFileVault {
+        guard let said = output?.trimmingCharacters(in: .whitespacesAndNewlines) else { return .notKnown }
+        if said.contains("FileVault is On") { return .on }
+        return said == "FileVault is Off." ? .off : .notKnown
+    }
 
     /// `defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser`.
     public static func automaticLogin(_ output: String, user: String) -> Bool {

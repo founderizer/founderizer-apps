@@ -1906,14 +1906,17 @@ struct NeedRequestCard: View {
             }
             NeedAnswerGiven(store: store, need: need, names: names)
             // Who asks, by the name the sidebar gives it and its glyph before it (D-8), and when: a clock time today
-            // (T-12). **Copy prompt at the right end of the line** (the owner's "Yes, as drawn" of 21 November 2026), on
-            // a request with steps for him outside the app while no answer of his is on its way (`NeedPrompt.offers`);
-            // every other card keeps its line as it was.
+            // (T-12). **The copy icon and the Do it icons at the right end of the line** (the owner's "Yes, as drawn" of
+            // 21 November 2026, and his "Yes, build it" of 28 November 2026; `PromptIcons`), on a request with steps for
+            // him outside the app while no answer of his is on its way (`NeedPrompt.offers`); every other card keeps its
+            // line as it was.
             if NeedPrompt.offers(need) && onItsWay == nil {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     fromLine
                     Spacer(minLength: 8)
-                    NeedPromptButton(need: need)
+                    PromptIcons(identifier: "need-prompt-\(need.id)") {
+                        NeedPrompt.text(need: need, from: need.by.agentLabel)
+                    }
                 }
             } else {
                 fromLine

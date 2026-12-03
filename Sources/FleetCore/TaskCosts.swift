@@ -25,6 +25,23 @@ public struct TaskTokenSeries: Decodable, Sendable, Equatable {
             self.input = input; self.cache_read = cache_read; self.cache_write = cache_write
             self.output = output; self.calls = calls; self.cost = cost
         }
+
+        private enum CodingKeys: String, CodingKey {
+            case day, hour, task, model, input, cache_read, cache_write, output, calls, cost
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            day = try c.decodeIfPresent(String.self, forKey: .day) ?? c.decode(String.self, forKey: .hour)
+            task = try c.decodeIfPresent(Int.self, forKey: .task)
+            model = try c.decodeIfPresent(String.self, forKey: .model)
+            input = try c.decode(Int.self, forKey: .input)
+            cache_read = try c.decode(Int.self, forKey: .cache_read)
+            cache_write = try c.decode(Int.self, forKey: .cache_write)
+            output = try c.decode(Int.self, forKey: .output)
+            calls = try c.decode(Int.self, forKey: .calls)
+            cost = try c.decodeIfPresent(Double.self, forKey: .cost)
+        }
     }
 
     public let db: String
@@ -33,7 +50,9 @@ public struct TaskTokenSeries: Decodable, Sendable, Equatable {
     public let rows: [Row]
 
     public static let parts = ["day", "task", "model"]
+    public static let hourlyParts = ["hour", "task", "model"]
     public static let feature = "costs_by_task"
+    public static let hourlyFeature = "costs_by_hour"
 
     public init(db: String, by: [String] = parts, zone: String, rows: [Row]) {
         self.db = db; self.by = by; self.zone = zone; self.rows = rows
@@ -46,6 +65,17 @@ public struct TaskTokenSeries: Decodable, Sendable, Equatable {
             [row.input, row.cache_read, row.cache_write, row.output, row.calls].allSatisfy { $0 >= 0 }
                 && (row.cost.map { $0.isFinite && $0 >= 0 } ?? true)
                 && TokenStats.isDate(row.day)
+        }
+        return TaskTokenSeries(db: db, by: by, zone: zone, rows: kept)
+    }
+
+    /// The validated answer for `by=hour,task,model`, keeping rows with valid counts and `YYYY-MM-DDTHH:00` hours.
+    public func checkedHourly(database: String) -> TaskTokenSeries? {
+        guard db == database, by == Self.hourlyParts, rows.count <= 1_000_000 else { return nil }
+        let kept = rows.filter { row in
+            [row.input, row.cache_read, row.cache_write, row.output, row.calls].allSatisfy { $0 >= 0 }
+                && (row.cost.map { $0.isFinite && $0 >= 0 } ?? true)
+                && TokenStats.isHour(row.day)
         }
         return TaskTokenSeries(db: db, by: by, zone: zone, rows: kept)
     }
@@ -281,11 +311,16 @@ public enum AgentTaskTable {
         zone: TimeZone = .current,
         now: Double
     ) -> [Entry] {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = zone
-        let today = calendar.startOfDay(for: Date(timeIntervalSince1970: now))
-        let cutoff = calendar.date(byAdding: .day, value: -(max(periodDays, 1) - 1), to: today)?.timeIntervalSince1970
-            ?? (now - Double(periodDays) * 86_400)
+        let cutoff: Double
+        if periodDays <= 1 {
+            cutoff = now - 86_400
+        } else {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            let today = calendar.startOfDay(for: Date(timeIntervalSince1970: now))
+            cutoff = calendar.date(byAdding: .day, value: -(periodDays - 1), to: today)?.timeIntervalSince1970
+                ?? (now - Double(periodDays) * 86_400)
+        }
 
         let byTask = breakdown?.byTask ?? [:]
         var coveredTasks: Set<Int> = []

@@ -67,7 +67,8 @@ final class InstallerModel {
     @ObservationIgnored private var listener: MacInstallerListener?
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var order: MacInstallOrder?
-    private(set) var fileVault = false
+    /// The path of a Mac with FileVault on: no restart and no page for automatic login. Until `fdesetup` says Off.
+    private(set) var fileVault = true
     @ObservationIgnored private var run = ""
     @ObservationIgnored private var signingIn = false
     @ObservationIgnored private var reconnected = false
@@ -352,9 +353,10 @@ final class InstallerModel {
         stop(Self.noHub)
     }
 
+    /// A FileVault that is not known takes the path of FileVault on: only a read that says Off lets this Mac restart.
     private func readFileVault() async {
         let said = try? await LocalShell.run("/usr/bin/fdesetup", ["status"], timeout: 20)
-        fileVault = MacSittingRead.fileVaultOn(said?.output ?? "")
+        fileVault = MacSittingRead.fileVault(said.flatMap { $0.ok ? $0.output : nil }).takesOnPath
     }
 
     /// The owner's app takes this Mac's own checks and goes on: the rest of the sitting needs it no more.
@@ -888,7 +890,8 @@ final class InstallerModel {
     }
 
     /// The last press: the hub goes on with this Mac's proof, and this Mac restarts once. A Mac with FileVault on does
-    /// not, because a person would have to unlock it. The rest happens with nobody here.
+    /// not, because a person would have to unlock it, and nor does one whose FileVault is not known. The rest happens
+    /// with nobody here.
     private func finish() {
         guard !finishing else { return }
         finishing = true

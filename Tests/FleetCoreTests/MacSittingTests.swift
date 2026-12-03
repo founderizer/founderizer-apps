@@ -117,9 +117,24 @@ struct MacSittingTests {
         #expect(!other.resumes(runs: true, status: 0, build: "520"))
     }
 
+    /// **Only a read that says FileVault is Off lets Finish restart this Mac and the sitting show the page for automatic
+    /// login.** The bug that this catches: an empty answer of `fdesetup status` (a read that LocalShell's wait cut off,
+    /// or a command that failed, which the installer gives as nil) read as FileVault off, so Finish restarted a Mac with
+    /// FileVault on, which then stood at the unlock screen, off the network, until a person typed the password.
+    @Test func aFileVaultThatIsNotKnownTakesThePathOfFileVaultOn() {
+        #expect(MacSittingRead.fileVault("FileVault is On.\n") == .on)
+        #expect(MacSittingRead.fileVault("FileVault is Off.\n") == .off)
+        #expect(!MacSittingRead.fileVault("FileVault is Off.\n").takesOnPath)
+        for said: String? in [nil, "", " \n", "FileVault is Off, but will be enabled after the next restart.\n"] {
+            let reading = MacSittingRead.fileVault(said)
+            #expect(reading == .notKnown && reading.takesOnPath, "\(String(describing: said))")
+            // The path of FileVault on: no page for automatic login, and the last page says nothing of a restart.
+            #expect(!MacSittingPlan.both.pages(fileVault: reading.takesOnPath).contains(.automaticLogin))
+            #expect(MacSittingPage.finish.line(fileVault: reading.takesOnPath) == nil)
+        }
+    }
+
     @Test func eachCommandIsReadAsItAnswers() {
-        #expect(MacSittingRead.fileVaultOn("FileVault is On.\n"))
-        #expect(!MacSittingRead.fileVaultOn("FileVault is Off.\n"))
         #expect(MacSittingRead.automaticLogin("sam\n", user: "sam"))
         #expect(!MacSittingRead.automaticLogin("somebody\n", user: "sam"))
         #expect(!MacSittingRead.automaticLogin("", user: "sam"))

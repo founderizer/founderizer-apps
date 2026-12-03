@@ -107,7 +107,7 @@ struct StartAgainTests {
     @Test func aServerWhoseMachineStillRunsIsNotGoneWhateverTheListSays() {
         let first = build("worker-1", id: "101", use: .hub, price: Decimal(string: "5.49")), second = build("worker-2", id: "102", at: 600)
         let devices = [device("n1", "worker-1", created: 60, connected: true), device("n2", "worker-2", created: 660, address: "100.64.0.11")]
-        func proven(online: Set<String> = []) -> StartAgain.Proven {
+        func proven(online: Set<String>? = []) -> StartAgain.Proven {
             StartAgain.proven(hub: hub, made: [:], builds: [first, second], listed: [.hetzner: []]) {
                 StartAgain.isAlive($0, devices: devices, online: online)
             }
@@ -119,15 +119,27 @@ struct StartAgainTests {
         #expect(one.servers.allSatisfy { $0.type == nil && $0.monthlyPrice == nil })
         // This Mac's own Tailscale shows worker-2's address online: it runs too.
         #expect(proven(online: ["100.64.0.11"]).servers.map(\.serverID) == ["101", "102"])
+        // **No reading of this Mac's own Tailscale is not known, never "offline"**: worker-2's machine may still run,
+        // so it stays a row too, and nothing is gone.
+        let unread = proven(online: nil)
+        #expect(unread.servers.map(\.serverID) == ["101", "102"] && unread.gone.isEmpty)
         // With no word of the machines, the list decides, as before.
         #expect(StartAgain.proven(hub: hub, made: [:], builds: [first, second], listed: [.hetzner: []]).gone == [first, second])
         // Only the build's own device counts: a machine of that name from another time says nothing.
         #expect(!StartAgain.isAlive(first, devices: [device("n9", "worker-1", created: 86_400, connected: true)], online: []))
         #expect(!StartAgain.isAlive(first, devices: [device("n1", "worker-1", created: 60)], online: ["100.64.0.2"]))
-        let status = "{\"Self\":{\"TailscaleIPs\":[\"100.64.0.2\"]},\"Peer\":{\"a\":{\"Online\":true,\"TailscaleIPs\":[\"100.64.0.9\",\"fd7a:115c:a1e0::9\"]},"
+        #expect(!StartAgain.isAlive(first, devices: [device("n9", "worker-1", created: 86_400, connected: true)], online: nil))
+        let status = "{\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.64.0.2\"]},\"Peer\":{\"a\":{\"Online\":true,\"TailscaleIPs\":[\"100.64.0.9\",\"fd7a:115c:a1e0::9\"]},"
             + "\"b\":{\"Online\":false,\"TailscaleIPs\":[\"100.64.0.11\"]}}}"
         #expect(StartAgain.onlineAddresses(in: status) == ["100.64.0.9", "fd7a:115c:a1e0::9"])
-        #expect(StartAgain.onlineAddresses(in: nil).isEmpty)
+        // No answer, an empty one, words that are not its JSON, a status with no BackendState or a wrong one, and a
+        // Tailscale that does not run give no reading; a
+        // Tailscale that runs and sees no device gives one, with no address online.
+        for said: String? in [nil, "", "no json", "{\"BackendState\":\"Stopped\",\"Peer\":null}", "{}",
+                              "{\"BackendState\":1}"] {
+            #expect(StartAgain.onlineAddresses(in: said) == nil, "\(String(describing: said))")
+        }
+        #expect(StartAgain.onlineAddresses(in: "{\"BackendState\":\"Running\",\"Peer\":null}") == [])
     }
 
     // MARK: - The device of one build
@@ -287,7 +299,8 @@ struct StartAgainTests {
         var fails: [String: Error] = [:]
         var devices: [FleetDevice] = []
         var thisMac: Set<String> = []
-        var online: Set<String> = []
+        /// nil: no reading of this Mac's own Tailscale.
+        var online: Set<String>? = []
         /// The servers that the provider does not have for the token, by id, with its words.
         var notThere: [String: String] = [:]
         /// The call that ends the run's own task when it is made, as a page that closes does.
@@ -439,6 +452,14 @@ struct StartAgainTests {
         // the hub stays. The machines of the servers that are gone go.
         #expect(gone.all == ["server hetzner 101", "devices", "server hetzner 102", "devices", "devices", "device n1", "device n2",
                              "app hubServerDeleted=false"])
+        // With no reading of this Mac's own Tailscale, a machine that the private network has may still run: the 404
+        // is no deletion, and nothing after the step runs.
+        let unread = Calls()
+        unread.devices = gone.devices
+        unread.online = nil
+        unread.notThere = gone.notThere
+        let held = await StartAgain.run(plan.steps, builds: plan.builds, work: unread.work)
+        #expect(held.map(\.state) == [.failed, .waiting, .waiting, .waiting, .waiting] && held[0].failedTitle == "worker-1 is not deleted")
         // A read of the private network that fails at that moment says nothing of the machine: the 404 stands, and
         // the machines' own step then stops the run before the app's part.
         let blind = Calls()
@@ -471,6 +492,14 @@ struct StartAgainTests {
         seen.online = ["100.64.0.11"]
         let again = await StartAgain.run(plan.steps, builds: plan.builds, work: seen.work)
         #expect(again[0].failedTitle == "worker-2 is not deleted" && !seen.all.contains { $0.hasPrefix("device ") || $0.hasPrefix("app") })
+        // **No reading of this Mac's own Tailscale is not "off"**: worker-1's machine, which Tailscale says does not
+        // hold its connection, may still run, so it stays, with the same words.
+        let blind = Calls()
+        blind.devices = [device("n1", "worker-1", created: 60)]
+        blind.online = nil
+        let unread = await StartAgain.run(plan.steps, builds: plan.builds, work: blind.work)
+        #expect(unread[0].failedTitle == "worker-1 is not deleted" && unread[0].says == "The server is still there and still costs money.")
+        #expect(!blind.all.contains { $0.hasPrefix("device ") || $0.hasPrefix("app") })
         // A server whose deletion a provider took from this app before is gone: Tailscale shows its machine
         // connected a while longer, and the machine goes.
         let echo = Calls()

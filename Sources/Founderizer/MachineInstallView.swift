@@ -873,8 +873,6 @@ struct MachineInstallRun: View {
     /// The server's name, for the line of a wait that this Mac cannot see; nil: its address.
     var server: String?
     @Environment(\.openWindow) private var openWindow
-    /// The prompt of this stop is on the clipboard: its button says Copied until the next stop.
-    @State private var promptCopied = false
 
     var body: some View {
         if model.needsNetworkKey, let again { network(again) }
@@ -967,8 +965,9 @@ struct MachineInstallRun: View {
                 // problem does. **A stop that the owner's agent can fix says so in plain words, with a prompt for it**
                 // (the owner, the same day, of a page that asked for a Tailscale key and policy lines: "No, too
                 // technical. It should be something like Copy prompt to fix maybe instead?", and "Yes, build it" to its
-                // picture): the line is the app's own sentence, and the row under it copies `InstallFixPrompt`, where
-                // the technical part is. The installer's own words stay on the hover, in the report and in the prompt.
+                // picture): the line is the app's own sentence, and the row under it has the copy icon and the Do it
+                // icons for `InstallFixPrompt`, where the technical part is (`PromptIcons`; his "Yes, all of them" of 28
+                // November 2026). The installer's own words stay on the hover, in the report and in the prompt.
                 let fixes = hub != nil && InstallFixPrompt.offers(job: model.job, cause: model.cause)
                 FormSection {
                     FormRow("The install stopped", symbol: "exclamationmark.triangle",
@@ -993,15 +992,12 @@ struct MachineInstallRun: View {
                     .help(model.failureDetail ?? "")
                     if fixes {
                         FormRow("Your AI agent can fix this", symbol: "wrench.and.screwdriver",
-                                detail: String(l10n: "Paste the prompt into your agent, then try again.")) {
-                            Button(promptCopied ? "Copied" : "Copy prompt to fix") {
+                                detail: String(l10n: "Give the prompt to your agent, then try again.")) {
+                            PromptIcons(identifier: "install-fix-prompt", side: IconMetrics.side) {
                                 let failed = model.steps.last { $0.state == .failed }
-                                copyMessage(InstallFixPrompt.text(server: model.server, address: model.host, hub: hub,
-                                                                  said: failure, lines: failed?.lines ?? []))
-                                promptCopied = true
+                                return InstallFixPrompt.text(server: model.server, address: model.host, hub: hub,
+                                                             said: failure, lines: failed?.lines ?? [])
                             }
-                            .buttonStyle(FleetOutlineButtonStyle())
-                            .accessibilityIdentifier("install-fix-prompt")
                         }
                     }
                 }
@@ -1018,8 +1014,6 @@ struct MachineInstallRun: View {
                 SetupAction { next }
             }
         }
-        // A new stop, or a new install, is a new prompt: its button says Copy again.
-        .onChange(of: model.failure) { promptCopied = false }
     }
 
     private var detail: String? {
