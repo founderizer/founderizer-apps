@@ -89,6 +89,20 @@ extension MobileStore {
 
     var agents: [MobileAgent] { snapshot?.agents ?? [] }
     var openNeeds: [OwnerNeed] { Self.newestFirst(snapshot?.needs ?? []) }
+    /// Active open Needs-you cards (excluding cards set aside for later).
+    var activeOpenNeeds: [OwnerNeed] { openNeeds.filter { $0.isActiveOpen(at: snapshot?.time) } }
+    /// Open Needs-you cards set aside for later (`later_until > now`), soonest wake time first.
+    var laterNeeds: [OwnerNeed] {
+        openNeeds.filter { $0.isLater(at: snapshot?.time) }
+            .sorted { (($0.later_until ?? 0), -$0.id) < (($1.later_until ?? 0), -$1.id) }
+    }
+    /// Sets an open Needs-you card aside until `until`, or brings it back immediately when `until` is nil.
+    func setNeedLater(_ needID: Int, until: Double?) async {
+        guard let database = snapshot?.db else { return }
+        _ = try? await client.setNeedLater(at: hub, key: key, database: database, client: installation,
+                                           needID: needID, until: until)
+        await refresh()
+    }
 
     /// The order of Needs you: the newest request first. Siri reads them in the same order (`SiriHub`).
     nonisolated static func newestFirst(_ needs: [OwnerNeed]) -> [OwnerNeed] {

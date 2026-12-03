@@ -225,7 +225,9 @@ struct NeedAnswerBox: View {
     /// 2026: "If I click done, I want to send it directly! not paste it into the text input!"): it only filled the box,
     /// and he sent it with a second press. They are the fallback: an item that offers its own options (API 1.18) shows
     /// those instead, and pressing one of those sends it, because the agent asked for exactly that answer.
-    private static let quickReplies = ["Done", "Not now", "Tell me more"]
+    /// The owner's answer on 2 December 2026: "Yes, build Later and rename Not now to Skip" (so optionless "Skip"
+    /// clearly means "skip this" while the clock button means "remind me later").
+    private static let quickReplies = ["Done", "Skip", "Tell me more"]
 
     /// Owner feature attachments: the composer of this request, where its files wait until it is answered. An
     /// answer that goes into a conversation carries none (API 1.17), so that request has no composer.
@@ -1837,15 +1839,23 @@ struct NeedRequestCard: View {
                         Task { await store.takeOver(need, from: cardWindow) }
                     }
                 }
-                // **Open in its own window** (the owner's "Yes, as drawn" of 21 November 2026): on an open card whose
-                // answer is not on its way, at the end of the title's line, after Take over; never in the window itself
-                if need.isOpen, onItsWay == nil, cardWindow == nil {
-                    IconButton(symbol: "rectangle.inset.topright.filled", words: String(l10n: "Open in its own window"),
-                               size: 12, side: IconMetrics.small) { NeedWindows.open(store: store, need: need) }
-                        // its middle on the title's capitals, and no room of its own over and under the title's line
-                        .padding(.vertical, -3)
-                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
-                        .accessibilityIdentifier("need-window-\(need.id)")
+                // **Later** (owner feature `need_later`, API 1.428) and **Open in its own window**: on an open card
+                // whose answer is not on its way, at the end of the title's line, after Take over
+                if need.isOpen, onItsWay == nil {
+                    if store.state?.ui_features?.contains(NeedLater.feature) == true {
+                        NeedLaterButton(store: store, need: need, now: store.state?.time ?? Date().timeIntervalSince1970,
+                                        place: onPage ? .page(store.destination.page) : cardWindow != nil ? .window : .card)
+                            .padding(.vertical, -3)
+                            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+                    }
+                    if cardWindow == nil {
+                        IconButton(symbol: "rectangle.inset.topright.filled", words: String(l10n: "Open in its own window"),
+                                   size: 12, side: IconMetrics.small) { NeedWindows.open(store: store, need: need) }
+                            // its middle on the title's capitals, and no room of its own over and under the title's line
+                            .padding(.vertical, -3)
+                            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+                            .accessibilityIdentifier("need-window-\(need.id)")
+                    }
                 }
             }
 
@@ -2210,6 +2220,70 @@ struct NeedProposalBox: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+/// **Later button and popover** (owner feature `need_later`, API 1.428; the owner's "Yes, build Later and rename Not now
+/// to Skip", 2 December 2026): clock icon beside "Open in its own window" that opens wake-time presets and holds the
+/// snooze for 5 seconds with Undo (`AnswerHolds.holdLater`). When viewing a snoozed card, also offers "Bring back now".
+struct NeedLaterButton: View {
+    @Bindable var store: FleetStore
+    let need: OwnerNeed
+    let now: Double
+    let place: AnswerHolds.Place
+    var trigger: Binding<Bool>? = nil
+    var onBroughtBack: (() -> Void)? = nil
+    @State private var localOpen = false
+
+    private var open: Binding<Bool> {
+        trigger ?? $localOpen
+    }
+
+    var body: some View {
+        IconButton(symbol: "clock", words: String(l10n: "Later"), size: 12, side: IconMetrics.small) {
+            open.wrappedValue.toggle()
+        }
+        .accessibilityIdentifier("need-later-\(need.id)")
+        .popover(isPresented: open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                if need.isLater(at: now) {
+                    menuRow(String(l10n: "Bring back now"), detail: nil) {
+                        open.wrappedValue = false
+                        onBroughtBack?()
+                        Task { await store.setNeedLater(need, until: nil) }
+                    }
+                    Divider().padding(.vertical, 4)
+                }
+                let presets = NeedLater.choices(from: Date(timeIntervalSince1970: now))
+                ForEach(presets) { choice in
+                    menuRow(choice.label, detail: NeedLater.shortTime(choice.until, now: now)) {
+                        open.wrappedValue = false
+                        AnswerHolds.shared.holdLater(need, until: choice.until, now: now, store: store, place: place) {
+                            await store.setNeedLater(need, until: choice.until)
+                        }
+                    }
+                }
+            }
+            .padding(6)
+            .frame(minWidth: 210)
+        }
+    }
+
+    private func menuRow(_ title: String, detail: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Text(title).foregroundStyle(FleetStyle.text)
+                Spacer(minLength: 8)
+                if let detail {
+                    Text(detail).font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
+                }
+            }
+            .font(FormMetrics.text)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FleetRowButtonStyle())
     }
 }
 

@@ -10,11 +10,14 @@ public struct NeedListIndex: Decodable, Sendable {
     }
 
     public let open: [Int]
+    public let later: [Int]
     public let endedCount: Int
     public let ended: [End]
 
-    public init(needs: [OwnerNeed], endedLimit: Int) {
-        open = needs.filter(\.isOpen).map(\.id).sorted(by: >)
+    public init(needs: [OwnerNeed], endedLimit: Int, now: Double = Date().timeIntervalSince1970) {
+        open = needs.filter { $0.isActiveOpen(at: now) }.map(\.id).sorted(by: >)
+        later = needs.filter { $0.isLater(at: now) }
+            .sorted { (($0.later_until ?? 0), -$0.id) < (($1.later_until ?? 0), -$1.id) }.map(\.id)
         let closed = needs.filter { !$0.isOpen && $0.replaced_by == nil }
         endedCount = closed.count
         ended = endedLimit > 0 ? Array(closed.map { End(id: $0.id, at: $0.answered ?? $0.raised) }
@@ -31,7 +34,7 @@ extension ClientStateDB {
         CREATE INDEX IF NOT EXISTS history_ended_needs ON history(\(endDate) DESC,position DESC,key) WHERE \(visibleEnd);
         """
 
-    public func needListIndex(endedLimit: Int, at cursor: Cursor) throws -> NeedListIndex {
+    public func needListIndex(endedLimit: Int, now: Double = Date().timeIntervalSince1970, at cursor: Cursor) throws -> NeedListIndex {
         let sql = """
             WITH ended AS NOT MATERIALIZED (
                 SELECT position AS id,\(Self.endDate) AS at FROM needs WHERE \(Self.visibleEnd)
@@ -40,12 +43,19 @@ extension ClientStateDB {
                   AND NOT EXISTS (SELECT 1 FROM needs n WHERE n.kind=h.kind AND n.key=h.key)
             ) SELECT json_object('open',(SELECT json_group_array(position) FROM (
                 SELECT position FROM needs WHERE value->>'$.answered' IS NULL AND value->>'$.answer' IS NULL
-                ORDER BY position DESC)), 'endedCount',(SELECT count(*) FROM ended),
+                  AND (value->>'$.later_until' IS NULL OR CAST(value->>'$.later_until' AS REAL) <= ?1)
+                ORDER BY position DESC)),
+                'later',(SELECT json_group_array(position) FROM (
+                SELECT position FROM needs WHERE value->>'$.answered' IS NULL AND value->>'$.answer' IS NULL
+                  AND value->>'$.later_until' IS NOT NULL AND CAST(value->>'$.later_until' AS REAL) > ?1
+                ORDER BY CAST(value->>'$.later_until' AS REAL) ASC, position DESC)),
+                'endedCount',(SELECT count(*) FROM ended),
                 'ended',(SELECT json_group_array(json_object('id',id,'at',at)) FROM (
-                    SELECT id,at FROM ended ORDER BY at DESC,id DESC LIMIT ?)))
-            FROM meta WHERE db_id=? AND seq=?
+                    SELECT id,at FROM ended ORDER BY at DESC,id DESC LIMIT ?2)))
+            FROM meta WHERE db_id=?3 AND seq=?4
             """
-        guard let data = try readRows(sql, [.integer(Int64(max(0, endedLimit))), .text(cursor.db), .integer(cursor.seq)]).first
+        guard let data = try readRows(sql, [.integer(Int64(now)), .integer(Int64(max(0, endedLimit))),
+                                            .text(cursor.db), .integer(cursor.seq)]).first
         else { throw Failure.gap }
         return try JSONDecoder().decode(NeedListIndex.self, from: data)
     }

@@ -853,9 +853,9 @@ public static partial class ChatLine
     public static OwnerNeed? WaitingRequest(string agent, IReadOnlyList<MobileChatItem> items, bool whole, IEnumerable<OwnerNeed> needs)
     {
         var mine = needs.Where(n => n.By == agent).ToList();
-        if (!mine.Any(n => n.IsOpen)) return null;
+        if (!mine.Any(n => n.IsActiveOpen())) return null;
         return ChatPlaces.InTime(mine, items, whole).Rows(items).LastOrDefault() is { Need: { } id }
-            ? mine.FirstOrDefault(n => n.Id == id && n.IsOpen) : null;
+            ? mine.FirstOrDefault(n => n.Id == id && n.IsActiveOpen()) : null;
     }
 
     /// <summary>The time of a row whose line is a waiting request's (ChatList.requestTime): when its card came, or the

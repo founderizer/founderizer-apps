@@ -5600,6 +5600,26 @@
         }
       }
     },
+    "Back %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vuelve %@"
+          }
+        }
+      }
+    },
+    "Back at %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vuelve a las %@"
+          }
+        }
+      }
+    },
     "Back to %@" : {
       "localizations" : {
         "es" : {
@@ -5706,6 +5726,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Comprado, sin configurar"
+          }
+        }
+      }
+    },
+    "Bring back now" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Traer de vuelta ahora"
           }
         }
       }
@@ -11080,6 +11110,16 @@
         }
       }
     },
+    "In 1 hour" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En 1 hora"
+          }
+        }
+      }
+    },
     "In Apple's setup, say no to FileVault." : {
       "localizations" : {
         "es" : {
@@ -13296,6 +13336,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Modelos"
+          }
+        }
+      }
+    },
+    "Monday morning" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lunes por la mañana"
           }
         }
       }
@@ -26430,6 +26480,16 @@
         }
       }
     },
+    "This evening" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta tarde"
+          }
+        }
+      }
+    },
     "This file could not be kept. Try again." : {
       "localizations" : {
         "es" : {
@@ -27396,6 +27456,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Mañana"
+          }
+        }
+      }
+    },
+    "Tomorrow %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mañana %@"
+          }
+        }
+      }
+    },
+    "Tomorrow morning" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mañana por la mañana"
           }
         }
       }

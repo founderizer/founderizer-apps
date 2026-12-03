@@ -549,6 +549,25 @@ final class MobileClient: Sendable {
         return receipt
     }
 
+    /// `POST /ui/needs/<id>/later` (owner feature `need_later`, API 1.428): sets an open card aside until `until`, or
+    /// brings it back immediately when `until` is nil.
+    func setNeedLater(at hub: URL, key: String?, database: String, client: String, requestID: UUID = UUID(),
+                      needID: Int, until: Double?) async throws -> NeedLaterReceipt {
+        var request = Self.request("ui/needs/\(needID)/later", hub: hub, key: key, method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(client, forHTTPHeaderField: "X-Fleet-Client")
+        let body: [String: Any] = ["request_id": requestID.uuidString.lowercased(), "db": database,
+                                   "until": until ?? NSNull()]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        let (data, _) = try await perform(request)
+        let receipt = try JSONDecoder().decode(NeedLaterReceipt.self, from: data)
+        guard receipt.ok, receipt.need == needID, receipt.client == client,
+              receipt.request_id.lowercased() == requestID.uuidString.lowercased() else {
+            throw MobileError.invalidResponse
+        }
+        return receipt
+    }
+
     /// **The body of a write, with `"spoken": true` when its words came from a voice note** (owner feature
     /// `voice_notes`): the app's claim, which gives no right; the hub tells the agent that a word can be wrong. A
     /// correction says `false`, so that the hub drops that note for words that he typed. nil: no field, as before.

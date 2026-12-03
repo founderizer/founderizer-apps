@@ -669,7 +669,8 @@ struct FleetView: View {
     /// Undo. The hub's count goes down only once it has the answer.
     private var needsWaiting: Int {
         let holds = AnswerHolds.shared
-        let answering = store.openNeeds.filter { holds.held($0, in: store) != nil || holds.leaving($0, in: store) != nil }
+        let now = store.state?.time
+        let answering = store.openNeeds.filter { $0.isActiveOpen(at: now) && (holds.held($0, in: store) != nil || holds.leaving($0, in: store) != nil) }
         return max(0, (store.state?.needsYouCount ?? 0) - answering.count)
     }
 

@@ -49,10 +49,10 @@ public enum ChatList {
     /// entries of its chat, oldest first; `whole`: they are its whole chat.
     public static func waitingRequest(_ agent: String, entries: [ChatEntry], whole: Bool, needs: [OwnerNeed]) -> OwnerNeed? {
         let mine = needs.filter { $0.by == agent }
-        guard mine.contains(where: \.isOpen) else { return nil }
+        guard mine.contains(where: { $0.isActiveOpen() }) else { return nil }
         let places = ChatRequestPlaces.inTime(needs: mine, in: entries, whole: whole)
         guard case .request(let id)? = places.rows(of: entries).last else { return nil }
-        return mine.first { $0.id == id && $0.isOpen }
+        return mine.first { $0.id == id && $0.isActiveOpen() }
     }
 
     /// How many of a chat's newest entries a row reads to find where its newest card stands: enough for the agent's

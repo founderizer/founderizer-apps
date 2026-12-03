@@ -49,11 +49,14 @@ struct NeedsPage: View {
     @State private var foldBox = NeedsFoldBox()
     /// One more when the least height changes outside the page's drawing: the body reads it again.
     @State private var foldDraw = 0
+    /// Collapsible `"N later"` section under the active items (owner feature `need_later`, API 1.428).
+    @State private var showsLater = false
 
     var body: some View {
         let going = goingAnswers
-        let openIDs = Set(store.openNeeds.map(\.id))
-        let drawn = Self.drawn(shown ?? store.openNeeds, open: store.openNeeds)
+        let active = store.activeOpenNeeds
+        let openIDs = Set(active.map(\.id))
+        let drawn = Self.drawn(shown ?? active, open: active)
         // The page's least height in this frame (`foldLeast`), read where it draws: it comes in the frame that an item
         // begins to fold, and in that frame's layout.
         let floor = foldLeast(drawn, going: going, open: openIDs)
@@ -101,6 +104,35 @@ struct NeedsPage: View {
                         }
                         .background(Brand.surface, in: NeedCard.shape(onPage: true))
                         .overlay(NeedCard.shape(onPage: true).strokeBorder(Brand.cardEdge, lineWidth: 1))
+                        .padding(.top, NeedCard.head)
+                    }
+                    if !store.laterNeeds.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { showsLater.toggle() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text("\(store.laterNeeds.count) later")
+                                    Image(systemName: showsLater ? "chevron.up" : "chevron.down")
+                                        .font(.caption.weight(.semibold))
+                                        .accessibilityHidden(true)
+                                    Spacer(minLength: 0)
+                                }
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Brand.muted)
+                                .padding(.vertical, 12)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("needs-later-more")
+                            if showsLater {
+                                ForEach(store.laterNeeds) { need in
+                                    NeedCard(store: store, need: need, header: true, given: nil, foldBox: foldBox)
+                                        .padding(.bottom, NeedCard.gap)
+                                        .accessibilityIdentifier("needs-later-\(need.id)")
+                                }
+                            }
+                        }
                         .padding(.top, NeedCard.head)
                     }
                     // The rows' end: the page's 24 points under its last row, so a scroll to it shows that row whole
@@ -151,7 +183,7 @@ struct NeedsPage: View {
             if phase == .idle { settleFoldRoom(proxy) }
         }
         .onAppear {
-            if shown == nil { shown = store.openNeeds }
+            if shown == nil { shown = store.activeOpenNeeds }
             foldBox.onScreen = true
         }
         // a page that comes on screen again has no room of an item that folded before, and its looks only prime while
@@ -168,13 +200,13 @@ struct NeedsPage: View {
         // the last reading that had it open, with its talk, and not from the copy of the last time a card came or
         // went, whose talk went in the frame the hub closed the card, under his answer's check.
         .onChange(of: store.snapshot?.time) { _, _ in
-            if let kept = shown { shown = Self.drawn(kept, open: store.openNeeds) }
+            if let kept = shown { shown = Self.drawn(kept, open: store.activeOpenNeeds) }
         }
-        .onChange(of: store.openNeeds.map(\.id)) { _, ids in fold(to: ids) }
+        .onChange(of: store.activeOpenNeeds.map(\.id)) { _, ids in fold(to: ids) }
         .onChange(of: goingAnswers, initial: true) { _, going in
             for (id, answer) in going where given[id] == nil { given[id] = answer }
             // The hub refused it, and the item waits again: it is his to answer once more.
-            for id in given.keys where going[id] == nil && store.openNeeds.contains(where: { $0.id == id }) {
+            for id in given.keys where going[id] == nil && store.activeOpenNeeds.contains(where: { $0.id == id }) {
                 given[id] = nil
                 givenAt[id] = nil
             }
@@ -192,8 +224,8 @@ struct NeedsPage: View {
         .overlay {
             // One title and no second line (D-2); a hub that does not answer says so once, over the page. It comes
             // when the last item has folded, not over it.
-            if (shown ?? store.openNeeds).isEmpty && store.ownerTasks.isEmpty && store.snapshot != nil
-                && store.showsCurrent {
+            if (shown ?? store.activeOpenNeeds).isEmpty && store.ownerTasks.isEmpty && store.laterNeeds.isEmpty
+                && store.snapshot != nil && store.showsCurrent {
                 NothingNeedsYou(draws: folded && !reduceMotion)
             }
         }
@@ -1841,6 +1873,33 @@ private struct NeedHead: View {
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + capHalf }
             Text(requestHead(by: need.by, raised: need.raised))
             Spacer(minLength: 0)
+            if need.isOpen, store.features.contains(NeedLater.feature) {
+                let now = store.snapshot?.time ?? Date().timeIntervalSince1970
+                Menu {
+                    if need.isLater(at: now) {
+                        Button(String(l10n: "Bring back now")) {
+                            Task { await store.setNeedLater(need.id, until: nil) }
+                        }
+                        Divider()
+                    }
+                    ForEach(NeedLater.choices(from: Date(timeIntervalSince1970: now))) { choice in
+                        Button {
+                            Task { await store.setNeedLater(need.id, until: choice.until) }
+                        } label: {
+                            Text(verbatim: "\(choice.label) · \(NeedLater.shortTime(choice.until, now: now))")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "clock")
+                        .font(.subheadline)
+                        .foregroundStyle(Brand.muted)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+                .padding(.vertical, -12)
+                .accessibilityLabel(String(l10n: "Later"))
+                .accessibilityIdentifier("need-later-\(need.id)")
+            }
         }
         // The grouped list's own header type, which this head had as a section's header.
         .font(.headline)
@@ -1848,7 +1907,7 @@ private struct NeedHead: View {
         .foregroundStyle(Brand.muted)
         .padding(.horizontal, 16)
         .padding(.top, NeedCard.head).padding(.bottom, NeedCard.head)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .task(id: took) {
             guard took, !reduceMotion else { return }
             try? await Task.sleep(for: .milliseconds(300))

@@ -201,13 +201,13 @@ struct ChatsPage: View {
     /// answered with an option leaves his answer as the last line, as his written words do.
     static func waitingRequest(agent: String, last: MobilePreview?, items: [MobileChatItem]?, open: [OwnerNeed],
                                answered: [OwnerNeed]) -> OwnerNeed? {
-        let mine = open.filter { $0.by == agent }
+        let mine = open.filter { $0.by == agent && $0.isActiveOpen() }
         guard let newest = mine.max(by: { ($0.raised, $0.id) < ($1.raised, $1.id) }) else { return nil }
         if let items, let held = items.last, held.ts >= last?.ts ?? 0 {
             let ids = Set(mine.map(\.id))
             let requests = mine + answered.filter { $0.by == agent && !ids.contains($0.id) }
             let rows = ChatPage.rows(items, needs: requests, places: ChatPage.places(of: requests, in: items, agent: agent))
-            guard case .request(let need, _, _)? = rows.last, need.isOpen else { return nil }
+            guard case .request(let need, _, _)? = rows.last, need.isActiveOpen() else { return nil }
             return need
         }
         return newest.raised >= last?.ts ?? 0 ? newest : nil

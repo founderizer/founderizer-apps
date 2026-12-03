@@ -1755,7 +1755,7 @@ public sealed record OptionsModel
     /// <summary>True ONLY for option 0 of a hub-executed draft email proposal (`NeedProposal.HubExecSend`).</summary>
     public bool SendsProposal { get; init; }
     /// <summary>The app's own three replies of a request with no options (the Mac's NeedAnswerBox.quickReplies).</summary>
-    public static readonly ValueList<string> QuickReplies = ValueList.Of(new[] { "Done", "Not now", "Tell me more" });
+    public static readonly ValueList<string> QuickReplies = ValueList.Of(new[] { "Done", "Skip", "Tell me more" });
 
     /// <summary>On a card with steps (owner feature `need_steps`), the question whose options these are, from 0; -1 on
     /// every other card. A press then names it (OwnerStore.PressQuestion), so a press of a draw before the last one does

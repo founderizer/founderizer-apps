@@ -215,4 +215,26 @@ struct NeedsLaneTests {
         // a request whose answer only says so, from a hub before the field, is a card as before
         #expect(try [need(4, answered: Self.at(10, 16), answer: "Replaced by manager with a new item: Need 2")].drawn().count == 1)
     }
+
+    @Test("Snoozed items leave active open counts and move into later sorted by wake time")
+    func snoozedItemsMoveToLaterAndOutOfActiveCount() throws {
+        var soon = row(1)
+        soon["later_until"] = Self.now + 3600
+        var later = row(2)
+        later["later_until"] = Self.now + 7200
+        var expired = row(3)
+        expired["later_until"] = Self.now - 60
+        let active = row(4)
+        let rows = [soon, later, expired, active]
+        let needs = try rows.map { try JSONDecoder().decode(OwnerNeed.self, from: JSONSerialization.data(withJSONObject: $0)) }
+        let lane = NeedsLane(needs, now: Self.now, calendar: Self.utc)
+        #expect(lane.open.map(\.id) == [4, 3])
+        #expect(lane.later.map(\.id) == [1, 2])
+        #expect(lane.endedCount == 0)
+        let state = try hub(tasks: [], needs: rows)
+        #expect(state.needsYouCount == 2)
+        let presets = NeedLater.choices(from: Date(timeIntervalSince1970: Self.at(10, 10)), calendar: Self.utc)
+        #expect(presets.map(\.id) == ["1h", "evening", "tomorrow", "monday"])
+        #expect(presets.allSatisfy { $0.until > Self.at(10, 10) })
+    }
 }

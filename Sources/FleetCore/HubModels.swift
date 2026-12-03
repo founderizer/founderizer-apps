@@ -723,6 +723,97 @@ public struct ProgressNote: Decodable, Identifiable, Sendable {
 /// shorter and much easier to read"): a short card, Details and options that combine. Its Discuss left the apps on 13
 /// November 2026 ("lets use the free-type text input as the general reply too, so we can remove the discuss option
 /// completely"): Your answer is his one reply.
+public struct NeedLaterReceipt: Decodable, Sendable {
+    public let ok: Bool
+    public let request_id: String
+    public let client: String
+    public let need: Int
+    public let later_until: Double?
+}
+
+/// Owner feature `need_later` (API 1.428; the owner's "Yes, build Later and rename Not now to Skip", 2 December 2026):
+/// setting an open Needs-you card aside until a chosen wall-clock time.
+public enum NeedLater {
+    public static let feature = "need_later"
+
+    public struct Choice: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let label: String
+        public let until: Double
+        public init(id: String, label: String, until: Double) { self.id = id; self.label = label; self.until = until }
+    }
+
+    /// The menu presets from `now` in the owner's local calendar: In 1 hour, This evening (18:00, when before 17:30),
+    /// Tomorrow morning (09:00), and Monday morning (next Monday 09:00, omitted when tomorrow is already Monday).
+    public static func choices(from now: Date = Date(), calendar: Calendar = .current) -> [Choice] {
+        var result: [Choice] = []
+        let inOneHour = now.addingTimeInterval(3600)
+        result.append(Choice(id: "1h", label: String(l10n: "In 1 hour"), until: inOneHour.timeIntervalSince1970))
+        if let evening = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: now),
+           evening.timeIntervalSince(now) >= 30 * 60 {
+            result.append(Choice(id: "evening", label: String(l10n: "This evening"), until: evening.timeIntervalSince1970))
+        }
+        let startToday = calendar.startOfDay(for: now)
+        if let tomorrowDay = calendar.date(byAdding: .day, value: 1, to: startToday),
+           let tomorrowMorning = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrowDay) {
+            result.append(Choice(id: "tomorrow", label: String(l10n: "Tomorrow morning"),
+                                 until: tomorrowMorning.timeIntervalSince1970))
+            // Next Monday at 09:00 (weekday 2 in Gregorian calendar); skip if tomorrow is already Monday
+            let tomorrowWeekday = calendar.component(.weekday, from: tomorrowDay)
+            if tomorrowWeekday != 2 {
+                let daysToMonday = (9 - calendar.component(.weekday, from: startToday)) % 7
+                let offset = daysToMonday == 0 ? 7 : daysToMonday
+                if let mondayDay = calendar.date(byAdding: .day, value: offset, to: startToday),
+                   let mondayMorning = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: mondayDay) {
+                    result.append(Choice(id: "monday", label: String(l10n: "Monday morning"),
+                                         until: mondayMorning.timeIntervalSince1970))
+                }
+            }
+        }
+        return result
+    }
+
+    /// Short wake-time label for the `"N later"` list row (e.g. "18:00", "Tomorrow 09:00", "Mon 09:00").
+    public static func shortTime(_ until: Double, now: Double, calendar: Calendar = .current,
+                                 locale: Locale = .current) -> String {
+        let target = Date(timeIntervalSince1970: until)
+        let ref = Date(timeIntervalSince1970: now)
+        let hm = DateFormatter()
+        hm.calendar = calendar
+        hm.locale = locale
+        hm.dateFormat = "HH:mm"
+        let clock = hm.string(from: target)
+        if calendar.isDate(target, inSameDayAs: ref) { return clock }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: ref)),
+           calendar.isDate(target, inSameDayAs: tomorrow) {
+            return String(l10n: "Tomorrow \(clock)")
+        }
+        if until - now < 6 * 86400 {
+            let day = DateFormatter()
+            day.calendar = calendar
+            day.locale = locale
+            day.dateFormat = "EEE"
+            return "\(day.string(from: target)) \(clock)"
+        }
+        let date = DateFormatter()
+        date.calendar = calendar
+        date.locale = locale
+        date.setLocalizedDateFormatFromTemplate("dMMM")
+        return date.string(from: target)
+    }
+
+    /// Badge label for the 5-second Undo capsule (e.g. "Back at 18:00", "Back Tomorrow 09:00").
+    public static func backLabel(_ until: Double, now: Double, calendar: Calendar = .current,
+                                 locale: Locale = .current) -> String {
+        let target = Date(timeIntervalSince1970: until)
+        let ref = Date(timeIntervalSince1970: now)
+        let words = shortTime(until, now: now, calendar: calendar, locale: locale)
+        return calendar.isDate(target, inSameDayAs: ref)
+            ? String(l10n: "Back at \(words)")
+            : String(l10n: "Back \(words)")
+    }
+}
+
 public enum NeedTalk {
     public static let feature = "need_talk"
     /// The hub's most for one message of the discussion, for a request that an older app saved (`OwnerCommand.needTalk`).
@@ -1019,11 +1110,22 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
         }
         return rows
     }
+    /// Owner feature `need_later` (API 1.428): future Unix time until which the owner set this open card aside; nil
+    /// while active or answered, and from hubs before that version. Not in `signsTheSame`.
+    public var later_until: Double? = nil
     /// Once he pressed Run: the command's exit status and the end of its output, which the hub masked; nil after an
     /// answer in words.
     public let run_status: Int?
     public let run_output: String?
     public var isOpen: Bool { answered == nil && answer == nil }
+    /// True while this open card is set aside for later (`later_until` is set and in the future relative to `now`, or
+    /// non-nil when `now` is omitted because the hub already clears expired `later_until` values in `need_view`).
+    public func isLater(at now: Double? = nil) -> Bool {
+        guard isOpen, let until = later_until else { return false }
+        return now.map { until > $0 } ?? true
+    }
+    /// Open and active now (not set aside for later).
+    public func isActiveOpen(at now: Double? = nil) -> Bool { isOpen && !isLater(at: now) }
     /// The same card to sign, byte for byte: its words, its answers, its door call, server and script, and what its
     /// first option starts on this Mac (a GitHub App, the Add device picture). A press
     /// that waited for the store is dropped when the item changed under it (review of 12 November 2026: the Mac

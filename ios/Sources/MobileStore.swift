@@ -517,7 +517,7 @@ final class MobileStore {
     /// `HubState.ownerTasks` counts them. The page lists both, so the count is what it opens (fix round 1).
     /// The number on the app's icon is this count too (`showCountOnIcon`), and the hub's twin of the rule is
     /// `owner_count` in hub.py, which puts it in each ping.
-    var needsYouCount: Int { openNeeds.count + ownerTasks.count }
+    var needsYouCount: Int { activeOpenNeeds.count + ownerTasks.count }
 
     /// `ui_features` of a hub that takes a task's Pause, Stop and Resume (`POST /ui/tasks/<id>/control`).
     static let taskControls = "task_controls"

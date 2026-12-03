@@ -45,6 +45,8 @@ struct AnswerBadge: View {
     struct Look: Equatable {
         /// An option that he pressed or ticked: a check before the words. Words that he wrote have none.
         let check: Bool
+        /// Set aside for later: a clock before the words (`NeedLater`).
+        let clock: Bool
         /// The option's own words, the ticked options joined with "; ", his own words, or "Answered" for files alone,
         /// as the folded card reads them (`HisAnswer.spoken`): a role that an agent's words name is that agent's name
         /// with its role beside it, and his own words keep a role as he wrote it. VoiceOver reads the same words.
@@ -55,15 +57,27 @@ struct AnswerBadge: View {
         /// `names`: the request's names, as its card has them (`FleetStore.cardNames`).
         init(_ shown: PendingRequest, need: OwnerNeed, names: CardNames?) {
             check = !shown.answersInWords
+            clock = false
             let text = shown.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let typed = HisAnswer.typed(need, text, inWords: shown.answersInWords)
             filesAlone = text.isEmpty
             words = filesAlone ? String(l10n: "Answered") : HisAnswer.spoken(text, inWords: typed, names: names)
         }
 
+        /// Held Later snooze badge ("Back at 18:00").
+        init(laterWords: String) {
+            check = false
+            clock = true
+            words = laterWords
+            filesAlone = false
+        }
+
         /// What VoiceOver hears of the held answer (the row of Needs you, the capsule of a card's own window):
         /// "Answered: <words>", and "Answered" alone only for files alone, also when his own words are "Answered".
-        var announced: String { filesAlone ? words : String(l10n: "Answered: \(words)") }
+        var announced: String {
+            if clock { return words }
+            return filesAlone ? words : String(l10n: "Answered: \(words)")
+        }
     }
 
     /// **The held answer that the sidebar shows**: one held on a page of the main window that does not show now. On its
@@ -145,7 +159,9 @@ struct AnswerBadgeCapsule: View {
     var body: some View {
         HStack(spacing: 8) {
             HStack(spacing: 5) {
-                if look.check {
+                if look.clock {
+                    Image(systemName: "clock").font(IconMetrics.symbol(10, weight: .semibold)).accessibilityHidden(true)
+                } else if look.check {
                     Image(systemName: "checkmark").font(IconMetrics.symbol(10, weight: .semibold)).accessibilityHidden(true)
                 }
                 // plain text: an option's words are the agent's, and make no link and no control here

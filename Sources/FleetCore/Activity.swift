@@ -223,10 +223,10 @@ extension FleetSummary {
         return !digits.isEmpty && digits.allSatisfy(\.isASCII) && digits.allSatisfy(\.isNumber) ? Int(digits) : nil
     }
 
-    /// How many items need the owner, for every agent: the manager's open requests and the tasks that only the owner
-    /// can move (an outcome that is not known and that no session of its agent checks first, a stop that was not
-    /// confirmed). The count of the sidebar's Needs you row, and what the Needs you page lists.
-    public var needsYouCount: Int { needs.filter(\.isOpen).count + ownerTasks.count }
+    /// How many items need the owner, for every agent: the active open requests (excluding cards set aside for later)
+    /// and the tasks that only the owner can move (an outcome that is not known and that no session of its agent checks
+    /// first, a stop that was not confirmed). The count of the sidebar's Needs you row, and what the Needs you page lists.
+    public var needsYouCount: Int { needs.filter { $0.isActiveOpen(at: time) }.count + ownerTasks.count }
 
     /// The tasks that only the owner can move, newest first: an outcome that is not known and that no session of its
     /// agent checks first (`TaskOutcome.waitsOnOwner`), a stop that was not confirmed. The Needs you page lists them

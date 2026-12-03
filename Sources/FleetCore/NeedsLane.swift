@@ -9,6 +9,8 @@ public struct NeedsLane: Sendable {
     /// The requests that wait for him, the newest first. **A request whose answer is on its way is not one of them**:
     /// its card leaves the lane in the frame he answers, and the next request comes to hand (`successor`).
     public let open: [OwnerNeed]
+    /// Open requests the owner set aside for later (`later_until > now`), soonest wake time first.
+    public let later: [OwnerNeed]
     /// The requests that ended, by day, the newest first: answered, withdrawn or closed, and one whose answer is on its
     /// way.
     public let ended: [Day]
@@ -28,11 +30,13 @@ public struct NeedsLane: Sendable {
     /// `held`: the requests that stay in the lane whatever else is true of them: one that he answered a moment ago,
     /// while that answer settles on the page, whether the reading has the answer or not.
     public init(_ needs: [OwnerNeed], sent: Set<Int> = [], held: Set<Int> = [], now: Double, calendar: Calendar = .current) {
-        let waits: (OwnerNeed) -> Bool = { held.contains($0.id) || ($0.isOpen && !sent.contains($0.id)) }
+        let snoozed: (OwnerNeed) -> Bool = { !held.contains($0.id) && !sent.contains($0.id) && $0.isLater(at: now) }
+        let waits: (OwnerNeed) -> Bool = { held.contains($0.id) || ($0.isActiveOpen(at: now) && !sent.contains($0.id)) }
         open = needs.filter(waits).sorted { $0.id > $1.id }
+        later = needs.filter(snoozed).sorted { (($0.later_until ?? 0), -$0.id) < (($1.later_until ?? 0), -$1.id) }
         // owner API 1.274: a request that a new item replaced is no row of the ones that ended (`drawn`), unless his
         // answer to it is on its way
-        let done = needs.filter { !waits($0) && ($0.replaced_by == nil || sent.contains($0.id)) }
+        let done = needs.filter { !waits($0) && !snoozed($0) && ($0.replaced_by == nil || sent.contains($0.id)) }
             .map { (need: $0, at: $0.answered ?? ($0.isOpen ? now : $0.raised)) }
             .sorted { ($0.at, $0.need.id) > ($1.at, $1.need.id) }
         var days: [Day] = []

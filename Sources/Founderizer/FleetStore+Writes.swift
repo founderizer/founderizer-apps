@@ -159,6 +159,14 @@ extension FleetStore {
     /// (owner feature `need_run`), so `text` holds them only for this app. It waits while another request is on its
     /// way, as a press waits. An item that closed meanwhile (withdrawn, replaced, answered on the phone) takes
     /// nothing: the hub refuses an answer to a closed item, and nothing waits for this one any more.
+    /// Owner feature `need_later` (API 1.428): sets an open card aside until `until`, or brings it back when `until`
+    /// is nil, then refreshes the state.
+    func setNeedLater(_ need: OwnerNeed, until: Double?) async {
+        guard let state else { return }
+        _ = try? await client.setNeedLater(hub: hub, database: state.db, client: installation, needID: need.id, until: until)
+        await refresh()
+    }
+
     func answer(_ need: OwnerNeed, ran: NeedRunResult) async {
         let scope = OutboxScope.need(need.id)
         guard await writable(in: scope), !outboxQueue.hasPendingAnswer(for: need.id),

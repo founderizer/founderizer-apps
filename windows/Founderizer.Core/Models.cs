@@ -401,9 +401,12 @@ public sealed record OwnerNeed(
     [property: JsonPropertyName("steps")] JsonElement? RawSteps = null,
     [property: JsonPropertyName("steps_chosen")] JsonElement? RawStepsChosen = null,
     string? Recommended = null,
-    NeedProposal? Proposal = null)
+    NeedProposal? Proposal = null,
+    double? LaterUntil = null)
 {
     [JsonIgnore] public bool IsOpen => Answered is null && Answer is null;
+    public bool IsLater(double? now = null) => IsOpen && LaterUntil is { } until && (now is null || until > now.Value);
+    public bool IsActiveOpen(double? now = null) => IsOpen && !IsLater(now);
 
     /// <summary>The card takes his message under it now (OwnerNeed.clarifies): an open item that the hub says takes one
     /// (`clarify`), on a hub that names <see cref="NeedClarify.Feature"/>. The hub says false for a key request, which

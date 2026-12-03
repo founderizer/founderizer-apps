@@ -210,7 +210,7 @@ public static class Activity
     public static int NeedsYouCount(MobileSnapshot snapshot, IReadOnlyList<MobileTaskHead>? ended = null)
     {
         var owner = OwnerOnly(snapshot, ended);
-        return snapshot.Needs.Count(n => n.IsOpen) + AllTasks(snapshot, ended).Count(t => owner.Contains(t.Id));
+        return snapshot.Needs.Count(n => n.IsActiveOpen(snapshot.Time)) + AllTasks(snapshot, ended).Count(t => owner.Contains(t.Id));
     }
 
     /// <summary>The requests that a page draws a card for (FleetCore's drawn, owner API 1.274; the owner, 20 November 2026,
@@ -358,6 +358,7 @@ public sealed record NeedsLane
     public sealed record Day(double Start, IReadOnlyList<OwnerNeed> Needs);
 
     public IReadOnlyList<OwnerNeed> Open { get; }
+    public IReadOnlyList<OwnerNeed> Later { get; }
     public IReadOnlyList<Day> Ended { get; }
     public int EndedCount { get; }
 
@@ -369,11 +370,13 @@ public sealed record NeedsLane
         sent ??= new HashSet<long>();
         held ??= new HashSet<long>();
         var all = needs.ToList();
-        bool Waits(OwnerNeed n) => held.Contains(n.Id) || (n.IsOpen && !sent.Contains(n.Id));
+        bool Snoozed(OwnerNeed n) => !held.Contains(n.Id) && !sent.Contains(n.Id) && n.IsLater(now);
+        bool Waits(OwnerNeed n) => held.Contains(n.Id) || (n.IsActiveOpen(now) && !sent.Contains(n.Id));
         Open = all.Where(Waits).OrderByDescending(n => n.Id).ToList();
+        Later = all.Where(Snoozed).OrderBy(n => n.LaterUntil ?? 0).ThenByDescending(n => n.Id).ToList();
         // Owner API 1.274: a request that a new item replaced is no row of the ones that ended, and no count of them
         // (Activity.Drawn), unless his answer to it is on its way.
-        var done = all.Where(n => !Waits(n) && (n.ReplacedBy is null || sent.Contains(n.Id)))
+        var done = all.Where(n => !Waits(n) && !Snoozed(n) && (n.ReplacedBy is null || sent.Contains(n.Id)))
             .Select(n => (Need: n, At: n.Answered ?? (n.IsOpen ? now : n.Raised)))
             .OrderByDescending(e => e.At).ThenByDescending(e => e.Need.Id).ToList();
         var days = new List<Day>();

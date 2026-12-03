@@ -25,10 +25,16 @@ struct NeedsBoard: View {
     @Bindable var store: FleetStore
     /// The lane shows the requests that ended, under its row that counts them.
     @State private var showsEnded = false
+    /// The lane shows open requests the owner set aside for later (`need_later`).
+    @State private var showsLater = false
     @State private var endedLimit = 48
     /// A request that ended, which stands in the place of the request at hand, with its answer: one that he opened from
     /// the list, or the request at hand itself when it ended and not by his answer here (`settle`).
     @State private var endedAtHand: Int?
+    /// A snoozed request picked from `"N later"` to inspect or answer at hand.
+    @State private var laterAtHand: Int?
+    /// Keyboard `L` opens the Later popover on this request ID.
+    @State private var laterMenuFor: Int?
     /// His answers as the outbox saved them, by request, kept from the frame each went until the reading says the
     /// request is answered (`WordsOnTheirWay`): the store lets a request go with its receipt, a round trip before that
     /// reading, and the card would come back into the lane for that round trip.
@@ -94,20 +100,23 @@ struct NeedsBoard: View {
     var body: some View {
         let state = store.state
         let held = settling.union(keySaves.filter(\.value.holds).keys)
-        let needs = BoardNeedRows(state: state, model: store.clientStateDB, endedLimit: showsEnded ? endedLimit + held.count : 0)
         let now = state?.time ?? Date().timeIntervalSince1970
+        let needs = BoardNeedRows(state: state, model: store.clientStateDB,
+                                  endedLimit: showsEnded ? endedLimit + held.count : 0, now: now)
         let candidates = AnswerHolds.shared.pendingNeedIDs.union(sent.keys).union(confirmed.keys)
             .union(store.outboxRequests.compactMap(\.needID))      // each lane's answer (R23)
         let onWay = Dictionary(uniqueKeysWithValues: candidates.compactMap { id in
             needs.row(id).flatMap { onItsWay($0) }.map { (id, $0) }
         })
-        let lane = BoardNeedLane(rows: needs, sent: Set(onWay.keys), held: held, now: now)
+        let laterPending = AnswerHolds.shared.laterPending
+        let lane = BoardNeedLane(rows: needs, sent: Set(onWay.keys), held: held, laterPending: laterPending, now: now)
         let open = lane.open
         let hand = store.selectedNeed.flatMap { needs.replacement(of: $0, open: open) }
             ?? NeedsLane.atHand(chosen: store.selectedNeed, order: order, open: open)
         let atHand = hand.flatMap(needs.row)
         let ended = endedAtHand.flatMap { id in open.contains(id) ? nil : needs.row(id) }
-        let shown = ended ?? atHand
+        let snoozed = laterAtHand.flatMap { id in lane.later.contains(id) ? needs.row(id) : nil }
+        let shown = ended ?? snoozed ?? atHand
         let taskReading = state.map { needs.taskReading($0) }
         let tasks = taskReading?.ownerTasks ?? []
         let waits = taskReading?.needWaits ?? [:]
@@ -122,7 +131,7 @@ struct NeedsBoard: View {
                 // page again, and a key that he was typing went with it.
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: Self.spacing) {
-                        cards(lane, needs: needs, tasks: tasks, atHand: ended == nil ? atHand?.id : nil,
+                        cards(lane, needs: needs, tasks: tasks, atHand: ended == nil && snoozed == nil ? atHand?.id : nil,
                               state: taskReading, waits: waits, now: now)
                             .frame(width: width)
                         stage(shown, onItsWay: shown.flatMap { onWay[$0.id] }, waits: shown.flatMap { waits[$0.id] } ?? [],
@@ -281,6 +290,7 @@ struct NeedsBoard: View {
     /// A click on a request's card puts it at hand.
     private func pick(_ need: Int) {
         endedAtHand = nil
+        laterAtHand = nil
         writes = false
         choose(need)
     }
@@ -356,6 +366,12 @@ struct NeedsBoard: View {
         if focusedTask != nil, event.keyCode == 36 || event.keyCode == 76 { return false }
         // A request that ended stands in view: the request at hand, which does not show, takes no key.
         guard shows, let hand else { return false }
+        if !event.modifierFlags.contains(.shift),
+           event.charactersIgnoringModifiers?.lowercased() == "l",
+           store.state?.ui_features?.contains(NeedLater.feature) == true {
+            laterMenuFor = hand
+            return true
+        }
         // **A key while his answer settles ends that moment** (review of 11 November 2026): the next request comes
         // at once, and the key is not one of the request that he answered, whose box still fades.
         if settling.remove(hand) != nil { return true }
@@ -419,6 +435,7 @@ struct NeedsBoard: View {
                                 store.show(.task(task.id))
                             }.opensTask(task.id, store: store).focused($focusedTask, equals: task.id)
                         }
+                        if !lane.later.isEmpty { laterRows(lane, needs: needs, waits: waits, now: now) }
                         if lane.endedCount > 0 { endedRows(lane, needs: needs, now: now) }
                     }
                     .padding(.bottom, FleetSpace.bottom)
@@ -431,6 +448,66 @@ struct NeedsBoard: View {
             }
         }
         .accessibilityElement(children: .contain).accessibilityIdentifier("needs-lane")
+    }
+
+    /// **Open requests set aside for later, behind one row** (`need_later`, API 1.428): shows wake time and orange hand
+    /// when a task waits on the card; clicking a row opens it at hand to answer or bring back.
+    @ViewBuilder private func laterRows(_ lane: BoardNeedLane, needs: BoardNeedRows, waits: [Int: [String]],
+                                        now: Double) -> some View {
+        Button {
+            showsLater.toggle()
+            if !showsLater { laterAtHand = nil }
+        } label: {
+            HStack(spacing: 6) {
+                Text("\(lane.later.count) later").rolls(lane.later.count)
+                Image(systemName: "chevron.right").font(IconMetrics.symbol(9, weight: .semibold))
+                    .rotationEffect(.degrees(showsLater ? 90 : 0))
+                Spacer(minLength: 0)
+            }
+            .font(FormMetrics.text).foregroundStyle(FleetStyle.muted)
+            .padding(.horizontal, EndedRow.inset).frame(minHeight: EndedRow.height).contentShape(Rectangle())
+        }
+        .buttonStyle(FleetRowButtonStyle())
+        .accessibilityValue(showsLater ? String(localized: "Open (a state)", defaultValue: "Open", bundle: Localized.bundle, locale: Localized.digits) : String(l10n: "Closed"))
+        .accessibilityIdentifier("needs-later-more")
+        if showsLater {
+            let pending = AnswerHolds.shared.laterPending
+            ForEach(lane.later, id: \.needLaterKey) { id in
+                VisibleNeed(rows: needs, id: id) { need in
+                    let until = pending[id] ?? need.later_until
+                    let waiting = waits[id] ?? []
+                    Button {
+                        endedAtHand = nil
+                        laterAtHand = id
+                    } label: {
+                        HStack(spacing: 8) {
+                            AgentGlyph(name: need.by, size: GlyphSize.inline).environment(\.glyphDots, false)
+                            Text(need.shownTitle).font(FormMetrics.text).foregroundStyle(FleetStyle.text)
+                                .lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 6)
+                            if !waiting.isEmpty {
+                                Image(systemName: stopsWork).font(IconMetrics.symbol(10, weight: .medium))
+                                    .foregroundStyle(.orange).help(NeedsLane.waitWords(waiting))
+                            }
+                            if let until {
+                                Text(NeedLater.shortTime(until, now: now)).font(FormMetrics.detail)
+                                    .foregroundStyle(FleetStyle.muted).fixedSize()
+                            }
+                        }
+                        .padding(.horizontal, EndedRow.inset).frame(minHeight: EndedRow.height)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(FleetRowButtonStyle())
+                    .background {
+                        if laterAtHand == id {
+                            RoundedRectangle(cornerRadius: FormMetrics.inner).fill(Color.white.opacity(0.06))
+                                .padding(.horizontal, 6).padding(.vertical, 3)
+                        }
+                    }
+                    .accessibilityIdentifier("needs-later-\(id)")
+                }
+            }
+        }
     }
 
     /// **The requests that ended, behind one row** that counts them, by day, as the tasks behind "110 more" on the
@@ -483,6 +560,9 @@ struct NeedsBoard: View {
                              keys: stepKeys, takesCursor: writes,
                              settles: settling.contains(need.id) && (onItsWay != nil || !need.isOpen),
                              took: took.contains(need.id), keySave: keySaves[need.id] ?? KeySaveCard(),
+                             laterMenuOpen: Binding(get: { laterMenuFor == need.id },
+                                                    set: { if !$0 && laterMenuFor == need.id { laterMenuFor = nil } }),
+                             onBroughtBack: { laterAtHand = nil; choose(need.id) },
                              keyLook: { tookKey($0, need: need.id) }, keyDone: { endKey(need.id) }) { typed in
                         writes = typed
                         hold(need.id)
@@ -611,11 +691,12 @@ struct StepKeysBox: NSViewRepresentable {
 /// The key of one row of the lane: its kind and its number. A request's card, a task's card, a day's heading and a
 /// request's row each have a number of their own, and two of them can be the same number.
 private enum LaneKey: Hashable {
-    case card(Int), task(Int), day(Double), ended(Int)
+    case card(Int), task(Int), later(Int), day(Double), ended(Int)
 }
 
 private extension Int {
     var needCardKey: LaneKey { .card(self) }
+    var needLaterKey: LaneKey { .later(self) }
     var needEndedKey: LaneKey { .ended(self) }
 }
 
@@ -726,6 +807,10 @@ private struct NeedStep: View {
     /// **His key save at hand** (`KeySaveCard`, which the page keeps): the place of the answers is the ring, then the check
     /// that draws itself, and the page keeps the request at hand while the save holds it (`NeedsBoard.keySaves`).
     var keySave = KeySaveCard()
+    /// Opens the Later popover when the user presses `L` on Needs you.
+    var laterMenuOpen: Binding<Bool>? = nil
+    /// Called when the user brings a snoozed card back to active immediately.
+    var onBroughtBack: (() -> Void)? = nil
     /// The form's look of that save, for the page.
     var keyLook: ((KeySaveLook?) -> Void)? = nil
     /// The form's end: Done after a step that failed or left words for him; a decline and his words end no save.
@@ -858,6 +943,10 @@ private struct NeedStep: View {
                 PromptIcons(identifier: "need-prompt-\(need.id)", reads: shown) {
                     NeedPrompt.text(need: need, from: need.by.agentLabel)
                 }
+            }
+            if store.state?.ui_features?.contains(NeedLater.feature) == true {
+                NeedLaterButton(store: store, need: need, now: now, place: .page(Destination.needs.page),
+                                trigger: shown ? laterMenuOpen : nil, onBroughtBack: onBroughtBack)
             }
             IconButton(symbol: "rectangle.inset.topright.filled", words: String(l10n: "Open in its own window"),
                        size: 12, side: IconMetrics.small) { NeedWindows.open(store: store, need: need) }
@@ -1221,11 +1310,11 @@ private final class BoardNeedRows {
     private let fallback: [OwnerNeed]
     private var loaded: [Int: OwnerNeed] = [:]
 
-    init(state: HubState?, model: ClientStateDB?, endedLimit: Int) {
+    init(state: HubState?, model: ClientStateDB?, endedLimit: Int, now: Double) {
         fallback = state?.needs ?? []
         if let model, let state, !state.leavesNeedsOut, let seq = state.seq {
             let at = ClientStateDB.Cursor(db: state.db, seq: seq)
-            if let index = try? model.needListIndex(endedLimit: endedLimit, at: at) {
+            if let index = try? model.needListIndex(endedLimit: endedLimit, now: now, at: at) {
                 self.model = model
                 self.cursor = at
                 self.index = index
@@ -1234,7 +1323,7 @@ private final class BoardNeedRows {
         }
         self.model = nil
         cursor = nil
-        index = NeedListIndex(needs: fallback, endedLimit: endedLimit)
+        index = NeedListIndex(needs: fallback, endedLimit: endedLimit, now: now)
         loaded = Dictionary(fallback.map { ($0.id, $0) }) { first, _ in first }
     }
 
@@ -1279,17 +1368,25 @@ private struct BoardNeedLane {
         var ids: [Int]
     }
     let open: [Int]
+    let later: [Int]
     let endedCount: Int
     let days: [Day]
     let loadAfter: Int?
 
-    init(rows: BoardNeedRows, sent: Set<Int>, held: Set<Int>, now: Double) {
+    init(rows: BoardNeedRows, sent: Set<Int>, held: Set<Int>, laterPending: [Int: Double] = [:], now: Double) {
         let index = rows.index
         let heldRows = held.compactMap(rows.row)
         let heldIDs = Set(heldRows.map(\.id))
+        let snoozing = Set(laterPending.keys)
         let waiting = Set(index.open)
-        open = waiting.subtracting(sent).union(heldIDs).sorted(by: >)
-        let leaving = sent.intersection(waiting).subtracting(heldIDs)
+        open = waiting.subtracting(sent).subtracting(snoozing).union(heldIDs).sorted(by: >)
+        let snoozedIDs = Set(index.later).union(snoozing.intersection(waiting)).subtracting(sent).subtracting(heldIDs)
+        later = snoozedIDs.sorted { a, b in
+            let ua = laterPending[a] ?? rows.row(a)?.later_until ?? 0
+            let ub = laterPending[b] ?? rows.row(b)?.later_until ?? 0
+            return (ua, -a) < (ub, -b)
+        }
+        let leaving = sent.intersection(waiting.union(index.later)).subtracting(heldIDs)
         endedCount = index.endedCount + leaving.count - heldRows.filter { !$0.isOpen && $0.replaced_by == nil }.count
         var ends = index.ended.filter { !heldIDs.contains($0.id) }
         ends += leaving.map { NeedListIndex.End(id: $0, at: now) }

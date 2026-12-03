@@ -272,7 +272,7 @@ public sealed class OtherCardsTests
         give["recommended"] = "Give Developer write";
         var reply = Need(14, "Is the deploy done?", "The release waits on it.", "manager", Now - 70);
         reply["options"] = new JsonArray();
-        reply["recommended"] = "Not now";
+        reply["recommended"] = "Skip";
         var own = Need(15, "When do we ship?", "The release is ready.", "manager", Now - 60);
         own["options"] = new JsonArray();
         own["recommended"] = "Ship it today";
@@ -288,7 +288,7 @@ public sealed class OtherCardsTests
         Assert.AreEqual((OptionsKind.QuickReplies, (int?)1, 3), (replies.Kind, replies.Recommended, replies.Labels.Count),
                         "the reply of the same words, and no second row of them");
         var words = Card(s, 15).Options;
-        CollectionAssert.AreEqual(new[] { "Ship it today", "Done", "Not now", "Tell me more" }, words.Labels.ToArray(),
+        CollectionAssert.AreEqual(new[] { "Ship it today", "Done", "Skip", "Tell me more" }, words.Labels.ToArray(),
                                   "the agent's own words over the three replies");
         Assert.AreEqual(0, words.Recommended);
         Assert.AreEqual((OptionClickKind.Reply, "Ship it today"), (words.Click(0, false).Kind, words.Click(0, false).Words),

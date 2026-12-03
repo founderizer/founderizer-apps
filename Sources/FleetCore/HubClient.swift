@@ -854,6 +854,20 @@ public final class HubClient: Sendable {
         return answer
     }
 
+    /// `POST /ui/needs/<id>/later` (owner feature `need_later`, API 1.428): sets an open card aside until `until`, or
+    /// brings it back immediately when `until` is nil.
+    public func setNeedLater(hub: URL, database: String, client: String, requestID: UUID = UUID(),
+                             needID: Int, until: Double?) async throws -> NeedLaterReceipt {
+        guard needID > 0 else { throw HubError.invalidResponse }
+        let value: Any = until ?? NSNull()
+        let answer = try JSONDecoder().decode(NeedLaterReceipt.self, from: await ownerCommand(
+            "ui/needs/\(needID)/later", hub: hub, database: database, client: client, requestID: requestID,
+            fields: ["until": value]))
+        guard answer.ok, answer.need == needID, answer.client == client,
+              answer.request_id.lowercased() == requestID.uuidString.lowercased() else { throw HubError.invalidResponse }
+        return answer
+    }
+
     /// `POST /ui/connect/settings`: turns connected apps on or off in the hub's team.json (UI-API.md, version 1.133). Off
     /// also ends every connection on the hub.
     public func connectSettings(hub: URL, database: String, client: String, requestID: UUID = UUID(),

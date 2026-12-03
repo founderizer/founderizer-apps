@@ -60,6 +60,8 @@ import SwiftUI
         let look: AnswerBadge.Look
         /// The options that he had ticked, which Undo ticks again (`restored`).
         let ticked: Set<Int>
+        /// Non-nil when this hold is a Later snooze (not an answer), holding the wake timestamp.
+        let laterUntil: Double?
         fileprivate let mark: UUID
         fileprivate weak var store: FleetStore?
         fileprivate let go: @MainActor () async -> Void
@@ -76,7 +78,16 @@ import SwiftUI
     /// has ended (`leaving`), so it does not open for a moment between the end of the wait and the outbox (review).
     private var gone: [Int: Held] = [:]
     private var waits: [Int: Task<Void, Never>] = [:]
-    var pendingNeedIDs: Set<Int> { Set(held.keys).union(gone.keys) }
+    var pendingNeedIDs: Set<Int> {
+        Set(held.filter { $0.value.laterUntil == nil }.keys).union(gone.filter { $0.value.laterUntil == nil }.keys)
+    }
+    /// Needs currently held or sending a Later snooze, keyed by need ID to wake timestamp.
+    var laterPending: [Int: Double] {
+        var result: [Int: Double] = [:]
+        for (id, h) in gone where h.laterUntil != nil { result[id] = h.laterUntil }
+        for (id, h) in held where h.laterUntil != nil { result[id] = h.laterUntil }
+        return result
+    }
 
     /// The presses that the end of a hold started and that have not ended: a quit waits for them (`settle`).
     private var going: [UUID: Going] = [:]
@@ -106,7 +117,28 @@ import SwiftUI
         waits[need.id]?.cancel()
         let mark = UUID()
         held[need.id] = Held(hub: store.hub, database: database, place: place, shown: shown,
-                             look: AnswerBadge.Look(shown, need: need, names: names), ticked: ticked, mark: mark,
+                             look: AnswerBadge.Look(shown, need: need, names: names), ticked: ticked, laterUntil: nil,
+                             mark: mark, store: store, go: go)
+        let wait = wait
+        waits[need.id] = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: wait) } catch { return }
+            guard let self, self.held[need.id]?.mark == mark else { return }
+            self.release(need.id)
+        }
+    }
+
+    /// **Hold a Later snooze for 5 seconds with Undo**, matching the answer hold lifecycle: the card leaves the active
+    /// lane immediately into `"N later"` and the badge shows `"Back at HH:MM · Undo"`.
+    func holdLater(_ need: OwnerNeed, until: Double, now: Double, store: FleetStore, place: Place = .card,
+                   go: @escaping @MainActor () async -> Void) {
+        guard let database = store.state?.db else { return }
+        for other in held.keys.sorted() where other != need.id { release(other) }
+        waits[need.id]?.cancel()
+        let mark = UUID()
+        let words = NeedLater.backLabel(until, now: now)
+        let placeholder = PendingRequest(hub: store.hub, database: database, client: "later", needID: need.id, text: words)
+        held[need.id] = Held(hub: store.hub, database: database, place: place, shown: placeholder,
+                             look: AnswerBadge.Look(laterWords: words), ticked: [], laterUntil: until, mark: mark,
                              store: store, go: go)
         let wait = wait
         waits[need.id] = Task { @MainActor [weak self] in

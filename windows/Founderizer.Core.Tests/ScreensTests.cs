@@ -265,7 +265,7 @@ public sealed class ScreensTests
     {
         var quick = Sample(x => x["needs"] = new JsonArray(SampleFleet.Need(3, "Anything else?", "Why", "manager", SampleFleet.Now)));
         Assert.AreEqual(OptionsKind.QuickReplies, Screens.Needs(quick, null, null, Now, Utc).AtHand!.Options.Kind);
-        CollectionAssert.AreEqual(new[] { "Done", "Not now", "Tell me more" },
+        CollectionAssert.AreEqual(new[] { "Done", "Skip", "Tell me more" },
                                   Screens.Needs(quick, null, null, Now, Utc).AtHand!.Options.Labels.ToArray());
         var ticks = Sample(x =>
         {
