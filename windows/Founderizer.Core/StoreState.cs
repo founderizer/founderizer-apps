@@ -359,6 +359,10 @@ public sealed record StoreState
     public string? SeenContext { get; init; }
     /// <summary>One draft for each agent, and one for each open request.</summary>
     public ImmutableDictionary<string, string> Drafts { get; init; } = ImmutableDictionary<string, string>.Empty;
+    /// <summary>**The words of each task's guidance box** (the Mac's guidanceDrafts), in memory only: they stay until the
+    /// outbox has his guidance (OwnerStore's Queue takes them, with the box's quotes), so a guidance that does not go keeps
+    /// its words and its quotes in the box.</summary>
+    public ImmutableDictionary<long, string> GuidanceDrafts { get; init; } = ImmutableDictionary<long, string>.Empty;
     /// <summary>Compact quoted reply chips staged in each composer ("agent:&lt;name&gt;" or "task:&lt;id&gt;"), in memory only.</summary>
     public ImmutableDictionary<string, ValueList<ChatQuote>> Quotes { get; init; } = ImmutableDictionary<string, ValueList<ChatQuote>>.Empty;
     public ValueList<ChatQuote> QuotesFor(string composer) => Quotes.GetValueOrDefault(composer, ValueList<ChatQuote>.Empty);
@@ -594,10 +598,35 @@ public sealed record StoreState
         AnswersWrites(now) && !IsSendingIn(p.Scope) && ActiveScopeCount < Outbox.MaxConcurrentScopes &&
         StorageError is null && p.Refusal is null && p.Hub == Hub && p.Database == Fleet?.Db;
 
-    public bool KeyIsHeldBack => !HasNoHub && Key is KeyState.Locked or KeyState.Failed;
-    public bool ReadCanCome => ReadError is null && !KeyIsHeldBack && AuthProblem is null;
+    /// <summary>**What stands between this PC and a reading of its hub, by the one ladder that every rule of the
+    /// connection reads** (<see cref="KeyIsHeldBack"/>, <see cref="ReadCanCome"/>, <see cref="ReadsTheHub"/>,
+    /// <see cref="KeyWords"/>, <see cref="UnavailableWords"/>, <see cref="OutageNeedsSettings"/>): the key first (only
+    /// with a hub), then the hub's refusal of the key, then the hub's own refusal, then no answer. One value, so the line's
+    /// words and its action can never come from two different causes.</summary>
+    public ConnectionProblem Problem =>
+        !HasNoHub && Key == KeyState.Locked ? ConnectionProblem.KeyLocked
+        : !HasNoHub && Key == KeyState.Failed ? ConnectionProblem.KeyFailed
+        : AuthProblem is not null ? ConnectionProblem.KeyRefused
+        : ReadError is not null ? ReadWasRefused ? ConnectionProblem.HubRefused : ConnectionProblem.NoAnswer
+        : ConnectionProblem.None;
+
+    public bool KeyIsHeldBack => Problem is ConnectionProblem.KeyLocked or ConnectionProblem.KeyFailed;
+    public bool ReadCanCome => Problem == ConnectionProblem.None;
     /// <summary>The PC waits for its first reading: the screens show their loading line.</summary>
     public bool ReadsTheHub => Fleet is null && ReadCanCome && !HasNoHub;
+
+    /// <summary>**This PC has no key of its own at its hub yet** (the clean install of build 102, 3 December 2026): a
+    /// device with no key and no reading of that hub, as a new install is after its search found the hub, or after an
+    /// address typed in Settings. Add this PC gives it its first key, so the window opens there
+    /// (<see cref="Screens.FirstPage"/>), and the hub's refusal of a PC that sent no key is that step, not a fault
+    /// (<see cref="RefusedForNoKey"/>, the page's <c>Screens.Line</c>). A PC that had a key keeps the reading that its
+    /// key read: a refusal and Forget the key keep snapshot.json, and only another hub drops it. So a PC that lost its
+    /// key keeps the hub's words, "again" included.</summary>
+    public bool WaitsForItsFirstKey => !HasNoHub && Role == HubRole.Device && Key == KeyState.None && Fleet is null;
+
+    /// <summary>The hub refused this PC because it sent no key: its address is no device of the hub, or the hub wants the
+    /// key of the device at that address.</summary>
+    public bool RefusedForNoKey => AuthProblem is "device_not_enrolled" or "device_key_required";
 
     /// <summary>The hub's clock now: the last body's time and how long ago it came.</summary>
     public double HubNow(DateTimeOffset now)
@@ -608,28 +637,34 @@ public sealed record StoreState
     }
 
     /// <summary>The key's words when it holds the reading back.</summary>
-    public string? KeyWords => HasNoHub ? null : Key switch
+    public string? KeyWords => Problem switch
     {
-        KeyState.Locked => "This PC's key is locked. Unlock it in Settings to read the hub.",
-        KeyState.Failed => "This PC's key did not open. Unlock it in Settings to read the hub.",
+        ConnectionProblem.KeyLocked => "This PC's key is locked. Unlock it in Settings to read the hub.",
+        ConnectionProblem.KeyFailed => "This PC's key did not open. Unlock it in Settings to read the hub.",
         _ => null,
     };
 
-    /// <summary>The connection line over every page, or null: the key first, then the hub's refusal of the key, then
-    /// the hub's own reason, then no answer. A read that runs now is no problem.</summary>
+    /// <summary>The connection line over every page, or null: the words of <see cref="Problem"/>. A read that runs now is
+    /// no problem.</summary>
     public string? UnavailableWords(DateTimeOffset now)
     {
         if (HasNoHub || IsFresh(now) || FirstReadWaits) return null;
-        if (KeyWords is { } key) return key;
-        if (AuthProblem is { } auth) return PcWords(HubException.AuthWords(auth));
-        if (ReadWasRefused && ReadError is not null) return PcWords(ReadError.Message);
-        if (ReadError is not null) return NoAnswer;
-        return null;
+        return Problem switch
+        {
+            ConnectionProblem.KeyLocked or ConnectionProblem.KeyFailed => KeyWords,
+            // A PC with no key of its own yet is not enrolled from its side, whatever the hub keeps for its address (an
+            // older install on it, removed): the step is the same, and "again" would read as a fault of this install.
+            ConnectionProblem.KeyRefused =>
+                PcWords(HubException.AuthWords(WaitsForItsFirstKey && RefusedForNoKey ? "device_not_enrolled" : AuthProblem!)),
+            ConnectionProblem.HubRefused => PcWords(ReadError!.Message),
+            ConnectionProblem.NoAnswer => NoAnswer,
+            _ => null,
+        };
     }
 
     /// <summary>The connection line's one action takes the owner to Settings (the key, or the hub's refusal of it);
     /// otherwise it is "Try again".</summary>
-    public bool OutageNeedsSettings => KeyWords is not null || AuthProblem is not null;
+    public bool OutageNeedsSettings => Problem is ConnectionProblem.KeyLocked or ConnectionProblem.KeyFailed or ConnectionProblem.KeyRefused;
 
     /// <summary>The roles of the agents of this reading.</summary>
     public AgentBook Names => Cached(ref names, fleet => AgentBook.Of(fleet));
@@ -739,11 +774,29 @@ public sealed record StoreState
     private static DateTimeOffset Max(DateTimeOffset? a, DateTimeOffset b) => a is { } x && x > b ? x : b;
 }
 
-/// <summary>Where the search for a hub on this PC's Tailscale stands (the Mac's FleetOnTailscale.findHub).</summary>
 /// <summary>Why a write cannot go now: it waits, and goes when the store can write, or it does not go, with the owner's
 /// words.</summary>
 public readonly record struct WriteHold(bool Waits, string? Words);
 
+/// <summary>What stands between this PC and a reading of its hub (<see cref="StoreState.Problem"/>), in the order in which
+/// the connection line names them.</summary>
+public enum ConnectionProblem
+{
+    /// <summary>Nothing: a read can come.</summary>
+    None,
+    /// <summary>This PC's key is locked (a PC with a hub).</summary>
+    KeyLocked,
+    /// <summary>This PC's key did not open (a PC with a hub).</summary>
+    KeyFailed,
+    /// <summary>The hub refused the key (its `auth`).</summary>
+    KeyRefused,
+    /// <summary>The hub refused the read, and said why.</summary>
+    HubRefused,
+    /// <summary>The hub did not answer.</summary>
+    NoAnswer,
+}
+
+/// <summary>Where the search for a hub on this PC's Tailscale stands (the Mac's FleetOnTailscale.findHub).</summary>
 public enum HubSearch
 {
     /// <summary>No search: the PC has a hub address, or it has not looked yet.</summary>

@@ -99,10 +99,11 @@ internal sealed class BuildView
         if (!clock.IsRunning) clock.Start();
     }
 
-    /// <summary>Enter on the build page: the press of the manager's server, while it shows.</summary>
+    /// <summary>Enter on the build page: the press of the manager's server, while it shows (its choice is open, and its
+    /// provider's offer is there: while the offer loads, the press is not drawn).</summary>
     public bool Enter()
     {
-        if (!choiceOpen) return false;
+        if (!choiceOpen || state?.ManagersCloud?.Offer is null) return false;
         host.Store.MakeManagersServerAgain();
         return true;
     }

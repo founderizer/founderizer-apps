@@ -20,8 +20,28 @@ internal sealed class NetworkPage : IStepView
     private readonly Button connect = StepControls.Primary(SetupScreens.Connect, "first-run-network-connect");
     private readonly Button again = StepControls.Link(SetupScreens.OpenTailscaleAgain, "first-run-network-again");
     private readonly TextBlock warning = StepControls.Warning("");
-    private CancellationTokenSource? press;
-    private bool busy;
+    /// <summary>The page's press: none, one that runs with its own token source (which the press disposes at its end), or
+    /// the page was left, which cancels a press that runs and starts none again.</summary>
+    private Press press = Press.Idle.Instance;
+    /// <summary>What the frame showed last (a proofs' sample too): the page draws it again at the end of its press.</summary>
+    private (SetupState State, SetupScreen Screen)? shown;
+
+    private abstract record Press
+    {
+        public sealed record Idle : Press
+        {
+            public static readonly Idle Instance = new();
+        }
+
+        public sealed record Running(CancellationTokenSource Cancel) : Press;
+
+        public sealed record Left : Press
+        {
+            public static readonly Left Instance = new();
+        }
+    }
+
+    private bool Busy => press is Press.Running;
 
     public NetworkPage(StepHost host)
     {
@@ -29,17 +49,19 @@ internal sealed class NetworkPage : IStepView
         column.Controls.Children.Add(connect);
         column.Controls.Children.Add(again);
         column.Controls.Children.Add(warning);
-        connect.Click += (_, _) => Press();
-        again.Click += (_, _) => Press();
+        connect.Click += (_, _) => Connect();
+        again.Click += (_, _) => Connect();
     }
 
     public FrameworkElement View => column;
 
     public void Show(SetupState state, SetupScreen screen)
     {
+        if (press is Press.Left) return;
+        shown = (state, screen);
         column.Show(screen.Title, screen.Waits, screen.Detail, host.ReduceMotion());
-        connect.Visibility = !busy && screen.Controls.Any(c => c.Id == "first-run-network-connect") ? Visibility.Visible : Visibility.Collapsed;
-        again.Visibility = !busy && screen.Controls.Any(c => c.Id == "first-run-network-again") ? Visibility.Visible : Visibility.Collapsed;
+        connect.Visibility = !Busy && screen.Controls.Any(c => c.Id == "first-run-network-connect") ? Visibility.Visible : Visibility.Collapsed;
+        again.Visibility = !Busy && screen.Controls.Any(c => c.Id == "first-run-network-again") ? Visibility.Visible : Visibility.Collapsed;
         warning.Text = screen.Warning ?? "";
         warning.Visibility = screen.Warning is null ? Visibility.Collapsed : Visibility.Visible;
     }
@@ -47,29 +69,42 @@ internal sealed class NetworkPage : IStepView
     public bool Enter()
     {
         if (connect.Visibility != Visibility.Visible) return false;
-        Press();
+        Connect();
         return true;
     }
 
     /// <summary>Connect, or Open Tailscale again: Tailscale's installer when this PC has none, then Tailscale's sign-in.</summary>
-    private async void Press()
+    private async void Connect()
     {
-        if (busy) return;
-        busy = true;
-        press = new CancellationTokenSource();
-        var cancel = press.Token;
+        if (press is not Press.Idle) return;
+        var running = new Press.Running(new CancellationTokenSource());
+        press = running;
+        var cancel = running.Cancel.Token;
         host.Store.PressConnect();
-        string? stop;
-        try { stop = await host.Tailscale.ConnectAsync(cancel); }
-        finally { busy = false; }
-        if (cancel.IsCancellationRequested) return;
+        string? stop = null;
+        var ended = false;
+        // An async void method: a cancel that ends the press (the page went on or was left) ends it here, never the app.
+        try
+        {
+            stop = await host.Tailscale.ConnectAsync(cancel);
+            ended = true;
+        }
+        catch (System.OperationCanceledException) { }
+        finally
+        {
+            // only this press ends here: Left keeps its own end
+            if (ReferenceEquals(press, running)) press = Press.Idle.Instance;
+            running.Cancel.Dispose();
+        }
+        if (!ended || cancel.IsCancellationRequested || press is Press.Left) return;
         if (stop is not null) host.Store.NetworkStopped(stop);
-        else Show(host.Store.State, SetupScreens.Of(host.Store.State, host.Store.Runs, host.Store.ShowsBuild));
+        else if (shown is { } last) Show(last.State, last.Screen);
     }
 
     public void Left()
     {
-        press?.Cancel();
+        if (press is Press.Running running) running.Cancel.Cancel();
+        press = Press.Left.Instance;
         host.Tailscale.Stop();
     }
 }

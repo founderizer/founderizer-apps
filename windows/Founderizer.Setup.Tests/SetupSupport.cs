@@ -110,14 +110,19 @@ internal sealed class StandInCloud(CloudProvider provider, StandInStatus status)
     /// <summary>The ids of the servers that the provider does not have for the token: a deletion of one is a 404.</summary>
     public HashSet<string> NotThere { get; } = [];
     public Func<CloudOrder, Exception?>? Refuses { get; set; }
+    /// <summary>A read of the offers of one use that waits for the task that this gives (a read that the test holds), or
+    /// null for one that answers at once.</summary>
+    public Func<CloudServerUse, Task?>? Offering { get; set; }
     private int next = 100;
 
     public Task CheckTokenAsync(string pasted, CancellationToken cancel = default) { IsHeld = true; return Task.CompletedTask; }
 
-    public Task<IReadOnlyList<CloudOffer>> OffersAsync(CloudServerUse use, IReadOnlySet<string>? except = null, CancellationToken cancel = default) =>
-        Task.FromResult<IReadOnlyList<CloudOffer>>(
-            [new CloudOffer(Provider, use == CloudServerUse.Hub ? "cx23" : "cx33", "nbg1", 2, use == CloudServerUse.Hub ? 4 : 8, 40,
-                            use == CloudServerUse.Hub ? 5.99m : 9.49m, "EUR")]);
+    public async Task<IReadOnlyList<CloudOffer>> OffersAsync(CloudServerUse use, IReadOnlySet<string>? except = null, CancellationToken cancel = default)
+    {
+        if (Offering?.Invoke(use) is { } held) await held.WaitAsync(cancel);
+        return [new CloudOffer(Provider, use == CloudServerUse.Hub ? "cx23" : "cx33", "nbg1", 2, use == CloudServerUse.Hub ? 4 : 8, 40,
+                               use == CloudServerUse.Hub ? 5.99m : 9.49m, "EUR")];
+    }
 
     public Task<IReadOnlyList<CloudExisting>> ServersAsync(CancellationToken cancel = default) =>
         Task.FromResult<IReadOnlyList<CloudExisting>>(Existing.ToList());
@@ -159,7 +164,11 @@ internal sealed class StandInCloud(CloudProvider provider, StandInStatus status)
 internal sealed class StandInStatus
 {
     private readonly List<(string Name, string Address)> peers = [];
+    private int reads;
     public bool Connected { get; set; } = true;
+
+    /// <summary>How many times the status was read.</summary>
+    public int Reads { get { lock (peers) return reads; } }
 
     public void Join(string name)
     {
@@ -172,6 +181,7 @@ internal sealed class StandInStatus
     {
         lock (peers)
         {
+            reads++;
             var list = string.Join(",", peers.Select((p, i) =>
                 $"\"node{i}\": {{\"DNSName\": \"{p.Name}.tail1234.ts.net.\", \"HostName\": \"{p.Name}\", \"TailscaleIPs\": [\"{p.Address}\"], \"Online\": true}}"));
             return Connected

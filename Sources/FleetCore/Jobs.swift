@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// **Where one piece of work stands, read from its tasks with the board's own rules** (`HubState.taskColumns`): the
 /// tasks of one thing that he asked for (`Ask`) or of one job (`Job`). The hub keeps only the links between tasks, so
@@ -203,9 +204,38 @@ public struct Job: Identifiable, Sendable {
     /// **For one whose tasks all ended: what came of it, in plain words** (`FleetTask.plain` of the task that has its
     /// last word, the one that moved last), else the first words of that task's own result (`what`), which its agent
     /// wrote for its requester; nil while a task of it is open, and for one with no such words.
-    public var result: String? { Self.words(resultPlain) ?? Self.words(resultDetails) }
+    public var result: String? { kept.result { Self.words(resultPlain) ?? Self.words(resultDetails) } }
     private let resultPlain: String?
     private let resultDetails: String?
+    /// **The words and lines of its card, worked out at their first draw and kept with the job** (Slice 1): a card asks
+    /// for them at each draw and each hover, and a reading makes a job for every task, most of which no card shows.
+    private let kept = Kept()
+    private final class Kept: Sendable {
+        private struct Made: Sendable {
+            var result: String??
+            var lines: [FleetTask]?
+            var counts: (plain: String, failed: String?)??
+        }
+        private let made = Mutex(Made())
+        func result(_ make: () -> String?) -> String? {
+            if let kept = made.withLock({ $0.result }) { return kept }
+            let value = make()
+            made.withLock { $0.result = .some(value) }
+            return value
+        }
+        func lines(_ make: () -> [FleetTask]) -> [FleetTask] {
+            if let kept = made.withLock({ $0.lines }) { return kept }
+            let value = make()
+            made.withLock { $0.lines = value }
+            return value
+        }
+        func counts(_ make: () -> (plain: String, failed: String?)?) -> (plain: String, failed: String?)? {
+            if let kept = made.withLock({ $0.counts }) { return kept }
+            let value = make()
+            made.withLock { $0.counts = .some(value) }
+            return value
+        }
+    }
     public let counts: Counts
     /// **Nothing but a time holds it**: each open task of it is parked and waits on nothing else, no hold and no usage
     /// limit holds one, and it waits for nothing of his. Such a job is behind the row "later" of Waiting
@@ -227,7 +257,7 @@ public struct Job: Identifiable, Sendable {
     /// and it did not fail (a failed one says so in red; `EndedTasks`). Routine work that ended is behind "more".
     public var showsResult: Bool { asked && isOver && failed == nil && !canceled && unchecked == nil }
     /// Its tasks as its card lists them when he opens it: in the order that they began, with none that somebody canceled.
-    public var lines: [FleetTask] { tasks.filter { $0.state != "canceled" }.sorted { $0.id < $1.id } }
+    public var lines: [FleetTask] { kept.lines { tasks.filter { $0.state != "canceled" }.sorted { $0.id < $1.id } } }
     /// The order's last word, as the board's is: its newest task.
     var order: Int { tasks.first?.id ?? 0 }
     /// Its first task, which no later task changes: the last word of the order of a lane that keeps its cards' places.
@@ -320,15 +350,17 @@ public struct Job: Identifiable, Sendable {
     /// no part. A job of one task has no such line: its card says where that task stands already. One of two tasks or
     /// more that its card lists has it, also when a task of it is in no part, because the line opens them.
     public var countWords: (plain: String, failed: String?)? {
-        guard lines.count > 1 else { return nil }
-        var parts: [String] = []
-        if counts.working > 0 { parts.append(String(l10n: "\(counts.working) working")) }
-        if counts.waiting > 0 { parts.append(String(l10n: "\(counts.waiting) waiting")) }
-        // One and several are words of their own, because in Spanish they differ ("1 hecha", "3 hechas").
-        if counts.done > 0 { parts.append(counts.done == 1 ? String(l10n: "1 done") : String(l10n: "\(counts.done) done")) }
-        let failed = counts.failed == 0 ? nil
-            : counts.failed == 1 ? String(l10n: "1 failed") : String(l10n: "\(counts.failed) failed")
-        return (parts.joined(separator: " · "), failed)
+        kept.counts {
+            guard lines.count > 1 else { return nil }
+            var parts: [String] = []
+            if counts.working > 0 { parts.append(String(l10n: "\(counts.working) working")) }
+            if counts.waiting > 0 { parts.append(String(l10n: "\(counts.waiting) waiting")) }
+            // One and several are words of their own, because in Spanish they differ ("1 hecha", "3 hechas").
+            if counts.done > 0 { parts.append(counts.done == 1 ? String(l10n: "1 done") : String(l10n: "\(counts.done) done")) }
+            let failed = counts.failed == 0 ? nil
+                : counts.failed == 1 ? String(l10n: "1 failed") : String(l10n: "\(counts.failed) failed")
+            return (parts.joined(separator: " · "), failed)
+        }
     }
 }
 

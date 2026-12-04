@@ -29,30 +29,57 @@ internal sealed class WindowsNotices
     private readonly Func<StoreState> state;
     private readonly Action<long?> open;
     private readonly Dictionary<string, Notice> shown = new();
-    private bool registered;
+    private readonly IFleetSource source;
     private IDictionary<string, string>? waiting;
+
+    /// <summary>**Where the notices are with Windows**: one closed state, which only <see cref="Register"/> and
+    /// <see cref="Stop"/> move, on the window's thread. New, then Registered or NotRegistered, then Stopped, which
+    /// nothing leaves: the listeners of the store and of Windows are attached from the first two moves and detached at
+    /// Stop, so that nothing of a closed window shows or opens a notification.</summary>
+    private enum Phase
+    {
+        /// <summary>Made: the store's listener is attached, Windows' is not.</summary>
+        New,
+        /// <summary>Windows took the app: both listeners are attached, and notifications show.</summary>
+        Registered,
+        /// <summary>Windows refused the app: no notification shows, and Windows' listener is detached again.</summary>
+        NotRegistered,
+        /// <summary>The window closed: no listener is attached, and nothing shows or opens.</summary>
+        Stopped,
+    }
+
+    private Phase phase = Phase.New;
+
+    /// <summary>Notifications show: Windows took the app, and the window has not closed.</summary>
+    private bool Registered => phase == Phase.Registered;
 
     public WindowsNotices(IFleetSource source, DispatcherQueue ui, Func<StoreState> state, Action<long?> open)
     {
+        this.source = source;
         this.ui = ui;
         this.state = state;
         this.open = open;
-        source.Notified += (_, due) => ui.Enqueue(() => Show(due));
+        source.Notified += Notified;
     }
+
+    private void Notified(object? sender, IReadOnlyList<Notice> due) => ui.Enqueue(() => Show(due));
 
     /// <summary>Registers the app with Windows' notifications as the window opens: a press goes to this app while it runs
     /// (the handler comes before Register, so that Windows starts no second app for it), and a start that a press
     /// made opens its request.</summary>
     public void Register()
     {
+        if (phase != Phase.New) return;
         AppNotificationManager.Default.NotificationInvoked += Invoked;
         try
         {
             AppNotificationManager.Default.Register();
-            registered = true;
+            phase = Phase.Registered;
         }
         catch (Exception e) when (e is COMException or InvalidOperationException or UnauthorizedAccessException)
         {
+            AppNotificationManager.Default.NotificationInvoked -= Invoked;
+            phase = Phase.NotRegistered;
             Readings.Note("notifications: not registered: " + e.Message);
             return;
         }
@@ -90,7 +117,7 @@ internal sealed class WindowsNotices
     /// <paramref name="mark"/>).</summary>
     public void Header(string mark)
     {
-        if (!registered) return;
+        if (!Registered) return;
         // Windows takes the header's name and picture of an app that is not packaged from its identity's key in the
         // user's part of the registry. (Register's own name and picture refuse a file's address: ERROR_INVALID_NAME.)
         try
@@ -105,15 +132,23 @@ internal sealed class WindowsNotices
         }
     }
 
+    /// <summary>The window closed: the listeners go, and Windows forgets the app's registration. A second call does
+    /// nothing.</summary>
     public void Stop()
     {
-        if (!registered) return;
+        if (phase == Phase.Stopped) return;
+        var was = phase;
+        phase = Phase.Stopped;
+        source.Notified -= Notified;
+        waiting = null;
+        if (was != Phase.Registered) return;
+        AppNotificationManager.Default.NotificationInvoked -= Invoked;
         try { AppNotificationManager.Default.Unregister(); } catch (COMException) { }
     }
 
     private void Show(IReadOnlyList<Notice> due)
     {
-        if (!registered) return;
+        if (!Registered) return;
         foreach (var notice in due)
         {
             if (notice.Need is not { } need) continue;
@@ -143,6 +178,7 @@ internal sealed class WindowsNotices
     /// started the app, once the store has a reading.</summary>
     public void Prune(StoreState s)
     {
+        if (phase == Phase.Stopped) return;
         if (waiting is { } press && s.Fleet is not null)
         {
             waiting = null;
@@ -164,12 +200,13 @@ internal sealed class WindowsNotices
         ((notice.Need ?? 0).ToString(CultureInfo.InvariantCulture), notice.Context.Length > 64 ? notice.Context[..64] : notice.Context);
 
     private void Invoked(AppNotificationManager sender, AppNotificationActivatedEventArgs args) =>
-        ui.Enqueue(() => Pressed(args.Arguments));
+        ui.Enqueue(() => { if (phase != Phase.Stopped) Pressed(args.Arguments); });
 
     /// <summary>A press on a notification: Needs you at its request while the reading still lists it, else only the
     /// window to the front. Before the store's first reading (a start that the press made), it waits for that reading.</summary>
     public void Pressed(IDictionary<string, string> arguments)
     {
+        if (phase == Phase.Stopped) return;
         if (state().Fleet is null && arguments.ContainsKey("need"))
         {
             waiting = arguments;

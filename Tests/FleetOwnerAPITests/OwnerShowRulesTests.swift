@@ -997,6 +997,34 @@ struct OwnerShowRulesTests {
         }
     }
 
+    /// **`agent.<name>` of an agent on a key or a model server never opens its Runs on** (the app's source is read).
+    /// Such an agent has no chat: the window moves its chat's place to its Runs on (`FleetView`'s `accountAgent`,
+    /// `FleetStore.chatShowsDetail`), the page that acts by itself when it shows (`agent.<name>.runs_on`, never a
+    /// target). So the place that its own page draws is that Runs on, after its setup and before its "Setting up", as
+    /// the window decides: the last check of `showPlace` refuses `agent.<name>`, and the page that the owner left does
+    /// not open there at a start (`opensAtStart`). That Runs on is no setup, so the agent's other parts still open.
+    @Test func anAgentOnAKeyOpensNoRunsOnThroughItsChatsPlace() throws {
+        let channel = try Self.source("Sources/Founderizer/SetupChannel.swift")
+        let places = try Self.body(of: "private static func destinationPlace(of store: FleetStore, _ destination: Destination) -> AppPlace {",
+                                   in: channel)
+        let own = try #require(places.range(of: "case .agent(let name):"))
+        let setup = try #require(places.range(of: "if store.setupShows(name) { return setup(name) }",
+                                              range: own.upperBound..<places.endIndex))
+        let account = try #require(places.range(of: "if store.chatShowsDetail(name) { return .agentPart(name, .runsOn) }",
+                                                range: setup.upperBound..<places.endIndex))
+        let next = try #require(places.range(of: "case .agentDetail(let name, let tab):", range: own.upperBound..<places.endIndex))
+        let starts = try #require(places.range(of: "return starts ? .agentSettingUp(name) : .agent(name)",
+                                               range: own.upperBound..<places.endIndex))
+        #expect(account.upperBound < starts.lowerBound && starts.upperBound < next.lowerBound)
+        // The window asks the store the same question for the chat's place.
+        let view = try Self.source("Sources/Founderizer/FleetView.swift")
+        #expect(view.contains("guard let name = chatAgent, store.chatShowsDetail(name) else { return nil }"))
+        let target = try Self.body(of: "private static func targetState(_ target: AppPlace, in store: FleetStore) -> ShowTarget {",
+                                   in: channel)
+        #expect(target.contains("let own = destinationPlace(of: store, page)"))
+        #expect(target.contains("let setup = own != .agent(name) && own != .agentPart(name, .runsOn)"))
+    }
+
     /// **The app's own watch of its clicks and keys**, read from its source: one function answers each mouse-down, the
     /// click that is for the page that went is dropped with its drags and its mouse-up, a mouse-down alone tells the
     /// store nothing, and the store hears of a mouse-up or a key of the main window on a later turn of the main queue:

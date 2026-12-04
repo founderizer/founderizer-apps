@@ -23,6 +23,10 @@ import Synchronization
 /// together.
 struct DeviceKey: Sendable {
     private let service = "com.pieras.fleet.mobile"
+    /// Base Keychain account prefix (`"device-key"` in the app, or a test-specific name in unit tests).
+    let baseAccount: String
+    /// Normalized hub URL string when scoped to a specific hub, or nil for the legacy single-hub Keychain item.
+    let hubKey: String?
     private let account: String
     private let pressAccount: String
     #if DEBUG
@@ -46,11 +50,83 @@ struct DeviceKey: Sendable {
     }
     #endif
 
-    /// This phone's own key. A check names an item of its own (review B9i), so that a test run never removes the key
-    /// of a phone that is enrolled.
-    init(account: String = "device-key") {
-        self.account = account
-        pressAccount = account + "-press"
+    /// Canonical key string for a hub URL (lowercased scheme & host, explicit port if present, trailing slash).
+    static func normalizedHubKey(_ url: URL) -> String {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString.lowercased()
+        }
+        let scheme = parts.scheme?.lowercased()
+        let host = parts.percentEncodedHost?.lowercased()
+        parts.scheme = scheme
+        parts.percentEncodedHost = host
+        parts.path = "/"
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url?.absoluteString ?? url.absoluteString.lowercased()
+    }
+
+    /// This phone's own key, optionally scoped to a specific hub. A check names an item of its own (review B9i),
+    /// so that a test run never removes the key of a phone that is enrolled.
+    init(account: String = "device-key", hub: URL? = nil) {
+        self.baseAccount = account
+        if let hub {
+            let normalized = Self.normalizedHubKey(hub)
+            self.hubKey = normalized
+            self.account = "\(account)::\(normalized)"
+        } else {
+            self.hubKey = nil
+            self.account = account
+        }
+        pressAccount = self.account + "-press"
+    }
+
+    /// Returns a holder scoped to `hub`, preserving this holder's base account and (in DEBUG) test hooks.
+    func forHub(_ hub: URL) -> DeviceKey {
+        var holder = DeviceKey(account: baseAccount, hub: hub)
+        #if DEBUG
+        holder.fault = fault
+        holder.presence = presence
+        #endif
+        return holder
+    }
+
+    /// The legacy unscoped holder sharing the same base account (preserving `presence` in DEBUG, without write faults).
+    var legacy: DeviceKey {
+        var holder = DeviceKey(account: baseAccount, hub: nil)
+        #if DEBUG
+        holder.presence = presence
+        #endif
+        return holder
+    }
+
+    /// Outcome of attempting to migrate a legacy single-hub key into a hub-scoped item.
+    enum MigrationOutcome: Equatable {
+        /// No legacy key existed, or the target hub already has its own key.
+        case none
+        /// Copied the legacy key into the per-hub item and removed the legacy item.
+        case migrated
+        /// Legacy item exists without a readable press copy; must migrate on next Face ID unlock for this hub.
+        case pendingUnlock
+    }
+
+    /// Migrates a legacy single-hub Keychain item (if present) into the per-hub item for `hub`.
+    /// Uses clean holders without debug write faults so migration never consumes a test's `KeyFault`.
+    @discardableResult
+    func migrateLegacy(to hub: URL) -> MigrationOutcome {
+        let target = DeviceKey(account: baseAccount, hub: hub)
+        guard !target.has else { return .none }
+        let old = DeviceKey(account: baseAccount, hub: nil)
+        guard old.has else { return .none }
+        if let press = try? old.pressKey() {
+            do {
+                try target.save(press)
+                try? old.remove()
+                return .migrated
+            } catch {
+                return .pendingUnlock
+            }
+        }
+        return .pendingUnlock
     }
 
     /// A key is in the keychain, as far as a question without a prompt can tell. Only "no such item" means no key:

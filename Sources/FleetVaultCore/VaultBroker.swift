@@ -288,22 +288,21 @@ public actor VaultBroker {
         catch VaultWriteRefusal.setup { return refused(.creates) }
         catch let refusal as VaultWriteRefusal { return ["ok": false, "v": 2, "error": refusal.rawValue] }
         catch { return refused((error as? VaultFailure) ?? .dependency) }
-        switch record.state {
-        case .failed, .discarded: return refused(.saveRefused)
-        case .creating, .unknown: return unknown(.saveUnknown)
-        case .created, .registered:
-            guard let login = record.login else { return unknown(.saveUnknown) }
-            if record.state == .created {
-                // The hub learns the reference and gets the fingerprints before the helper gets the answer. The item
-                // exists now, so every failure here stays `unknown`, also a refused key: the same request again
-                // finishes these steps, and the job must not close as failed.
-                do {
-                    let salts = try await hub.created(job: job.id, login: login, as: caller)
-                    let prints = try await writer.fingerprints(requestID: record.request_id, salts: salts)
-                    if !prints.items.isEmpty { try await hub.protect(prints.items, job: job.id, as: caller) }
-                    _ = try await writer.close(requestID: record.request_id, registered: true)
-                } catch VaultFailure.key { return unknown(.key) } catch { return unknown(.saveUnregistered) }
-            }
+        switch record.outcome {
+        case .failed?, .discarded?: return refused(.saveRefused)
+        // A record whose state needs a reference that it does not have is no made login either.
+        case .creating?, .unknown?, nil: return unknown(.saveUnknown)
+        case .registered(let login)?: return ["ok": true, "v": 2, "job": job.id, "login": login]
+        case .created(let login)?:
+            // The hub learns the reference and gets the fingerprints before the helper gets the answer. The item
+            // exists now, so every failure here stays `unknown`, also a refused key: the same request again
+            // finishes these steps, and the job must not close as failed.
+            do {
+                let salts = try await hub.created(job: job.id, login: login, as: caller)
+                let prints = try await writer.fingerprints(requestID: record.request_id, salts: salts)
+                if !prints.items.isEmpty { try await hub.protect(prints.items, job: job.id, as: caller) }
+                _ = try await writer.close(requestID: record.request_id, registered: true)
+            } catch VaultFailure.key { return unknown(.key) } catch { return unknown(.saveUnregistered) }
             return ["ok": true, "v": 2, "job": job.id, "login": login]
         }
     }
@@ -351,17 +350,12 @@ public actor VaultBroker {
             default: return refused(.keychain)
             }
         }
-        guard calls.release(entry) else {
-            child.abandon()
-            calls.end(entry)
-            return refused(.callStopped)
+        // From its release the request can be on its way: only curl's own answer says something else.
+        let result: VaultCurl.Result, canceled: Bool
+        switch await calls.send(entry, plan: plan, keep: VaultAnswer.keep(for: plan.forms), limit: limit) {
+        case .stopped: return refused(.callStopped)
+        case .answered(let answer, let named): (result, canceled) = (answer, named)
         }
-        // From here the request can be on its way: only curl's own answer says something else.
-        let keep = VaultAnswer.keep(for: plan.forms)
-        let result = await withCheckedContinuation { (done: CheckedContinuation<VaultCurl.Result, Never>) in
-            DispatchQueue.global().async { done.resume(returning: child.run(plan, keep: keep, limit: limit)) }
-        }
-        let canceled = calls.end(entry)
         if result.exit == 0, let status = VaultAnswer.status(in: result.note) {
             return VaultAnswer.reply(job: job.id, status: status, kept: result.kept, total: result.total, forms: plan.forms)
         }
@@ -499,7 +493,22 @@ public final class VaultSocket: @unchecked Sendable {
     private let handle: @Sendable (Data, uid_t) async -> Data
     private let cancel: @Sendable (Data, uid_t) -> Data
     private let recover: @Sendable () -> Void
-    private var listener: Int32 = -1
+
+    /// **The socket's life**, changed only with `lock`: made (`idle`), in `start` (`starting`: one start at a time),
+    /// serving (the thread of `serve` owns the listener and the read end of `wake`, and closes both when it returns,
+    /// then signals `ended`), or `stopped`, for good. `stop` writes one byte to `wake`, so a thread that waits for a
+    /// connection never holds a descriptor that another file then gets, and waits for `ended`. A start that fails goes
+    /// back to `idle`.
+    private enum Life {
+        case idle
+        case starting
+        case listening(wake: Int32, ended: DispatchSemaphore)
+        case stopped
+    }
+    /// The socket's path: the configuration's, and another one only for tests.
+    private let path: String
+    private let lock = NSLock()
+    private var life = Life.idle
     /// One job at a time, in the order in which the requests come.
     private let jobs = DispatchQueue(label: "fleet.vault.jobs")
     /// The connections that are open: those that the vault reads, serves or keeps for their turn.
@@ -510,22 +519,50 @@ public final class VaultSocket: @unchecked Sendable {
                   recover: { broker.calls.recover() })
     }
 
-    /// `handle` and `cancel` apart only for tests: a job that takes long, without a Keychain.
+    /// `handle`, `cancel` and `path` apart only for tests: a job that takes long, without a Keychain, and a socket in a
+    /// folder of the test's own.
     init(configuration: VaultConfiguration, handle: @escaping @Sendable (Data, uid_t) async -> Data,
-         cancel: @escaping @Sendable (Data, uid_t) -> Data, recover: @escaping @Sendable () -> Void = {}) {
+         cancel: @escaping @Sendable (Data, uid_t) -> Data, recover: @escaping @Sendable () -> Void = {}, path: String? = nil) {
         config = configuration; self.handle = handle; self.cancel = cancel; self.recover = recover
+        self.path = path ?? configuration.socket
+    }
+
+    /// The thread of `serve` keeps the socket while it serves, so only `stop` ends a socket that serves; this ends one
+    /// that never started.
+    deinit { stop() }
+
+    /// Ends the socket: when this returns, no connection is taken any more and its path is gone. A connection that the
+    /// vault took already gets its answer. Safe to call again, and before `start`.
+    public func stop() {
+        let serving: (wake: Int32, ended: DispatchSemaphore)? = lock.withLock {
+            defer { life = .stopped }
+            if case .listening(let wake, let ended) = life { return (wake, ended) }
+            return nil
+        }
+        guard let serving else { return }
+        var byte: UInt8 = 1
+        _ = Darwin.write(serving.wake, &byte, 1)
+        close(serving.wake)
+        serving.ended.wait()
     }
 
     public func start() throws {
-        let folder = URL(fileURLWithPath: config.socket).deletingLastPathComponent()
+        guard lock.withLock({ () -> Bool in
+            guard case .idle = life else { return false }
+            life = .starting
+            return true
+        }) else { throw VaultFailure.socket }
+        var listening = false
+        defer { if !listening { lock.withLock { if case .starting = life { life = .idle } } } }
+        let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var directory = stat()
         guard lstat(folder.path, &directory) == 0, directory.st_uid == getuid(),
               directory.st_mode & S_IFMT == S_IFDIR, directory.st_mode & 0o077 == 0 else { throw VaultFailure.socket }
         var address = sockaddr_un(); address.sun_family = sa_family_t(AF_UNIX)
-        guard config.socket.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { throw VaultFailure.socket }
+        guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { throw VaultFailure.socket }
         withUnsafeMutableBytes(of: &address.sun_path) { target in
-            config.socket.utf8CString.withUnsafeBytes { target.copyBytes(from: $0) }
+            path.utf8CString.withUnsafeBytes { target.copyBytes(from: $0) }
         }
         address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         func withAddress<T>(_ action: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
@@ -534,32 +571,65 @@ public final class VaultSocket: @unchecked Sendable {
             } }
         }
         var existing = stat()
-        if lstat(config.socket, &existing) == 0 {
+        if lstat(path, &existing) == 0 {
             guard existing.st_mode & S_IFMT == S_IFSOCK, existing.st_uid == getuid() else { throw VaultFailure.socket }
             let probe = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             guard probe >= 0 else { throw VaultFailure.socket }
             let alive = withAddress { Darwin.connect(probe, $0, $1) } == 0
             close(probe)
             guard !alive else { throw VaultFailure.socket }
-            guard unlink(config.socket) == 0 else { throw VaultFailure.socket }
+            guard unlink(path) == 0 else { throw VaultFailure.socket }
         }
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw VaultFailure.socket }
+        // A listener that never blocks: a client that goes away between `poll` and `accept` gives EAGAIN, and `stop`
+        // still reaches the thread.
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0 else {
+            close(fd); throw VaultFailure.socket
+        }
         let previous = umask(0o077)
         let bound = withAddress { Darwin.bind(fd, $0, $1) }; umask(previous)
         guard bound == 0, Darwin.listen(fd, 8) == 0 else { close(fd); throw VaultFailure.socket }
-        listener = fd
+        var ends: [Int32] = [-1, -1]
+        guard pipe(&ends) == 0 else { close(fd); unlink(path); throw VaultFailure.socket }
+        for end in ends { _ = fcntl(end, F_SETFD, FD_CLOEXEC) }
+        _ = fcntl(ends[1], F_SETNOSIGPIPE, 1)
+        let ended = DispatchSemaphore(value: 0)
+        let started: Bool = lock.withLock {
+            guard case .starting = life else { return false }
+            life = .listening(wake: ends[1], ended: ended)
+            return true
+        }
+        guard started else {
+            // `stop` came during this start: the socket that it bound goes again.
+            ends.forEach { close($0) }; close(fd); unlink(path)
+            throw VaultFailure.socket
+        }
+        listening = true
+        let socketPath = path, woken = ends[0]
         DispatchQueue(label: "fleet.vault.socket").async {
+            defer {
+                // No other vault binds the path while this one listens (`start` refuses a socket that answers).
+                unlink(socketPath)
+                close(fd); close(woken)
+                ended.signal()
+            }
             // Before the first request: what an earlier vault process left is ended.
             self.recover()
-            self.serve(fd)
+            self.serve(fd, wake: woken)
         }
     }
 
-    private func serve(_ fd: Int32) {
+    private func serve(_ fd: Int32, wake: Int32) {
         while true {
+            var sources = [pollfd(fd: fd, events: Int16(POLLIN), revents: 0), pollfd(fd: wake, events: Int16(POLLIN), revents: 0)]
+            guard poll(&sources, 2, -1) > 0 else { if errno == EINTR { continue }; return }
+            // `stop`, or a write end that went away: the socket ends.
+            if sources[1].revents != 0 { return }
             let peer = accept(fd, nil, nil)
-            if peer < 0 { if errno == EINTR { continue }; return }
+            if peer < 0 { if errno == EINTR || errno == ECONNABORTED || errno == EAGAIN { continue }; return }
+            // A connection's own reads and writes block, with the timeouts below: it does not take the listener's way.
+            _ = fcntl(peer, F_SETFL, fcntl(peer, F_GETFL) & ~O_NONBLOCK)
             var uid: uid_t = 0, gid: gid_t = 0
             guard getpeereid(peer, &uid, &gid) == 0, uid == config.workerUID, open.wait(timeout: .now()) == .success else { close(peer); continue }
             // Each connection is read apart from the others: a `cancel` does not wait for a slow line or for a job.
@@ -591,8 +661,9 @@ public final class VaultSocket: @unchecked Sendable {
 
     /// One request line and where its reply goes. A `cancel` is served at once, also while a job runs: it must be
     /// able to end that job's request. A `status` reading does not wait either: it only reads, and a helper that gets
-    /// no reading in time cannot say what this broker can do. Every other operation waits for its turn, one job at a
-    /// time as before.
+    /// no reading in time cannot say what this broker can do. Its step in the broker has no await (`ready`, then the
+    /// status), so on the broker's actor it runs whole between two steps of a job and never inside one. Every other
+    /// operation waits for its turn, one job at a time as before.
     func take(_ data: Data, uid: uid_t, reply: @escaping @Sendable (Data) -> Void) {
         let operation = (try? VaultRequest(data: data))?.operation
         if operation == .cancel { return reply(cancel(data, uid)) }

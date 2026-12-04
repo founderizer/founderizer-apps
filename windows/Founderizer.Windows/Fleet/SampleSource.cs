@@ -36,6 +36,7 @@ public sealed partial class SampleSource : IFleetSource
     private readonly ImmutableDictionary<string, ChatPageState> chats;
     private readonly ImmutableDictionary<long, TaskPageState> tasks;
     private ImmutableDictionary<string, string> drafts = ImmutableDictionary<string, string>.Empty;
+    private ImmutableDictionary<long, string> guidanceDrafts = ImmutableDictionary<long, string>.Empty;
     private ImmutableDictionary<string, ValueList<ChatQuote>> quotes = ImmutableDictionary<string, ValueList<ChatQuote>>.Empty;
     private ImmutableDictionary<long, string> answerDrafts = ImmutableDictionary<long, string>.Empty;
     private ImmutableDictionary<long, string> clarifyDrafts = ImmutableDictionary<long, string>.Empty;
@@ -106,10 +107,10 @@ public sealed partial class SampleSource : IFleetSource
         Renew();
     }
 
-    public void SetDraft(string agent, string text)
+    public long SetDraft(string agent, string text)
     {
         lock (gate) drafts = text.Length == 0 ? drafts.Remove(agent) : drafts.SetItem(agent, text);
-        Renew();
+        return Renew();
     }
 
     public void AddQuote(string composer, ChatQuote quote)
@@ -147,7 +148,13 @@ public sealed partial class SampleSource : IFleetSource
         Renew();
     }
 
-    public Task<string?> SendMessageAsync(string agent) => Task.FromResult<string?>(null);
+    /// <summary>The sample sends nothing; its outbox takes the chat's draft as the store's does (OwnerStore's Queue), so the
+    /// box empties after a Send.</summary>
+    public Task<string?> SendMessageAsync(string agent)
+    {
+        SetDraft(agent, "");
+        return Task.FromResult<string?>(null);
+    }
 
     public Task<string?> AnswerAsync(long need) => Task.FromResult<string?>(null);
 
@@ -199,7 +206,18 @@ public sealed partial class SampleSource : IFleetSource
 
     public Task<string?> ControlAsync(long task, TaskControl action) => Task.FromResult<string?>(null);
 
-    public Task<string?> GuideAsync(long task, string text) => Task.FromResult<string?>(null);
+    public long SetGuidanceDraft(long task, string text)
+    {
+        lock (gate) guidanceDrafts = text.Length == 0 ? guidanceDrafts.Remove(task) : guidanceDrafts.SetItem(task, text);
+        return Renew();
+    }
+
+    /// <summary>The sample sends nothing; its outbox takes the box's draft as the store's does, so the box empties.</summary>
+    public Task<string?> GuideAsync(long task, string? text = null)
+    {
+        SetGuidanceDraft(task, "");
+        return Task.FromResult<string?>(null);
+    }
 
     /// <summary>The field of Needs clarification stands, as the store's does; the sample sends nothing.</summary>
     public bool OpenClarify(long need)
@@ -325,6 +343,7 @@ public sealed partial class SampleSource : IFleetSource
         TaskPages = tasks,
         Outputs = outputs,
         Drafts = drafts,
+        GuidanceDrafts = guidanceDrafts,
         Quotes = quotes,
         AnswerDrafts = answerDrafts,
         ClarifyDrafts = clarifyDrafts,
@@ -332,11 +351,13 @@ public sealed partial class SampleSource : IFleetSource
         Presses = presses,
     }, at);
 
-    private void Renew()
+    /// <returns>The version of the state that it made.</returns>
+    private long Renew()
     {
         StoreState next;
         lock (gate) next = state = Read(DateTimeOffset.UtcNow);
         Changed?.Invoke(this, new FleetChange(next, Stopwatch.GetTimestamp()));
+        return next.Version;
     }
 
     private byte[] MobileJson(Action<JsonObject>? change = null)

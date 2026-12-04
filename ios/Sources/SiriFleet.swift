@@ -243,11 +243,16 @@ struct SiriSaid: Equatable, Sendable {
     /// `hub`: nil on a phone with no hub. `client`: Siri's one client for the life of the app (`SiriApp.client`), or a
     /// check's. `seen`: the app's record of the replies that he saw. `names`: the book that the reading's roles go into
     /// (a check gives its own).
-    init(hub: URL?, client: MobileClient, key: @escaping () throws -> String? = { try DeviceKey().pressKey() },
+    init(hub: URL?, client: MobileClient, key: (() throws -> String?)? = nil,
          seen: (any SiriSeen)?, names: AgentNames = .shared) {
         self.hub = hub
         self.client = client
-        self.key = key
+        self.key = key ?? {
+            guard let hub else { return nil }
+            if let perHub = try DeviceKey(hub: hub).pressKey() { return perHub }
+            if MobileStore.legacyKeyMatches(hub) { return try DeviceKey().pressKey() }
+            return nil
+        }
         self.seen = seen
         self.names = names
     }
@@ -455,7 +460,8 @@ struct SiriSaid: Equatable, Sendable {
     static func fleet() -> any SiriFleet {
         guard let store else { return SiriHub(hub: nil, client: client, seen: nil) }
         if store.sample { return SiriHub(hub: store.hub, client: sampleClient, key: { nil }, seen: store) }
-        return SiriHub(hub: store.hasNoHub ? nil : store.hub, client: client, seen: store)
+        return SiriHub(hub: store.hasNoHub ? nil : store.hub, client: client,
+                       key: { try store.activePressKey() }, seen: store)
     }
 
     /// The agents that "Which agent?" knows, from the reading that the app holds (the sample's in the sample).

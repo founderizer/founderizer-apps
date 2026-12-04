@@ -27,6 +27,9 @@ public sealed class StoreSource : IFleetSource, IKeyForms
     private readonly ISecretBox? box;
     private readonly PcTailscale? tailscale;
     private SetupStore? firstRun;
+    /// <summary>The first run's SSH connections to a server (made with <see cref="firstRun"/>, which never disposes it): it
+    /// goes at the store's end, after the first run let go of its runs.</summary>
+    private SshRemote? sshRemote;
 
     private StoreSource(OwnerStore store, ISecretBox? box = null, PcTailscale? tailscale = null)
     {
@@ -82,11 +85,12 @@ public sealed class StoreSource : IFleetSource, IKeyForms
         // One exchange for every provider: the provider's own client never disposes it (ProviderHttp).
         var providers = Providers();
         clouds = provider => CloudServers.For(provider, providers, secrets);
+        sshRemote = new SshRemote(hostKeys, () => secrets.Read(AppSshKey.BoxName));
         firstRun = new SetupStore(new SetupSettings
         {
             Owner = store,
             Box = secrets,
-            Remote = new SshRemote(hostKeys, () => secrets.Read(AppSshKey.BoxName)),
+            Remote = sshRemote,
             HostKeys = hostKeys,
             // The faults of the first run's records go to the app's log (piece U4b-1): a line names no path and no address.
             Records = new SetupRecords(AppFolders.Setup, log: line => Founderizer.Install.InstallFolder.ForUser().Log("setup", line)),
@@ -105,6 +109,9 @@ public sealed class StoreSource : IFleetSource, IKeyForms
     private FileChoices Choices() => choices ??= new FileChoices(System.IO.Path.Combine(AppFolders.Setup, "choices.json"));
 
     private ManagerSetup? managerSetup;
+    /// <summary>The setups that a rename replaced on the same hub and generation: each keeps running what it began (a join
+    /// that a rename met goes on), and goes at the store's end.</summary>
+    private readonly List<ManagerSetup> renamedSetups = new();
 
     /// <summary>**The setup of the manager of a new fleet** (piece U3), while this PC keeps its mark for the hub that it
     /// owns now, of this generation, with that manager in its reading: the first run writes it from the claim on, a
@@ -122,6 +129,14 @@ public sealed class StoreSource : IFleetSource, IKeyForms
 #endif
         if (box is null || ManagerSetupMark.Shown(store.State, Choices()) is not { } mark) return null;
         if (managerSetup is { } kept && kept.Mark.IsOf(mark.Hub, mark.Db) && kept.Mark.Agent == mark.Agent) return kept;
+        if (managerSetup is { } before)
+        {
+            // Another hub or generation: the setup before it belongs to no fleet that shows, and goes (its server's page
+            // closes). Only a new name on the same hub and generation (a rename): the setup before it keeps what it runs, a
+            // join that the rename met included, until the store's end.
+            if (before.Mark.IsOf(mark.Hub, mark.Db)) renamedSetups.Add(before);
+            else Dropping(before.Dispose);
+        }
         return managerSetup = new ManagerSetup(new ManagerSetupSettings
         {
             Calls = Founderizer.Owner.Reads.OwnerReads.Of(store),
@@ -267,7 +282,7 @@ public sealed class StoreSource : IFleetSource, IKeyForms
         if (task is not null) _ = store.RefreshAsync();
     }
 
-    public void SetDraft(string agent, string text) => store.SetDraft(agent, text);
+    public long SetDraft(string agent, string text) => store.SetDraft(agent, text);
 
     public void AddQuote(string composer, ChatQuote quote) => store.AddQuote(composer, quote);
 
@@ -301,7 +316,9 @@ public sealed class StoreSource : IFleetSource, IKeyForms
 
     public Task<string?> ControlAsync(long task, TaskControl action) => store.ControlAsync(task, action);
 
-    public Task<string?> GuideAsync(long task, string text) => store.GuideAsync(task, text);
+    public Task<string?> GuideAsync(long task, string? text = null) => store.GuideAsync(task, text);
+
+    public long SetGuidanceDraft(long task, string text) => store.SetGuidanceDraft(task, text);
 
     public bool OpenClarify(long need) => store.OpenClarify(need);
 
@@ -392,6 +409,7 @@ public sealed class StoreSource : IFleetSource, IKeyForms
         if (Proofs.Variable("FOUNDERIZER_FAULT") == "dispose")
         {
             _ = store.DisposeAsync();
+            DisposeSetups();
             try
             {
                 throw new InvalidOperationException("a fault of the proofs at the store's dispose, https://hub.example.test/");
@@ -406,22 +424,62 @@ public sealed class StoreSource : IFleetSource, IKeyForms
         // of the held answers.
         var ending = store.DisposeAsync();
         DisposeKeyForms();
+        DisposeSetups();
         return ending;
+    }
+
+    /// <summary>**The first run and the manager's setup go at the window's end**, after the store's dispose started, as the
+    /// key card's forms do: the first run (SetupStore) lets go of its runs and its secrets, the manager's setup and each one
+    /// that a rename replaced close their server's page,
+    /// and then the SSH connections end (their dispose cancels each call and waits for it to clear its secrets). A throw of
+    /// one is a dropped line and skips none of the others; the store's own task stays the one that the dispose gives, so
+    /// its fault still comes at once.</summary>
+    private void DisposeSetups()
+    {
+        Dropping(() => firstRun?.Dispose());
+        Dropping(() => managerSetup?.Dispose());
+        foreach (var renamed in renamedSetups) Dropping(renamed.Dispose);
+        renamedSetups.Clear();
+        if (sshRemote is { } remote)
+        {
+            sshRemote = null;
+            _ = EndRemoteAsync(remote);
+        }
+    }
+
+    private static async Task EndRemoteAsync(SshRemote remote)
+    {
+        try
+        {
+            await remote.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            Drop(e);
+        }
     }
 
     /// <summary>**The key card's forms go at the window's end**, after the store's dispose started (the readers of U5d): a
     /// throw of theirs is E1's line of a dropped throw (<see cref="QueueGuard.Dropped"/>, CrashReports.Dropped, with none of
     /// its words), and ends nothing of the store's.</summary>
-    private void DisposeKeyForms()
+    private void DisposeKeyForms() => Dropping(() => keyForms?.Dispose());
+
+    /// <summary>A step of the end whose throw is a dropped line (<see cref="QueueGuard.Dropped"/>), and ends nothing else.</summary>
+    private static void Dropping(Action step)
     {
         try
         {
-            keyForms?.Dispose();
+            step();
         }
         catch (Exception e)
         {
-            try { QueueGuard.Dropped?.Invoke(e); }
-            catch (Exception) { }
+            Drop(e);
         }
+    }
+
+    private static void Drop(Exception e)
+    {
+        try { QueueGuard.Dropped?.Invoke(e); }
+        catch (Exception) { }
     }
 }

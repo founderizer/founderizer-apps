@@ -303,4 +303,31 @@ struct PasswordOnceTests {
                                        keys: server.keys, ssh: server.ssh) == .refused(ServerCheck.notRoot("deploy")))
         #expect(server.authorized.isEmpty, "a server that cannot take the install kept the app's key")
     }
+
+    /// **A user that `ssh` would read as one of its options reaches no `ssh`** (an address typed as
+    /// `-oProxyCommand=<command>@<host>`, where `ssh` runs that command on this Mac): the password goes nowhere and is
+    /// forgotten, no key is made, and the one login with a password puts the destination after `--`.
+    @Test func aUserThatIsAnOptionOfSSHRunsNothingAndForgetsThePassword() async throws {
+        final class Ran: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen: [String] = []
+            func add(_ executable: String) { lock.withLock { seen.append(executable) } }
+            var all: [String] { lock.withLock { seen } }
+        }
+        let keys = try Self.folder("option-user")
+        defer { try? FileManager.default.removeItem(at: keys) }
+        let typed = InstallTarget(host: "203.0.113.5", user: "-oProxyCommand=id")
+        let problem = try #require(typed.problem)
+        for need in [ServerCheck.PasswordNeed.ssh, .sudo] {
+            let ran = Ran(), password = PasswordOnce.Password("correct horse battery")
+            let outcome = await PasswordOnce.run(typed, need: need, password: password, keys: keys, ssh: "/usr/bin/ssh") {
+                executable, _, _, _ in
+                ran.add(executable)
+                return LocalShell.Answer(status: 0, output: "")
+            }
+            #expect(outcome == .refused(problem) && ran.all.isEmpty && password.isEmpty, "\(need)")
+        }
+        #expect(!FileManager.default.fileExists(atPath: AppSSHKey.path(in: keys)))
+        #expect(Array(PasswordOnce.passwordLogin(Self.target).suffix(2)) == ["--", "root@203.0.113.9"])
+    }
 }

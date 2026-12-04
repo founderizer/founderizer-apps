@@ -381,6 +381,23 @@ struct ServerStandingTests {
         guard case .verify(let command) = plan.steps[3].action else { Issue.record("it must end in verify"); return }
         #expect(command == InstallPlan.verifyCommand(.hub))
         #expect(plan.redactions.isEmpty)
+        // **An agent renamed since its install keeps its OS user** (`server.py` `rename`): its checkout and its service
+        // have its new name, in the home of the user that the hub's record names.
+        let target = InstallTarget(host: "100.96.10.20", user: "root")
+        let renamed = InstallPlan.update(target: target, machine: .linuxWorker, agent: "scout", user: "fleet-wren")
+        let programs = renamed.steps.prefix(3).compactMap { step -> String? in
+            if case .run(let program) = step.action { return program }
+            return nil
+        }
+        #expect(programs.count == 3 && programs.allSatisfy { $0.hasPrefix("runuser -u fleet-wren -- env HOME=/home/fleet-wren ") })
+        #expect(programs[0].contains("cd /home/fleet-wren/fleet-scout ") && programs[1].contains("cd /home/fleet-wren/fleet-scout "))
+        #expect(programs[2].contains("systemctl --user restart fleet-scout.service"))
+        // A user of another shape than the hub's own goes into no command as root: the agent's own name's user does.
+        for odd in ["root", "fleet-wren; reboot", "fleet-", "Fleet-wren"] {
+            let plan = InstallPlan.update(target: target, machine: .linuxWorker, agent: "scout", user: odd)
+            guard case .run(let read) = plan.steps[0].action else { Issue.record("the read must be one command"); return }
+            #expect(read.hasPrefix("runuser -u fleet-scout -- ") && read.contains("cd /home/fleet-scout/fleet-scout "), "\(odd)")
+        }
     }
 
     @Test func theUpdateGoesThroughTheOwnersOwnConnection() {

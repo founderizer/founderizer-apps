@@ -66,7 +66,8 @@ app/windows/vm/cloud/cloud.sh list                 # each lane's machine and its
 - `sync` (and `build` and `test`, which sync first unless `--no-sync`) sends the files of the worktree of the current
   folder (or of the worktree that `sync <worktree>` names) as they are now, committed or not: the tracked and the new
   files that git does not ignore (each new one is named before it goes), under `app/windows`, `app/vectors`,
-  `app/Localization`, `app/Sources` and `app/ios/Sources`. They go to `C:\fz\src` as `app/` has them
+  `app/Localization`, `app/Sources`, `app/ios/Sources` and `app/Tests/FleetOwnerAPITests/Fixtures` (the owner API's
+  catalog, which `Founderizer.Core.Tests` embeds). They go to `C:\fz\src` as `app/` has them
   (`C:\fz\src\windows\Founderizer.Windows`, the paths of the Mac's VM); a removed file goes.
   `C:\fz\src\SOURCE.txt` names the worktree, the commit and the count of changed files, and `build` and `test` print it
   first; `build` also prints `dotnet --version`, and `test` ends a test that hangs for 30 minutes

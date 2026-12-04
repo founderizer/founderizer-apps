@@ -58,11 +58,14 @@ internal sealed class ManagerSetupPage : Grid
     private readonly TextBlock warning = StepControls.Warning("");
     private readonly Button back;
     private readonly UISettings settings = new();
-    private CancellationTokenSource? run;
-    private DispatcherQueueTimer? holdTimer;
-    private bool held, open;
+    /// <summary>The page's life: closed (made, or left the window), or open with the setup's reads that run while it shows
+    /// and, for its first second, the timer that holds it blank (the Mac's <c>Held</c>).</summary>
+    private Life life = Life.Closed.Instance;
     private string? drawn, markOf, namedAs;
     private PasteField? paste;
+    /// <summary>The control that <see cref="paste"/> was made for: a page that is drawn again with the same field keeps the
+    /// one that holds what he pasted.</summary>
+    private (string Id, string Words)? pasteOf;
     private ManagerNamePage? namePage;
     private Action? onwards;
     private StepsBar? bar;
@@ -129,7 +132,6 @@ internal sealed class ManagerSetupPage : Grid
             e.Handled = true;
         };
         KeyboardAccelerators.Add(escape);
-        settings.AnimationsEnabledChanged += (_, _) => queue.Enqueue(() => { drawn = null; Show(); });
         Loaded += (_, _) => Open();
         Unloaded += (_, _) => Close();
     }
@@ -151,39 +153,72 @@ internal sealed class ManagerSetupPage : Grid
 
     private bool Reduced => !settings.AnimationsEnabled;
 
+    /// <summary>The page's two lives. Only <see cref="Open"/> has the setup's reads and the hold's timer, so a closed page
+    /// holds no token source, no timer and no handler of Windows' settings.</summary>
+    private abstract record Life
+    {
+        public sealed record Closed : Life
+        {
+            public static readonly Closed Instance = new();
+        }
+
+        /// <summary><paramref name="Hold"/>: the timer of the first second, null once it ended (or for a setup that had its
+        /// first read already).</summary>
+        public sealed record Open(OwnedRun Reads, DispatcherQueueTimer? Hold) : Life;
+    }
+
+    /// <summary>The page shows something of the setup: its first second ended, or it had its first read already.</summary>
+    private bool Held => life is Life.Open { Hold: null };
+
     /// <summary>The page shows: its reads run while it shows, and the first second shows nothing.</summary>
     private void Open()
     {
-        if (open) return;
-        open = true;
+        if (life is Life.Open) return;
         // A new visit of the page, as the Mac's view that opens: its command may go again by itself (ManagerSetup.Visit).
         setup.Visit();
         setup.Changed += Changed;
-        run = new CancellationTokenSource();
-        _ = setup.RunAsync(run.Token);
-        held = setup.View.Answered;
-        if (!held)
+        settings.AnimationsEnabledChanged += AnimationsChanged;
+        DispatcherQueueTimer? hold = null;
+        if (!setup.View.Answered)
         {
-            holdTimer = queue.CreateTimer();
-            holdTimer.Interval = TimeSpan.FromSeconds(1);
-            holdTimer.IsRepeating = false;
-            holdTimer.OnTick(() => { held = true; Show(); });
-            holdTimer.Start();
+            hold = queue.CreateTimer();
+            hold.Interval = TimeSpan.FromSeconds(1);
+            hold.IsRepeating = false;
+            hold.OnTick(() =>
+            {
+                // only the hold of this visit: a visit that ended, or a later one, keeps its own
+                if (life is not Life.Open { Hold: { } now } open || !ReferenceEquals(now, hold)) return;
+                now.Stop();
+                life = open with { Hold = null };
+                Show();
+            });
         }
+        // The reads' token source is cancelled at Close and disposed once both that cancel and the reads ended (OwnedRun): reads
+        // that ended by themselves before the close never have it disposed under the close's cancel.
+        life = new Life.Open(OwnedRun.Start(setup.RunAsync), hold);
+        hold?.Start();
         Show();
     }
 
     /// <summary>The page leaves the window: its reads stop. The setup stays, for the next time it shows.</summary>
     public void Close()
     {
-        if (!open) return;
-        open = false;
+        if (life is not Life.Open open) return;
+        life = Life.Closed.Instance;
         setup.Changed -= Changed;
-        run?.Cancel();
-        run = null;
-        holdTimer?.Stop();
+        settings.AnimationsEnabledChanged -= AnimationsChanged;
+        open.Reads.End();
+        open.Hold?.Stop();
         bar?.Rest();
     }
+
+    /// <summary>Windows' animation effects changed: the page is drawn again with them (a paste field with the same control
+    /// keeps what he pasted).</summary>
+    private void AnimationsChanged(UISettings sender, UISettingsAnimationsEnabledChangedEventArgs args) => queue.Enqueue(() =>
+    {
+        drawn = null;
+        Show();
+    });
 
     private void Changed(object? sender, ManagerSetupView view) => queue.Enqueue(() =>
     {
@@ -194,12 +229,12 @@ internal sealed class ManagerSetupPage : Grid
     /// <summary>The setup as its page shows it now.</summary>
     private void Show()
     {
-        if (!open) return;
+        if (life is not Life.Open) return;
         var view = setup.View;
         var screen = ManagerSetupScreens.Of(view);
         progress.Show(screen.Progress);
         room.Padding = new Thickness(0, screen.Progress is null ? 0 : 56, 0, 0);
-        var shows = screen.Drawn && (view.Answered || held);
+        var shows = screen.Drawn && (view.Answered || Held);
         column.Visibility = shows ? Visibility.Visible : Visibility.Collapsed;
         back.Visibility = shows && screen.Back ? Visibility.Visible : Visibility.Collapsed;
         if (screen.Title != namedAs)
@@ -247,7 +282,12 @@ internal sealed class ManagerSetupPage : Grid
     {
         bar?.Rest();
         bar = null;
+        // the field that he pasted into stays, with its words, while the page has the same field (a change of its steps,
+        // of a card's mark, of Windows' animation effects)
+        var kept = paste;
+        var keptOf = pasteOf;
         paste = null;
+        pasteOf = null;
         onwards = null;
         column.Controls.Children.Clear();
         cardButtons.Clear();
@@ -277,8 +317,10 @@ internal sealed class ManagerSetupPage : Grid
                     break;
                 case SetupControlKind.Paste:
                     // A code that cannot go now (another is on its way, a press runs) stays in its field, for Enter.
-                    paste = new PasteField(control.Words, control.Id, t => MachineLogin.CodeOf(t) is not null, code => _ = setup.SendCodeAsync(code),
-                                           ready: () => setup.TakesCode);
+                    paste = kept is not null && keptOf == (control.Id, control.Words) ? kept
+                        : new PasteField(control.Words, control.Id, t => MachineLogin.CodeOf(t) is not null, code => _ = setup.SendCodeAsync(code),
+                                         ready: () => setup.TakesCode);
+                    pasteOf = (control.Id, control.Words);
                     column.Controls.Children.Add(paste.Field);
                     break;
                 case SetupControlKind.Code:
@@ -475,6 +517,13 @@ internal sealed class CodeBox : Grid
         Grid.SetColumn(copy, 1);
         grid.Children.Add(copy);
         Children.Add(grid);
+        // A box that leaves the page (a redraw, the page left the window) ends its two seconds: no tick comes to a box that
+        // is gone, and a box that shows again says Copy.
+        Unloaded += (_, _) =>
+        {
+            back.Stop();
+            Say(SetupViewWords.Copy);
+        };
     }
 
     private void Say(string words)

@@ -85,6 +85,10 @@ final class InstallerModel {
     private static let loginItem = home.appendingPathComponent("Library/LaunchAgents/com.founderizer.installer.plist")
     private static let installed = "/Applications/Founderizer Installer.app"
     private static let restartMark = "/Users/Shared/.founderizer-restart"
+    /// The daemon that the root step arms in a first sitting alone (`setup.sh` `restart_once`), which the mark starts.
+    private static let restartDaemon = "/Library/LaunchDaemons/com.founderizer.restart-once.plist"
+    /// The file in the root step's folder that says that its run is a first sitting's, whose last press restarts this Mac.
+    private static let firstSitting = "first-sitting"
     private static let chatGPT = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
     /// By path: macOS's list of app names can take minutes to learn an app that has just arrived.
     private static let chromeApp = "/Applications/Google Chrome.app"
@@ -269,8 +273,11 @@ final class InstallerModel {
     }
 
     /// Everything that needs root, in one step behind macOS's own dialog. It goes on by itself once it has started,
-    /// so a quit of this app does not stop it, and the app reads how it stands from its folder.
-    private func startRootStep() {
+    /// so a quit of this app does not stop it, and the app reads how it stands from its folder. **Only an order's run
+    /// is a first sitting's**, whose last press restarts this Mac: a later opening (`laterOpening`) takes that word
+    /// away, and the root step then takes away a restart that an earlier run left armed. A run that goes on after a
+    /// power cut or a Try again keeps the word of the run before it.
+    private func startRootStep(laterOpening: Bool = false) {
         guard order != nil || joinedBefore, let script = Bundle.main.path(forResource: "setup", ofType: "sh") else {
             return stop("This installer has no setup step. Download it again.")
         }
@@ -288,6 +295,9 @@ final class InstallerModel {
             if let order {
                 try secret(order.line + "\n", "line")
                 if let key = order.authKey { try secret(key + "\n", "authkey") }
+                try secret("", Self.firstSitting)
+            } else if laterOpening {
+                try? manager.removeItem(at: Self.work.appendingPathComponent(Self.firstSitting))
             }
         } catch { return stop("This Mac could not save the order: \(error.localizedDescription)") }
         // In a moment, so that the page shows behind macOS's dialog: the dialog holds the main thread.
@@ -522,7 +532,9 @@ final class InstallerModel {
                 model.plan = needs.plan
                 if needs.inSitting { return await model.goOn(from: nil) }
                 let wanted = [Self.chromeApp] + (needs.chatgpt == true || model.adding.contains(.chatGPT) ? [Self.chatGPTApp] : [])
-                if wanted.contains(where: { !FileManager.default.fileExists(atPath: $0) }) { return model.startRootStep() }
+                if wanted.contains(where: { !FileManager.default.fileExists(atPath: $0) }) {
+                    return model.startRootStep(laterOpening: true)
+                }
                 let pages = await model.missingPages(needs)
                 guard !Task.isCancelled else { return }
                 model.missing = pages
@@ -576,7 +588,7 @@ final class InstallerModel {
                 model.missing = [.claude]
                 return model.advance()
             }
-            guard FileManager.default.fileExists(atPath: Self.chatGPTApp) else { return model.startRootStep() }
+            guard FileManager.default.fileExists(atPath: Self.chatGPTApp) else { return model.startRootStep(laterOpening: true) }
             model.missing = [.chatGPT, .computerUse]
             model.advance()
         }
@@ -898,7 +910,8 @@ final class InstallerModel {
         working = true
         Task {
             defer { finishing = false }
-            let restart = !fileVault && missing == nil      // a later opening never restarts a Mac that works
+            // A later opening never restarts a Mac that works, and the hub waits for no restart that nothing armed.
+            let restart = !fileVault && missing == nil && FileManager.default.fileExists(atPath: Self.restartDaemon)
             let said = try? await LocalShell.sh("python3 \"$HOME/fleet-server/server.py\" finish" + (restart ? "" : " --no-restart"),
                                                 timeout: 60)
             guard said?.ok == true else { return stop(said?.lines.last ?? "Your hub did not answer. Try again.") }

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 
 namespace Founderizer.Install;
 
@@ -74,23 +75,116 @@ public sealed class InstallFolder(string root)
         }
     }
 
-    /// <summary>This build had its first good start: it is current, and the build before it is previous.</summary>
-    public void SetCurrent(long build)
+    /// <summary>**The folder's three pointers as one state**: "current", "previous" and "next". Each move is a pure step
+    /// from one state to the next (<see cref="Promoted"/>, <see cref="Waiting"/>, <see cref="Failed"/>), and
+    /// <see cref="InstallFolder.Move"/> writes it.</summary>
+    public readonly record struct Pointers(long? Current, long? Previous, long? Next)
     {
-        if (Current is { } was && was != build) WriteText("previous", Number(was) + "\n");
-        WriteText("current", Number(build) + "\n");
-        if (Next == build) Remove("next");
+        /// <summary><paramref name="build"/> had its first good start: it is current, the build that was current before
+        /// it is previous, and "next" goes when it named this build (a newer waiting build stays).</summary>
+        public Pointers Promoted(long build) => new(
+            build,
+            Current is { } was && was != build ? was : Previous,
+            Next == build ? null : Next);
+
+        /// <summary>A checked <paramref name="build"/> waits for its first start.</summary>
+        public Pointers Waiting(long build) => this with { Next = build };
+
+        /// <summary><paramref name="build"/> ended before its first good start: "next" goes when it named this build.</summary>
+        public Pointers Failed(long build) => Next == build ? this with { Next = null } : this;
     }
 
-    public void SetNext(long build) => WriteText("next", Number(build) + "\n");
+    /// <summary>The pointers as the files say now.</summary>
+    public Pointers Read() => new(Current, Previous, Next);
 
-    public void ClearNext() => Remove("next");
+    /// <summary>This build had its first good start: it is current, and the build before it is previous.</summary>
+    public void SetCurrent(long build) => Move(p => p.Promoted(build));
 
-    public void MarkFailed(long build)
+    public void SetNext(long build) => Move(p => p.Waiting(build));
+
+    public void ClearNext() => Move(p => p with { Next = null });
+
+    public void MarkFailed(long build) => Move(p => p.Failed(build), () =>
     {
+        // "failed" first: a "next" that stays after a crash names a failed build, which no start takes.
         var failed = new SortedSet<long>(Failed) { build };
         WriteText("failed", string.Concat(failed.Select(b => Number(b) + "\n")));
-        if (Next == build) Remove("next");
+    });
+
+    /// <summary>**The one writer of the pointers**: under <see cref="PointersGate"/>, so that a read and its write are one
+    /// step against every other writer (the app at its first good start writes "current" while the launcher holds
+    /// <see cref="LauncherGate"/> and waits for it, so the launcher's gate cannot be this one). The gate is held only for
+    /// the files' own writes, never across a wait. Each file is written whole (<see cref="WriteBytes"/>), and they change
+    /// in one order, "previous", "current", "next": a crash between two leaves a state that every reader takes (a
+    /// "previous" that is "current" too, or a "next" that is "current", which no start tries again).</summary>
+    private void Move(Func<Pointers, Pointers> step, Action? first = null)
+    {
+        using var gate = TakePointersGate();
+        try
+        {
+            first?.Invoke();
+            var was = Read();
+            var now = step(was);
+            if (now.Previous != was.Previous) Point("previous", now.Previous);
+            if (now.Current != was.Current) Point("current", now.Current);
+            if (now.Next != was.Next) Point("next", now.Next);
+        }
+        finally
+        {
+            gate.ReleaseMutex();
+        }
+    }
+
+    private void Point(string name, long? build)
+    {
+        if (build is { } b) WriteText(name, Number(b) + "\n");
+        else Remove(name);
+    }
+
+    /// <summary>The gate of the pointers' files, one fixed name for this user's session as <see cref="LauncherGate"/>: a
+    /// name made of the folder's path differed between a process that saw its short (8.3) path and one that saw its long
+    /// one, and both wrote at once.</summary>
+    public const string PointersGate = @"Local\Founderizer.Pointers";
+
+    /// <summary>Holds <see cref="PointersGate"/> (one whose holder died is taken as it is: a writer that died in its step left
+    /// a state that every reader takes, by the order of <see cref="Move"/>); the caller releases and disposes it.</summary>
+    private static Mutex TakePointersGate()
+    {
+        var gate = new Mutex(false, PointersGate);
+        try
+        {
+            gate.WaitOne();
+        }
+        catch (AbandonedMutexException)
+        {
+        }
+        return gate;
+    }
+
+    /// <summary>**The half-written files at the top of the folder go** (a write's ".new" that a crash left, a launcher that a
+    /// newer one moved aside, ".old"), under <see cref="PointersGate"/>: a ".new" file there can be the pointer that another
+    /// process is about to move into place, whose move would fail if it went first.</summary>
+    public void RemoveHalfWritten()
+    {
+        if (!Directory.Exists(Root)) return;
+        using var gate = TakePointersGate();
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(Root, "*.new").Concat(Directory.EnumerateFiles(Root, "*.old")))
+            {
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        finally
+        {
+            gate.ReleaseMutex();
+        }
     }
 
     /// <summary>Puts the launcher of <paramref name="build"/> at the top of the folder when it differs from the one there
@@ -190,7 +284,12 @@ public sealed class InstallFolder(string root)
     {
         try
         {
-            return File.ReadAllText(Path.Combine(Root, name), Encoding.ASCII);
+            // a read shares the file with a write and a delete: a pointer that another process moves into place while it is
+            // read replaces it (a read with FileShare.Read made that move fail)
+            using var stream = new FileStream(Path.Combine(Root, name), FileMode.Open, FileAccess.Read,
+                                              FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.ASCII);
+            return reader.ReadToEnd();
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {

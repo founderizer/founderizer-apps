@@ -7,7 +7,8 @@ import SwiftUI
 /// days before them, and the results of those 7 days that did not succeed with their share — and the tasks done on
 /// each of the last 14 days at the right, one column a day, each agent's part in its own colour (`AgentTint`) and the
 /// agents that left in gray. The counts are tasks, by the Tasks board's rules for a task (`HubState.work`). A day's
-/// column says its counts on hover. On an old reading the numbers are gray, as every reading of the page is.
+/// column says its counts on hover, and so does Failed · 7 days, by its agents (`FleetWork.failedWords`). On an old
+/// reading the numbers are gray, as every reading of the page is.
 struct AgentsStrip: View {
     let work: FleetWork
     /// The team's agents in the table's order: the chart stacks them from the bottom in that order.
@@ -35,7 +36,8 @@ struct AgentsStrip: View {
             }
             GridRow {
                 tile("Done · 7 days", count: work.doneWeek, line: String(l10n: "\(work.doneWeekBefore) the week before")) {}
-                tile("Failed · 7 days", count: work.failedWeek, line: work.failedPercent.map { String(l10n: "\($0)% of results") }) {
+                tile("Failed · 7 days", count: work.failedWeek, line: work.failedPercent.map { String(l10n: "\($0)% of results") },
+                     hover: work.failedWords(order: order)) {
                     if work.failedWeek > 0 {
                         Image(systemName: "exclamationmark.circle.fill").font(IconMetrics.symbol(Self.mark))
                             .foregroundStyle(FleetTask.MarkTint.failed.color)
@@ -55,8 +57,9 @@ struct AgentsStrip: View {
     static let mark: CGFloat = 13
 
     /// One count: its name, its mark and its number, and one line under them where there is one; one element for
-    /// VoiceOver, its marks hidden, as the name says what they say.
-    private func tile(_ name: LocalizedStringKey, count: Int, line: String? = nil,
+    /// VoiceOver, its marks hidden, as the name says what they say. Its hover words, where it has them, are its
+    /// VoiceOver value too.
+    private func tile(_ name: LocalizedStringKey, count: Int, line: String? = nil, hover: String? = nil,
                       @ViewBuilder mark: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name).font(FormMetrics.detail).foregroundStyle(FleetStyle.muted).lineLimit(1)
@@ -73,7 +76,10 @@ struct AgentsStrip: View {
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .card(contrast)
+        .contentShape(Rectangle())
+        .help(hover ?? "")
         .accessibilityElement(children: .combine)
+        .accessibilityValue(hover ?? "")
     }
 
     /// The done tasks of each day as a column, its agents stacked, under the chart's one heading and over three dates:

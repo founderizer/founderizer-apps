@@ -39,4 +39,6 @@ internal static partial class StateSqlite
     [LibraryImport(Library)] internal static partial int sqlite3_step(nint statement);
     [LibraryImport(Library)] internal static partial nint sqlite3_column_text(nint statement, int column);
     [LibraryImport(Library)] internal static partial long sqlite3_column_int64(nint statement, int column);
+    [LibraryImport(Library)] internal static partial int sqlite3_stmt_status(nint statement, int op, int reset);
+    [LibraryImport(Library)] internal static partial int sqlite3_total_changes(nint db);
 }

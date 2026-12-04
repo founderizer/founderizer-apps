@@ -171,6 +171,12 @@ public sealed class Installer
     private readonly TimeSpan verifyPause;
     private readonly bool firstRun;
     private readonly ServerCheck.PolicyPlace? policy;
+    /// <summary>An installer runs once: the fields below carry one run's steps to the next (the sudo password, the claim
+    /// code, the hub's answers), and its end clears the password, so a second run would start from the first one's
+    /// leftovers with no password.</summary>
+    private enum Life { New, Running, Ended }
+    private int life = (int)Life.New;
+    // One run's state, from one step to the next: written only between New and Ended.
     private readonly List<string> hidden = [];
     private bool feedsSudo;
     private Uri? ownedHub;
@@ -232,6 +238,8 @@ public sealed class Installer
     /// called for each step as it starts and as it ends.</summary>
     public async Task<VerifyChecklist> RunAsync(IRemote remote, Action<InstallProgress> report, CancellationToken cancel)
     {
+        if (Interlocked.CompareExchange(ref life, (int)Life.Running, (int)Life.New) != (int)Life.New)
+            throw new InvalidOperationException("An installer runs once: make a new one for the next install.");
         try
         {
             foreach (var step in plan.Steps)
@@ -269,6 +277,7 @@ public sealed class Installer
         finally
         {
             if (sudoPassword is not null) Array.Clear(sudoPassword);
+            Volatile.Write(ref life, (int)Life.Ended);
         }
     }
 

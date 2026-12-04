@@ -73,17 +73,39 @@ public sealed record FleetBuildRow(string? Words, int? Minutes, IReadOnlyList<do
 public static class ServerNamesOfPc
 {
     /// <summary>**A name no device of the network has**, nor this PC, nor a build of this PC that may still stand at its
-    /// provider: the first free <c>worker-N</c>.</summary>
+    /// provider: the first free <c>worker-N</c>. A device's own host name counts as its name too: a server that Tailscale
+    /// calls "worker-1-1" keeps "worker-1" there, and a new "worker-1" would be one more of that name.</summary>
     public static string Free(string statusJson, IEnumerable<string> taken)
     {
-        var names = PcNetwork.Devices(statusJson).Select(d => d.Name).ToHashSet(StringComparer.Ordinal);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var device in PcNetwork.Devices(statusJson))
+        {
+            names.Add(device.Name);
+            if (device.Host.Length > 0) names.Add(device.Host);
+        }
         if (PcNetwork.OwnName(statusJson) is { } own) names.Add(own);
         foreach (var name in taken) names.Add(name.ToLowerInvariant());
         for (var n = 1; n <= names.Count + 1; n++)
             if (!names.Contains($"worker-{n}")) return $"worker-{n}";
         return $"worker-{names.Count + 1}";
     }
+
+    /// <summary>**A new server's name from a reading of this PC's network now** (the Mac's
+    /// <c>FleetOnTailscale.freeName(live:)</c>), with the address of each device of that reading; null with no such reading
+    /// (<see cref="PcNetwork.Live"/>). A Tailscale that does not answer, that is stopped or still starting shows no device,
+    /// and "not known" is never "free": the new server would take the name of a device that is there.</summary>
+    public static (string Name, IReadOnlySet<string> Before)? FreeLive(string? output, IEnumerable<string> taken)
+    {
+        if (output is null || PcNetwork.Live(output) is not { } devices) return null;
+        var json = output[output.IndexOf('{')..];
+        return (Free(json, taken), devices.Select(d => d.Address).ToHashSet(StringComparer.Ordinal));
+    }
 }
+
+/// <summary>**A build had no reading of this PC's network to name its server by** (the Mac's <c>NoNetworkReading</c>): it
+/// stops before the join key and before the provider is asked, with the line of a PC that is not on its private network
+/// (<see cref="Founderizer.Core.PairingCode.NotOnNetworkWords"/>), and the page reads its list again.</summary>
+public sealed class NoNetworkReading() : Exception(Founderizer.Core.PairingCode.NotOnNetworkWords);
 
 /// <summary>**What the first run needs of Tailscale's API with the fleet's key** (<see cref="TailscaleApi"/>, piece L2): one
 /// interface, so that a test gives a stand-in of the tailnet.</summary>
@@ -142,11 +164,14 @@ public sealed class CloudStep(CloudDeps deps)
     public const int ReadsAgain = 30;
     public static readonly TimeSpan ReadAgainAfter = TimeSpan.FromSeconds(60);
 
+    // Everything below changes under the gate only. A run (a read or a build) owns its CancellationTokenSource from Begin
+    // to its own End, which disposes it; Cancel lets it go at once (work = null), and from then on nothing of that run
+    // reaches the view (SetIf): a run that ended its turn writes nothing over the step that Cancel set back.
     private readonly object gate = new();
     private View now = new(Stage.Token, null, null, null, CloudServerUse.Hub, null, [], [], null, false, false, 0, true);
     private CancellationTokenSource? work;
-    private readonly HashSet<string> taken = new(StringComparer.Ordinal);
-    private string? wanted;
+    private readonly HashSet<string> taken = new(StringComparer.Ordinal);     // offers refused as taken in this choice
+    private string? wanted;                                                   // the owner's type in the list, kept across reads
 
     /// <summary>Called after each change, outside the step's lock.</summary>
     public event Action? Changed;
@@ -159,69 +184,98 @@ public sealed class CloudStep(CloudDeps deps)
     /// <summary>This PC holds a token of the provider.</summary>
     public bool Holds(CloudProvider provider) => deps.Cloud(provider).IsHeld;
 
+    /// <summary>A change that the owner's press makes.</summary>
     private void Set(Func<View, View> change)
     {
         lock (gate) now = change(now);
         Changed?.Invoke();
     }
 
-    private CancellationToken? Begin()
+    /// <summary>A change that a run makes: none once the run is not the step's own any more (Cancel, or its own end).</summary>
+    private bool SetIf(CancellationTokenSource run, Func<View, View> change)
     {
         lock (gate)
         {
-            if (work is not null) return null;
-            work = new CancellationTokenSource();
-            return work.Token;
+            if (work != run) return false;
+            now = change(now);
         }
+        Changed?.Invoke();
+        return true;
     }
 
-    private void End(CancellationToken token)
+    /// <summary>A run starts with its first change, both or neither: null while another runs. A new choice
+    /// (<paramref name="newChoice"/>) forgets the offers refused as taken and the owner's type.</summary>
+    private CancellationTokenSource? Begin(Func<View, View>? change, bool newChoice)
     {
+        CancellationTokenSource run;
         lock (gate)
-            if (work is not null && work.Token == token) { work.Dispose(); work = null; }
+        {
+            if (work is not null) return null;
+            run = work = new CancellationTokenSource();
+            if (newChoice) { taken.Clear(); wanted = null; }
+            if (change is not null) now = change(now);
+        }
+        if (change is not null) Changed?.Invoke();
+        return run;
+    }
+
+    /// <summary>The run's end: its turn goes, with its last change when it still has the turn, and its token source is
+    /// disposed. Each run calls it once, in its own finally; a Cancel before it took the turn already.</summary>
+    private void End(CancellationTokenSource run, Func<View, View>? last = null)
+    {
+        var changed = false;
+        lock (gate)
+        {
+            if (work == run)
+            {
+                work = null;
+                if (last is not null) { now = last(now); changed = true; }
+            }
+        }
+        run.Dispose();
+        if (changed) Changed?.Invoke();
     }
 
     /// <summary>A token goes once; once the provider took it, the choice opens. The token is kept in the box by the
     /// provider's own check, and nowhere else.</summary>
     public async Task SendTokenAsync(CloudProvider provider, string token, CloudServerUse use, bool lists = true)
     {
-        if (token.Trim().Length == 0 || Begin() is not { } cancel) return;
-        taken.Clear(); wanted = null;
-        Set(v => v with { Listing = v.Listing + 1, Failure = null, Stopped = null, Provider = provider, Use = use, Lists = lists, AccountFull = false,
-                          Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing });
+        if (token.Trim().Length == 0) return;
+        if (Begin(v => v with { Listing = v.Listing + 1, Failure = null, Stopped = null, Provider = provider, Use = use, Lists = lists, AccountFull = false,
+                                Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing, KeyEnded = false }, newChoice: true) is not { } run) return;
+        var cancel = run.Token;
         try
         {
             try { await deps.Cloud(provider).CheckTokenAsync(token.Trim(), cancel).ConfigureAwait(false); }
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 if (cancel.IsCancellationRequested) return;
-                Set(v => v with { Failure = error.Message, Stopped = Stage.Token, Stage = Stage.Token });
+                SetIf(run, v => v with { Failure = error.Message, Stopped = Stage.Token, Stage = Stage.Token });
                 return;
             }
-            if (cancel.IsCancellationRequested) return;
-            Set(v => v with { TokenTaken = true });
-            await ReadAsync(provider, use, lists, cancel).ConfigureAwait(false);
+            if (cancel.IsCancellationRequested || !SetIf(run, v => v with { TokenTaken = true })) return;
+            await ReadAsync(run, provider, use, lists).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
-        finally { End(cancel); }
+        finally { End(run); }
     }
 
     /// <summary>**Before anything is made: the new server's offer and the account's servers, with its price.**</summary>
     public async Task OpenAsync(CloudProvider provider, CloudServerUse use, bool lists = true)
     {
-        if (Begin() is not { } cancel) return;
-        taken.Clear(); wanted = null;
-        Set(v => v with { Listing = v.Listing + 1, Failure = null, Stopped = null, Provider = provider, Use = use, TokenTaken = true, Lists = lists,
-                          AccountFull = false, Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing });
-        try { await ReadAsync(provider, use, lists, cancel).ConfigureAwait(false); }
+        if (Begin(v => v with { Listing = v.Listing + 1, Failure = null, Stopped = null, Provider = provider, Use = use, TokenTaken = true, Lists = lists,
+                                AccountFull = false, Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing, KeyEnded = false },
+                  newChoice: true) is not { } run) return;
+        try { await ReadAsync(run, provider, use, lists).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
-        finally { End(cancel); }
+        finally { End(run); }
     }
 
     /// <summary>The offer and the account's servers, read together: a list that cannot be read fails the read, as the
     /// offer does, and the read goes again by itself. The token's own refusal asks for a token again.</summary>
-    private async Task ReadAsync(CloudProvider provider, CloudServerUse use, bool lists, CancellationToken cancel)
+    private async Task ReadAsync(CancellationTokenSource run, CloudProvider provider, CloudServerUse use, bool lists)
     {
+        var cancel = run.Token;
         var cloud = deps.Cloud(provider);
         for (var round = 0; round <= ReadsAgain; round++)
         {
@@ -229,14 +283,20 @@ public sealed class CloudStep(CloudDeps deps)
             cancel.ThrowIfCancellationRequested();
             try
             {
-                var offers = await cloud.OffersAsync(use, taken, cancel).ConfigureAwait(false);
+                IReadOnlySet<string> except;
+                lock (gate) except = taken.ToHashSet(StringComparer.Ordinal);
+                var offers = await cloud.OffersAsync(use, except, cancel).ConfigureAwait(false);
                 var existing = lists ? await cloud.ServersAsync(cancel).ConfigureAwait(false) : [];
                 cancel.ThrowIfCancellationRequested();
                 if (offers.Count == 0) throw new CloudException(CloudFailure.NoRoom, provider);
-                var kept = offers.FirstOrDefault(o => o.Kind == wanted);
-                if (kept is null) wanted = null;
-                Set(v => v with { Failure = round > 0 ? null : v.Failure, Stopped = round > 0 ? null : v.Stopped, Offer = kept ?? offers[0],
-                                  Choices = offers, Existing = existing });
+                SetIf(run, v =>
+                {
+                    // Under the gate: the owner's type of now, which a press may have changed while the read ran.
+                    var kept = offers.FirstOrDefault(o => o.Kind == wanted);
+                    if (kept is null) wanted = null;
+                    return v with { Failure = round > 0 ? null : v.Failure, Stopped = round > 0 ? null : v.Stopped, Offer = kept ?? offers[0],
+                                    Choices = offers, Existing = existing };
+                });
                 return;
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -244,21 +304,25 @@ public sealed class CloudStep(CloudDeps deps)
                 cancel.ThrowIfCancellationRequested();
                 if (CloudStop.RefusesToken(error))
                 {
-                    Set(v => v with { Failure = error.Message, Stopped = Stage.Token, TokenTaken = false, Stage = Stage.Token });
+                    SetIf(run, v => v with { Failure = error.Message, Stopped = Stage.Token, TokenTaken = false, Stage = Stage.Token });
                     return;
                 }
-                Set(v => v with { Failure = error.Message, Stopped = Stage.Choosing });
+                if (!SetIf(run, v => v with { Failure = error.Message, Stopped = Stage.Choosing })) return;
             }
         }
-        Set(v => v with { Stage = Stage.Token });
+        SetIf(run, v => v with { Stage = Stage.Token });
     }
 
     /// <summary>The owner's type in the list under a server: the press then makes it or nothing.</summary>
     public void Choose(CloudOffer offer)
     {
-        if (Now is not { Stage: Stage.Choosing } v || !v.Choices.Contains(offer)) return;
-        wanted = offer.Kind;
-        Set(x => x with { Offer = offer });
+        lock (gate)
+        {
+            if (now is not { Stage: Stage.Choosing } v || !v.Choices.Contains(offer)) return;
+            wanted = offer.Kind;
+            now = v with { Offer = offer };
+        }
+        Changed?.Invoke();
     }
 
     /// <summary>A server of the account's list, or null for the new one.</summary>
@@ -267,16 +331,30 @@ public sealed class CloudStep(CloudDeps deps)
     /// <summary>**Why the press made nothing**, over the press of the choice, which stays; null takes the line away.</summary>
     public void Stop(string? why)
     {
-        if (Busy || Now.Stage != Stage.Choosing) return;
-        Set(v => v with { Failure = why, Stopped = why is null ? null : Stage.Choosing });
+        lock (gate)
+        {
+            if (work is not null || now.Stage != Stage.Choosing) return;
+            now = now with { Failure = why, Stopped = why is null ? null : Stage.Choosing };
+        }
+        Changed?.Invoke();
     }
 
     /// <summary>Ends a build or a choice.</summary>
     public void Cancel()
     {
-        lock (gate) { work?.Cancel(); work = null; }
-        taken.Clear(); wanted = null;
-        Set(v => new View(Stage.Token, null, null, null, v.Use, null, [], [], null, false, false, v.Listing + 1, v.Lists));
+        CancellationTokenSource? run;
+        lock (gate)
+        {
+            // The run's turn ends here, with the step set back; the run disposes its own token source at its end.
+            run = work;
+            work = null;
+            taken.Clear();
+            wanted = null;
+            now = new View(Stage.Token, null, null, null, now.Use, null, [], [], null, false, false, now.Listing + 1, now.Lists);
+        }
+        try { run?.Cancel(); }
+        catch (ObjectDisposedException) { }     // the run ended between the gate and here
+        Changed?.Invoke();
     }
 
     /// <summary>**Make the server**: the new one, exactly as the step showed it, and nothing else. <paramref name="made"/>
@@ -286,13 +364,25 @@ public sealed class CloudStep(CloudDeps deps)
     /// at its address on the private network, as root, when it joined. False when nothing was started.</summary>
     public bool MakeNew(string? hub, Action<string, string?>? made, Func<InstallTarget, Task> install)
     {
-        var v = Now;
-        if (v is not { Stage: Stage.Choosing, Chosen: null, Provider: { } provider, Offer: { } offer } || Begin() is not { } cancel) return false;
-        Set(x => x with { Failure = null, Stopped = null, Stage = Stage.Making });
+        if (Now is not { Stage: Stage.Choosing, Chosen: null, Provider: not null, Offer: not null }) return false;
+        View? v = null;
+        var run = Begin(x =>
+        {
+            if (x is not { Stage: Stage.Choosing, Chosen: null, Provider: not null, Offer: not null }) return x;
+            v = x;
+            return x with { Failure = null, Stopped = null, Stage = Stage.Making, KeyEnded = false };
+        }, newChoice: false);
+        if (run is null) return false;
+        if (v is not { Provider: { } provider, Offer: { } offer })
+        {
+            End(run);       // nothing to make: the turn goes back at once
+            return false;
+        }
+        var use = v.Use;
         _ = Task.Run(async () =>
         {
-            try { await BuildAsync(provider, v.Use, offer, hub, made, install, cancel).ConfigureAwait(false); }
-            finally { End(cancel); }
+            try { await BuildAsync(run, provider, use, offer, hub, made, install).ConfigureAwait(false); }
+            finally { End(run); }
         });
         return true;
     }
@@ -301,9 +391,10 @@ public sealed class CloudStep(CloudDeps deps)
     /// app's own SSH key, a join key for that one server from the fleet's Tailscale key, and the provider's firewall with
     /// no way in. The build keeps its own record from the moment the provider is asked, at each of its moments, so a
     /// server that was made and never joined is still known afterwards.</summary>
-    private async Task BuildAsync(CloudProvider provider, CloudServerUse use, CloudOffer offer, string? hub, Action<string, string?>? made,
-                                  Func<InstallTarget, Task> install, CancellationToken cancel)
+    private async Task BuildAsync(CancellationTokenSource run, CloudProvider provider, CloudServerUse use, CloudOffer offer, string? hub,
+                                  Action<string, string?>? made, Func<InstallTarget, Task> install)
     {
+        var cancel = run.Token;
         var started = deps.Now();
         var reached = Stage.Making;
         BuildRecord? kept = null;
@@ -312,8 +403,8 @@ public sealed class CloudStep(CloudDeps deps)
         string failure;
         try
         {
-            var status = await deps.Status(cancel).ConfigureAwait(false) ?? "{}";
-            var name = ServerNamesOfPc.Free(status, BuildRecord.NamesInUse(deps.Builds.All(), deps.Now(), StartAgain.DeviceWindow));
+            // A name only from a reading of this PC's network: with none, the build stops here, before any key or call.
+            var (name, before) = await NewNameAsync(cancel).ConfigureAwait(false);
             var publicKey = deps.AppPublicLine();
             var authKey = await deps.Tailscale.AuthKeyAsync(name, CloudJoin.KeyLife, cancel).ConfigureAwait(false);
             made?.Invoke(name, null);
@@ -323,17 +414,19 @@ public sealed class CloudStep(CloudDeps deps)
             made?.Invoke(name, server.Id);
             kept = kept.Made(server.Id, deps.Now(), server.Type, server.MonthlyPrice, server.Currency);
             Keep();
-            Set(v => v with { Stage = Stage.Joining });
+            SetIf(run, v => v with { Stage = Stage.Joining });
             reached = Stage.Joining;
             var end = await CloudJoin.WaitAsync(name, deps.Now(), deps.Status,
-                                                c => deps.Tailscale.JoinedAsync(name, started, c), deps.Now, deps.Pause, cancel).ConfigureAwait(false);
+                                                c => deps.Tailscale.JoinedAsync(name, started, c), deps.Now, deps.Pause, cancel, before).ConfigureAwait(false);
             cancel.ThrowIfCancellationRequested();
             if (end is CloudJoin.End.Online online)
             {
                 var future = hub is null && use == CloudServerUse.Hub ? StartAgain.HubAddress(online.Address) : null;
                 kept = kept.Joined(deps.Now(), future);
                 Keep();
-                Set(v => v with { Stage = Stage.Token });
+                // The build is done: its turn goes with the step back on Token, together, so no page reads a step that is
+                // on Token and still busy; the install that follows is the caller's own.
+                End(run, v => v with { Stage = Stage.Token });
                 await install(new InstallTarget(online.Address)).ConfigureAwait(false);
                 return;
             }
@@ -345,7 +438,7 @@ public sealed class CloudStep(CloudDeps deps)
                 var words = FleetReach.Keeps(listed, now) ? FleetReach.Hidden(name, use == CloudServerUse.Hub, deps.Policy) : FleetReach.Unseen(name);
                 kept = kept.End(deps.Now(), onNetwork: true);
                 Keep();
-                Set(v => v with { Failure = words, Stopped = reached, Stage = Stage.Token });
+                SetIf(run, v => v with { Failure = words, Stopped = reached, Stage = Stage.Token });
                 return;
             }
             failure = CloudJoin.NotJoined(name, provider);
@@ -373,19 +466,46 @@ public sealed class CloudStep(CloudDeps deps)
         var full = stoppedBy is CloudException { Failure: CloudFailure.Full };
         if (reached == Stage.Making && stoppedBy is { } why && CloudStop.ReadsListAgain(why, kept is not null))
         {
-            if (why is CloudException { Failure: CloudFailure.Taken }) taken.Add(offer.Key);
-            Set(v => v with { Failure = failure, Stopped = reached, AccountFull = full, Listing = v.Listing + 1, Offer = null, Choices = [],
-                              Existing = [], Chosen = null, Stage = Stage.Choosing });
-            try { await ReadAsync(provider, use, Now.Lists, cancel).ConfigureAwait(false); }
+            var lists = true;
+            var still = SetIf(run, v =>
+            {
+                if (why is CloudException { Failure: CloudFailure.Taken }) taken.Add(offer.Key);
+                lists = v.Lists;
+                return v with { Failure = failure, Stopped = reached, AccountFull = full, Listing = v.Listing + 1, Offer = null, Choices = [],
+                                Existing = [], Chosen = null, Stage = Stage.Choosing };
+            });
+            if (!still) return;
+            try { await ReadAsync(run, provider, use, lists).ConfigureAwait(false); }
             catch (OperationCanceledException) { }
             return;
         }
-        Set(v => v with { Failure = failure, Stopped = reached, AccountFull = full, Stage = Stage.Token,
+        SetIf(run, v => v with { Failure = failure, Stopped = reached, AccountFull = full, Stage = Stage.Token,
                           TokenTaken = stoppedBy is not null && CloudStop.RefusesToken(stoppedBy) ? false : v.TokenTaken,
                           KeyEnded = stoppedBy is FleetKeyException { Failure: FleetKeyFailure.FleetKeyEnded } });
     }
 
     private static string AppLaunchOf(CloudDeps deps) => deps.Builds.Launch;
+
+    /// <summary>The reads of this PC's network that name a new server, and the pause between two (the Mac's
+    /// <c>CloudServers.nameReads</c> and <c>nameReadEvery</c>): a Tailscale that is still starting gets that long.</summary>
+    public const int NameReads = 5;
+    public static readonly TimeSpan NameReadEvery = TimeSpan.FromSeconds(2);
+
+    /// <summary>**A new server's name, from a reading of this PC's network** (the Mac's <c>CloudServers.newName</c>;
+    /// <see cref="ServerNamesOfPc.FreeLive"/>), and the address of each device of that reading, which the join's wait never
+    /// takes as the new server. With no reading after <see cref="NameReads"/> reads the build stops
+    /// (<see cref="NoNetworkReading"/>).</summary>
+    private async Task<(string Name, IReadOnlySet<string> Before)> NewNameAsync(CancellationToken cancel)
+    {
+        var taken = BuildRecord.NamesInUse(deps.Builds.All(), deps.Now(), StartAgain.DeviceWindow);
+        for (var read = 1; ; read++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (ServerNamesOfPc.FreeLive(await deps.Status(cancel).ConfigureAwait(false), taken) is { } named) return named;
+            if (read >= NameReads) throw new NoNetworkReading();
+            await deps.Pause(NameReadEvery, cancel).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>What a call that ended with this error left at the provider (the Mac's <c>AtProvider.after</c>). A
     /// provider's own fault answer (a 5xx), no answer, or a success with no id that this app reads, to the call for the

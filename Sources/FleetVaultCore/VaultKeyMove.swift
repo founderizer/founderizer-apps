@@ -25,30 +25,75 @@ public enum VaultKeyMove {
     /// Under this build's service, once the copies are proved.
     static let marker = "moved"
 
+    /// **What this process knows of one move**: none (`nil`), the move done and each lower item gone (`clean`), or the
+    /// move done while a delete of a lower item failed (`leftovers`, with the time of that try): the keys of
+    /// `generation` are used, and a use at least `retry` later deletes again, so a Keychain that keeps refusing a
+    /// delete does not take the folder's lock at each use of a key. A move is named by its Keychain (the file of its
+    /// lock), its generation and its agent: a move of one Keychain says nothing of another one's.
+    enum Moved: Equatable, Sendable { case clean, leftovers(at: UInt64) }
+
+    /// The nanoseconds between two tries of the deletes of `leftovers`.
+    static let retry: UInt64 = 60_000_000_000
+
+    /// The system's monotonic clock, in nanoseconds.
+    static func uptime() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
     private static let lock = NSLock()
-    /// The agents whose move this process has seen done, so that each later use of a key costs nothing more.
-    nonisolated(unsafe) private static var done: Set<String> = []
+    /// The moves that this process has seen done, so that each later use of a key costs nothing more.
+    nonisolated(unsafe) private static var done: [String: Moved] = [:]
+
+    private static func name(agent: String, backend: any VaultKeychainBackend, generation: Int) -> String {
+        "\(backend.lockFile.standardizedFileURL.path)\u{0}\(generation)\u{0}\(agent)"
+    }
 
     /// Moves the keys of `agent` once in this process, or throws: until it is done, no item of `generation` is used.
-    static func ensure(agent: String, backend: any VaultKeychainBackend, generation: Int) throws {
+    /// `now` only for tests.
+    static func ensure(agent: String, backend: any VaultKeychainBackend, generation: Int, now: UInt64 = uptime()) throws {
+        let key = name(agent: agent, backend: backend, generation: generation)
         try lock.withLock {
-            if done.contains("\(generation)/\(agent)") { return }
-            try move(agent: agent, backend: backend, generation: generation)
-            done.insert("\(generation)/\(agent)")
+            switch done[key] {
+            case .clean?: return
+            case .leftovers(let at)?:
+                guard now >= at &+ retry else { return }
+                // The keys are moved: only the deletes go on, under the folder's lock, and only while the marker is
+                // still there. A lock that another process holds now, or a read that fails, leaves them for later.
+                // (`try?` would flatten "no marker" and "no lock" into one nil.)
+                let marked: Moved?
+                do {
+                    marked = try locked(backend.lockFile) { () -> Moved? in
+                        let new = VaultKeychain(agent: agent, generation: generation, backend: backend, guarded: false)
+                        guard try new.raw(marker) != nil else { return nil }
+                        return removeLower(agent: agent, backend: backend, below: generation) ? .clean : .leftovers(at: now)
+                    }
+                } catch {
+                    done[key] = .leftovers(at: now)
+                    return
+                }
+                // No marker any more: the move again, as at a start.
+                done[key] = try marked ?? move(agent: agent, backend: backend, generation: generation, now: now)
+            case nil:
+                done[key] = try move(agent: agent, backend: backend, generation: generation, now: now)
+            }
         }
+    }
+
+    /// The state of one move in this process, for the tests.
+    static func state(agent: String, backend: any VaultKeychainBackend, generation: Int) -> Moved? {
+        lock.withLock { done[name(agent: agent, backend: backend, generation: generation)] }
     }
 
     /// One move, as at a start, under the lock of the vault's folder: each worker process, `store-put` and `store-list`
     /// move under it, so two processes never move at once, and each reads the marker again inside it. A process that
     /// does not get the lock now moves nothing and uses no key this time. Each step goes on where an earlier start
     /// stopped, and none loses a key.
-    static func move(agent: String, backend: any VaultKeychainBackend, generation: Int) throws {
+    /// `clean` or `leftovers`: whether each item of a lower generation is gone now.
+    @discardableResult
+    static func move(agent: String, backend: any VaultKeychainBackend, generation: Int, now: UInt64 = uptime()) throws -> Moved {
         try locked(backend.lockFile) {
             let new = VaultKeychain(agent: agent, generation: generation, backend: backend, guarded: false)
             if try new.raw(marker) != nil {
                 // Done before: what an older build wrote since then under its own name is never read, and it goes.
-                removeLower(agent: agent, backend: backend, below: generation)
-                return
+                return removeLower(agent: agent, backend: backend, below: generation) ? .clean : .leftovers(at: now)
             }
             var source: [String: Data]?
             // The newest lower generation that has its marker, or else generation 1, which has none: a generation with
@@ -65,7 +110,7 @@ public enum VaultKeyMove {
             guard let source else {
                 // A new Mac: nothing to move, and so nothing to delete. The marker alone.
                 try new.rawSave(Data("\(generation)\n".utf8), item: marker)
-                return
+                return .clean
             }
             var added: [String] = []        // the items that this process put there, and the only ones it takes back
             do {
@@ -103,13 +148,13 @@ public enum VaultKeyMove {
                 throw error
             }
             try new.rawSave(Data("\(generation)\n".utf8), item: marker)
-            removeLower(agent: agent, backend: backend, below: generation)
+            return removeLower(agent: agent, backend: backend, below: generation) ? .clean : .leftovers(at: now)
         }
     }
 
     /// Runs `body` while this process holds the lock of `file`, and throws when another process holds it now: a move
     /// does not wait, so a vault whose lock an agent holds only stops moving, which that agent can do in any case.
-    static func locked(_ file: URL, _ body: () throws -> Void) throws {
+    static func locked<T>(_ file: URL, _ body: () throws -> T) throws -> T {
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fd = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw VaultFailure.keychain }
@@ -121,16 +166,22 @@ public enum VaultKeyMove {
         var opened = stat(), named = stat()
         guard fstat(fd, &opened) == 0, lstat(file.path, &named) == 0, opened.st_dev == named.st_dev,
               opened.st_ino == named.st_ino else { throw VaultFailure.keychain }
-        try body()
+        return try body()
     }
 
-    /// Deletes the four items and the marker of each lower generation. A delete that fails is done again at the next
-    /// start: after the marker, nothing of a lower generation is read.
-    static func removeLower(agent: String, backend: any VaultKeychainBackend, below generation: Int) {
+    /// Deletes the four items and the marker of each lower generation, and says whether each delete passed. A delete
+    /// that fails is done again at the next use of a key (`leftovers`) and at the next start: after the marker, nothing
+    /// of a lower generation is read.
+    @discardableResult
+    static func removeLower(agent: String, backend: any VaultKeychainBackend, below generation: Int) -> Bool {
+        var gone = true
         for lower in 1..<max(generation, 1) {
             let old = VaultKeychain(agent: agent, generation: lower, backend: backend, guarded: false)
-            for item in items + [marker] { try? old.rawRemove(item) }
+            for item in items + [marker] {
+                do { try old.rawRemove(item) } catch { gone = false }
+            }
         }
+        return gone
     }
 
     /// At the start of a worker's vault, before its socket takes a request: the move, when the Keychain answers now.
@@ -140,5 +191,5 @@ public enum VaultKeyMove {
     }
 
     /// For the tests: this process forgets the moves that it saw done.
-    static func forget() { lock.withLock { done = [] } }
+    static func forget() { lock.withLock { done = [:] } }
 }

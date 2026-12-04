@@ -18,6 +18,35 @@ struct SettingsPage: View {
     var body: some View {
         Form {
             Section {
+                if store.savedHubs.count >= 2 {
+                    ForEach(store.savedHubs, id: \.self) { address in
+                        let active = store.isActiveHub(address)
+                        Button {
+                            if !active { Task { await store.switchHub(address) } }
+                        } label: {
+                            HStack {
+                                Text(verbatim: address)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                if active {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Brand.accent)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                        .accessibilityIdentifier("saved-hub-\(address)")
+                    }
+                    .onDelete { offsets in
+                        let targets = offsets.compactMap { store.savedHubs.indices.contains($0) ? store.savedHubs[$0] : nil }
+                        Task {
+                            for target in targets { await store.removeHub(target) }
+                        }
+                    }
+                }
                 // It wraps, so the whole address reads at every text size: it was cut to "http://127.0.0…". Its
                 // placeholder and its name are the Mac's example address (review B9i): they were the owner's own hub.
                 TextField(text: $store.addressText,
@@ -46,8 +75,10 @@ struct SettingsPage: View {
             if !store.showsCurrent && !store.hasNoHub {
                 Section {
                     LabeledContent("Last reading") {
+                        // (its age moves as the reads come: `ageClock`)
                         Text(store.lastRead.map { fleetAge($0.timeIntervalSince1970,
-                                                           now: Date().timeIntervalSince1970) } ?? String(l10n: "Never"))
+                                                           now: max(store.ageClock, Date()).timeIntervalSince1970) }
+                             ?? String(l10n: "Never"))
                             .foregroundStyle(Brand.warning)
                     }
                     .wholePoints()
@@ -99,7 +130,7 @@ struct SettingsPage: View {
             }
             NavigationLink("Add this phone", value: ChatsRoute.enroll)
                 .accessibilityIdentifier("open-enroll")
-            if store.deviceKey.has {
+            if store.hasStoredKey {
                 Button("Forget the key", role: .destructive) { forgetError = store.forgetKey() }
                     .accessibilityIdentifier("forget-key")
             }

@@ -17,7 +17,6 @@ struct StatsPage: View {
     /// The words of the page's last read that failed, and when the reads began to fail.
     @State private var failure: String?
     @State private var failedSince: ContinuousClock.Instant?
-    @State private var hoveredAgent: String?
     @Environment(\.glyphTeam) private var team
 
     /// The name of the page's reading in the store (`PageReadings`): the last 90 days, read once for every period, so
@@ -269,7 +268,7 @@ struct StatsPage: View {
                             if clickable {
                                 Image(systemName: "chevron.right")
                                     .font(IconMetrics.symbol(10, weight: .semibold))
-                                    .foregroundStyle(hoveredAgent == group.key ? FleetStyle.muted : FleetStyle.muted.opacity(0.5))
+                                    .foregroundStyle(FleetStyle.muted.opacity(0.6))
                             }
                         }
                         .padding(.leading, 16).padding(.trailing, FormMetrics.rowInset)
@@ -277,12 +276,7 @@ struct StatsPage: View {
                     .frame(maxHeight: .infinity)
                     .font(FormMetrics.text).monospacedDigit()
                     .foregroundStyle(fresh ? FleetStyle.text : FleetStyle.muted)
-                    .background(clickable && hoveredAgent == group.key ? FleetStyle.lifted : Color.clear)
                     .contentShape(Rectangle())
-                    .onHover { inside in
-                        guard clickable, let key = group.key else { return }
-                        hoveredAgent = inside ? key : (hoveredAgent == key ? nil : hoveredAgent)
-                    }
                     .onTapGesture {
                         guard clickable, let key = group.key else { return }
                         store.showAgentTasks(key, period: period)
@@ -414,12 +408,12 @@ struct StatsPage: View {
     private func zone(of series: TokenSeries) -> TimeZone { TimeZone(identifier: series.zone) ?? .current }
 
     /// The first of the 90 days that the page reads, a date in `zone`.
-    static func from(zone: TimeZone) -> String {
+    nonisolated static func from(zone: TimeZone) -> String {
         TokenStats.days(count: 90, at: Date().timeIntervalSince1970, zone: zone).first ?? ""
     }
 
     /// The first of the 24 hours that the page reads, a wall-clock hour in `zone` (`YYYY-MM-DDTHH:00`).
-    static func from24h(zone: TimeZone) -> String {
+    nonisolated static func from24h(zone: TimeZone) -> String {
         TokenStats.hours(count: 24, at: Date().timeIntervalSince1970, zone: zone).first ?? ""
     }
 

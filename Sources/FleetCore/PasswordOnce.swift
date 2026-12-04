@@ -86,6 +86,8 @@ public enum PasswordOnce {
                            run: ShellRunner = Shell.local) async -> Outcome {
         var keeps = false
         defer { if !keeps { password.clear() } }
+        // A target that is not one (a user such as `-oProxyCommand=...`) reaches no `ssh`, and gets no key made for it.
+        if let problem = target.problem { return .refused(problem) }
         let publicLine: String
         do { publicLine = try await AppSSHKey.make(in: keys, run: run) } catch {
             return .refused((error as? LocalizedError)?.errorDescription ?? String(l10n: "This Mac could not make its own SSH key."))
@@ -140,7 +142,7 @@ public enum PasswordOnce {
         ["-o", "BatchMode=no"] + target.hostKeyOptions(strict: false) + ["-o", "ConnectTimeout=20",
          "-o", "ServerAliveInterval=30", "-o", "ControlPath=none", "-o", "PubkeyAuthentication=no",
          "-o", "PreferredAuthentications=keyboard-interactive,password", "-o", "NumberOfPasswordPrompts=1",
-         "-p", String(target.port), target.destination]
+         "-p", String(target.port), "--", target.destination]
     }
 
     /// **The program of that one session, as the user it logged in as.** First how that user becomes root: it is root,

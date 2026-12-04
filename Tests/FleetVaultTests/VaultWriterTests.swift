@@ -85,10 +85,37 @@ private extension VaultWriter {
     }
 }
 
+/// A journal in memory whose saves of these numbers fail (1 is the first save).
+private final class SometimesJournal: VaultJournalStore, @unchecked Sendable {
+    var data: Data?
+    var failing: Set<Int> = []
+    private var saves = 0
+    func load(limit: Int) throws -> Data? { data }
+    func save(_ data: Data) throws {
+        saves += 1
+        if failing.contains(saves) { throw VaultFailure.keychain }
+        self.data = data
+    }
+    var text: String { String(decoding: data ?? Data(), as: UTF8.self) }
+}
+
 /// The rules of the journal through `add` and a journal file. No program of the vault uses either of them now, and
 /// `create` shares each rule of the journal that these checks prove.
 struct VaultWriterTests {
     private let first = "0a0a0a0a-1111-4222-8333-444444444444", second = "0b0b0b0b-1111-4222-8333-444444444444"
+
+    /// The bug: the save after a refused create failed, the journal kept the record `creating`, and the next start read
+    /// it as `unknown`: a submission that stays open for good, and blocks each later `add`. The next step saves it.
+    @Test func aJournalThatFellBehindAfterACreateIsSavedAgainAtTheNextStep() async throws {
+        let items = FakeItems(), store = SometimesJournal()
+        items.answer = .refused
+        store.failing = [2]             // the record before the call (1) is kept; the save after the call (2) fails
+        let writer = try VaultWriter(store: store, clock: { 1_000 }, session: { (items, FakeItems.project) })
+        #expect(try await writer.add(requestID: first, label: "Shop admin", value: value()).state == .failed)
+        #expect(store.text.contains(#""state":"creating""#))
+        #expect(await writer.pending().isEmpty)
+        #expect(store.text.contains(#""state":"failed""#) && !store.text.contains(#""state":"creating""#))
+    }
 
     /// An API key (owner feature secrets): a login with an empty user name, with its service's address or without one.
     @Test func anAPIKeyIsSavedWithOrWithoutAnAddressAndGetsItsFingerprints() async throws {

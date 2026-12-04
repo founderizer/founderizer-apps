@@ -44,54 +44,79 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private long claimNumbers;
     /// <summary>Each write that waits for what came of its request, by request, under <see cref="gate"/>.</summary>
     private readonly Dictionary<Guid, (OutboxScope Scope, TaskCompletionSource<string?> Done)> requestWaiters = new();
-    private CancellationTokenSource? ageWatch;
     private readonly object gate = new();
     private readonly object raising = new();
     private StoreState state = new();
     private StoreState raised = new();
     private StoreView raisedView = null!;
     private readonly RunOnceMore passes = new();
-    private CancellationTokenSource? frontLoop;
-    private CancellationTokenSource? watcher;
-    private (Uri Hub, string Database, int Id)? watched;
+    /// <summary>**The lock of the store's background loops** (<see cref="FrontPhase"/>, <see cref="WatchPhase"/>, the
+    /// held wake, the age watch and the chats' read): each loop starts, ends and hands over its cancel only under it, so
+    /// two threads never start two loops of one kind, and no cancel is lost or ended twice. Never taken under
+    /// <see cref="gate"/>, and a cancel is ended (<see cref="End"/>) after it is let go, since a cancel can run the
+    /// continuation of what waited on it.</summary>
+    private readonly object lifeGate = new();
+    /// <summary>Where the window stands, under <see cref="lifeGate"/> (read without it: one reference).</summary>
+    private volatile FrontPhase front = FrontPhase.Never.Instance;
+    /// <summary>The wait on GET /ui/wait or the stream, under <see cref="lifeGate"/> (read without it: one reference).</summary>
+    private volatile WatchPhase watch = WatchPhase.Idle.Instance;
     private int watches;
-    private bool watchesStream;
+    /// <summary>At most one wake in two seconds, under <see cref="lifeGate"/>.</summary>
     private readonly WakeCap cap = new();
+    /// <summary>The wake that waits for the end of the cap's two seconds, under <see cref="lifeGate"/>.</summary>
     private CancellationTokenSource? heldWake;
-    private Task? chatsReading;
-    private CancellationTokenSource? chatsCancel;
+    /// <summary>The raise at the moment the reading turns old (<see cref="WatchTheAge"/>), under <see cref="lifeGate"/>.</summary>
+    private CancellationTokenSource? ageWatch;
+    /// <summary>The background read of the other chats that changed, with its cancel, under <see cref="lifeGate"/>.</summary>
+    private (Task Reading, CancellationTokenSource Cancel)? chatsRead;
+    /// <summary>The store's own end: every wait of the store that no other cancel ends ends with it
+    /// (<see cref="DisposeAsync"/>).</summary>
+    private readonly CancellationTokenSource lifetime = new();
+    private readonly CancellationToken ending;
+    /// <summary>The newest line of each other chat that the background read read, under <see cref="stateGate"/>.</summary>
     private readonly Dictionary<string, double> chatsReadAt = new();
     private readonly Dictionary<string, double> chatCursor = new();
+    /// <summary>The newest note read of each task page, under <see cref="stateGate"/>.</summary>
     private readonly Dictionary<long, long> taskCursor = new();
     /// <summary>The record of each task as far as this device read it, with the newest event read (the events loop).</summary>
     private readonly Dictionary<long, (ActivityTimeline Timeline, long Cursor)> timelines = new();
     private readonly object eventsGate = new();
     private CancellationTokenSource? eventsCancel;
     private (Uri Hub, string Database, long Task, bool Over)? eventsKey;
-    private readonly object outputsGate = new();
-    private CancellationTokenSource? outputsCancel;
-    private long outputsOperation;
+    /// <summary>**The read of the checked outputs**, under <see cref="gate"/>, in the same step as the state's
+    /// <see cref="StoreState.Outputs"/>: its number, and its cancel while it runs. An answer counts only while its number
+    /// is the newest (<see cref="Outputs"/>).</summary>
+    private OutputsRead outputsRead = new(0, null);
+    /// <summary>The reading was fresh at the last <see cref="AgeChanged"/>, under <see cref="gate"/>.</summary>
     private bool outputsWereFresh;
-    /// <summary>The wait of each press that waits for the store (<see cref="Press"/>): its cancel, and its end.</summary>
+    /// <summary>The wait of each press that waits for the store (<see cref="Press"/>): its cancel, and its end. **Under
+    /// <see cref="gate"/>**, with <see cref="replyWaits"/> and <see cref="answerWaits"/>: a held answer takes the place of
+    /// a card's press and quick reply in one step with its own hold (<see cref="Hold"/>).</summary>
     private readonly Dictionary<long, (CancellationTokenSource Cancel, Task Done)> pressWaits = new();
     /// <summary>How many of his lines with a message's words its card showed when he sent it, by request (the iPhone's
     /// talkLinesAtSend): only a reading with more of them has it (<see cref="ReplayTakenTalk"/>). A start of the app
-    /// forgets it, and then only his Try again sends it.</summary>
+    /// forgets it, and then only his Try again sends it. Under <see cref="gate"/>.</summary>
     private readonly Dictionary<Guid, int> talkSends = new();
-    /// <summary>The message under a card that a read sent again because its card's talk had it: once.</summary>
+    /// <summary>The message under a card that a read sent again because its card's talk had it: once. Under
+    /// <see cref="gate"/>.</summary>
     private Guid? talkReplayed;
-    /// <summary>The words of each quick reply that waits for the store (<see cref="Reply"/>).</summary>
+    /// <summary>The words of each quick reply that waits for the store (<see cref="Reply"/>), under <see cref="gate"/>.</summary>
     private readonly Dictionary<long, string> replyWaits = new();
     /// <summary>The stop of each upload that runs now, by the file's own number (the Mac's and the iPhone's
     /// <c>uploadSends</c>): the X of a file that goes up stops it (<see cref="RemoveFile"/>), and a change of hub or
-    /// database stops them all (<see cref="ForgetGeneration"/>).</summary>
+    /// database stops them all (<see cref="ForgetGeneration"/>). **Under <see cref="gate"/>, in the step that puts the
+    /// file in <see cref="StoreState.Uploading"/>**: an X takes the file out of the box and its stop in one step, so no
+    /// upload starts after it.</summary>
     private readonly Dictionary<Guid, CancellationTokenSource> uploadSends = new();
-    private string? key;
-    /// <summary>The key in hand is the owner's computer key that waits for its hub's answer (a claim whose answer was
-    /// lost): the first read that the hub takes with it makes it the key.</summary>
-    private bool keyWaits;
-    /// <summary>The hub, generation and key that this PC last told what it is (POST /ui/owner/computer).</summary>
-    private (Uri Hub, string Database, string? Key)? saidComputer;
+    /// <summary>How many reads of each message file run now, under <see cref="gate"/>: the file stays in
+    /// <see cref="StoreState.FilesReading"/> until the last of them ends.</summary>
+    private readonly Dictionary<long, int> filesReading = new();
+    /// <summary>**The key in hand and what the store knows of it** (<see cref="OwnerKeyHold"/>): written only under
+    /// <see cref="gate"/>, as one value, so no read sees a key with the flags of another, and a change that waited for the
+    /// secret box lands only on the hold that it read (compare and set).</summary>
+    private volatile OwnerKeyHold keyHold = OwnerKeyHold.Empty;
+    /// <summary>The key that every call carries now, or null.</summary>
+    private string? key => keyHold.Hand.Key;
     private string? etag;
     private string? keptDatabase;
     /// <summary>The blocks of ended heads that the store holds for its hub (owner API 1.270), which each window read of
@@ -100,7 +125,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private double? lastReadUptime;
     private double lastRequestTook;
     private double slowestRequest;
-    private bool disposed;
+    private volatile bool disposed;
 
     public OwnerStore(StoreSettings settings) : this(settings, new HubClient(settings.Client)) { }
 
@@ -109,6 +134,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         this.settings = settings;
         this.client = client;
         clock = settings.Clock;
+        ending = lifetime.Token;
         Directory.CreateDirectory(settings.Folder);
         outbox = new Outbox(Path.Combine(settings.Folder, "outbox.json"));
         Load();
@@ -133,37 +159,71 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// its clock and on each wake; behind, it reads nothing, stops the wait and closes the key.</summary>
     public void SetFront(bool front)
     {
-        if (disposed) return;
-        if (front == State.Front) return;
-        if (front)
+        // **One step decides the move** (FrontPhase): two calls at once start one front loop, and the loop of a window
+        // that went behind is always the one that ends.
+        FrontPhase.InFront? session = null;
+        CancellationTokenSource? ended = null;
+        CancellationToken loop = default;
+        lock (lifeGate)
+        {
+            if (disposed || front == this.front is FrontPhase.InFront) return;
+            if (front)
+            {
+                var cancel = new CancellationTokenSource();
+                loop = cancel.Token;
+                this.front = session = new FrontPhase.InFront(cancel);
+            }
+            else
+            {
+                ended = (this.front as FrontPhase.InFront)?.Loop;
+                this.front = FrontPhase.Behind.Instance;
+            }
+        }
+        if (session is not null)
         {
             var s = State;
             var holds = s.Fleet is not null && s.ReadError is null;
-            Update(x => x with { Front = true, FirstReadWaits = holds || x.FirstReadWaits });
-            if (holds) _ = EndFirstWaitAsync();
-            behind = false;
+            // (a move behind that came meanwhile wins: the state says what the phase is)
+            Update(x => ReferenceEquals(this.front, session) ? x with { Front = true, FirstReadWaits = holds || x.FirstReadWaits } : x);
+            if (holds) _ = EndFirstWaitAsync(session);
             MarkRepliesSeen();
-            var cancel = frontLoop = new CancellationTokenSource();
-            _ = FrontLoopAsync(cancel.Token);
+            _ = FrontLoopAsync(loop);
         }
         else
         {
             // Behind, the window is still open: the store keeps its key and its wait on the hub, and a wake reads the
             // fleet alone, so that a new request notifies (decision D4). It reads no chat, no task and nothing on its
             // clock until the window comes back.
-            behind = true;
-            frontLoop?.Cancel();
-            frontLoop = null;
-            chatsCancel?.Cancel();
+            End(ended);
+            CancelChats();
             StopEvents();
-            Update(x => x with { Front = false });
+            Update(x => this.front is FrontPhase.Behind ? x with { Front = false } : x);
         }
     }
 
-    private async Task EndFirstWaitAsync()
+    /// <summary>The first second of a return to the front ends. **A later return holds its own first second**: the wait
+    /// of an earlier one that ends inside it leaves its mark alone. The store's end ends the wait.</summary>
+    private async Task EndFirstWaitAsync(FrontPhase.InFront session)
     {
-        try { await clock.Delay(TimeSpan.FromSeconds(1), CancellationToken.None); } catch (OperationCanceledException) { }
-        Update(x => x with { FirstReadWaits = false });
+        try { await clock.Delay(TimeSpan.FromSeconds(1), ending); }
+        catch (OperationCanceledException) { return; }
+        Update(x => front is FrontPhase.InFront now && !ReferenceEquals(now, session) ? x : x with { FirstReadWaits = false });
+    }
+
+    /// <summary>The window went behind and did not come back: a wake reads the fleet alone, and no reply is seen.</summary>
+    private bool behind => front is FrontPhase.Behind;
+
+    /// <summary>Ends a cancel: first cancelled, so a token that a task still holds reads as cancelled, then disposed. Never
+    /// under a lock of the store: a cancel can run the continuation of what waited on it.</summary>
+    private static void End(CancellationTokenSource? source)
+    {
+        if (source is null) return;
+        try
+        {
+            source.Cancel();
+        }
+        catch (ObjectDisposedException) { }
+        source.Dispose();
     }
 
     private async Task FrontLoopAsync(CancellationToken cancel)
@@ -215,7 +275,12 @@ public sealed partial class OwnerStore : IAsyncDisposable
             Update(x => x.HasNoHub ? x with { Search = HubSearch.NoNetwork } : x);
             return null;
         }
-        var answers = settings.AnswersHealth ?? ((hub, token) => client.AnswersHealthAsync(hub, token));
+        var asks = settings.AnswersHealth ?? ((hub, token) => client.AnswersHealthAsync(hub, token));
+        // **A hub that "Start again" left alive is passed over** (the Mac's StartAgain.LeftHubs): it serves this PC still,
+        // so the search would take the app back to the fleet that the owner just left. A connect that the owner asks for
+        // takes it out of that list (TakeHub).
+        var left = LeftHubs();
+        Func<Uri, CancellationToken, Task<bool>> answers = (hub, token) => left.Contains(LeftName(hub)) ? Task.FromResult(false) : asks(hub, token);
         var found = await Tailnet.FindAsync(status, answers, cancel);
         if (!State.HasNoHub) return null;
         if (found is null)
@@ -286,9 +351,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
         Update(x =>
         {
             if (!Same(x)) return x;
-            key = loaded ?? waiting;
-            keyWaits = waiting is not null;
-            return x with { Key = key is null ? KeyState.None : KeyState.InHand, KeyDetail = null };
+            var hand = KeyHand.Of(loaded, waiting);
+            keyHold = keyHold with { Hand = hand };
+            return x with { Key = hand is KeyHand.None ? KeyState.None : KeyState.InHand, KeyDetail = null };
         });
         // the scopes that waited in line while the key was locked go now
         SendNextReady();
@@ -407,17 +472,30 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// that draws on changes kept a Pause that the store no longer took.</summary>
     private void WatchTheAge()
     {
-        Interlocked.Exchange(ref ageWatch, null)?.Cancel();
-        if (disposed || State.LastRead is not { } read) return;
-        var due = read + StoreState.CurrentFor - clock.Now;
-        if (due <= TimeSpan.Zero) return;
-        var cancel = new CancellationTokenSource();
-        ageWatch = cancel;
+        var read = State.LastRead;
+        var due = read is { } at ? at + StoreState.CurrentFor - clock.Now : TimeSpan.Zero;
+        CancellationTokenSource? old;
+        CancellationToken token = default;
+        var starts = false;
+        // one watch at a time: the one before ends in the step that puts this one in its place
+        lock (lifeGate)
+        {
+            old = ageWatch;
+            ageWatch = null;
+            if (!disposed && due > TimeSpan.Zero)
+            {
+                var cancel = ageWatch = new CancellationTokenSource();
+                token = cancel.Token;
+                starts = true;
+            }
+        }
+        End(old);
+        if (!starts) return;
         _ = Task.Run(async () =>
         {
             try
             {
-                await clock.Delay(due + TimeSpan.FromMilliseconds(5), cancel.Token);
+                await clock.Delay(due + TimeSpan.FromMilliseconds(5), token);
                 Raise(byClock: true);
                 AgeChanged();
             }
@@ -430,7 +508,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private async Task Holding(Uri requested, Func<Task> request)
     {
         var began = clock.Uptime;
-        var hold = new CancellationTokenSource();
+        using var hold = new CancellationTokenSource();
         var token = hold.Token;
         var limit = Math.Max(1, lastRequestTook * 2);
         _ = Task.Run(async () =>
@@ -543,10 +621,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
         StopWatching();
         CloseStateDB();
         etag = null;
-        chatsCancel?.Cancel();
-        chatsReadAt.Clear();
-        lock (stateGate) chatCursor.Clear();
-        taskCursor.Clear();
+        CancelChats();
+        lock (stateGate)
+        {
+            chatsReadAt.Clear();
+            chatCursor.Clear();
+            taskCursor.Clear();
+        }
         Update(x => x.Ended is null ? x : x with { Ended = null });
         ForgetEndedBlocks();
         StopEvents();
@@ -570,6 +651,10 @@ public sealed partial class OwnerStore : IAsyncDisposable
             // numbers anew
             ClarifyDrafts = ImmutableDictionary<long, string>.Empty,
             ClarifyGiven = ImmutableDictionary<long, int>.Empty,
+            // and the words and quotes of a task's guidance box, whose task number another database gives to another
+            // task (the Mac keys them task:<db>:<id>)
+            GuidanceDrafts = ImmutableDictionary<long, string>.Empty,
+            Quotes = x.Quotes.RemoveRange(x.Quotes.Keys.Where(box => box.StartsWith("task:", StringComparison.Ordinal))),
             TalkTaken = ImmutableDictionary<long, ValueList<NeedMessage>>.Empty,
             // what an Undo gave back belongs to that generation's card too
             Undone = ImmutableDictionary<long, UndoneAnswer>.Empty,
@@ -630,9 +715,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private async Task ReadTaskAsync(long id, Uri requested, string database)
     {
         var epoch = Volatile.Read(ref pageEpoch);
-        var page = await client.TaskAsync(requested, key, database, id, taskCursor.GetValueOrDefault(id));
+        long since;
+        lock (stateGate) since = taskCursor.GetValueOrDefault(id);
+        var page = await client.TaskAsync(requested, key, database, id, since);
         if (epoch != Volatile.Read(ref pageEpoch) || State.Hub != requested || State.Fleet?.Db != database) return;
-        taskCursor[id] = Math.Max(page.Cursor, taskCursor.GetValueOrDefault(id));
+        lock (stateGate) taskCursor[id] = Math.Max(page.Cursor, taskCursor.GetValueOrDefault(id));
         Update(x =>
         {
             var notes = x.TaskPages.TryGetValue(id, out var old) ? old.Notes.ToList() : [];
@@ -662,24 +749,44 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// chat opens already drawn. A failure is quiet: the next pass tries again.</summary>
     private void ReadChangedChats(Uri requested, string database)
     {
-        if (chatsReading is { IsCompleted: false }) return;
         var s = State;
-        bool Newer(MobileAgent a) => a.Last is not null && chatsReadAt.GetValueOrDefault(a.Name, double.NaN) != a.Last.Ts &&
+        Dictionary<string, double> readAt;
+        lock (stateGate) readAt = new Dictionary<string, double>(chatsReadAt);
+        bool Newer(MobileAgent a) => a.Last is not null && readAt.GetValueOrDefault(a.Name, double.NaN) != a.Last.Ts &&
                                      a.Last.Ts > (s.Items(a.Name).LastOrDefault()?.Ts ?? 0);
         var changed = (s.Fleet?.Agents ?? []).Where(a => a.Name != s.OpenChat && (Newer(a) || ChatAgain(a.Name)))
             .Select(a => (a.Name, a.Last?.Ts ?? double.NaN)).ToList();
         if (changed.Count == 0) return;
-        var cancel = chatsCancel = new CancellationTokenSource();
-        chatsReading = Task.Run(async () =>
+        CancellationTokenSource? old;
+        // **One background read at a time**: its start and the end of the one before are one step under the loops'
+        // lock, so two passes at once never read the chats twice, and the cancel of the read before is not lost.
+        lock (lifeGate)
         {
-            foreach (var (name, ts) in changed)
+            if (disposed || chatsRead is { Reading.IsCompleted: false }) return;
+            old = chatsRead?.Cancel;
+            var cancel = new CancellationTokenSource();
+            var token = cancel.Token;
+            chatsRead = (Task.Run(async () =>
             {
-                if (cancel.IsCancellationRequested || State.Hub != requested || State.Fleet?.Db != database) return;
-                try { await ReadChatAsync(name, requested, database); }
-                catch (Exception e) when (e is HubException or IOException) { return; }
-                chatsReadAt[name] = ts;
-            }
-        });
+                foreach (var (name, ts) in changed)
+                {
+                    if (token.IsCancellationRequested || State.Hub != requested || State.Fleet?.Db != database) return;
+                    try { await ReadChatAsync(name, requested, database); }
+                    catch (Exception e) when (e is HubException or IOException) { return; }
+                    lock (stateGate) if (!token.IsCancellationRequested) chatsReadAt[name] = ts;
+                }
+            }), cancel);
+        }
+        End(old);
+    }
+
+    /// <summary>The background read of the other chats stops (the window went behind, a new generation, a reset): its
+    /// cancel ends when the next read takes its place, or at the store's end.</summary>
+    private void CancelChats()
+    {
+        CancellationTokenSource? cancel;
+        lock (lifeGate) cancel = chatsRead?.Cancel;
+        Stop(cancel);
     }
 
     /// <summary>GET /ui/mobile/ended when the reading's `ended_mark` is not the mark of the ended read that the store
@@ -822,7 +929,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         var s = State;
         var fresh = s.IsFresh(clock.Now);
         bool turnedOld;
-        lock (outputsGate)
+        lock (gate)
         {
             turnedOld = outputsWereFresh && !fresh;
             outputsWereFresh = fresh;
@@ -840,26 +947,33 @@ public sealed partial class OwnerStore : IAsyncDisposable
         (Uri, string, long, bool)? want = !disposed && !behind && s.OpenTask is { } task && s.Hub is { } hub &&
                                           s.Fleet?.Db is { } database && s.Offers("thread_events") && s.IsFresh(clock.Now)
             ? (hub, database, task, TaskIsOver(s, task)) : null;
+        CancellationTokenSource? old;
         lock (eventsGate)
         {
             if (want == eventsKey) return;
-            eventsCancel?.Cancel();
+            old = eventsCancel;
             eventsCancel = null;
             eventsKey = want;
-            if (want is not { } at) return;
-            var cancel = eventsCancel = new CancellationTokenSource();
-            _ = Task.Run(() => ReadEventsAsync(at, cancel.Token));
+            if (want is { } at)
+            {
+                var cancel = eventsCancel = new CancellationTokenSource();
+                var token = cancel.Token;
+                _ = Task.Run(() => ReadEventsAsync(at, token));
+            }
         }
+        End(old);
     }
 
     private void StopEvents()
     {
+        CancellationTokenSource? old;
         lock (eventsGate)
         {
-            eventsCancel?.Cancel();
+            old = eventsCancel;
             eventsCancel = null;
             eventsKey = null;
         }
+        End(old);
     }
 
     private static bool TaskIsOver(StoreState s, long task) =>
@@ -952,76 +1066,106 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     /// <summary>"View outputs" or "Reload outputs" (ArtifactPreview.list): everything held goes, then the list of the open
     /// task's checked files is read.</summary>
-    public async Task ListOutputsAsync()
+    public Task ListOutputsAsync()
     {
         var s = State;
-        if (s.OpenTask is not { } task || s.Hub is not { } hub || s.Fleet?.Db is not { } database) return;
-        var (operation, cancel) = BeginOutputs(new OutputsState { Task = task, Loading = OutputWords.LoadingList });
-        try
-        {
-            var list = await client.TaskArtifactsAsync(hub, key, database, task, cancel);
-            Outputs(operation, o => o with { Files = ValueList.Of(list.Artifacts), Listed = true, Loading = null });
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception e) when (e is OutputException or HubException or IOException)
-        {
-            Outputs(operation, o => o with { Error = e.Message, Loading = null });
-        }
+        if (s.OpenTask is not { } task || s.Hub is not { } hub || s.Fleet?.Db is not { } database) return Task.CompletedTask;
+        return ReadOutputsAsync(new OutputsState { Task = task, Loading = OutputWords.LoadingList },
+                                cancel => client.TaskArtifactsAsync(hub, key, database, task, cancel),
+                                (o, list) => o with { Files = ValueList.Of(list.Artifacts), Listed = true, Loading = null },
+                                (o, e) => o with { Error = e.Message, Loading = null });
     }
 
     /// <summary>"View" on a file (ArtifactPreview.view): the list stays; the file is read and verified. A list that changed
     /// or a response of another hub, generation, task or revision takes the list with it.</summary>
-    public async Task ViewOutputAsync(ArtifactFile file)
+    public Task ViewOutputAsync(ArtifactFile file)
     {
         var s = State;
-        if (s.OpenTask is not { } task || s.Hub is not { } hub || s.Fleet?.Db is not { } database) return;
+        if (s.OpenTask is not { } task || s.Hub is not { } hub || s.Fleet?.Db is not { } database) return Task.CompletedTask;
         var held = s.Outputs is { } o && o.Task == task ? o : new OutputsState { Task = task };
-        var (operation, cancel) = BeginOutputs(held with { Opened = null, Error = null, Loading = OutputWords.LoadingFile });
-        try
-        {
-            var content = await client.TaskArtifactAsync(hub, key, database, task, file, cancel);
-            Outputs(operation, o => o with { Opened = content, Loading = null });
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception e) when (e is OutputException or HubException or IOException)
-        {
-            var list = e is OutputException { Kind: OutputException.Problem.Stale or OutputException.Problem.Identity };
-            Outputs(operation, o => list ? o with { Error = e.Message, Loading = null, Files = ValueList<ArtifactFile>.Empty, Listed = false }
-                                         : o with { Error = e.Message, Loading = null });
-        }
+        return ReadOutputsAsync(held with { Opened = null, Error = null, Loading = OutputWords.LoadingFile },
+                                cancel => client.TaskArtifactAsync(hub, key, database, task, file, cancel),
+                                (o, content) => o with { Opened = content, Loading = null },
+                                (o, e) => e is OutputException { Kind: OutputException.Problem.Stale or OutputException.Problem.Identity }
+                                    ? o with { Error = e.Message, Loading = null, Files = ValueList<ArtifactFile>.Empty, Listed = false }
+                                    : o with { Error = e.Message, Loading = null });
     }
 
     /// <summary>Close, or Cancel while a read runs (ArtifactPreview.clear): everything held goes.</summary>
     public void CloseOutputs() => EndOutputs(null);
 
-    private (long Operation, CancellationToken Cancel) BeginOutputs(OutputsState state)
+    /// <summary>**One read of the checked outputs** (<see cref="OutputsRead"/>): it takes the place of the read before in
+    /// the step that shows <paramref name="begin"/>, and its answer or its failure counts only while it is the newest
+    /// read. A cancel by a newer read, Close or the store's end keeps nothing.</summary>
+    private async Task ReadOutputsAsync<T>(OutputsState begin, Func<CancellationToken, Task<T>> read,
+                                           Func<OutputsState, T, OutputsState> took, Func<OutputsState, Exception, OutputsState> failed)
     {
-        CancellationTokenSource cancel;
-        long operation;
-        lock (outputsGate)
+        var (operation, cancel) = BeginOutputs(begin);
+        try
         {
-            outputsCancel?.Cancel();
-            cancel = outputsCancel = new CancellationTokenSource();
-            operation = ++outputsOperation;
+            var answer = await read(cancel);
+            Outputs(operation, o => took(o, answer));
         }
-        Update(x => x with { Outputs = state });
-        return (operation, cancel.Token);
+        catch (OperationCanceledException) { }
+        catch (Exception e) when (e is OutputException or HubException or IOException)
+        {
+            Outputs(operation, o => failed(o, e));
+        }
+        finally
+        {
+            OutputsEnded(operation);
+        }
     }
 
-    private void EndOutputs(OutputsState? state)
+    private (long Operation, CancellationToken Cancel) BeginOutputs(OutputsState begin)
     {
-        lock (outputsGate)
+        var cancel = new CancellationTokenSource();
+        var token = cancel.Token;
+        CancellationTokenSource? old = null;
+        long operation = 0;
+        Update(x =>
         {
-            outputsCancel?.Cancel();
-            outputsCancel = null;
-            outputsOperation++;
-        }
-        Update(x => x.Outputs == state ? x : x with { Outputs = state });
+            old = outputsRead.Cancel;
+            operation = outputsRead.Operation + 1;
+            outputsRead = new OutputsRead(operation, cancel);
+            return x with { Outputs = begin };
+        });
+        End(old);
+        return (operation, token);
     }
 
-    /// <summary>An answer of output read <paramref name="operation"/>, kept only while it is the newest.</summary>
+    private void EndOutputs(OutputsState? outputs)
+    {
+        CancellationTokenSource? old = null;
+        Update(x =>
+        {
+            old = outputsRead.Cancel;
+            outputsRead = new OutputsRead(outputsRead.Operation + 1, null);
+            return x.Outputs == outputs ? x : x with { Outputs = outputs };
+        });
+        End(old);
+    }
+
+    /// <summary>Read <paramref name="operation"/> ended: its cancel goes, unless a newer read took its place (that one
+    /// ended it then).</summary>
+    private void OutputsEnded(long operation)
+    {
+        CancellationTokenSource? done = null;
+        lock (gate)
+        {
+            if (outputsRead.Operation == operation)
+            {
+                done = outputsRead.Cancel;
+                outputsRead = outputsRead with { Cancel = null };
+            }
+        }
+        done?.Dispose();
+    }
+
+    /// <summary>An answer of output read <paramref name="operation"/>, kept only while it is the newest: the look and the
+    /// change are one step under <see cref="gate"/>, as the start of a newer read is.</summary>
     private void Outputs(long operation, Func<OutputsState, OutputsState> change) =>
-        Update(x => Interlocked.Read(ref outputsOperation) == operation && x.Outputs is { } o ? x with { Outputs = change(o) } : x);
+        Update(x => outputsRead.Operation == operation && x.Outputs is { } o ? x with { Outputs = change(o) } : x);
 
     // ---------------------------------------------------------------- the wait
 
@@ -1033,84 +1177,138 @@ public sealed partial class OwnerStore : IAsyncDisposable
         StateCursor? cursor;
         lock (stateGate) cursor = stateDB?.Cursor;
         bool stream = s.Offers(StateStreamFeature) && cursor is not null;
-        if (watched is { } w && w.Hub == s.Hub && w.Database == s.Fleet?.Db && token is not null && watchesStream == stream) return;
-        if (watched is null && token is null) return;
-        StopWatching();
-        if (token is null || s.Fleet?.Db is not { } database || s.Hub is not { } hub) return;
-        watches++;
-        var now = (hub, database, watches);
-        watched = now;
-        var cancel = watcher = new CancellationTokenSource();
-        watchesStream = stream;
-        _ = stream ? WatchStateAsync(now, cursor!, cancel.Token) : WatchAsync(now, token, cancel.Token);
+        WatchPhase.Watching? started = null;
+        CancellationToken cancel = default;
+        List<CancellationTokenSource> ended;
+        // **The look and the move are one step** (WatchPhase): two reads at once start one wait, and the wait that a
+        // new one takes the place of always ends.
+        lock (lifeGate)
+        {
+            if (disposed) return;
+            if (watch is WatchPhase.Watching w && w.Hub == s.Hub && w.Database == s.Fleet?.Db && token is not null && w.Stream == stream)
+                return;
+            if (watch is WatchPhase.Idle && token is null) return;
+            ended = StopWatchingLocked();
+            if (token is not null && s.Fleet?.Db is { } database && s.Hub is { } hub)
+            {
+                var source = new CancellationTokenSource();
+                cancel = source.Token;
+                watch = started = new WatchPhase.Watching(++watches, hub, database, stream, source);
+            }
+        }
+        foreach (var source in ended) End(source);
+        if (started is null) return;
+        _ = stream ? WatchStateAsync(started, cursor!, cancel) : WatchAsync(started, token!, cancel);
     }
 
     private void StopWatching()
     {
-        watcher?.Cancel();
-        watcher = null;
-        watched = null;
-        heldWake?.Cancel();
-        heldWake = null;
-        cap.Reset();
+        List<CancellationTokenSource> ended;
+        lock (lifeGate) ended = StopWatchingLocked();
+        foreach (var source in ended) End(source);
     }
 
-    private async Task WatchAsync((Uri Hub, string Database, int Id) watching, LiveToken from, CancellationToken cancel)
+    /// <summary>The wait goes, with the wake that it held, under <see cref="lifeGate"/>: their cancels, for the caller to
+    /// end once it lets the lock go.</summary>
+    private List<CancellationTokenSource> StopWatchingLocked()
     {
-        var watch = new LiveWatch(from);
-        while (!cancel.IsCancellationRequested && watched == watching)
+        var ended = new List<CancellationTokenSource>(2);
+        if (watch is WatchPhase.Watching w) ended.Add(w.Cancel);
+        if (heldWake is { } held) ended.Add(held);
+        watch = WatchPhase.Idle.Instance;
+        heldWake = null;
+        cap.Reset();
+        return ended;
+    }
+
+    /// <summary>The wait <paramref name="watching"/> is still the store's own.</summary>
+    private bool IsWatching(WatchPhase.Watching watching) => ReferenceEquals(watch, watching);
+
+    /// <summary>The wait <paramref name="watching"/> ends by itself (another generation, a stream that ended): the store
+    /// waits on nothing until the next read starts the wait that fits (<see cref="Follow"/>). A wait that another took the
+    /// place of changes nothing.</summary>
+    private void EndWatch(WatchPhase.Watching watching)
+    {
+        lock (lifeGate)
+        {
+            if (!ReferenceEquals(watch, watching)) return;
+            watch = WatchPhase.Idle.Instance;
+        }
+        End(watching.Cancel);
+    }
+
+    private async Task WatchAsync(WatchPhase.Watching watching, LiveToken from, CancellationToken cancel)
+    {
+        var live = new LiveWatch(from);
+        while (!cancel.IsCancellationRequested && IsWatching(watching))
         {
             try
             {
                 var started = clock.Uptime;
-                var answer = await client.WaitAsync(watching.Hub, key, watching.Database, watch.Since, LiveChanges.Wait, cancel);
-                if (cancel.IsCancellationRequested || watched != watching) return;
+                var answer = await client.WaitAsync(watching.Hub, key, watching.Database, live.Since, LiveChanges.Wait, cancel);
+                if (cancel.IsCancellationRequested || !IsWatching(watching)) return;
                 if (answer.IsGenerationChanged)
                 {
-                    watched = null;
-                    watcher = null;
+                    EndWatch(watching);
                     Woke();
                     return;
                 }
-                var step = watch.Answered(answer.Token!, clock.Uptime - started, Random.Shared.NextDouble());
+                var step = live.Answered(answer.Token!, clock.Uptime - started, Random.Shared.NextDouble());
                 if (step.Kind == WatchStep.Kinds.Wake) Woke();
                 else if (step.Kind == WatchStep.Kinds.Pause) await clock.Delay(TimeSpan.FromSeconds(step.Pause), cancel);
             }
             catch (OperationCanceledException) { return; }
             catch (Exception e) when (e is HubException or IOException)
             {
-                if (cancel.IsCancellationRequested || watched != watching) return;
-                try { await clock.Delay(TimeSpan.FromSeconds(watch.Failed(Random.Shared.NextDouble())), cancel); }
+                if (cancel.IsCancellationRequested || !IsWatching(watching)) return;
+                try { await clock.Delay(TimeSpan.FromSeconds(live.Failed(Random.Shared.NextDouble())), cancel); }
                 catch (OperationCanceledException) { return; }
             }
         }
     }
 
-    /// <summary>A wake reads at once, at most once in two seconds; the wakes inside them fold into one at their end.</summary>
+    /// <summary>A wake reads at once, at most once in two seconds; the wakes inside them fold into one at their end. The
+    /// cap and the wake that it holds change only under <see cref="lifeGate"/>: a wait, a stream and the store's own
+    /// stop wake it from several threads.</summary>
     private void Woke()
     {
-        var answer = cap.Wake(clock.Uptime);
+        WakeAnswer answer;
+        CancellationTokenSource? held = null;
+        CancellationToken token = default;
+        lock (lifeGate)
+        {
+            if (disposed) return;
+            answer = cap.Wake(clock.Uptime);
+            if (answer.Kind == WakeAnswer.Kinds.At)
+            {
+                held = heldWake = new CancellationTokenSource();
+                token = held.Token;
+            }
+        }
         if (answer.Kind == WakeAnswer.Kinds.Now) { _ = RefreshAsync(); return; }
-        if (answer.Kind == WakeAnswer.Kinds.Folded) return;
-        var cancel = heldWake = new CancellationTokenSource();
+        if (held is null) return;
         _ = Task.Run(async () =>
         {
             try
             {
-                await clock.Delay(TimeSpan.FromSeconds(Math.Max(0, answer.At - clock.Uptime)), cancel.Token);
+                await clock.Delay(TimeSpan.FromSeconds(Math.Max(0, answer.At - clock.Uptime)), token);
+            }
+            catch (OperationCanceledException) { return; }
+            lock (lifeGate)
+            {
+                // a stop of the wait took this wake with it: it reads nothing
+                if (!ReferenceEquals(heldWake, held)) return;
                 heldWake = null;
                 cap.Fired(clock.Uptime);
-                await RefreshAsync();
             }
-            catch (OperationCanceledException) { }
+            held.Dispose();
+            await RefreshAsync();
         });
     }
 
     // ---------------------------------------------------------------- the notifications
 
     private NotificationLedger ledger = new();
-    /// <summary>The window went behind and did not come back: a wake reads the fleet alone, and no reply is seen.</summary>
-    private volatile bool behind;
 
     /// <summary>The notifications that a new body brings, by the ledger that stays between starts.</summary>
     private void Notify(Uri hub, MobileSnapshot fleet)
@@ -1153,15 +1351,17 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     // ---------------------------------------------------------------- drafts and files
 
-    public void SetDraft(string agent, string text)
+    /// <summary>His words in a chat's box, as he types them; the version of the state that took them (<see cref="Update"/>).</summary>
+    public long SetDraft(string agent, string text)
     {
         var key = KeyInText.Contains(ChatQuote.OwnerTypedText(State.QuotesFor("agent:" + agent), text));
-        Update(x => x with
+        var version = Update(x => x with
         {
             Drafts = text.Length == 0 ? x.Drafts.Remove(agent) : x.Drafts.SetItem(agent, text),
             KeyDrafts = key ? x.KeyDrafts.Add(KeyHold.Chat(agent)) : x.KeyDrafts,
         });
         KeepDrafts();
+        return version;
     }
 
     public void AddQuote(string composer, ChatQuote quote)
@@ -1211,6 +1411,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
             return x with { Quotes = kept.Count == 0 ? x.Quotes.Remove(composer) : x.Quotes.SetItem(composer, ValueList.Of(kept)) };
         });
     }
+
+    /// <summary>The words of a task's guidance box, as he types them (<see cref="StoreState.GuidanceDrafts"/>); the version
+    /// of the state that took them (<see cref="Update"/>).</summary>
+    public long SetGuidanceDraft(long task, string text) =>
+        Update(x => text.Length == 0
+            ? x.GuidanceDrafts.ContainsKey(task) ? x with { GuidanceDrafts = x.GuidanceDrafts.Remove(task) } : x
+            : x with { GuidanceDrafts = x.GuidanceDrafts.SetItem(task, text) });
 
     public void ClearQuotes(string composer)
     {
@@ -1357,17 +1564,22 @@ public sealed partial class OwnerStore : IAsyncDisposable
         if (s.Staged.GetValueOrDefault(composer)?.FirstOrDefault(f => f.RequestId == file) is not { IsOnHub: false } staged)
             return null;
         if (s.Hub is not { } hub || s.Fleet?.Db is not { } database) return null;
+        using var stop = new CancellationTokenSource();
+        // **The upload's claim, in one step** (the file in Uploading, and its stop): only a file that is still in its box
+        // and not on a hub goes, so an X that took it out before this step leaves nothing to send, and one after it
+        // finds the stop (RemoveFile).
         lock (gate)
         {
-            if (state.Uploading.Contains(file)) return null;
+            if (state.Uploading.Contains(file) ||
+                state.Staged.GetValueOrDefault(composer)?.Any(f => f.RequestId == file && !f.IsOnHub) != true)
+                return null;
             state = state with { Uploading = state.Uploading.Add(file), Version = state.Version + 1 };
+            uploadSends[file] = stop;
         }
         Raise();
         string? failure = null;
         string? auth = null;
         MessageAttachment? sent = null;
-        using var stop = new CancellationTokenSource();
-        lock (uploadSends) uploadSends[file] = stop;
         var stopped = false;
         try
         {
@@ -1382,7 +1594,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
-                    failure = "The bytes of this file are gone from this PC. Pick it again.";
+                    // an X that took the file out deleted its bytes: a stop, not a failure
+                    if (stop.IsCancellationRequested) stopped = true;
+                    else failure = "The bytes of this file are gone from this PC. Pick it again.";
                 }
             }
             if (bytes is not null)
@@ -1399,11 +1613,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         finally
         {
-            lock (uploadSends)
+            lock (gate)
                 if (uploadSends.TryGetValue(file, out var mine) && mine == stop) uploadSends.Remove(file);
             // **A stopped upload** (the Mac's removeStaged and forgetFilesOfAnotherFleet): a file that he took out is gone,
             // with no words; a file that stays (the hub or its database changed) did not go, and the next Send takes it up
-            // to the hub of now (FreshFilesAsync), as its Send again does.
+            // to the hub of now (FreshFilesAsync), as its Send again does. Also an upload whose stop came before it went:
+            // the X deletes the bytes after its stop, so a read of them that fails after the X is a stopped upload too.
+            if (sent is null && stop.IsCancellationRequested) stopped = true;
             if (stopped)
                 failure = State.Staged.GetValueOrDefault(composer)?.Any(f => f.RequestId == file) == true ? StoreState.ConnectionChanged : null;
             // One change: the upload ends and the file says how it went. The hub's answer names the file: its name and
@@ -1424,24 +1640,35 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// <summary>Takes a picked file out of a composer, with its bytes. **A file that goes up leaves at once, and its upload
     /// stops** (the Mac's and the iPhone's removeStaged): the X did nothing while it went, which was 90 s at most and is
     /// minutes now on a slow link (<see cref="MessageAttachment.FileWhole"/>). A file that is on the hub stays there until
-    /// the hub drops it, but no message of this PC names it.</summary>
+    /// the hub drops it, but no message of this PC names it.
+    ///
+    /// **The file leaves the box before its upload stops, and its bytes go after that**: a cancel can end the upload at
+    /// once, on the thread of the cancel itself, and the upload's end gives "Not sent. The hub connection changed." to a
+    /// file that it still finds in the box (<see cref="UploadAsync"/>), so he saw those words for a file that he took out.
+    /// The Mac's removeStaged cancels first, but on its main actor, where the upload's end runs only after it.</summary>
     public void RemoveFile(string composer, Guid file)
     {
-        CancellationTokenSource? send;
-        lock (uploadSends) uploadSends.TryGetValue(file, out send);
+        // **The file leaves its box and its upload's stop is taken in one step** (UploadAsync's claim): an upload that
+        // starts after it finds no file to send, and one that started before it is stopped. The box is kept before the
+        // stop, and its bytes go after it.
+        CancellationTokenSource? send = null;
+        Update(x =>
+        {
+            uploadSends.TryGetValue(file, out send);
+            return x.Staged.TryGetValue(composer, out var files)
+                ? x with { Staged = Without(x.Staged, composer, files.Where(f => f.RequestId != file)) }
+                : x;
+        });
+        KeepStaged();
         Stop(send);
         try { File.Delete(StagedPath(file)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        Update(x => x.Staged.TryGetValue(composer, out var files)
-            ? x with { Staged = Without(x.Staged, composer, files.Where(f => f.RequestId != file)) }
-            : x);
-        KeepStaged();
     }
 
     /// <summary>Stops every upload that runs now (<see cref="uploadSends"/>).</summary>
     private void StopUploads()
     {
         CancellationTokenSource[] all;
-        lock (uploadSends) all = [.. uploadSends.Values];
+        lock (gate) all = [.. uploadSends.Values];
         foreach (var send in all) Stop(send);
     }
 
@@ -1459,19 +1686,39 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// device sent up and still holds comes from its own copy.</summary>
     public async Task<byte[]> FileAsync(MessageAttachment file)
     {
-        Update(x => x with { FilesReading = x.FilesReading.Add(file.Id) });
+        // **Each read counts** (filesReading): two reads of one file at once (a tile and Save) keep it "Reading" until
+        // the last of them ends, never at the end of the first.
+        Update(x =>
+        {
+            filesReading[file.Id] = filesReading.GetValueOrDefault(file.Id) + 1;
+            return x with { FilesReading = x.FilesReading.Add(file.Id) };
+        });
         try
         {
             var bytes = await ReadFileAsync(file);
-            Update(x => x with { FilesReading = x.FilesReading.Remove(file.Id), FilesUnloaded = x.FilesUnloaded.Remove(file.Id) });
+            Update(x => FileRead(x, file.Id) with { FilesUnloaded = x.FilesUnloaded.Remove(file.Id) });
             return bytes;
         }
         catch
         {
             // "Not loaded" until a read of it works (MessageFilesView: unloadedFiles).
-            Update(x => x with { FilesReading = x.FilesReading.Remove(file.Id), FilesUnloaded = x.FilesUnloaded.Add(file.Id) });
+            Update(x => FileRead(x, file.Id) with { FilesUnloaded = x.FilesUnloaded.Add(file.Id) });
             throw;
         }
+    }
+
+    /// <summary>One read of file <paramref name="id"/> ended, under <see cref="gate"/>: the file leaves
+    /// <see cref="StoreState.FilesReading"/> with the last of its reads.</summary>
+    private StoreState FileRead(StoreState x, long id)
+    {
+        var left = filesReading.GetValueOrDefault(id) - 1;
+        if (left > 0)
+        {
+            filesReading[id] = left;
+            return x;
+        }
+        filesReading.Remove(id);
+        return x with { FilesReading = x.FilesReading.Remove(id) };
     }
 
     private async Task<byte[]> ReadFileAsync(MessageAttachment file)
@@ -1538,20 +1785,30 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     /// <summary>Sends the agent's draft (or <paramref name="text"/>) and the files of its composer. **Words that look
     /// like a key wait for his choice** (<see cref="KeyHold"/>): the hold is decided here, at his press, and the write
-    /// carries that decision through each turn that it waits behind another write. A later state cannot decide it again:
-    /// the field empties as his Send goes, and that ends his "Keep it". A file of the composer that went up to another
-    /// hub or database goes up again to the hub of now first (<see cref="FreshFilesAsync"/>).</summary>
+    /// carries that decision through each turn that it waits behind another write. A file of the composer that went up
+    /// to another hub or database goes up again to the hub of now first (<see cref="FreshFilesAsync"/>). **His words
+    /// stay in the draft until the outbox has his message** (the Mac's takeWords; <see cref="Queue"/> takes them): a Send
+    /// that stops before (a file that left, a file that did not go up again) leaves them there, and the window's box
+    /// keeps them. So the draft, its quotes and the key's hold are read in the turn that puts the message in the outbox
+    /// (WriteAsync's <c>words</c>, read again under the lock of <see cref="Enqueue"/>), as the Mac reads and takes them in
+    /// one turn: words that he typed while a file went up again or while the write waited for its turn go with it, and
+    /// words of a key that he typed meanwhile wait for his choice.</summary>
     public async Task<string?> SendMessageAsync(string agent, string? text = null)
     {
         var composer = "agent:" + agent;
-        var quotes = State.QuotesFor(composer);
-        var raw = text ?? State.Drafts.GetValueOrDefault(agent, "");
-        var typed = text is null ? ChatQuote.OwnerTypedText(quotes, raw) : raw;
-        if (State.HoldsKey(KeyHold.Chat(agent), typed)) return null;
-        var words = text is null ? ChatQuote.Compose(quotes, raw) : raw;
+        // the words of the message in a state: the draft with its quotes (or text), null while they hold a key that he
+        // did not keep
+        string? Words(StoreState s)
+        {
+            var quotes = s.QuotesFor(composer);
+            var raw = text ?? s.Drafts.GetValueOrDefault(agent, "");
+            if (s.HoldsKey(KeyHold.Chat(agent), text is null ? ChatQuote.OwnerTypedText(quotes, raw) : raw)) return null;
+            return text is null ? ChatQuote.Compose(quotes, raw) : raw;
+        }
+        if (Words(State) is null) return null;
         if (await FreshFilesAsync(composer) is { } waits) return waits;
         var (files, places) = FilesWithPlaces(State, composer);
-        return await WriteAsync(words, recipient: agent, files: files, places: places);
+        return await WriteAsync("", recipient: agent, files: files, places: places, words: Words);
     }
 
     /// <summary>**A message of the owner's that the app writes for him** (the Mac's <c>FleetStore.say</c>): the line that names
@@ -1619,9 +1876,15 @@ public sealed partial class OwnerStore : IAsyncDisposable
         bool Left() => picked.Except((State.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty).Select(f => f.RequestId)).Any();
         // (a file that a request of the outbox carries goes with it, under its number, and never up again for another)
         var away = FilesOnTheirWay(s, composer);
-        foreach (var file in s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty)
+        foreach (var listed in s.Staged.GetValueOrDefault(composer) ?? ValueList<StagedFile>.Empty)
         {
-            if (s.Uploading.Contains(file.RequestId) || file.Id is { } carried && away.Contains(carried)) continue;
+            // Each file as it is now, not as the Send found it: its own Send again can have ended while an earlier file
+            // went up, with a number of the hub of now that the rule below must not take away.
+            // A file that left meanwhile (from another thread) stops the send at once, as Left() does after an upload, so no
+            // later file goes up again for a message that does not go.
+            var now = State;
+            if (now.Staged.GetValueOrDefault(composer)?.FirstOrDefault(f => f.RequestId == listed.RequestId) is not { } file) return "";
+            if (now.Uploading.Contains(file.RequestId) || file.Id is { } carried && away.Contains(carried)) continue;
             // **A file whose upload a change of hub or database stopped** (UploadAsync: no number, and "Not sent. The hub
             // connection changed.") goes up to the hub of now at this Send. The Mac sends it there by itself (its upload's
             // again()); the PC at the next Send.
@@ -1631,17 +1894,28 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 if (file.Place == here && fleet.Time - on.Created <= StoreState.UploadStaysFor) continue;
             }
             if (State.FilesPlace != here) return StoreState.ConnectionChanged;
-            Update(x => Change(x, composer, file.RequestId, f => f with { File = null, Place = null, Failure = null }));
+            // The number goes only from the file as this loop read it, and not while it goes up: a Send again that ended
+            // since that read (on another thread) keeps the number that it got, and the checks after the loop see the
+            // file as it is.
+            var cleared = false;
+            Update(x =>
+            {
+                if (x.Uploading.Contains(file.RequestId) ||
+                    x.Staged.GetValueOrDefault(composer)?.FirstOrDefault(f => f.RequestId == file.RequestId) != file) return x;
+                cleared = true;
+                return Change(x, composer, file.RequestId, f => f with { File = null, Place = null, Failure = null });
+            });
+            if (!cleared) continue;
             KeepStaged();
             if (await UploadAsync(composer, file.RequestId) is { } failed) return failed;
             if (Left()) return "";
         }
         if (Left()) return "";
-        var now = State;
-        if (now.FilesWait(composer)) return now.FileWaitWords(composer)?.Words;
-        var still = FilesOnTheirWay(now, composer);
-        return now.Staged.GetValueOrDefault(composer)?.Any(f => f.Place != now.FilesPlace &&
-                                                                 !(f.Id is { } id && still.Contains(id))) == true
+        var after = State;
+        if (after.FilesWait(composer)) return after.FileWaitWords(composer)?.Words;
+        var still = FilesOnTheirWay(after, composer);
+        return after.Staged.GetValueOrDefault(composer)?.Any(f => f.Place != after.FilesPlace &&
+                                                                   !(f.Id is { } id && still.Contains(id))) == true
             ? StoreState.ConnectionChanged : null;
     }
 
@@ -1691,18 +1965,23 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         Update(x => x with { WaitingPresses = x.WaitingPresses.SetItem(need, choice) });
         var cancel = new CancellationTokenSource();
+        var token = cancel.Token;
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        lock (pressWaits)
+        lock (gate)
         {
             // the wait that runs takes the newest press of the request
-            if (pressWaits.TryGetValue(need, out var running)) return running.Done;
+            if (pressWaits.TryGetValue(need, out var running))
+            {
+                cancel.Dispose();
+                return running.Done;
+            }
             pressWaits[need] = (cancel, done.Task);
         }
         var (hub, database) = (State.Hub, State.Fleet?.Db);
         // Only the wait whose entry it is cleans up: a held answer (Hold) takes the entry and the press away at once.
         bool Mine()
         {
-            lock (pressWaits)
+            lock (gate)
             {
                 if (!pressWaits.TryGetValue(need, out var entry) || entry.Cancel != cancel) return false;
                 pressWaits.Remove(need);
@@ -1715,7 +1994,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             {
                 try
                 {
-                    while (!cancel.IsCancellationRequested)
+                    while (!token.IsCancellationRequested)
                     {
                         var s = State;
                         if (s.Hub != hub || s.Fleet?.Db != database || s.StorageError is not null ||
@@ -1729,7 +2008,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
                             await SendChoiceAsync(need, waiting);
                             return;
                         }
-                        await clock.Delay(TimeSpan.FromMilliseconds(250), cancel.Token);
+                        await clock.Delay(TimeSpan.FromMilliseconds(250), token);
                     }
                 }
                 catch (OperationCanceledException) { }
@@ -1737,6 +2016,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
             }
             finally
             {
+                // its entry is gone by now (Mine, or the hold or the store's end that took it), so no one cancels it after
+                cancel.Dispose();
                 done.TrySetResult();
             }
         });
@@ -1763,7 +2044,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         bool waits;
         // The newest words and the question whether a wait runs, in one step with the wait's own check (ReplyAsync):
         // a press never finds a wait that ends without it.
-        lock (replyWaits)
+        lock (gate)
         {
             waits = replyWaits.ContainsKey(need);
             replyWaits[need] = words;
@@ -1779,9 +2060,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             string? words;
             bool goes;
-            lock (replyWaits)
+            lock (gate)
             {
-                var s = State;
+                var s = state;
                 // behind this card's own request that waits unsent the words only stand in the box (Press)
                 if (disposed || !replyWaits.TryGetValue(need, out words) || s.Hub != hub || s.Fleet?.Db != database ||
                     s.StorageError is not null || s.Fleet?.Needs.Any(n => n.Id == need && n.IsOpen) != true ||
@@ -1802,7 +2083,16 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 await Answer(need, words, still: s => s.AnswerDrafts.GetValueOrDefault(need, "").Trim() == words && !s.FilesWait(composer));
                 return;
             }
-            await clock.Delay(TimeSpan.FromMilliseconds(250), CancellationToken.None);
+            try
+            {
+                await clock.Delay(TimeSpan.FromMilliseconds(250), ending);
+            }
+            catch (OperationCanceledException)
+            {
+                // the store's end: the words stay in the box, as at any other end of the wait
+                lock (gate) replyWaits.Remove(need);
+                return;
+            }
         }
     }
 
@@ -1837,16 +2127,17 @@ public sealed partial class OwnerStore : IAsyncDisposable
         WriteAsync("", command: OwnerCommand.Control(task, action), feature: "task_controls");
 
     /// <summary>Guidance for a task's current attempt (`task_steering`).</summary>
-    public Task<string?> GuideAsync(long task, string text)
+    public Task<string?> GuideAsync(long task, string? text = null)
     {
         var s = State;
         var composer = "task:" + task;
-        var composed = ChatQuote.Compose(s.QuotesFor(composer), text);
+        // the guidance's words in a state: the box's draft (or text) with its quotes, read in the turn that puts the
+        // guidance in the outbox, as a message's (SendMessageAsync)
+        string Words(StoreState x) => ChatQuote.Compose(x.QuotesFor(composer), text ?? x.GuidanceDrafts.GetValueOrDefault(task, ""));
         var attempt = s.TaskPages.TryGetValue(task, out var page) ? page.Task.Attempt
             : s.Fleet?.Tasks.FirstOrDefault(t => t.Id == task)?.Attempt ?? 0;
-        if (attempt <= 0 || composed.Length == 0) return NoWrite;
-        ClearQuotes(composer);
-        return WriteAsync(composed, command: OwnerCommand.Steer(task, attempt), feature: "task_steering");
+        if (attempt <= 0 || Words(s).Length == 0) return NoWrite;
+        return WriteAsync("", command: OwnerCommand.Steer(task, attempt), feature: "task_steering", words: Words);
     }
 
     /// <summary>**His message under a card** (Needs clarification, owner feature `need_clarify`; the owner, 20 November
@@ -1955,7 +2246,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
                                            IReadOnlyList<long>? choices = null, IReadOnlyList<long>? files = null,
                                            OwnerCommand? command = null, string? feature = null,
                                            Func<StoreState, bool>? still = null, IReadOnlyList<string?>? places = null,
-                                           IReadOnlyList<long>? steps = null, long? scrub = null)
+                                           IReadOnlyList<long>? steps = null, long? scrub = null, Func<StoreState, string?>? words = null)
     {
         var ticket = Interlocked.Increment(ref writeTickets);
         // **His words of before a refusal of login text never reach the outbox after it** (R23's readers of round 4): the
@@ -1987,10 +2278,13 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 if (hold is { Waits: false } refused) return refused.Words;
                 if (hold is null)
                 {
-                    if (Request(s, value, needId, recipient, choice, choices, files ?? [], command, feature, steps) is not { } request)
+                    // the words of a box's draft are read in this turn (null: words of a key that he did not keep)
+                    var said = words is null ? value : words(s);
+                    if (said is null) return null;
+                    if (Request(s, said, needId, recipient, choice, choices, files ?? [], command, feature, steps) is not { } request)
                         return null;
                     var draft = needId is null && command is null ? recipient ?? "manager" : null;
-                    if (Enqueue(ticket, now, request, draft, epoch) is { } queued)
+                    if (Enqueue(ticket, now, request, draft, epoch, words) is { } queued)
                         return queued.Failure ?? await GoAsync(scope, draft, queued.Claim, queued.Done!);
                 }
                 else if (s.ActiveScopeCount == 0 && !s.Refreshing && !askedRead)
@@ -1999,7 +2293,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
                     askedRead = true;
                     _ = RefreshAsync();
                 }
-                await clock.Delay(TimeSpan.FromMilliseconds(100), CancellationToken.None);
+                // (the store's end ends the wait: nothing went)
+                try { await clock.Delay(TimeSpan.FromMilliseconds(100), ending); }
+                catch (OperationCanceledException) { return null; }
             }
             return null;
         }
@@ -2212,7 +2508,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// **A scope that no send holds takes it also while every slot is taken** (R23's first reader of round 5): its head
     /// waits in line for a slot (<see cref="ClaimOrWaitLocked"/>), and a write to a scope in line goes behind its head.
     /// Null when it is not its turn, or when the state no longer takes it: the write looks again.</summary>
-    private Queued? Enqueue(long ticket, DateTimeOffset now, PendingRequest request, string? draft, long scrub)
+    private Queued? Enqueue(long ticket, DateTimeOffset now, PendingRequest request, string? draft, long scrub,
+                            Func<StoreState, string?>? reads = null)
     {
         var scope = request.Scope;
         Queued queued;
@@ -2221,6 +2518,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             if (!state.CanWrite(scope, now) || !waitingWrites.TryGetValue(scope, out var line) || line.Min != ticket)
                 return null;
+            // the words of a box's draft that changed since this turn read them (he typed): the write reads them again
+            if (reads is not null && reads(state)?.Trim() != request.Text) return null;
             // words that a refusal of login text took from their box while this write waited go nowhere (RejectSecret)
             if (request.Text.Length > 0 && scrub != draftScrubs) return new Queued(0, null, SecretRefused);
             if (request.Hub != state.Hub || request.Database != state.Fleet?.Db)
@@ -2274,12 +2573,20 @@ public sealed partial class OwnerStore : IAsyncDisposable
             // how many of his lines with these words the card shows now: only a reading with more of them has this
             // message (ReplayTakenTalk)
             var shown = state.Fleet?.Needs.FirstOrDefault(n => n.Id == card) is { } item ? state.TalkOf(item) : [];
-            lock (talkSends) talkSends[request.RequestId] = shown.Count(m => m.FromOwner && m.Text == request.Text);
+            talkSends[request.RequestId] = shown.Count(m => m.FromOwner && m.Text == request.Text);
         }
         var x = WithClaims(AppendToOutbox(state, request));
         var draftBox = draft is not null ? "agent:" + draft : null;
         var clearsDraft = draft is not null && draftBox is not null
             && ChatQuote.Compose(x.QuotesFor(draftBox), x.Drafts.GetValueOrDefault(draft, "")) == request.Text;
+        // **A task's guidance box gives up its words and its quotes once the outbox has his guidance** (the Mac's
+        // takeWords of a steer), and only those that went: a guidance that did not go keeps them. A guidance of quotes
+        // only, with an empty box, takes them too (the readers' round 2 of win-keep-words)
+        var steered = request.Command is { Kind: "steer" } steer ? steer.Target : (long?)null;
+        var takesGuidance = steered is { } task
+            && ChatQuote.Compose(x.QuotesFor("task:" + task), x.GuidanceDrafts.GetValueOrDefault(task, "")) == request.Text;
+        if (takesGuidance)
+            x = x with { GuidanceDrafts = x.GuidanceDrafts.Remove(steered!.Value), Quotes = x.Quotes.Remove("task:" + steered.Value) };
         x = x with
         {
             AnswersTaken = request.NeedId is { } id ? x.AnswersTaken.Remove(id) : x.AnswersTaken,
@@ -2560,6 +2867,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             var y = ApplyLoadedOutbox(x, kept) with
             {
                 Drafts = ImmutableDictionary<string, string>.Empty,
+                GuidanceDrafts = ImmutableDictionary<long, string>.Empty,
                 Quotes = ImmutableDictionary<string, ValueList<ChatQuote>>.Empty,
                 AnswerDrafts = ImmutableDictionary<long, string>.Empty,
                 ClarifyDrafts = ImmutableDictionary<long, string>.Empty,
@@ -2573,15 +2881,18 @@ public sealed partial class OwnerStore : IAsyncDisposable
             };
         });
         KeepDrafts();
-        foreach (var gone in dropped)
-            lock (talkSends) talkSends.Remove(gone.RequestId);
-        foreach (var held in heldWords)
-            lock (answerWaits)
+        List<CancellationTokenSource> waits = [];
+        lock (gate)
+        {
+            foreach (var gone in dropped) talkSends.Remove(gone.RequestId);
+            foreach (var held in heldWords)
                 if (answerWaits.TryGetValue(held.Need, out var wait) && wait.Number == held.Number)
                 {
                     answerWaits.Remove(held.Need);
-                    wait.Cancel.Cancel();
+                    waits.Add(wait.Cancel);
                 }
+        }
+        foreach (var wait in waits) Stop(wait);
     }
 
     /// <summary>The words of a refusal of login text (422), for the line and for each write that it ended.</summary>
@@ -2631,7 +2942,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             return true;
         }
         if (retired)
-            lock (talkSends) talkSends.Remove(request.RequestId);
+            lock (gate) talkSends.Remove(request.RequestId);
         return retired || request.Hub != State.Hub || request.Database != State.Fleet?.Db;
     }
 
@@ -2663,7 +2974,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             return;
         }
         foreach (var request in gone)
-            lock (talkSends) talkSends.Remove(request.RequestId);
+            lock (gate) talkSends.Remove(request.RequestId);
     }
 
     /// <summary>The hub took the request: it leaves the outbox, and its drafts, files and card change as it says, only on
@@ -2671,7 +2982,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// changes nothing of the new one (false: its send stops). Its write hears that it went.</summary>
     private bool Finish(PendingRequest request, string? editedInPlace, IReadOnlyList<NeedMessage>? talk = null, bool fromRead = false)
     {
-        lock (talkSends) talkSends.Remove(request.RequestId);
+        lock (gate) talkSends.Remove(request.RequestId);
         var before = State;
         var here = true;
         // the file and the state in one step: no other change of the outbox comes between them
@@ -2873,7 +3184,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 candidate.Hub != hub || candidate.Database != fleet.Db ||
                 fleet.Needs.Concat(fleet.AnsweredNeeds ?? []).FirstOrDefault(n => n.Id == card) is not { } item)
                 continue;
-            lock (talkSends)
+            lock (gate)
             {
                 if (talkReplayed == candidate.RequestId || !talkSends.TryGetValue(candidate.RequestId, out var before)) continue;
                 if (item.ShownTalk(fleet).Count(m => m.FromOwner && m.Text == candidate.Text) <= before) continue;
@@ -2887,12 +3198,16 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             // (its scope's own send first; a wait for a free slot outside the line never ends while four scopes stay busy:
             // it waits in line for one, ClaimOrWaitLocked)
-            while (State.IsSendingIn(request.Scope) && !disposed)
-                await clock.Delay(TimeSpan.FromMilliseconds(50), CancellationToken.None);
+            try
+            {
+                while (State.IsSendingIn(request.Scope) && !disposed)
+                    await clock.Delay(TimeSpan.FromMilliseconds(50), ending);
+            }
+            catch (OperationCanceledException) { return; }
             if (disposed || State.PendingIn(request.Scope)?.RequestId != request.RequestId) return;
             if (State.KeyIsHeldBack)
             {
-                lock (talkSends) talkReplayed = null;
+                lock (gate) talkReplayed = null;
                 return;
             }
             long claim = 0;
@@ -2969,15 +3284,16 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 return "This PC could not keep its key. Make a new code.";
             }
             if (join) TakeHub(hub, HubSearch.None);
-            key = enrollment.Key;
-            keyWaits = false;
+            // The hub took this PC as one of its devices: that is its role there now (one role for each hub).
             if (State.Role != HubRole.Device)
-            {
-                // The hub took this PC as one of its devices: that is its role there now (one role for each hub).
                 Keep("hub.json", JsonSerializer.SerializeToUtf8Bytes(KeptHub.Of(hub, HubRole.Device), CoreJson.Default.KeptHub));
-                Update(x => x with { Role = HubRole.Device });
-            }
-            Update(x => x with { Key = KeyState.InHand, AuthProblem = null, ReadError = null });
+            // **The key, its role and its state in one step**: no read between them carries the new key with the role
+            // of before, or shows a key in hand that the store does not hold.
+            Update(x =>
+            {
+                keyHold = keyHold with { Hand = new KeyHand.Kept(enrollment.Key) };
+                return x with { Role = HubRole.Device, Key = KeyState.InHand, AuthProblem = null, ReadError = null };
+            });
             await RefreshAsync();
             await ReadDeviceAsync();
             return null;
@@ -3042,6 +3358,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private void TakeHub(Uri next, HubSearch search)
     {
         Update(x => x with { AddressError = null, Search = search });
+        // The owner's own connect: a hub that "Start again" left is passed over no more.
+        ForgetLeftHub(next);
         // One role for each hub: the address that the PC has keeps its role, and another address is the owner's
         // computer's when the box holds a key of the owner's computer for it, else a device's.
         var role = next == State.Hub ? State.Role : OwnsKeyFor(next) ? HubRole.Owner : HubRole.Device;
@@ -3072,6 +3390,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         var next = HubClient.Address(hub.ToString());
         if (OwnerPcKey.Name(next) is null) throw new ArgumentException("the hub of the owner's computer is written as its number", nameof(hub));
         Update(x => x with { AddressError = null, Search = HubSearch.None });
+        ForgetLeftHub(next);
         Keep("hub.json", JsonSerializer.SerializeToUtf8Bytes(KeptHub.Of(next, HubRole.Owner), CoreJson.Default.KeptHub));
         if (next != State.Hub || State.Role != HubRole.Owner) Use(next, HubRole.Owner);
         else ForgetOwnerKeyInHand();
@@ -3093,11 +3412,12 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     /// <summary>**This PC forgets a hub that it owns** (the last step of the first run's Start again, step 2's piece L4; the
     /// Mac's <c>FleetStore.forgetFleet</c>): what the store keeps of that hub goes, in memory and in its folder (the kept
-    /// hub, its reading, its chats, the seen marks and the drafts, and a write that waits for it and is not on its way),
-    /// and the store is as on a PC that was never given a hub, so the first page is the welcome page again. It asks the
-    /// hub nothing. <paramref name="hubServerDeleted"/>: the run deleted the hub's own server, so the key of the owner's
-    /// computer for that hub goes from the box too (the one that waits as well); a hub that stays alive keeps it, as the
-    /// Mac keeps its key. A store that is at another hub, or that is no owner's computer of it, forgets nothing.</summary>
+    /// hub, its reading, its chats, the seen marks, the drafts, the notifications' ledger, and a write that waits for it
+    /// and is not on its way), and the store is as on a PC that was never given a hub, so the first page is the welcome
+    /// page again. It asks the hub nothing. <paramref name="hubServerDeleted"/>: the run deleted the hub's own server, so
+    /// the key of the owner's computer for that hub goes from the box too (the one that waits as well); a hub that stays
+    /// alive keeps it, as the Mac keeps its key, and the search for a hub passes over it until the owner connects to it
+    /// (<see cref="FindHubAsync"/>). A store that is at another hub, or that is no owner's computer of it, forgets nothing.</summary>
     public void ForgetOwnedHub(Uri hub, bool hubServerDeleted)
     {
         var s = State;
@@ -3122,12 +3442,22 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             // (an outbox that cannot clear them keeps them, as before)
         }
-        foreach (var name in new[] { "hub.json", "snapshot.json", "chats.json", "seen.json", "drafts.json" }) Remove(name);
+        foreach (var name in new[] { "hub.json", "snapshot.json", "chats.json", "seen.json", "drafts.json", "notifications.json" }) Remove(name);
+        // The notifications' ledger of that fleet goes too, in memory as in its file. (staged.json stays: a staged file
+        // keeps the place that gave it, and goes up again to a hub of another place: FreshFilesAsync.)
+        lock (ledger)
+        {
+            ledger.Seen.Clear();
+            ledger.Warnings = null;
+        }
         if (hubServerDeleted && settings.Box is { } box && OwnerPcKey.Name(now) is { } keyName)
         {
             try { box.Remove(keyName); box.Remove(keyName + ".pending"); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
+        // A hub that stays alive keeps serving this PC: the search for a hub passes over it until the owner connects to it
+        // (the Mac's StartAgain.LeftHubs.note).
+        if (!hubServerDeleted) NoteLeftHub(now);
         ForgetOwnerKeyInHand();
         lastRequestTook = 0;
         // (the writes of other hubs, and the ones on their way, stay in the outbox and in the state, as the file holds them)
@@ -3138,16 +3468,53 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }, x.OutboxOrder, x.OutboxLanes, x.SendingScopes));
     }
 
+    /// <summary>The file of the hubs that "Start again" left alive (the Mac's <c>hubsLeftByStartAgain</c>): addresses
+    /// only, each as its host and port.</summary>
+    private const string LeftHubsFile = "left-hubs.json";
+
+    /// <summary>A hub's address as the list of left hubs keeps and compares it: its host in lower case, and its port.</summary>
+    private static string LeftName(Uri hub) => hub.Host.ToLowerInvariant() + ":" + hub.Port.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>The hubs that "Start again" left alive, which the search for a hub passes over.</summary>
+    private HashSet<string> LeftHubs() =>
+        Read(LeftHubsFile, CoreJson.Default.KeptLeftHubs)?.Hubs.ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>Whether the search for a hub passes over <paramref name="hub"/> (for a test).</summary>
+    internal bool PassesOver(Uri hub) => LeftHubs().Contains(LeftName(hub));
+
+    private void NoteLeftHub(Uri hub)
+    {
+        lock (leftGate)
+        {
+            var all = LeftHubs();
+            if (!all.Add(LeftName(hub))) return;
+            Keep(LeftHubsFile, JsonSerializer.SerializeToUtf8Bytes(new KeptLeftHubs(all.Order(StringComparer.Ordinal).ToList()), CoreJson.Default.KeptLeftHubs));
+        }
+    }
+
+    private void ForgetLeftHub(Uri hub)
+    {
+        lock (leftGate)
+        {
+            var all = LeftHubs();
+            if (!all.Remove(LeftName(hub))) return;
+            if (all.Count == 0) Remove(LeftHubsFile);
+            else Keep(LeftHubsFile, JsonSerializer.SerializeToUtf8Bytes(new KeptLeftHubs(all.Order(StringComparer.Ordinal).ToList()), CoreJson.Default.KeptLeftHubs));
+        }
+    }
+
+    /// <summary>One change of the list of left hubs at a time.</summary>
+    private readonly object leftGate = new();
+
     /// <summary>The owner's computer key in hand goes, so that the next <see cref="Unlock"/> reads the box again: after a
     /// claim, a new key, or another hub.</summary>
     private void ForgetOwnerKeyInHand() => Update(WithoutOwnerKey);
 
+    /// <summary>The key in hand goes, with what the store knew of it, in the step of the state (called in
+    /// <see cref="Update"/>, under <see cref="gate"/>).</summary>
     private StoreState WithoutOwnerKey(StoreState x)
     {
-        key = null;
-        keyWaits = false;
-        waitsRefused = null;
-        saidComputer = null;
+        keyHold = OwnerKeyHold.Empty;
         return x with { Key = KeyState.Locked, KeyDetail = null };
     }
 
@@ -3156,7 +3523,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// since stays where it is. A box value that does not open changes nothing here: the key stays as it is in hand.</summary>
     private void KeyTaken(Uri hub)
     {
-        if (!keyWaits || State.Role != HubRole.Owner || settings.Box is not { } box || key is not { } carried) return;
+        var hold = keyHold;
+        if (hold.Hand is not KeyHand.Waiting { Value: var carried } || State.Role != HubRole.Owner || settings.Box is not { } box) return;
         try
         {
             if (OwnerPcKey.Waiting(box, hub) != carried) return;
@@ -3167,16 +3535,15 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             return;
         }
-        keyWaits = false;
-        waitsRefused = null;
-        saidComputer = null;
+        // **Only the hold that it read** (compare and set): a Use of another hub, a new claim or a sign-out while the box
+        // was read put another hold in its place, which this promotion does not touch.
+        lock (gate)
+            if (ReferenceEquals(keyHold, hold)) keyHold = new OwnerKeyHold(new KeyHand.Kept(carried), null, null);
     }
 
     /// <summary>How long a key that waits and that the hub refused goes no more (the Mac's <c>waitsRetry</c>): a hub can
     /// take a registration after it answered the first call with that key.</summary>
     public static readonly TimeSpan WaitsRetry = TimeSpan.FromSeconds(30);
-    /// <summary>The key that waits and that the hub refused, with the uptime of that refusal.</summary>
-    private (string Key, double At)? waitsRefused;
 
     /// <summary>**The Mac's rule of two keys** (OwnerMacKey.signing and took): the hub refused the key of the owner's
     /// computer, and a key waits beside it, so the hub can hold the key that waits (a second claim whose answer was
@@ -3191,13 +3558,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private bool OtherOwnerKey(HubException e, Uri hub)
     {
         StoreState s;
-        string? before;
-        bool waitedBefore;
+        KeyHand before;
         lock (gate)
         {
             s = state;
-            before = key;
-            waitedBefore = keyWaits;
+            before = keyHold.Hand;
         }
         if (s.Hub != hub || s.Role != HubRole.Owner || settings.Box is not { } box ||
             e.Auth is not (OwnerPcKey.Required or OwnerPcKey.Mismatch))
@@ -3214,23 +3579,22 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
         lock (gate)
         {
-            if (state.Hub != hub || state.Fleet?.Db != s.Fleet?.Db || state.Role != HubRole.Owner || key != before ||
-                keyWaits != waitedBefore)
+            var hold = keyHold;
+            if (state.Hub != hub || state.Fleet?.Db != s.Fleet?.Db || state.Role != HubRole.Owner || hold.Hand != before)
                 return false;
-            if (keyWaits)
+            if (hold.Hand is KeyHand.Waiting { Value: var carried })
             {
-                if (key is { } carried) waitsRefused = (carried, clock.Uptime);
-                if (kept is not null && kept != key)
+                // the key that waits is refused too: the kept key goes again, and this one only after WaitsRetry
+                keyHold = hold with
                 {
-                    key = kept;
-                    keyWaits = false;
-                }
+                    Hand = kept is not null && kept != carried ? new KeyHand.Kept(kept) : hold.Hand,
+                    WaitsRefused = (carried, clock.Uptime),
+                };
                 return false;
             }
-            if (waits is null || waits == key) return false;
-            if (waitsRefused is { } refused && refused.Key == waits && clock.Uptime - refused.At < WaitsRetry.TotalSeconds) return false;
-            key = waits;
-            keyWaits = true;
+            if (waits is null || waits == hold.Hand.Key) return false;
+            if (hold.WaitsRefused is { } refused && refused.Key == waits && clock.Uptime - refused.At < WaitsRetry.TotalSeconds) return false;
+            keyHold = hold with { Hand = new KeyHand.Waiting(waits) };
             return true;
         }
     }
@@ -3315,12 +3679,12 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             var can = settings.Can.Distinct().Order(StringComparer.Ordinal).ToList();
             var held = await client.ComputerAsync(call, HubClient.DeviceKind, can, cancel);
-            saidComputer = place;
+            Said(place);
             return held.Kind == HubClient.DeviceKind;
         }
         catch (HubException e) when (e.Kind == HubErrorKind.InvalidResponse || e is { Kind: HubErrorKind.Refusal, Status: < 500 })
         {
-            saidComputer = place;
+            Said(place);
             return false;
         }
         catch (HubException)
@@ -3329,9 +3693,17 @@ public sealed partial class OwnerStore : IAsyncDisposable
         }
     }
 
+    /// <summary>The hub, generation and key that the hub heard this PC say what it is: kept with the key that it was said
+    /// with, under <see cref="gate"/>. A new key is told again (its own place).</summary>
+    private void Said((Uri Hub, string Database, string? Key) place)
+    {
+        lock (gate) keyHold = keyHold with { Said = place };
+    }
+
     private async Task SayComputerIfDueAsync(Uri hub, string database)
     {
-        if (State.Role != HubRole.Owner || saidComputer == (hub, database, key)) return;
+        var hold = keyHold;
+        if (State.Role != HubRole.Owner || hold.Said == (hub, database, hold.Hand.Key)) return;
         await SayComputerAsync();
     }
 
@@ -3376,8 +3748,11 @@ public sealed partial class OwnerStore : IAsyncDisposable
             Update(x => x with { KeyDetail = e.Message });
             return "Cannot take the key off this PC.";
         }
-        key = null;
-        Update(x => x with { Key = KeyState.None, Device = null });
+        Update(x =>
+        {
+            keyHold = keyHold with { Hand = KeyHand.None.Instance };
+            return x with { Key = KeyState.None, Device = null };
+        });
         return null;
     }
 
@@ -3545,17 +3920,23 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     // ---------------------------------------------------------------- the state and its change
 
-    private void Update(Func<StoreState, StoreState> change)
+    /// <returns>The version of the state that the change made (of the state as it was, when it changed nothing): a box of
+    /// the window counts its give from it (<see cref="BoxDraft.Give"/>), not from a later state that another change made
+    /// meanwhile.</returns>
+    private long Update(Func<StoreState, StoreState> change)
     {
+        long version;
         lock (gate)
         {
             var next = change(state);
-            if (ReferenceEquals(next, state)) return;
+            if (ReferenceEquals(next, state)) return state.Version;
             // "Keep it" lasts while the box's words hold a key, and a draft that held one stays out of the file until its
             // box is empty (KeyHold.Tidy)
             state = KeyHold.Tidy(next) with { Version = state.Version + 1 };
+            version = state.Version;
         }
         Raise();
+        return version;
     }
 
     /// <summary>Raises the change from the last raised state to the newest, in order: two updates at once give one or two
@@ -3610,27 +3991,44 @@ public sealed partial class OwnerStore : IAsyncDisposable
             }
         }
         Step(ReleaseHeld);
-        disposed = true;
-        Step(() => ageWatch?.Cancel());
-        Step(() => frontLoop?.Cancel());
-        Step(() => chatsCancel?.Cancel());
+        // **One step ends every loop** (under lifeGate): no loop starts after it, and each cancel that it takes ends once.
+        List<CancellationTokenSource> ended = [];
+        (Task Reading, CancellationTokenSource Cancel)? chats;
+        lock (lifeGate)
+        {
+            disposed = true;
+            if (front is FrontPhase.InFront { Loop: var loop }) ended.Add(loop);
+            front = FrontPhase.Behind.Instance;
+            if (ageWatch is { } age) ended.Add(age);
+            ageWatch = null;
+            ended.AddRange(StopWatchingLocked());
+            chats = chatsRead;
+        }
+        foreach (var source in ended) Step(() => End(source));
+        Step(() => Stop(chats?.Cancel));
+        // (and every wait of the store that polls: a write, a quick reply, a held answer's press, a replayed talk)
+        Step(lifetime.Cancel);
         Step(StopEvents);
         Step(() => EndOutputs(null));
-        Step(StopWatching);
         Step(CloseStateDB);
-        Step(() => { lock (pressWaits) foreach (var wait in pressWaits.Values) wait.Cancel.Cancel(); });
-        Step(() => { lock (answerWaits) foreach (var wait in answerWaits.Values) wait.Cancel.Cancel(); });
-        var reading = chatsReading;
+        Step(() =>
+        {
+            List<CancellationTokenSource> waits;
+            lock (gate) waits = [.. pressWaits.Values.Select(w => w.Cancel), .. answerWaits.Values.Select(w => w.Cancel)];
+            foreach (var wait in waits) Stop(wait);
+        });
         var rest = Task.Factory.StartNew(async () =>
         {
-            if (reading is not null)
+            if (chats is { } read)
             {
-                try { await reading.ConfigureAwait(false); }
+                try { await read.Reading.ConfigureAwait(false); }
                 catch (Exception) { }
+                read.Cancel.Dispose();
             }
             // Best effort at the exit: the process can end first. A send that it cuts is not lost (the outbox saved it
             // before it went), and loads as a request that waits, with Try again.
             client.Dispose();
+            lifetime.Dispose();
         }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default).Unwrap();
         Ending = rest;
         // The throws come as a task that is faulted at once, never from the call itself: a caller that does not wait for
@@ -3642,6 +4040,85 @@ public sealed partial class OwnerStore : IAsyncDisposable
 
     /// <summary>The dispose's own rest (the wait for the chats' read, the client's end), for a test.</summary>
     internal Task? Ending { get; private set; }
+
+    // ---------------------------------------------------------------- the store's own states
+
+    /// <summary>**Where the window stands for the store**, a closed set: never in front since the start, in front with the
+    /// cancel of its loop of reads, or behind (still open: a wake reads the fleet alone, and no reply is seen). A window
+    /// in front always has its loop, and one behind never has one.</summary>
+    internal abstract record FrontPhase
+    {
+        private FrontPhase() { }
+
+        public sealed record Never : FrontPhase
+        {
+            public static readonly Never Instance = new();
+        }
+
+        public sealed record InFront(CancellationTokenSource Loop) : FrontPhase;
+
+        public sealed record Behind : FrontPhase
+        {
+            public static readonly Behind Instance = new();
+        }
+    }
+
+    /// <summary>**The wait on the hub's changes**, a closed set: none, or one wait (GET /ui/wait, or the stream of
+    /// <c>ui_state_stream</c>) of one hub and generation, with its number and its cancel. A wait always has its cancel,
+    /// and none is held while the store waits on nothing.</summary>
+    internal abstract record WatchPhase
+    {
+        private WatchPhase() { }
+
+        public sealed record Idle : WatchPhase
+        {
+            public static readonly Idle Instance = new();
+        }
+
+        public sealed record Watching(int Id, Uri Hub, string Database, bool Stream, CancellationTokenSource Cancel) : WatchPhase;
+    }
+
+    /// <summary>The newest read of the checked outputs: its number, and its cancel while it runs (null once it ended, or
+    /// after Close).</summary>
+    private sealed record OutputsRead(long Operation, CancellationTokenSource? Cancel);
+
+    /// <summary>**The key in hand**, a closed set: none; the key that the box or the key store keeps; or the owner's
+    /// computer key that waits for its hub's answer to a claim whose answer was lost, which the first read that the hub
+    /// takes with it makes the kept key (<see cref="KeyTaken"/>). <see cref="StoreState.Key"/> shows both keys as
+    /// <see cref="KeyState.InHand"/>.</summary>
+    internal abstract record KeyHand
+    {
+        private KeyHand() { }
+
+        public sealed record None : KeyHand
+        {
+            public static readonly None Instance = new();
+        }
+
+        public sealed record Kept(string Value) : KeyHand;
+
+        public sealed record Waiting(string Value) : KeyHand;
+
+        /// <summary>The key that a call carries, or null.</summary>
+        public string? Key => this switch
+        {
+            Kept kept => kept.Value,
+            Waiting waiting => waiting.Value,
+            _ => null,
+        };
+
+        /// <summary>The kept key first, else the one that waits, else none.</summary>
+        public static KeyHand Of(string? kept, string? waiting) =>
+            kept is not null ? new Kept(kept) : waiting is not null ? new Waiting(waiting) : None.Instance;
+    }
+
+    /// <summary>The key in hand with what the store knows of it: the key that waits and that the hub refused, with the
+    /// uptime of that refusal (it goes no more for <see cref="WaitsRetry"/>), and the hub, generation and key that this PC
+    /// last told what it is (POST /ui/owner/computer). One value, written only under <see cref="gate"/>.</summary>
+    internal sealed record OwnerKeyHold(KeyHand Hand, (string Key, double At)? WaitsRefused, (Uri Hub, string Database, string? Key)? Said)
+    {
+        public static readonly OwnerKeyHold Empty = new(KeyHand.None.Instance, null, null);
+    }
 }
 
 /// <summary>A read that is asked for while it runs runs once more, and is never dropped (FleetCore's RunAgain): the calls
@@ -3725,6 +4202,9 @@ internal sealed record HeldComputer(string Kind, string Label, List<string> Can)
 
 /// <summary>The files that the owner picked, by composer; their bytes are in the folder `staged`, by request id.</summary>
 internal sealed record KeptLedger(Dictionary<string, long> Seen, Dictionary<string, string>? Warnings);
+
+/// <summary>left-hubs.json: the hubs that "Start again" left alive, each as its host and port.</summary>
+internal sealed record KeptLeftHubs(List<string> Hubs);
 
 internal sealed record KeptStaged(Dictionary<string, List<KeptFile>> Composers);
 

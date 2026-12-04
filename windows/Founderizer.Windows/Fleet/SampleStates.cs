@@ -787,7 +787,6 @@ public sealed partial class SampleSource
         ["by"] = "owner",
     };
 
-    /// <summary>The bytes of a file of a message in a picture: the picture and the logo of picture 4, and the prices.</summary>
     /// <summary>The three banners of the state "pictures", by their file names.</summary>
     private static readonly string[] Banners = ["banner-green.png", "banner-yellow.png", "banner-blue.png"];
 
@@ -800,6 +799,7 @@ public sealed partial class SampleSource
         return PlainPng(600, 600);
     }
 
+    /// <summary>The bytes of a file of a message in a picture: the picture and the logo of picture 4, and the prices.</summary>
     private static byte[] SampleFile(MessageAttachment file)
     {
         if (Array.IndexOf(Banners, file.Name) >= 0) return SampleBanner(file.Name);

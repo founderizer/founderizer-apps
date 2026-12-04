@@ -48,13 +48,14 @@ public static partial class Screens
     /// <summary>The page that the window opens on (FleetStore.home; windows-app-plan-v2.md, 5.1). A PC with no hub: in a
     /// window that has the welcome page (<see cref="StoreState.HasWelcome"/>), the welcome page once the PC's search
     /// found no Tailscale or no hub on it, else Add this PC, so a hub that the search finds opens Add this PC. A device
-    /// with no key: Add this PC. Then Needs you while a request is open; else the chat of the first agent whose role is
-    /// "manager". The owner's computer of a hub never opens on Add this PC: with no key it is known by its address.</summary>
+    /// with no key of its own yet (<see cref="StoreState.WaitsForItsFirstKey"/>): Add this PC. Then Needs you while a
+    /// request is open; else the chat of the first agent whose role is "manager". The owner's computer of a hub never
+    /// opens on Add this PC: with no key it is known by its address.</summary>
     public static Page FirstPage(StoreState s)
     {
         if (s.HasNoHub)
             return s.HasWelcome && s.Search is HubSearch.NoNetwork or HubSearch.NoHub ? Page.Welcome : Page.AddThisPc;
-        if (s.Role == HubRole.Device && s.Key == KeyState.None && s.Fleet is null) return Page.AddThisPc;
+        if (s.WaitsForItsFirstKey) return Page.AddThisPc;
         if (s.Fleet is { } fleet && fleet.Needs.Any(n => n.IsOpen)) return Page.Needs;
         return Page.Chat(ManagerName(s));
     }
@@ -2005,10 +2006,17 @@ public sealed class ClarifyField
     private long? need;
     private bool stands;
     private int given;
-    /// <summary>The text that the view put in the field: its change report is not his.</summary>
+    /// <summary>**The texts that the view put in the field and whose change reports did not come yet**, oldest first: a
+    /// report of one of them is not his, and neither is one of an older one. Two loads before the first report (a card
+    /// that folds while its words load) are two echoes, and the report of the first never takes the second for his.</summary>
+    private readonly List<string> echoes = [];
+    /// <summary>The last text that the view put in the field, until his first own change: the text box can report it
+    /// more than once, each time with the text that it has then.</summary>
     private string? set;
     /// <summary>The card whose field the store opened at his press, until the field stands.</summary>
     private long? cursorFor;
+    /// <summary>The most echoes held: a text box that never reports a load does not grow the list.</summary>
+    private const int EchoesHeld = 8;
 
     /// <summary>He pressed the link of card <paramref name="id"/>, and the store opened its field.</summary>
     public void Opened(long id) => cursorFor = id;
@@ -2022,7 +2030,12 @@ public sealed class ClarifyField
         if (now && (!stands || need != id || model!.Given != given)) load = model!.Draft;
         else if (!now && stands) load = "";
         if (load == text) load = null;
-        if (load is not null) set = load;
+        if (load is not null)
+        {
+            if (echoes.Count == EchoesHeld) echoes.RemoveAt(0);
+            echoes.Add(load);
+            set = load;
+        }
         need = id;
         stands = now;
         given = model?.Given ?? 0;
@@ -2035,11 +2048,15 @@ public sealed class ClarifyField
     /// field that does not stand.</summary>
     public long? Typed(string text)
     {
-        if (set is not null && text == set)
+        var echo = echoes.IndexOf(text);
+        if (echo >= 0)
         {
-            set = null;
+            echoes.RemoveRange(0, echo + 1);
             return null;
         }
+        if (set is not null && text == set) return null;
+        // his own change: what the view put in before it is reported no more
+        echoes.Clear();
         set = null;
         return stands ? need : null;
     }

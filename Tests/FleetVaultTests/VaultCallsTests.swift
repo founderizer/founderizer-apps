@@ -546,8 +546,14 @@ private extension VaultCalls {
         #expect(calls.release(entry))
         let result = child.run(request.plan, keep: 100, limit: 3)
         #expect(result.exit == 0 && service.received.count == 1)
-        // After the end: the identity stays, and the process is not in the record.
+        // After the end: the identity stays, and the process is not in the record. A save that fails there leaves the
+        // journal behind memory only until the next read of the journal saves it again (the bug: it stayed behind
+        // until another request happened to save).
+        store.fails = true
         #expect(!calls.end(entry))
+        #expect(try records(in: store) as NSArray == written)
+        store.fails = false
+        #expect(calls.recover())
         let kept: NSArray = [["request_id": request.call.requestID, "agent": "studio", "db": generation, "job": 31, "task": "T-7", "attempt": 2]]
         #expect(try records(in: store) as NSArray == kept)
         #expect(!calls.release(entry) && !calls.end(entry))

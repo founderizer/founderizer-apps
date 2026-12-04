@@ -102,6 +102,12 @@ public sealed partial record ManagerSetupMark(Uri Hub, string Db, string Agent, 
     /// (<see cref="TakeRename"/>).</summary>
     private static ManagerRenameNote? renamed;
 
+    /// <summary>The noted rename goes (<see cref="ManagerSetup.ForgetRunNotes"/>).</summary>
+    internal static void ForgetRename()
+    {
+        lock (Writes) renamed = null;
+    }
+
     /// <summary>Notes the rename of this manager before it goes.</summary>
     public static void NoteRename(Uri hub, string db, string was)
     {
@@ -355,7 +361,7 @@ public sealed record ManagerSetupView
 /// Not here (U3b's Server step and L6, and wave C): the drawing of the server's page, the slider's page and its root
 /// step on the hub's own server, and a change of provider. Their pages draw their frame alone, and do not take the
 /// window (<see cref="ManagerSetupScreens.TakesWindow"/>).</summary>
-public sealed class ManagerSetup
+public sealed class ManagerSetup : IDisposable
 {
     private readonly ManagerSetupSettings settings;
     private readonly AgentSetupModel model;
@@ -458,7 +464,8 @@ public sealed class ManagerSetup
         this.firstSetup = firstSetup;
         this.signInOnly = signInOnly;
         Mark = mark;
-        model = new AgentSetupModel(settings.Calls, mark.Agent, placing: firstSetup) { Provider = mark.Provider, Joined = mark.Joined };
+        // The model's state is under this setup's own gate: one lock for the pages' reads and the model's steps.
+        model = new AgentSetupModel(settings.Calls, mark.Agent, placing: firstSetup, gate: gate) { Provider = mark.Provider, Joined = mark.Joined };
         // The name's field opens on the manager's own name with capitals, never on its role, which is no name; and on the
         // suggestion when it has the hub's default (the Mac's typedName).
         typedName = mark.Agent == Install.ManagerName.Fallback ? Install.ManagerName.Suggested : AgentBook.Capitalized(mark.Agent);
@@ -482,6 +489,18 @@ public sealed class ManagerSetup
     }
 
     public ManagerSetupView View { get { lock (gate) return view; } }
+
+    /// <summary>**This setup is let go** (its hub or its mark changed, or the window left it for good): the server's page
+    /// stops its join and its hand-over, which otherwise run on behind it. Its loop ends with the window's own cancel.</summary>
+    public void Dispose() => Server?.Close();
+
+    /// <summary>**The notes of this run of the app about managers, forgotten** (Start again): the names that he went on from
+    /// and a rename on its way belong to the fleet that Start again takes away, not to the next one.</summary>
+    internal static void ForgetRunNotes()
+    {
+        lock (NamedOn) NamedOn.Clear();
+        ManagerSetupMark.ForgetRename();
+    }
 
     /// <summary>**The page shows again: a new visit** (the Mac's view, whose states start again when it opens): the command
     /// that gives the manager its server and its provider may go again by itself, a refusal and the words of a stop are

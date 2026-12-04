@@ -1,6 +1,7 @@
 import CryptoKit
 import FleetCore
 import Foundation
+import Synchronization
 import Testing
 import UserNotifications
 @testable import FleetMobile
@@ -900,5 +901,325 @@ extension DeviceRecoveryKey {
         let made = try new()
         _ = try EnrolmentKeys.moveIn(signing: nil, recovery: (holder: self, bytes: made.bytes))
         return made.publicKey
+    }
+}
+
+/// Multi-hub switching, per-hub Keychain isolation, legacy key migration, unclaimed hub detection, and `POST /claim`.
+@Suite("Multi-hub & owner claim", .serialized, .sharedPhoneState)
+struct MultiHubAndClaimTests {
+    private static let hubA = try! MobileClient.address("http://127.0.0.1:18765")
+    private static let hubB = try! MobileClient.address("http://127.0.0.1:18766")
+
+    /// Saves and restores UserDefaults keys and reading files touched by multi-hub store tests.
+    @MainActor private static func withCleanDefaults(_ body: () async throws -> Void) async throws {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("FleetMobile")
+        let files = ["snapshot.json", "chats.json"].map { support.appendingPathComponent($0) }
+        let keptFiles = files.map { try? Data(contentsOf: $0) }
+        let keys = ["hubAddress", MobileStore.savedHubsKey, MobileStore.legacyKeyHubKey,
+                    "composersPlace", "answerDraftsPlace", "mobileRepliesSeen"]
+        let saved = keys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
+        for k in ["hubAddress", MobileStore.savedHubsKey, MobileStore.legacyKeyHubKey] {
+            UserDefaults.standard.removeObject(forKey: k)
+        }
+        defer {
+            for (file, data) in zip(files, keptFiles) {
+                if let data { try? data.write(to: file, options: .atomic) }
+                else { try? FileManager.default.removeItem(at: file) }
+            }
+            for (k, v) in saved {
+                if let v { UserDefaults.standard.set(v, forKey: k) }
+                else { UserDefaults.standard.removeObject(forKey: k) }
+            }
+        }
+        try await body()
+    }
+
+    @MainActor @Test("Per-hub Keychain keys stay isolated and legacy single key migrates on first load")
+    func perHubKeychainIsolationAndLegacyMigration() async throws {
+        try await Self.withCleanDefaults {
+            let prefix = "device-key-multihub-isolation"
+            let base = DeviceKey(account: prefix)
+            let keyA = base.forHub(Self.hubA)
+            let keyB = base.forHub(Self.hubB)
+            defer {
+                try? base.remove()
+                try? keyA.remove()
+                try? keyB.remove()
+            }
+            try? base.remove(); try? keyA.remove(); try? keyB.remove()
+
+            // Two hubs keep independent Keychain entries.
+            try keyA.save("secret-for-hub-a")
+            try keyB.save("secret-for-hub-b")
+            #expect(try keyA.pressKey() == "secret-for-hub-a")
+            #expect(try keyB.pressKey() == "secret-for-hub-b")
+            try keyA.remove()
+            #expect(!keyA.has)
+            #expect(try keyB.pressKey() == "secret-for-hub-b")
+            try keyB.remove()
+
+            // Legacy single-hub migration: existing unscoped key migrates into the configured hub on first load.
+            try base.save("legacy-main-hub-key")
+            UserDefaults.standard.set(Self.hubA.absoluteString, forKey: "hubAddress")
+            let store = MobileStore(deviceKey: base)
+            #expect(store.savedHubs == [Self.hubA.absoluteString])
+            #expect(store.keyState == .locked)
+            #expect(store.deviceKey.has)
+            #expect(try store.deviceKey.pressKey() == "legacy-main-hub-key")
+            // Legacy item removed after migration so a second hub never inherits it.
+            #expect(!base.has)
+            #expect(!keyB.has)
+        }
+    }
+
+    @MainActor @Test("Multi-hub add, switch, scoped forget, and active hub delete keep keys and state isolated")
+    func multiHubSwitchingAddingDeletingAndScopedForget() async throws {
+        try await Self.withCleanDefaults {
+            ClaimMockProtocol.reset()
+            ClaimMockProtocol.setMode(forPort: 18765, .claimed(db: "gen-hub-a"))
+            ClaimMockProtocol.setMode(forPort: 18766, .claimed(db: "gen-hub-b"))
+            let prefix = "device-key-multihub-switch"
+            let presence = PresenceStandIn()
+            let base = DeviceKey(account: prefix)
+            let keyA = base.forHub(Self.hubA)
+            let keyB = base.forHub(Self.hubB)
+            defer {
+                try? base.remove(); try? keyA.remove(); try? keyB.remove()
+                ClaimMockProtocol.reset()
+            }
+            try? base.remove(); try? keyA.remove(); try? keyB.remove()
+            try keyA.save("key-for-hub-a")
+
+            UserDefaults.standard.set(Self.hubA.absoluteString, forKey: "hubAddress")
+            let client = MobileClient(answering: ClaimMockProtocol.host, with: ClaimMockProtocol.self)
+            let store = MobileStore(deviceKey: base.answering(presence), client: client)
+            #expect(store.savedHubs == [Self.hubA.absoluteString])
+            #expect(store.keyState == .locked)
+
+            // Add Hub B via connect(): savedHubs grows, active switches to Hub B, Hub A's key stays intact.
+            store.addressText = Self.hubB.absoluteString
+            await store.connect()
+            #expect(store.savedHubs == [Self.hubA.absoluteString, Self.hubB.absoluteString])
+            #expect(store.hub == Self.hubB)
+            #expect(store.keyState == .none)
+            #expect(store.snapshot?.db == "gen-hub-b")
+            #expect(try keyA.pressKey() == "key-for-hub-a")
+
+            // Forget key on Hub B only removes Hub B's key, never Hub A's.
+            try keyB.save("key-for-hub-b")
+            #expect(store.forgetKey() == nil)
+            #expect(!keyB.has && store.keyState == .none)
+            #expect(try keyA.pressKey() == "key-for-hub-a")
+
+            // Re-save Hub B's key, then switch back to Hub A (unlocks Hub A's key and sends Bearer key-for-hub-a).
+            try keyB.save("key-for-hub-b-2")
+            let switching = Task { await store.switchHub(Self.hubA.absoluteString) }
+            while !presence.asked { try await Task.sleep(for: .milliseconds(10)) }
+            presence.answer("key-for-hub-a")
+            await switching.value
+            #expect(store.hub == Self.hubA)
+            #expect(store.keyState == .ready)
+            #expect(store.snapshot?.db == "gen-hub-a")
+            #expect(ClaimMockProtocol.lastAuth(forPort: 18765) == "Bearer key-for-hub-a")
+
+            // Delete active Hub A: removes Hub A's Keychain key and switches to first remaining hub (Hub B).
+            let removing = Task { await store.removeHub(Self.hubA.absoluteString) }
+            while !presence.asked { try await Task.sleep(for: .milliseconds(10)) }
+            presence.answer("key-for-hub-b-2")
+            await removing.value
+            #expect(store.savedHubs == [Self.hubB.absoluteString])
+            #expect(store.hub == Self.hubB)
+            #expect(!keyA.has)
+            #expect(try keyB.pressKey() == "key-for-hub-b-2")
+            #expect(ClaimMockProtocol.lastAuth(forPort: 18766) == "Bearer key-for-hub-b-2")
+        }
+    }
+
+    @Test("Claim code normalization and refusal messages match hubsetup.py rules")
+    func claimCodeNormalizationAndRefusals() {
+        #expect(MobileClient.normalizedClaimCode("abcd-efgh-jklm") == "ABCDEFGHJKLM")
+        #expect(MobileClient.normalizedClaimCode(" abcd efgh 2345 ") == "ABCDEFGH2345")
+        #expect(MobileClient.normalizedClaimCode("ABCDEFGHJKLM") == "ABCDEFGHJKLM")
+        #expect(MobileClient.normalizedClaimCode("ABCD-EFGH") == nil)
+        #expect(MobileClient.normalizedClaimCode("ABCD-EFGH-JKL") == nil)
+        #expect(MobileClient.normalizedClaimCode("ABCD-EFGH-JKLMN") == nil)
+        for confusing in ["ABCD-EFGH-JKL0", "ABCD-EFGH-JKL1", "ABCD-EFGH-JKLI", "ABCD-EFGH-JKLO"] {
+            #expect(MobileClient.normalizedClaimCode(confusing) == nil)
+        }
+        let wrong = MobileError.claimWords(.refusal(HubRefusal(status: 403, hubWords: "wrong"), auth: nil))
+        let used = MobileError.claimWords(.refusal(HubRefusal(status: 410, hubWords: "used"), auth: nil))
+        let limit = MobileError.claimWords(.refusal(HubRefusal(status: 429, hubWords: "too many"), auth: nil))
+        let offline = MobileError.claimWords(.noAnswer)
+        #expect(MobileError.refusedCode(wrong) && MobileError.refusedCode(used) && MobileError.refusedCode(limit))
+        #expect(!MobileError.refusedCode(offline))
+        #expect(Set([wrong, used, limit, offline]).count == 4)
+    }
+
+    @MainActor @Test("Unclaimed hub detection, POST /claim SHA-256 key protocol, refusals, and subsequent Bearer auth")
+    func unclaimedHubDetectionAndPostClaimProtocol() async throws {
+        try await Self.withCleanDefaults {
+            ClaimMockProtocol.reset()
+            let prefix = "device-key-claim-check"
+            let base = DeviceKey(account: prefix)
+            let keyA = base.forHub(Self.hubA)
+            defer {
+                try? base.remove(); try? keyA.remove()
+                ClaimMockProtocol.reset()
+            }
+            try? base.remove(); try? keyA.remove()
+
+            let client = MobileClient(answering: ClaimMockProtocol.host, with: ClaimMockProtocol.self)
+            // Normal hub (GET /claim -> 404) is claimed; external non-loopback host is never probed in tests.
+            ClaimMockProtocol.setMode(forPort: 18765, .claimed(db: "gen-normal"))
+            #expect(!(await client.isUnclaimed(at: Self.hubA)))
+            let external = try MobileClient.address("http://100.96.10.20:8765")
+            #expect(!(await client.isUnclaimed(at: external)))
+
+            // Unclaimed hub (GET /claim -> 200 script, GET /ui/mobile -> 404).
+            ClaimMockProtocol.setMode(forPort: 18765, .unclaimed(postStatus: 403, keptHeader: false))
+            #expect(await client.isUnclaimed(at: Self.hubA))
+
+            let store = MobileStore(deviceKey: base, client: client)
+            store.addressText = Self.hubA.absoluteString
+            await store.connect()
+            #expect(store.hubUnclaimed && store.readError == nil)
+
+            // Refusals 403, 410, 429 surface concise messages and store no key.
+            for (status, expected) in [(403, MobileError.claimCodeDidNotWork),
+                                       (410, MobileError.claimCodeUsed),
+                                       (429, MobileError.tooManyClaimCodes)] {
+                ClaimMockProtocol.setMode(forPort: 18765, .unclaimed(postStatus: status, keptHeader: false))
+                #expect(await store.claim(code: "ABCD-EFGH-JKLM", read: false) == expected)
+                #expect(!keyA.has)
+            }
+
+            // 200 without X-Fleet-Owner-Key: kept stores no key.
+            ClaimMockProtocol.setMode(forPort: 18765, .unclaimed(postStatus: 200, keptHeader: false))
+            #expect(await store.claim(code: "ABCD-EFGH-JKLM", read: false) == nil)
+            #expect(!keyA.has && !store.hubUnclaimed)
+
+            // 200 with lowercase x-fleet-owner-key: kept sends SHA-256 (never raw key) and saves raw key.
+            ClaimMockProtocol.setMode(forPort: 18765, .unclaimed(postStatus: 200, keptHeader: true))
+            await store.checkUnclaimed()
+            #expect(store.hubUnclaimed)
+            #expect(await store.claim(code: "abcd-efgh-jklm", read: false) == nil)
+
+            let sent = try #require(ClaimMockProtocol.lastClaimPost(forPort: 18765))
+            let storedKey = try #require(try keyA.pressKey())
+            #expect(storedKey.count == 64)
+            #expect(sent.body == "ABCDEFGHJKLM")
+            #expect(sent.contentType?.lowercased().hasPrefix("text/plain") == true)
+            #expect(sent.keyHeader == OwnerMacKey.digest(storedKey))
+            #expect(sent.keyHeader != storedKey)
+            #expect(store.keyState == .ready && !store.hubUnclaimed)
+
+            // Subsequent requests to the now-claimed hub carry Authorization: Bearer <raw_key>.
+            ClaimMockProtocol.setMode(forPort: 18765, .claimed(db: "gen-after-claim"))
+            await store.refresh()
+            #expect(store.snapshot?.db == "gen-after-claim")
+            #expect(ClaimMockProtocol.lastAuth(forPort: 18765) == "Bearer \(storedKey)")
+        }
+    }
+}
+
+/// In-process URLProtocol simulating claimed and unclaimed (`hubsetup.py` `ClaimServer`) hubs on `127.0.0.1`.
+private final class ClaimMockProtocol: URLProtocol {
+    static let host = "127.0.0.1"
+
+    enum Mode: Sendable {
+        case claimed(db: String)
+        case unclaimed(postStatus: Int, keptHeader: Bool)
+    }
+
+    struct ClaimPost: Sendable {
+        let body: String
+        let contentType: String?
+        let keyHeader: String?
+    }
+
+    struct State: Sendable {
+        var modes: [Int: Mode] = [:]
+        var lastAuth: [Int: String] = [:]
+        var lastClaimPost: [Int: ClaimPost] = [:]
+    }
+
+    private static let state = Mutex(State())
+
+    static func reset() { state.withLock { $0 = State() } }
+    static func setMode(forPort port: Int, _ mode: Mode) { state.withLock { $0.modes[port] = mode } }
+    static func lastAuth(forPort port: Int) -> String? { state.withLock { $0.lastAuth[port] } }
+    static func lastClaimPost(forPort port: Int) -> ClaimPost? { state.withLock { $0.lastClaimPost[port] } }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host?.lowercased() == host
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let port = url.port else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let path = url.path
+        let method = request.httpMethod ?? "GET"
+        let mode = Self.state.withLock { $0.modes[port] }
+        if let auth = request.value(forHTTPHeaderField: "Authorization") {
+            Self.state.withLock { $0.lastAuth[port] = auth }
+        }
+
+        let (status, headers, body): (Int, [String: String], Data)
+        switch (mode, method, path) {
+        case (.unclaimed, "GET", "/claim"):
+            status = 200
+            headers = ["Content-Type": "text/plain; charset=utf-8"]
+            body = Data("#!/bin/sh\n# FLEET_CLAIM=XXXX-XXXX-XXXX\ncurl -X POST http://127.0.0.1:\(port)/claim\n".utf8)
+        case (.unclaimed(let postStatus, let keptHeader), "POST", "/claim"):
+            let rawBody = Self.readBody(of: request)
+            let post = ClaimPost(body: String(data: rawBody, encoding: .utf8) ?? "",
+                                 contentType: request.value(forHTTPHeaderField: "Content-Type"),
+                                 keyHeader: request.value(forHTTPHeaderField: OwnerMacKey.claimHeader))
+            Self.state.withLock { $0.lastClaimPost[port] = post }
+            status = postStatus
+            var h = ["Content-Type": "text/plain; charset=utf-8"]
+            if postStatus == 200 && keptHeader { h["x-fleet-owner-key"] = "kept" }
+            headers = h
+            body = Data((postStatus == 200 ? "Founderizer: claimed\n" : "Founderizer: refused\n").utf8)
+        case (.unclaimed, _, _):
+            status = 404
+            headers = ["Content-Type": "text/plain; charset=utf-8"]
+            body = Data("Founderizer: this is the hub installer, and it serves only the claim.\n".utf8)
+        case (.claimed(let db), "GET", "/ui/mobile"):
+            status = 200
+            headers = ["Content-Type": "application/json"]
+            body = Data("""
+                {"schema_version":1,"time":1800000000,"db":"\(db)","agents":[],"needs":[],"tasks":[],"recent":[],"holds":[],"outcomes":[],"ui_features":["mobile"]}
+                """.utf8)
+        default:
+            status = 404
+            headers = ["Content-Type": "application/json"]
+            body = Data(#"{"error":"not found"}"#.utf8)
+        }
+
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    private static func readBody(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count > 0 { data.append(buffer, count: count) } else { break }
+        }
+        return data
     }
 }

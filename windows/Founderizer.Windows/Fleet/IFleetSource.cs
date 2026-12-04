@@ -37,7 +37,10 @@ public interface IFleetSource : IAsyncDisposable
     void OpenTask(long? task);
 
     /// <summary>His words in a chat's composer, kept as he types.</summary>
-    void SetDraft(string agent, string text);
+    long SetDraft(string agent, string text);
+
+    /// <summary>His words in a task's guidance box, kept as he types (<see cref="StoreState.GuidanceDrafts"/>).</summary>
+    long SetGuidanceDraft(long task, string text);
 
     /// <summary>Adds, updates or removes a compact quoted reply chip in a chat or task composer.</summary>
     void AddQuote(string composer, ChatQuote quote);
@@ -91,7 +94,7 @@ public interface IFleetSource : IAsyncDisposable
     Task<string?> ControlAsync(long task, TaskControl action);
 
     /// <summary>Guidance for a task.</summary>
-    Task<string?> GuideAsync(long task, string text);
+    Task<string?> GuideAsync(long task, string? text = null);
 
     /// <summary>A press on a card's link Needs clarification: its field stands in the link's place. True when it stands.</summary>
     bool OpenClarify(long need);

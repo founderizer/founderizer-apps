@@ -41,23 +41,76 @@ extension FleetTask {
         return GuidanceFiles.pictureRuntimes.contains(agent.runtime) ? .shown : .texts
     }
 
-    /// **His own words, when the task is what he asked an agent for in that agent's chat** (`start_task`), or nil. The
-    /// hub opens such a task for the agent's line (the manager or a lead is its requester) and writes his message as its
-    /// details after a fixed sentence (`hub.py` `HISTORY_OWNER_TASK`, and `HISTORY_OWNER_TASK_BEFORE` before 3
-    /// November 2026), which its own history reads in the same way. The task's thread shows them as his message, not as
-    /// the words of its requester.
-    public var ownersWords: String? {
-        for opening in Self.ownersOpenings where details.hasPrefix(opening) {
+    /// **The request of a task that a message in an agent's chat asked for** (`start_task`), or nil. The hub opens such a
+    /// task for the agent's line (the manager or a lead is its requester) and writes the message as its details after a
+    /// fixed sentence that says whose hand sent it (`hub.py` `HISTORY_CHAT_TASKS`), which its own history reads in the
+    /// same way. The task's page shows the words as a message of his chat, not as the words of its requester.
+    public var chatRequest: TaskChatRequest? {
+        for (opening, hand) in Self.chatOpenings where details.hasPrefix(opening) {
             guard let chat = details.range(of: "'s chat: ", range: details.index(details.startIndex, offsetBy: opening.count)..<details.endIndex)
             else { return nil }
             let words = details[chat.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-            return words.isEmpty ? nil : words
+            return words.isEmpty ? nil : TaskChatRequest(words: words, hand: hand)
         }
         return nil
     }
 
-    /// The hub's openings of a task that the owner asked for in an agent's chat: hub data, never shown.
-    static let ownersOpenings = ["The owner asked for this in their own words, in ", "The owner asked for this in his own words, in "]
+    /// **His own words, when the task is what he asked an agent for in that agent's chat** (`chatRequest` with no other
+    /// hand), or nil: what another hand sent for him there, and the words of a forward, are not his.
+    public var ownersWords: String? {
+        guard let request = chatRequest, request.hand == nil else { return nil }
+        return request.words
+    }
+
+    /// The hub's openings of a task that a message in an agent's chat asked for (`HISTORY_CHAT_TASKS`), each with the
+    /// hand of the message as `OwnerHand` names it: hub data, never shown. His own words, with no other hand
+    /// (`HISTORY_OWNER_TASK`, and `HISTORY_OWNER_TASK_BEFORE` before 3 November 2026); an AI session's, a program's and a
+    /// connected app's (`HISTORY_TOOL_TASK`, `HISTORY_PROGRAM_TASK`, `HISTORY_APP_TASK`); and words that he forwarded
+    /// from a chat app (`HISTORY_FORWARD_TASK`), which his hand sent and another person wrote (`TaskChatRequest.forward`).
+    static let chatOpenings: [(opening: String, hand: String?)] = [
+        ("The owner asked for this in their own words, in ", nil),
+        ("The owner asked for this in his own words, in ", nil),
+        ("An AI session that acts for the owner asked for this in ", "tool"),
+        ("A program on one of the owner's devices asked for this in ", "other"),
+        ("An app that the owner connected asked for this in ", "connected"),
+        ("The owner forwarded words that are not their own, in ", TaskChatRequest.forward),
+    ]
+}
+
+
+/// **A request that a message in an agent's chat gave a task** (`FleetTask.chatRequest`): its words, and the hand
+/// that sent the message, which `OwnerHand` draws as his chat draws it: his own words in his filled bubble, and the
+/// words of an AI session, a program or a connected app in the bubble's outline. Words that he forwarded from a chat app
+/// stand in the outline too, as the filled bubble is always his own words, and he is the one who asked. A task carries
+/// no program of the AI session, so its bubble has no mark.
+public struct TaskChatRequest: Equatable, Sendable {
+    /// The message's words.
+    public let words: String
+    /// The hand that sent the message (`tool`, `other`, `connected`), `forward` for words that he forwarded, or nil for
+    /// his own words.
+    public let hand: String?
+
+    /// The Task page's name for words that his own hand forwarded from a chat app (the hub's `chat_in.forwarded`): no
+    /// hand of `OwnerHand`'s, so its look is the outline with no mark.
+    public static let forward = "forward"
+
+    /// Whether he asked for the task: his own words, or words that he forwarded.
+    public var byOwner: Bool { hand == nil || hand == Self.forward }
+
+    /// The look of the request's bubble (`OwnerHand.look`).
+    public var look: OwnerHand.Look { OwnerHand.look(features: [OwnerHand.feature], hand: hand, runtime: nil) }
+
+    /// **Who asked, in the Task panel's row**: "Asked by you" for his own words and his forward; else the hand, in the
+    /// words of a list of chats for a message that it sent (`OwnerHand.rowLine`), never the agent that the hub makes its
+    /// requester.
+    public var askedBy: String {
+        switch hand {
+        case nil, .some(Self.forward): return String(l10n: "Asked by you")
+        case "tool": return String(l10n: "Asked by your AI session")
+        case "connected": return String(l10n: "Asked by a connected app")
+        default: return String(l10n: "Asked by a program")
+        }
+    }
 }
 
 

@@ -5,15 +5,38 @@ import FleetSetupIPC
 import Security
 
 final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendable {
+    /// Each state below changes only on this queue.
     private let queue = DispatchQueue(label: "fleet.setup.executor")
-    private var process: pid_t = 0
-    private var input: FileHandle?
-    private var events: [SetupEvent] = []
-    private var timeline = SetupTimeline()
-    private var failure = ""
-    private var lineBuffer = Data()
-    private var retainedBytes = 0
-    private var running = false
+
+    /// The executor's process, from its start to the status that the reader took (`launch`).
+    private struct Child {
+        let pid: pid_t
+        let input: FileHandle
+    }
+
+    /// **The executor's life.** `running` takes answers; `stopping` got SIGTERM and holds the one timer of its SIGKILL,
+    /// takes no answer, and gets no second signal or timer; `idle` has no process. The reader reaps the process on this
+    /// queue and makes the run `idle` in the same step, so a pid that a signal names is always still the executor's.
+    private enum Phase {
+        case idle
+        case running(Child)
+        case stopping(Child, kill: DispatchWorkItem)
+    }
+
+    /// What one run said: its events, its timeline, its failure, and the part of a line that has not ended yet. A new
+    /// run gets a new record only once its process started, so a start that fails leaves the last run's words.
+    private struct Record {
+        var events: [SetupEvent] = []
+        var timeline = SetupTimeline()
+        var failure = ""
+        var lineBuffer = Data()
+        var retainedBytes = 0
+    }
+
+    private var phase = Phase.idle
+    private var record = Record()
+    /// The app reads a run as running until its process ended, also while it stops.
+    private var running: Bool { if case .idle = phase { false } else { true } }
     private let screenSharing = ScreenSharingTunnels()
     private let kit = Bundle.main.resourceURL!.appendingPathComponent("FleetKit")
     /// The Python of this Mac for the bundled installer. The system's counts only with the developer tools: without
@@ -77,8 +100,10 @@ final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendab
                 guard let python, FileManager.default.fileExists(atPath: kit.appendingPathComponent("onboard.py").path) else {
                     reply(false, "The setup executor is not included in this build."); return
                 }
-                events = []; timeline = SetupTimeline(); failure = ""; retainedBytes = 0; lineBuffer = Data()
-                try launch(python: python, arguments: config.arguments, isolated: config.isolatedClient == true)
+                let (child, output) = try launch(python: python, arguments: config.arguments, isolated: config.isolatedClient == true)
+                record = Record()
+                phase = .running(child)
+                read(output, of: child.pid)
                 reply(true, "")
             } catch { reply(false, "Setup could not start. Check the server fields and local Python installation.") }
         }
@@ -86,21 +111,22 @@ final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendab
 
     func readEvents(after: Int, reply: @escaping (Data, Bool, String) -> Void) {
         queue.sync {
-            let batch = events.filter { $0.seq > after }.prefix(100)
-            reply((try? JSONEncoder().encode(Array(batch))) ?? Data("[]".utf8), running, failure)
+            let batch = record.events.filter { $0.seq > after }.prefix(100)
+            reply((try? JSONEncoder().encode(Array(batch))) ?? Data("[]".utf8), running, record.failure)
         }
     }
 
     func answer(prompt: String, value: Data, reply: @escaping (Bool) -> Void) {
         queue.sync {
-            guard running, let pending = timeline.prompt, pending.id == prompt, value.count < 4096,
+            // Only a run that is not stopping takes an answer.
+            guard case .running(let child) = phase, let pending = record.timeline.prompt, pending.id == prompt, value.count < 4096,
                   let answer = try? JSONSerialization.jsonObject(with: value, options: .fragmentsAllowed) else { reply(false); return }
             guard pending.accepts(answer) else { reply(false); return }
             do {
                 var line = try JSONSerialization.data(withJSONObject: ["prompt": prompt, "answer": answer])
                 line.append(10)
-                try input?.write(contentsOf: line)
-                timeline.answered(prompt)
+                try child.input.write(contentsOf: line)
+                record.timeline.answered(prompt)
                 reply(true)
             } catch { reply(false) }
         }
@@ -115,17 +141,58 @@ final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendab
     }
     func disconnected() { screenSharing.closeAll(); queue.async { self.stop() } }
     /// SIGTERM to the executor's process group ends a normal executor at once. The SIGKILL after 5 seconds is only for
-    /// a child that ignores SIGTERM itself.
+    /// a child that ignores SIGTERM itself. A run that stops already gets nothing more: one signal, one timer. On the
+    /// queue.
     private func stop() {
-        guard process > 0 else { return }
-        let pid = process
-        kill(-pid, SIGTERM)
-        queue.asyncAfter(deadline: .now() + 5) {
-            if self.process == pid { kill(-pid, SIGKILL) }
+        guard case .running(let child) = phase else { return }
+        kill(-child.pid, SIGTERM)
+        let pid = child.pid
+        let killer = DispatchWorkItem { [weak self] in
+            // The reader's end cancels this; a timer that ran already finds the run idle, or another run.
+            guard let self, case .stopping(let stopping, _) = self.phase, stopping.pid == pid else { return }
+            Darwin.kill(-pid, SIGKILL)
+        }
+        phase = .stopping(child, kill: killer)
+        queue.asyncAfter(deadline: .now() + 5, execute: killer)
+    }
+
+    /// The end of the run of `pid`, after the reader took its status. On the queue.
+    private func ended(_ pid: pid_t, status: Int32) {
+        let child: Child
+        switch phase {
+        case .running(let running) where running.pid == pid: child = running
+        case .stopping(let stopping, let kill) where stopping.pid == pid: kill.cancel(); child = stopping
+        default: return
+        }
+        try? child.input.close()
+        phase = .idle
+        if record.timeline.result == nil && record.failure.isEmpty {
+            record.failure = "Setup ended before verification (status \(status >> 8), signal \(status & 127)). Resume to check the server before continuing."
         }
     }
 
-    private func launch(python: String, arguments: [String], isolated: Bool) throws {
+    /// Reads the executor's lines until its end, then takes its status: off the queue, with each step on it.
+    private func read(_ output: FileHandle, of pid: pid_t) {
+        DispatchQueue.global(qos: .utility).async {
+            while true {
+                let data = output.availableData
+                if data.isEmpty { break }
+                self.queue.sync { self.consume(data, of: pid) }
+            }
+            // The wait leaves the status with the system, and the reap is on the queue: a signal of `stop` (also the
+            // timer's), which is on the queue too, thus never names a pid that was reaped and can be another process's.
+            var info = siginfo_t()
+            while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) < 0 && errno == EINTR {}
+            self.queue.sync {
+                var status: Int32 = 0
+                while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+                self.ended(pid, status: status)
+            }
+        }
+    }
+
+    /// Starts the executor: its process and its two pipes, or a throw with nothing left running.
+    private func launch(python: String, arguments: [String], isolated: Bool) throws -> (Child, FileHandle) {
         // Move pipe descriptors above stdio before spawn actions; this avoids dup2 collisions.
         func channel() throws -> [Int32] {
             var raw: [Int32] = [0, 0]
@@ -178,44 +245,32 @@ final class SetupService: NSObject, FleetSetupServiceProtocol, @unchecked Sendab
         defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
         var pid: pid_t = 0
         guard posix_spawn(&pid, python, &actions, &attributes, &argv, &envp) == 0 else { throw SetupError.invalidConfiguration }
-        input = FileHandle(fileDescriptor: stdin[1], closeOnDealloc: true)
+        let input = FileHandle(fileDescriptor: stdin[1], closeOnDealloc: true)
         let output = FileHandle(fileDescriptor: stdout[0], closeOnDealloc: true)
         opened.removeAll { [stdin[1], stdout[0]].contains($0) }
-        process = pid; running = true
-        let childPID = pid
-        DispatchQueue.global(qos: .utility).async {
-            while true {
-                let data = output.availableData
-                if data.isEmpty { break }
-                self.queue.sync { self.consume(data) }
-            }
-            var status: Int32 = 0
-            while waitpid(childPID, &status, 0) < 0 && errno == EINTR {}
-            self.queue.sync {
-                self.running = false; self.process = 0
-                try? self.input?.close()
-                self.input = nil
-                if self.timeline.result == nil && self.failure.isEmpty {
-                    self.failure = "Setup ended before verification (status \(status >> 8), signal \(status & 127)). Resume to check the server before continuing."
-                }
-            }
-        }
+        return (Child(pid: pid, input: input), output)
     }
 
-    private func consume(_ data: Data) {
-        guard failure.isEmpty else { return }
-        lineBuffer.append(data)
-        guard lineBuffer.count <= 1_048_576 else { failure = "Setup status exceeded its size limit."; stop(); return }
-        while let end = lineBuffer.firstIndex(of: 10) {
-            let line = Data(lineBuffer[..<end]); lineBuffer.removeSubrange(...end)
+    /// The executor's output, for the run of `pid` only. On the queue.
+    private func consume(_ data: Data, of pid: pid_t) {
+        switch phase {
+        case .running(let child) where child.pid == pid: break
+        case .stopping(let child, _) where child.pid == pid: break
+        default: return
+        }
+        guard record.failure.isEmpty else { return }
+        record.lineBuffer.append(data)
+        guard record.lineBuffer.count <= 1_048_576 else { record.failure = "Setup status exceeded its size limit."; stop(); return }
+        while let end = record.lineBuffer.firstIndex(of: 10) {
+            let line = Data(record.lineBuffer[..<end]); record.lineBuffer.removeSubrange(...end)
             if line.isEmpty { continue }
             do {
                 let event = try JSONDecoder().decode(SetupEvent.self, from: line)
-                try timeline.append(event)
-                retainedBytes += line.count
-                guard retainedBytes <= 4_194_304 else { throw SetupError.invalidEvent }
-                events.append(event)
-            } catch { failure = "Setup returned an invalid status. Resume to check the server."; stop(); return }
+                try record.timeline.append(event)
+                record.retainedBytes += line.count
+                guard record.retainedBytes <= 4_194_304 else { throw SetupError.invalidEvent }
+                record.events.append(event)
+            } catch { record.failure = "Setup returned an invalid status. Resume to check the server."; stop(); return }
         }
     }
 }

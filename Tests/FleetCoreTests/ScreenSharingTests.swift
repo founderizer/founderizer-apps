@@ -30,7 +30,7 @@ struct ScreenSharingTests {
         let forward = try #require(mac.forwardArguments(controlPath: "/tmp/c", localPort: 15000))
         #expect(forward.contains("127.0.0.1:15000:127.0.0.1:5900"))
         let master = try #require(mac.masterArguments(controlPath: "/tmp/c"))
-        #expect(!master.contains("-i") && master.suffix(5) == ["-p", "22", "-l", "owner-example", "100.64.0.3"])
+        #expect(!master.contains("-i") && master.suffix(6) == ["-p", "22", "-l", "owner-example", "--", "100.64.0.3"])
         let old = Data(#"{"address":"100.64.0.3","user":"owner-example","port":22}"#.utf8)    // a connection of before
         #expect(try JSONDecoder().decode(ScreenSharingConnection.self, from: old) == mac)
     }
@@ -48,7 +48,7 @@ struct ScreenSharingTests {
         let master = try #require(alpha.masterArguments(controlPath: "/tmp/c"))
         #expect(master.contains("StrictHostKeyChecking=yes") && master.contains("IdentitiesOnly=yes"))
         #expect(master[master.firstIndex(of: "-i")! + 1] == "/Users/owner/.ssh/fleet_ed25519")
-        #expect(master.suffix(5) == ["-p", "22", "-l", "root", "100.80.1.7"])
+        #expect(master.suffix(6) == ["-p", "22", "-l", "root", "--", "100.80.1.7"])
         let sent = try JSONEncoder().encode(alpha)
         #expect(try JSONDecoder().decode(ScreenSharingConnection.self, from: sent) == alpha)
     }

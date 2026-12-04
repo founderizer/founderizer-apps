@@ -424,10 +424,12 @@ public sealed class KeyHoldTests
     }
 
     /// <summary>Bug that this catches (the review of round 2): the hold was asked again at each turn of a write that
-    /// waited behind another write, with that turn's state. The field empties as his Send goes, the empty draft ends his
-    /// "Keep it", and the write that waited then found a key that he had not kept: it went nowhere, and his words were
-    /// gone from the field and the draft. The same for a typed answer that goes at his press, with no 5-second wait
-    /// (AnswerAsync). So his press decides, and a kept message and a kept answer reach the hub behind a write that the hub
+    /// waited behind another write, with that turn's state, after the field had emptied at his Send: the empty draft ended
+    /// his "Keep it", and the write that waited then found a key that he had not kept: it went nowhere, and his words were
+    /// gone from the field and the draft. A chat's field keeps his words now until the outbox has them (the message's
+    /// words and their hold are read in the turn that puts it there: SendMessageAsync), so his "Keep it" lasts while the
+    /// write waits. A typed answer that goes at his press, with no 5-second wait (AnswerAsync), takes his words at the
+    /// press, and its box empties then. So a kept message and a kept answer reach the hub behind a write that the hub
     /// holds. (A key request took that answer before PC piece U5d; it takes no answer by its route now, KeyCardStoreTests.)</summary>
     [TestMethod]
     public async Task AKeptKeyGoesAlsoBehindAWriteThatWaits()
@@ -439,8 +441,7 @@ public sealed class KeyHoldTests
 
         store.SetDraft("wren", "the key is " + Key);
         store.KeepKey(KeyHold.Chat("wren"));
-        var message = store.SendMessageAsync("wren");
-        store.SetDraft("wren", "");                         // the field empties at his Send
+        var message = store.SendMessageAsync("wren");      // the field keeps his words until the outbox has them
         store.SetAnswerDraft(2, "use " + Key);
         store.KeepKey(KeyHold.Answer(2));
         var answer = store.AnswerAsync(2);                  // a typed answer that goes at his press, with no wait

@@ -62,13 +62,13 @@ internal sealed class ProviderHttp
         client.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
     }
 
-    /// <summary>This build's version as its assembly says it, without the commit that the build adds after a "+", and
-    /// "1.0" when it says none of the plain form.</summary>
+    /// <summary>This build's version as its assembly says it, without the build number that the release script adds
+    /// after a "+" (release/build-release.ps1), and "1.0" when it says none of the plain form.</summary>
     private static string Version()
     {
         var said = typeof(ProviderHttp).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "";
         var version = said.Split('+')[0];
-        return version.Length is > 0 and <= 40 && version.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-') ? version : "1.0";
+        return version.Length is > 0 and <= 40 && version.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_') ? version : "1.0";
     }
 
     /// <summary>Sends one request. <paramref name="headers"/> are set as they are given (each value is a token, a media

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,13 +34,14 @@ public sealed class StoreTests
         Directory.Delete(folder, recursive: true);
     }
 
-    private async Task<OwnerStore> Store(string? key = "device-key-1", HubClientOptions? options = null)
+    private async Task<OwnerStore> Store(string? key = "device-key-1", HubClientOptions? options = null, HttpMessageHandler? handler = null)
     {
-        var store = new OwnerStore(new StoreSettings
+        var settings = new StoreSettings
         {
             Folder = folder, Keys = new MemoryKeyStore(key), ClientLabel = "founderizer-windows/1",
             Client = options ?? new HubClientOptions(),
-        });
+        };
+        var store = handler is null ? new OwnerStore(settings) : new OwnerStore(settings, new HubClient(handler, settings.Client));
         await store.ConnectAsync(hub.Address.ToString());
         store.Unlock();
         await store.RefreshAsync();
@@ -404,19 +406,23 @@ public sealed class StoreTests
     /// <summary>**The X of a file that goes up takes it out at once and stops its upload** (the Mac's removeStaged, the
     /// iPhone's theXStopsAnUpload of e557464c3e). The bug: the X did nothing while the file went up, so the file, and the
     /// composer's Send with it, held for up to a file's whole limit (10 minutes) on a slow link; or the stopped upload
-    /// shows failure words on a file that he took out himself.</summary>
+    /// shows failure words on a file that he took out himself. **Also when the cancel ends the upload at once, on its own
+    /// thread** (<see cref="UploadEndsOnItsCancel"/>): the X stopped the upload before the file left the box, so the
+    /// upload's end found the file and gave it "Not sent. The hub connection changed." (a flaky failure of this test in a
+    /// whole run, 3 December 2026; with this upload, every time).</summary>
     [TestMethod]
     public async Task TheXOfAFileThatGoesUpTakesItOutAndStopsItsUpload()
     {
         // (5 s with no data: an upload that the X did not stop ends there, before the wait of 10 s below)
-        await using var store = await Store(options: new HubClientOptions { FileIdle = TimeSpan.FromSeconds(5) });
-        hub.SilentUploads = true;
+        var uploads = new UploadEndsOnItsCancel();
+        await using var store = await Store(options: new HubClientOptions { FileIdle = TimeSpan.FromSeconds(5) }, handler: uploads);
         var adding = store.AddFileAsync("agent:manager", "note.txt", "a note"u8.ToArray());
-        for (var i = 0; i < 500 && store.State.Uploading.IsEmpty; i++) await Task.Delay(10);
+        await uploads.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var file = store.State.Staged["agent:manager"].Single();
         Assert.IsTrue(store.State.Uploading.Contains(file.RequestId), "the file goes up");
         var clock = Stopwatch.StartNew();
         store.RemoveFile("agent:manager", file.RequestId);
+        Assert.IsTrue(adding.IsCompleted, "the X's cancel ended the upload on its own thread, before the X returned");
         Assert.IsFalse(store.State.Staged.ContainsKey("agent:manager"), "the X takes the file out at once");
         var words = await adding.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.IsTrue(clock.Elapsed < TimeSpan.FromSeconds(1), $"the upload ended after {clock.Elapsed.TotalSeconds:0.0} s");
@@ -424,6 +430,23 @@ public sealed class StoreTests
         Assert.AreEqual((true, false, (string?)null),
                         (store.State.Uploading.IsEmpty, store.State.Staged.ContainsKey("agent:manager"), store.State.FileError),
                         "the stopped upload puts nothing back");
+    }
+
+    /// <summary>The hub's answers, but an upload waits for its cancel, and then ends at once on the thread of the cancel:
+    /// the cancel's own call runs the rest of the upload before it returns (no continuation of it goes to another thread).
+    /// <see cref="Arrived"/> says that an upload waits.</summary>
+    private sealed class UploadEndsOnItsCancel() : DelegatingHandler(HubClient.NewHandler(new HubClientOptions()))
+    {
+        public TaskCompletionSource Arrived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+        {
+            if (request.Method != HttpMethod.Post || request.RequestUri?.AbsolutePath != "/ui/attachments") return base.SendAsync(request, cancel);
+            var answer = new TaskCompletionSource<HttpResponseMessage>();
+            cancel.Register(() => answer.TrySetCanceled(cancel));
+            Arrived.TrySetResult();
+            return answer.Task;
+        }
     }
 
     /// <summary>**A change of hub stops an upload to the hub of before** (the Mac's forgetFilesOfAnotherFleet): its number

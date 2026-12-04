@@ -107,8 +107,14 @@ internal sealed class FirstRunHost : Grid
         progress.Margin = new Thickness(0, 25, 0, 0);
         Children.Add(progress);
 
-        KeyboardAccelerators.Add(Key(VirtualKey.Escape, () => { if (back.Visibility == Visibility.Visible) store.Back(); }));
-        KeyboardAccelerators.Add(Key(VirtualKey.Enter, () => view?.Enter()));
+        KeyboardAccelerators.Add(Key(VirtualKey.Escape, () =>
+        {
+            if (back.Visibility != Visibility.Visible) return false;
+            store.Back();
+            return true;
+        }));
+        // A page whose Enter did nothing leaves the key to the control that has the focus (a button presses itself).
+        KeyboardAccelerators.Add(Key(VirtualKey.Enter, () => view?.Enter() == true));
 
         settings.AnimationsEnabledChanged += (_, _) => queue.Enqueue(Show);
         Loaded += (_, _) =>
@@ -138,10 +144,12 @@ internal sealed class FirstRunHost : Grid
         host.Tailscale.Stop();
     }
 
-    private static KeyboardAccelerator Key(VirtualKey key, Action act)
+    /// <summary>A key of the frame: <paramref name="act"/> says whether it did something, and only then is the key
+    /// handled.</summary>
+    private static KeyboardAccelerator Key(VirtualKey key, Func<bool> act)
     {
         var accelerator = new KeyboardAccelerator { Key = key };
-        accelerator.Invoked += (_, e) => { act(); e.Handled = true; };
+        accelerator.Invoked += (_, e) => e.Handled = act();
         return accelerator;
     }
 

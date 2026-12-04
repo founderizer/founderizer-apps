@@ -35,18 +35,28 @@ final class VaultCurl: @unchecked Sendable {
     static let environment = ["PATH=/usr/bin:/bin", "LANG=en_US.UTF-8"]
     static var isAvailable: Bool { FileManager.default.isExecutableFile(atPath: program) }
 
-    /// The vault's ends of the pipes: the config and the body go in, the answer and one note line come out.
-    private typealias Pipes = (config: Int32, input: Int32, output: Int32, notes: Int32)
+    /// The vault's ends of the pipes: the config and the body go in (`input`: none for a request without a body), the
+    /// answer and one note line come out.
+    private struct Pipes { let config: Int32; let input: Int32?; let output: Int32; let notes: Int32 }
+
+    /// **The child, as the vault knows it.** Until the vault took its status, the pid is the child's own, also after
+    /// its end: `stop` signals it only then. After that, the pid can be another process's.
+    private enum Child {
+        case running
+        /// The wait status that the vault took.
+        case ended(Int32)
+        /// The system gave no status: the child is gone, and its end is not known.
+        case lost
+    }
 
     let pid: pid_t
     let start: Int
     private let lock = NSLock()
-    /// With the one caller that uses them (`run` or `abandon`), these are -1.
-    private var pipes: Pipes
-    /// The wait status of the child, after the vault took it. From then on the pid is not the child's.
-    private var status: Int32?
-    /// In place of a status that the system did not give. It is not the status of an exit.
-    private static let lost: Int32 = -1
+    /// The pipes, until the one caller that uses and closes them (`run` or `abandon`) took them.
+    private var pipes: Pipes?
+    private var child = Child.running
+    /// The status of a `lost` child in a `Result`: no status of an exit, and no signal number.
+    static let lost: Int32 = -1
 
     private init(pid: pid_t, start: Int, pipes: Pipes) { self.pid = pid; self.start = start; self.pipes = pipes }
     deinit { abandon() }
@@ -110,13 +120,13 @@ final class VaultCurl: @unchecked Sendable {
             throw VaultFailure.dependency
         }
         kept = [gate.write, answer.read, note.read] + (body.map { [$0.write] } ?? [])
-        return VaultCurl(pid: pid, start: start, pipes: (gate.write, body?.write ?? -1, answer.read, note.read))
+        return VaultCurl(pid: pid, start: start, pipes: Pipes(config: gate.write, input: body?.write, output: answer.read, notes: note.read))
     }
 
     /// The pipes go to the one caller that uses and closes them. A later caller gets none.
-    private func take() -> Pipes {
+    private func take() -> Pipes? {
         lock.withLock {
-            defer { pipes = (-1, -1, -1, -1) }
+            defer { pipes = nil }
             return pipes
         }
     }
@@ -148,35 +158,42 @@ final class VaultCurl: @unchecked Sendable {
     /// transfer. `limit`: the seconds that curl itself gets; a child that does not keep them is ended a little later.
     /// Only the first call sends. After it, and after `abandon`, the child has ended and nothing is sent.
     func run(_ plan: VaultCall.Plan, keep: Int, limit: Int) -> Result {
-        let pipes = take()
+        // A second caller finds no pipes: the child has ended, and nothing is sent.
+        guard let pipes = take() else { return Result(status: finish(), kept: Data(), total: 0, note: Data()) }
         let late = DispatchWorkItem { [weak self] in self?.stop() }
         DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(limit + 10), execute: late)
         defer { late.cancel() }
         Self.send(plan, config: pipes.config, input: pipes.input)
         let answer = Self.collect(output: pipes.output, notes: pipes.notes, keep: keep)
-        for fd in [pipes.output, pipes.notes] where fd >= 0 { close(fd) }
+        for fd in [pipes.output, pipes.notes] { close(fd) }
         return Result(status: finish(), kept: answer.kept, total: answer.total, note: answer.note)
     }
 
     /// For a child that gets no request: its pipes close, it is ended, and the vault takes its status. It sent nothing.
     /// After `run` this does nothing.
     func abandon() {
-        let pipes = take()
-        for fd in [pipes.config, pipes.input, pipes.output, pipes.notes] where fd >= 0 { close(fd) }
+        if let pipes = take() {
+            for fd in [pipes.config, pipes.input ?? -1, pipes.output, pipes.notes] where fd >= 0 { close(fd) }
+        }
         stop()
         _ = finish()
     }
 
-    /// Gives the child its request (`VaultCall.Plan`): the body first and to its end, then the config. The line that
-    /// permits a protocol is the last one that curl gets. After a write that fails, nothing more goes to the child:
-    /// a body or a config that is cut short sends nothing.
-    private static func send(_ plan: VaultCall.Plan, config: Int32, input: Int32) {
+    /// Gives the child its request (`VaultCall.Plan`): the lead line, the body to its end, then the config. The line
+    /// that permits a protocol is the last one that curl gets. After a write that fails, nothing more goes to the
+    /// child: a body or a config that is cut short sends nothing.
+    ///
+    /// The order cannot hold both ends: the lead is the one config line `data-binary = "@-"`, a few bytes that fit in
+    /// the pipe, and curl reads its standard input to the end at that line, before it reads one more line of its
+    /// config. So the body's write always has a reader, and the close of `input` lets curl go on to the config. A
+    /// curl that stops reading meanwhile is ended by `run`'s timer, and the write then fails (`F_SETNOSIGPIPE`).
+    private static func send(_ plan: VaultCall.Plan, config: Int32, input: Int32?) {
         // A plan with a body is only for a child that reads one.
-        var complete = config >= 0 && (plan.lead == nil) == (plan.body == nil) && (plan.body == nil || input >= 0)
-        if complete, let lead = plan.lead, let body = plan.body { complete = write(config, lead) && write(input, body) }
-        if input >= 0 { close(input) }
+        var complete = (plan.lead == nil) == (plan.body == nil) && (plan.body == nil || input != nil)
+        if complete, let lead = plan.lead, let body = plan.body, let input { complete = write(config, lead) && write(input, body) }
+        if let input { close(input) }
         if complete { _ = write(config, plan.config) }
-        if config >= 0 { close(config) }
+        close(config)
     }
 
     /// Reads the answer and the child's note to their ends, both at the same time, so that the child never waits
@@ -209,20 +226,28 @@ final class VaultCurl: @unchecked Sendable {
     /// child's own, also when the child has ended: `stop` thus never signals another process. The vault has no other
     /// wait for this child, and it does not ignore `SIGCHLD`.
     private func finish() -> Int32 {
-        if let taken = lock.withLock({ status }) { return taken }
+        if let taken = lock.withLock({ Self.status(of: child) }) { return taken }
         // Without the lock, so that `stop` can end the child. This wait leaves the status with the system.
         var info = siginfo_t()
         while waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) < 0 && errno == EINTR {}
         return lock.withLock {
-            if let status { return status }
+            if let taken = Self.status(of: child) { return taken }
             var taken: Int32 = 0, result: pid_t
             repeat { result = waitpid(pid, &taken, 0) } while result < 0 && errno == EINTR
-            let known = result == pid ? taken : Self.lost
-            status = known
-            return known
+            child = result == pid ? .ended(taken) : .lost
+            return Self.status(of: child) ?? Self.lost
+        }
+    }
+
+    /// The status of a `Result` for a child whose end the vault took, or nil while it is `running`.
+    private static func status(of child: Child) -> Int32? {
+        switch child {
+        case .running: return nil
+        case .ended(let status): return status
+        case .lost: return lost
         }
     }
 
     /// Ends the child and all of its process group at once. curl keeps no state that needs an orderly end.
-    func stop() { lock.withLock { if status == nil { kill(-pid, SIGKILL) } } }
+    func stop() { lock.withLock { if case .running = child { kill(-pid, SIGKILL) } } }
 }

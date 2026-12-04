@@ -115,20 +115,25 @@ public sealed record TaskMark(TaskSymbol Symbol, string Words, bool Attention, b
     {
         if (outcomeUnknown) return new(TaskSymbol.Unknown, "Outcome not known: check it", true, false);
         var hold = holds.FirstOrDefault(h => h.Task == task.Id && h.State != "released");
-        var words = TaskWords.State(task.State, task.Accepted, task.Requester, names, task.WaitingOn,
-                                    task.StalledSince is not null || (task.NudgeLevel ?? 0) > 0,
-                                    task.MissingSince is not null, hold, limited);
-        if (hold is not null)
-            return hold.State == "not_confirmed" ? new(TaskSymbol.Alert, words, true, false) : new(TaskSymbol.Paused, words, false, false);
+        var stalled = TaskConditions.Stalled(task);
+        var reconnecting = TaskConditions.Reconnecting(task);
+        var words = TaskWords.State(task.State, task.Accepted, task.Requester, names, task.WaitingOn, stalled, reconnecting,
+                                    hold, limited);
+        // the symbol of the same condition that gave the words (TaskConditions: one ladder for both)
+        switch (TaskConditions.Of(task.State, hold, limited, stalled, reconnecting))
+        {
+            case TaskCondition.StopNotConfirmed: return new(TaskSymbol.Alert, words, true, false);
+            case TaskCondition.Stopping or TaskCondition.Paused or TaskCondition.Stopped: return new(TaskSymbol.Paused, words, false, false);
+            case TaskCondition.Limited: return new(TaskSymbol.Limit, words, true, false);
+            case TaskCondition.Stalled: return new(TaskSymbol.Alert, words, true, false);
+            case TaskCondition.Reconnecting: return new(TaskSymbol.Reconnecting, words, true, false);
+        }
         if (task.IsTerminal)
         {
             if (task.Accepted == 1 && task.State == "completed") return new(TaskSymbol.Checked, words, false, false);
             if (task.FailedResult() is not null) return new(TaskSymbol.Failed, words, task.State != "canceled", false);
             return new(TaskSymbol.Ended, words, false, false);
         }
-        if (limited) return new(TaskSymbol.Limit, words, true, false);
-        if (task.StalledSince is not null || (task.NudgeLevel ?? 0) > 0) return new(TaskSymbol.Alert, words, true, false);
-        if (task.MissingSince is not null) return new(TaskSymbol.Reconnecting, words, true, false);
         if (task.State == "input-required") return new(TaskSymbol.Question, words, true, false);
         if (task.State == "auth-required") return new(TaskSymbol.SignIn, words, true, false);
         if (!string.IsNullOrEmpty(task.WaitingOn)) return new(TaskSymbol.Limit, words, true, false);
@@ -140,6 +145,44 @@ public sealed record TaskMark(TaskSymbol Symbol, string Words, bool Attention, b
             "submitted" => new(TaskSymbol.Queued, words, false, false),
             _ => new(TaskSymbol.Ended, words, false, false),
         };
+    }
+}
+
+/// <summary>**What holds a task's mark and its word first** (<see cref="TaskConditions.Of"/>), a closed set: the owner's
+/// hold in each of its states, then, for work that is not over, its usage limit, a stall and a lost session; else none,
+/// and the task's result, its wait and its own state decide.</summary>
+public enum TaskCondition { None, Stopping, StopNotConfirmed, Paused, Stopped, Limited, Stalled, Reconnecting }
+
+/// <summary>**One ladder for a task's first condition**, which its word (<see cref="TaskWords.State(string, long?, string, AgentBook, string?, bool, bool, TaskHold?, bool)"/>)
+/// and its mark (<see cref="TaskMark.Of"/>) both read, so the symbol and the word of a row can never come from two
+/// different conditions (FleetCore's TaskWords.state and FleetTask.mark, step for step).</summary>
+public static class TaskConditions
+{
+    /// <summary>The task is over: its state is one of the four ends.</summary>
+    public static bool IsOver(string state) => state is "completed" or "failed" or "rejected" or "canceled";
+
+    /// <summary>A stall: the hub saw the task stall, or nudged it.</summary>
+    public static bool Stalled(MobileTaskHead task) => task.StalledSince is not null || (task.NudgeLevel ?? 0) > 0;
+
+    /// <summary>A lost session that the hub tries to find again.</summary>
+    public static bool Reconnecting(MobileTaskHead task) => task.MissingSince is not null;
+
+    /// <summary>The first condition of a task: a hold that is not released, in its state; then, while it is not over, its
+    /// usage limit, a stall and a lost session.</summary>
+    public static TaskCondition Of(string state, TaskHold? hold, bool limited, bool stalled, bool reconnecting)
+    {
+        if (hold is not null && hold.State != "released")
+            return hold.State switch
+            {
+                "requested" => TaskCondition.Stopping,
+                "not_confirmed" => TaskCondition.StopNotConfirmed,
+                _ => hold.Kind == "pause" ? TaskCondition.Paused : TaskCondition.Stopped,
+            };
+        if (IsOver(state)) return TaskCondition.None;
+        if (limited) return TaskCondition.Limited;
+        if (stalled) return TaskCondition.Stalled;
+        if (reconnecting) return TaskCondition.Reconnecting;
+        return TaskCondition.None;
     }
 }
 

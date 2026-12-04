@@ -1,12 +1,16 @@
 import Foundation
 
-/// **Per-task tokens of one agent by day, task and model** (`GET /ui/costs?by=day,task,model&agent=...`, owner feature
-/// `costs_by_task`): powers the shared agent task-cost drilldown modal (opened from `Agents` and `Settings › Stats`),
-/// the agent's own `Tasks` table, and the `Cost` row in `TaskPanel`.
+/// **Per-task tokens by day/hour, agent, task and model** (`GET /ui/costs?by=day,agent,task,model` or
+/// `by=day,task,model&agent=...`, owner feature `costs_by_task`): powers the shared agent task-cost drilldown modal
+/// (opened from `Agents` and `Settings › Stats`), the agent's own `Tasks` table, and the `Cost` row in `TaskPanel`.
 public struct TaskTokenSeries: Decodable, Sendable, Equatable {
     public struct Row: Decodable, Sendable, Equatable {
-        /// A date of the fleet's time zone, `2026-12-02`.
+        /// A date (`2026-12-02`) or wall-clock hour (`2026-12-02T14:00`) of the fleet's time zone.
         public let day: String
+        /// The agent's name (present for fleet-wide `by=day,agent,task,model` readings; nil for single-agent queries).
+        public let agent: String?
+        /// When a deleted agent left the team; nil for current team members.
+        public let deleted: Double?
         /// The task id, or nil for owner chat and standing sessions outside any task.
         public let task: Int?
         /// The model as its runtime named it, `own/<model>` for a local model, or nil when unnamed.
@@ -19,20 +23,22 @@ public struct TaskTokenSeries: Decodable, Sendable, Equatable {
         /// List dollars of the group's priced tokens; nil when none has a price.
         public let cost: Double?
 
-        public init(day: String, task: Int?, model: String?, input: Int, cache_read: Int, cache_write: Int,
-                    output: Int, calls: Int, cost: Double?) {
-            self.day = day; self.task = task; self.model = model
+        public init(day: String, agent: String? = nil, deleted: Double? = nil, task: Int?, model: String?,
+                    input: Int, cache_read: Int, cache_write: Int, output: Int, calls: Int, cost: Double?) {
+            self.day = day; self.agent = agent; self.deleted = deleted; self.task = task; self.model = model
             self.input = input; self.cache_read = cache_read; self.cache_write = cache_write
             self.output = output; self.calls = calls; self.cost = cost
         }
 
         private enum CodingKeys: String, CodingKey {
-            case day, hour, task, model, input, cache_read, cache_write, output, calls, cost
+            case day, hour, agent, deleted, task, model, input, cache_read, cache_write, output, calls, cost
         }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             day = try c.decodeIfPresent(String.self, forKey: .day) ?? c.decode(String.self, forKey: .hour)
+            agent = try c.decodeIfPresent(String.self, forKey: .agent)
+            deleted = try c.decodeIfPresent(Double.self, forKey: .deleted)
             task = try c.decodeIfPresent(Int.self, forKey: .task)
             model = try c.decodeIfPresent(String.self, forKey: .model)
             input = try c.decode(Int.self, forKey: .input)
@@ -51,6 +57,8 @@ public struct TaskTokenSeries: Decodable, Sendable, Equatable {
 
     public static let parts = ["day", "task", "model"]
     public static let hourlyParts = ["hour", "task", "model"]
+    public static let fleetParts = ["day", "agent", "task", "model"]
+    public static let fleetHourlyParts = ["hour", "agent", "task", "model"]
     public static let feature = "costs_by_task"
     public static let hourlyFeature = "costs_by_hour"
 
@@ -60,22 +68,30 @@ public struct TaskTokenSeries: Decodable, Sendable, Equatable {
 
     /// The validated answer for `database`, dropping any row with negative counts, non-finite cost, or malformed date.
     public func checked(database: String) -> TaskTokenSeries? {
-        guard db == database, by == Self.parts, rows.count <= 1_000_000 else { return nil }
-        let kept = rows.filter { row in
-            [row.input, row.cache_read, row.cache_write, row.output, row.calls].allSatisfy { $0 >= 0 }
-                && (row.cost.map { $0.isFinite && $0 >= 0 } ?? true)
-                && TokenStats.isDate(row.day)
-        }
-        return TaskTokenSeries(db: db, by: by, zone: zone, rows: kept)
+        validated(database: database, expectedParts: Self.parts, isValidBucket: TokenStats.isDate)
     }
 
     /// The validated answer for `by=hour,task,model`, keeping rows with valid counts and `YYYY-MM-DDTHH:00` hours.
     public func checkedHourly(database: String) -> TaskTokenSeries? {
-        guard db == database, by == Self.hourlyParts, rows.count <= 1_000_000 else { return nil }
+        validated(database: database, expectedParts: Self.hourlyParts, isValidBucket: TokenStats.isHour)
+    }
+
+    /// The validated answer for fleet-wide `by=day,agent,task,model`.
+    public func checkedFleet(database: String) -> TaskTokenSeries? {
+        validated(database: database, expectedParts: Self.fleetParts, isValidBucket: TokenStats.isDate)
+    }
+
+    /// The validated answer for fleet-wide `by=hour,agent,task,model`.
+    public func checkedFleetHourly(database: String) -> TaskTokenSeries? {
+        validated(database: database, expectedParts: Self.fleetHourlyParts, isValidBucket: TokenStats.isHour)
+    }
+
+    private func validated(database: String, expectedParts: [String], isValidBucket: (String) -> Bool) -> TaskTokenSeries? {
+        guard db == database, by == expectedParts, rows.count <= 1_000_000 else { return nil }
         let kept = rows.filter { row in
-            [row.input, row.cache_read, row.cache_write, row.output, row.calls].allSatisfy { $0 >= 0 }
+            row.input >= 0 && row.cache_read >= 0 && row.cache_write >= 0 && row.output >= 0 && row.calls >= 0
                 && (row.cost.map { $0.isFinite && $0 >= 0 } ?? true)
-                && TokenStats.isHour(row.day)
+                && isValidBucket(row.day)
         }
         return TaskTokenSeries(db: db, by: by, zone: zone, rows: kept)
     }
@@ -159,28 +175,40 @@ public struct TaskCostTotals: Sendable, Equatable {
     }
 }
 
-/// **One agent's per-task and standing spend within a set of calendar days** (`byTask` + `standing` == `total`).
+/// **Per-task and standing spend within a set of days or hours**:
+/// - `byTask` + `standing` == `total` for the focused agent (or all rows when `agent == nil`).
+/// - `allTasks` holds every task's spend across the whole fleet (so delegated worker subtasks inside a lead's job
+///   always show their real tokens, calls, and list price instead of dashes).
 public struct TaskCostBreakdown: Sendable, Equatable {
     public let days: [String]
     public let byTask: [Int: TaskCostTotals]
+    public let allTasks: [Int: TaskCostTotals]
     public let standing: TaskCostTotals
     public let total: TaskCostTotals
 
-    public init(series: TaskTokenSeries, days: [String]) {
+    public init(series: TaskTokenSeries, days: [String], agent: String? = nil) {
         let shown = Set(days)
         self.days = days
-        var tasks: [Int: TaskCostTotals] = [:]
+        var ownTasks: [Int: TaskCostTotals] = [:]
+        var fleetTasks: [Int: TaskCostTotals] = [:]
         var standing = TaskCostTotals()
         var total = TaskCostTotals()
         for row in series.rows where shown.contains(row.day) {
+            if let id = row.task {
+                fleetTasks[id, default: TaskCostTotals()].add(row)
+            }
+            if let agent {
+                guard row.agent == agent && row.deleted == nil else { continue }
+            }
             total.add(row)
             if let id = row.task {
-                tasks[id, default: TaskCostTotals()].add(row)
+                ownTasks[id, default: TaskCostTotals()].add(row)
             } else {
                 standing.add(row)
             }
         }
-        self.byTask = tasks
+        self.byTask = ownTasks
+        self.allTasks = fleetTasks
         self.standing = standing
         self.total = total
     }
@@ -263,6 +291,7 @@ public enum AgentTaskTable {
     /// One child task row inside an expanded multi-task job.
     public struct SubtaskRow: Identifiable, Sendable {
         public let id: Int
+        public let owner: String
         public let task: FleetTask
         public let title: String
         public let symbol: String
@@ -299,6 +328,9 @@ public enum AgentTaskTable {
     /// Builds the agent's table rows for `periodDays`, combining `HubState.jobs(of: agent)` with `breakdown`.
     /// When `includeOrphanSpend` is true (the drilldown modal), any task id with spend in `breakdown` that is not
     /// represented by a job in `state` still appears as a fallback row so all rows + `standing` add up to `total`.
+    /// When `includeJobSubtaskSpend` is true (the agent's `Tasks` tab), each multi-task job's top-level totals sum
+    /// every task in the job across all delegated agents (`breakdown.allTasks`), matching the expanded subtask rows.
+    /// Expanded subtask rows always show their own task's actual spend (`breakdown.allTasks[t.id]`).
     /// `cache`: the cache of `state`, a reading of the store. The rows then read the board's reading of `agent`
     /// (`ClientStateDB.boardReading`, R24b): every task but the routine results, and of those the ones that a task links
     /// to or that wait for him, the agent's own of the period and each one with spend in `breakdown`. Each other task is
@@ -315,6 +347,7 @@ public enum AgentTaskTable {
         sort: SortColumn,
         ascending: Bool,
         includeOrphanSpend: Bool,
+        includeJobSubtaskSpend: Bool = false,
         zone: TimeZone = .current,
         now: Double
     ) -> [Entry] {
@@ -330,6 +363,7 @@ public enum AgentTaskTable {
         }
 
         let byTask = breakdown?.byTask ?? [:]
+        let allTasks = breakdown?.allTasks ?? byTask
         var coveredTasks: Set<Int> = []
         var rows: [Entry] = []
 
@@ -339,13 +373,37 @@ public enum AgentTaskTable {
                                                   including: Set(byTask.keys)))?.state ?? whole
             let jobs = state.jobs(of: agent)
             let waits = state.ownerWaits
+            // Pre-index holds, limits, and unknown outcomes once so per-subtask mark/tint lookups are O(1).
+            let holdsByTask = Dictionary(grouping: (state.holds ?? []).filter { $0.state != "released" }, by: \.task)
+            let limitedTasks = state.limitedTasks
+            let unknownOutcomeTasks = Set((state.outcomes ?? []).filter { $0.state == "unknown" }.map(\.task))
+
+            func taskMarkAndTint(_ t: FleetTask) -> (symbol: String, words: String, tint: FleetTask.MarkTint) {
+                let tHolds = holdsByTask[t.id] ?? []
+                let tLimited = limitedTasks.contains(t.id)
+                let tUnknown = unknownOutcomeTasks.contains(t.id) && state.outcomeUnknown(of: t)
+                let mark = t.mark(holds: tHolds, limited: tLimited, outcomeUnknown: tUnknown)
+                let tint: FleetTask.MarkTint = if tUnknown { .attention }
+                    else if tHolds.isEmpty, t.isTerminal {
+                        t.accepted == 1 && t.state == "completed" ? .checked : t.failedResult != nil ? .failed : .quiet
+                    } else {
+                        mark.inWork ? .work : mark.attention ? .attention : .quiet
+                    }
+                return (mark.symbol, mark.words, tint)
+            }
+
             for job in jobs {
-                // Only tasks owned by this agent contribute to this agent's spend.
-                let ownTasks = job.tasks.filter { $0.owner == agent }
-                let ownSpendIds = ownTasks.map(\.id)
-                var jobTotals = TaskCostTotals()
+                let ownSpendIds = job.tasks.compactMap { $0.owner == agent ? $0.id : nil }
+                var ownTotals = TaskCostTotals()
                 for tid in ownSpendIds {
-                    if let t = byTask[tid] { jobTotals.add(t) }
+                    if let t = byTask[tid] { ownTotals.add(t) }
+                }
+                var jobTotals = ownTotals
+                if includeJobSubtaskSpend {
+                    jobTotals = TaskCostTotals()
+                    for task in job.tasks {
+                        if let t = allTasks[task.id] { jobTotals.add(t) }
+                    }
                 }
                 let inPeriod = !job.isOver || job.activityTime >= cutoff || job.wait != nil || !jobTotals.isEmpty
                 guard inPeriod else { continue }
@@ -353,18 +411,18 @@ public enum AgentTaskTable {
 
                 let lines = job.lines
                 let subtasks: [SubtaskRow] = lines.count > 1 ? lines.map { t in
-                    let mark = t.mark(in: state)
-                    let tint = t.tint(in: state)
-                    let totals = t.owner == agent ? (byTask[t.id] ?? TaskCostTotals()) : TaskCostTotals()
+                    let mt = taskMarkAndTint(t)
+                    let totals = allTasks[t.id] ?? TaskCostTotals()
                     return SubtaskRow(
-                        id: t.id, task: t, title: t.title, symbol: mark.symbol, tint: tint,
-                        statusWords: mark.words, duration: TaskDuration.of(t, now: now),
+                        id: t.id, owner: t.owner, task: t, title: t.title, symbol: mt.symbol, tint: mt.tint,
+                        statusWords: mt.words, duration: TaskDuration.of(t, now: now),
                         whenTime: t.activityTime, totals: totals, failedWords: t.failedResult
                     )
                 } : []
 
                 let lead = job.lead
-                let (symbol, tint, statusWords) = jobMark(job: job, lead: lead, state: state, waits: waits)
+                let (symbol, tint, statusWords) = jobMark(job: job, lead: lead, waits: waits,
+                                                          markOf: taskMarkAndTint)
                 let needsWords: String? = job.wait.map { wait in
                     if case .request(_, let title) = wait { return String(l10n: "Needs you: \(title)") }
                     return wait.words
@@ -414,20 +472,27 @@ public enum AgentTaskTable {
             }
         }
 
-        let filtered = rows.filter { entry in
-            switch status {
-            case .all: true
-            case .open: entry.column != .done
-            case .done: entry.column == .done && !entry.isFailed
-            case .failed: entry.isFailed
-            }
-        }
-
-        return filtered.sorted { a, b in compare(a, b, by: sort, ascending: ascending) }
+        return Self.sort(Self.filter(rows, status: status), by: sort, ascending: ascending)
     }
 
-    private static func jobMark(job: Job, lead: FleetTask?, state: HubState,
-                                waits: [Int: OwnerWait]) -> (String, FleetTask.MarkTint, String) {
+    /// In-memory status filter over already-computed entries (instant, zero SQLite/job work).
+    public static func filter(_ entries: [Entry], status: StatusFilter) -> [Entry] {
+        switch status {
+        case .all: entries
+        case .open: entries.filter { $0.column != .done }
+        case .done: entries.filter { $0.column == .done && !$0.isFailed }
+        case .failed: entries.filter(\.isFailed)
+        }
+    }
+
+    /// In-memory sort over already-computed entries (instant, zero SQLite/job work).
+    public static func sort(_ entries: [Entry], by col: SortColumn, ascending: Bool) -> [Entry] {
+        entries.sorted { a, b in compare(a, b, by: col, ascending: ascending) }
+    }
+
+    private static func jobMark(job: Job, lead: FleetTask?, waits: [Int: OwnerWait],
+                                markOf: (FleetTask) -> (symbol: String, words: String, tint: FleetTask.MarkTint))
+        -> (String, FleetTask.MarkTint, String) {
         if job.wait != nil {
             return ("hand.raised.fill", .attention, job.wait?.words ?? String(l10n: "Needs you"))
         }
@@ -444,9 +509,9 @@ public enum AgentTaskTable {
             return ("checkmark.circle.fill", .checked, String(l10n: "Done"))
         }
         if let lead {
-            let mark = lead.mark(in: state)
-            let tint = waits[lead.id] != nil ? .attention : lead.tint(in: state)
-            return (mark.symbol, tint, mark.words)
+            let mt = markOf(lead)
+            let tint: FleetTask.MarkTint = waits[lead.id] != nil ? .attention : mt.tint
+            return (mt.symbol, tint, mt.words)
         }
         return ("clock", .quiet, String(l10n: "Waiting"))
     }

@@ -6,7 +6,8 @@
 #
 #   $1  the folder the installer made for this run. It belongs to the Mac user that runs the agents, and it holds
 #       `line` (the join line, one line) and, when this Mac is not on the private network yet, `authkey`. Both leave
-#       the disk as soon as they are read.
+#       the disk as soon as they are read. `first-sitting` there says that this run is a first sitting's, whose last
+#       press restarts the Mac: a later opening has none.
 #   $2  this run's name. The script writes into a folder that only root can write, and the installer reads: `word`, the
 #       one word it shows while it waits, `log`, which holds no secret, and at the end `exit`, this name and the status.
 #
@@ -187,20 +188,35 @@ settings() {    # What keeps this Mac reachable and awake. Remote Login and Scre
 }
 
 restart_daemon() { # The last press of the installer restarts this Mac, once. A LaunchDaemon does it, so it takes no
-                   # second password: the file below starts it, and it removes itself before it restarts.
+                   # second password: the file below starts it, and it removes itself before it restarts. Only a mark
+                   # of the Mac user's own restarts it: the folder of the mark is every user's, and the mark of
+                   # another user goes, with no restart.
     cat > "$RESTART_DAEMON" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.founderizer.restart-once</string>
 <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>
-<string>[ -e $RESTART_MARK ] || exit 0; rm -f $RESTART_MARK $RESTART_DAEMON; /sbin/shutdown -r now</string></array>
+<string>[ -e $RESTART_MARK ] || exit 0; [ "\$(stat -f %Su $RESTART_MARK)" = '$user' ] || { rm -f $RESTART_MARK; exit 0; }; rm -f $RESTART_MARK $RESTART_DAEMON; /sbin/shutdown -r now</string></array>
 <key>WatchPaths</key><array><string>$RESTART_MARK</string></array>
 </dict></plist>
 EOF
     chmod 644 "$RESTART_DAEMON"
     launchctl bootout system/com.founderizer.restart-once 2>/dev/null || true
-    launchctl bootstrap system "$RESTART_DAEMON"
+    rm -f "$RESTART_MARK"       # a mark from before arms nothing: only the last press of this sitting makes one
+    # a daemon that did not start goes: the installer then tells the hub that this Mac does not restart
+    launchctl bootstrap system "$RESTART_DAEMON" 2>>"$log" ||
+        { rm -f "$RESTART_DAEMON"; say "This Mac does not restart by itself at the end of its setup."; }
+}
+
+restart_once() {   # Armed last, once the join and the settings have worked, and only in a first sitting on a Mac that
+                   # restarts by itself (FileVault off). Any other run takes away a restart that an earlier run left.
+    if [ -f "$work/first-sitting" ] && ! fdesetup status | grep -q "FileVault is On"; then
+        restart_daemon
+    else
+        launchctl bootout system/com.founderizer.restart-once 2>/dev/null || true
+        rm -f "$RESTART_DAEMON" "$RESTART_MARK"
+    fi
 }
 
 join() {        # The hub's own line. It runs the Mac user's steps as that user, and its vault step as root.
@@ -211,7 +227,8 @@ join() {        # The hub's own line. It runs the Mac user's steps as that user,
     word "Your fleet"
     IFS= read -r line < "$work/line"
     rm -f "$work/line"
-    printf '%s\n' "$line" | grep -Eq '^curl -fsS http://[0-9A-Za-z.:-]+/join \| FLEET_JOIN=[A-Z0-9-]+ sh$' ||
+    # the host may be an IPv6 address in brackets: `]` first and `-` last stand for themselves in a bracket expression
+    printf '%s\n' "$line" | grep -Eq '^curl -fsS http://[]0-9A-Za-z.:[-]+/join \| FLEET_JOIN=[A-Z0-9-]+ sh$' ||
         stop "This is not your hub's own join line."    # it runs as root
     tries=0
     # The line's status is its shell's, so a curl that failed reads as a pass: its server.json from this run says it.
@@ -236,8 +253,8 @@ app "Chrome" google-chrome "Google Chrome.app" "$CHROME_TEAM"
 chrome_first_start      # beside its install: each part's word comes once, in the order of the installer's bar
 app "ChatGPT" chatgpt "ChatGPT.app" "$CHATGPT_TEAM"
 network
-fdesetup status | grep -q "FileVault is On" || restart_daemon   # a Mac with FileVault on does not restart by itself
 join
 chrome_extension_for_all        # after the join, which leaves its mark when macOS refused it Chrome's own folder
 settings        # after the join: the firewall's start stops this Mac's network for some seconds
+restart_once    # last: a run that stopped before here leaves no restart armed
 word ""

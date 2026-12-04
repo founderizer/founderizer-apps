@@ -5,7 +5,7 @@ import Testing
 
 /// Protects iPhone `MobileStore` staged quote chips (isolation per agent, inline edit, removal, composed send, and
 /// key-hold protection on inline replies).
-@Suite(.serialized)
+@Suite(.serialized, .sharedPhoneState)
 @MainActor struct MobileQuoteTests {
     @Test func stagedQuotesStayIsolatedPerAgentAndComposeOnSend() async throws {
         let store = MobileStore()

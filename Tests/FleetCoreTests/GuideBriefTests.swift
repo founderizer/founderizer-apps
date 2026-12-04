@@ -87,6 +87,28 @@ struct GuideBriefTests {
         #expect(!brief.contains("What I wrote in the setup"))
     }
 
+    /// **A key that the owner typed with other spaces than the app's table** ("LemonSqueezy"): the step for its secret
+    /// gives the table's name ("Lemon Squeezy"), and what came of it is the result of the card's thing, so the key that
+    /// was saved is no thing for later.
+    @Test func aKeyTypedWithOtherSpacesIsSavedInThem() throws {
+        var state = GuideStateTests.newState()
+        _ = state.owner(says: "My Payments agent uses LemonSqueezy")
+        let agent: [String: Any] = ["role": "Payments", "does": "Checks each refund.",
+                                    "uses": [["kind": "key", "name": "LemonSqueezy"]]]
+        let team = try GuideRules.proposeTeam(["agents": [agent]], state: state, facts: GuideFacts()).get()
+        let card = state.show(team: team)
+        _ = state.press(card)
+        state.carriedOut(card)
+        state.fleet = [.up, .teamMade, .vaultReady]
+        let step = try GuideRules.askSecret(["service": "LemonSqueezy", "kind": "key", "holder": "Payments"], state: state,
+                                            facts: GuideFacts()).get()
+        state.settle(.init(kind: .key, name: step.service.name), of: step.holderRole, as: .saved)
+        for text in [GuideBrief.brief(from: state), GuideBrief.handOver(from: state)] {
+            #expect(text.contains(": Checks each refund. Uses a LemonSqueezy key (saved)."))
+            #expect(!text.contains("Not given in the setup"))
+        }
+    }
+
     @Test func afterARestoreTheTeamCardIsNotInThem() {
         var state = Self.state()
         state.note(.fleet(.restored))

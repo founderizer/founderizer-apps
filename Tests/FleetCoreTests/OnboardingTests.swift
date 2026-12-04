@@ -34,6 +34,26 @@ struct OnboardingTests {
         #expect(!String(decoding: try JSONEncoder().encode(config), as: UTF8.self).contains("password"))
     }
 
+    /// **A hub at an IPv6 address of the private network starts the run** (the crash of 3 December 2026: the
+    /// repository's address took the hub's host with no brackets, which makes no URL, and the setup service ended at
+    /// a forced unwrap). The repository keeps the brackets, and loses the hub's port.
+    @Test func aHubAtAnIPv6AddressGetsItsRepositoryWithItsBrackets() throws {
+        var config = preparation()
+        config.hub = "http://[fd7a:115c:a1e0::1]:8765"
+        try config.validate()
+        let hub = try #require(config.arguments.firstIndex(of: "--hub"))
+        #expect(config.arguments[hub + 1] == "http://[fd7a:115c:a1e0::1]:8765/")
+        let repo = try #require(config.arguments.firstIndex(of: "--repo"))
+        #expect(config.arguments[repo + 1] == "git://[fd7a:115c:a1e0::1]/fleet-pilot.git")
+        // A name of the private network, as an IPv4 address: the host alone.
+        config.hub = "http://hub.example.ts.net:8765"
+        #expect(config.arguments.contains("git://hub.example.ts.net/fleet-pilot.git"))
+        // An address that is no hub's starts nothing, and gives no crash.
+        config.hub = "not a hub"
+        #expect(throws: (any Error).self) { try config.validate() }
+        #expect(config.arguments.contains("--repo"))
+    }
+
     @Test func theInstallerSaysWhetherItPreparesARuntime() throws {
         func executor(_ capabilities: String) throws -> SetupExecutor {
             try JSONDecoder().decode(SetupExecutor.self, from: Data(#"{"v":1,"type":"version","executor":"2.0.0","capabilities":\#(capabilities)}"#.utf8))

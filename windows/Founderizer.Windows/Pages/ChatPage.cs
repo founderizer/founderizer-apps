@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using Founderizer.Core;
 using Founderizer.Windows.Fleet;
 using Founderizer.Windows.Marks;
@@ -27,6 +28,11 @@ internal interface IPageView
     /// <summary>The request line when the page puts it over its own composer; null when the window puts it at the foot
     /// of the page.</summary>
     PendingBarView? Bar => null;
+
+    /// <summary>**The page leaves the window** (another page takes its place, or the window closes): its timers stop, and
+    /// a picture's read, a decode or a queued call that ends later draws nothing. Once; a page that left never shows
+    /// again.</summary>
+    void Detach() { }
 }
 
 /// <summary>A page with the line over it: the line's row, and the page under it, pushed down by the line's height.</summary>
@@ -72,6 +78,8 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     private readonly ShimmerText loadLine = new();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer loadTimer;
     private bool loading;
+    /// <summary>The page left the window (<see cref="Detach"/>).</summary>
+    private bool detached;
     private readonly TextBlock note = Look.Words("", 12, 16, Look.Muted);
     private readonly Border pill;
     private readonly AgentGlyph pillMark = new() { Side = 22, VerticalAlignment = VerticalAlignment.Center };
@@ -82,6 +90,8 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     private StoreState state = new();
     private DateTimeOffset now;
     private bool loaded;
+    /// <summary>The box and the store's draft of it (<see cref="BoxDraft"/>).</summary>
+    private readonly BoxDraft boxDraft = new();
 
     // The scroll reading of slice 1.3 scrolls the whole long chat, end to start: all its items show at once there.
     private int shown = Proofs.Variable("FOUNDERIZER_READING") == "long-chat" ? int.MaxValue : Screens.EarlierStep;
@@ -91,7 +101,8 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         this.agent = agent;
         this.services = services;
         source = services.Source;
-        reads = new PictureReads(source, () => Show(state, DateTimeOffset.UtcNow, false));
+        // a picture whose read ends after the page left draws nothing
+        reads = new PictureReads(source, () => { if (!detached) Show(state, DateTimeOffset.UtcNow, false); });
         band = new LineBand(services);
         ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -131,25 +142,26 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
             Margin = new Thickness(23.5, 0, 23.5, 12),
             VerticalAlignment = VerticalAlignment.Bottom,
         };
-        composer.Typed += text => source.SetDraft(agent, text);
+        composer.Typed += Give;
         // Words that look like a key wait for his choice (KeyHold): they stay in the field, and "Keep it" lets them go.
         composer.HoldsKey = text => source.State.HoldsKey(KeyHold.Chat(agent), ChatQuote.OwnerTypedText(source.State.QuotesFor("agent:" + agent), text));
         quotes = new QuoteOverlay(
             quote => source.AddQuote("agent:" + agent, quote),
             () => composer.Box.Focus(FocusState.Programmatic),
             () => composer.Visibility == Visibility.Visible);
-        Unloaded += (_, _) => quotes.Hide();
+        Unloaded += (_, _) =>
+        {
+            quotes.Hide();
+            boxDraft.Gone = true;
+        };
+        Loaded += (_, _) => boxDraft.Gone = false;
         composer.KeepPressed += () => source.KeepKey(KeyHold.Chat(agent));
         // A key that he pastes here waits for his choice too, and "Save it as a secret" puts it into Save a secret (U5d).
         composer.PasteHold = () => KeyHold.Pasted(source.State, agent);
         composer.SaveKey = key => Cards.SecretSheet.Save(this, source, agent, key);
         composer.SizeChanged += (_, _) => Lift();
         composer.PlusPressed += AddFiles;
-        composer.Sent += () =>
-        {
-            _ = source.SendMessageAsync(agent);
-            composer.Clear();
-        };
+        composer.Sent += () => _ = SendAsync();
 
         // The request line stands over the composer, and the chat ends over it.
         bar = new PendingBarView(services) { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 64) };
@@ -190,7 +202,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         loadTimer = DispatcherQueue.CreateTimer();
         loadTimer.Interval = TimeSpan.FromSeconds(1);
         loadTimer.IsRepeating = false;
-        loadTimer.OnTick(() => loadLine.Visibility = loading ? Visibility.Visible : Visibility.Collapsed);
+        loadTimer.OnTick(() => loadLine.Visibility = loading && !detached ? Visibility.Visible : Visibility.Collapsed);
         var chat = new Grid { Children = { thread.Scroll, voidMark, loadPlace, fade, shadow, pill, latest, bar, note, composer } };
         Children.Add(Banded.Wrap(chat, band));
         SetColumn(panel, 1);
@@ -211,6 +223,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
 
     public void Show(StoreState next, DateTimeOffset at, bool reduceMotion)
     {
+        if (detached) return;
         state = next;
         now = at;
         // A new hub or generation: its files' ids can name other files.
@@ -262,11 +275,47 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         composer.ShowChips(model.Composer.Chips.Select(chip => (UIElement)new FileChipView(chip, Chip, Thumb(chip))).ToList());
         var tint = Look.Tint(MarkLook.Of(next.MarkOf(agent), AgentState.Online, moves: false));
         composer.Tint(tint.Fill, tint.Ink);
-        if (!loaded) composer.Load(model.Composer.Draft);
+        if (!loaded)
+        {
+            composer.Load(model.Composer.Draft);
+            boxDraft.Showed(model.Composer.Draft, next.Version);
+        }
+        else Sync(next);
 
         thread.ReduceMotion = reduceMotion;
         thread.Show(Rows(model, next, at), opening: !loaded);
         loaded = true;
+    }
+
+    /// <summary>His words, as he types them: the store's draft (<see cref="BoxDraft.Give"/>).</summary>
+    private void Give(string text) => boxDraft.Give(text, words => source.SetDraft(agent, words));
+
+    /// <summary>His Send: the box's words go to the draft first (as Field's Kept does), and the store sends the draft. The
+    /// box keeps his words until the store took them (<see cref="Sync"/>). **A press while his Send before runs sends too**
+    /// (the readers' round 2): the store reads the draft in its own turn, after the Send before took its words, so the same
+    /// words never go twice, and words that he typed after them go before the hub's receipt of the first.</summary>
+    private async Task SendAsync()
+    {
+        try
+        {
+            Give(composer.Box.Text);
+            await source.SendMessageAsync(agent);
+        }
+        finally
+        {
+            Sync(source.State);
+        }
+    }
+
+    /// <summary>**The box shows the store's draft when the store changed it** (<see cref="BoxDraft.Take"/>): the outbox
+    /// took the words of his Send, a new database, a refusal of login text. A Send that stops before it goes leaves his
+    /// words in the box and in the draft. The box emptied at his press before, and its empty text went to the draft, so a
+    /// stopped Send lost his words with no line.</summary>
+    private void Sync(StoreState s)
+    {
+        if (boxDraft.Take(composer.Box.Text, s.Drafts.GetValueOrDefault(agent, ""), s.Version) is not { } shown) return;
+        if (shown.Length == 0) composer.Clear();
+        else composer.Load(shown);
     }
 
     /// <summary>The model's rows as the thread's rows, with the room of picture 1 between them.</summary>
@@ -388,7 +437,17 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     /// <summary>**The card of <paramref name="need"/> in view** (the Mac's chatFocus): the pane's Undo of an answer given in
     /// this chat opens it with its card open again, after the rows of this opening have their places.</summary>
     public void Reveal(long need) =>
-        DispatcherQueue.Enqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => thread.Reveal("request-" + need));
+        DispatcherQueue.Enqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { if (!detached) thread.Reveal("request-" + need); });
+
+    public void Detach()
+    {
+        if (detached) return;
+        detached = true;
+        loading = false;
+        loadTimer.Stop();
+        thread.Detach();
+        quotes.Hide();
+    }
 
     // Each answer of a card waits 5 seconds with Undo, then goes (OwnerStore.Hold).
     public void Press(long need, int choice) => source.Hold(need, CardAnswer.Option(choice), Here);

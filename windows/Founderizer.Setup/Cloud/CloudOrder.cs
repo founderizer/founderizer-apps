@@ -321,10 +321,13 @@ public static class CloudJoin
     /// <summary>The wait: <paramref name="status"/> is this PC's network (its <c>tailscale status --json</c>), read every
     /// five seconds and once more at the end; <paramref name="listed"/>, the tailnet's own list, ends the wait early for a
     /// server that joined and that this PC does not see: read from five minutes on, once a minute, and two reads in a row
-    /// that have it end the wait. A cancel ends it at once, also after a read that saw the server.</summary>
+    /// that have it end the wait. A cancel ends it at once, also after a read that saw the server. <paramref name="before"/>
+    /// are the addresses of the devices of the reading that named the server (the Mac's <c>except</c>): a device at one of
+    /// them was there before the server was made, and it is never the new server, also when it has its name.</summary>
     public static async Task<End> WaitAsync(string name, DateTimeOffset made, Func<CancellationToken, Task<string?>> status,
                                             Func<CancellationToken, Task<JoinedDevice?>>? listed, Func<DateTimeOffset> now,
-                                            Func<TimeSpan, CancellationToken, Task> pause, CancellationToken cancel = default)
+                                            Func<TimeSpan, CancellationToken, Task> pause, CancellationToken cancel = default,
+                                            IReadOnlySet<string>? before = null)
     {
         var until = made.AddSeconds(KeyLife);
         var nextList = made + ListAfter;
@@ -334,7 +337,7 @@ public static class CloudJoin
             cancel.ThrowIfCancellationRequested();
             var json = await status(cancel).ConfigureAwait(false);
             cancel.ThrowIfCancellationRequested();
-            if (PcNetwork.Online(name, json) is { } address) return new End.Online(address);
+            if (PcNetwork.Online(name, json, before) is { } address) return new End.Online(address);
             if (listed is not null && now() >= nextList)
             {
                 nextList = now() + ListEvery;
@@ -348,7 +351,7 @@ public static class CloudJoin
         // A last look at the end: a PC that slept past the end did not read the network in the last minutes.
         var last = await status(cancel).ConfigureAwait(false);
         cancel.ThrowIfCancellationRequested();
-        return PcNetwork.Online(name, last) is { } seen ? new End.Online(seen) : new End.Ended();
+        return PcNetwork.Online(name, last, before) is { } seen ? new End.Online(seen) : new End.Ended();
     }
 
     /// <summary>The step's one line when a new server did not join within the key's life.</summary>

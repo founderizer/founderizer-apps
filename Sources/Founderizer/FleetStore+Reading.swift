@@ -30,13 +30,38 @@ extension FleetStore {
     func levelsBoard(_ state: HubState) -> HubState? {
         try? clientStateDB?.boardReading(state, including: state.caseOpeners).state
     }
+    /// **The board's reading of this state, made once for each reading** (R24): the jobs' columns (`JobColumns.note`, at
+    /// each reading), what he asked for (`asks`, `askedByMe`) and each task's subtask waits (`subtaskWaits`) all read
+    /// it. Each of the four made its own, so each reading of the hub read the board up to four times over the whole
+    /// history of the fleet. The state itself on a hub with no cache, or when the cache cannot read it.
+    var boardState: HubState? {
+        guard let state else { return nil }
+        if let boardCache { return boardCache }
+        let read = (try? clientStateDB?.boardReading(state).state) ?? state
+        boardCache = read
+        return read
+    }
+    struct BoardSliceKey: Hashable {
+        let period: ActivityPeriod, agent: String?, includeFolded: Bool, limits: [ActivityColumn: Int]
+    }
+    /// **The Tasks page's board for its period, agent and page, made once for each reading and each such choice** (R24):
+    /// the page made it at each of its draws. nil on a hub with no cache, or when the cache cannot read it.
+    func boardSlice(period: ActivityPeriod, agent: String?, includeFolded: Bool, limits: [ActivityColumn: Int])
+        -> (state: HubState, folded: Int, deferred: [ActivityColumn: Int])? {
+        guard let state, let cache = clientStateDB else { return nil }
+        let key = BoardSliceKey(period: period, agent: agent, includeFolded: includeFolded, limits: limits)
+        if let kept = boardSlices[key] { return kept }
+        let slice = try? cache.boardReading(state, period: period, agent: agent, includeFolded: includeFolded, limits: limits)
+        if let slice { boardSlices[key] = slice }      // a reading that failed is tried again at the next draw
+        return slice
+    }
     /// **What he asked for (`HubState.asks`), read once for each reading**: an agent's chat reads it at each of its
     /// frames, and it walks every task of the fleet.
     var asks: [Ask] {
         // The view that asks reads `state`, so a new reading draws it again.
         guard let state else { return [] }
         if let askCache { return askCache }
-        let read = ((try? clientStateDB?.boardReading(state).state) ?? state).asks
+        let read = (boardState ?? state).asks
         askCache = read
         return read
     }
@@ -78,7 +103,7 @@ extension FleetStore {
     var askedByMe: AskedByMe? {
         guard let state else { return nil }
         if let kept = askedByMeCache { return kept }
-        let list = ((try? clientStateDB?.boardReading(state).state) ?? state).askedByMe
+        let list = (boardState ?? state).askedByMe
         askedByMeCache = .some(list)
         return list
     }
@@ -89,7 +114,7 @@ extension FleetStore {
         // The view that asks reads `state`, so a new reading draws it again.
         guard let state else { return [:] }
         if let subtaskWaitsCache { return subtaskWaitsCache }
-        let read = ((try? clientStateDB?.boardReading(state).state) ?? state).subtaskWaits
+        let read = (boardState ?? state).subtaskWaits
         subtaskWaitsCache = read
         workedOut.subtaskWaits += 1
         return read
@@ -133,7 +158,9 @@ extension FleetStore {
     }
     func jobsByTask(of state: HubState) -> [Int: Job] {
         if let kept = jobsKept, kept.reading == readingCount { return kept.jobs }
-        let jobs = ((try? clientStateDB?.boardReading(state).state) ?? state).jobsByTask
+        // the reading's one board (`boardState`) when it is of this state (R24)
+        let board = state.db == self.state?.db && state.seq == self.state?.seq ? boardState : nil
+        let jobs = (board ?? (try? clientStateDB?.boardReading(state).state) ?? state).jobsByTask
         jobsKept = (readingCount, jobs)
         return jobs
     }

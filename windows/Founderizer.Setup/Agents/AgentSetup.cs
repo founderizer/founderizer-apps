@@ -29,14 +29,28 @@ public sealed record ActivationStop(string? Why);
 /// team card added, for example), the machine's check and then its activation, both by themselves once its machine is
 /// signed in. It reads through the owner's calls of the PC (<see cref="OwnerReads"/>). A change of provider is wave C's.
 /// <paramref name="placing"/>: this PC saw the agent with no server on this generation of the hub (the Mac's
-/// <c>FleetStore.placing</c>), which is the manager's first setup, by its mark; false for every other agent.</summary>
-public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool placing = true)
+/// <c>FleetStore.placing</c>), which is the manager's first setup, by its mark; false for every other agent.
+///
+/// **One lock for all its state** (<paramref name="gate"/>): <see cref="ManagerSetup"/> gives its own, so that its pages'
+/// reads and presses under that lock and the model's async steps, which run under the setup's turn, never see a half
+/// change of the other. Each step takes the lock for each change and never across a wait.</summary>
+public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool placing = true, object? gate = null)
 {
+    private readonly object sync = gate ?? new object();
+
+    // The model's state: read and written under `sync` only, through the properties below.
+    private string label = AgentBook.Empty.Label(agent);
+    private string? provider, joined, refusal;
+    private bool placeRefused, askedSignIn, opened, askedActivation, activated;
+    private double? sentFrom;
+    private AgentReading? reading;
+    private long? askedCheck;
+
     /// <summary>The agent of this setup.</summary>
     public string Agent { get; } = agent;
 
     /// <summary>The agent as the apps name it (<see cref="AgentBook.Label"/>), from the newest reading.</summary>
-    public string Label { get; private set; } = AgentBook.Empty.Label(agent);
+    public string Label { get { lock (sync) return label; } private set { lock (sync) label = value; } }
 
     /// <summary>The words of a step that the hub did not answer, of a server that the PC cannot read, of a code that did
     /// not reach the hub, and of a team that the activation could not read (the Mac's <c>AgentSetupWizard</c>).</summary>
@@ -53,25 +67,25 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
 
     /// <summary>The provider that the first run chose for it, and the server that joined for it on this PC (the Mac's
     /// <c>FleetStore.chosenProvider</c> and <c>joinedServer</c>).</summary>
-    public string? Provider { get; set; }
-    public string? Joined { get; set; }
+    public string? Provider { get { lock (sync) return provider; } set { lock (sync) provider = value; } }
+    public string? Joined { get { lock (sync) return joined; } set { lock (sync) joined = value; } }
 
     /// <summary>The words of the hub when it refused a step, in orange under it, until the next attempt.</summary>
-    public string? Refusal { get; private set; }
+    public string? Refusal { get { lock (sync) return refusal; } private set { lock (sync) refusal = value; } }
 
     /// <summary>The hub refused the command that gives the agent its server: the provider's page shows again.</summary>
-    public bool PlaceRefused { get; private set; }
+    public bool PlaceRefused { get { lock (sync) return placeRefused; } private set { lock (sync) placeRefused = value; } }
 
     /// <summary>The owner's own press on a provider's card asked for the sign-in on this visit.</summary>
-    public bool AskedSignIn { get; private set; }
+    public bool AskedSignIn { get { lock (sync) return askedSignIn; } private set { lock (sync) askedSignIn = value; } }
 
     /// <summary>The sign-in's page was opened by itself once.</summary>
-    public bool Opened { get; set; }
+    public bool Opened { get { lock (sync) return opened; } set { lock (sync) opened = value; } }
 
     /// <summary>The sign-in's <c>updated_at</c> when the owner sent the code.</summary>
-    public double? SentFrom { get; private set; }
+    public double? SentFrom { get { lock (sync) return sentFrom; } private set { lock (sync) sentFrom = value; } }
 
-    public AgentReading? Reading { get; private set; }
+    public AgentReading? Reading { get { lock (sync) return reading; } private set { lock (sync) reading = value; } }
 
     /// <summary>Reads the servers and the machines, with the agent's row of the fleet that the store holds. Each read
     /// stands alone, as the Mac's <c>try?</c> of each (<c>AgentSetupWizard.read</c>): one that fails, or that is of
@@ -83,9 +97,10 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     {
         Label = AgentBook.Of(fleet).Label(Agent);
         var features = fleet.UiFeatures ?? [];
-        var servers = Reading?.Servers is { } lastServers && lastServers.Db == fleet.Db ? lastServers : null;
-        var machines = Reading?.Machines is { } lastMachines && lastMachines.Db == fleet.Db ? lastMachines : null;
-        var team = Reading?.Team is { } lastTeam && lastTeam.Db == fleet.Db ? lastTeam : null;
+        var last = Reading;
+        var servers = last?.Servers is { } lastServers && lastServers.Db == fleet.Db ? lastServers : null;
+        var machines = last?.Machines is { } lastMachines && lastMachines.Db == fleet.Db ? lastMachines : null;
+        var team = last?.Team is { } lastTeam && lastTeam.Db == fleet.Db ? lastTeam : null;
         if (features.Contains("servers"))
             try { servers = (await OwnerReads.ServersAsync(calls, cancel).ConfigureAwait(false)).Value ?? servers; }
             catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
@@ -97,9 +112,10 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         if (accounts && row is not null && ModelProviders.IsAccountProgram(row.Runtime))
             try { team = (await OwnerReads.TeamAsync(calls, cancel).ConfigureAwait(false)).Value ?? team; }
             catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
-        Reading = new AgentReading(row is null ? null : SetupAgent.Of(row, servers, machines, team, accounts), features, fleet.Time, servers,
-                                   machines, team);
-        return Reading;
+        var read = new AgentReading(row is null ? null : SetupAgent.Of(row, servers, machines, team, accounts), features, fleet.Time, servers,
+                                    machines, team);
+        Reading = read;
+        return read;
     }
 
     /// <summary>**Another page of the setup shows** (the Mac's <c>.onChange(of: page)</c>): the provider's page is not
@@ -107,9 +123,12 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     /// it (the install, a switch, the sign-in).</summary>
     public void PageChanged(AgentPage now)
     {
-        Opened = false;
-        SentFrom = null;
-        if (now.Kind is not (AgentSetupPage.Installing or AgentSetupPage.Switching or AgentSetupPage.SignIn)) AskedSignIn = false;
+        lock (sync)
+        {
+            opened = false;
+            sentFrom = null;
+            if (now.Kind is not (AgentSetupPage.Installing or AgentSetupPage.Switching or AgentSetupPage.SignIn)) askedSignIn = false;
+        }
     }
 
     /// <summary>The page's orange line goes (the Mac's <c>refusal = nil</c> of a Back).</summary>
@@ -119,22 +138,28 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     /// refused, no code on its way, no sign-in asked or opened, and no check or activation asked on this visit.</summary>
     public void NewVisit()
     {
-        Refusal = null;
-        PlaceRefused = false;
-        SentFrom = null;
-        Opened = false;
-        AskedSignIn = false;
-        AskedCheck = null;
-        AskedActivation = false;
-        Activated = false;
+        lock (sync)
+        {
+            refusal = null;
+            placeRefused = false;
+            sentFrom = null;
+            opened = false;
+            askedSignIn = false;
+            askedCheck = null;
+            askedActivation = false;
+            activated = false;
+        }
     }
 
     /// <summary>**The provider's own page is open** (the Mac's <c>openSignIn</c>): by itself once, or by the press on the
     /// first step's link; a press asks for nothing more after it.</summary>
     public void OpenedSignIn()
     {
-        Opened = true;
-        AskedSignIn = false;
+        lock (sync)
+        {
+            opened = true;
+            askedSignIn = false;
+        }
     }
 
     /// <summary>**The server that joined for the agent, when it can still take it**: one that left the fleet, or that
@@ -185,8 +210,11 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     {
         if (reading.Agent?.Placed != false || Provider is not { } provider || PlaceOn(reading, Start(reading, named)) is not { } server) return;
         await PlaceAsync(server, provider, named, cancel).ConfigureAwait(false);
-        PlaceRefused = Refusal is not null;
-        AskedSignIn = Refusal is null;
+        lock (sync)
+        {
+            placeRefused = refusal is not null;
+            askedSignIn = refusal is null;
+        }
     }
 
     /// <summary>**Its server and its provider, in one command** (owner API 1.82): a team.json that changed between the
@@ -232,8 +260,9 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         try { list = (await OwnerReads.ServersAsync(calls, cancel).ConfigureAwait(false)).Value; }
         catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { return false; }
         if (list is null) return false;
-        if (Reading is { } reading) Reading = reading with { Servers = list };
-        if (Reading is { } now && Start(now, named) is ManagerSetupStart.OnHub onHub && onHub.Machine == server) return true;
+        AgentReading? now;
+        lock (sync) now = reading = reading is { } last ? last with { Servers = list } : null;
+        if (now is not null && Start(now, named) is ManagerSetupStart.OnHub onHub && onHub.Machine == server) return true;
         return list.TakesFirst(Agent, server);
     }
 
@@ -245,8 +274,11 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         Refusal = null;
         if (reading.Agent?.Placed == false)
         {
-            Provider = provider;
-            PlaceRefused = false;
+            lock (sync)
+            {
+                this.provider = provider;
+                placeRefused = false;
+            }
             await PlaceChosenAsync(reading, named, cancel).ConfigureAwait(false);
             return;
         }
@@ -276,7 +308,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
                 // A change to the other provider is a page of wave C: no card offers it (Cards), and a press gets nothing.
                 return;
         }
-        AskedSignIn = start.SignsIn() && Refusal is null;
+        lock (sync) askedSignIn = start.SignsIn() && refusal is null;
     }
 
     /// <summary>**The install of an agent that is not placing, again** (the Mac's <c>choose</c> of <c>.installAgain</c>):
@@ -305,14 +337,14 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
 
     /// <summary>The check that this visit asked for, by the id of the newest check before it (0 for none), so that each
     /// one is asked once (the Mac's <c>askedCheck</c>); null before the first.</summary>
-    public long? AskedCheck { get; private set; }
+    public long? AskedCheck { get { lock (sync) return askedCheck; } private set { lock (sync) askedCheck = value; } }
 
     /// <summary>This visit asked the hub to activate the agent: once, and again only by Try again (the Mac's
     /// <c>askedActivation</c>).</summary>
-    public bool AskedActivation { get; private set; }
+    public bool AskedActivation { get { lock (sync) return askedActivation; } private set { lock (sync) askedActivation = value; } }
 
     /// <summary>The hub took the activation: the page waits for the reading that says so (the Mac's <c>activated</c>).</summary>
-    public bool Activated { get; private set; }
+    public bool Activated { get { lock (sync) return activated; } private set { lock (sync) activated = value; } }
 
     /// <summary>**The newest check of its machine passed for its saved settings, recently enough for the hub to activate
     /// it** (the Mac's <c>permits</c>, by the hub's own clock).</summary>
@@ -376,8 +408,11 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         }
         catch (OperationCanceledException)
         {
-            AskedActivation = false;
-            AskedCheck = null;
+            lock (sync)
+            {
+                askedActivation = false;
+                askedCheck = null;
+            }
             throw;
         }
     }
@@ -438,10 +473,13 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     /// none (<see cref="NoKeyGrant"/>).</summary>
     public void TryAgain()
     {
-        Refusal = null;
-        AskedCheck = null;
-        AskedActivation = false;
-        Activated = false;
+        lock (sync)
+        {
+            refusal = null;
+            askedCheck = null;
+            askedActivation = false;
+            activated = false;
+        }
     }
 
     // ---------------------------------------------------------------- an agent on a key or a model server (PC piece U5f)
@@ -462,6 +500,8 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     /// the same one takes no second write.</summary>
     private (long Id, double Updated)? installedFor;
     private long? grantedFor;
+    private (long Id, double Updated)? InstalledFor { get { lock (sync) return installedFor; } set { lock (sync) installedFor = value; } }
+    private long? GrantedFor { get { lock (sync) return grantedFor; } set { lock (sync) grantedFor = value; } }
 
     /// <summary>**The install of an agent on a key or a model server failed**, also while no team has said its AI yet
     /// (<see cref="SetupAgent.AccountUnread"/>): no check runs over it, and Try again runs it again (the readers of U5f,
@@ -480,13 +520,13 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         // **One grant for one check that found no key** (the readers of U5f, round 3): a press that comes before a read
         // answers, on the same check, writes nothing again.
         var check = reading.Machine(Agent)?.Verify?.Check;
-        if (check is { } id && grantedFor == id) return;
+        if (check is { } id && GrantedFor == id) return;
         TeamReading? team;
         try { team = (await OwnerReads.TeamAsync(calls, cancel).ConfigureAwait(false)).Value; }
         catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { return; }
         if (team?.ModelAccountOf(Agent)?.Secret is not { } key) return;
         // only a grant that went counts: one that did not go is no write, and the next press may give it again
-        if (await grant(key, Agent, cancel).ConfigureAwait(false)) grantedFor = check;
+        if (await grant(key, Agent, cancel).ConfigureAwait(false)) GrantedFor = check;
     }
 
     /// <summary>**The key of this agent's account, when its last check stopped on the account item's <c>no_key</c>** (the
@@ -514,7 +554,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         // writes nothing again for it, so no second POST gets the hub's 409 line. A job that ran again and failed again
         // has a new time of its last change, and takes a press again.
         var job = AgentSetupFlow.Job(Agent, server, active: reading.Agent?.Active == true && !Placing(reading));
-        if (job is { } failed && installedFor == (failed.Id, failed.Updated)) return;
+        if (job is { } failed && InstalledFor == (failed.Id, failed.Updated)) return;
         Refusal = null;
         try
         {
@@ -531,7 +571,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
             var role = team.LineOf(Agent)?.Role == "lead" ? "lead" : "worker";
             await OwnerReads.AddAgentOnAccountAsync(calls, server.Name, team.Sha256, Agent, account, role, cancel: cancel).ConfigureAwait(false);
             // only an install that the hub took counts: a refusal or no answer is no write that holds the next press
-            if (job is not null) installedFor = (job.Id, job.Updated);
+            if (job is not null) InstalledFor = (job.Id, job.Updated);
         }
         catch (HubException refused) when (refused.Kind == HubErrorKind.Refusal) { Refusal = refused.HubWords ?? refused.Message; }
         catch (Exception e) when (e is HubException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
@@ -544,9 +584,14 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     /// no code is on its way.</summary>
     public async Task<bool> SendCodeAsync(AgentReading reading, string code, CancellationToken cancel = default)
     {
-        if (reading.Machine(Agent)?.Login is not { } login || login.CodeOnItsWay(SentFrom) || MachineLogin.CodeOf(code) is null) return false;
-        Refusal = null;
-        SentFrom = login.UpdatedAt;
+        if (MachineLogin.CodeOf(code) is null || reading.Machine(Agent)?.Login is not { } login) return false;
+        lock (sync)
+        {
+            // The check and the note that a code is on its way, together: a second send never passes between them.
+            if (login.CodeOnItsWay(sentFrom)) return false;
+            refusal = null;
+            sentFrom = login.UpdatedAt;
+        }
         try
         {
             await OwnerReads.SignInCodeAsync(calls, Agent, code, cancel: cancel).ConfigureAwait(false);
@@ -563,5 +608,8 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     /// <summary>**The provider's own page opens by itself** only for a sign-in that the owner's press asked for here, and
     /// only once; the window opens <see cref="Agents.SignInPage.Link"/>, which is only ever a link of the provider's own
     /// hosts.</summary>
-    public bool OpensByItself(SignInPage page) => AgentSetupFlow.OpensByItself(AskedSignIn, Opened, page.Link);
+    public bool OpensByItself(SignInPage page)
+    {
+        lock (sync) return AgentSetupFlow.OpensByItself(askedSignIn, opened, page.Link);
+    }
 }

@@ -464,6 +464,174 @@ public sealed class WriteWaitTests
         store.SetFront(false);
     }
 
+    /// <summary>Bug (implicit state machine audit, item 203): a write that waited for a read polled the clock with no
+    /// cancel, so the store's end left it waiting for ever on a clock that no longer moved, with its caller's task never
+    /// done. The store's end now ends that wait: nothing goes, and the caller hears it.</summary>
+    [TestMethod]
+    public async Task TheStoresEndEndsAWriteThatWaitsForARead()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var store = await Store(clock);
+        store.SetFront(true);
+        await Until(() => store.State.Front && !store.State.Refreshing && store.State.CanWrite(clock.Now), "in front, read");
+        hub.HoldReads = new ManualResetEventSlim(false);
+        clock.Advance(TimeSpan.FromSeconds(50));
+        await Until(() => store.State.Refreshing, "a read runs, with no answer yet");
+        Assert.AreEqual(new WriteHold(true, null), store.State.HoldsWrites(clock.Now), "a read comes: the press waits");
+        var pause = store.ControlAsync(12, TaskControl.Pause);
+        await Task.Delay(100);
+        Assert.IsFalse(pause.IsCompleted, "it waits for the read");
+        _ = store.DisposeAsync();
+        Assert.AreSame(pause, await Task.WhenAny(pause, Task.Delay(TimeSpan.FromSeconds(5))), "the store's end ends the wait");
+        Assert.IsNull(await pause);
+        Assert.AreEqual(0, hub.Writes.Count, "nothing went");
+    }
+
+    /// <summary>Bug (item 202): the first second of a return to the front ended on the clock of an earlier return, so a
+    /// window that went behind and came back within a second drew its reading as old before its own first second ended.
+    /// Each return holds its own first second.</summary>
+    [TestMethod]
+    public async Task AnEarlierReturnToTheFrontLeavesTheFirstSecondOfALaterOne()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
+        hub.HoldReads = new ManualResetEventSlim(false);        // no read ends the first second: only its clock
+        store.SetFront(true);
+        Assert.IsTrue(store.State.FirstReadWaits);
+        store.SetFront(false);
+        clock.Advance(TimeSpan.FromMilliseconds(600));
+        store.SetFront(true);
+        clock.Advance(TimeSpan.FromMilliseconds(500));          // the first return's second is over, not the second's
+        await Task.Delay(200);
+        Assert.IsTrue(store.State.FirstReadWaits, "the second return's first second still runs");
+        clock.Advance(TimeSpan.FromMilliseconds(600));
+        await Until(() => !store.State.FirstReadWaits, "it ends at its own second");
+        store.SetFront(false);
+        hub.HoldReads.Set();
+    }
+
+    /// <summary>Bug (item 217): two reads of one message file at once (its tile and Save) took it out of the files read
+    /// now at the end of the first, so its tile said nothing while the second still read it.</summary>
+    [TestMethod]
+    public async Task TwoReadsOfOneFileKeepItReadingUntilTheLastEnds()
+    {
+        var bytes = "a picture"u8.ToArray();
+        var file = new MessageAttachment(7, "photo.png", "image/png", bytes.Length,
+                                         Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), SampleFleet.Now);
+        var first = new ManualResetEventSlim(false);
+        var reads = 0;
+        hub.Gate = seen =>
+        {
+            if (!seen.Target.StartsWith("/ui/attachments/7", StringComparison.Ordinal)) return null;
+            if (Interlocked.Increment(ref reads) == 1) first.Wait(TimeSpan.FromSeconds(10));
+            return LoopbackHub.Raw(200, bytes, ("Content-Type", "image/png"));
+        };
+        await using var store = await Store();
+        var one = store.FileAsync(file);
+        await Until(() => reads == 1, "the first read waits at the hub");
+        CollectionAssert.AreEqual(bytes, await store.FileAsync(file), "a second read ends first");
+        Assert.IsTrue(store.State.FilesReading.Contains(7), "the first read still runs");
+        first.Set();
+        CollectionAssert.AreEqual(bytes, await one);
+        Assert.IsFalse(store.State.FilesReading.Contains(7));
+    }
+
+    /// <summary>The connection line's words and its one action come from one cause (<see cref="StoreState.Problem"/>, item
+    /// 215): the key first, then the hub's refusal of the key, then the hub's own refusal, then no answer.</summary>
+    [TestMethod]
+    public void TheLineSaysOneCauseWithItsOwnAction()
+    {
+        var old = DateTimeOffset.UtcNow;
+        var s = new StoreState { Hub = new Uri("http://127.0.0.1:1/"), Key = KeyState.InHand, Fleet = null };
+        var refused = HubException.InvalidResponse("the hub", "refused", null);
+        Assert.AreEqual(ConnectionProblem.None, s.Problem);
+        var auth = s with { AuthProblem = "key_mismatch", ReadError = refused, ReadWasRefused = true };
+        Assert.AreEqual(ConnectionProblem.KeyRefused, auth.Problem, "the hub's refusal of the key goes before its own words");
+        Assert.AreEqual(new ConnectionLine(auth.UnavailableWords(old)!, true), Screens.Line(auth, old));
+        var hubRefused = s with { ReadError = refused, ReadWasRefused = true };
+        Assert.AreEqual((ConnectionProblem.HubRefused, false), (hubRefused.Problem, Screens.Line(hubRefused, old)!.ActionIsSettings));
+        var locked = auth with { Key = KeyState.Locked };
+        Assert.AreEqual((ConnectionProblem.KeyLocked, true, true), (locked.Problem, locked.KeyIsHeldBack, Screens.Line(locked, old)!.ActionIsSettings));
+        Assert.AreEqual(locked.KeyWords, locked.UnavailableWords(old));
+        Assert.IsFalse(locked.ReadCanCome);
+        Assert.AreEqual(ConnectionProblem.KeyRefused, (locked with { Hub = null }).Problem, "with no hub the key holds nothing back");
+        Assert.IsNull(Screens.Line(locked with { Hub = null }, old), "and no line stands");
+    }
+
+    /// <summary>**A message and a guidance read their box's draft in the turn that puts them in the outbox** (the readers of
+    /// win-keep-words): his Send of a message and of a guidance wait for the read of a reading that turned old, and he
+    /// types more in both boxes meanwhile; each carries its box's words as they are when it goes in the outbox, and each
+    /// box's draft is empty then. The bug that this catches: words read at the press, or after the files went up again but
+    /// outside the turn, so the old words go, the draft keeps the new ones, and his next Send sends the old words again.
+    /// (The second read under the enqueue's lock has no test: no wait stands between the turn's read and that lock, so no
+    /// test can put a key there.)</summary>
+    [TestMethod]
+    public async Task AMessageAndAGuidanceTakeTheWordsTypedWhileTheyWaitForTheirTurn()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
+        store.SetFront(true);
+        await Until(() => store.State.Front && !store.State.Refreshing && store.State.CanWrite(clock.Now), "in front, read");
+        hub.HoldReads = new ManualResetEventSlim(false);
+        clock.Advance(TimeSpan.FromSeconds(50));
+        await Until(() => store.State.Refreshing, "a read runs");
+        store.SetDraft("manager", "Here it is");
+        store.SetGuidanceDraft(12, "Test the checkout");
+        var message = store.SendMessageAsync("manager");
+        var guidance = store.GuideAsync(12);
+        for (var i = 0; i < 10; i++) { clock.Advance(TimeSpan.FromMilliseconds(100)); await Task.Delay(20); }
+        Assert.IsFalse(message.IsCompleted || guidance.IsCompleted, "both wait for the read");
+        store.SetDraft("manager", "Here it is, with the plan.");
+        store.SetGuidanceDraft(12, "Test the checkout on Windows too.");
+        hub.HoldReads.Set();
+        for (var i = 0; i < 200 && !(message.IsCompleted && guidance.IsCompleted); i++)
+        {
+            clock.Advance(TimeSpan.FromMilliseconds(100));
+            await Task.Delay(20);
+        }
+        Assert.IsTrue(message.IsCompleted && guidance.IsCompleted, "both went after the read");
+        Assert.IsNull(await message);
+        Assert.IsNull(await guidance);
+        string? Text(string path) => hub.Writes.Single(w => w.Path == path).Body.GetProperty("text").GetString();
+        Assert.AreEqual(("Here it is, with the plan.", "Test the checkout on Windows too."), (Text("/ui/messages"), Text("/ui/tasks/12/steer")));
+        Assert.AreEqual((0, 0), (store.State.Drafts.Count, store.State.GuidanceDrafts.Count), "the outbox has his words: both drafts are empty");
+        store.SetFront(false);
+    }
+
+    /// <summary>**Two Sends of one draft give one message, and a Send after the take goes at once** (the readers' round 2 of
+    /// win-keep-words, which took the window's one-Send gate away). The bugs that this catches: a Queue that does not take
+    /// the draft when the outbox has the message, so a second press while it waits for the hub's receipt sends the same
+    /// words again; and a store that holds his next words until that receipt. (A draft read at the press and not in the
+    /// turn is AMessageAndAGuidanceTakeTheWordsTypedWhileTheyWaitForTheirTurn's to catch.)</summary>
+    [TestMethod]
+    public async Task TwoSendsOfOneDraftGiveOneMessageAndASendAfterTheTakeGoesAtOnce()
+    {
+        await using var store = await Store();
+        hub.Hold = new ManualResetEventSlim(false);
+        try
+        {
+            store.SetDraft("manager", "ok");
+            var first = store.SendMessageAsync("manager");
+            var second = store.SendMessageAsync("manager");
+            await Until(() => hub.Writes.Count == 1, "his message is at the hub, which holds its receipt");
+            Assert.IsTrue(second.IsCompleted, "the second press found the draft taken, and sent nothing");
+            Assert.IsNull(await second);
+            store.SetDraft("manager", "thanks");
+            var third = store.SendMessageAsync("manager");
+            await Until(() => store.State.OutboxLanes.GetValueOrDefault(OutboxScope.Chat("manager"))?.Count == 2,
+                        "his new words are in the outbox before the first one's receipt");
+            Assert.IsFalse(store.State.Drafts.ContainsKey("manager"));
+            hub.Hold.Set();
+            Assert.IsNull(await first);
+            Assert.IsNull(await third);
+            CollectionAssert.AreEqual(new[] { "ok", "thanks" }, hub.Writes.Select(w => w.Body.GetProperty("text").GetString()).ToArray());
+        }
+        finally
+        {
+            hub.Hold.Set();
+        }
+    }
+
     [TestMethod]
     public async Task TheReadingThatTurnsOldRaisesItsChangeAtThatMoment()
     {

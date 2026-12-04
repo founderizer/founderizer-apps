@@ -432,16 +432,17 @@ public static class TaskWords
     public static string State(string state, long? accepted, string requester, AgentBook names, string? waitingOn = null,
                                bool stalled = false, bool reconnecting = false, TaskHold? hold = null, bool limited = false)
     {
-        if (hold is not null && hold.State != "released")
+        switch (TaskConditions.Of(state, hold, limited, stalled, reconnecting))
         {
-            if (hold.State == "requested") return "Stopping…";
-            if (hold.State == "not_confirmed") return "Stop not confirmed";
-            return hold.Kind == "pause" ? "Paused" : "Stopped";
+            case TaskCondition.Stopping: return "Stopping…";
+            case TaskCondition.StopNotConfirmed: return "Stop not confirmed";
+            case TaskCondition.Paused: return "Paused";
+            case TaskCondition.Stopped: return "Stopped";
+            case TaskCondition.Limited: return "Usage limit";
+            case TaskCondition.Stalled: return "Stalled";
+            case TaskCondition.Reconnecting: return "Reconnecting";
         }
-        var over = state is "completed" or "failed" or "rejected" or "canceled";
-        if (!over && limited) return "Usage limit";
-        if (!over && stalled) return "Stalled";
-        if (!over && reconnecting) return "Reconnecting";
+        var over = TaskConditions.IsOver(state);
         if (accepted == 1 && state == "completed") return "Checked";
         if (accepted == 0 && state == "completed") return "Not accepted";
         if (!over && !string.IsNullOrEmpty(waitingOn)) return Waiting(waitingOn, requester, names);
@@ -465,8 +466,7 @@ public static class TaskWords
         var hold = snapshot.Holds.FirstOrDefault(h => h.Task == task.Id && h.State != "released");
         var limited = TaskLimit.Of(snapshot, task) is not null;
         return State(task.State, task.Accepted, task.Requester, names, task.WaitingOn,
-                     task.StalledSince is not null || (task.NudgeLevel ?? 0) > 0, task.MissingSince is not null, hold,
-                     limited);
+                     TaskConditions.Stalled(task), TaskConditions.Reconnecting(task), hold, limited);
     }
 
     /// <summary>"Waiting for you" when its requester is the owner, else "Waiting for Manager".</summary>

@@ -36,9 +36,15 @@ internal sealed class VpsPage : IStepView
     private readonly SecretField passphrase = new(SetupScreens.PassphrasePlaceholder, "first-run-vps-passphrase");
     private string? drawn;
     private bool? lockMark;
-    private bool picking;
+    /// <summary>The page's life: it shows, Windows' picker of the key is open over it, or it was left. A page that was left
+    /// gives nothing more to the store (a key chosen after he went Back is dropped) and draws nothing more.</summary>
+    private Life life = Life.Shown;
     private int keyWork;
+    /// <summary>What the frame showed last (a proofs' sample too): the page draws it again when its own key work ends.</summary>
+    private SetupState? state;
     private SetupScreen? screen;
+
+    private enum Life { Shown, Picking, Left }
 
     public VpsPage(StepHost host)
     {
@@ -50,6 +56,8 @@ internal sealed class VpsPage : IStepView
 
     public void Show(SetupState state, SetupScreen shown)
     {
+        if (life == Life.Left) return;
+        this.state = state;
         screen = shown;
         var v = state.Vps;
         bool asksPassword = v.Phase == VpsPhase.Password;
@@ -176,19 +184,30 @@ internal sealed class VpsPage : IStepView
     /// name given to the model, which takes the bytes; the window keeps no copy and no path.</summary>
     private async void ChooseKey()
     {
-        if (picking) return;
-        picking = true;
+        if (life != Life.Shown) return;
+        life = Life.Picking;
         (byte[] Bytes, string Name)? file = null;
         try
         {
             var path = await KeyFile.PickAsync(host.Window, SetupViewWords.ChooseKeyTitle);
-            if (path is not null) file = await Task.Run(() => KeyFile.Read(path));
+            if (path is not null && life == Life.Picking) file = await Task.Run(() => KeyFile.Read(path));
         }
         // A picker that Windows could not show, or a file that it could not hand over, chooses nothing (async void: an
         // exception here would end the app).
         catch (Exception) { }
-        finally { picking = false; }
-        if (file is { } chosen) Busy(host.Store.ChooseKey(chosen.Bytes, chosen.Name));
+        finally
+        {
+            if (life == Life.Picking) life = Life.Shown;
+        }
+        if (file is not { } chosen) return;
+        // He left the page while the picker was open (Back, a press that moved the first run on): the key's bytes are
+        // cleared here, and the store, which is on another page now, gets nothing.
+        if (life == Life.Left)
+        {
+            Array.Clear(chosen.Bytes);
+            return;
+        }
+        Busy(host.Store.ChooseKey(chosen.Bytes, chosen.Name));
     }
 
     /// <summary>The model checks the key off the window's thread; the title moves meanwhile (5.5).</summary>
@@ -206,14 +225,15 @@ internal sealed class VpsPage : IStepView
         }
     }
 
+    /// <summary>The title moves or stands with the page's own key work: the page that the frame showed last, again.</summary>
     private void Redraw()
     {
-        var state = host.Store.State;
-        if (state.Page == SetupPage.Vps) Show(state, SetupScreens.Of(state, host.Store.Runs, host.Store.ShowsBuild));
+        if (life != Life.Left && state is { } shown && screen is { } page) Show(shown, page);
     }
 
     public void Left()
     {
+        life = Life.Left;
         address.Box.Text = "";
         password.Box.Password = "";
         passphrase.Box.Password = "";

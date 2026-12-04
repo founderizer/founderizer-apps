@@ -519,11 +519,68 @@ public sealed class AgentSetupTests
         };
         setup.Server!.ChooseProvider(CloudProvider.Hetzner);
         await rig.Until(setup, v => v.NewServer?.Cloud.Offer is not null, "the offer");
+        // From the press to the build, the page has no Back at any change. Bug: the hub's answer let the page go (AsksHub
+        // false) before the build took its turn, and a Back or another card in that moment cancelled the choice.
+        int pressed = 1, built = 0, gaps = 0;
+        setup.Server.Changed += () =>
+        {
+            var now = setup.Server.Now;
+            if (now.Builds) Volatile.Write(ref built, 1);
+            else if (Volatile.Read(ref pressed) == 1 && Volatile.Read(ref built) == 0 && !now.Runs) Interlocked.Increment(ref gaps);
+        };
         Assert.IsTrue(await setup.Server.MakeServerAsync());
+        Volatile.Write(ref pressed, 0);
+        Assert.AreEqual(0, Volatile.Read(ref gaps), "a change with Back between the press and the build");
         await rig.Until(setup, _ => rig.Records.Installs.All().Any(r => r.Kind == InstallKind.Join && r.Outcome != InstallOutcome.Running) &&
                                     setup.Server.Now is { Runs: false }, "the join to end");
         Assert.AreEqual((1, 0, 0), (rig.Cloud.Orders.Count, hub.PostsTo("ui/servers/join").Count, rig.Joined.Count), "no line of the other hub");
         Assert.AreEqual(Hub.ToString(), rig.Records.Builds.All().Single().Hub, "the server stays this hub's, for Start again");
+        // A setup that the window let go starts no join of its server: its hub is not the store's any more.
+        setup.Dispose();
+        Assert.IsFalse(setup.Server.Join(new InstallTarget("100.64.0.9")), "no join after the setup was let go");
+    }
+
+    /// <summary>**A fleet key that Tailscale ended brings the key's page back before the next provider's page, until a paste
+    /// makes a new key; a paste right after the stop opens the provider's choice again, and the key's page does not come
+    /// back** (the first run's FleetKeyEnded, on the server's page of a manager with no server). The bugs: the box still
+    /// holds the ended key, so a card went on to the provider with it and each press stopped at the key again; and the
+    /// build's mark of the ended key outlived the paste, so the key's page came back at once.</summary>
+    [TestMethod]
+    public async Task An_ended_fleet_key_asks_for_the_key_before_the_next_provider()
+    {
+        await using var rig = new ServerRig();
+        rig.HubOf.Servers = ServerRig.List();
+        var setup = rig.Setup(joined: null);
+        await setup.StepAsync();
+        var server = setup.Server!;
+        var ended = new Founderizer.Setup.Network.FleetKeyException(Founderizer.Setup.Network.FleetKeyFailure.FleetKeyEnded);
+        rig.Net.Refuses = _ => ended;
+        server.ChooseProvider(CloudProvider.Hetzner);
+        await rig.Until(setup, v => v.NewServer?.Cloud.Offer is not null, "the offer");
+        Assert.IsTrue(await server.MakeServerAsync());
+        await rig.Until(setup, v => v.NewServer is { AsksKey: true, Builds: false }, "the build's stop, at the key");
+
+        // A paste on that page: the choice opens again, and stays.
+        rig.Net.Refuses = null;
+        await server.SendKeyAsync("tskey-api-kEXAMPLE08-NOTAKEYNOTAKEY");
+        await rig.Until(setup, v => v.NewServer?.Cloud.Offer is not null, "the offer with the new key");
+        Assert.IsFalse(server.Now.AsksKey, "the key's page does not come back");
+
+        // The key ends again; Back, and the card again: the key's page first, though the box holds a key.
+        rig.Net.Refuses = _ => ended;
+        Assert.IsTrue(await server.MakeServerAsync());
+        await rig.Until(setup, v => v.NewServer is { AsksKey: true, Builds: false }, "the second stop, at the key");
+        server.Back();
+        server.ChooseProvider(CloudProvider.Hetzner);
+        Assert.IsTrue(server.Now.AsksKey, "the key's page before the provider's");
+        Assert.AreEqual(0, rig.Cloud.Orders.Count, "no server was asked for");
+
+        rig.Net.Refuses = null;
+        await server.SendKeyAsync("tskey-api-kEXAMPLE09-NOTAKEYNOTAKEY");
+        await rig.Until(setup, v => v.NewServer?.Cloud.Offer is not null, "the offer after the new key");
+        Assert.IsTrue(await server.MakeServerAsync());
+        await rig.Until(setup, v => v.NewServer is { Runs: false } && rig.Joined.Count == 1, "the server made with the new key, and its join");
+        Assert.AreEqual(1, rig.Cloud.Orders.Count);
     }
 
     /// <summary>**A failed install goes again with the agent's own role, on its own server** (the Mac's <c>choose</c> of
@@ -586,6 +643,8 @@ public sealed class AgentSetupTests
         public Func<TimeSpan, CancellationToken, Task>? Pause { get; set; }
         public SetupHub HubOf => HubCalls;
         public StandInStatus Network => status;
+        /// <summary>The tailnet of the fleet's key that the page uses.</summary>
+        public StandInNet Net { get; } = new();
 
         public ServerRig()
         {
@@ -655,7 +714,7 @@ public sealed class AgentSetupTests
                 Calls = HubCalls, Fleet = () => fleet, Choices = Choices,
                 Server = new AgentServerSettings
                 {
-                    Box = new MemorySecretBox(), Remote = remote, Records = Records, Tailscale = new StandInNet(), Cloud = _ => Cloud,
+                    Box = new MemorySecretBox(), Remote = remote, Records = Records, Tailscale = Net, Cloud = _ => Cloud,
                     Status = _ => Task.FromResult<string?>(status.Json()), Pause = Pause ?? ((_, cancel) => Task.Delay(1, cancel)),
                     JoinClock = new StandInClock(), HandOverReads = 3, HandOverEvery = TimeSpan.FromMilliseconds(1),
                 },

@@ -722,6 +722,32 @@ extension VaultCallerTests {
         #expect(service.received.count == 1)
     }
 
+    /// The bug: the socket had no end, so its listener and its path stayed for the life of the process; and a listener
+    /// that blocks in `accept` would never see `stop`. After `stop` the path is gone, a connection is refused, and the
+    /// socket does not start again. Its folder is the test's own.
+    @Test func aStoppedSocketTakesNoConnectionAndLeavesNoPath() throws {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vs-" + UUID().uuidString.prefix(8))
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("v.sock").path
+        let socket = VaultSocket(configuration: try Self.callConfiguration, handle: { data, _ in data }, cancel: { data, _ in data },
+                                 path: path)
+        func connects() -> Bool {
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            defer { close(fd) }
+            var address = sockaddr_un(); address.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &address.sun_path) { target in path.utf8CString.withUnsafeBytes { target.copyBytes(from: $0) } }
+            address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            return withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            } == 0
+        }
+        try socket.start()
+        #expect(connects())
+        socket.stop()
+        #expect(!FileManager.default.fileExists(atPath: path) && !connects())
+        #expect(throws: VaultFailure.socket) { try socket.start() }
+    }
+
     @Test func theSocketServesACancelAtOnceAndEveryOtherJobInItsTurn() async throws {
         let log = Log()
         let socket = VaultSocket(configuration: try Self.callConfiguration, handle: { data, _ in

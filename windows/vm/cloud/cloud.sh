@@ -367,11 +367,12 @@ power_state() {
 }
 
 # The sources of a worktree as its files are now (tracked and new, not ignored), from app/: the projects of app/windows
-# and the files outside it that they read (app/vectors, app/Localization, app/Sources, app/ios/Sources). With no
+# and the files outside it that they read (app/vectors, app/Localization, app/Sources, app/ios/Sources, and
+# app/Tests/FleetOwnerAPITests/Fixtures, whose owner-tools.json Founderizer.Core.Tests embeds since 0eb45d6229). With no
 # argument, the worktree of the current folder: the builder's own, whichever worktree's cloud.sh runs.
 sync_sources() {
     local tree="${1:-$PWD}" root commit changed others
-    local parts=(app/windows app/vectors app/Localization app/Sources app/ios/Sources)
+    local parts=(app/windows app/vectors app/Localization app/Sources app/ios/Sources app/Tests/FleetOwnerAPITests/Fixtures)
     root="$(git -C "$tree" rev-parse --show-toplevel 2>/dev/null)" ||
         die "not in a worktree: $tree (run it from your worktree, or name one: cloud.sh $lane sync <worktree>)"
     [ -d "$root/app/windows" ] || die "no app/windows in $root"

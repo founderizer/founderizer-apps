@@ -40,9 +40,13 @@ internal sealed class InstallPage : IStepView
     private Button? again;
     /// <summary>The way on of checks that did not pass (Open Founderizer) or of Tailscale's link (Open link), for Enter.</summary>
     private Action? onwards;
-    private string? mode, drawn;
-    private CloudProvider? markOf;
-    private bool quietMark;
+    /// <summary>The view that shows (null before the first) and what it drew from (<see cref="InstallModes.Key"/>); the
+    /// build page keeps its boxes and draws them once.</summary>
+    private InstallMode? mode;
+    private string? drawn;
+    private StepMark? mark;
+    /// <summary>The state that the frame showed last (a proofs' sample too): Open link opens the link of that one.</summary>
+    private SetupState? shown;
 
     public InstallPage(StepHost host)
     {
@@ -54,67 +58,59 @@ internal sealed class InstallPage : IStepView
 
     public void Show(SetupState state, SetupScreen screen)
     {
-        var showsBuild = host.Store.ShowsBuild;
-        var install = state.Install;
-        var stopped = !install.Running && install.Failure is not null;
-        var checkedDone = !install.Running && install.Checklist is not null;
-        var next = showsBuild && state.ManagersToken is not null ? "managers-token"
-            : showsBuild ? "build"
-            : stopped && install.NeedsNetworkKey ? "network"
-            : stopped ? "stop"
-            : (install.NetworkSignIn ?? state.ManagerInstall.NetworkSignIn) is not null ? "approve"
-            : checkedDone && !install.Passed ? "checks"
-            : "wait";
-        if (next == "managers-token")
+        shown = state;
+        var next = InstallModes.Of(state, screen);
+        var wanted = next == InstallMode.ManagersToken && state.ManagersToken is { } other ? StepMark.Of(other) : StepMark.Quiet;
+        if (mark != wanted)
         {
-            var other = state.ManagersToken!.Value;
-            if (markOf != other) { column.Mark = SetupParts.CloudTile(other, StepLook.Mark); markOf = other; quietMark = false; }
+            column.Mark = wanted.Provider is { } provider ? SetupParts.CloudTile(provider, StepLook.Mark) : SetupParts.QuietMark();
+            mark = wanted;
         }
-        else if (!quietMark) { column.Mark = SetupParts.QuietMark(); quietMark = true; markOf = null; }
-        column.Width = next == "build" ? BuildView.Width : StepLook.Width;
+        column.Width = next == InstallMode.Build ? BuildView.Width : StepLook.Width;
         // The install's own page stands from the top (picture 17); the others in the middle of the room.
-        var top = next is "stop" or "network" or "checks" or "approve";
+        var top = next is InstallMode.Stop or InstallMode.Network or InstallMode.Checks or InstallMode.Approve;
         column.VerticalAlignment = top ? VerticalAlignment.Top : VerticalAlignment.Center;
         column.Margin = new Thickness(0, top ? 104 : 0, 0, top ? 40 : 0);
-        column.Show(screen.Title, next == "build" ? build.Waits(state) : screen.Waits, screen.Detail, host.ReduceMotion());
-        var key = next + "|" + install.Failure + "|" + install.Steps.Count + "|" + string.Join(",", install.Steps.Select(s => s.Step + s.State)) +
-                  "|" + state.Key.Made + "|" + state.Key.Busy + "|" + (install.Checklist?.Checks.Count ?? -1) +
-                  "|" + string.Join(",", screen.Controls.Select(c => c.Id + c.Words));
+        column.Show(screen.Title, next == InstallMode.Build ? build.Waits(state) : screen.Waits, screen.Detail, host.ReduceMotion());
         if (next != mode)
         {
-            if (mode == "build") build.Tick(false);
+            if (mode == InstallMode.Build) build.Tick(false);
             mode = next;
             drawn = null;
         }
-        if (mode == "build")
+        if (next == InstallMode.Build)
         {
             if (drawn is null)
             {
                 column.Controls.Children.Clear();
+                paste = null;
+                again = null;
+                onwards = null;
                 column.Controls.Children.Add(build.Boxes);
-                drawn = "build";
+                drawn = nameof(InstallMode.Build);
             }
             build.Show(state);
             return;
         }
+        var key = InstallModes.Key(next, state, screen);
         if (key != drawn)
         {
             drawn = key;
-            Draw(state, screen);
+            Draw(next, state, screen);
         }
         warning.Text = screen.Warning ?? "";
-        warning.Visibility = screen.Warning is null || mode is "stop" or "network" ? Visibility.Collapsed : Visibility.Visible;
+        warning.Visibility = screen.Warning is null || next is InstallMode.Stop or InstallMode.Network ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void Draw(SetupState state, SetupScreen screen)
+    private void Draw(InstallMode view, SetupState state, SetupScreen screen)
     {
         column.Controls.Children.Clear();
         paste = null;
         again = null;
         onwards = null;
-        switch (mode)
+        switch (view)
         {
-            case "managers-token":
+            case InstallMode.ManagersToken:
                 var steps = screen.Controls.FirstOrDefault(c => c.Kind == SetupControlKind.Steps);
                 if (steps?.Lines is { } lines) column.Controls.Children.Add(SetupParts.Steps(lines, id: steps.Id));
                 paste = new PasteField(SetupScreens.PasteHere, "first-run-managers-token", t => t.Length >= 20 && !t.Contains(' '),
@@ -124,19 +120,19 @@ internal sealed class InstallPage : IStepView
                 if (state.ManagersToken is { } provider) column.Controls.Children.Add(SetupParts.Guide(provider));
                 column.Controls.Children.Add(warning);
                 break;
-            case "stop":
+            case InstallMode.Stop:
                 column.Controls.Children.Add(Stop(state.Install));
                 break;
-            case "network":
+            case InstallMode.Network:
                 column.Controls.Children.Add(Network(state, screen));
                 break;
-            case "checks":
+            case InstallMode.Checks:
                 column.Controls.Children.Add(Checks(state.Install.Checklist!));
                 if (screen.Controls.FirstOrDefault(c => c.Id == "first-run-open") is { } open)
                     column.Controls.Children.Add(OpenApp(open, screen.Controls.FirstOrDefault(c => c.Id == "first-run-open-line")));
                 column.Controls.Children.Add(warning);
                 break;
-            case "approve":
+            case InstallMode.Approve:
                 column.Controls.Children.Add(Approve(screen));
                 column.Controls.Children.Add(warning);
                 break;
@@ -194,7 +190,8 @@ internal sealed class InstallPage : IStepView
 
     /// <summary>**A stop for the network's key** (the Mac's <c>MachineInstallRun.network</c>, with "PC"): the row of why
     /// with what this PC does and the words of Tailscale's refusal, then Tailscale's steps and the field of the access
-    /// token, then Install again once a key is made.</summary>
+    /// token, the line to add to a policy file that this PC may not write (<see cref="PolicyLinesBox"/>), then Install again
+    /// once a key is made.</summary>
     private StackPanel Network(SetupState state, SetupScreen screen)
     {
         var form = new StackPanel { Spacing = StepLook.Gap };
@@ -208,6 +205,13 @@ internal sealed class InstallPage : IStepView
             paste = new PasteField(SetupScreens.PasteHere, "install-network-key", t => t.StartsWith("tskey-api-", System.StringComparison.Ordinal),
                                    token => _ = host.Store.SendKeyAsync(token));
             form.Children.Add(paste.Field);
+        }
+        // A policy file that this PC may not write: the key's page's own box of the line to add, with Copy.
+        if (screen.Controls.FirstOrDefault(c => c.Id == "first-run-key-lines") is { } lines)
+        {
+            var policy = new PolicyLinesBox();
+            policy.Show(lines);
+            form.Children.Add(policy.View);
         }
         if (screen.Controls.Any(c => c.Id == "install-again-key"))
         {
@@ -272,7 +276,7 @@ internal sealed class InstallPage : IStepView
         var press = StepControls.Primary(rows.Last().Lines?.FirstOrDefault() ?? SetupScreens.OpenLink, "install-network-sign-in-open");
         onwards = () =>
         {
-            var now = host.Store.State;
+            if (shown is not { } now) return;
             if ((now.Install.NetworkSignIn ?? now.ManagerInstall.NetworkSignIn)?.Url is { } link)
                 _ = global::Windows.System.Launcher.LaunchUriAsync(link);
         };
@@ -289,13 +293,13 @@ internal sealed class InstallPage : IStepView
     {
         switch (mode)
         {
-            case "build": return build.Enter();
-            case "stop" or "network" when again is not null:
+            case InstallMode.Build: return build.Enter();
+            case InstallMode.Stop or InstallMode.Network when again is not null:
                 host.Store.InstallAgain();
                 return true;
             // Enter presses Open link (the Mac's `.defaultAction` of that row); the Mac's Open Founderizer has none, so Enter
             // does not press it.
-            case "approve" when onwards is not null:
+            case InstallMode.Approve when onwards is not null:
                 onwards();
                 return true;
             default: return paste?.Enter() ?? false;

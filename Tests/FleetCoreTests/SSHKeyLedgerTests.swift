@@ -91,7 +91,7 @@ struct SSHKeyLedgerTests {
             "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ProxyCommand=none",
             "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=100.84.1.2", "-o", "ConnectTimeout=20",
-            "-p", "2222", "deploy@100.84.1.2", "echo founderizer-key=works"]])
+            "-p", "2222", "--", "deploy@100.84.1.2", "echo founderizer-key=works"]])
         #expect(!ledger.confined(account) && ledger.row(account)?.tried == start)
         await prove(target, "founderizer-key=works\n", after: 0.5)          // within the day: no run
         #expect(calls.all.count == 1)

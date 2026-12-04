@@ -38,6 +38,31 @@ public sealed class AgentServerSettings
     public TimeSpan HandOverEvery { get; init; } = TimeSpan.FromSeconds(3);
 }
 
+/// <summary>**Where the server's page stands** (<see cref="AgentServerView.Phase"/>): one of these and no other, read in one
+/// place from the view, in the order that the page draws them: a join and its end first, then the ways, the providers' cards,
+/// the fleet's key, and a provider's own pages.</summary>
+public enum AgentServerPhase
+{
+    /// <summary>The first page, "&lt;Manager&gt;'s server", with the way "VPS".</summary>
+    Ways,
+    /// <summary>"A VPS for your agents": the providers' cards.</summary>
+    Providers,
+    /// <summary>The fleet's own Tailscale key, asked before the provider's page or after a join that stopped for it.</summary>
+    Key,
+    /// <summary>A provider's token, or its new server's choice with its one press.</summary>
+    Provider,
+    /// <summary>The press asks the hub whether it answers, before anything is made.</summary>
+    AsksHub,
+    /// <summary>The provider makes the server, or it starts and comes on the private network.</summary>
+    Building,
+    /// <summary>The server joins the fleet.</summary>
+    Joining,
+    /// <summary>The join stopped: its words over Try again, or over the fleet's key.</summary>
+    JoinStopped,
+    /// <summary>The server joined, and the page waits until the hub offers it.</summary>
+    HandsOver,
+}
+
 /// <summary>**The server's page as its window reads it**: an immutable value, with each change of <see
 /// cref="AgentServerStep"/>.</summary>
 public sealed record AgentServerView
@@ -66,6 +91,18 @@ public sealed record AgentServerView
     /// <summary>**A build, a join or the hand-over runs: the page has no Back** (the Mac's rule: a Back there would leave a
     /// server at the provider and not in the fleet).</summary>
     public bool Runs => Builds || Install.Running || HandsOver || AsksHub;
+
+    /// <summary>**The page that shows now**, the one ladder that <see cref="AgentServerScreens"/> draws.</summary>
+    public AgentServerPhase Phase =>
+        Install.Running ? AgentServerPhase.Joining
+        : HandsOver ? AgentServerPhase.HandsOver
+        : Install.Failure is not null ? AgentServerPhase.JoinStopped
+        : !ChoseVps ? AgentServerPhase.Ways
+        : Provider is null ? AgentServerPhase.Providers
+        : AsksKey ? AgentServerPhase.Key
+        : Builds ? AgentServerPhase.Building
+        : AsksHub ? AgentServerPhase.AsksHub
+        : AgentServerPhase.Provider;
 }
 
 /// <summary>**The server's page of a manager with no server, for a hub that exists** (windows-app-plan-v2.md, piece L4b; the
@@ -92,9 +129,19 @@ public sealed class AgentServerStep
     private readonly Func<bool> sameHub;
     private readonly Action<string> note;
     private readonly CloudStep cloud;
+    /// <summary>The step's own life: its join, its retries' waits and its hand-over end with it (<see cref="Close"/>).</summary>
+    private readonly CancellationTokenSource life = new();
+    private readonly CancellationToken ends;
+    private int closed;
     private readonly object gate = new();
     private AgentServerView view;
     private bool joins;
+    /// <summary>**Tailscale ended the fleet's key that the box holds** (a build or a join of this page met it): the box
+    /// still holds that key, so <see cref="IFleetNet.IsHeld"/> says yes, and the key's page comes again before a provider's
+    /// page and a press, until a paste makes a new key (the first run's <see cref="SetupState.FleetKeyEnded"/>).</summary>
+    private bool keyEnded;
+
+    private bool KeyEnded { get { lock (gate) return keyEnded; } }
     /// <summary>The server of the newest join, for its Try again: its address, its name when this PC made it.</summary>
     private (InstallTarget Target, string? Name)? joined;
     /// <summary>The words of the newest join that stopped in this run, by its record: a later opening of the page shows them
@@ -121,13 +168,29 @@ public sealed class AgentServerStep
         this.give = give;
         this.sameHub = sameHub;
         this.note = note;
+        ends = life.Token;
         cloud = new CloudStep(new CloudDeps(settings.Cloud, settings.Tailscale, settings.Status, AppPublicLine, settings.Records.Builds,
                                             settings.Now, settings.Pause, PolicyPlace.FromKept(choices.Get(PolicyChoice))));
         view = new AgentServerView { Cloud = cloud.Now };
-        cloud.Changed += () => Set(v => v with { Cloud = cloud.Now, AsksKey = v.AsksKey || cloud.Now.KeyEnded });
+        cloud.Changed += () =>
+        {
+            var now = cloud.Now;
+            if (now.KeyEnded) lock (gate) keyEnded = true;
+            Set(v => v with { Cloud = now, AsksKey = v.AsksKey || now.KeyEnded });
+        };
     }
 
     public AgentServerView Now { get { lock (gate) return view; } }
+
+    /// <summary>**The step is let go** (<see cref="ManagerSetup.Dispose"/>): a build ends, and a join, its waits between
+    /// tries and the hand-over's reads stop at their next wait, giving no server. Once; nothing starts after it.</summary>
+    internal void Close()
+    {
+        if (Interlocked.Exchange(ref closed, 1) != 0) return;
+        life.Cancel();
+        cloud.Cancel();
+        life.Dispose();     // the work holds the token itself (ends), which reads as cancelled from here on
+    }
 
     private void Set(Func<AgentServerView, AgentServerView> change)
     {
@@ -162,13 +225,15 @@ public sealed class AgentServerStep
     }
 
     /// <summary>**A provider's card**: a provider whose token this PC holds opens its choice at once, else its token page
-    /// shows; with no fleet key in the box, that key is asked first. Nothing while a build, a join or the hand-over runs.</summary>
+    /// shows; with no fleet key in the box, or one that Tailscale ended, that key is asked first. Nothing while a build, a
+    /// join or the hand-over runs.</summary>
     public void ChooseProvider(CloudProvider provider)
     {
         if (Now.Runs) return;
         cloud.Cancel();
-        Set(v => v with { ChoseVps = true, Provider = provider, AsksKey = !settings.Tailscale.IsHeld, Key = KeyView.Start, Install = InstallView.None });
-        if (!Now.AsksKey) Open(provider);
+        var asks = !settings.Tailscale.IsHeld || KeyEnded;
+        Set(v => v with { ChoseVps = true, Provider = provider, AsksKey = asks, Key = KeyView.Start, Install = InstallView.None });
+        if (!asks) Open(provider);
     }
 
     private void Open(CloudProvider provider)
@@ -189,6 +254,7 @@ public sealed class AgentServerStep
             var setup = await settings.Tailscale.MakeFleetClientAsync(given, cancel).ConfigureAwait(false);
             if (setup.KeyMade) choices.Set(PolicyChoice, setup.Place.Kept);
             var made = setup.KeyMade && setup.LinesToAdd is null;
+            if (made) lock (gate) keyEnded = false;
             Set(v => v with { Key = new KeyView(false, null, setup.LinesToAdd, setup.Asks, made), AsksKey = !made });
             if (!made) return;
             if (asked.Install.Failure is not null) JoinAgain();
@@ -219,6 +285,12 @@ public sealed class AgentServerStep
     {
         var pressed = Now;
         if (pressed is not { Runs: false, Provider: { } provider, Cloud: { Stage: CloudStep.Stage.Choosing, Offer: { } offer } }) return false;
+        // A key that Tailscale ended would stop the build before its server: its page comes first, and nothing is made.
+        if (KeyEnded)
+        {
+            Set(v => v with { AsksKey = true, Key = KeyView.Start });
+            return false;
+        }
         lock (gate)
         {
             if (view.AsksHub) return false;
@@ -227,23 +299,29 @@ public sealed class AgentServerStep
         Changed?.Invoke();
         try
         {
-            cloud.Stop(null);
-            // A read of another generation has no value: the hub took a write since this page's state.
-            if (!sameHub() || (await OwnerReads.ServersAsync(calls, cancel).ConfigureAwait(false)).Value is null || !sameHub()) return false;
-        }
-        catch (Exception error) when (error is HubException or InvalidOperationException or System.Text.Json.JsonException)
-        {
-            cloud.Stop(HubWords.Of(error, hubAddress));
-            return false;
+            try
+            {
+                cloud.Stop(null);
+                // A read of another generation has no value: the hub took a write since this page's state.
+                if (!sameHub() || (await OwnerReads.ServersAsync(calls, cancel).ConfigureAwait(false)).Value is null || !sameHub()) return false;
+            }
+            catch (Exception error) when (error is HubException or InvalidOperationException or System.Text.Json.JsonException)
+            {
+                cloud.Stop(HubWords.Of(error, hubAddress));
+                return false;
+            }
+            if (ends.IsCancellationRequested ||
+                cloud.Now is not { Stage: CloudStep.Stage.Choosing } now || now.Provider != provider || now.Offer != offer) return false;
+            string? name = null;
+            // AsksHub holds the page until the build has its turn (Making): no moment in between has Runs false, in which
+            // a Back or another provider's card would cancel the choice under the press.
+            return cloud.MakeNew(hub, (made, _) => name = made, target =>
+            {
+                Join(target, name);
+                return Task.CompletedTask;
+            });
         }
         finally { Set(v => v with { AsksHub = false }); }
-        if (cloud.Now is not { Stage: CloudStep.Stage.Choosing } now || now.Provider != provider || now.Offer != offer) return false;
-        string? name = null;
-        return cloud.MakeNew(hub, (made, _) => name = made, target =>
-        {
-            Join(target, name);
-            return Task.CompletedTask;
-        });
     }
 
     // ---------------------------------------------------------------- the join, and the hand-over
@@ -256,7 +334,7 @@ public sealed class AgentServerStep
     {
         lock (gate)
         {
-            if (joins)
+            if (joins || ends.IsCancellationRequested)
             {
                 if (sudo is not null) Array.Clear(sudo);
                 return false;
@@ -305,7 +383,7 @@ public sealed class AgentServerStep
                     // **The join goes only to the fleet that the setup is for** (the Mac's `store.hub == fleet` before its
                     // install): a store that went to another hub or generation meanwhile would give that hub's line, and
                     // the paid server would join the wrong fleet. It stays at its provider, with its build record.
-                    if (!sameHub())
+                    if (!sameHub() || ends.IsCancellationRequested)
                     {
                         if (log.Cancel(settings.Now())) Keep();
                         Set(v => v with { Install = InstallView.None, HandsOver = false });
@@ -324,6 +402,7 @@ public sealed class AgentServerStep
                     }
                     catch (FleetKeyException refused)
                     {
+                        if (refused.Failure == FleetKeyFailure.FleetKeyEnded) lock (gate) keyEnded = true;
                         // A key that may not give the join line's tags leaves the server to Tailscale's own link.
                         if (NetworkSignIn.Tags(code.Line!).Count == 0) { keyRefused = refused; throw; }
                     }
@@ -337,11 +416,18 @@ public sealed class AgentServerStep
                         failed.Note(progress);
                         if (log.Note(progress.Step, Recorded(progress.State), settings.Now())) Keep();
                         Set(v => v with { Install = v.Install.Reported(progress, settings.Now()) });
-                    }, CancellationToken.None).ConfigureAwait(false);
+                    }, ends).ConfigureAwait(false);
                     if (log.Done(settings.Now())) Keep();
                     Set(v => v with { Install = v.Install with { Running = false, Checklist = checklist }, HandsOver = true });
                     if (name is not null) note(name);
                     break;
+                }
+                catch (OperationCanceledException) when (ends.IsCancellationRequested)
+                {
+                    // The step was let go: the join ends here, kept as cancelled, with no words and no hand-over.
+                    if (log.Cancel(settings.Now())) Keep();
+                    Set(v => v with { Install = InstallView.None, HandsOver = false });
+                    return;
                 }
                 catch (Exception error)
                 {
@@ -367,8 +453,13 @@ public sealed class AgentServerStep
                     freshCode = again.FreshCode;
                     if (log.Retry(stopped.Stop, stopped.Cause)) Keep();
                     Set(v => v with { Install = v.Install with { Steps = [] } });
-                    await InstallRetry.WaitAsync(again.Waits, () => settings.Pause(TimeSpan.FromSeconds(InstallRetry.ReadEvery), CancellationToken.None),
-                                                 HubAnswersAsync, () => false).ConfigureAwait(false);
+                    try
+                    {
+                        await InstallRetry.WaitAsync(again.Waits, () => settings.Pause(TimeSpan.FromSeconds(InstallRetry.ReadEvery), ends),
+                                                     HubAnswersAsync, () => ends.IsCancellationRequested).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ends.IsCancellationRequested) { }
+                    // A step let go during the wait ends at the next try's first check (sameHub and ends).
                 }
             }
         }
@@ -402,7 +493,9 @@ public sealed class AgentServerStep
             string? server = name;
             for (var read = 0; read < settings.HandOverReads; read++)
             {
-                if (read > 0) await settings.Pause(settings.HandOverEvery, CancellationToken.None).ConfigureAwait(false);
+                if (read > 0) await settings.Pause(settings.HandOverEvery, ends).ConfigureAwait(false);
+                // A store on another hub or generation, or a step that was let go: nothing more to read or give here.
+                if (!sameHub() || ends.IsCancellationRequested) return;
                 ServerList? list = null;
                 try { list = (await OwnerReads.ServersAsync(calls).ConfigureAwait(false)).Value; }
                 catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
@@ -412,7 +505,7 @@ public sealed class AgentServerStep
                 if (list.Servers.FirstOrDefault(s => s.Name == server) is { } row && AgentSetupFlow.IsFree(row)) break;
             }
             // Given, or kept for the setup's own rule: the setup decides.
-            if (server is not null) await give(server, CancellationToken.None).ConfigureAwait(false);
+            if (server is not null && sameHub() && !ends.IsCancellationRequested) await give(server, ends).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         finally
@@ -563,15 +656,19 @@ public static class AgentServerScreens
     public static ManagerSetupScreen Of(ManagerSetupView v, SetupProgress? progress, CultureInfo? culture = null)
     {
         if (v.NewServer is not { } server) return new("server", SetupScreens.ManagersServer(v.Label), false, NeedsAServer(v.Label), [], null, progress);
-        if (server.Install is { Running: true } or { Failure: not null } || server.HandsOver) return Join(server);
-        if (!server.ChoseVps)
-            return new("server", SetupScreens.ManagersServer(v.Label), false, NeedsAServer(v.Label),
-                       [new SetupControl(SetupControlKind.Card, Vps, "add-machine-way-linux", VpsLine)], null, progress);
-        if (server.Provider is not { } provider)
-            return new("serverMachine", VpsForYourAgents, false, null,
-                       CloudProviders.All.Select(p => new SetupControl(SetupControlKind.Card, p.Name(), "add-server-cloud-" + p.Raw(), SetupScreens.CardLine(p))).ToList(),
-                       null, progress, Back: true);
-        return server.AsksKey ? Key(server, progress) : Token(v.Label, provider, server, progress, culture);
+        return server.Phase switch
+        {
+            AgentServerPhase.Joining or AgentServerPhase.JoinStopped or AgentServerPhase.HandsOver => Join(server),
+            AgentServerPhase.Ways =>
+                new("server", SetupScreens.ManagersServer(v.Label), false, NeedsAServer(v.Label),
+                    [new SetupControl(SetupControlKind.Card, Vps, "add-machine-way-linux", VpsLine)], null, progress),
+            AgentServerPhase.Providers =>
+                new("serverMachine", VpsForYourAgents, false, null,
+                    CloudProviders.All.Select(p => new SetupControl(SetupControlKind.Card, p.Name(), "add-server-cloud-" + p.Raw(), SetupScreens.CardLine(p))).ToList(),
+                    null, progress, Back: true),
+            AgentServerPhase.Key => Key(server, progress),
+            _ => Token(v.Label, server.Provider!.Value, server, progress, culture),
+        };
     }
 
     /// <summary>**The fleet's own Tailscale key, once**: what the owner does at Tailscale, and the paste.</summary>

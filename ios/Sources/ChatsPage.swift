@@ -282,7 +282,7 @@ struct ChatsPage: View {
     private func spoken(_ agent: MobileAgent) -> String {
         let state = state(of: agent)
         var parts = [agentNameSpoken(agent.name), state.words]
-        if let rowTime = rowTime(of: agent) { parts.append(ChatList.time(rowTime, now: store.hubNow)) }
+        if let rowTime = rowTime(of: agent) { parts.append(ChatList.time(rowTime, now: store.hubNowOfTheDay)) }
         if store.hasNewReply(from: agent.name) { parts.append(String(l10n: "Unread reply")) }
         parts.append(line(of: agent, state).text)
         return parts.joined(separator: ", ")
@@ -291,9 +291,10 @@ struct ChatsPage: View {
     /// **When the conversation's last line is from, as a chat app writes it** (`ChatList.time`, the Mac sidebar's own
     /// rule since 13 November 2026, when the owner asked for "this relative time label on the side menu too"): the time
     /// of day for today, "Yesterday", the weekday within the last week, else the date in numbers. It was the time of
-    /// day alone, so a line of yesterday evening read "20:51" beside one of this morning.
+    /// day alone, so a line of yesterday evening read "20:51" beside one of this morning. It names a day at most, so it
+    /// follows the day (`hubNowOfTheDay`), and the list draws nothing again at each read of an unchanged fleet.
     private func time(_ ts: Double) -> some View {
-        Text(ChatList.time(ts, now: store.hubNow)).font(.subheadline).foregroundStyle(Brand.muted).fixedSize()
+        Text(ChatList.time(ts, now: store.hubNowOfTheDay)).font(.subheadline).foregroundStyle(Brand.muted).fixedSize()
     }
 
     /// A reply he has not read: the one violet dot.

@@ -74,7 +74,7 @@ renamed or removed without a word to the screens lane.
   F12); `Hold` gives the words that a quick reply that waits for nothing put in the box; `AnswerBoxLoad` says what a box
   and its ticks take at a draw; the screens call it in their place, and `RequestCard.Holds`, `RequestStep.Holds`,
   `RequestCard.Pause`, `RequestCard.OpensTask`, `NeedsModel.Badge`, `NeedsModel.Choice` and `PaneModel.Badge` say what
-  the folded card, Needs you and the pane show); `ControlAsync(task, action)`; `GuideAsync(task, text)`; `RetryAsync()`;
+  the folded card, Needs you and the pane show); `ControlAsync(task, action)`; `GuideAsync(task)` (the box's draft, read in its turn); `RetryAsync()`;
   `DiscardRefused()`;
   `AddFileAsync(composer, name, bytes)` (on a hub with `text_files`, owner API 1.361, a file of any name, as
   `MessageAttachment.ToSend` gives it: a type of the table, else text under its own name, else, on a hub that also
@@ -466,8 +466,21 @@ renamed or removed without a word to the screens lane.
     `KeepKey(box)`. Enter and Send do nothing while `HoldsKey` is true, also before the next draw.
   - The store sends no such words, by any path (`SendMessageAsync`, `Hold` of typed words, which then does not fold the
     card, `AnswerAsync`, `TalkAsync`), until `KeepKey`; "Keep it" lasts while the box's words hold a key, so the next
-    key asks again. The hold is decided once, at his press, and a write that waits behind another write carries that
-    decision: the field empties as his Send goes, which ends "Keep it". The drafts' file keeps no draft with such words,
+    key asks again. A chat's Send reads the draft, its quotes and the hold in the turn that puts the message in the
+    outbox (WriteAsync's `words`, read again under the enqueue's lock), as the Mac reads and takes them in one turn:
+    words typed while a file goes up again or while the write waits go with it, and words of a key typed meanwhile wait.
+    **A chat's box keeps his words until the store took them** (the Mac's takeWords: the draft goes when the outbox has
+    his message): the page gives each text of the box to the draft, and at each change of the store shows the store's
+    draft when the store changed it after the box's last give (`BoxDraft`, `ChatPage.Sync`), so a Send that stops
+    before it goes (a file that left, a file that did not go up again) leaves his words in the box and in the draft. A
+    text that the page put in the box is no give of his (its echo writes nothing), a give counts from the version that
+    its own SetDraft made, and a page that left the window gives nothing. Each press sends: a Send reads the draft in
+    its own turn, after the Send before took its words, so the same words never go twice.
+    **So does a task's guidance box** (`StoreState.GuidanceDrafts`, in memory, with the box's quotes, which go only
+    with the guidance that went, also one of quotes only; its words are read in the enqueue's turn too; `TaskPage.Sync`
+    by the same rule). A new database empties it, words and quotes: its task numbers name other tasks. A
+    card's typed answer that waited its 5 seconds and did not go gives its words back to the box, as an Undo does
+    (`AnswerBoxModel.Given`). The drafts' file keeps no draft with such words,
     also after "Keep it", and a box that held one stays out of the file until it is empty or its words went
     (`StoreState.KeyDrafts`): one Backspace in a pasted key leaves words that no longer match. Undo marks the words
     that it gives back in the same way. The safe side, by choice: new words typed over a whole key (select all, then

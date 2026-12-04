@@ -148,8 +148,8 @@ import Testing
     }
 
     /// What he asked an agent for in its chat is his own message, though the hub makes the manager or a lead its
-    /// requester; any other request is its requester's. Fails when the thread draws his words under the Fleet
-    /// Manager's name, or a brief that only quotes him as his own.
+    /// requester; a request that no message of a chat gave is its requester's. Fails when the thread draws his words
+    /// under the Fleet Manager's name, or a brief that only quotes him as his own.
     @Test func whatHeAskedInAChatIsHisOwnWords() throws {
         let asked = try state([task(["details": "The owner asked for this in their own words, in atlas's chat: Pin the base image today."])])
         #expect(asked.tasks[0].ownersWords == "Pin the base image today.")
@@ -157,5 +157,36 @@ import Testing
         #expect(before.tasks[0].ownersWords == "Pin it.")
         let brief = try state([task(["details": "The owner's order (17 Nov): pin the base image."])])
         #expect(brief.tasks[0].ownersWords == nil)
+    }
+
+    /// What an AI session, a program or a connected app asked an agent for in its chat (the hub's other openings of
+    /// `HISTORY_CHAT_TASKS`) is a request of his chat in the outline of his bubble, which the Task panel says that hand
+    /// asked for, and not his own words. Fails when `chatRequest` gives such a request his look or no look, or its
+    /// `askedBy` says that he asked for it, or names the Fleet Manager that the hub makes its requester.
+    @Test func whatAnotherHandAskedInAChatIsNotHisOwnWords() throws {
+        for (opening, asked) in [("An AI session that acts for the owner asked for this in ", "Asked by your AI session"),
+                                 ("A program on one of the owner's devices asked for this in ", "Asked by a program"),
+                                 ("An app that the owner connected asked for this in ", "Asked by a connected app")] {
+            let made = try state([task(["details": "\(opening)atlas's chat: Pin the base image today."])]).tasks[0]
+            #expect(made.chatRequest?.words == "Pin the base image today.")
+            #expect(made.chatRequest?.look == OwnerHand.Look(outlined: true, mark: nil))
+            #expect(made.chatRequest?.askedBy == asked)
+            #expect(made.ownersWords == nil)
+        }
+        let his = try state([task(["details": "The owner asked for this in their own words, in atlas's chat: Pin it."])])
+        #expect(his.tasks[0].chatRequest?.look == .his)
+        #expect(his.tasks[0].chatRequest?.askedBy == "Asked by you")
+    }
+
+    /// Words that he forwarded from a chat app (the hub's `HISTORY_FORWARD_TASK`) are a request that he sent, in the
+    /// outline of his bubble, because another person wrote them. Fails when `chatRequest` gives them his filled look, or
+    /// they read as his own words, or `byOwner` and `askedBy` say that a program or the Fleet Manager asked.
+    @Test func wordsThatHeForwardedAreHisRequestButNotHisWords() throws {
+        let made = try state([task(["details": "The owner forwarded words that are not their own, in atlas's chat: Ship it today."])]).tasks[0]
+        #expect(made.chatRequest?.words == "Ship it today.")
+        #expect(made.chatRequest?.look == OwnerHand.Look(outlined: true, mark: nil))
+        #expect(made.chatRequest?.byOwner == true)
+        #expect(made.chatRequest?.askedBy == "Asked by you")
+        #expect(made.ownersWords == nil)
     }
 }

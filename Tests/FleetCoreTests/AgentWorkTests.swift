@@ -66,6 +66,10 @@ struct AgentWorkTests {
     /// requester refused or that failed is no done task but a failed one, and the work of an agent that left the team
     /// stays in the fleet's chart. The last 7 days stand beside the 7 before them. A refused result that a later task
     /// takes on (`follows`) is a review round, neither done nor failed; a failed task with a follow-up still fails.
+    /// **The tile's hover names its agents, and its lines add up to the tile** (the owner's "D: the tile names its
+    /// agents", 26 November 2026): the bugs that this catches are lines that fall short of the tile when an agent that
+    /// left has a failure, a review round that is in a line but not in the tile (two rules that drift apart), and a
+    /// hover at 0.
     @Test func eachDayCountsTheResultsOfThatDay() throws {
         let work = try hub([
             task(1, "completed", delivered: Self.at(19, 9)),
@@ -82,6 +86,9 @@ struct AgentWorkTests {
             task(12, "working", follows: 11),                                   // ...that the next one takes on
             task(13, "working", follows: 8),                                    // a failed task still fails
             task(14, "canceled", follows: 7),                                   // a canceled follow-up takes nothing on
+            task(15, "failed", owner: "gone", delivered: Self.at(18, 9)),       // a failure of an agent that left
+            task(16, "rejected", owner: "ops", delivered: Self.at(16, 9)),
+            task(17, "failed", owner: "ops", delivered: Self.at(15, 9)),
         ]).work(calendar: Self.utc)
         let dev = try #require(work.agents["dev"])
         #expect(dev.done.count == FleetWork.days)
@@ -94,8 +101,15 @@ struct AgentWorkTests {
         #expect(work.dayTotals[13] == 3)
         #expect(work.doneWeek == 5)
         #expect(work.doneWeekBefore == 1)
-        #expect(work.failedWeek == 2)
-        #expect(work.failedPercent == 29)
+        #expect(work.failedWeek == 5)
+        #expect(work.failedPercent == 50)
+        #expect(dev.failedWeek == 2 && work.agents["ops"]?.failedWeek == 2 && work.othersFailed == 1)
+        // two agents with as many: the table's order (`order`), not the names'; the labels come from the shared names,
+        // which another test may give roles
+        #expect(work.failedWords(order: ["manager", "ops", "dev"])
+                    == "\("ops".agentLabel) 2\n\("dev".agentLabel) 2\nAgents no longer in the team 1")
+        #expect(try hub([task(1, "completed", delivered: Self.at(19, 9))]).work(calendar: Self.utc)
+                    .failedWords(order: ["dev"]) == nil)
         #expect(work.dayMost == 2)
         #expect(Self.utc.component(.day, from: Date(timeIntervalSince1970: work.dayStarts[0])) == 6)
     }

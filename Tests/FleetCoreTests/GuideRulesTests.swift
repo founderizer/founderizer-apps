@@ -567,6 +567,24 @@ struct GuideRulesTests {
         #expect(GuideRules.finish(state: state, facts: GuideFacts()) == nil)
     }
 
+    /// The owner pressed a card, the guide revised it, and the owner pressed the revised one: the app carries out the
+    /// revised card alone, and the card before it holds `finish` back no more.
+    @Test func aPressedCardThatARevisedCardsPressReplacedHoldsFinishNotBack() {
+        var state = Self.state(fleet: [.up])
+        _ = state.press(state.show(team: GuideStateTests.team))
+        let team = state.show(team: GuideStateTests.team)
+        _ = state.press(team)
+        state.carriedOut(team)
+        state.settle(.init(kind: .key, name: "Stripe"), of: "Payments", as: .saved)
+        state.settle(.init(kind: .repo, name: "northwind/shop"), of: "Developer", as: .passedOver)
+        _ = state.press(state.show(servers: [.init(name: "build-1", role: .hub)]))
+        let servers = state.show(servers: [.init(name: "build-1", role: .hub), .init(name: "build-2", role: .agents)])
+        _ = state.press(servers)
+        #expect(GuideRules.finish(state: state, facts: GuideFacts())?.says.hasPrefix("The servers card is pressed, and the app has not carried it out yet.") == true)
+        state.carriedOut(servers)
+        #expect(GuideRules.finish(state: state, facts: GuideFacts()) == nil)
+    }
+
     // MARK: the write rule
 
     @Test func theAppGivesNothingThatNoPressedCardNames() {
@@ -597,6 +615,40 @@ struct GuideRulesTests {
         var restored = Self.pressed()
         restored.note(.fleet(.restored))
         #expect(GuideRules.grant(of: key, to: "Payments", state: restored) == .failure(GuideRefusal("No pressed card names Stripe for Payments.")))
+    }
+
+    /// **A service that the owner typed with other spaces than the app's table** ("LemonSqueezy"): the card keeps the
+    /// owner's name, the step for its secret gives the table's ("Lemon Squeezy"), and the step, the write rule, what
+    /// came of it and `finish` take the two as one thing. A key of another service stays another thing.
+    @Test func aServiceTypedWithOtherSpacesIsTheSameThingAsItsNameInTheTable() throws {
+        var state = Self.state(typed: ["My Payments agent uses LemonSqueezy"])
+        let team = try Self.team([["role": "Payments", "does": "Checks each refund.", "uses": [["kind": "key", "name": "LemonSqueezy"]]]],
+                                 state: state).get()
+        #expect(team.agents[0].uses == [.init(kind: .key, name: "LemonSqueezy")])
+        let card = state.show(team: team)
+        _ = state.press(card)
+        state.carriedOut(card)
+        state.fleet = [.up, .teamMade, .vaultReady]
+        #expect(GuideRules.finish(state: state, facts: GuideFacts())?.says == "Payments: the LemonSqueezy key has no result yet. Ask for it, or show its page.")
+        for service in ["LemonSqueezy", "Lemon Squeezy", "lemon squeezy"] {
+            let call: [String: Any] = ["service": service, "kind": "key", "holder": "Payments"]
+            #expect((try? GuideRules.askSecret(call, state: state, facts: GuideFacts()).get())?.service.name == "Lemon Squeezy", "\(service)")
+        }
+        let step = try GuideRules.askSecret(["service": "LemonSqueezy", "kind": "key", "holder": "Payments"], state: state, facts: GuideFacts()).get()
+        let saved = GuideTeam.Use(kind: .key, name: step.service.name)
+        #expect(GuideRules.grant(of: saved, to: step.holderRole, state: state) == .success(.use(agent: step.holderName)))
+        #expect(GuideRules.grant(of: .init(kind: .key, name: "Stripe"), to: "Payments", state: state)
+                == .failure(GuideRefusal("No pressed card names Stripe for Payments.")))
+        state.secretOpen = step
+        state.note(.secret(.saved, service: step.service.name, holder: step.holderRole))
+        state.settle(saved, of: step.holderRole, as: .saved)
+        #expect(state.card(card)?.result(of: team.agents[0].uses[0], role: "Payments") == "saved")
+        #expect(GuideRules.finish(state: state, facts: GuideFacts()) == nil)
+        // A state that was kept before holds the result under the card's name as it was given: it still counts.
+        var kept = state
+        let index = try #require(kept.cards.firstIndex { $0.id == card })
+        kept.cards[index].settled = ["payments|key|lemonsqueezy": "declined"]
+        #expect(GuideRules.finish(state: kept, facts: GuideFacts()) == nil)
     }
 
     // MARK: a server of a check

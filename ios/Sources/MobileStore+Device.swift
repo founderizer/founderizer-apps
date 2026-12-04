@@ -38,6 +38,88 @@ extension MobileStore {
         return (try? MobileClient.address(address)) ?? (try! MobileClient.address(HubClient.defaultAddress))
     }
 
+    // MARK: Saved hubs & legacy key tracking
+
+    nonisolated static let savedHubsKey = "savedHubAddresses"
+    nonisolated static let legacyKeyHubKey = "legacyKeyHub"
+
+    /// True when the legacy single-hub Keychain item (if still pending Face ID migration) belongs to `hub`.
+    nonisolated static func legacyKeyMatches(_ hub: URL) -> Bool {
+        UserDefaults.standard.string(forKey: legacyKeyHubKey) == DeviceKey.normalizedHubKey(hub)
+    }
+
+    /// Records the one pre-upgrade hub that owns an unmigrated legacy Keychain item (only if none is recorded yet).
+    nonisolated static func recordLegacyKeyHubIfUnset(_ hub: URL) {
+        guard UserDefaults.standard.string(forKey: legacyKeyHubKey) == nil else { return }
+        UserDefaults.standard.set(DeviceKey.normalizedHubKey(hub), forKey: legacyKeyHubKey)
+    }
+
+    nonisolated static func clearLegacyKeyHub() {
+        UserDefaults.standard.removeObject(forKey: legacyKeyHubKey)
+    }
+
+    /// Loads normalized saved hub addresses from UserDefaults, preserving backward compatibility with a single
+    /// `hubAddress` from earlier versions.
+    static func loadSavedHubs(activeAddress: String?) -> [String] {
+        guard let activeAddress else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        func appendIfValid(_ raw: String) {
+            guard let url = try? MobileClient.address(raw),
+                  url != Self.noHub,
+                  url.host?.lowercased() != SampleHub.host else { return }
+            let key = DeviceKey.normalizedHubKey(url)
+            if seen.insert(key).inserted { result.append(key) }
+        }
+        let stored = UserDefaults.standard.stringArray(forKey: savedHubsKey) ?? []
+        for entry in stored { appendIfValid(entry) }
+        if let activeURL = try? MobileClient.address(activeAddress),
+           activeURL != Self.noHub,
+           activeURL.host?.lowercased() != SampleHub.host {
+            let activeKey = DeviceKey.normalizedHubKey(activeURL)
+            if seen.insert(activeKey).inserted { result.insert(activeKey, at: 0) }
+        }
+        return result
+    }
+
+    func persistSavedHubs() {
+        if savedHubs.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.savedHubsKey)
+        } else {
+            UserDefaults.standard.set(savedHubs, forKey: Self.savedHubsKey)
+        }
+    }
+
+    func addSavedHub(_ url: URL) {
+        guard url != Self.noHub, url.host?.lowercased() != SampleHub.host else { return }
+        let normalized = DeviceKey.normalizedHubKey(url)
+        if !savedHubs.contains(normalized) {
+            savedHubs.append(normalized)
+            persistSavedHubs()
+        }
+    }
+
+    /// Whether `address` matches the active hub.
+    func isActiveHub(_ address: String) -> Bool {
+        guard !hasNoHub, !sample, let url = try? MobileClient.address(address) else { return false }
+        return DeviceKey.normalizedHubKey(url) == DeviceKey.normalizedHubKey(hub)
+    }
+
+    /// Whether this phone has a stored Keychain key for the active hub (including an unmigrated legacy key for it).
+    var hasStoredKey: Bool {
+        if deviceKey.has { return true }
+        return !hasNoHub && !sample && Self.legacyKeyMatches(hub) && baseDeviceKey.legacy.has
+    }
+
+    /// Reads the press copy of the active hub's key (falling back to a pending legacy key for this hub only).
+    func activePressKey() throws -> String? {
+        if let found = try deviceKey.pressKey() { return found }
+        if !hasNoHub && !sample && Self.legacyKeyMatches(hub) {
+            return try baseDeviceKey.legacy.pressKey()
+        }
+        return nil
+    }
+
     // MARK: This phone's key
 
     /// Takes the key out of the keychain, behind the owner's presence, for as long as the app is in front. A phone
@@ -49,14 +131,24 @@ extension MobileStore {
         unlocking = true
         defer { unlocking = false }
         let keptBefore = enrolmentsKept, takenBefore = enrolmentsTaken
+        let requested = hub
+        let holder = deviceKey
+        let reason = String(l10n: "Founderizer uses this phone's own key to reach the hub.")
         do {
-            let read = try await deviceKey.key(reason: String(l10n: "Founderizer uses this phone's own key to reach the hub."))
+            var read = try await holder.key(reason: reason)
+            var fromLegacy = false
+            if read == nil, !hasNoHub, !sample, Self.legacyKeyMatches(requested) {
+                if let migrated = try await baseDeviceKey.legacy.key(reason: reason) {
+                    read = migrated
+                    fromLegacy = true
+                }
+            }
             // **A key that an enrolment kept while Face ID waited stays** (the second reader's round 4, item 3, and
             // round 5, N3): the late read of the old key set it back, and wrote the old key into the copy for a press,
             // so the phone read the hub with a key that the hub no longer takes; also after the leave of the front had
             // taken the new one out of memory again. Only a code whose keys the phone kept counts (round 6): after one
             // that it could not keep, the read's key goes on, and the hub's refusal of it asks for a new code.
-            guard key == nil, enrolmentsKept == keptBefore else { return }
+            guard requested == hub, key == nil, enrolmentsKept == keptBefore else { return }
             key = read
             keyState = read == nil ? .none : .ready
             // the lanes that a lock held in line go now (`drainAllReadyLanes`)
@@ -64,9 +156,19 @@ extension MobileStore {
             // A phone that enrolled before the pings has no copy for a press on a notification yet. Not after a code
             // that the hub took while Face ID waited (the second reader's round 7): the read's key is then one that
             // the hub refuses, and a copy of it was all that the keychain held.
-            if let read, enrolmentsTaken == takenBefore { try? deviceKey.keepForPress(read) }
+            if let read, enrolmentsTaken == takenBefore {
+                if fromLegacy {
+                    let target = DeviceKey(account: baseDeviceKey.baseAccount, hub: requested)
+                    if (try? target.save(read)) != nil {
+                        try? baseDeviceKey.legacy.remove()
+                        Self.clearLegacyKeyHub()
+                    }
+                } else {
+                    try? holder.keepForPress(read)
+                }
+            }
         } catch {
-            guard key == nil, enrolmentsKept == keptBefore else { return }
+            guard requested == hub, key == nil, enrolmentsKept == keptBefore else { return }
             keyState = .failed(error.localizedDescription)
         }
     }
@@ -197,6 +299,11 @@ extension MobileStore {
             }
             recoveryCopy.remove()
             recoveryTaken = false
+            // **The hub's new record of this phone** (bug 33): it may name the phone anew, and it holds no push token,
+            // so the phone reads its name again and gives the token again; with the name and the token of before, it
+            // sent the token to a name that the hub refused, or not at all.
+            device = nil
+            pushGiven = nil
             takenResult = nil
             enrolmentsKept += 1
             key = enrollment.key
@@ -217,6 +324,7 @@ extension MobileStore {
 
     func showEnrollment(_ code: String, problem: String, otherHub: Bool = false) {
         linkedCode = (code, problem, otherHub)
+        linkedCodeID += 1
         tab = .chats
         chatRoute = [.settings, .enroll]
     }
@@ -227,12 +335,106 @@ extension MobileStore {
         return linkedCode
     }
 
-    /// Takes this phone's key off the phone. The hub keeps its own record until the owner removes the device in the
-    /// Mac app, so enrolling again needs a new code.
+    /// Checks whether the active hub is waiting for an initial owner claim (`GET /claim`).
+    func checkUnclaimed() async {
+        guard !hasNoHub, !sample else {
+            hubUnclaimed = false
+            return
+        }
+        let requested = hub
+        let unclaimed = await client.isUnclaimed(at: requested)
+        guard requested == hub else { return }
+        hubUnclaimed = unclaimed
+    }
+
+    /// Claims an unclaimed hub (`POST /claim`) with a 12-character claim code from `hubsetup.py`.
+    /// Generates a random secret key, sends only its SHA-256, and stores the raw key in Keychain for the active hub
+    /// when the server confirms `X-Fleet-Owner-Key: kept`. Returns nil on success, else concise error wording.
+    func claim(code: String, read: Bool = true) async -> String? {
+        let before = enrolment, takenBefore = enrolmentsTaken, requested = hub
+        let mine = Task { [weak self] () -> String? in
+            _ = await before?.value
+            guard let self else { return nil }
+            if self.enrolmentsTaken != takenBefore { return self.takenResult }
+            return await self.claimAlone(code: code, read: read, at: requested)
+        }
+        enrolment = mine
+        return await mine.value
+    }
+
+    func claimAlone(code: String, read: Bool, at requested: URL) async -> String? {
+        enrollDetail = nil
+        guard !hasNoHub else {
+            return String(l10n: "This phone has no fleet yet. Point its camera at the picture on your Mac.")
+        }
+        guard MobileClient.normalizedClaimCode(code) != nil else {
+            return String(l10n: "A claim code is twelve characters (XXXX-XXXX-XXXX).")
+        }
+        guard requested == hub else { return String(l10n: "The hub did not take the code.") }
+        do {
+            let keptKey = try await client.claim(at: requested, code: code)
+            guard requested == hub else {
+                return String(l10n: "This phone could not keep its key. Make a new code.")
+            }
+            enrolmentsTaken += 1
+            takenResult = String(l10n: "This phone could not keep its key. Make a new code.")
+            if let keptKey {
+                do {
+                    try deviceKey.save(keptKey)
+                } catch is DeviceKey.KeyStays {
+                    // Key itself stayed in Keychain; press copy will be written on next unlock.
+                } catch {
+                    enrollDetail = error.localizedDescription
+                    return takenResult
+                }
+                enrolmentsKept += 1
+                key = keptKey
+                keyState = .ready
+            } else {
+                key = nil
+                keyState = deviceKey.has ? .locked : .none
+            }
+            takenResult = nil
+            device = nil
+            pushGiven = nil
+            recoveryTaken = false
+            hubUnclaimed = false
+            authProblem = nil
+            readError = nil
+            readWasRefused = false
+            drainAllReadyLanes()
+            if read {
+                await refresh()
+                if requested == hub, snapshot == nil, readError != nil {
+                    claimRefreshTask?.cancel()
+                    claimRefreshTask = Task { [weak self] in
+                        for _ in 0..<5 {
+                            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                            guard let self, !Task.isCancelled, self.hub == requested, self.snapshot == nil else { return }
+                            await self.refresh()
+                        }
+                    }
+                }
+            }
+            return nil
+        } catch let error as MobileError {
+            return MobileError.claimWords(error)
+        } catch {
+            enrollDetail = error.localizedDescription
+            return String(l10n: "The hub did not take the code.")
+        }
+    }
+
+    /// Takes this phone's key for the active hub off the phone (never wipes other hubs' keys). The hub keeps its own
+    /// record until the owner removes the device there, so enrolling again needs a new code.
     /// Gives nil when the key is gone, else the plain words and the keychain's own words for VoiceOver.
     func forgetKey() -> (words: String, detail: String)? {
         do {
             try deviceKey.remove()
+            if hasNoHub || Self.legacyKeyMatches(hub) {
+                try baseDeviceKey.legacy.remove()
+                Self.clearLegacyKeyHub()
+            }
             // **The recovery key and the copy stay** (the second reader's round 6): they are the phone's only copy of
             // the vault's recovery code, which the hub's record still names, and A1's drop of a kept key runs before
             // the hub answers, so a link that then failed lost it. The next code that the hub takes replaces or removes
@@ -241,6 +443,9 @@ extension MobileStore {
             key = nil
             keyState = .none
             device = nil
+            // the next key's enrolment gives the token again, and looks for its box (bug 33)
+            pushGiven = nil
+            recoveryTaken = false
             Self.setIconCount(0)
             return nil
         } catch { return (String(l10n: "Cannot take the key off this phone."), error.localizedDescription) }

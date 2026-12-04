@@ -170,10 +170,20 @@ public static partial class Screens
 
     // ---------------------------------------------------------------- the small states
 
-    /// <summary>The line over a page (HubBanner), or null: on Settings, a line whose way on is Settings has no button.</summary>
-    public static ConnectionLine? Line(StoreState s, DateTimeOffset now, Page page) =>
-        Line(s, now) is { } line && line.ActionIsSettings && page.Kind is PageKind.Settings or PageKind.AddThisPc
-            ? line with { ShowsAction = false } : Line(s, now);
+    /// <summary>The line over a page (HubBanner), or null: on Settings, a line whose way on is Settings has no button.
+    /// **Add this PC and Settings show no line of a PC with no key of its own yet that the hub refused for no key**
+    /// (<see cref="StoreState.WaitsForItsFirstKey"/>; the clean install of build 102, 3 December 2026): those pages are
+    /// its step, and the first page of a new install that found its hub showed "The hub wants this PC's key and the PC
+    /// sent none. Add this PC again with a new code." over Add this PC. The Mac's first run says nothing of a hub that
+    /// does not serve it either (<c>FirstRunView.findFleet</c> takes only one that does); the PC keeps the hub that it
+    /// found, where a code of 8 goes. The other pages keep the line, with the library's words of a PC that is not
+    /// enrolled, and its Settings.</summary>
+    public static ConnectionLine? Line(StoreState s, DateTimeOffset now, Page page)
+    {
+        var line = Line(s, now);
+        if (line is null || !line.ActionIsSettings || page.Kind is not (PageKind.Settings or PageKind.AddThisPc)) return line;
+        return s.WaitsForItsFirstKey && s.RefusedForNoKey ? null : line with { ShowsAction = false };
+    }
 }
 
 /// <summary>The blocks of a request's reason (the Mac's NeedBody.blocks): each line trimmed, an empty line dropped, a

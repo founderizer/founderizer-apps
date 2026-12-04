@@ -45,6 +45,32 @@ internal static class Program
         }
     }
 
+    /// <summary>Set while the gate's holder waits for a new build's first good start, and reset before it does anything
+    /// else: a start from Start (or a setup) that meets it passes the gate (<see cref="TakeOrPass"/>).</summary>
+    internal const string HolderWaits = @"Local\Founderizer.Launcher.WaitsForAFirstStart";
+
+    /// <summary>**A start takes the launcher's gate, or passes a launcher that waits for a new build** (the hazard of a new
+    /// build that neither draws nor ends: its launcher holds the gate while it waits, and every later start from Start
+    /// would wait behind it with no end). Two events end this wait, and no clock: the gate, which a start then holds (one
+    /// whose holder died is taken as it is, and that holder's mark of a wait goes with it), or the holder's mark that it
+    /// waits for a new build's first good start (<paramref name="holderWaits"/>), when the start holds nothing.</summary>
+    internal static Gate TakeOrPass(Mutex gate, EventWaitHandle holderWaits)
+    {
+        int which;
+        try
+        {
+            which = WaitHandle.WaitAny([gate, holderWaits]);
+        }
+        catch (AbandonedMutexException e) when (e.MutexIndex == 0)
+        {
+            which = 0;
+        }
+        if (which != 0) return Gate.BehindANewBuild;
+        // A holder that died while it waited left its mark: the gate's new holder waits for no build yet.
+        holderWaits.Reset();
+        return Gate.Held;
+    }
+
     /// <summary>The app's processes that run a build of this install.</summary>
     internal static List<Process> Apps(InstallFolder folder)
     {
@@ -90,6 +116,27 @@ internal static class Program
     }
 }
 
+/// <summary>How a start came by the launcher's gate (<see cref="Program.TakeOrPass"/>).</summary>
+internal enum Gate
+{
+    /// <summary>The start holds the gate: it cleans up, chooses a build, and may write the pointers.</summary>
+    Held,
+    /// <summary>Another launcher holds the gate while it waits for a new build's first good start: the start holds
+    /// nothing, writes nothing, and goes to the current build, which hands it to the copy of the app that runs.</summary>
+    BehindANewBuild,
+}
+
+/// <summary>Where a new build's try ended (<see cref="Start"/>'s TryNew).</summary>
+internal enum Tried
+{
+    /// <summary>It had its first good start: it is current.</summary>
+    GoodStart,
+    /// <summary>It gave the start to the copy of the app that runs and ended: no failure, and it waits.</summary>
+    HandedOver,
+    /// <summary>Windows did not start it, or it ended before its first good start: it is kept as failed.</summary>
+    Failed,
+}
+
 /// <summary>A wait for a process's end, beside a wait for an event.</summary>
 internal sealed class ProcessEnd : WaitHandle
 {
@@ -103,6 +150,7 @@ internal sealed class ProcessEnd : WaitHandle
 internal static class Start
 {
     private const string Who = "launcher";
+
 
     public static int Run(InstallFolder folder, string[] args)
     {
@@ -123,7 +171,15 @@ internal static class Start
         }
         if (after is { } pid) WaitForEnd(pid);
         using var gate = new Mutex(false, InstallFolder.LauncherGate);
-        Program.Take(gate);
+        using var holderWaits = new EventWaitHandle(false, EventResetMode.ManualReset, Program.HolderWaits);
+        if (Program.TakeOrPass(gate, holderWaits) == Gate.BehindANewBuild)
+        {
+            var to = LaunchPlan.PassesTo(folder);
+            folder.Log(Who, "another launcher waits for a new build's first good start: this start goes to build " +
+                            (to is { } c ? InstallFolder.Number(c) : "(none)") + " (the one that it waits for, not an older one), " +
+                            "and changes nothing");
+            return StartCurrent(folder, to, passOn);
+        }
         try
         {
             return Choose(folder, passOn, restart: after is not null);
@@ -158,7 +214,7 @@ internal static class Start
         var appRuns = !restart && OneCopy.GateHeld(OneCopy.UserStore);
         if (LaunchPlan.TriesNext(folder, appRuns) is { } next)
         {
-            if (TryNew(folder, next, current, passOn)) return 0;
+            if (TryNew(folder, next, current, passOn) != Tried.Failed) return 0;
         }
         else if (appRuns && folder.Next is { } waits && waits != current && !folder.Failed.Contains(waits))
         {
@@ -167,6 +223,12 @@ internal static class Start
             folder.Log(Who, $"build {waits} waits for the update's own restart: an app runs on this user's store, so " +
                             $"this start goes to build {current}, which hands it to that app");
         }
+        return StartCurrent(folder, current, passOn);
+    }
+
+    /// <summary>Starts the current build (or the build that a passed start goes to), and waits for nothing.</summary>
+    private static int StartCurrent(InstallFolder folder, long? current, List<string> passOn)
+    {
         if (current is { } build && File.Exists(folder.AppOf(build)))
         {
             try
@@ -185,11 +247,14 @@ internal static class Start
         return 1;
     }
 
-    /// <summary>Starts a checked new build and waits for its first good start or its end. False when it ended before
-    /// its first good start: it is kept as failed, so it is not taken again. A build that gave the start to the copy
-    /// of the app that runs (<see cref="OneCopy.HandedOver"/>) is not failed: true, and it waits.</summary>
-    private static bool TryNew(InstallFolder folder, long next, long? current, List<string> passOn)
+    /// <summary>Starts a checked new build and waits for its first good start or its end: an event ends the wait, never
+    /// a clock, since a slow first start is no failure. While it waits, the mark <see cref="Program.HolderWaits"/> is set, so that
+    /// a start from Start passes the gate instead of waiting behind it. <see cref="Tried.Failed"/> when it ended before its
+    /// first good start: it is kept as failed, so it is not taken again. A build that gave the start to the copy of the app
+    /// that runs (<see cref="OneCopy.HandedOver"/>) is not failed, and it waits.</summary>
+    private static Tried TryNew(InstallFolder folder, long next, long? current, List<string> passOn)
     {
+        using var holderWaits = new EventWaitHandle(false, EventResetMode.ManualReset, Program.HolderWaits);
         using var goodStart = new EventWaitHandle(false, EventResetMode.ManualReset, InstallFolder.GoodStartSignal(next));
         Process process;
         try
@@ -200,30 +265,39 @@ internal static class Start
         {
             folder.Log(Who, $"Windows did not start build {next} ({e.Message}): it is kept as failed and not taken again");
             folder.MarkFailed(next);
-            return false;
+            return Tried.Failed;
         }
         using (process)
         {
             folder.Log(Who, $"started build {next}, which waits for its first good start" +
                             (current is { } c ? $"; build {c} is current" : ""));
             using var ended = new ProcessEnd(process);
-            var which = WaitHandle.WaitAny([ended, goodStart]);
+            int which;
+            holderWaits.Set();
+            try
+            {
+                which = WaitHandle.WaitAny([ended, goodStart]);
+            }
+            finally
+            {
+                holderWaits.Reset();
+            }
             if (which == 1 || folder.Current == next)
             {
                 folder.Log(Who, $"build {next} had its first good start");
-                return true;
+                return Tried.GoodStart;
             }
             process.WaitForExit();
             if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))
             {
                 folder.Log(Who, $"build {next} gave this start to the copy of the app that runs and ended (exit code " +
                                 $"{process.ExitCode}): it is not failed, and it waits for the update's own restart");
-                return true;
+                return Tried.HandedOver;
             }
             folder.Log(Who, $"build {next} ended before its first good start (exit code {process.ExitCode}): it is kept as " +
                             "failed and not taken again" + (current is { } back ? $", and build {back} starts again" : ""));
             folder.MarkFailed(next);
-            return false;
+            return Tried.Failed;
         }
     }
 
@@ -248,8 +322,8 @@ internal static class Start
     {
         folder.TrimLog();
         if (!Directory.Exists(folder.Root)) return;
-        foreach (var file in Directory.EnumerateFiles(folder.Root, "*.new").Concat(Directory.EnumerateFiles(folder.Root, "*.old")))
-            Program.RemoveFile(file);
+        // under the pointers' gate: a ".new" can be a pointer that the app moves into place at its first good start now
+        folder.RemoveHalfWritten();
         var apps = Program.Apps(folder);
         var running = apps.Count > 0;
         foreach (var app in apps) app.Dispose();
@@ -284,6 +358,9 @@ internal static class Removal
         if (!folder.Root.Equals(InstallFolder.ForUser().Root, StringComparison.OrdinalIgnoreCase) &&
             !WindowsEntries.UninstallEntryIsOurs(folder))
             return 2;
+        // The apps end before the gate: a launcher that holds it while it waits for a new build's first good start waits for
+        // that build's end too, so its wait ends here (it marks the build failed and starts the current one, which the
+        // second end below ends). So this plain take waits for no build that neither draws nor ends.
         EndApps(folder);
         using var gate = new Mutex(false, InstallFolder.LauncherGate);
         Program.Take(gate);
@@ -298,9 +375,7 @@ internal static class Removal
             Program.RemoveFolder(folder.Updates);
             foreach (var name in new[] { "current", "previous", "next", "failed", "update.log" })
                 Program.RemoveFile(Path.Combine(folder.Root, name));
-            if (Directory.Exists(folder.Root))
-                foreach (var file in Directory.EnumerateFiles(folder.Root, "*.new").Concat(Directory.EnumerateFiles(folder.Root, "*.old")))
-                    Program.RemoveFile(file);
+            folder.RemoveHalfWritten();
         }
         finally
         {
@@ -371,11 +446,18 @@ internal static class Setup
     {
         var folder = InstallFolder.ForUser();
         using var gate = new Mutex(false, InstallFolder.LauncherGate);
-        Program.Take(gate);
+        // A setup that meets a launcher waiting for a new build's first good start (the gate is held, and may stay held behind
+        // a build that neither draws nor ends) passes it as a start does, with no wait. It still writes only its own build:
+        // each pointer's write holds the pointers' own gate (InstallFolder.Move), a newer waiting "next" survives that
+        // build's first good start or failure (InstallFolder.Pointers), and the launcher that it starts at its end passes to
+        // "next" (LaunchPlan.PassesTo), never to an older "current".
+        using var holderWaits = new EventWaitHandle(false, EventResetMode.ManualReset, Program.HolderWaits);
+        var held = Program.TakeOrPass(gate, holderWaits) == Gate.Held;
         long launch;
         try
         {
-            folder.Log(Who, $"starts: {Environment.ProcessPath}");
+            folder.Log(Who, $"starts: {Environment.ProcessPath}" +
+                            (held ? "" : "; a launcher waits for a new build's first good start, and this setup passes it"));
 #if TESTER
             WindowsManifest manifest;
             try
@@ -469,7 +551,7 @@ internal static class Setup
         }
         finally
         {
-            gate.ReleaseMutex();
+            if (held) gate.ReleaseMutex();
         }
         if (args.Contains("--no-start")) return 0;
         try

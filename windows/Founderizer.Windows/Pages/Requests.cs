@@ -110,7 +110,15 @@ internal sealed class AnswerParts
     private readonly List<(Border Square, FrameworkElement Check, TextBlock Sending)> rows = new();
     private readonly List<OptionPictureView> pictures = new();
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? sendingTimer;
+    /// <summary>"Sending…" of the option whose press waits for the store (<see cref="Sending"/>).</summary>
+    private Sending sending = Sending.None;
+    /// <summary>**The one card that the parts show now**, which every control of the answer and of Needs clarification
+    /// names: <see cref="Show"/> and <see cref="ShowClarify"/> both set it, so a row that the list uses again for another
+    /// card (or a draw with no options) never leaves one of them on the card before.</summary>
     private long need;
+    /// <summary>The card whose options the rows draw now (null: none drawn yet): a picture's read keeps its rows in place
+    /// only for that one.</summary>
+    private long? optionsOf;
     private OptionsModel shown = new();
     private bool filesWait;
     /// <summary>What the box and the ticks take at a draw: another card's draft and ticks, and what an Undo gave back.</summary>
@@ -121,13 +129,14 @@ internal sealed class AnswerParts
     private readonly Button clarifyLink;
     private readonly Field clarifyBox;
     private ValueList<TalkLine> shownTalk = ValueList<TalkLine>.Empty;
-    /// <summary>The card that the parts show now.</summary>
-    private long clarifyNeed;
     /// <summary>Which words the field loads, which of its changes are his, and when it takes the cursor.</summary>
     private readonly ClarifyField clarifyField = new();
     /// <summary>The pointer's presses on the controls that answer, and Windows' double click (Founderizer.Core's
     /// SecondClick), for <see cref="SecondClick"/>.</summary>
     private readonly Founderizer.Core.SecondClick clicks;
+    /// <summary>The same rule for Needs clarification's link and its Send, which answer nothing: a press there followed by
+    /// a press on an option was the option's "second click", and the option sent nothing.</summary>
+    private readonly Founderizer.Core.SecondClick clarifyClicks;
 
     [DllImport("user32.dll")]
     private static extern uint GetDoubleClickTime();
@@ -144,11 +153,13 @@ internal sealed class AnswerParts
     internal bool SecondClick() => clicks.Is();
 
     /// <summary>The pointer's press on a control that answers, also when the button takes the press as its own.</summary>
-    internal void Watch(UIElement control) =>
+    internal void Watch(UIElement control) => Watch(control, clicks);
+
+    private static void Watch(UIElement control, Founderizer.Core.SecondClick tracker) =>
         control.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
         {
             var point = e.GetCurrentPoint(null);
-            clicks.Pressed(point.Timestamp, point.Position.X, point.Position.Y);
+            tracker.Pressed(point.Timestamp, point.Position.X, point.Position.Y);
         }), handledEventsToo: true);
 
     public AnswerParts(IAnswers answers, bool step)
@@ -158,6 +169,9 @@ internal sealed class AnswerParts
         clicks = new Founderizer.Core.SecondClick(step, () => GetDoubleClickTime() * 1000UL,
                                                   () => GetSystemMetricsForDpi(36, 96),     // SM_CXDOUBLECLK
                                                   () => GetSystemMetricsForDpi(37, 96));    // SM_CYDOUBLECLK
+        clarifyClicks = new Founderizer.Core.SecondClick(step, () => GetDoubleClickTime() * 1000UL,
+                                                         () => GetSystemMetricsForDpi(36, 96),
+                                                         () => GetSystemMetricsForDpi(37, 96));
         options = new StackPanel { Spacing = step ? 8 : 7 };
         answerBox = new Field(step ? 44 : 40, step ? 15 : 14, 42);
         answerBox.Typed += text => answers.Type(need, text);
@@ -190,7 +204,7 @@ internal sealed class AnswerParts
         {
             timer.Interval = TimeSpan.FromSeconds(1);
             timer.IsRepeating = false;
-            timer.OnTick(() => DrawSending(true));
+            timer.OnTick(SendingShows);
         }
 
         // The drawings: "Needs clarification" in the muted grey, 12 on 16 at the leading side of a chat's card, 15 on
@@ -203,12 +217,12 @@ internal sealed class AnswerParts
             Content = linkWords,
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(clarifyLink, linkWords.Text);
-        Watch(clarifyLink);
+        Watch(clarifyLink, clarifyClicks);
         clarifyLink.Click += (_, _) =>
         {
-            if (SecondClick()) return;
+            if (clarifyClicks.Is()) return;
             // the cursor only for a field that the store opened (ClarifyField.Opened)
-            var id = clarifyNeed;
+            var id = need;
             if (!answers.OpenClarify(id)) return;
             clarifyField.Opened(id);
             // the store draws the field on the window's next turn (MainWindow's Changed): the thread hears of it first
@@ -220,15 +234,15 @@ internal sealed class AnswerParts
         {
             if (clarifyField.Typed(text) is { } card) answers.TypeClarify(card, text);
         };
-        clarifyBox.HoldsKey = text => answers.HoldsKey(KeyHold.Talk(clarifyNeed), text);
-        clarifyBox.KeepPressed += () => answers.KeepKey(KeyHold.Talk(clarifyNeed));
-        clarifyBox.PasteHold = () => answers.PasteHold(clarifyNeed);
-        clarifyBox.SaveKey = key => answers.SaveKey(clarifyNeed, key);
-        Watch(clarifyBox.SendButton);
+        clarifyBox.HoldsKey = text => answers.HoldsKey(KeyHold.Talk(need), text);
+        clarifyBox.KeepPressed += () => answers.KeepKey(KeyHold.Talk(need));
+        clarifyBox.PasteHold = () => answers.PasteHold(need);
+        clarifyBox.SaveKey = key => answers.SaveKey(need, key);
+        Watch(clarifyBox.SendButton, clarifyClicks);
         clarifyBox.Sent += () =>
         {
-            if (SecondClick()) return;
-            answers.SendClarify(clarifyNeed);
+            if (clarifyClicks.Is()) return;
+            answers.SendClarify(need);
         };
         clarifyPlace.Children.Add(clarifyLink);
         clarifyPlace.Children.Add(clarifyBox);
@@ -257,7 +271,7 @@ internal sealed class AnswerParts
             foreach (var line in lines) talk.Children.Add(TalkRow(line));
         }
         talk.Visibility = lines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        clarifyNeed = id;
+        Bind(id);
         clarifyPlace.Visibility = model is null ? Visibility.Collapsed : Visibility.Visible;
         bool stands = model?.Stands == true;
         var (load, cursor) = clarifyField.Show(id, model, clarifyBox.Box.Text);
@@ -319,7 +333,7 @@ internal sealed class AnswerParts
     public void Show(long id, OptionsModel model, AnswerBoxModel box, bool canSend)
     {
         // The request that the parts showed: a picture's read keeps its rows in place only for that one.
-        bool sameNeed = id == need;
+        bool sameNeed = id == optionsOf;
         bool same = sameNeed && model == shown;
         // Another card (a row that the list uses again, the next request at hand), or his Undo: the store's words and the
         // ticks that an Undo gave back, which this view takes for every view (AnswerBoxLoad).
@@ -331,8 +345,10 @@ internal sealed class AnswerParts
             ticked.UnionWith(ticks);
             if (ticks.Count > 0) answers.TicksShown(id, box.Given);
         }
-        need = id;
+        Bind(id);
+        optionsOf = id;
         clicks.Questions = model.OfQuestions;
+        clarifyClicks.Questions = model.OfQuestions;
         filesWait = box.FilesWait;
         answerBox.Show(box.Placeholder, box.ShowsPlus, canSend);
         answerBox.ShowHold(box.KeyHold);
@@ -341,6 +357,7 @@ internal sealed class AnswerParts
         if (same)
         {
             DrawTicks();
+            Wait(model.WaitingPress, redrawn: false);
             return;
         }
         // Only a picture's read began or ended: its tile draws again in place, and the rows keep their hover and focus.
@@ -349,9 +366,9 @@ internal sealed class AnswerParts
             shown = model;
             for (int i = 0; i < pictures.Count; i++) pictures[i].Show(model.Pictures[i], answers.Picture(model.Pictures[i]));
             DrawTicks();
+            Wait(model.WaitingPress, redrawn: false);
             return;
         }
-        var waitingBefore = shown.WaitingPress;
         shown = model;
         options.Children.Clear();
         rows.Clear();
@@ -430,11 +447,57 @@ internal sealed class AnswerParts
         if (grid is not null) options.Children.Add(grid);
         if (model.Kind == OptionsKind.Ticks) options.Children.Add(sendTicks);
         DrawTicks();
-        if (model.WaitingPress != waitingBefore)
+        Wait(model.WaitingPress, redrawn: true);
+    }
+
+    /// <summary>The parts show card <paramref name="id"/>: a card that is not the one before has no press of the one
+    /// before waiting.</summary>
+    private void Bind(long id)
+    {
+        if (id == need) return;
+        need = id;
+        Wait(null, redrawn: false);
+    }
+
+    /// <summary>**"Sending…" of an option whose press waits for the store, after a second** (the store's
+    /// <c>OptionsModel.WaitingPress</c>): none; a press that waits, whose second runs; or one whose words show. Only <see
+    /// cref="Wait"/> and the second's end change it, and each change stops or starts the one timer: a press that ended
+    /// (or a card that the list used again) left the timer running, and its tick could show "Sending…" at once for the next
+    /// press; and a row that the list used again for another card's press of the same option showed no "Sending…" at
+    /// all.</summary>
+    private abstract record Sending
+    {
+        public static readonly Sending None = new Idle();
+        public sealed record Idle : Sending;
+        public sealed record Waits(long Need, int Choice) : Sending;
+        public sealed record Shows(long Need, int Choice) : Sending;
+    }
+
+    /// <summary>The press that waits now on the card that the parts show (null: none). <paramref name="redrawn"/>: the
+    /// rows were made again, with no "Sending…" drawn.</summary>
+    private void Wait(int? choice, bool redrawn)
+    {
+        Sending next = choice is not { } c ? Sending.None
+            : sending is Sending.Waits w && w.Need == need && w.Choice == c ? sending
+            : sending is Sending.Shows s && s.Need == need && s.Choice == c ? sending
+            : new Sending.Waits(need, c);
+        if (ReferenceEquals(next, sending))
         {
-            DrawSending(false);
-            if (model.WaitingPress is not null) sendingTimer?.Start();
+            if (redrawn && sending is Sending.Shows) DrawSending(true);
+            return;
         }
+        sending = next;
+        sendingTimer?.Stop();
+        DrawSending(false);
+        if (sending is Sending.Waits) sendingTimer?.Start();
+    }
+
+    /// <summary>The press's second ran out while it still waits: its "Sending…" shows.</summary>
+    private void SendingShows()
+    {
+        if (sending is not Sending.Waits w) return;
+        sending = new Sending.Shows(w.Need, w.Choice);
+        DrawSending(true);
     }
 
     /// <summary>**The Recommended badge** (the Mac's RecommendedBadge; the owner's "Yes, build it" of 28 November 2026 to
@@ -495,8 +558,9 @@ internal sealed class AnswerParts
 
     private void DrawSending(bool on)
     {
+        int? at = sending switch { Sending.Shows s => s.Choice, Sending.Waits w => w.Choice, _ => null };
         for (int i = 0; i < rows.Count; i++)
-            rows[i].Sending.Visibility = on && shown.WaitingPress == i ? Visibility.Visible : Visibility.Collapsed;
+            rows[i].Sending.Visibility = on && at == i ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>The grid of pictures and their rows: three columns of one width, and for each row of pictures a row of
@@ -774,9 +838,14 @@ internal sealed class AnswerMarkView : Grid
     /// `PerformDirectionalPlacementWithWindowedPopup`).</summary>
     private readonly Border tagOwner = new() { IsHitTestVisible = false };
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? tagRest;
-    /// <summary>A click, a key or a scroll took the tag away: it shows again only after the pointer left the mark (the
-    /// Mac's HoverTag.silenced).</summary>
-    private bool silenced;
+
+    /// <summary>**Where the tag of a task's work stands** (the Mac's HoverTag): away; the pointer rests on the mark and the
+    /// rest's timer runs; the tag shows; or a click, a key or a scroll took it away, and it shows again only after the
+    /// pointer left the mark (the Mac's HoverTag.silenced). Only <see cref="Rests"/>, <see cref="OpenTag"/> and <see
+    /// cref="CloseTag(TagPhase)"/> change it, and each stops the timer that it leaves.</summary>
+    private enum TagPhase { Away, Resting, Shown, Silenced }
+
+    private TagPhase phase;
     /// <summary>Where the mark stood in the window when its tag opened: the tag goes when the mark moves.</summary>
     private global::Windows.Foundation.Point tagAt;
     private bool moves;
@@ -789,28 +858,44 @@ internal sealed class AnswerMarkView : Grid
         // A clear fill, so that the pointer finds the mark for its words (the icon itself takes no pointer).
         Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(0, 0, 0, 0));
         Children.Add(tagOwner);
-        Loaded += (_, _) => { Settings.AnimationsEnabledChanged += AnimationsChanged; Turn(); };
+        // the settings are the whole app's: one handler for each mark, also where WinUI raises Loaded twice
+        Loaded += (_, _) =>
+        {
+            Settings.AnimationsEnabledChanged -= AnimationsChanged;
+            Settings.AnimationsEnabledChanged += AnimationsChanged;
+            Turn();
+        };
         Unloaded += (_, _) => { Settings.AnimationsEnabledChanged -= AnimationsChanged; Rest(); CloseTag(); };
         PointerEntered += (_, e) =>
         {
-            if (workTag is null || silenced || e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Touch) return;
-            if (tagRest is null)
-            {
-                tagRest = DispatcherQueue.CreateTimer();
-                tagRest.Interval = TagRest;
-                tagRest.IsRepeating = false;
-                tagRest.OnTick(() => OpenTag());
-            }
-            tagRest.Start();
+            if (e.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Touch) Rests();
         };
         PointerExited += (_, _) => LeaveTag();
         PointerCanceled += (_, _) => LeaveTag();
     }
 
+    /// <summary>The pointer came to the mark: its tag shows after the rest (<see cref="TagRest"/>).</summary>
+    private void Rests()
+    {
+        if (workTag is null || phase is TagPhase.Silenced or TagPhase.Shown) return;
+        if (tagRest is null)
+        {
+            tagRest = DispatcherQueue.CreateTimer();
+            tagRest.Interval = TagRest;
+            tagRest.IsRepeating = false;
+            tagRest.OnTick(() => { if (phase == TagPhase.Resting) OpenTag(); });
+        }
+        phase = TagPhase.Resting;
+        tagRest.Stop();
+        tagRest.Start();
+    }
+
     /// <summary>The pointer rested on the mark: its tag shows, at its place (<see cref="PlaceTag"/>).</summary>
     private void OpenTag()
     {
-        if (workTag is not { } tag || silenced || !IsLoaded || XamlRoot is null) return;
+        tagRest?.Stop();
+        if (workTag is not { } tag || phase == TagPhase.Silenced || !IsLoaded || XamlRoot is null) return;
+        phase = TagPhase.Shown;
         tagAt = TransformToVisual(null).TransformPoint(default);
         // A tag that showed before knows its size; a new one takes its place when it has one (Watch, its SizeChanged).
         if (tag.ActualWidth > 0) PlaceTag(tag, new global::Windows.Foundation.Size(tag.ActualWidth, tag.ActualHeight));
@@ -818,15 +903,16 @@ internal sealed class AnswerMarkView : Grid
     }
 
     /// <summary>The pointer left the mark: its tag goes, and the next rest shows it again.</summary>
-    private void LeaveTag()
-    {
-        silenced = false;
-        CloseTag();
-    }
+    private void LeaveTag() => CloseTag(TagPhase.Away);
 
-    private void CloseTag()
+    /// <summary>The tag goes (the mark moved, hid, left, or has another tag); a tag that a click took away stays away
+    /// till the pointer leaves.</summary>
+    private void CloseTag() => CloseTag(phase == TagPhase.Silenced ? TagPhase.Silenced : TagPhase.Away);
+
+    private void CloseTag(TagPhase to)
     {
         tagRest?.Stop();
+        phase = to;
         if (workTag is { IsOpen: true } tag) tag.IsOpen = false;
     }
 
@@ -882,7 +968,7 @@ internal sealed class AnswerMarkView : Grid
             if (tagged != (badge, title))
             {
                 // A new title while the tag shows: the new tag shows in its place.
-                bool open = workTag?.IsOpen == true;
+                bool open = phase == TagPhase.Shown && workTag?.IsOpen == true;
                 CloseTag();
                 tagged = (badge, title);
                 workTag = WorkTag(badge, title);
@@ -965,12 +1051,28 @@ internal sealed class AnswerMarkView : Grid
     /// content tells it only while it shows, also of a press or a key that a control took.</summary>
     private void Watch(ToolTip tag)
     {
+        // The window's content that holds the handlers while this tag shows: the one where they were added, also when the
+        // window's content changed meanwhile, and at most once for each Opened that WinUI raises.
         UIElement? root = null;
-        var press = new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => { silenced = true; CloseTag(); });
-        var key = new Microsoft.UI.Xaml.Input.KeyEventHandler((_, _) => { silenced = true; CloseTag(); });
+        var press = new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => { if (ReferenceEquals(workTag, tag)) CloseTag(TagPhase.Silenced); });
+        var key = new Microsoft.UI.Xaml.Input.KeyEventHandler((_, _) => { if (ReferenceEquals(workTag, tag)) CloseTag(TagPhase.Silenced); });
+        void Unwatch()
+        {
+            root?.RemoveHandler(PointerPressedEvent, press);
+            root?.RemoveHandler(PointerWheelChangedEvent, press);
+            root?.RemoveHandler(KeyDownEvent, key);
+            root = null;
+        }
         tag.SizeChanged += (_, e) => { if (tag.IsOpen) PlaceTag(tag, e.NewSize); };
         tag.Opened += (_, _) =>
         {
+            Unwatch();
+            // a tag that a later title replaced, or a mark that left, before WinUI opened it: it goes at once
+            if (!ReferenceEquals(workTag, tag) || phase != TagPhase.Shown)
+            {
+                tag.IsOpen = false;
+                return;
+            }
             root = XamlRoot?.Content;
             root?.AddHandler(PointerPressedEvent, press, true);
             root?.AddHandler(PointerWheelChangedEvent, press, true);
@@ -980,10 +1082,7 @@ internal sealed class AnswerMarkView : Grid
         };
         tag.Closed += (_, _) =>
         {
-            root?.RemoveHandler(PointerPressedEvent, press);
-            root?.RemoveHandler(PointerWheelChangedEvent, press);
-            root?.RemoveHandler(KeyDownEvent, key);
-            root = null;
+            Unwatch();
             // A tag of a new title can show before the old one has closed: the watch stays for it.
             if (workTag is not { IsOpen: true }) LayoutUpdated -= Moved;
         };
@@ -1147,7 +1246,7 @@ internal sealed class RequestCardView : Grid
     private readonly KeyFormPlace keyForm;
     private RequestCard? card;
     private bool canSend;
-    private string shownWhy = "", shownTask = "", shownTodo = "", shownDetails = "";
+    private string shownWhy = "", shownTask = "", shownTodo = "", shownDetails = "", shownFolds = "";
     private bool shownWhole;
 
     public RequestCardView(IAnswers answers)
@@ -1304,20 +1403,26 @@ internal sealed class RequestCardView : Grid
         todoLabel.Visibility = todo.Visibility = todoShows ? Visibility.Visible : Visibility.Collapsed;
         if (todoShows && b.TodoBehind != shownTodo) { shownTodo = b.TodoBehind!; todo.Content = Blocks.Of(b.TodoBehindBlocks, b.TodoBehind!, card: true, copies: true, values: b.TodoBehindValues); }
         bool questionsShow = !folded && whole && b.AskedQuestions.Count > 0;
-        askedQuestions.Children.Clear();
         askedQuestions.Visibility = questionsShow ? Visibility.Visible : Visibility.Collapsed;
-        if (questionsShow)
+        // The folds are drawn again only when their names, words or open states change (FoldsKey), so a fold's press keeps
+        // its focus when the card shows again with no change.
+        var foldsKey = questionsShow ? FoldsKey(next.Id, b.AskedQuestions, answers) : "";
+        if (foldsKey != shownFolds)
         {
-            FillAskedQuestions(askedQuestions, next.Id, b.AskedQuestions, answers, step: false, () =>
-            {
-                Grows?.Invoke();
-                if (card is { } c) Show(c, canSend);
-            });
+            shownFolds = foldsKey;
+            askedQuestions.Children.Clear();
+            if (questionsShow)
+                FillAskedQuestions(askedQuestions, next.Id, b.AskedQuestions, answers, step: false, () =>
+                {
+                    Grows?.Invoke();
+                    if (card is { } c) Show(c, canSend);
+                });
         }
         more.Text = (whole ? b.MoreOpen : b.MoreClosed) ?? "";
         moreChevron.Content = Icons.Of(whole ? Icons.ChevronDown : Icons.ChevronRight, Look.Link, 12);
         moreChevron.Visibility = b.MoreChevron ? Visibility.Visible : Visibility.Collapsed;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(moreButton, more.Text);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(moreButton, FoldWords.State(whole));
         moreButton.Visibility = folded || b.MoreClosed is null ? Visibility.Collapsed : Visibility.Visible;
         links.Visibility = moreButton.Visibility;
         from.Visibility = folded ? Visibility.Collapsed : Visibility.Visible;
@@ -1365,6 +1470,18 @@ internal sealed class RequestCardView : Grid
         }
     }
 
+    /// <summary>The fold whose press draws the folds again, and the focus that the press had: the fill that draws that fold
+    /// again gives the same focus to the fold's new press once it stands in the window (<see cref="FillAskedQuestions"/>).
+    /// The window has one UI thread, and a press draws only its own page again.</summary>
+    private static (long Need, string Key, FocusState How)? refocus;
+
+    /// <summary>The asking agents' folds of a request as a fill draws them: each fold's name, its words and whether it is
+    /// open. A view draws its folds again only when this changes: the window shows its page again at each tick of its clock
+    /// (every 30 s) and at each change of the store, and a fold that it draws again loses the focus.</summary>
+    internal static string FoldsKey(long needId, ValueList<RequestAskedQuestion> questions, IAnswers answers) =>
+        needId + "\u001f" + string.Join("\u001e", questions.Select((q, i) =>
+            q.Label + "\u001d" + q.Text + "\u001d" + (answers.IsOpen(needId, $"question-{i}") ? "open" : "closed")));
+
     /// <summary>Closed folds for asking agents' own words inside Details (owner feature `need_question_fold`, API 1.427).</summary>
     internal static void FillAskedQuestions(
         StackPanel target,
@@ -1395,11 +1512,29 @@ internal sealed class RequestCardView : Grid
                 Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Children = { label, chev } },
             };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, q.Label);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(toggle, FoldWords.State(isOpen));
             toggle.Click += (_, _) =>
             {
+                // The press draws the folds again, with a new press for each fold: the new press of this fold takes the focus
+                // that this one had, so a press by the keyboard keeps its place and Narrator reads the fold again, as the
+                // Mac's NeedQuestionFolds keeps its button.
+                refocus = toggle.FocusState == FocusState.Unfocused ? null : (needId, key, toggle.FocusState);
                 answers.SetOpen(needId, key, !answers.IsOpen(needId, key));
                 onToggle();
+                refocus = null;
             };
+            if (refocus is { } again && again.Need == needId && again.Key == key)
+            {
+                refocus = null;
+                // A press takes the focus only once it stands in the window: the request at hand puts its folds there
+                // after this fill.
+                void Take(object sender, RoutedEventArgs e)
+                {
+                    toggle.Loaded -= Take;
+                    toggle.Focus(again.How);
+                }
+                toggle.Loaded += Take;
+            }
             item.Children.Add(toggle);
             if (isOpen)
             {
@@ -1607,6 +1742,12 @@ internal sealed class RequestStepView : StackPanel
     private RequestStep? step;
     private bool canSend;
     private string shownWhy = "", shownTask = "";
+    /// <summary>What stands behind the link, as the last Show drew it: the request, whether it is open, the details, the task
+    /// behind it, their values, and the asking agents' folds (<see cref="RequestCardView.FoldsKey"/>). The text of each
+    /// gives its blocks.</summary>
+    private sealed record MoreDrawn(long Need, bool Open, string? Details, bool Script, ValueList<ValueList<CardValue>> DetailsValues,
+                                    string? Todo, ValueList<ValueList<CardValue>> TodoValues, string Folds);
+    private MoreDrawn? shownMore;
 
     public RequestStepView(IAnswers answers)
     {
@@ -1724,28 +1865,38 @@ internal sealed class RequestStepView : StackPanel
         }
         detailsWords.Text = (open ? b.MoreOpen ?? b.MoreClosed : b.MoreClosed) ?? "";
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(details, detailsWords.Text);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(details, FoldWords.State(open));
         details.Visibility = b.MoreClosed is null ? Visibility.Collapsed : Visibility.Visible;
         chevron.Content = Icons.Of(open ? Icons.ChevronDown : Icons.ChevronRight, Look.Link, 12);
         chevron.Visibility = b.MoreChevron ? Visibility.Visible : Visibility.Collapsed;
-        more.Children.Clear();
-        if (open)
+        // Behind the link, drawn again only when what stands there changes (MoreDrawn): the window shows the request at
+        // hand again at each tick of its clock (every 30 s) and at each change of the store, and a press that it draws
+        // again (a fold, a copy) loses the focus.
+        var drawn = new MoreDrawn(next.Id, open, b.Details, b.DetailsIsScript, b.DetailsValues, b.TodoBehind, b.TodoBehindValues,
+                                  open ? RequestCardView.FoldsKey(next.Id, b.AskedQuestions, answers) : "");
+        if (!drawn.Equals(shownMore))
         {
-            // Behind the link, from the leading edge: the details (a door's script wraps), then a task that stays there.
-            if (b.Details is { } text)
-                more.Children.Add(Blocks.Of(b.DetailsBlocks, text, script: b.DetailsIsScript, measure: Blocks.Measure.Step, copies: true, values: b.DetailsValues));
-            if (b.TodoBehind is { } behind)
+            shownMore = drawn;
+            more.Children.Clear();
+            if (open)
             {
-                more.Children.Add(Look.Words(b.TodoLabel, 15, 23, Look.Muted, semibold: true));
-                more.Children.Add(Blocks.Of(b.TodoBehindBlocks, behind, measure: Blocks.Measure.Step, copies: true, values: b.TodoBehindValues));
-            }
-            if (b.AskedQuestions.Count > 0)
-            {
-                var folds = new StackPanel { Spacing = 8 };
-                RequestCardView.FillAskedQuestions(folds, next.Id, b.AskedQuestions, answers, step: true, () =>
+                // Behind the link, from the leading edge: the details (a door's script wraps), then a task that stays there.
+                if (b.Details is { } text)
+                    more.Children.Add(Blocks.Of(b.DetailsBlocks, text, script: b.DetailsIsScript, measure: Blocks.Measure.Step, copies: true, values: b.DetailsValues));
+                if (b.TodoBehind is { } behind)
                 {
-                    if (step is { } s) Show(s, canSend);
-                });
-                more.Children.Add(folds);
+                    more.Children.Add(Look.Words(b.TodoLabel, 15, 23, Look.Muted, semibold: true));
+                    more.Children.Add(Blocks.Of(b.TodoBehindBlocks, behind, measure: Blocks.Measure.Step, copies: true, values: b.TodoBehindValues));
+                }
+                if (b.AskedQuestions.Count > 0)
+                {
+                    var folds = new StackPanel { Spacing = 8 };
+                    RequestCardView.FillAskedQuestions(folds, next.Id, b.AskedQuestions, answers, step: true, () =>
+                    {
+                        if (step is { } s) Show(s, canSend);
+                    });
+                    more.Children.Add(folds);
+                }
             }
         }
         more.Visibility = more.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;

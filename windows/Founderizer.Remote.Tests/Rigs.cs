@@ -299,6 +299,61 @@ internal sealed class Silent : IDisposable
     }
 }
 
+/// <summary>
+/// A server that greets as SSH, reads the client's own greeting and the start of its key exchange, and then says nothing
+/// more: the client's login waits on it until its own bound (<see cref="RemoteCall.Connect"/>), past any cancel.
+/// <see cref="InKeyExchange"/> is set once the client waits there.
+/// </summary>
+internal sealed class Greets : IDisposable
+{
+    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    private readonly List<TcpClient> held = [];
+    public ManualResetEventSlim InKeyExchange { get; } = new();
+
+    public Greets()
+    {
+        listener.Start();
+        _ = Task.Run(async () =>
+        {
+            while (true)
+            {
+                TcpClient client;
+                try { client = await listener.AcceptTcpClientAsync(); }
+                catch (Exception) { return; }
+                lock (held) held.Add(client);
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var stream = client.GetStream();
+                        await stream.WriteAsync("SSH-2.0-OpenSSH_9.6\r\n"u8.ToArray());
+                        // The client's greeting line, then the first bytes of its key exchange's first packet.
+                        var buffer = new byte[1];
+                        var seen = new List<byte>();
+                        while (seen.Count < 2 || seen[^2] != '\r' || seen[^1] != '\n')
+                        {
+                            if (await stream.ReadAsync(buffer) == 0) return;
+                            seen.Add(buffer[0]);
+                        }
+                        for (var read = 0; read < 6; read++) if (await stream.ReadAsync(buffer) == 0) return;
+                        InKeyExchange.Set();
+                    }
+                    catch (Exception) { }
+                });
+            }
+        });
+    }
+
+    public int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
+
+    public void Dispose()
+    {
+        listener.Stop();
+        lock (held) foreach (var client in held) client.Dispose();
+        InKeyExchange.Dispose();
+    }
+}
+
 /// <summary>A server that takes a connection and closes it at once, before any word.</summary>
 internal sealed class Closing : IDisposable
 {

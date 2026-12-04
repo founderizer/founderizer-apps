@@ -84,7 +84,7 @@ public enum MacNetwork {
         guard let command = command() else { return Standing(step: .notInstalled) }
         // The app's own binary is both the app and the command; this is what makes it answer as the command.
         let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json",
-                                              timeout: 20)
+                                              timeout: 20, limit: LocalShell.largeOutputLimit)
         return reading(answer?.output ?? "")
     }
 
@@ -126,14 +126,16 @@ public enum MacNetwork {
 
     public static func peer(of host: String) async -> Peer? {
         guard let command = command() else { return nil }
-        let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json", timeout: 20)
+        let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json",
+                                              timeout: 20, limit: LocalShell.largeOutputLimit)
         return peer(of: host, in: answer?.output ?? "")
     }
 
     /// This Mac's own `tailscale status --json`, or nil when Tailscale does not answer.
     public static func status() async -> String? {
         guard let command = command() else { return nil }
-        guard let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json", timeout: 20),
+        guard let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json",
+                                                    timeout: 20, limit: LocalShell.largeOutputLimit),
               answer.ok else { return nil }
         return answer.output
     }

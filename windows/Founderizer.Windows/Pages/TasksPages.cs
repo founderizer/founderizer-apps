@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using Founderizer.Core;
 using Founderizer.Windows.Fleet;
 using Founderizer.Windows.Marks;
@@ -201,6 +202,8 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     private StoreState state = new();
     private DateTimeOffset now;
     private bool loaded;
+    /// <summary>The guidance box and the store's draft of it (<see cref="BoxDraft"/>).</summary>
+    private readonly BoxDraft boxDraft = new();
     private readonly Button latest;
     private readonly PageServices services;
     private readonly QuoteOverlay quotes;
@@ -250,17 +253,22 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
             Margin = new Thickness(23.5, 0, 23.5, 12),
             VerticalAlignment = VerticalAlignment.Bottom,
         };
-        guidance.Typed += text => guidance.Show(guidance.Box.PlaceholderText, false, GuidanceModel.CanSend(state, DateTimeOffset.UtcNow, id, text));
-        guidance.Sent += () =>
+        guidance.Typed += text =>
         {
-            _ = source.GuideAsync(id, guidance.Box.Text);
-            guidance.Clear();
+            Give(text);
+            guidance.Show(guidance.Box.PlaceholderText, false, GuidanceModel.CanSend(state, DateTimeOffset.UtcNow, id, text));
         };
+        guidance.Sent += () => _ = GuideAsync();
         quotes = new QuoteOverlay(
             quote => source.AddQuote("task:" + id, quote),
             () => guidance.Box.Focus(FocusState.Programmatic),
             () => guidance.Visibility == Visibility.Visible);
-        Unloaded += (_, _) => quotes.Hide();
+        Unloaded += (_, _) =>
+        {
+            quotes.Hide();
+            boxDraft.Gone = true;
+        };
+        Loaded += (_, _) => boxDraft.Gone = false;
 
         // "Latest" while the thread stands away from its end (the Mac's TaskView, FleetCore's ChatEnd), as in a chat:
         // the library's word for it is the chat's (ChatModel.LatestWords).
@@ -319,8 +327,39 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
 
     public PendingBarView Bar => bar;
 
+    /// <summary>His words in the guidance box, as he types them: the store's draft (<see cref="BoxDraft.Give"/>).</summary>
+    private void Give(string text) => boxDraft.Give(text, words => source.SetGuidanceDraft(id, words));
+
+    /// <summary>His guidance: the box's words go to the draft first, and the store sends the draft. The box keeps them
+    /// until the store took them (<see cref="Sync"/>). A press while his guidance before runs sends too, as the chat's
+    /// (ChatPage.SendAsync): the store reads the draft in its own turn.</summary>
+    private async Task GuideAsync()
+    {
+        try
+        {
+            Give(guidance.Box.Text);
+            await source.GuideAsync(id);
+        }
+        finally
+        {
+            Sync(source.State);
+        }
+    }
+
+    /// <summary>**The guidance box shows the store's draft when the store changed it** (<see cref="BoxDraft.Take"/>, as the
+    /// chat's box): the store's guidance draft of this task, and the box's quotes, go when the outbox has his guidance. A
+    /// guidance that does not go (a write that cannot go now, a hub that takes no guidance) keeps its words and its quotes.
+    /// The box emptied at his press before, and the quotes went with it, so such a guidance lost both with no line.</summary>
+    private void Sync(StoreState s)
+    {
+        if (boxDraft.Take(guidance.Box.Text, s.GuidanceDrafts.GetValueOrDefault(id, ""), s.Version) is not { } shown) return;
+        if (shown.Length == 0) guidance.Clear();
+        else guidance.Load(shown);
+    }
+
     public void Show(StoreState next, DateTimeOffset at, bool reduceMotion)
     {
+        if (detached) return;
         state = next;
         now = at;
         if (Screens.Task(next, id, at, ScreenContext.Local) is not { } model) return;
@@ -370,6 +409,14 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
                 qid => source.RemoveQuote(composerKey, qid)).View).ToList());
             guidance.Show(g.Placeholder, false, GuidanceModel.CanSend(next, at, id, guidance.Box.Text));
         }
+        // the words that he typed in this box before (the store keeps them until his guidance went), and the box follows
+        // the store's draft once the store changed it (it took the words of his guidance)
+        if (!loaded)
+        {
+            guidance.Load(next.GuidanceDrafts.GetValueOrDefault(id, ""));
+            boxDraft.Showed(next.GuidanceDrafts.GetValueOrDefault(id, ""), next.Version);
+        }
+        else Sync(next);
 
         var rows = new List<ThreadItem>();
         RowKind? previous = null;
@@ -389,11 +436,11 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
             }
         }
         // A child agent's thread takes the task thread's place (fifth set, 6b), until Back; one that is no longer in the
-        // record takes it back.
-        var child = childPath.Count > 0 ? Screens.ChildThread(next, id, childPath.Peek(), at, ScreenContext.Local) : null;
-        if (childPath.Count > 0 && child is null) childPath.Clear();
-        bool childChanged = shownChild != (childPath.Count > 0 ? childPath.Peek() : null);
-        shownChild = childPath.Count > 0 ? childPath.Peek() : null;
+        // record gives its place to the deepest one over it that still is, or to the task's thread.
+        ChildThreadModel? child = null;
+        while (children.Deepest is { } key && (child = Screens.ChildThread(next, id, key, at, ScreenContext.Local)) is null) children = children.Up();
+        bool childChanged = shownChild != children.Deepest;
+        shownChild = children.Deepest;
         if (child is not null) AddAll(TaskThreadRows.Child(child, openFolds));
         else
         {
@@ -495,6 +542,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
 
     private async System.Threading.Tasks.Task Decode(byte[] bytes, OpenedOutputModel opened)
     {
+        if (detached) return;
         var image = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage();
         if (opened.Width >= opened.Height && opened.Width > opened.ThumbnailMost) image.DecodePixelWidth = opened.ThumbnailMost;
         else if (opened.Height > opened.Width && opened.Height > opened.ThumbnailMost) image.DecodePixelHeight = opened.ThumbnailMost;
@@ -507,7 +555,8 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
         {
             // The library checked the picture's kind and size; one that Windows still cannot decode shows no picture.
         }
-        if (!ReferenceEquals(bytes, pictureBytes)) return;
+        // a decode that ends after the page left, or after another picture opened, draws nothing
+        if (detached || !ReferenceEquals(bytes, pictureBytes)) return;
         pictureImage = image;
         Redraw();
     }
@@ -515,21 +564,34 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     /// <summary>The folds of the thread that he opened (a run of steps, a permission, a step, a script's result), by key.</summary>
     private readonly HashSet<string> openFolds = new();
 
-    // A child agent's thread in the task thread's place: the path of the threads that he opened, the deepest on top.
-    private readonly Stack<ToolKey> childPath = new();
+    // A child agent's thread in the task thread's place: the path of the threads that he opened, the deepest last.
+    private ChildPath children = ChildPath.Task;
     private ToolKey? shownChild;
 
     public void OpenChild(ToolKey child)
     {
-        if (childPath.Contains(child)) return;
-        childPath.Push(child);
+        if (children.Holds(child)) return;
+        children = children.Open(child);
         Redraw();
     }
 
     public void CloseChild()
     {
-        if (childPath.Count > 0) childPath.Pop();
+        children = children.Up();
         Redraw();
+    }
+
+    /// <summary>The page left the window: a decode that ends later draws nothing, and the thread's motion stops.</summary>
+    private bool detached;
+
+    public void Detach()
+    {
+        if (detached) return;
+        detached = true;
+        pictureBytes = null;
+        pictureImage = null;
+        thread.Detach();
+        quotes.Hide();
     }
 
     // The rows of the thread that show (RuntimeActivity.visibleCount): the last 80, 80 more for each "Earlier activity".

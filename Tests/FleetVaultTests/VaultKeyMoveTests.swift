@@ -121,6 +121,26 @@ final class StandInKeychain: VaultKeychainBackend, @unchecked Sendable {
         }
     }
 
+    /// Two faults of the process's record of a move. The move that one Keychain finished counted as done for another
+    /// one of the same agent and generation, whose keys were then used unmoved. And a delete of an older item that
+    /// failed waited for the next start: now a use a minute later deletes again, and a use before that does not.
+    @Test func eachKeychainMovesOnItsOwnAndAFailedDeleteGoesOnAMinuteLater() throws {
+        let first = olderMac(), second = olderMac()
+        try VaultKeyMove.ensure(agent: "studio", backend: first, generation: 2)
+        try VaultKeyMove.ensure(agent: "studio", backend: second, generation: 2)
+        #expect(second.value(two, "studio.moved") != nil && second.value(one, "studio.store") == nil)
+        let stuck = olderMac()
+        stuck.failAt = 6                // the four copies (1 to 4) and the marker (5) pass; the first delete fails
+        try VaultKeyMove.ensure(agent: "studio", backend: stuck, generation: 2, now: 1_000)
+        #expect(stuck.value(one, "studio.store") == keys["store"])
+        #expect(VaultKeyMove.state(agent: "studio", backend: stuck, generation: 2) == .leftovers(at: 1_000))
+        try VaultKeyMove.ensure(agent: "studio", backend: stuck, generation: 2, now: 1_000 + VaultKeyMove.retry - 1)
+        #expect(stuck.value(one, "studio.store") == keys["store"])
+        try VaultKeyMove.ensure(agent: "studio", backend: stuck, generation: 2, now: 1_000 + VaultKeyMove.retry)
+        #expect(stuck.value(one, "studio.store") == nil)
+        #expect(VaultKeyMove.state(agent: "studio", backend: stuck, generation: 2) == .clean)
+    }
+
     @Test func aKeyThatAnOlderBuildMakesAfterTheMoveIsNeverTakenAndItGoes() throws {
         let keychain = olderMac()
         try VaultKeyMove.move(agent: "studio", backend: keychain, generation: 2)

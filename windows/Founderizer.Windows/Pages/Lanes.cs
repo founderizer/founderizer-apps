@@ -356,7 +356,7 @@ internal sealed class EndedRowFace
         note.Text = next.Badge is null ? next.Note ?? "" : "";
         note.Visibility = next.Badge is null && next.Note is not null ? Visibility.Visible : Visibility.Collapsed;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Button, next.Title);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(Button, next.Runs is null ? "" : next.Opened ? "Open" : "Closed");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(Button, next.Runs is null ? "" : FoldWords.State(next.Opened));
     }
 }
 

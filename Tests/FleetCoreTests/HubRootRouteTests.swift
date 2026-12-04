@@ -79,7 +79,7 @@ struct HubRootRouteTests {
         #expect(!args.contains(where: { $0.contains("accept-new") }))
         let identity = try #require(args.firstIndex(of: "-i"))
         #expect(args.filter { $0 == "-i" }.count == 1 && args[identity + 1] == appKey)
-        #expect(Array(args.suffix(4)) == ["-p", "22", "root@100.80.1.2", HubRootRoute.probe])
+        #expect(Array(args.suffix(5)) == ["-p", "22", "--", "root@100.80.1.2", HubRootRoute.probe])
         // a port of the record: the key of the host's port 22, never a new one
         let high = try #require(HubRootRoute.target(record: MachineReach(address: "100.80.1.2", user: "fleet", port: 2222),
                                                     appKey: appKey))

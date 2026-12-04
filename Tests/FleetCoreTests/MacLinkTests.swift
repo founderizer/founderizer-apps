@@ -183,6 +183,57 @@ struct MacLinkTests {
         #expect(orders.all.isEmpty)
     }
 
+    /// **The line's address is the hub's own**, as root runs it on that Mac: the hub's host and port, or, for a hub that
+    /// the app reaches by its MagicDNS name, an address of the private network (`hub.py` writes its line with its own
+    /// address there). A host that only holds the hub's host in its text, another address, an address on the internet
+    /// or the local network, and another port are not. An IPv6 address goes in brackets.
+    @Test func theJoinLineGoesToTheHubAtItsOwnAddress() {
+        func sent(_ hub: String, _ host: String) -> MacInstallOrder {
+            MacInstallOrder(code: code, hub: hub, name: "mini-2", line: "curl -fsS http://\(host)/join | FLEET_JOIN=ABCD2PRJ4TVW sh")
+        }
+        #expect(sent("http://100.64.0.1:8765", "100.64.0.1:8765").isValid)
+        #expect(sent("http://my-hub.tail1234.ts.net:8765/", "100.101.100.90:8765").isValid)
+        #expect(sent("http://my-hub.tail1234.ts.net:8765", "[fd7a:115c:a1e0::2]:8765").isValid)
+        #expect(sent("http://[fd7a:115c:a1e0::1]:8765", "[fd7a:115c:a1e0::1]:8765").isValid)
+        for (hub, host) in [("http://100.64.0.1:8765", "100.64.0.2:8765"), ("http://100.64.0.1:8765", "100.64.0.1.evil.example:8765"),
+                            ("http://my-hub.tail1234.ts.net:8765", "203.0.113.5:8765"),
+                            ("http://my-hub.tail1234.ts.net:8765", "192.168.1.5:8765"),
+                            ("http://my-hub.tail1234.ts.net:8765", "my-hub.tail1234.ts.net.evil.example:8765"),
+                            ("http://100.64.0.1:8765", "100.64.0.1:9000"), ("http://100.64.0.1:8765", "100.64.0.1"),
+                            ("http://[fd7a:115c:a1e0::1]:8765", "[fd7a:115c:a1e0::2]:8765")] {
+            #expect(!sent(hub, host).isValid, "\(hub) \(host)")
+        }
+    }
+
+    /// **A port that another program holds is an error, never the port** (a second copy of the installer, or another
+    /// program at its port): the installer then says that it cannot listen, and the owner's app sends no order to the
+    /// other one. Everything here is on the loopback.
+    @Test func aPortThatAnotherProgramHoldsIsAnErrorAndNotThePort() throws {
+        let held = socket(AF_INET, SOCK_STREAM, 0)
+        try #require(held >= 0)
+        defer { close(held) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(held, $0, size) == 0 && getsockname(held, $0, &size) == 0 }
+        }
+        try #require(bound && listen(held, 1) == 0)
+        let port = UInt16(bigEndian: address.sin_port)
+        let waiting = MacInstallState(state: "waiting", says: "Waiting for your app.")
+        let second = MacInstallerListener(code: code, state: waiting) { _ in }
+        defer { second.stop() }
+        let began = Date()
+        #expect(throws: (any Error).self) { try second.start(port: port, host: "127.0.0.1") }
+        #expect(Date().timeIntervalSince(began) < 10)
+        // A port that nothing holds is the port.
+        let free = MacInstallerListener(code: code, state: waiting) { _ in }
+        defer { free.stop() }
+        #expect(try free.start(port: 0, host: "127.0.0.1") != 0)
+    }
+
     @Test func theAddressTheInstallerShowsIsReadAsTheOwnerTypesIt() {
         #expect(MacInstallerClient.address("192.168.1.42")?.absoluteString == "http://192.168.1.42:8767")
         #expect(MacInstallerClient.address(" 192.168.1.42:9000 ")?.absoluteString == "http://192.168.1.42:9000")

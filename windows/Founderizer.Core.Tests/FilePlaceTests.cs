@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -193,6 +194,94 @@ public sealed class FilePlaceTests
         Assert.IsFalse(b.Writes.Any(w => w.Path == "/ui/messages"));
     }
 
+    /// <summary>**His words stay in the chat's draft until the outbox has his message** (the Mac's takeWords; the window's
+    /// box keeps them as long): a file of hub A, Use of hub B, whose upload fails, and Send stops with the failure's
+    /// words, nothing goes, and his words stay in the draft. Then the file goes up to B, Use of hub C, and Send takes it
+    /// up to C; while it goes up he types more; the message carries the words of the draft as they are after the upload,
+    /// and the draft is empty once the outbox has them. The bugs that this catches: a store that empties the draft at the
+    /// press or at a stop (the first half held on the store of before this piece too: the words were lost in the window's
+    /// box then, BoxDraftTests and WindowRulesTests hold that part); and words read before the file went up again, so the
+    /// message carries the old words, and the box keeps all of them for a second Send that sends the old ones twice.</summary>
+    [TestMethod]
+    public async Task AStoppedSendKeepsHisWordsAndASentOneTakesThem()
+    {
+        await using var store = await At(a);
+        Assert.IsNull(await store.AddFileAsync("agent:manager", "note.txt", "a note for the manager"u8.ToArray()));
+        Assert.IsNull(await store.ConnectAsync(b.Address.ToString()));
+        var answer = b.Gate!;
+        b.Gate = seen => IsUpload(seen) ? LoopbackHub.Json(413, """{"error":"the example file is too large for this hub"}""") : answer(seen);
+        store.SetDraft("manager", "Here it is");
+        Assert.IsNotNull(await store.SendMessageAsync("manager"), "the file did not go up again: the Send stops");
+        Assert.AreEqual("Here it is", store.State.Drafts.GetValueOrDefault("manager"), "his words stay in the draft");
+        Assert.IsFalse(b.Writes.Any(w => w.Path == "/ui/messages"), "nothing goes");
+
+        b.Gate = answer;
+        Assert.IsNull(await store.UploadAsync("agent:manager", store.State.Staged["agent:manager"].Single().RequestId), "the file goes up to B");
+        using var c = new FakeHub();
+        using var arrived = new System.Threading.ManualResetEventSlim(false);
+        using var goOn = new System.Threading.ManualResetEventSlim(false);
+        c.Gate = seen =>
+        {
+            if (!IsUpload(seen)) return null;
+            arrived.Set();
+            goOn.Wait(TimeSpan.FromSeconds(20));
+            return LoopbackHub.Json(200, $$"""{"id":11,"name":"{{seen.Header("X-Fleet-Name")}}","mime":"{{seen.Header("Content-Type")}}","size":{{seen.Body.Length}},"sha256":"{{Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(seen.Body))}}","created":{{c.TimeText}}}""");
+        };
+        Assert.IsNull(await store.ConnectAsync(c.Address.ToString()));
+        Task<string?> sending;
+        try
+        {
+            sending = store.SendMessageAsync("manager");
+            Assert.IsTrue(arrived.Wait(TimeSpan.FromSeconds(20)), "the file goes up again to hub C");
+            store.SetDraft("manager", "Here it is, with the plan");
+        }
+        finally
+        {
+            goOn.Set();
+        }
+        Assert.IsNull(await sending);
+        var message = c.Writes.Single(w => w.Path == "/ui/messages").Body;
+        Assert.AreEqual("Here it is, with the plan", message.GetProperty("text").GetString(), "the words of the draft after the upload");
+        CollectionAssert.AreEqual(new long[] { 11 }, Files(message));
+        Assert.IsFalse(store.State.Drafts.ContainsKey("manager"), "the outbox has his words: the draft is empty");
+    }
+
+    /// <summary>**Words of a key that he typed while a file went up again do not go** (the hold is read in the turn that
+    /// puts the message in the outbox): a file of hub A, Use of hub B, Send with plain words; while the file goes up to B
+    /// he types words with an example key: no message goes, and his words stay in the draft for his choice. The bug that
+    /// this catches: the hold asked only at the press, so the key goes with the message.</summary>
+    [TestMethod]
+    public async Task AKeyTypedWhileAFileGoesUpAgainDoesNotGo()
+    {
+        await using var store = await At(a);
+        Assert.IsNull(await store.AddFileAsync("agent:manager", "note.txt", "a note for the manager"u8.ToArray()));
+        Assert.IsNull(await store.ConnectAsync(b.Address.ToString()));
+        using var arrived = new System.Threading.ManualResetEventSlim(false);
+        using var goOn = new System.Threading.ManualResetEventSlim(false);
+        var answer = b.Gate!;
+        b.Gate = seen =>
+        {
+            if (IsUpload(seen)) { arrived.Set(); goOn.Wait(TimeSpan.FromSeconds(20)); }
+            return answer(seen);
+        };
+        const string withKey = "Here it is, the key is sk-proj-EXAMPLEexampleEXAMPLE0123456789ab";
+        store.SetDraft("manager", "Here it is");
+        Task<string?> sending;
+        try
+        {
+            sending = store.SendMessageAsync("manager");
+            Assert.IsTrue(arrived.Wait(TimeSpan.FromSeconds(20)), "the file goes up again to hub B");
+            store.SetDraft("manager", withKey);
+        }
+        finally
+        {
+            goOn.Set();
+        }
+        Assert.IsNull(await sending, "no write");
+        Assert.IsFalse(b.Writes.Any(w => w.Path == "/ui/messages"), "nothing goes");
+        Assert.AreEqual(withKey, store.State.Drafts.GetValueOrDefault("manager"), "his words stay for his choice");
+    }
+
     /// <summary>The place of now is read again before each file that goes up again: two files of hub A, Use of hub B,
     /// and Send; while the first file goes up to B, Use of hub C, before C's first reading. The Send ends with "Not sent.
     /// The hub connection changed.", and no file is left with no number and no words (a chip with no Send it up again);
@@ -239,6 +328,46 @@ public sealed class FilePlaceTests
         Assert.IsNull(await store.SendMessageAsync("manager", "Here it is"));
         CollectionAssert.AreEqual(new long[] { 11, 11 }, Files(c.Writes.Single(w => w.Path == "/ui/messages").Body));
         Assert.IsFalse(a.Writes.Concat(b.Writes).Any(w => w.Path == "/ui/messages"), "the message went to hub C only");
+    }
+
+    /// <summary>**A Send reads each file of its box as it is now** (a direct call of the store): a file whose upload a change
+    /// of hub stopped, and whose own Send again took it up to the hub of now while the Send's first file went up, keeps
+    /// that number. The bug that this catches: the Send's rule for a stopped file reads the file as the Send found it,
+    /// takes its fresh number away, and sends it up a second time.</summary>
+    [TestMethod]
+    public async Task ASendKeepsTheNumberThatAFilesOwnSendAgainGotMeanwhile()
+    {
+        await using var store = await At(a);
+        Assert.IsNull(await store.AddFileAsync("agent:manager", "note.txt", "a note for the manager"u8.ToArray()));
+        a.SilentUploads = true;
+        var adding = store.AddFileAsync("agent:manager", "plan.md", "# The plan"u8.ToArray());
+        for (var i = 0; i < 500 && store.State.Uploading.IsEmpty; i++) await Task.Delay(10);
+        Assert.IsNull(await store.ConnectAsync(b.Address.ToString()));
+        Assert.AreEqual(StoreState.ConnectionChanged, await adding, "the change of hub stopped the plan's upload");
+        var plan = store.State.Staged["agent:manager"].Last().RequestId;
+        using var arrived = new System.Threading.ManualResetEventSlim(false);
+        using var goOn = new System.Threading.ManualResetEventSlim(false);
+        var answer = b.Gate!;
+        var uploads = 0;
+        b.Gate = seen =>
+        {
+            if (IsUpload(seen) && System.Threading.Interlocked.Increment(ref uploads) == 1) { arrived.Set(); goOn.Wait(TimeSpan.FromSeconds(20)); }
+            return answer(seen);
+        };
+        Task<string?> sending;
+        try
+        {
+            sending = store.SendMessageAsync("manager", "Here it is");
+            Assert.IsTrue(arrived.Wait(TimeSpan.FromSeconds(20)), "the note goes up to hub B");
+            Assert.IsNull(await store.UploadAsync("agent:manager", plan), "the plan's Send again, while the note goes up");
+        }
+        finally
+        {
+            goOn.Set();
+        }
+        Assert.IsNull(await sending);
+        Assert.AreEqual(2, uploads, "the plan went up once, at its Send again");
+        CollectionAssert.AreEqual(new long[] { 9, 9 }, Files(b.Writes.Single(w => w.Path == "/ui/messages").Body));
     }
 
     /// <summary>**A Send stops when a file of its box goes while another goes up again** (the Mac's freshFiles gives nil):

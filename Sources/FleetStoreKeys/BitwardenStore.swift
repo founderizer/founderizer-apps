@@ -114,10 +114,39 @@ public actor BitwardenStore: StoreProvider, CustomReflectable {
     private let identity: URL
     private let api: URL
     private let session: URLSession
-    private var bearer: String?
-    private var organizationKey: CompositeKey?
-    /// No call of a route has used the bearer of the last sign-in yet.
-    private var fresh = false
+
+    /// The bearer and the organization key of one sign-in. `number` counts the sign-ins of this store, so a 401 of an
+    /// older bearer never starts a second sign-in after another call made a new one. `used`: a call of a route has
+    /// had an answer with this bearer, so a 401 is no longer "directly after a fresh sign-in".
+    struct Credentials: Sendable, CustomStringConvertible, CustomReflectable {
+        let bearer: String
+        let key: CompositeKey
+        let number: Int
+        var used = false
+        /// No print, interpolation or dump shows the bearer.
+        var description: String { "Credentials(sign-in \(number))" }
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+    }
+
+    /// **The store's sign-in, one closed state.** The calls await the network, and an actor takes another call at each
+    /// await: a second sign-in wiped the bearer of a call that was on its way, or a call cleared the mark of a fresh
+    /// sign-in that another one had just made. Now one sign-in runs at a time, each call that needs it waits for it,
+    /// and only a 401 of the bearer that is still the current one signs in again.
+    enum Session: Sendable, CustomStringConvertible, CustomReflectable {
+        case signedOut
+        case signingIn(Task<StoreSignIn, Never>)
+        case signedIn(Credentials)
+        var description: String {
+            switch self {
+            case .signedOut: return "signedOut"
+            case .signingIn: return "signingIn"
+            case .signedIn(let credentials): return "signedIn(\(credentials))"
+            }
+        }
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+    }
+    private var state = Session.signedOut
+    private var signIns = 0
 
     /// A store for one token, region and organization; nil for a token that is no access token, a region that is not
     /// `us` or `eu`, or an organization that is no `STORE_UUID`. It makes no call.
@@ -162,10 +191,34 @@ public actor BitwardenStore: StoreProvider, CustomReflectable {
 
     // MARK: the sign-in
 
+    /// A fresh sign-in, in place of the bearer that this store had. One that runs already is that fresh sign-in: this
+    /// call waits for it.
     public func signIn() async -> StoreSignIn {
-        bearer = nil
-        organizationKey = nil
-        fresh = false
+        if case .signingIn(let running) = state { return await running.value }
+        signIns += 1
+        let number = signIns
+        let task = Task { await self.signInOnce(number: number) }
+        state = .signingIn(task)
+        return await task.value
+    }
+
+    /// The one sign-in that runs (`signingIn`): its end sets the state.
+    private func signInOnce(number: Int) async -> StoreSignIn {
+        switch await signInRequest() {
+        case .success(let credentials):
+            state = .signedIn(Credentials(bearer: credentials.bearer, key: credentials.key, number: number))
+            return .ok
+        case .failure(let failure):
+            state = .signedOut
+            return .failed(failure)
+        }
+    }
+
+    /// What a step gives: its value, or why it did not.
+    private enum Got<Value> { case success(Value), failure(StoreFailure) }
+
+    /// The request of a sign-in and the checks of its answer. It changes no state.
+    private func signInRequest() async -> Got<(bearer: String, key: CompositeKey)> {
         var request = URLRequest(url: identity.appending(path: "connect/token"))
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -174,24 +227,44 @@ public actor BitwardenStore: StoreProvider, CustomReflectable {
                                            ("client_secret", token.clientSecret),
                                            ("grant_type", "client_credentials")]).utf8)
         switch await wire(request) {
-        case .notSent: return .failed(.notSent)
-        case .lost: return .failed(.noAnswer)
+        case .notSent: return .failure(.notSent)
+        case .lost: return .failure(.noAnswer)
         case .answer(let status, let data):
             let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             guard status == 200 else {
-                if status == 400 || status == 401, object?["error"] as? String == "invalid_client" { return .failed(.tokenRefused) }
-                return .failed(Self.failure(.answer(status, data)))
+                if status == 400 || status == 401, object?["error"] as? String == "invalid_client" { return .failure(.tokenRefused) }
+                return .failure(Self.failure(.answer(status, data)))
             }
             guard let jwt = object?["access_token"] as? String, !jwt.isEmpty, jwt.utf8.count < 16_384,
-                  let payload = object?["encrypted_payload"] as? String else { return .failed(.noAnswer) }
-            guard let named = SignInParts.organization(ofJWT: jwt) else { return .failed(.tokenUnusable) }
-            guard named == organization else { return .failed(.otherOrganization) }
-            guard let key = SignInParts.organizationKey(payload: payload, token: token) else { return .failed(.tokenUnusable) }
-            bearer = jwt
-            organizationKey = key
-            fresh = true
-            return .ok
+                  let payload = object?["encrypted_payload"] as? String else { return .failure(.noAnswer) }
+            guard let named = SignInParts.organization(ofJWT: jwt) else { return .failure(.tokenUnusable) }
+            guard named == organization else { return .failure(.otherOrganization) }
+            guard let key = SignInParts.organizationKey(payload: payload, token: token) else { return .failure(.tokenUnusable) }
+            return .success((jwt, key))
         }
+    }
+
+    /// The credentials of the current sign-in: after the one that runs, or after a new one when there is none. A
+    /// sign-in that another call starts while this one waits is waited for too.
+    private func credentials() async -> Got<Credentials> {
+        while true {
+            switch state {
+            case .signedIn(let credentials): return .success(credentials)
+            case .signingIn(let running):
+                if case .failed(let failure) = await running.value { return .failure(failure) }
+            case .signedOut:
+                if case .failed(let failure) = await signIn() { return .failure(failure) }
+            }
+            // A sign-in ended well: its credentials, or the one that a later call started meanwhile.
+            if case .signedOut = state { return .failure(.noAnswer) }
+        }
+    }
+
+    /// A call of a route had its answer with the bearer of sign-in `number`.
+    private func used(_ number: Int) {
+        guard case .signedIn(var credentials) = state, credentials.number == number else { return }
+        credentials.used = true
+        state = .signedIn(credentials)
     }
 
     // MARK: the routes
@@ -246,10 +319,11 @@ public actor BitwardenStore: StoreProvider, CustomReflectable {
 
     public func read(id: String) async -> StoreRead {
         guard StoreUUID.valid(id) else { return .failed(.notSent) }
-        switch await call("GET", "secrets/\(id)") {
+        let (answer, key) = await keyedCall("GET", "secrets/\(id)")
+        switch answer {
         case .answer(200, let data):
-            guard let object = Self.object(data), object["id"] as? String == id else { return .failed(.noAnswer) }
-            return .item(item(id: id, object: object))
+            guard let object = Self.object(data), object["id"] as? String == id, let key else { return .failed(.noAnswer) }
+            return .item(item(id: id, object: object, key: key))
         case .answer(404, _): return .gone
         case let other: return .failed(Self.failure(other))
         }
@@ -257,14 +331,15 @@ public actor BitwardenStore: StoreProvider, CustomReflectable {
 
     public func find(name: String, note: String, project: String) async -> StoreFind {
         guard StoreUUID.valid(project) else { return .failed(.notSent) }
-        let listed: [[String: Any]]
-        switch await call("GET", "projects/\(project)/secrets") {
-        case .answer(200, let data):
+        let listed: [[String: Any]], key: CompositeKey
+        // The names open with the key of the call's own sign-in: a sign-in of another call meanwhile changes nothing.
+        switch await keyedCall("GET", "projects/\(project)/secrets") {
+        case (.answer(200, let data), let used?):
             guard let secrets = Self.object(data)?["secrets"] as? [[String: Any]] else { return .failed(.noAnswer) }
-            listed = secrets
-        case let other: return .failed(Self.failure(other))
+            (listed, key) = (secrets, used)
+        case (.answer(200, _), nil): return .failed(.noAnswer)
+        case (let other, _): return .failed(Self.failure(other))
         }
-        guard let key = organizationKey else { return .failed(.noAnswer) }
         var ids: [String] = []
         for secret in listed {
             guard let id = secret["id"] as? String, StoreUUID.valid(id) else { return .failed(.noAnswer) }
@@ -299,11 +374,12 @@ public actor BitwardenStore: StoreProvider, CustomReflectable {
 
     // MARK: the calls
 
-    private func item(id: String, object: [String: Any]) -> StoreItem {
+    /// An item of an answer, with its name and note opened by `key`, the key of the call's own sign-in.
+    private func item(id: String, object: [String: Any], key: CompositeKey) -> StoreItem {
         let projects = (object["projects"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
         let project = projects.count == 1 && StoreUUID.valid(projects[0]) ? projects[0] : nil
-        let open: (String) -> String? = { [organizationKey] field in
-            guard let key = organizationKey, let sealed = object[field] as? String else { return nil }
+        let open: (String) -> String? = { field in
+            guard let sealed = object[field] as? String else { return nil }
             return EncString.openText(sealed, key: key)
         }
         return StoreItem(id: id, project: project, name: open("key"), note: open("note"))
@@ -338,34 +414,45 @@ public actor BitwardenStore: StoreProvider, CustomReflectable {
 
     /// One call of a route, with the bearer of a sign-in, and the rule of the 401.
     private func call(_ method: String, _ path: String, body: (@Sendable (CompositeKey) throws -> Data)? = nil) async -> Answer {
-        if bearer == nil, case .failed(let failure) = await signIn() { return .signIn(failure) }
+        await keyedCall(method, path, body: body).answer
+    }
+
+    /// `call`, and the organization key of the sign-in whose bearer had the answer (nil when no call went).
+    private func keyedCall(_ method: String, _ path: String,
+                           body: (@Sendable (CompositeKey) throws -> Data)? = nil) async -> (answer: Answer, key: CompositeKey?) {
         for attempt in 0..<2 {
-            guard let bearer, let key = organizationKey else { return .signIn(.noAnswer) }
+            let sent: Credentials
+            switch await credentials() {
+            case .success(let current): sent = current
+            case .failure(let failure): return (.signIn(failure), nil)
+            }
             var request = URLRequest(url: api.appending(path: path))
             request.httpMethod = method
             Self.common(&request)
-            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(sent.bearer)", forHTTPHeaderField: "Authorization")
             if let body {
-                guard let data = try? body(key) else { return .notMade }
+                guard let data = try? body(sent.key) else { return (.notMade, nil) }
                 request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
                 request.httpBody = data
             }
-            let wasFresh = fresh
             switch await wire(request) {
             case .answer(401, _):
-                fresh = false
-                if wasFresh || attempt == 1 { return .tokenRefused }
-                if case .failed(let failure) = await signIn() { return .signIn(failure) }
+                used(sent.number)
+                if !sent.used || attempt == 1 { return (.tokenRefused, nil) }
+                // Only the 401 of the bearer that is still the current one signs in again: a call that made a new
+                // sign-in meanwhile gave this one its bearer.
+                if case .signedIn(let current) = state, current.number != sent.number { continue }
+                if case .failed(let failure) = await signIn() { return (.signIn(failure), nil) }
             case .answer(let status, let data):
-                fresh = false
-                return .answer(status, data)
-            case .notSent: return .notSent
+                used(sent.number)
+                return (.answer(status, data), sent.key)
+            case .notSent: return (.notSent, nil)
             case .lost:
-                fresh = false
-                return .lost
+                used(sent.number)
+                return (.lost, nil)
             }
         }
-        return .tokenRefused
+        return (.tokenRefused, nil)
     }
 
     private func wire(_ request: URLRequest) async -> Wire {

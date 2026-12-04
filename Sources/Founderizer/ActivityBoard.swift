@@ -92,8 +92,9 @@ struct ActivityBoard: View {
         let list = scope == nil ? store.askedByMe : nil
         let mine = list != nil && askedByMe
         let cache = mine ? nil : store.clientStateDB
-        let slice = state.flatMap { try? cache?.boardReading($0, period: period, agent: agent.isEmpty ? nil : agent,
-                                                              includeFolded: showsRest, limits: limits) }
+        // the store's board for this period, agent and page, once for each reading (`FleetStore.boardSlice`, R24)
+        let slice = mine ? nil : store.boardSlice(period: period, agent: agent.isEmpty ? nil : agent,
+                                                  includeFolded: showsRest, limits: limits)
         let boardState = slice?.state ?? state
         let folded = slice?.folded ?? 0
         let board = mine ? [:] : items(boardState)

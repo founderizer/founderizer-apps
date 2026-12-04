@@ -55,7 +55,9 @@ public struct SSHCall: Equatable, Sendable {
         self.options = options; self.shape = shape
     }
 
-    /// The arguments of this call with `key`.
+    /// The arguments of this call with `key`. **`--` stands before the destination in every shape**, so a user or a
+    /// host that starts with `-` (`-oProxyCommand=...@203.0.113.5`) is never read as an option of `ssh`, which would run
+    /// it as a local command.
     public func arguments(_ key: Key) -> [String] {
         let identity: [String]
         switch key {
@@ -63,9 +65,9 @@ public struct SSHCall: Equatable, Sendable {
             identity = identityFile.map { ["-o", "IdentitiesOnly=yes", "-i", $0] } ?? []
             switch shape {
             case .command(let program):
-                return options + ["-p", String(port)] + identity + ["\(user)@\(host)", program]
+                return options + ["-p", String(port)] + identity + ["--", "\(user)@\(host)", program]
             case .master(let path):
-                return ["-N", "-n", "-T", "-S", path] + options + identity + ["-p", String(port), "-l", user, host]
+                return ["-N", "-n", "-T", "-S", path] + options + identity + ["-p", String(port), "-l", user, "--", host]
             }
         case .file(let file):
             identity = ["-o", "IdentitiesOnly=yes", "-i", file]
@@ -78,10 +80,10 @@ public struct SSHCall: Equatable, Sendable {
         switch shape {
         case .command(let program):
             return ["-F", "/dev/null"] + Self.flags + identity + rules.flatMap { ["-o", $0] } + own
-                + ["-p", String(port), "\(user)@\(host)", program]
+                + ["-p", String(port), "--", "\(user)@\(host)", program]
         case .master(let path):
             return ["-F", "/dev/null", "-N", "-n", "-T"] + Self.flags + ["-S", path] + identity
-                + rules.flatMap { ["-o", $0] } + own + ["-p", String(port), "-l", user, host]
+                + rules.flatMap { ["-o", $0] } + own + ["-p", String(port), "-l", user, "--", host]
         }
     }
 

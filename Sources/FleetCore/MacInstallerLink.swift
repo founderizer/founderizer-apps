@@ -32,12 +32,36 @@ public struct MacInstallOrder: Codable, Equatable, Sendable {
     /// What may be sent, and what the installer takes: a link code of the right shape, a plain hub address on the
     /// fleet's own private network, a name the hub allows, and a join line of this one exact shape, because it runs as
     /// root on that Mac (`Installer/setup.sh` reads it the same way).
+    ///
+    /// **The line's address is the hub's own** (`joinsHub`): its host and its port. The hub writes its line with its
+    /// address on the private network (`hub.py` `join_line`), so a hub that the app reaches by its MagicDNS name gives a
+    /// line with that name's address, which no text of the name holds: such a line goes when its host is an address of
+    /// the private network. An IPv6 address goes in brackets.
     public var isValid: Bool {
         guard ClaimCode.read(code) != nil, name.range(of: Servers.namePattern, options: .regularExpression) != nil,
               let address = URL(string: hub), address.scheme == "http" || address.scheme == "https",
-              let host = address.host, !line.contains("\n"), line.utf8.count <= 1000 else { return false }
-        return line.range(of: "^curl -fsS http://[0-9A-Za-z.:-]+/join \\| FLEET_JOIN=[A-Z0-9-]+ sh$",
-                          options: .regularExpression) != nil && line.contains(host)
+              address.host?.isEmpty == false, !line.contains("\n"), line.utf8.count <= 1000,
+              line.range(of: Self.linePattern, options: .regularExpression) != nil else { return false }
+        let start = line.index(line.startIndex, offsetBy: "curl -fsS ".count)
+        guard let join = URL(string: String(line[start...].prefix { $0 != " " })) else { return false }
+        return Self.joinsHub(join, hub: address)
+    }
+
+    /// The one shape of a Mac's join line (`Installer/setup.sh` `join` has the same, in the words of `grep -E`).
+    static let linePattern = "^curl -fsS http://[0-9A-Za-z.:\\[\\]-]+/join \\| FLEET_JOIN=[A-Z0-9-]+ sh$"
+
+    /// Whether `join`, the address of a join line, is the hub at `hub`: plain HTTP, the hub's port, the path `/join`
+    /// alone, and the hub's host, or an address of the private network (100.64.0.0/10, fd7a:115c:a1e0::/48) for a hub
+    /// that the app reaches by a name. A host that only holds the hub's host in its text is another host, and so is
+    /// another number for a hub that the app reaches by its number.
+    static func joinsHub(_ join: URL, hub: URL) -> Bool {
+        func bare(_ host: String?) -> String { (host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")) }
+        let joinHost = bare(join.host), hubHost = bare(hub.host)
+        guard join.scheme == "http", join.path == "/join", join.query == nil, join.user == nil, !joinHost.isEmpty, !hubHost.isEmpty,
+              (join.port ?? 80) == (hub.port ?? (hub.scheme == "https" ? 443 : 80)) else { return false }
+        if joinHost == hubHost { return true }
+        if let one = OwnerMacKey.canonical(joinHost), one == OwnerMacKey.canonical(hubHost) { return true }
+        return !OwnerMacKey.isAddress(hubHost) && OwnerMacKey.isOfFleetNetwork(joinHost)
     }
 }
 

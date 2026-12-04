@@ -266,7 +266,7 @@ struct SiriTests {
 /// **What a hub gets from Siri**: its messages, as spoken words and never as words of a live talk, to the agent that he
 /// named or to the Manager; an answer to the card that he heard read back, and to no other; what needs him, counted as
 /// the app counts; and the replies that he has not read, by the app's own record, with their whole words.
-@MainActor @Suite("Siri's writes to a hub", .serialized)
+@MainActor @Suite("Siri's writes to a hub", .serialized, .sharedPhoneState)
 struct SiriHubTests {
     /// The bug that this stops: Siri's message marked as a talk's (the hub would ask the agent for a reply to read
     /// aloud that nobody hears), not marked as spoken (the agent would not know that a word can be wrong), sent to the

@@ -210,10 +210,9 @@ public static class SetupScreens
 
     public static SetupScreen Network(SetupState s)
     {
-        var controls = new List<SetupControl>();
-        if (!s.Network.Busy)
-            controls.Add(s.Network.Pressed ? new(SetupControlKind.Link, OpenTailscaleAgain, "first-run-network-again")
-                                           : new(SetupControlKind.Button, Connect, "first-run-network-connect"));
+        List<SetupControl> controls =
+            [s.Network.Pressed ? new(SetupControlKind.Link, OpenTailscaleAgain, "first-run-network-again")
+                               : new(SetupControlKind.Button, Connect, "first-run-network-connect")];
         return new SetupScreen("network", s.Network.Pressed ? WaitingForTailscale : ConnectTailscale, s.Network.Pressed, null, controls,
                                s.Network.Failure, true, s.Progress);
     }
@@ -354,6 +353,8 @@ public static class SetupScreens
                 new(SetupControlKind.Steps, "", "install-network-key-steps", Lines: KeySteps),
                 new(SetupControlKind.Paste, PasteHere, "install-network-key"),
             };
+            // A policy file that this PC may not write: the line to add and the words over it, as on the key's page.
+            if (s.Key is { LinesToAdd: { } lines, Asks: { } asks }) network.Add(new(SetupControlKind.Muted, asks, "first-run-key-lines", lines));
             if (s.Key.Made) network.Add(new(SetupControlKind.Button, InstallAgainWords, "install-again-key"));
             return new SetupScreen("installing", HubDidNotInstall, s.Key.Busy, null, network, i.NetworkFailure ?? s.Key.Failure, !runs, null);
         }

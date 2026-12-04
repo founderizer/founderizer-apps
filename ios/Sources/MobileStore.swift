@@ -20,6 +20,17 @@ enum KeyState: Equatable {
     case failed(String)
 }
 
+/// The age of the last read that worked, as the pages need it (`MobileStore.freshness`): it has a value of its own only
+/// when the reading turns current or old, so a page that asks whether it is current draws again only then.
+enum ReadFreshness: Equatable, Sendable {
+    /// No read of this hub worked yet.
+    case never
+    /// The last read that worked is younger than the slowest read cadence and the client's own timeout.
+    case recent
+    /// It is older.
+    case old
+}
+
 /// The one state of Fleet Mobile: where the owner is, what the hub last said, this phone's key, and the request that
 /// waits for its receipt.
 ///
@@ -89,7 +100,21 @@ final class MobileStore {
     @ObservationIgnored var snapshotAt: Date?
     /// The hub's feature names, which say what the owner may write. They come with the compact read.
     var features: Set<String> = []
-    var lastRead: Date?
+    /// When the last read that worked ended. **No page follows it** (slice 5): it changes at every read, so each page
+    /// that asked whether it is current drew again at every read, also when nothing changed. The pages follow
+    /// `freshness`, which this judges again at each change, and Settings' "Last reading" follows `ageClock`.
+    @ObservationIgnored var lastRead: Date? { didSet { judgeFreshness() } }
+    /// **Whether the last read that worked is recent** (`answersWrites`): it changes only when the reading turns current
+    /// or old — at a read that worked, at the one wake when its age passes the slowest cadence and the client's timeout
+    /// (`freshnessWake`), and at a change of hub — and never at a read that changed nothing.
+    var freshness = ReadFreshness.never
+    @ObservationIgnored var freshnessWake: Task<Void, Never>?
+    /// **The clock of the ages on screen** (`hubNow`): the time of a read's end, at most once in each read cadence
+    /// (`readTimeMoves`), so the ages move as the reads come and an unchanged fleet's quicker reads draw nothing again.
+    var ageClock = Date()
+    /// **The day of the times that name a day** (`hubNowOfTheDay`, a chat row's `ChatList.time`): it moves at the first
+    /// read's end of a new day.
+    var ageDay = Calendar.current.startOfDay(for: Date())
     /// Why the last read failed, in the hub's words or the system's; nil after a read that worked.
     var readError: String?
     /// The hub itself refused the read, so reading again changes nothing until something else does. Then its own
@@ -103,8 +128,9 @@ final class MobileStore {
     /// no line about the hub — so the fleet comes in one frame. The phone said "Reading the hub…" in orange over "No
     /// agents read" for 163 ms at every cold start.
     var firstReadWaits = true
-    /// The time of the last read attempt. Every "how long ago" counts from it, so the words change when the app reads.
-    var clock = Date()
+    /// The time of the last read attempt. **No page follows it** (slice 5): every read set it, so each page that read it
+    /// drew again with nothing changed. The ages on screen follow `ageClock`, which a read's end moves once in a cadence.
+    @ObservationIgnored var clock = Date()
     /// **A request of a read has taken more than its hold, and no read has answered since** (D-1 rule 2; fix round 3d,
     /// as the Mac's `readHeld`): the reading it reads again is old from then on, and looks old until a read answers.
     /// After a return, a read that took longer than its first second left the old reading looking current until it
@@ -130,6 +156,12 @@ final class MobileStore {
     let chatsFile: URL
     /// Where the last compact read is kept between launches (`keepSnapshot`).
     let snapshotFile: URL
+    /// The writes of those two files, off the main actor and at most once in `keptWait` each (`KeptWrites`).
+    let keptWrites = KeptWrites()
+    /// How long a kept file's next write may wait after its last one: 5 seconds while the app is in front, and the app's
+    /// leave writes what waits at once (`flushKept`). The app that hosts the checks writes at once, as before, so that
+    /// no write of one check lands after the next check put its files back; a check of the waits sets its own.
+    @ObservationIgnored var keptWait: TimeInterval = MobileStore.hostsTests ? 0 : 5
     /// The hub's cursor read-model of one hub (`mobileReading`; `CursorCache`), beside the kept compact read.
     @ObservationIgnored lazy var cursorCache = CursorCache(folder: snapshotFile.deletingLastPathComponent(),
                                                                    view: .mobile)
@@ -149,6 +181,12 @@ final class MobileStore {
     var addressText: String
     var hub: URL
     var addressError: String?
+    /// Saved hub addresses (normalized URL strings) in display order.
+    var savedHubs: [String] = []
+    /// Whether the active hub answered `GET /claim` with 200 (waiting for an initial owner claim).
+    var hubUnclaimed = false
+    /// Brief post-claim refresh retry while `hubsetup.py` finishes starting `fleet-hub.service`.
+    @ObservationIgnored var claimRefreshTask: Task<Void, Never>?
     /// **The sample fleet is open** (`SampleFleet.swift`): the pages read it in place of a hub, until the owner leaves
     /// it or adds this phone. It lasts one launch: at its next start, a phone with no hub offers it again.
     var sample = false
@@ -156,9 +194,18 @@ final class MobileStore {
     static let noHub = try! MobileClient.address(defaultAddress)
     /// The client label of every write of this installation, as the plan asks (MOBILE-APP.md 6.3).
     let installation: String
-    /// The keychain holder of this phone's own key. A check gives a holder of its own (`DeviceKey(account:)`), so that
-    /// it never touches the key of an enrolled phone.
-    let deviceKey: DeviceKey
+    /// The base keychain holder (default `"device-key"`). A check gives a holder of its own (`DeviceKey(account:)`),
+    /// so that it never touches the key of an enrolled phone. Each real hub gets its own scoped item via `forHub(_:)`.
+    let baseDeviceKey: DeviceKey
+    /// The keychain holder for the active hub (or the legacy unscoped holder when this phone has no hub yet).
+    var deviceKey: DeviceKey {
+        if hasNoHub { return baseDeviceKey }
+        if sample {
+            let saved = Self.savedHub()
+            return saved == Self.noHub ? baseDeviceKey : baseDeviceKey.forHub(saved)
+        }
+        return baseDeviceKey.forHub(hub)
+    }
     /// This phone's signing key, its recovery key and its copy of the recovery code, in the keychain. A check gives
     /// items of its own, as it does for the key.
     let signingKey: DeviceSigningKey
@@ -313,16 +360,18 @@ final class MobileStore {
          recoveryKey: DeviceRecoveryKey = DeviceRecoveryKey(), recoveryCopy: RecoveryCodeCopy = RecoveryCodeCopy(),
          client: MobileClient = MobileClient(answering: SampleHub.host, with: SampleHub.self),
          seenDefaults: UserDefaults = .standard) {
-        self.deviceKey = deviceKey
+        self.baseDeviceKey = deviceKey
         self.seenDefaults = seenDefaults
         self.signingKey = signingKey
         self.recoveryKey = recoveryKey
         self.recoveryCopy = recoveryCopy
         self.client = client
-        let address = UserDefaults.standard.string(forKey: "hubAddress") ?? MobileStore.defaultAddress
+        let savedAddress = UserDefaults.standard.string(forKey: "hubAddress")
+        let address = savedAddress ?? MobileStore.defaultAddress
         // A phone with no hub shows an empty field with its example: the built-in address names no hub.
-        addressText = UserDefaults.standard.string(forKey: "hubAddress") ?? ""
+        addressText = savedAddress ?? ""
         hub = (try? MobileClient.address(address)) ?? (try! MobileClient.address(MobileStore.defaultAddress))
+        savedHubs = Self.loadSavedHubs(activeAddress: savedAddress)
         installation = Self.installationLabel()
         if let seen = seenDefaults.dictionary(forKey: "mobileRepliesSeen"), let context = seen["context"] as? String,
            let replies = seen["seen"] as? [String: Double] {
@@ -360,7 +409,17 @@ final class MobileStore {
             storageError = String(l10n: "Cannot read the saved request. Sending is blocked.")
             storageErrorDetail = error.localizedDescription
         }
-        keyState = deviceKey.has ? .locked : .none
+        if !hasNoHub {
+            switch baseDeviceKey.migrateLegacy(to: hub) {
+            case .migrated:
+                Self.clearLegacyKeyHub()
+            case .pendingUnlock:
+                Self.recordLegacyKeyHubIfUnset(hub)
+            case .none:
+                if Self.legacyKeyMatches(hub), !baseDeviceKey.legacy.has { Self.clearLegacyKeyHub() }
+            }
+        }
+        keyState = hasStoredKey ? .locked : .none
         // (chat drafts that an earlier build kept with words that look like a key leave the disk now)
         if drafts.values.contains(where: { KeyInText.contains($0) }) { Self.writeChatDrafts(drafts) }
         composersPlace = UserDefaults.standard.string(forKey: "composersPlace")
@@ -401,12 +460,20 @@ final class MobileStore {
     /// A code that a link brought and that did not go, with what went wrong: Add this phone shows it in its field.
     /// `otherHub`: the link names another hub, which this phone, holding a key, does not follow.
     var linkedCode: (code: String, problem: String, otherHub: Bool)?
+    /// One more at each code that a link brings (`showEnrollment`): Add this phone takes each one, also one that comes
+    /// while it is open, where the route stays the same and the page took only the code of its first appearance.
+    var linkedCodeID = 0
 
     /// **The Mac's code link is joining this phone to its hub, so nothing reads the hub until the enrolment has
     /// answered** (`openLink`). A read before it goes with no key, and the hub refuses it: a recording on an iPhone 18
     /// Pro (11 November 2026) showed "The hub wants this phone's key and the phone sent none" over Chats for the
     /// quarter second of the enrolment. The first read goes after it, with the key that it gave.
-    @ObservationIgnored var joining = false
+    var joining: Bool { joinings > 0 }
+    /// **The code links that join now, and the number of the newest one** (`openLink`): a second scan while the first
+    /// one's enrolment waits joins too, and the first one's end let reads go while the second still joined, read the hub
+    /// with no key and put its own code on Add this phone over the second one.
+    @ObservationIgnored var joinings = 0
+    @ObservationIgnored var linkTurns = 0
 
     /// The Mac draws a code as the link `fleet://enroll?hub=…&code=…` (`OwnerDevices.enrollPayload`), and the
     /// phone's camera opens it here: the phone joins its fleet with nothing typed, and Chats opens. It did not open
@@ -426,11 +493,14 @@ final class MobileStore {
         let code = query.first { $0.name == "code" }?.value ?? ""
         let bind = query.first { $0.name == "bind" }?.value
         // No read of the hub until the enrolment has answered (`joining`): the move to the hub reads nothing.
-        joining = true
-        defer { joining = false }
+        linkTurns += 1
+        let turn = linkTurns
+        joinings += 1
+        var stillJoins = true
+        defer { if stillJoins { joinings -= 1 } }
         if let text = query.first(where: { $0.name == "hub" })?.value, let address = try? MobileClient.address(text),
            address != hub {
-            if deviceKey.has {
+            if hasStoredKey {
                 guard inNoFleet else {
                     showEnrollment(code, problem: String(l10n: "This code is for another hub. Forget this phone's key in Settings first."),
                                    otherHub: true)
@@ -446,12 +516,17 @@ final class MobileStore {
             }
             addressText = text
             await connect()
+            // A newer link came while the phone moved: that one joins, and this code does not go.
+            guard turn == linkTurns else { return }
         }
         let problem = await enroll(code: code, bind: bind, read: false)
         // The enrolment answered: the first read goes now, with the key that it gave, or after a refused code with
-        // none, as it went before the enrolment.
-        joining = false
-        await refresh()
+        // none, as it went before the enrolment. Not while another link still joins: the end of that one reads.
+        stillJoins = false
+        joinings -= 1
+        if !joining { await refresh() }
+        // A newer link came while this one joined: its own end says what came of it, and opens its page.
+        guard turn == linkTurns else { return }
         if let problem {
             showEnrollment(code, problem: problem)
         } else {
@@ -506,8 +581,10 @@ final class MobileStore {
     @ObservationIgnored var pushAsked = false
 
     /// The phone's copy of the recovery code (owner feature `recovery_copy`, DevOps plan V12): after a read that worked,
-    /// once, when this phone has a recovery key and keeps no copy yet. It opens the box that the Mac sealed to that key,
-    /// keeps the code on this phone alone, and tells the hub, which then deletes the box. Nothing shows.
+    /// when this phone has a recovery key. It opens the box that the Mac sealed to that key, keeps the code on this
+    /// phone alone, and tells the hub, which then deletes the box. Nothing shows. True once the hub heard it in this
+    /// launch, or holds no box for a phone that keeps its copy: a phone that kept the code and whose word the hub did
+    /// not hear looks again at each launch, so the box never stays on the hub (`takeRecoveryCopy`).
     @ObservationIgnored var recoveryTaken = false
     /// One look for the box a minute at most: reads come every few seconds while the app is open.
     @ObservationIgnored var recoveryLooked: TimeInterval = 0

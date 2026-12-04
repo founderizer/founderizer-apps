@@ -151,7 +151,7 @@ struct NeedRunTests {
         try """
             #!/bin/sh
             [ "$1" = "-T" ] || exit 9
-            case "$*" in *"BatchMode=yes"*"-p 2222 owner-example@100.64.0.20"*) ;; *) exit 8 ;; esac
+            case "$*" in *"BatchMode=yes"*"-p 2222 -- owner-example@100.64.0.20"*) ;; *) exit 8 ;; esac
             exec /bin/sh
             """.write(to: reaches, atomically: true, encoding: .utf8)
         let refuses = folder.appendingPathComponent("ssh-refuses")

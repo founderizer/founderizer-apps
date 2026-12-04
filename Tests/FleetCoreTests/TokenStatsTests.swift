@@ -263,4 +263,65 @@ struct TokenStatsTests {
         #expect(breakdown.byTask[42]?.tokens == 125 && breakdown.standing.tokens == 50)
         #expect(abs((breakdown.total.cost ?? 0) - 0.75) < 0.0001)
     }
+
+    /// **Fleet-wide per-task series (`GET /ui/costs?by=day,agent,task,model`)**: keeps `byTask + standing == total`
+    /// scoped to the focused active agent (excluding deleted agents of the same name) while populating `allTasks`
+    /// across all agents so delegated worker subtasks inside a lead's multi-task job show their real cost.
+    @Test func fleetTaskSeriesPopulatesDelegatedSubtasksWhileReconcilingFocusedAgent() throws {
+        let json = """
+        {"db": "g1", "by": ["day", "agent", "task", "model"], "zone": "UTC",
+         "rows": [{"day": "2026-12-02", "agent": "lead", "task": 1, "model": "claude-opus-5-5",
+                   "input": 200, "cache_read": 0, "cache_write": 0, "output": 50, "calls": 2, "cost": 2.00},
+                  {"day": "2026-12-02", "agent": "lead", "task": null, "model": "claude-opus-5-5",
+                   "input": 40, "cache_read": 0, "cache_write": 0, "output": 10, "calls": 1, "cost": 0.50},
+                  {"day": "2026-12-02", "agent": "lead", "deleted": 1700000000.0, "task": 99, "model": "claude-opus-5-5",
+                   "input": 900, "cache_read": 0, "cache_write": 0, "output": 0, "calls": 1, "cost": 9.00},
+                  {"day": "2026-12-02", "agent": "worker", "task": 2, "model": "claude-sonnet-5-5",
+                   "input": 300, "cache_read": 100, "cache_write": 0, "output": 50, "calls": 4, "cost": 1.25}]}
+        """
+        let series = try #require(JSONDecoder().decode(TaskTokenSeries.self, from: Data(json.utf8)).checkedFleet(database: "g1"))
+        #expect(series.rows.count == 4)
+        let breakdown = TaskCostBreakdown(series: series, days: ["2026-12-02"], agent: "lead")
+        // Lead's own totals exclude deleted agent rows and worker rows so the modal reconciles with Settings › Stats.
+        #expect(breakdown.byTask[1]?.tokens == 250 && breakdown.byTask[2] == nil && breakdown.byTask[99] == nil)
+        #expect(breakdown.standing.tokens == 50)
+        #expect(abs((breakdown.total.cost ?? 0) - 2.50) < 0.0001)
+        // Fleet-wide allTasks holds worker subtask #2 so expanded job details show its real cost.
+        #expect(breakdown.allTasks[2]?.tokens == 450 && breakdown.allTasks[2]?.calls == 4)
+        #expect(abs((breakdown.allTasks[2]?.cost ?? 0) - 1.25) < 0.0001)
+
+        // Multi-task job: root task #1 owned by lead, child task #2 delegated to worker.
+        let stateJson = """
+        {"schema_version": 1, "db": "g1", "time": 1796200000.0,
+         "agents": [{"name": "lead", "role": "lead", "runtime": "claude", "can": []},
+                    {"name": "worker", "role": "worker", "runtime": "claude", "can": []}],
+         "tasks": [{"id": 1, "title": "Root task", "details": "", "done_when": "Done", "needs": "none", "goal": "",
+                    "owner": "lead", "requester": "owner", "state": "completed", "accepted": 1,
+                    "created": 1796190000.0, "started": 1796190000.0, "last_activity": 1796195000.0, "delivered": 1796195000.0,
+                    "attempt": 1, "restarts": 0, "nudge_level": 0, "stop_sent": 0},
+                   {"id": 2, "title": "Delegated subtask", "details": "", "done_when": "Done", "needs": "none", "goal": "",
+                    "owner": "worker", "requester": "lead", "parent": 1, "job": 1, "state": "completed", "accepted": 1,
+                    "created": 1796191000.0, "started": 1796191000.0, "last_activity": 1796194000.0, "delivered": 1796194000.0,
+                    "attempt": 1, "restarts": 0, "nudge_level": 0, "stop_sent": 0}],
+         "notes": [], "permissions": [], "needs": [], "messages": [], "reports": []}
+        """
+        let state = try HubState.decode(Data(stateJson.utf8))
+        let pageEntries = AgentTaskTable.entries(
+            agent: "lead", state: state, breakdown: breakdown, periodDays: 7, status: .all,
+            sort: .when, ascending: false, includeOrphanSpend: false, includeJobSubtaskSpend: true, now: 1_796_200_000
+        )
+        #expect(pageEntries.count == 1)
+        #expect(abs((pageEntries[0].totals.cost ?? 0) - 3.25) < 0.0001) // whole job = lead #1 ($2.00) + worker #2 ($1.25)
+        let sub2 = try #require(pageEntries[0].subtasks.first { $0.id == 2 })
+        #expect(sub2.owner == "worker" && sub2.totals.tokens == 450 && abs((sub2.totals.cost ?? 0) - 1.25) < 0.0001)
+
+        let modalEntries = AgentTaskTable.entries(
+            agent: "lead", state: state, breakdown: breakdown, periodDays: 7, status: .all,
+            sort: .cost, ascending: false, includeOrphanSpend: true, includeJobSubtaskSpend: false, now: 1_796_200_000
+        )
+        #expect(modalEntries.count == 1)
+        #expect(abs((modalEntries[0].totals.cost ?? 0) - 2.00) < 0.0001) // lead's own spend reconciles with Settings › Stats
+        let modalSub2 = try #require(modalEntries[0].subtasks.first { $0.id == 2 })
+        #expect(modalSub2.totals.tokens == 450 && abs((modalSub2.totals.cost ?? 0) - 1.25) < 0.0001) // subtask still shows real cost!
+    }
 }

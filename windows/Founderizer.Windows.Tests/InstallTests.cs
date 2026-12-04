@@ -114,13 +114,37 @@ public sealed class InstallTests
         Assert.IsNull(InstallFolder.Holding(Path.Combine(folder.Root, "updates", "2")));
     }
 
+    /// <summary>**The pointers' steps** (InstallFolder.Pointers, which the one writer under the pointers' gate writes): a
+    /// first good start makes its build current and the one before it previous, and takes "next" only when "next" names
+    /// that build. The bugs: a newer waiting build lost when an older one becomes current, a second good start of the
+    /// current build that makes it its own previous, or a failure of another build that clears the waiting one.</summary>
+    [TestMethod]
+    public void APromotionKeepsANewerWaitingBuildAndItsPrevious()
+    {
+        var waiting = new InstallFolder.Pointers(Current: 1, Previous: null, Next: 2);
+        Assert.AreEqual(new InstallFolder.Pointers(2, 1, null), waiting.Promoted(2));
+        Assert.AreEqual(new InstallFolder.Pointers(2, 1, null), waiting.Promoted(2).Promoted(2), "a second good start");
+        Assert.AreEqual(new InstallFolder.Pointers(2, 1, 3), (waiting with { Next = 3 }).Promoted(2), "a newer build waits");
+        Assert.AreEqual(new InstallFolder.Pointers(1, null, null), waiting.Failed(2));
+        Assert.AreEqual(waiting, waiting.Failed(5), "another build failed");
+
+        var folder = new InstallFolder(Path.Combine(scratch, "Founderizer"));
+        folder.SetCurrent(1);
+        folder.SetNext(3);
+        folder.SetCurrent(2);
+        Assert.AreEqual(new InstallFolder.Pointers(2, 1, 3), folder.Read(), "the files hold the step");
+        Assert.AreEqual(0, Directory.EnumerateFiles(folder.Root, "*.new").Count());
+    }
+
     /// <summary>**A start while an update waits leaves the update waiting** (the launcher's Choose, LaunchPlan; the app runs
     /// as one copy for each store). The bugs that this catches: a start from Start while the app runs tries the waiting
     /// build, which meets the running copy's gate, hands the start over and ends before its first good start, so the
     /// launcher keeps it as failed and the updater never offers it again; and a hand-over counted as a failure, also in the
     /// update's own restart that met a copy started from Start. So: no waiting build is tried while an app of the install
     /// runs, one is tried while none runs (and not once it failed or its program is gone), a hand-over is no failure, and
-    /// every other end before the first good start still is (0, the proofs' way back 3, a crash's end).</summary>
+    /// every other end before the first good start still is (0, the proofs' way back 3, a crash's end). And a start that
+    /// passes a launcher waiting for the new build's first good start goes to that build, not to the older current one,
+    /// which would take the store's gate during a slow first start and leave the owner on the older build.</summary>
     [TestMethod]
     public void AStartWhileAnUpdateWaitsLeavesTheUpdateWaiting()
     {
@@ -132,9 +156,11 @@ public sealed class InstallTests
         File.WriteAllText(folder.AppOf(102), "");
         Assert.IsNull(LaunchPlan.TriesNext(folder, appRuns: true), "the app runs: build 102 waits for the update's restart");
         Assert.AreEqual(102L, LaunchPlan.TriesNext(folder, appRuns: false));
+        Assert.AreEqual(102L, LaunchPlan.PassesTo(folder), "a passed start goes to the build that the launcher waits for");
         folder.MarkFailed(102);
         folder.SetNext(102);
         Assert.IsNull(LaunchPlan.TriesNext(folder, appRuns: false), "a failed build is not tried again");
+        Assert.AreEqual(101L, LaunchPlan.PassesTo(folder), "a failed build gets no passed start either");
 
         Assert.IsFalse(LaunchPlan.Failed(goodStart: false, OneCopy.HandedOver), "a hand-over");
         foreach (var code in new[] { 0, 1, 3, CrashReports.FaultExit })

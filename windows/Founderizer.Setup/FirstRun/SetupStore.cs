@@ -66,14 +66,24 @@ public sealed class SetupSettings
 /// fleet's servers, then Connect Tailscale only for a PC on no tailnet and Your Tailscale key only for a box that holds no
 /// fleet key, then the VPS, its token and "Your fleet", whose one press makes every server; the hub's install claims the
 /// new hub from this PC (<see cref="OwnerStore.ConnectOwnerAsync"/>), the manager's own server joins it, and the window
-/// goes to the manager's setup.</summary>
-public sealed class SetupStore
+/// goes to the manager's setup.
+///
+/// **Its three runs** (Other VPS's check, the hub's install, the manager's join) each own their
+/// <see cref="CancellationTokenSource"/> from their start to their own end, which disposes it (<see cref="WorkSlot"/>). A
+/// reset of Other VPS, Start again and <see cref="Dispose"/> let go of a run at once, and from then on nothing of that run
+/// reaches <see cref="State"/> or the install records. Start again also starts a new epoch, which a hand-over that was on
+/// its way does not cross.</summary>
+public sealed class SetupStore : IDisposable
 {
     private readonly SetupSettings settings;
     private readonly object gate = new();
     private SetupState state;
     private readonly CloudStep hubCloud, managersCloud;
-    private CancellationTokenSource? vpsWork, installWork, joinWork;
+    private readonly WorkSlot vpsWork, installWork, joinWork;
+    /// <summary>Start again's count: a hand-over of an earlier one writes nothing.</summary>
+    private int epoch;
+    private bool disposed;
+    private readonly EventHandler<StoreChange> ownerChanged;
     /// <summary>The server of the newest install of the hub, for its Try again.</summary>
     private InstallTarget? installed;
     private char[]? sudoPassword;
@@ -82,9 +92,54 @@ public sealed class SetupStore
     /// <summary>Called after each change of <see cref="State"/>, outside the store's lock and on no thread in particular.</summary>
     public event EventHandler<SetupState>? Changed;
 
+    /// <summary>**One run of one kind at a time**, under the store's gate: the run's token source is its own from
+    /// <see cref="Begin"/> to <see cref="End"/>, which disposes it; <see cref="Cancel"/> lets go of it at once, and the
+    /// run's own end then disposes it. A run writes only while it <see cref="Owns"/> its slot.</summary>
+    private sealed class WorkSlot(object gate)
+    {
+        private CancellationTokenSource? current;
+
+        public bool Busy { get { lock (gate) return current is not null; } }
+
+        /// <summary>A new run, or null while one runs.</summary>
+        public CancellationTokenSource? Begin()
+        {
+            lock (gate)
+            {
+                if (current is not null) return null;
+                return current = new CancellationTokenSource();
+            }
+        }
+
+        /// <summary>The run is still the slot's own: neither ended nor let go.</summary>
+        public bool Owns(CancellationTokenSource run)
+        {
+            lock (gate) return current == run;
+        }
+
+        /// <summary>The run's own end, once, in its finally.</summary>
+        public void End(CancellationTokenSource run)
+        {
+            lock (gate) if (current == run) current = null;
+            run.Dispose();
+        }
+
+        /// <summary>The run that runs is let go, and cancelled.</summary>
+        public void Cancel()
+        {
+            CancellationTokenSource? run;
+            lock (gate) { run = current; current = null; }
+            try { run?.Cancel(); }
+            catch (ObjectDisposedException) { }     // it ended between the gate and here
+        }
+    }
+
     public SetupStore(SetupSettings settings)
     {
         this.settings = settings;
+        vpsWork = new WorkSlot(gate);
+        installWork = new WorkSlot(gate);
+        joinWork = new WorkSlot(gate);
         var deps = new CloudDeps(settings.Cloud, settings.Tailscale, settings.Status, AppPublicLine, settings.Records.Builds,
                                  settings.Now, settings.Pause, Network.PolicyPlace.FromKept(settings.Choices.Get("tailscalePolicyPlace")));
         hubCloud = new CloudStep(deps);
@@ -107,16 +162,47 @@ public sealed class SetupStore
             OpensManagersChoice();
             ManagersRefused();
         };
-        settings.Owner.Changed += (_, _) => OwnerChanged();
+        ownerChanged = (_, _) => OwnerChanged();
+        settings.Owner.Changed += ownerChanged;
         managersCloud.Changed += () =>
         {
-            Set(s => s with { ManagersCloud = managersCloud.Now });
+            // A fleet key that Tailscale ended under the manager's own server is the same ended key: the key's page comes
+            // again before the next server, as after the hub's.
+            var now = managersCloud.Now;
+            Set(s => s with { ManagersCloud = now, FleetKeyEnded = s.FleetKeyEnded || now.KeyEnded });
             ManagersTokenTaken();
             ManagersRefused();
         };
     }
 
     public SetupState State { get { lock (gate) return state; } }
+
+    /// <summary>**The first run is let go** (the window that showed it closed): it hears the owner's store no more, its runs
+    /// and its providers' builds end, and the sudo password and the owner's key that it held are cleared.</summary>
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            disposed = true;
+        }
+        settings.Owner.Changed -= ownerChanged;
+        CancelWork();
+        hubCloud.Cancel();
+        managersCloud.Cancel();
+        ClearSudo();
+        ClearKey();
+    }
+
+    /// <summary>Each run of the store is let go and cancelled (Start again, <see cref="Dispose"/>).</summary>
+    private void CancelWork()
+    {
+        vpsWork.Cancel();
+        installWork.Cancel();
+        joinWork.Cancel();
+    }
+
+    private int Epoch { get { lock (gate) return epoch; } }
 
     /// <summary>The cards of the page of the manager's AI provider, in their order.</summary>
     public static readonly IReadOnlyList<string> AiChoices = ["codex", "claude"];
@@ -125,9 +211,14 @@ public sealed class SetupStore
     /// pass offers "Open Founderizer" only then, as the Mac's <c>afterInstall</c> does), then the hand-over's ask.</summary>
     internal void OwnerChanged()
     {
-        var answers = FleetNow() is not null;
+        var fleet = FleetNow();
+        var answers = fleet is not null;
         if (State.HubAnswers != answers) Set(s => s with { HubAnswers = answers });
         else HandOverIfDue();
+        // The answer on "Help improve Founderizer" that no hub took yet goes to a hub that offers the switch, at each
+        // reading of it: the claim's own try comes before the hub's first reading, or its call did not reach the hub.
+        if (fleet?.Offers("error_reports") == true && settings.Choices.Get(SetupChoiceNames.ReportsWaiting) is not null)
+            _ = DeliverReportsAsync();
     }
 
     private void Set(Func<SetupState, SetupState> change)
@@ -137,6 +228,23 @@ public sealed class SetupStore
         Changed?.Invoke(this, now);
         HandOverIfDue();
     }
+
+    /// <summary>A change that a run makes: none once the run is not its slot's own any more. False when it was dropped.</summary>
+    private bool SetIf(WorkSlot slot, CancellationTokenSource run, Func<SetupState, SetupState> change)
+    {
+        SetupState now;
+        lock (gate)
+        {
+            if (!slot.Owns(run)) return false;
+            state = change(state);
+            now = state;
+        }
+        Changed?.Invoke(this, now);
+        HandOverIfDue();
+        return true;
+    }
+
+    private bool SetVps(CancellationTokenSource run, Func<SetupState, SetupState> change) => SetIf(vpsWork, run, change);
 
     private OwnerReads.ICalls Calls() => settings.Calls ?? OwnerReads.Of(settings.Owner);
 
@@ -447,10 +555,13 @@ public sealed class SetupStore
             settings.Records.Builds.Update(record.Id, r => r with { Hub = hub });
     }
 
-    /// <summary>**The press "Make &lt;name&gt;'s server"** after a refusal: the manager's own server, for this run's hub.</summary>
+    /// <summary>**The press "Make &lt;name&gt;'s server"** after a refusal: the manager's own server, for this run's hub.
+    /// Only while its offer is there and no read of it runs (the press is drawn only then): a press while the offer loads
+    /// makes nothing, and the refusal's words stay, so that the first run still waits for the manager's server.</summary>
     public void MakeManagersServerAgain()
     {
-        if (State.ManagersHub is not { } future || managersCloud.Now.Stage != CloudStep.Stage.Choosing) return;
+        if (State.ManagersHub is not { } future || managersCloud.Now is not { Stage: CloudStep.Stage.Choosing, Offer: not null } || managersCloud.Busy)
+            return;
         Set(s => s with { ManagersRefusal = null });
         MakeManagersServer(future);
     }
@@ -505,9 +616,7 @@ public sealed class SetupStore
 
     private void ResetVps()
     {
-        CancellationTokenSource? old;
-        lock (gate) { old = vpsWork; vpsWork = null; }
-        old?.Cancel();
+        vpsWork.Cancel();
         ClearSudo();
         ClearKey();
         Set(s => s with { Vps = VpsView.Start });
@@ -529,10 +638,24 @@ public sealed class SetupStore
         byte[]? key;
         char[]? passphrase;
         lock (gate) { key = ownerKey; passphrase = ownerPassphrase; ownerKey = null; ownerPassphrase = null; }
+        var heldKey = key is not null || passphrase is not null;
         if (key is not null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(key);
         if (passphrase is not null) Array.Clear(passphrase);
-        if (State.Vps is { KeyName: not null } or { KeyAsksPassphrase: true })
-            Set(s => s with { Vps = s.Vps with { KeyName = null, KeyAsksPassphrase = false } });
+        if (State.Vps is { KeyName: not null } or { KeyAsksPassphrase: true } || heldKey && State.Vps.AsksSudo)
+            Set(s => s with { Vps = WithoutKey(s.Vps, heldKey) });
+    }
+
+    /// <summary>**Other VPS with the owner's key gone**: the key's row empty, and the page of a <c>sudo</c> password that the
+    /// key led to (<see cref="VpsView.AsksSudo"/> while the model held the key), which has no way on without that key, back to the page that the key
+    /// was chosen on: the stop of a server that takes keys only, or the password's page of an SSH password. With the app's
+    /// own key on the server, a sudo password's page never holds an owner's key (each check clears it first).</summary>
+    internal static VpsView WithoutKey(VpsView vps, bool heldKey)
+    {
+        vps = vps with { KeyName = null, KeyAsksPassphrase = false };
+        if (!heldKey || !vps.AsksSudo) return vps;
+        return vps.KeysOnly
+            ? vps with { Phase = VpsPhase.Stopped, Need = null, Why = ServerCheck.KeysOnly(vps.Host) }
+            : vps with { Phase = VpsPhase.Password, Need = ServerCheck.PasswordNeed.Ssh, Why = null };
     }
 
     /// <summary>**"SSH key · Choose key"** on the stop of a server that takes keys only (the owner's "Choose key, as Mac";
@@ -546,11 +669,12 @@ public sealed class SetupStore
     /// nothing is done.</summary>
     public async Task ChooseKey(byte[] file, string name)
     {
-        if (State.Vps is not { TakesKey: true, Target: { } target } || file.Length > OwnerKeyFile.MaxLength || BeginVps() is not { } cancel)
+        if (State.Vps is not { TakesKey: true, Target: { } target } || file.Length > OwnerKeyFile.MaxLength || vpsWork.Begin() is not { } run)
         {
             System.Security.Cryptography.CryptographicOperations.ZeroMemory(file);
             return;
         }
+        var cancel = run.Token;
         try
         {
             ClearKey();
@@ -558,16 +682,26 @@ public sealed class SetupStore
             if (check is OwnerKeyCheck.NotAKey)
             {
                 System.Security.Cryptography.CryptographicOperations.ZeroMemory(file);
-                Set(s => s with { Vps = s.Vps with { KeyName = null, KeyAsksPassphrase = false, KeyWarning = SetupScreens.NotAKey } });
+                SetVps(run, s => s with { Vps = s.Vps with { KeyName = null, KeyAsksPassphrase = false, KeyWarning = SetupScreens.NotAKey } });
                 return;
             }
-            lock (gate) ownerKey = file;
-            Set(s => s with { Vps = s.Vps with { KeyName = name, KeyAsksPassphrase = check is not OwnerKeyCheck.Usable, KeyWarning = null } });
-            if (check is OwnerKeyCheck.Usable) await AddWithKeyAsync(target, null, cancel).ConfigureAwait(false);
+            lock (gate)
+            {
+                // A reset while the file was checked let go of this run: the key is not taken then.
+                if (!vpsWork.Owns(run)) throw new OperationCanceledException(cancel);
+                ownerKey = file;
+            }
+            SetVps(run, s => s with { Vps = s.Vps with { KeyName = name, KeyAsksPassphrase = check is not OwnerKeyCheck.Usable, KeyWarning = null } });
+            if (check is OwnerKeyCheck.Usable) await AddWithKeyAsync(run, target, null).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { ClearKey(); }
-        catch (Exception) { System.Security.Cryptography.CryptographicOperations.ZeroMemory(file); Failed(target); }
-        finally { EndVps(cancel); }
+        catch (OperationCanceledException)
+        {
+            // A run that a reset let go has its key cleared by that reset already; a later run's key is not this one's.
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(file);
+            if (vpsWork.Owns(run)) ClearKey();
+        }
+        catch (Exception) { System.Security.Cryptography.CryptographicOperations.ZeroMemory(file); Failed(run, target); }
+        finally { vpsWork.End(run); }
     }
 
     /// <summary>**The passphrase of the chosen key** (W14, "One field, only then"): a passphrase that does not open the key
@@ -577,29 +711,40 @@ public sealed class SetupStore
     {
         byte[]? key;
         lock (gate) key = ownerKey;
-        if (key is null || State.Vps is not { KeyAsksPassphrase: true, TakesKey: true, Target: { } target } || passphrase.Length == 0 || BeginVps() is not { } cancel)
+        if (key is null || State.Vps is not { KeyAsksPassphrase: true, TakesKey: true, Target: { } target } || passphrase.Length == 0 || vpsWork.Begin() is not { } run)
         {
             Array.Clear(passphrase);
             return;
         }
+        var cancel = run.Token;
+        var taken = false;
         try
         {
             var check = await Task.Run(() => OwnerKeyFile.Check(key, passphrase), cancel).ConfigureAwait(false);
             if (check is not OwnerKeyCheck.Usable)
             {
-                Array.Clear(passphrase);
                 var notAKey = check is OwnerKeyCheck.NotAKey;
                 if (notAKey) ClearKey();
-                Set(s => s with { Vps = s.Vps with { KeyWarning = notAKey ? SetupScreens.NotAKey : SetupScreens.WrongPassphrase } });
+                SetVps(run, s => s with { Vps = s.Vps with { KeyWarning = notAKey ? SetupScreens.NotAKey : SetupScreens.WrongPassphrase } });
                 return;
             }
-            lock (gate) ownerPassphrase = passphrase;
-            Set(s => s with { Vps = s.Vps with { KeyWarning = null } });
-            await AddWithKeyAsync(target, null, cancel).ConfigureAwait(false);
+            lock (gate)
+            {
+                // The passphrase goes with the very key that it opened, and only while this run is the step's own.
+                if (!vpsWork.Owns(run) || !ReferenceEquals(ownerKey, key)) throw new OperationCanceledException(cancel);
+                ownerPassphrase = passphrase;
+                taken = true;
+            }
+            SetVps(run, s => s with { Vps = s.Vps with { KeyWarning = null } });
+            await AddWithKeyAsync(run, target, null).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { ClearKey(); }
-        catch (Exception) { Array.Clear(passphrase); Failed(target); }
-        finally { EndVps(cancel); }
+        catch (OperationCanceledException) { if (vpsWork.Owns(run)) ClearKey(); }
+        catch (Exception) { Failed(run, target); }
+        finally
+        {
+            if (!taken) Array.Clear(passphrase);     // a passphrase that the model took goes with the key (ClearKey)
+            vpsWork.End(run);
+        }
     }
 
     /// <summary>The chosen key goes, with its passphrase and its name.</summary>
@@ -613,8 +758,9 @@ public sealed class SetupStore
     /// call gets copies of the key and its passphrase, which it clears; the model clears its own when the call ends well
     /// or the server refuses the key. A user that is not root and whose sudo asks for its password gets that password asked
     /// once, and the same call goes again with it on its input's first line; the key stays for that one call.</summary>
-    private async Task AddWithKeyAsync(InstallTarget target, char[]? sudo, CancellationToken cancel)
+    private async Task AddWithKeyAsync(CancellationTokenSource run, InstallTarget target, char[]? sudo)
     {
+        var cancel = run.Token;
         byte[] file;
         char[]? passphrase;
         lock (gate)
@@ -623,7 +769,7 @@ public sealed class SetupStore
             file = (byte[])ownerKey.Clone();
             passphrase = ownerPassphrase is null ? null : (char[])ownerPassphrase.Clone();
         }
-        Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Checking, KeyWarning = null } });
+        SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Checking, KeyWarning = null } });
         PasswordOnce.Outcome outcome;
         try
         {
@@ -638,14 +784,15 @@ public sealed class SetupStore
         switch (outcome)
         {
             case PasswordOnce.Outcome.Refused refused when sudo is null && target.User != "root" && refused.Says == ServerCheck.NotRoot(target.User):
-                // The sudo of that user asks for its password: asked once, as the Mac's PasswordNeed.sudo.
-                Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Password, Need = ServerCheck.PasswordNeed.Sudo, Why = null } });
+                // The sudo of that user asks for its password: asked once, as the Mac's PasswordNeed.sudo. The key stays for
+                // that one call (VpsView.AsksSudo with the key held).
+                SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Password, Need = ServerCheck.PasswordNeed.Sudo, Why = null } });
                 return;
             case PasswordOnce.Outcome.Refused refused:
                 // The page that the key was chosen on shows again, its row empty, with the sentence under it: the stop of a
                 // server that takes keys only, or the password's page of an SSH password.
                 ClearKey();
-                Set(s => s with
+                SetVps(run, s => s with
                 {
                     Vps = s.Vps.KeysOnly
                         ? s.Vps with { Phase = VpsPhase.Stopped, KeyWarning = refused.Says }
@@ -654,9 +801,15 @@ public sealed class SetupStore
                 return;
             case PasswordOnce.Outcome.Ready ready:
                 ClearKey();
-                if (ready.KeepsPassword && sudo is not null) lock (gate) { sudoPassword = sudo; }
-                Set(s => s with { Vps = s.Vps with { HoldsSudo = HoldsSudo(), KeysOnly = false } });
-                await ReadVpsAsync(target, cancel).ConfigureAwait(false);
+                if (ready.KeepsPassword && sudo is not null)
+                    lock (gate)
+                    {
+                        // Kept for the install only while this run is the step's own: a reset since let go of it.
+                        if (vpsWork.Owns(run)) { sudoPassword = sudo; sudo = null; }
+                    }
+                if (sudo is not null && ready.KeepsPassword) Array.Clear(sudo);
+                SetVps(run, s => s with { Vps = s.Vps with { HoldsSudo = HoldsSudo(), KeysOnly = false } });
+                await ReadVpsAsync(run, target).ConfigureAwait(false);
                 return;
         }
     }
@@ -668,20 +821,6 @@ public sealed class SetupStore
         if (old is not null) Array.Clear(old);
     }
 
-    private CancellationToken? BeginVps()
-    {
-        lock (gate)
-        {
-            if (vpsWork is not null) return null;
-            vpsWork = new CancellationTokenSource();
-            return vpsWork.Token;
-        }
-    }
-
-    private void EndVps(CancellationToken token)
-    {
-        lock (gate) if (vpsWork is not null && vpsWork.Token == token) { vpsWork.Dispose(); vpsWork = null; }
-    }
 
     /// <summary>**Any VPS, by its address**: one check with the app's own key, a busy server read again every 15 seconds,
     /// then Install, the password once, or one orange line of why not. The PC takes an address or
@@ -689,22 +828,22 @@ public sealed class SetupStore
     public async Task CheckVpsAsync(string address)
     {
         var typed = address.Trim();
-        if (typed.Length == 0 || BeginVps() is not { } cancel) return;
+        if (typed.Length == 0 || vpsWork.Begin() is not { } run) return;
         try
         {
             var target = Target(typed);
             ClearKey();
-            Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Checking, Address = typed, Target = target, Why = null, KeysOnly = false, KeyWarning = null } });
+            SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Checking, Address = typed, Target = target, Why = null, KeysOnly = false, KeyWarning = null } });
             if (target.Problem is { } problem)
             {
-                Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = problem } });
+                SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = problem } });
                 return;
             }
-            await ReadVpsAsync(target, cancel).ConfigureAwait(false);
+            await ReadVpsAsync(run, target).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { Failed(State.Vps.Target); }
-        finally { EndVps(cancel); }
+        catch (Exception) { Failed(run, State.Vps.Target); }
+        finally { vpsWork.End(run); }
     }
 
     /// <summary>"root@203.0.113.10:2222" as the server, its user and its port; a user that is not root becomes root with
@@ -715,7 +854,18 @@ public sealed class SetupStore
         var rest = typed;
         if (rest.LastIndexOf('@') is var at and > 0) { user = rest[..at]; rest = rest[(at + 1)..]; }
         var port = 22;
-        if (!rest.StartsWith('[') && rest.Count(c => c == ':') == 1 && int.TryParse(rest[(rest.IndexOf(':') + 1)..], out var given))
+        if (rest.StartsWith('['))
+        {
+            // An IPv6 address in its brackets, with its port after them: "[2001:db8::1]:2222", or "[2001:db8::1]" alone.
+            var close = rest.IndexOf(']');
+            if (close == rest.Length - 1) rest = rest[1..close];
+            else if (close > 0 && rest[close + 1] == ':' && int.TryParse(rest[(close + 2)..], out var bracketed))
+            {
+                port = bracketed;
+                rest = rest[1..close];
+            }
+        }
+        else if (rest.Count(c => c == ':') == 1 && int.TryParse(rest[(rest.IndexOf(':') + 1)..], out var given))
         {
             port = given;
             rest = rest[..rest.IndexOf(':')];
@@ -725,8 +875,9 @@ public sealed class SetupStore
     }
 
     /// <summary>One check, and a busy server read again every fifteen seconds until it says something else.</summary>
-    private async Task ReadVpsAsync(InstallTarget target, CancellationToken cancel)
+    private async Task ReadVpsAsync(CancellationTokenSource run, InstallTarget target)
     {
+        var cancel = run.Token;
         // Each check logs in with the app's own key: a PC that has made no server at a provider has none yet, and
         // SshRemote takes no call with a key that is not there (the title stood at "Checking" for ever). Every way to a
         // check passes here: the address, Try again, the password once and the owner's key.
@@ -739,20 +890,20 @@ public sealed class SetupStore
             {
                 case ServerCheck.Verdict.Ready ready:
                     ClearKey();
-                    Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Ready, Summary = ready.Summary, Changes = ready.Changes, Why = null } });
+                    SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Ready, Summary = ready.Summary, Changes = ready.Changes, Why = null } });
                     return;
                 case ServerCheck.Verdict.NeedsPassword needs:
-                    Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Password, Need = needs.Need, Why = null, KeysOnly = false } });
+                    SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Password, Need = needs.Need, Why = null, KeysOnly = false } });
                     return;
                 case ServerCheck.Verdict.KeysOnly keys:
                     // The server named its ways, and no password way: the key's stop at once, with no password try.
-                    Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = keys.Says, KeysOnly = true } });
+                    SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = keys.Says, KeysOnly = true } });
                     return;
                 case ServerCheck.Verdict.Stop stop:
-                    Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = stop.Says, KeysOnly = false } });
+                    SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = stop.Says, KeysOnly = false } });
                     return;
                 case ServerCheck.Verdict.Wait wait:
-                    Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Waiting, Why = wait.Says, KeysOnly = false } });
+                    SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Waiting, Why = wait.Says, KeysOnly = false } });
                     await settings.Pause(TimeSpan.FromSeconds(15), cancel).ConfigureAwait(false);
                     break;
             }
@@ -768,39 +919,47 @@ public sealed class SetupStore
     public async Task GivePasswordAsync(char[] password)
     {
         var s = State;
-        if (s.Vps is not { Phase: VpsPhase.Password, Need: { } need, Target: { } target } || password.Length == 0 || BeginVps() is not { } cancel)
+        if (s.Vps is not { Phase: VpsPhase.Password, Need: { } need, Target: { } target } || password.Length == 0 || vpsWork.Begin() is not { } run)
         {
             Array.Clear(password);
             return;
         }
+        var cancel = run.Token;
         try
         {
-            if (need == ServerCheck.PasswordNeed.Sudo && HoldsOwnerKey)
+            // The page of a sudo password that the owner's key led to (the key is held only then): the key's call goes again
+            // with it. Every other sudo password goes with the app's own key.
+            if (s.Vps.AsksSudo && HoldsOwnerKey)
             {
                 var given = password;
                 password = [];
-                await AddWithKeyAsync(target, given, cancel).ConfigureAwait(false);
+                await AddWithKeyAsync(run, target, given).ConfigureAwait(false);
                 return;
             }
             if (need == ServerCheck.PasswordNeed.Ssh) ClearKey();
-            Set(x => x with { Vps = x.Vps with { Phase = VpsPhase.Checking, KeyWarning = null } });
+            SetVps(run, x => x with { Vps = x.Vps with { Phase = VpsPhase.Checking, KeyWarning = null } });
             var outcome = await PasswordOnce.RunAsync(settings.Remote, target, need, password, AppPublicLine(), cancel).ConfigureAwait(false);
             if (outcome is PasswordOnce.Outcome.Refused refused)
             {
-                Set(x => x with { Vps = x.Vps with { Phase = VpsPhase.Stopped, Why = refused.Says, KeysOnly = refused.Says == ServerCheck.KeysOnly(target.Host) } });
+                SetVps(run, x => x with { Vps = x.Vps with { Phase = VpsPhase.Stopped, Why = refused.Says, KeysOnly = refused.Says == ServerCheck.KeysOnly(target.Host) } });
                 return;
             }
             if (outcome is PasswordOnce.Outcome.Ready { KeepsPassword: true })
-                lock (gate) { sudoPassword = password; password = []; }
-            Set(x => x with { Vps = x.Vps with { HoldsSudo = HoldsSudo() } });
-            await ReadVpsAsync(target, cancel).ConfigureAwait(false);
+                lock (gate)
+                {
+                    // Kept for the install only while this run is the step's own; the local array is then no copy of ours.
+                    if (vpsWork.Owns(run)) { sudoPassword = password; password = []; }
+                }
+            SetVps(run, x => x with { Vps = x.Vps with { HoldsSudo = HoldsSudo() } });
+            await ReadVpsAsync(run, target).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { Failed(target); }
+        catch (Exception) { Failed(run, target); }
         finally
         {
-            if (password.Length > 0 && !ReferenceEquals(password, sudoPassword)) Array.Clear(password);
-            EndVps(cancel);
+            // A password that the model kept was swapped for an empty array under the gate: what is left here is ours to clear.
+            if (password.Length > 0) Array.Clear(password);
+            vpsWork.End(run);
         }
     }
 
@@ -808,25 +967,26 @@ public sealed class SetupStore
     public async Task VpsAgainAsync()
     {
         if (State.Vps.Target is not { } target) { ResetVps(); return; }
-        if (BeginVps() is not { } cancel) return;
+        if (vpsWork.Begin() is not { } run) return;
         try
         {
-            Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Checking, Why = null } });
-            await ReadVpsAsync(target, cancel).ConfigureAwait(false);
+            SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Checking, Why = null } });
+            await ReadVpsAsync(run, target).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
-        catch (Exception) { Failed(target); }
-        finally { EndVps(cancel); }
+        catch (Exception) { Failed(run, target); }
+        finally { vpsWork.End(run); }
     }
 
     /// <summary>**A way of Other VPS that threw** (a box that does not open, a call that the remote refuses): the stop of
     /// a server not reached, in the Mac's words (its <c>ServerCheck.run</c> turns each error into that stop), and the
     /// owner's key and its passphrase go. The title never stands at "Checking" with no end.</summary>
-    private void Failed(InstallTarget? target)
+    private void Failed(CancellationTokenSource run, InstallTarget? target)
     {
+        if (!vpsWork.Owns(run)) return;     // a reset let go of this run: its page is another one now
         ClearKey();
         var host = target?.Host ?? State.Vps.Host;
-        Set(s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = ServerCheck.Unreached(host), KeysOnly = false, KeyWarning = null } });
+        SetVps(run, s => s with { Vps = s.Vps with { Phase = VpsPhase.Stopped, Why = ServerCheck.Unreached(host), KeysOnly = false, KeyWarning = null } });
     }
 
     /// <summary>Install of Other VPS, after a check that passed.</summary>
@@ -880,8 +1040,8 @@ public sealed class SetupStore
         CancellationTokenSource source;
         lock (gate)
         {
-            if (installWork is not null) { if (sudo is not null) Array.Clear(sudo); return; }
-            installWork = source = new CancellationTokenSource();
+            if (installWork.Begin() is not { } run) { if (sudo is not null) Array.Clear(sudo); return; }
+            source = run;
             installed = target;
         }
         Set(s => s with
@@ -891,14 +1051,17 @@ public sealed class SetupStore
             ManagerInstall = s.ManagerInstall.Running ? s.ManagerInstall : InstallView.None,
         });
         Go(SetupPage.Installing);
-        _ = Task.Run(() => RunHubInstallAsync(target, sudo, source.Token));
+        _ = Task.Run(() => RunHubInstallAsync(target, sudo, source));
     }
 
-    private async Task RunHubInstallAsync(InstallTarget target, char[]? sudo, CancellationToken cancel)
+    private async Task RunHubInstallAsync(InstallTarget target, char[]? sudo, CancellationTokenSource run)
     {
+        var cancel = run.Token;
         var s = State;
         var log = new InstallLog(InstallKind.Hub, null, target.Host, settings.Records.Installs.Launch, settings.Now());
-        void Keep() => settings.Records.Installs.Write(log.Record);
+        // A run that Start again let go keeps no record: that hub's records are gone, and stay gone.
+        void Keep() { if (installWork.Owns(run)) settings.Records.Installs.Write(log.Record); }
+        bool Set(Func<SetupState, SetupState> change) => SetIf(installWork, run, change);
         Keep();
         var tries = 0;
         var usedSudo = sudo is not null;
@@ -928,7 +1091,7 @@ public sealed class SetupStore
                         failed.Note(progress);
                         if (log.Note(progress.Step, Recorded(progress.State), settings.Now())) Keep();
                         Set(x => x with { Install = x.Install.Reported(progress, settings.Now()) });
-                        if (progress is { Step: "claim", State: ProgressState.Done } && installer.ClaimedHub is { } hub) Claimed(hub, log, Keep);
+                        if (progress is { Step: "claim", State: ProgressState.Done } && installer.ClaimedHub is { } hub) Claimed(run, hub, log, Keep);
                     }, cancel).ConfigureAwait(false);
                     if (log.Done(settings.Now())) Keep();
                     KeepConnection(installer.Reached, Founderizer.Setup.RootJobs.KeptConnections.HubMark, installer.ClaimedHub);
@@ -967,7 +1130,7 @@ public sealed class SetupStore
         finally
         {
             if (sudo is not null) Array.Clear(sudo);
-            lock (gate) { installWork?.Dispose(); installWork = null; }
+            installWork.End(run);
         }
     }
 
@@ -980,11 +1143,11 @@ public sealed class SetupStore
 
     /// <summary>**The claim step ended well**: this PC is the owner's computer of the new hub, its record has the hub's
     /// address, and the manager's own server joins as soon as the hub answers.</summary>
-    private void Claimed(Uri hub, InstallLog log, Action keep)
+    private void Claimed(CancellationTokenSource run, Uri hub, InstallLog log, Action keep)
     {
         var address = hub.ToString();
         if (log.Place(hub: address)) keep();
-        Set(s => s with { Install = s.Install with { ClaimedHub = address } });
+        if (!SetIf(installWork, run, s => s with { Install = s.Install with { ClaimedHub = address } })) return;
         _ = Task.Run(async () =>
         {
             try { await (settings.ConnectOwner?.Invoke(hub) ?? settings.Owner.ConnectOwnerAsync(hub)).ConfigureAwait(false); }
@@ -994,21 +1157,44 @@ public sealed class SetupStore
         });
     }
 
+    /// <summary>A delivery of the answer on "Help improve Founderizer" runs now (1), so that the tries of the claim, of
+    /// each reading and of the hand-over never send it twice at once.</summary>
+    private int reportsDelivering;
+    /// <summary>After a call that did not bring the answer to the hub, the next try waits a minute (the Mac's
+    /// <c>FirstRunReportsSender.notBefore</c>): a hub that refuses it is not asked again at each reading.</summary>
+    private DateTimeOffset reportsNotBefore = DateTimeOffset.MinValue;
+
     /// <summary>**The first run's answer on "Help improve Founderizer" goes to the new hub** (the Mac's
-    /// <c>FirstRunReports.deliver</c>): once a hub offers <c>error_reports</c>, and only its receipt ends the wait.</summary>
+    /// <c>FirstRunReports.deliver</c>): once a hub offers <c>error_reports</c>, and only its receipt ends the wait. It is
+    /// tried at the claim, at each reading of the owner's store while it waits, and at the hand-over; one try at a time.</summary>
     internal async Task<bool> DeliverReportsAsync()
     {
-        if (Answer(settings.Choices.Get(SetupChoiceNames.ReportsWaiting)) is not { } send || FleetNow()?.Offers("error_reports") != true)
-            return false;
+        if (Answer(settings.Choices.Get(SetupChoiceNames.ReportsWaiting)) is null || FleetNow()?.Offers("error_reports") != true) return false;
+        if (Interlocked.CompareExchange(ref reportsDelivering, 1, 0) != 0) return false;
         try
         {
-            var answer = await Calls().PostAsync("ui/error-reports", new ErrorReportsAsk(send), SetupJson.Default.ErrorReportsAsk,
-                                                 SetupJson.Default.ErrorReportsReceipt, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
-            if (answer.Value is null) return false;
+            // Read again inside the one try: a try that ended a moment ago may have delivered it.
+            if (Answer(settings.Choices.Get(SetupChoiceNames.ReportsWaiting)) is not { } send || settings.Now() < reportsNotBefore) return false;
+            try
+            {
+                var answer = await Calls().PostAsync("ui/error-reports", new ErrorReportsAsk(send), SetupJson.Default.ErrorReportsAsk,
+                                                     SetupJson.Default.ErrorReportsReceipt, Guid.NewGuid(), CancellationToken.None).ConfigureAwait(false);
+                if (answer.Value is null)
+                {
+                    reportsNotBefore = settings.Now() + TimeSpan.FromSeconds(60);
+                    return false;
+                }
+            }
+            catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException)
+            {
+                reportsNotBefore = settings.Now() + TimeSpan.FromSeconds(60);
+                return false;
+            }
+            reportsNotBefore = DateTimeOffset.MinValue;
+            if (Answer(settings.Choices.Get(SetupChoiceNames.ReportsWaiting)) == send) settings.Choices.Set(SetupChoiceNames.ReportsWaiting, null);
+            return true;
         }
-        catch (HubException) { return false; }
-        if (Answer(settings.Choices.Get(SetupChoiceNames.ReportsWaiting)) == send) settings.Choices.Set(SetupChoiceNames.ReportsWaiting, null);
-        return true;
+        finally { Interlocked.Exchange(ref reportsDelivering, 0); }
     }
 
     /// <summary>**The manager's join starts once the hub has claimed itself** (the Mac's <c>startManagersJoin</c>): when
@@ -1019,17 +1205,13 @@ public sealed class SetupStore
     {
         var s = State;
         if (!s.MakesManagersServer || s.Install.ClaimedHub is null || s.ManagersServer?.Address is null) return;
-        CancellationTokenSource source;
-        lock (gate)
-        {
-            if (joinWork is not null || s.ManagerInstall.Running || s.ManagerInstall.Checklist is not null) return;
-            joinWork = source = new CancellationTokenSource();
-        }
-        _ = Task.Run(() => RunJoinAsync(source.Token));
+        if (s.ManagerInstall.Running || s.ManagerInstall.Checklist is not null || joinWork.Begin() is not { } source) return;
+        _ = Task.Run(() => RunJoinAsync(source));
     }
 
-    private async Task RunJoinAsync(CancellationToken cancel)
+    private async Task RunJoinAsync(CancellationTokenSource run)
     {
+        var cancel = run.Token;
         try
         {
             for (var read = 0; read < settings.JoinReads; read++)
@@ -1038,14 +1220,14 @@ public sealed class SetupStore
                 var s = State;
                 if (s.Install.Failure is not null || s.ManagerInstall.Failure is not null || s.HandedOver || s.Page != SetupPage.Installing) return;
                 if (s.ManagersServer is not { Address: { } address } server || FleetNow() is null) continue;
-                await JoinAsync(new InstallTarget(address), server.Name, s.Install.ClaimedHub!, cancel).ConfigureAwait(false);
+                await JoinAsync(run, new InstallTarget(address), server.Name, s.Install.ClaimedHub!).ConfigureAwait(false);
                 return;
             }
         }
         catch (OperationCanceledException) { }
         finally
         {
-            lock (gate) { joinWork?.Dispose(); joinWork = null; }
+            joinWork.End(run);
             HandOverIfDue();
         }
     }
@@ -1055,10 +1237,12 @@ public sealed class SetupStore
 
     /// <summary>One join of a server to the hub that this PC owns: the hub's one-time line, a key of the fleet's for this
     /// one server, and the plan of the Mac's join.</summary>
-    private async Task JoinAsync(InstallTarget target, string name, string hub, CancellationToken cancel)
+    private async Task JoinAsync(CancellationTokenSource run, InstallTarget target, string name, string hub)
     {
+        var cancel = run.Token;
         var log = new InstallLog(InstallKind.Join, hub, target.Host, settings.Records.Installs.Launch, settings.Now());
-        void Keep() => settings.Records.Installs.Write(log.Record);
+        void Keep() { if (joinWork.Owns(run)) settings.Records.Installs.Write(log.Record); }
+        bool Set(Func<SetupState, SetupState> change) => SetIf(joinWork, run, change);
         Set(s => s with { ManagerInstall = new InstallView(true, [], [], settings.Now(), null, null, null, false, name, hub) });
         Keep();
         try
@@ -1067,7 +1251,11 @@ public sealed class SetupStore
             if (join is not { Line: { } line, Code: { } code }) throw InstallError.CannotStart(NoJoinLine);
             string? authKey = null;
             try { if (settings.Tailscale.IsHeld) authKey = await settings.Tailscale.AuthKeyAsync(target.Host, TailscaleApi.KeyLifeSeconds, cancel).ConfigureAwait(false); }
-            catch (FleetKeyException) when (NetworkSignIn.Tags(line).Count > 0) { }
+            catch (FleetKeyException refused) when (NetworkSignIn.Tags(line).Count > 0)
+            {
+                // The join goes on with Tailscale's own link; a key that Tailscale ended is asked for again before a server.
+                if (refused.Failure == FleetKeyFailure.FleetKeyEnded) Set(s => s with { FleetKeyEnded = true });
+            }
             var plan = InstallPlan.Join(target, line, code, authKey);
             log.Hide(plan.Redactions);
             Set(s => s with { ManagerInstall = s.ManagerInstall with { Planned = plan.Steps.Select(p => p.Id).ToList() } });
@@ -1085,9 +1273,21 @@ public sealed class SetupStore
         catch (OperationCanceledException) { throw; }
         catch (Exception error)
         {
-            var stopped = InstallRetry.StoppedBy(error, false, true);
-            if (log.Stop(stopped.Stop, InstallRecord.WordsOf(error, target.Host), stopped.Cause, false, settings.Now())) Keep();
-            Set(s => s with { ManagerInstall = s.ManagerInstall with { Running = false, Failure = error is InstallError e ? e.Plain(target.Host) : error.Message } });
+            // **A key of the fleet's that Tailscale refused stops the join for the network's key** (as the hub's install
+            // does): the record says so, and an ended key comes again before the next server. The server stays this run's
+            // (its mark keeps it), and the manager's setup joins it, with the key's page first.
+            var keyRefused = error as FleetKeyException;
+            var stopped = InstallRetry.StoppedBy(error, keyRefused is not null, true);
+            if (log.Stop(stopped.Stop, InstallRecord.WordsOf(error, target.Host), stopped.Cause, stopped.NeedsNetworkKey, settings.Now())) Keep();
+            Set(s => s with
+            {
+                ManagerInstall = s.ManagerInstall with
+                {
+                    Running = false, Failure = error is InstallError e ? e.Plain(target.Host) : error.Message,
+                    NeedsNetworkKey = stopped.NeedsNetworkKey, NetworkFailure = keyRefused?.Message,
+                },
+                FleetKeyEnded = s.FleetKeyEnded || keyRefused is { Failure: FleetKeyFailure.FleetKeyEnded },
+            });
         }
     }
 
@@ -1123,7 +1323,7 @@ public sealed class SetupStore
     private int handing;
 
     /// <summary>A join of the manager's own server runs now, or waits for the new hub to answer.</summary>
-    private bool JoinWorks { get { lock (gate) return joinWork is not null; } }
+    private bool JoinWorks => joinWork.Busy;
 
     /// <summary>**On to the manager's setup by itself, decided at each change that can make it true** (the Mac's
     /// <c>.onChange(of: checked &amp;&amp; passed &amp;&amp; store.state != nil &amp;&amp; !managerInstall.running &amp;&amp; !managersHolds)</c>
@@ -1139,9 +1339,10 @@ public sealed class SetupStore
         if (s.HandedOver || s.Page != SetupPage.Installing || s.Install.Running || s.Install.Checklist is null || !(s.Install.Passed || s.OpenAsked)) return;
         if (s.ManagerInstall.Running || JoinWorks || ManagersHolds || FleetNow() is null) return;
         if (Interlocked.Exchange(ref handing, 1) == 1) return;
+        var at = Epoch;
         _ = Task.Run(async () =>
         {
-            try { await FinishAsync().ConfigureAwait(false); }
+            try { await FinishAsync(at).ConfigureAwait(false); }
             finally { Interlocked.Exchange(ref handing, 0); }
         });
     }
@@ -1189,7 +1390,11 @@ public sealed class SetupStore
     /// <summary>**Into the app, at the manager's setup** (the Mac's <c>finish</c>): the manager's AI provider that the owner
     /// chose in this first run is not asked again. A manager with no server gets it with its server; a manager that the
     /// installer put on the hub's own server with that program gets its sign-in now.</summary>
-    internal async Task FinishAsync()
+    internal Task FinishAsync() => FinishAsync(Epoch);
+
+    /// <summary>The hand-over of epoch <paramref name="at"/>: one that Start again overtook writes no mark, asks for no
+    /// sign-in and hands nothing over.</summary>
+    private async Task FinishAsync(int at)
     {
         var fleet = FleetNow();
         var manager = fleet?.Agents.FirstOrDefault(a => a.Role == "manager");
@@ -1207,6 +1412,7 @@ public sealed class SetupStore
             : null;
         var decision = FirstRunHandover.Of(s.ChosenAi, placed, manager?.Runtime, s.Began && s.OneServer, writes: true, asked: signsIn);
         var asked = false;
+        if (Epoch != at) return;
         if (decision is FirstRunHandover.SignIn signIn)
         {
             signsIn = true;
@@ -1233,6 +1439,9 @@ public sealed class SetupStore
         var hubAddress = s.Install.ClaimedHub is { } claimed && Uri.TryCreate(claimed, UriKind.Absolute, out var address) ? address : null;
         lock (markGate)
         {
+            // Start again holds markGate while it takes the mark away and moves the epoch: a hand-over of the run before
+            // it keeps no mark of the hub that went.
+            if (Epoch != at) return;
             marksEnded = true;
             if (fleet is not null && hubAddress is not null)
                 new ManagerSetupMark(hubAddress, fleet.Db, name, placed != true ? provider : null, markJoined, markMade).Keep(settings.Choices);
@@ -1242,8 +1451,17 @@ public sealed class SetupStore
         // page goes once, under the hood, as a new spelling of the same name (AgentSpellingNotes, AgentSpellingSender).
         if (fleet is not null && hubAddress is not null && manager is not null && Install.ManagerName.AgentName(s.ManagerName) == name)
             AgentSpellingNotes.Note(settings.Choices, hubAddress, fleet.Db, name, s.ManagerName);
-        lock (gate) handover = new Handover(name, provider, joined, asked, made);
-        Set(x => x with { HandedOver = true, HandedTo = name });
+        SetupState now;
+        lock (gate)
+        {
+            if (epoch != at) return;
+            handover = new Handover(name, provider, joined, asked, made);
+            state = state with { HandedOver = true, HandedTo = name };
+            now = state;
+        }
+        Changed?.Invoke(this, now);
+        // The answer on "Help improve Founderizer" that still waits goes to the hub that the window goes on with.
+        _ = DeliverReportsAsync();
     }
 
     // ---------------------------------------------------------------- Back, and a try again
@@ -1257,6 +1475,9 @@ public sealed class SetupStore
             var s = State;
             if (s.Page == SetupPage.Token && s.CloudBuilds) return true;
             if (s.Page != SetupPage.Installing) return false;
+            // The manager's token page on the build page has its own Back, to the choice (the Mac's `runs`; Back's case of
+            // it), which leaves the hub's install as it runs.
+            if (s.ManagersToken is not null && ShowsBuild) return false;
             return s.Install.Running || s.ManagerInstall.Running || ManagersHolds && ShowsBuild;
         }
     }
@@ -1318,7 +1539,6 @@ public sealed class SetupStore
                 ResetVps();
                 Go(SetupPage.Cloud);
                 break;
-            case SetupPage.Done: Go(SetupPage.Cloud); break;
             case SetupPage.Cloud when s.Named: Go(SetupPage.Servers); break;
             case SetupPage.Cloud: Go(SetupPage.Welcome); break;
         }
@@ -1397,6 +1617,15 @@ public sealed class SetupStore
 
         public async Task ClearAppAsync(bool hubServerDeleted, CancellationToken cancel)
         {
+            // **First, the run lets go of all it runs** (the Mac's FirstRunWork.drop): Other VPS's check, the hub's install
+            // and the manager's join are cancelled, and none of them writes the state or a record of this hub again; a
+            // hand-over on its way belongs to the epoch that ends here, under markGate, so it keeps no mark of this hub.
+            lock (store.markGate)
+            {
+                store.marksEnded = true;
+                lock (store.gate) store.epoch++;
+            }
+            store.CancelWork();
             S.HostKeys.ForgetAll();
             S.Records.Builds.Remove(r => r.Hub == hub);
             S.Records.Installs.Remove(r => r.Hub == hub);
@@ -1418,7 +1647,10 @@ public sealed class SetupStore
                         catch (Exception) { }
                     }
                 }, CancellationToken.None).ConfigureAwait(true);
+            // The answer on "Help improve Founderizer" goes with the run, its check mark too: the next first run asks again,
+            // and its page shows no card chosen.
             S.Choices.Set(SetupChoiceNames.ReportsWaiting, null);
+            S.Choices.Set(SetupChoiceNames.Reports, null);
             // The manager's first setup of the hub that goes, which no window shows again; and no change of this run
             // keeps it again until the run starts as a first one.
             lock (store.markGate)
@@ -1432,6 +1664,8 @@ public sealed class SetupStore
             // The run is over: the next first run of this app's run starts as a first one (the Mac's FirstRunWork.drop),
             // with no hand-over, no sign-in asked, no install to try again, no build or choice of a provider, no key.
             lock (store.gate) { store.handover = null; store.signsIn = false; store.installed = null; }
+            // The notes of this app's run about the managers of the fleet that went (a name he went on from, a rename).
+            Agents.ManagerSetup.ForgetRunNotes();
             store.hubCloud.Cancel();
             store.managersCloud.Cancel();
             store.ClearSudo();

@@ -189,6 +189,13 @@ public struct GuideState: Codable, Equatable, Sendable {
         public var carriedOut = false
         /// For a team card: what came of each thing that an agent uses, by `GuideTeam.Use.key`.
         public var settled: [String: String] = [:]
+
+        /// **What came of one thing of an agent of this card**, by its key (`GuideTeam.Use.key`): a key of the app's
+        /// table by the table's name, so the card's name and the step's name find the same result. A state kept
+        /// before that held it under the name as it was given (`keyAsGiven`) still gives it.
+        public func result(of use: GuideTeam.Use, role: String) -> String? {
+            settled[use.key(role: role)] ?? settled[use.keyAsGiven(role: role)]
+        }
     }
 
     public struct Page: Codable, Equatable, Sendable {
@@ -323,8 +330,20 @@ public struct GuideState: Codable, Equatable, Sendable {
     /// **The owner pressed a card's button.** The press is kept here, and the store writes it to the file before the
     /// caller does any work on it. It gives the event that tells the model, which also waits in `waiting`. nil when
     /// the card cannot be pressed: it is not the newest one that shows.
+    ///
+    /// **The press of a newer team or servers card takes the place of a card of its kind that was pressed and not
+    /// carried out**: the app carries out the newest pressed card of a kind (`pressed`), so the older one would hold
+    /// `finish` back for ever. Until the newer card is pressed, the older one stays the card that the app carries out.
+    /// A card that was carried out stays pressed, because what it made is in the fleet. A repair's card is for its own
+    /// server, so it takes the place of no other.
     public mutating func press(_ id: String, servers roles: [GuideServerChoice]? = nil, at: Date = Date()) -> GuideAppEvent? {
         guard let index = cards.firstIndex(where: { $0.id == id }), cards[index].state == .shown else { return nil }
+        if cards[index].kind != .repair {
+            for older in cards.indices where cards[older].kind == cards[index].kind && cards[older].state == .pressed
+                && !cards[older].carriedOut {
+                cards[older].state = .replaced
+            }
+        }
         cards[index].state = .pressed
         cards[index].pressedAt = at
         let event: GuideAppEvent

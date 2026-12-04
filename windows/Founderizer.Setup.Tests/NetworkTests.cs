@@ -198,5 +198,39 @@ public sealed class NetworkTests
         var woke = await CloudJoin.WaitAsync("worker-3", made, _ => Task.FromResult<string?>(Network((slept.Now - made).TotalSeconds > 3600)),
                                              null, () => slept.Now, (_, c) => slept.Pass(TimeSpan.FromSeconds(3601), c));
         Assert.AreEqual(new CloudJoin.End.Online("100.64.0.31"), woke);
+        // A device at an address of the build's own reading was there before the server was made: it is never the new
+        // server, also with its name (the Mac's `except`), and the wait goes on to the key's end.
+        var old = new Clock(made);
+        Assert.AreEqual(new CloudJoin.End.Ended(),
+                        await CloudJoin.WaitAsync("worker-3", made, _ => Task.FromResult<string?>(Network(true)), null, () => old.Now, old.Pass,
+                                                  default, new HashSet<string> { "100.64.0.31" }));
+    }
+
+    /// <summary>**A new server gets the first worker name that no device has, by its name in Tailscale or by its own host
+    /// name, and only from a reading of a network that runs** (the Mac's
+    /// <c>FleetOnTailscaleTests.aNewServerGetsTheFirstWorkerNameThatNoDeviceHas</c>). The bugs: a server that Tailscale calls
+    /// "worker-1-1" (its own name "worker-1") left "worker-1" free, so a new worker-1 was one more of that name; and an
+    /// answer with no reading (none, stopped, signed out, offline) counted as a network with no device, so "worker-1" was
+    /// free while the hub's worker-1 was there.</summary>
+    [TestMethod]
+    public void A_new_server_gets_a_worker_name_that_no_device_has_and_only_from_a_reading()
+    {
+        const string running = """
+            Warning: this client is older than the server
+            {"BackendState": "Running", "Self": {"DNSName": "owner-pc.tail1234.ts.net.", "Online": true},
+             "Peer": {"a": {"DNSName": "worker-1-1.tail1234.ts.net.", "HostName": "worker-1", "TailscaleIPs": ["100.64.0.31"], "Online": true},
+                      "b": {"DNSName": "worker-3.tail1234.ts.net.", "HostName": "worker-3", "TailscaleIPs": ["100.64.0.32"], "Online": false}}}
+            """;
+        var json = running[running.IndexOf('{')..];
+        Assert.AreEqual("worker-2", Founderizer.Setup.FirstRun.ServerNamesOfPc.Free(json, []), "worker-1 is a device's own name");
+        Assert.AreEqual("worker-4", Founderizer.Setup.FirstRun.ServerNamesOfPc.Free(json, ["Worker-2"]), "and a build's name in use");
+        var (name, before) = Founderizer.Setup.FirstRun.ServerNamesOfPc.FreeLive(running, [])
+                             ?? throw new AssertFailedException("no name from a reading with a warning line before it");
+        Assert.AreEqual("worker-2", name);
+        CollectionAssert.AreEquivalent(new[] { "100.64.0.31", "100.64.0.32" }, before.ToList(), "each device of the reading, online or not");
+        foreach (var none in new string?[] { null, "", "not json", "{}", """{"BackendState": "NeedsLogin"}""",
+                                     """{"BackendState": "Stopped", "Self": {"Online": true}, "Peer": {}}""",
+                                     """{"BackendState": "Running", "Self": {"Online": false}, "Peer": {}}""" })
+            Assert.IsNull(Founderizer.Setup.FirstRun.ServerNamesOfPc.FreeLive(none, []), none ?? "no answer");
     }
 }

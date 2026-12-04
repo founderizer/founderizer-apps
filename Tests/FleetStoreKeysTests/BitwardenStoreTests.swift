@@ -115,6 +115,21 @@ struct BitwardenStoreTests {
         fresh.on("GET", project, 401)
         #expect(await fresh.store().canWrite(project: Invented.project) == .failed(.tokenRefused))
         #expect(fresh.calls("GET", project).count == 1)
+
+        // Calls side by side: the actor takes the second at the first one's await. The bug: each signed in, and the
+        // later sign-in wiped the bearer of the call that was on its way. One sign-in serves them all.
+        let together = StoreWire()
+        together.signsIn()
+        together.on("GET", project, 200, writes)
+        together.on("GET", "/organizations/\(Invented.organization)/projects", 200,
+                    "{\"data\":[{\"id\":\"\(Invented.project)\",\"write\":true}]}")
+        let shared = together.store()
+        async let one = shared.canWrite(project: Invented.project)
+        async let two = shared.canWrite(project: Invented.project)
+        async let three = shared.writable()
+        #expect(await [one, two] == [.writes, .writes])
+        #expect(await three == .projects([Invented.project]))
+        #expect(together.calls("POST", "/connect/token").count == 1)
     }
 
     /// The bug: an update takes the mark or the project away, so the find path and the operator lose the item.

@@ -79,16 +79,16 @@ public sealed partial class OwnerStore
     /// (the chats, the task pages, their records and chats.json), since it can hold text that the hub masks now.</summary>
     private void ResetCursorPages()
     {
-        chatsCancel?.Cancel();
+        CancelChats();
         lock (stateGate)
         {
             indexedChats.Clear();
             chatsAgain.Clear();
             chatCursor.Clear();
+            chatsReadAt.Clear();
+            taskCursor.Clear();
             Interlocked.Increment(ref pageEpoch);
         }
-        chatsReadAt.Clear();
-        taskCursor.Clear();
         lock (timelines) timelines.Clear();
         Remove("chats.json");
         Update(x => x with
@@ -501,14 +501,14 @@ public sealed partial class OwnerStore
     /// <summary>The stream of a hub that offers ui_state_stream. Each frame waits in <see cref="streamFrames"/>, and a wake
     /// (<see cref="Woke"/>: at most one read in two seconds) applies all that wait. When it ends by itself (the hub dropped
     /// the feature, or the cursor of another generation), the next read starts the wait that fits (Follow).</summary>
-    private async Task WatchStateAsync((Uri Hub, string Database, int Id) watching, StateCursor from, CancellationToken cancel)
+    private async Task WatchStateAsync(WatchPhase.Watching watching, StateCursor from, CancellationToken cancel)
     {
         // A stream that ends with no frame (a 401 of a key that went, a 503 of a full hub, a close) is asked for again
         // after 2 seconds, then 4, up to 30, as the Mac's watchStream does; a frame starts the pauses again.
         int pause = 2;
         try
         {
-            while (!cancel.IsCancellationRequested && watched == watching)
+            while (!cancel.IsCancellationRequested && IsWatching(watching))
             {
                 try
                 {
@@ -516,7 +516,7 @@ public sealed partial class OwnerStore
                     {
                         lock (stateGate)
                         {
-                            if (cancel.IsCancellationRequested || watched != watching || stateDB is null) return;
+                            if (cancel.IsCancellationRequested || !IsWatching(watching) || stateDB is null) return;
                             if (streamFrames.Count >= FramesHeld) streamFrames.Clear();
                             streamFrames.Add((watching.Hub, packet));
                         }
@@ -527,7 +527,7 @@ public sealed partial class OwnerStore
                 catch (OperationCanceledException) when (cancel.IsCancellationRequested) { return; }
                 catch (Exception e) when (e is OperationCanceledException or HttpRequestException or IOException or
                                                InvalidDataException or HubException) { }
-                if (cancel.IsCancellationRequested || watched != watching) return;
+                if (cancel.IsCancellationRequested || !IsWatching(watching)) return;
                 try { await clock.Delay(TimeSpan.FromSeconds(pause), cancel); }
                 catch (OperationCanceledException) { return; }
                 pause = Math.Min(30, pause * 2);
@@ -542,7 +542,7 @@ public sealed partial class OwnerStore
         }
         finally
         {
-            if (watched == watching && !cancel.IsCancellationRequested) watched = null;
+            if (!cancel.IsCancellationRequested) EndWatch(watching);
         }
     }
 }

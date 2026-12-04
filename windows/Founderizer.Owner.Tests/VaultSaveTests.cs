@@ -638,6 +638,30 @@ public sealed partial class VaultSaveTests
         Assert.AreEqual("The second shop", hub.Body("POST ui/needs/7/secret").GetProperty("note").GetString(), "the note stays");
     }
 
+    /// <summary>**A read of the vault's key that ends after a save started has no say**: a save that the hub refused for
+    /// no vault (503) stays on NoVault. Bug: the read that Try again started before the save puts the form back on its
+    /// fields with the key that the hub just said it cannot use.</summary>
+    [TestMethod]
+    public async Task A_late_read_of_the_vaults_key_does_not_undo_a_save()
+    {
+        var (form, hub, _, _) = Make();
+        await form.StartAsync();
+        Type(form);
+        hub.Refuse["POST ui/secrets/add"] = _ => Busy;
+        var saving = Task.CompletedTask;
+        hub.Before = route =>
+        {
+            if (route != "GET ui/vault" || hub.Writes.Count > 0) return;
+            hub.Before = null;
+            saving = form.SaveAsync();          // the press comes while the read waits for the hub
+        };
+        await form.StartAsync();
+        await saving;
+        Assert.AreEqual(SecretFormPhase.NoVault, form.Phase);
+        Assert.IsNull(form.Central);
+        Assert.IsFalse(form.Busy);
+    }
+
     /// <summary>An owner key that gives no signature: a key store's fault.</summary>
     private sealed class BlankKey : IOwnerKey
     {

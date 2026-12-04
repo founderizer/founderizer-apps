@@ -20,6 +20,8 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="../../vectors/*.json" Link="vectors/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The parity record of the hub's features, whose lines WindowRulesTests holds to the features that the code names. -->
+    <None Include="../PARITY.md" Link="PARITY.md" CopyToOutputDirectory="PreserveNewest" />
     <!-- The apps' own ZIPs of one file (vectors/app-zips.json), which AppZipsTests holds Zipped equal to. -->
     <None Include="../../vectors/app-zips/*.zip" Link="vectors/app-zips/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- The credit of FleetCore, which CreditTests holds the library's credit equal to. -->

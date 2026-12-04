@@ -58,9 +58,20 @@ public struct GuideTeam: Codable, Equatable, Sendable {
         public var name: String
         public init(kind: Kind, name: String) { self.kind = kind; self.name = name }
 
-        /// The same thing of the same agent, whatever the case of its letters.
-        public func key(role: String) -> String { "\(role.lowercased())|\(kind.rawValue)|\(name.lowercased())" }
-        func isSame(_ other: Use) -> Bool { kind == other.kind && name.lowercased() == other.name.lowercased() }
+        /// The same thing of the same agent, whatever the case of its letters, and a key of the app's table by the
+        /// table's name (`sameName`).
+        public func key(role: String) -> String { "\(role.lowercased())|\(kind.rawValue)|\(sameName)" }
+        func isSame(_ other: Use) -> Bool { kind == other.kind && sameName == other.sameName }
+
+        /// **The name by which two things are the same**, in small letters. A key of a service of the app's table goes
+        /// by the table's own name (`GuideServices.find`), with no difference of spaces: the name that the owner typed
+        /// for the card ("LemonSqueezy") and the name that the step for its secret gives ("Lemon Squeezy") are one
+        /// thing for the step, for the write rule, for what came of it and for `finish`. Each other name is as given.
+        var sameName: String { ((kind == .key ? GuideServices.find(name)?.name : nil) ?? name).lowercased() }
+
+        /// The key of `key(role:)` before a key of the table went by the table's name: the name as it was given. A
+        /// state that was kept before can hold what came of a thing under it (`GuideState.Card.result`).
+        func keyAsGiven(role: String) -> String { "\(role.lowercased())|\(kind.rawValue)|\(name.lowercased())" }
     }
 
     public struct Agent: Codable, Equatable, Sendable {
@@ -550,7 +561,7 @@ public enum GuideRules {
         }
         if !restored, let card = state.pressed(.team), let team = card.team {
             for agent in team.agents {
-                for use in agent.uses where card.settled[use.key(role: agent.role)] == nil && asksInSetup(use) {
+                for use in agent.uses where card.result(of: use, role: agent.role) == nil && asksInSetup(use) {
                     return GuideRefusal("\(agent.role): the \(use.name) \(use.kind.rawValue) has no result yet. Ask for it, or show its page.")
                 }
             }

@@ -229,13 +229,14 @@ extension ReachFacts {
     /// seconds at most.
     public static let tailscaleLimit: Double = 5
 
-    /// **One read of this Mac's Tailscale**: one local process, off the main thread (`LocalShell` runs it on a queue
+    /// **One read of this Mac's Tailscale**: one local process, off the main thread (`LocalShell` runs it on a thread
     /// of its own). `run` and `now` stand in for a test.
     public static func readTailscale(limit: Double = tailscaleLimit,
                                      command: String? = MacNetwork.command(),
                                      now: @Sendable () -> Date = Date.init,
                                      run: @Sendable (String, [String], Double) async throws -> LocalShell.Answer = {
-                                         try await LocalShell.run($0, $1, timeout: $2)
+                                         try await LocalShell.run($0, $1, timeout: $2,
+                                                                  limit: LocalShell.largeOutputLimit)
                                      }) async -> TailscaleRead {
         guard let command else { return TailscaleRead(end: .noCommand) }
         let start = now()

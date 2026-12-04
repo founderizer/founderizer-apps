@@ -1176,9 +1176,10 @@ extension HubState {
 
 /// **The request a task began with, in the words of whoever asked** (the owner's yes of 17 November 2026 to the pictures
 /// of the Task page): his own request in his bubble at the right, as in his chats, also what he asked an agent for in
-/// that agent's chat, where the hub makes the manager or a lead its requester (`FleetTask.ownersWords`); an agent's at
-/// the left in the bubble's outline, under that agent's glyph and name, as the other side of a chat that he only reads
-/// stands (`ReadBubble`). Every request stood in his bubble, which in a chat is always his own words, the Fleet
+/// that agent's chat, where the hub makes the manager or a lead its requester (`FleetTask.chatRequest`), and in its
+/// outline what an AI session, a program or a connected app asked for there (`OwnerHand`) and words that he forwarded
+/// there from a chat app, which another person wrote; an agent's at the left in the bubble's outline, under that
+/// agent's glyph and name, as the other side of a chat that he only reads stands (`ReadBubble`). Every request stood in his bubble, which in a chat is always his own words, the Fleet
 /// Manager's brief to an agent too.
 struct TaskRequest: View {
     let task: FleetTask
@@ -1186,8 +1187,8 @@ struct TaskRequest: View {
     var body: some View {
         if task.requester == "owner" {
             OwnerBubble(text: task.details, hand: .his)
-        } else if let words = task.ownersWords {
-            OwnerBubble(text: words, hand: .his)
+        } else if let request = task.chatRequest {
+            OwnerBubble(text: request.words, hand: request.look)
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 AgentNamed(agent: task.requester) { Text(task.requester.agentLabel).lineLimit(1) }

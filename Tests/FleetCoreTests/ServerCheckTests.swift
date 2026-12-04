@@ -342,6 +342,18 @@ struct ServerCheckTests {
                     .plain(host: "h"))
     }
 
+    /// **A cut answer is no reading** (the reader of 3 December 2026): past the run's limit an answer keeps its first
+    /// and its last lines, so `user=` and `end=yes` stay while `listen=` lines of the middle are gone. Bug: such an
+    /// answer reads as the whole reading, and the verdict misses a port that is in use.
+    @Test func aCutAnswerIsNoReading() async {
+        let result = await ServerCheck.run(InstallTarget(host: "203.0.113.9"), job: .join, keys: Self.noKeys,
+                                           tries: ServerCheck.KeyTries(), ssh: "/usr/bin/ssh") { _, _, _, _ in
+            LocalShell.Answer(status: 0, output: Self.ready.joined(separator: "\n"), cut: true)
+        }
+        #expect(result.verdict == .stop(ServerCheck.noAnswer("203.0.113.9")))
+        #expect(result.reading == nil)
+    }
+
     /// **Where `ssh` did not reach the server, its own words say why** (the report of 13 November 2026: port 22 refused
     /// every connection of one Mac, also those of the person's own alias, and the line said only "could not reach").
     @Test func whereSshDidNotReachTheServerItsOwnWordsSayWhy() async {
@@ -452,7 +464,7 @@ struct ServerCheckTests {
             return LocalShell.Answer(status: 255, output: denied)
         }
         #expect(calls.all.map(\.arguments.first) == ["-o", "-G", "-o"])
-        #expect(calls.all[1].arguments == ["-G", "-p", "22", "root@203.0.113.9"])
+        #expect(calls.all[1].arguments == ["-G", "-p", "22", "--", "root@203.0.113.9"])
         #expect(calls.all.map { Self.key($0.arguments) } == [nil, nil, keys[2]])
         #expect(result.verdict == .stop(ServerCheck.keyRefused("203.0.113.9")))
         // With a key of its own, the first session offered that key only: the other files go, and no ssh -G.
@@ -584,7 +596,7 @@ struct ServerCheckTests {
         #expect(target == InstallTarget(host: "203.0.113.9", user: "deploy", port: 2222, becomeRoot: true,
                                         portGivenFor: "203.0.113.9"))
         #expect(calls.all.map(\.arguments.first) == ["-G", "-G"])
-        #expect(calls.all.first?.arguments == ["-G", "myvps"])
+        #expect(calls.all.first?.arguments == ["-G", "--", "myvps"])
         #expect(calls.all.last?.arguments.last?.hasPrefix("founderizer-") == true)
         // A name ssh would read as one of its own options never reaches it.
         let none = Calls()
@@ -594,6 +606,19 @@ struct ServerCheckTests {
         }
         #expect(none.all.isEmpty)
         #expect(typed.isValid == false)
+    }
+
+    /// **A user that `ssh` would read as one of its options reaches no `ssh`** (an address typed as
+    /// `-oProxyCommand=<command>@<host>`, where `ssh` runs that command on this Mac): the check stops with the words of
+    /// the target's problem, and nothing runs, not even `ssh -G`.
+    @Test func aUserThatIsAnOptionOfSSHStopsTheCheckBeforeAnySSH() async throws {
+        let typed = InstallTarget.named("-oProxyCommand=id@203.0.113.5", options: nil, localUser: "me", home: Self.home) { _ in false }
+        #expect(typed.user == "-oProxyCommand=id" && typed.host == "203.0.113.5")
+        let problem = try #require(typed.problem)
+        let calls = Calls()
+        let result = await check(255, "root@203.0.113.5: Permission denied (publickey).", target: typed, calls: calls)
+        #expect(result.verdict == .stop(problem) && result.reading == nil)
+        #expect(calls.all.isEmpty)
     }
 
     // MARK: the alias of an address

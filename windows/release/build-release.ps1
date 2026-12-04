@@ -1,7 +1,9 @@
 # Builds one release of Founderizer for Windows on the Windows computer (~/dev/founderizer-plans/
 # windows-app-release-design.md, sections 4 and 5; README.md in this folder): for each kind of PC, the zip of the
-# build and its setup file, with the version and the build number in the build's build.json, and every .exe and
-# .dll signed. Self-contained with JIT, not Native AOT (that needs Visual Studio's C++ build tools).
+# build and its setup file, with the version and the build number in the build's build.json and in the version resource
+# of each of our .exe and .dll files and of the setup (the product version "<version>+<build>", and the file version from
+# the numbers at the start of the version: 0.2.0-beta gives 0.2.0.0), and every .exe and .dll signed. Self-contained
+# with JIT, not Native AOT (that needs Visual Studio's C++ build tools).
 #
 #   build-release.ps1 -Source C:\fz\src\windows -Version 0.2.3 -Build 23 [-Arch arm64,x64] [-Out C:\fz\release]
 #                     [-Thumbprint <certificate>] [-Proofs] [-Reuse] [-Tester [-Manifests <folder>]]
@@ -14,10 +16,11 @@
 #              VM's test certificate (vm/setup/build-window.ps1 makes it). Azure Artifact Signing (plan decision D2)
 #              takes this step's place, with a timestamp.
 # -Proofs      the proofs' build (-p:FounderizerProofs=true, Founderizer.Windows/Proofs.cs); never a release.
-# -Reuse       takes the app and the launcher from the last publish in <Out>\stage-<arch> instead of publishing
-#              again: only build.json, the signatures, the zip and the setup are new. The proofs make builds N+1 and
-#              N+2 of the same code with it. A tester build takes it only with -Proofs: it would pack an older tester
-#              stage under a new number.
+# -Reuse       only with -Proofs, for every kind of build: takes the app and the launcher from the last publish in
+#              <Out>\stage-<arch> instead of publishing again: only build.json, the signatures, the zip and the setup
+#              are new. The proofs make builds N+1 and N+2 of the same code with it. A release takes no -Reuse: it
+#              would pack an older stage under a new number. The setup of a -Reuse build carries the new version in
+#              its version resource, and the files in its zip keep the version of the publish that made them.
 # -Tester      a tester build (windows-app-plan-v2.md, section 4, rule 20, and piece T1): -p:FounderizerTester=true in
 #              each of its three publishes, no signature on any file, "tester": true in build.json, its own stage
 #              folders (stage-tester-<arch>). Every other build says -p:FounderizerTester=false. Not with -Thumbprint.
@@ -79,16 +82,34 @@ Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 function Step([string]$name) { Write-Output ("== {0} {1}" -f (Get-Date -Format o), $name) }
 
-if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]{0,40}$') { throw "the version $Version is not a version name" }
+if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]{0,40}\z') { throw "the version $Version is not a version name" }
 if ($Build -lt 1 -or $Build -gt 2000000000) { throw "the build number $Build is not between 1 and 2000000000" }
+# The version that Windows shows for each of our programs and libraries (a file's Properties, a crash report, the
+# Details of Task Manager), so that it agrees with Settings and the log, which read build.json. The product version is
+# "<version>+<build>", as the version and the build number are given (any text). The file version is four numbers of 0
+# to 65535: the numbers at the start of the version, with 0 for each that is not there (0.2.0-beta gives 0.2.0.0). The
+# build number is not one of them, because it can be above 65535. A version that starts with no number, or with a
+# number above 65535, gives 0.0.0.0, and the build goes on. The three publishes take them ($stamp), and the build stops
+# when one of its own files, or a setup, says another (CheckVersion).
+$fileVersion = '0.0.0.0'
+if ($Version -match '^[0-9]+(\.[0-9]+){0,3}') {
+    $numbers = @($Matches[0].Split('.'))
+    if (-not @($numbers | Where-Object { $_.Length -gt 5 -or [int]$_ -gt 65535 }).Count) {
+        $fileVersion = (@($numbers | ForEach-Object { "$([int]$_)" }) + @('0', '0', '0'))[0..3] -join '.'
+    }
+}
+$productVersion = "$Version+$Build"
+# IncludeSourceRevisionInInformationalVersion=false: the SDK adds no "+<commit>" when the sources are a git checkout.
+$stamp = @("-p:FileVersion=$fileVersion", "-p:InformationalVersion=$productVersion", '-p:IncludeSourceRevisionInInformationalVersion=false')
+Write-Output "file version $fileVersion, product version $productVersion"
 # powershell -File gives a list as one word: "arm64,x64".
 $Arch = @($Arch | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($a in $Arch) { if ($a -notin 'arm64', 'x64') { throw "the kind of PC $a is not arm64 or x64" } }
 if (@($Arch | Select-Object -Unique).Count -ne $Arch.Count) { throw "a kind of PC is named twice: $($Arch -join ',')" }
 
 if ($Tester -and $Thumbprint) { throw 'a tester build signs nothing: -Tester and -Thumbprint do not go together' }
-if ($Tester -and $Reuse -and -not $Proofs) {
-    throw 'a tester build takes -Reuse only for the proofs (-Proofs): it would pack an older tester stage under a new number'
+if ($Reuse -and -not $Proofs) {
+    throw 'a build takes -Reuse only for the proofs (-Proofs): it would pack an older stage, with its older version, under a new number'
 }
 $pass2 = [bool]$Manifests
 if ($pass2 -and -not $Tester) { throw '-Manifests is pass 2 of a tester build: give -Tester too' }
@@ -257,6 +278,20 @@ function CheckBuild([string]$files, [string]$a) {
     [ordered]@{ tester = $saysTester; welcome = $saysWelcome; proofs = $saysProofs }
 }
 
+# The version that Windows reads in each of $files (their version resource): the file version, as its text and as its
+# four numbers, and the product version must be this build's ($fileVersion and $productVersion, at the top).
+function CheckVersion([string[]]$files, [string]$what) {
+    if (-not $files) { throw "$what has none of our .exe and .dll files" }
+    foreach ($file in $files) {
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+        $numbers = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
+        if ($info.FileVersion -cne $fileVersion -or $numbers -cne $fileVersion -or $info.ProductVersion -cne $productVersion) {
+            throw "$(Split-Path $file -Leaf) of $what says file version '$($info.FileVersion)' ($numbers) and product version '$($info.ProductVersion)', and this build's are '$fileVersion' and '$productVersion'"
+        }
+    }
+    Write-Host "$what`: $($files.Count) of our files, each with file version $fileVersion and product version $productVersion"
+}
+
 # The fields of a channel's file (pass 2), as the web host serves it and the tester signer signs them: one JSON object
 # with the nine fields and the signature (the signed text is those nine under its first line), for this version, build
 # and kind of PC, the zip's size and SHA-256, no hold, and a signature of the Ed25519 form. The signature itself is the
@@ -325,10 +360,11 @@ function MakeSetup([string]$a, [string]$stage, [string]$zip, [string]$manifest) 
     $carried = @("-p:BuildZip=$zip") + @(if ($manifest) { "-p:BuildManifest=$manifest" })
     # Its output to the screen: what this function gives is the setup's path alone.
     & $dotnet publish $launcher -c Release -r "win-$a" @carried "-p:IntermediateOutputPath=obj\$setupFolder\$a\" `
-        "-p:OutputPath=bin\$setupFolder\$a\" -o $setupStage -nologo -clp:NoSummary $restore $kind | Out-Host
+        "-p:OutputPath=bin\$setupFolder\$a\" -o $setupStage -nologo -clp:NoSummary $restore $kind @stamp | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "the setup's publish for $a failed: exit $LASTEXITCODE" }
     $setup = Join-Path $release "Founderizer-Setup-$Version-$a.exe"
     Copy-Item -Force -Path (Join-Path $setupStage 'Founderizer.exe') -Destination $setup
+    CheckVersion @($setup) "the setup for $a"
     $setup
 }
 
@@ -398,13 +434,14 @@ foreach ($a in $Arch) {
     } else {
         $published = Join-Path $stage 'app'
         $launched = Join-Path $stage 'launcher'
-        if (-not $Reuse -or -not (Test-Path (Join-Path $published 'Founderizer.App.exe'))) {
+        $fresh = -not $Reuse -or -not (Test-Path (Join-Path $published 'Founderizer.App.exe'))
+        if ($fresh) {
             Step "publish the app for $a"
             if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-            & $dotnet publish $app -c Release -r "win-$a" "-p:Platform=$platform" -o $published -nologo -clp:NoSummary $restore $kind @extra
+            & $dotnet publish $app -c Release -r "win-$a" "-p:Platform=$platform" -o $published -nologo -clp:NoSummary $restore $kind @extra @stamp
             if ($LASTEXITCODE -ne 0) { throw "the app's publish for $a failed: exit $LASTEXITCODE" }
             Step "publish the launcher for $a"
-            & $dotnet publish $launcher -c Release -r "win-$a" -o $launched -nologo -clp:NoSummary $restore $kind
+            & $dotnet publish $launcher -c Release -r "win-$a" -o $launched -nologo -clp:NoSummary $restore $kind @stamp
             if ($LASTEXITCODE -ne 0) { throw "the launcher's publish for $a failed: exit $LASTEXITCODE" }
         }
         $one = Join-Path $launched 'Founderizer.exe'
@@ -421,6 +458,14 @@ foreach ($a in $Arch) {
 
         Step "the kind of the build for $a, by its bytes"
         $kinds += CheckBuild $files $a
+        # Pass 2 takes this zip by its SHA-256: when this pass published its files, this check covers them for pass 2 too.
+        if ($fresh) {
+            Step "the version of the build's own files for $a"
+            CheckVersion @(Get-ChildItem -Path $files -Recurse -File |
+                Where-Object { $_.Name -like 'Founderizer*' -and $_.Extension -in '.exe', '.dll' } | ForEach-Object FullName) "the build for $a"
+        } else {
+            Write-Output "-Reuse: the files of the last publish for $a keep the file version and the product version of that publish"
+        }
 
         if ($Tester) {
             Step "no signature for the tester build for $a"

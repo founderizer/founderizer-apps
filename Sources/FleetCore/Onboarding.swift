@@ -25,15 +25,28 @@ public struct ServerConfiguration: Codable, Sendable {
               auth == "agent", let generation, matches(generation, "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"),
               let machine, matches(machine, AgentPlacement.machinePattern) else { throw SetupError.invalidConfiguration }
         let url = try HubClient.address(hub)
+        guard Self.repository(of: url) != nil else { throw SetupError.invalidConfiguration }
         if isolatedClient == true && !AppFolders.Build.development.permitsHub(url) { throw SetupError.invalidConfiguration }
     }
+
+    /// **The hub's repository**, at the hub's own host: `git://<host>/fleet-pilot.git`. The host is taken whole from the
+    /// hub's address, so an IPv6 hub keeps its brackets (`git://[fd7a:115c:a1e0::1]/fleet-pilot.git`); its plain
+    /// `host`, which has none, made no address, and the run crashed. nil for an address that gives no such URL.
+    static func repository(of hub: URL) -> URL? {
+        guard var parts = URLComponents(url: hub, resolvingAgainstBaseURL: false), parts.host?.isEmpty == false else { return nil }
+        parts.scheme = "git"; parts.port = nil; parts.path = "/fleet-pilot.git"
+        parts.user = nil; parts.password = nil; parts.query = nil; parts.fragment = nil
+        return parts.url
+    }
+
+    /// The command of the run, for a configuration that `validate` passed. One that it refuses makes no crash here:
+    /// its hub goes as it was given, with no repository.
     public var arguments: [String] {
-        let hubURL = try! HubClient.address(hub)
-        var gitURL = URLComponents()
+        let hubURL = try? HubClient.address(hub)
         // The agreed command names the hub's repository, as a hub made before the name founderizer serves it; no step
         // of a preparation reads it (onboard.py `prepare_main`).
-        gitURL.scheme = "git"; gitURL.host = hubURL.host; gitURL.path = "/fleet-pilot.git"
-        var values = ["run", "--json", "--auth", auth, "--hub", hubURL.absoluteString, "--repo", gitURL.url!.absoluteString]
+        let repository = hubURL.flatMap(Self.repository(of:))
+        var values = ["run", "--json", "--auth", auth, "--hub", hubURL?.absoluteString ?? hub, "--repo", repository?.absoluteString ?? ""]
         if let prepareRuntime, let generation, let machine {
             values += ["--prepare-runtime", prepareRuntime, "--runtime", runtime, "--generation", generation, "--machine", machine]
         }

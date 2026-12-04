@@ -31,6 +31,68 @@ namespace Founderizer.Windows;
 /// word and order is the library's.</summary>
 public sealed partial class MainWindow : Window
 {
+    /// <summary>**The window's life**, one closed value in place of the flags <c>searching</c>, <c>homeChosen</c> and
+    /// <c>closed</c>: the search of this PC's Tailscale before the first page, the first page not settled yet, settled,
+    /// and closed, after which nothing draws.</summary>
+    private enum Phase
+    {
+        /// <summary>**The window waits for the search of this PC's Tailscale before its first page** (plan 5.1): a window
+        /// that has the welcome page and no hub draws no page while the search looks, else a new owner would see Add this
+        /// PC for a moment before the welcome page.</summary>
+        Searching,
+
+        /// <summary>The first page is not settled: no page was asked for, no reading chose it, and he went to none.</summary>
+        Choosing,
+
+        /// <summary>The first page is settled: it was asked for, a reading chose it, or he went to a page.</summary>
+        Chosen,
+
+        /// <summary>The window closed (PC piece E1): it draws nothing more.</summary>
+        Closed,
+    }
+
+    /// <summary>**What the content area shows**, one closed value in place of <c>page</c>, <c>band</c>, <c>bar</c>,
+    /// <c>waitingPage</c> and <c>fills</c>, so that a page, its line and whether it fills the window always agree.</summary>
+    private abstract record Showing
+    {
+        private Showing() { }
+
+        /// <summary>The first run fills the window (set 8: no pane, no Back, Forward or Search).</summary>
+        public virtual bool Fills => false;
+
+        /// <summary>Nothing yet (before the first page): step 1's frame.</summary>
+        public sealed record Nothing : Showing;
+
+        /// <summary>The empty canvas while the search of this PC's Tailscale looks.</summary>
+        public sealed record Search : Showing
+        {
+            public override bool Fills => true;
+        }
+
+        /// <summary>The first run's frame, or its empty canvas where the PC can be no owner's computer.</summary>
+        public sealed record FirstRun(FirstRunHost? Host) : Showing
+        {
+            public override bool Fills => true;
+        }
+
+        /// <summary>The setup of the manager (filling the window at its first setup) or of another agent, with the window's
+        /// line over it.</summary>
+        public sealed record Setup(SetupView View, bool FillsWindow) : Showing
+        {
+            public override bool Fills => FillsWindow;
+        }
+
+        /// <summary>The first read runs: the pages of the fleet wait, and the content area is empty (the Mac's waitingPage).</summary>
+        public sealed record Waiting : Showing;
+
+        /// <summary>A page of the fleet (or none for a page of a later slice), its line and its request line.</summary>
+        public sealed record Fleet(IPageView? Page, LineBand Band, PendingBarView Bar) : Showing;
+    }
+
+    /// <summary>The setup's page with the window's line over it (the read of U3, fault 3): made with the page, so that the
+    /// page keeps its one place in the window's tree while it comes and goes.</summary>
+    private sealed record SetupView(ManagerSetupPage Page, Grid Frame, LineBand Band);
+
     private readonly IFleetSource source;
     private readonly PageServices services;
     private readonly History history;
@@ -38,21 +100,28 @@ public sealed partial class MainWindow : Window
     private readonly UISettings settings = new();
     private StoreState state;
     private PaneModel pane = new();
-    /// <summary>The first page is settled: it was asked for, a reading chose it, or he went to a page.</summary>
-    private bool homeChosen;
+    private Phase phase;
+    private Showing shown = new Showing.Nothing();
     /// <summary>Ages that move with the clock alone ("25 min ago") raise no change of the store: while the window is
     /// in front, the pane and the open page are drawn again every 30 seconds, and only what changed is drawn.</summary>
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? clock;
     /// <summary>The page that the content area shows now, or null for a page of a later slice.</summary>
-    private IPageView? page;
-    /// <summary>The line over the page that shows now (the page's own, or the window's over a page with no panel).</summary>
-    private LineBand? band;
+    private IPageView? page => (shown as Showing.Fleet)?.Page;
+    /// <summary>The line over the page that shows now (the page's own, the window's over a page with no panel, or the
+    /// window's over a setup).</summary>
+    private LineBand? band => shown switch
+    {
+        Showing.Fleet fleet => fleet.Band,
+        Showing.Setup setup => setup.View.Band,
+        _ => null,
+    };
     /// <summary>The request line of a write that waits (the page's own over its composer, or the window's at its foot).</summary>
-    private PendingBarView? bar;
+    private PendingBarView? bar => (shown as Showing.Fleet)?.Bar;
+    /// <summary>The first run fills the window (set 8: no pane, no Back, Forward or Search).</summary>
+    private bool fills => shown.Fills;
+    private bool closed => phase == Phase.Closed;
     /// <summary>The first read runs: the pane's line waits a second before it shows (the screens' timing).</summary>
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? readingTimer;
-    /// <summary>The content area shows the waiting page (nothing) while the first read runs.</summary>
-    private bool waitingPage;
     /// <summary>The search card over the whole window (Ctrl+K and the magnifier).</summary>
     private readonly SearchCard search;
     /// <summary>**The badge of his held answer at the foot of the pane** (the Mac's AnswerBadge in the sidebar; his F22-1
@@ -62,16 +131,19 @@ public sealed partial class MainWindow : Window
     private Microsoft.UI.Xaml.Media.Animation.Storyboard? paneBadgeMove;
     private readonly WindowsNotices notices;
     private TaskbarCount? taskbar;
-    /// <summary>The request that Needs you brings to hand when it opens from a task's orange line.</summary>
+    /// <summary>The request that Needs you brings to hand when it opens from a task's orange line: held only until the
+    /// Needs page that takes it is made, and dropped when the window goes to another page first.</summary>
     private long? needToOpen;
-    /// <summary>**The window waits for the search of this PC's Tailscale before its first page** (plan 5.1): a window
-    /// that has the welcome page and no hub draws no page while the search looks, else a new owner would see Add this
-    /// PC for a moment before the welcome page.</summary>
-    private bool searching;
-    /// <summary>The first run fills the window (set 8: no pane, no Back, Forward or Search).</summary>
-    private bool fills;
     private FirstRunHost? firstRun;
+    /// <summary>The first run's store that the window's frame showed, with its hand-over's handler: the handler leaves it at
+    /// the close (the store source disposes it).</summary>
+    private SetupStore? firstRunStore;
+    private EventHandler<SetupState>? firstRunChanged;
     private TailscaleSetup? tailscaleSetup;
+    private SetupView? setupView;
+    private readonly EventHandler<FleetChange> storeChanged;
+    private readonly global::Windows.Foundation.TypedEventHandler<UISettings, UISettingsAnimationsEnabledChangedEventArgs> animationsChanged;
+    private readonly Action widthsChanged;
 
     /// <param name="beginExit">The app's exit begins (the UI thread's context and the queue's wrapper): the window's first
     /// Closed handler calls it.</param>
@@ -79,6 +151,7 @@ public sealed partial class MainWindow : Window
     public MainWindow(IFleetSource source, Page? asked, Action beginExit, Action<Exception> disposeFailed)
     {
         this.source = source;
+        state = source.State;
         // **The window's first Closed handler starts the app's exit** (PC piece E1b), before any other handler of the close
         // runs and before one of them can pump the queue (notices' Unregister is a COM call): from here, a continuation or
         // a callback that throws is dropped with its line, and is no crash. The handler is synchronous: the store's dispose
@@ -86,7 +159,7 @@ public sealed partial class MainWindow : Window
         // and a throw of the call itself (another source's) is its line here.
         Closed += (_, _) =>
         {
-            closed = true;
+            phase = Phase.Closed;
             beginExit();
             // the one copy ends: a later start waits for its end (OneCopyGate), before a handler of the close pumps
             OneCopyGate.Leave();
@@ -104,6 +177,12 @@ public sealed partial class MainWindow : Window
         };
         services = new PageServices(source, Go, OpenNeed, () => WinRT.Interop.WindowNative.GetWindowHandle(this));
         InitializeComponent();
+        // the search card is made before anything draws: the title bar's regions read whether it is open
+        search = new SearchCard(() => state, Go, () =>
+        {
+            Passthrough();
+            PageHost.Focus(FocusState.Programmatic);
+        });
         PaneBadgeRoom.Child = paneBadge;
         paneBadge.Undone += badge => UndoHeld(badge.Need);
         // nothing of the badge draws over the line or Settings while its room grows or goes
@@ -139,19 +218,22 @@ public sealed partial class MainWindow : Window
             Content.XamlRoot.Changed += (_, _) => LeastSize();
         };
         Root.SizeChanged += (_, e) => Widths.For(e.NewSize.Width);
-        Widths.Changed += () =>
+        // Widths is static: its handler leaves it at the close
+        widthsChanged = () =>
         {
+            if (closed) return;
             PaneColumn.Width = new GridLength(fills ? 0 : Widths.Pane);
             Canvas.SetLeft(SearchButton, Widths.Pane - 48);
             Passthrough();
         };
+        Widths.Changed += widthsChanged;
         TitleBar.SizeChanged += (_, _) => Passthrough();
         TitleBar.Loaded += (_, _) => Passthrough();
 
         // The page it opens on: the one asked for (-openPage), else the library's first page (FleetStore.home).
-        state = source.State;
-        homeChosen = asked is not null || state.Fleet is not null;
-        searching = asked is null && Searching(state);
+        phase = asked is null && Searching(state) ? Phase.Searching
+              : asked is not null || state.Fleet is not null ? Phase.Chosen
+              : Phase.Choosing;
         history = new History(asked ?? Screens.FirstPage(state));
         history.Changed += ShowPage;
         ShowPane();
@@ -159,16 +241,18 @@ public sealed partial class MainWindow : Window
         // **A window that closed draws nothing more** (PC piece E1): the store's dispose ends its reads, and their last
         // change comes after the close. A throw in a callback of the queue ends the app with a stowed exception (0xC000027B)
         // and a crash report, and a closed window's parts can throw (Azure lane 2, 28 November 2026).
-        source.Changed += (_, change) => DispatcherQueue.Enqueue(() =>
+        storeChanged = (_, change) => DispatcherQueue.Enqueue(() =>
         {
             if (!closed) Apply(change.State, change.ArrivedTicks);
         });
-        settings.AnimationsEnabledChanged += (_, _) => DispatcherQueue.Enqueue(() =>
+        source.Changed += storeChanged;
+        animationsChanged = (_, _) => DispatcherQueue.Enqueue(() =>
         {
             if (closed) return;
             ShowPane();
             page?.Show(state, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
         });
+        settings.AnimationsEnabledChanged += animationsChanged;
 
         // The store reads only while the window is in front (StoreSettings): shown and not minimized. A window that
         // closed is asked nothing more: its Visible throws (0x800710DD), and the app would end with a crash report.
@@ -192,13 +276,7 @@ public sealed partial class MainWindow : Window
             _ = taskbar.Show(Screens.TaskbarCount(state), Screens.TaskbarWords(state));
             if (await WindowsNotices.MarkFile(TitleMark, AppFolders.Root) is { } mark) notices.Header(mark);
         };
-        Closed += (_, _) => notices.Stop();
-        Closed += (_, _) => tailscaleSetup?.Dispose();
-        search = new SearchCard(() => state, Go, () =>
-        {
-            Passthrough();
-            PageHost.Focus(FocusState.Programmatic);
-        });
+        Closed += (_, _) => Teardown(disposeFailed);
         Grid.SetRowSpan(search, 2);
         Grid.SetColumnSpan(search, 2);
         Root.Children.Add(search);
@@ -231,7 +309,43 @@ public sealed partial class MainWindow : Window
         Readings.BlockTheUiThread(DispatcherQueue);
     }
 
-    private bool closed;
+    /// <summary>**What the window started ends at its close** (after the first Closed handler began the app's exit): the
+    /// clock and the reading's timer stop, the pane badge's motion stops, each handler on a longer-lived object (the
+    /// store, Windows' settings, the static widths, the first run's store) leaves it, and the page, the setup's page, the
+    /// first run's frame, Tailscale's setup, the notices and the taskbar's count end. A throw of one is a dropped line (CrashReports.Dropped) and skips none of
+    /// the others.</summary>
+    private void Teardown(Action<Exception> dropped)
+    {
+        void End(Action step)
+        {
+            try
+            {
+                step();
+            }
+            catch (Exception e)
+            {
+                dropped(e);
+            }
+        }
+        End(() => clock?.Stop());
+        End(() => readingTimer?.Stop());
+        End(() => paneBadgeMove?.Stop());
+        End(() => source.Changed -= storeChanged);
+        End(() => settings.AnimationsEnabledChanged -= animationsChanged);
+        End(() => Widths.Changed -= widthsChanged);
+        End(() => page?.Detach());
+        End(() => setupView?.Page.Close());
+        End(() => firstRun?.Close());
+        // the store owns the first run and lets it go at its own dispose (StoreSource.DisposeSetups)
+        End(() =>
+        {
+            if (firstRunStore is { } store && firstRunChanged is not null) store.Changed -= firstRunChanged;
+        });
+        End(() => tailscaleSetup?.Dispose());
+        End(() => notices.Stop());
+        End(() => taskbar?.Dispose());
+        needToOpen = null;
+    }
 
     private void Front()
     {
@@ -317,6 +431,7 @@ public sealed partial class MainWindow : Window
     /// inside the set is kept, and done once after it: the equal values then end the chain.</summary>
     private void LeastSize()
     {
+        if (closed) return;
         if (settingLeast)
         {
             leastAgain = true;
@@ -345,12 +460,20 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>The buttons in the title bar take the pointer; the rest of it moves the window.</summary>
+    /// <summary>The buttons in the title bar take the pointer; the rest of it moves the window. While the search card is
+    /// open, the whole title bar takes the pointer and none of it drags (a press on the dim closes the card), also when the
+    /// pane or the clock draws again under the card.</summary>
     private void Passthrough()
     {
-        if (Content?.XamlRoot is not { } root) return;
+        if (closed || Content?.XamlRoot is not { } root) return;
         double scale = root.RasterizationScale;
         var rects = new List<RectInt32>();
+        if (search.IsOpen)
+        {
+            rects.Add(new RectInt32(0, 0, (int)Math.Round(TitleBar.ActualWidth * scale), (int)Math.Round(TitleBar.ActualHeight * scale)));
+            InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, rects.ToArray());
+            return;
+        }
         foreach (var button in new FrameworkElement[] { BackButton, ForwardButton, SearchButton })
         {
             if (button.Visibility != Visibility.Visible || button.ActualWidth <= 0) continue;
@@ -371,10 +494,9 @@ public sealed partial class MainWindow : Window
         var before = state;
         state = next;
         // The search ended: the first page now (the welcome page, or Add this PC for a hub on this PC's network).
-        if (searching && !Searching(next))
+        if (phase == Phase.Searching && !Searching(next))
         {
-            searching = false;
-            homeChosen = true;
+            phase = Phase.Chosen;
             var first = Screens.FirstPage(next);
             if (first == history.Current) ShowPage();
             else history.Start(first);
@@ -388,12 +510,12 @@ public sealed partial class MainWindow : Window
         if (history.Current.Kind == PageKind.AddThisPc && next.Key == KeyState.InHand && next.Fleet is not null &&
             (before.Key != KeyState.InHand || before.Fleet is null))
         {
-            homeChosen = true;
+            Choose();
             history.Start(Screens.FirstPage(next));
         }
-        if (!homeChosen && next.Fleet is not null)
+        if (phase == Phase.Choosing && next.Fleet is not null)
         {
-            homeChosen = true;
+            phase = Phase.Chosen;
             history.Start(Screens.FirstPage(next));
         }
         // A manager that its own setup renamed on this run: its pages go to its new name before an agent's page that is
@@ -410,7 +532,7 @@ public sealed partial class MainWindow : Window
         search.Show();
         notices.Prune(next);
         if (taskbar is not null) _ = taskbar.Show(Screens.TaskbarCount(next), Screens.TaskbarWords(next));
-        if (WaitingPage(next) != waitingPage) ShowPage();
+        if (WaitingMoved(next)) ShowPage();
         // The manager's first setup comes with the reading that says that this PC owns its hub, and goes when it ends.
         else if (SetupMoved()) ShowPage();
         ShowLine();
@@ -505,11 +627,7 @@ public sealed partial class MainWindow : Window
         DispatcherQueue.Enqueue(() =>
         {
             if (closed) return;
-            if (place.Kind == PageKind.Needs)
-            {
-                if (history.Current.Kind == PageKind.Needs && page is NeedsPage needs) needs.OpenNeed(held.Need);
-                else OpenNeed(held.Need);
-            }
+            if (place.Kind == PageKind.Needs) OpenNeed(held.Need);
             else if (place.Kind == PageKind.Chat)
             {
                 Go(place);
@@ -551,21 +669,21 @@ public sealed partial class MainWindow : Window
     /// the chat or the task that shows.</summary>
     private void ShowPage()
     {
+        if (closed) return;
         BackButton.IsEnabled = history.CanGoBack;
         ForwardButton.IsEnabled = history.CanGoForward;
         var current = history.Current;
         source.ObservePage(current.Kind);
+        // a request to bring to hand belongs to the Needs page alone
+        if (current.Kind != PageKind.Needs) needToOpen = null;
         // The first run, and the moment before it while the search looks, fill the window.
-        if (searching || current.Kind == PageKind.Welcome)
+        if (phase == Phase.Searching || current.Kind == PageKind.Welcome)
         {
-            Fill(true);
             source.OpenChat(null);
             source.OpenTask(null);
-            page = null;
-            band = null;
-            bar = null;
-            var host = searching ? null : FirstRunPage();
-            PageHost.Content = (UIElement?)host ?? new Grid { Background = Look.CanvasBrush };
+            var host = phase == Phase.Searching ? null : FirstRunPage();
+            Enter(phase == Phase.Searching ? new Showing.Search() : new Showing.FirstRun(host),
+                  (UIElement?)host ?? new Grid { Background = Look.CanvasBrush });
             if (host is null) AutomationProperties.SetName(PageHost, SetupScreens.WelcomeTitle);
             ShowPane();
             return;
@@ -574,50 +692,52 @@ public sealed partial class MainWindow : Window
         {
             // The manager's first setup fills the window; the setup of another agent keeps the pane (pieces U6a and U5c: the
             // Mac draws it in the agent's page with the sidebar).
-            Fill(managerSetup.View.FirstSetup);
             source.OpenChat(null);
             source.OpenTask(null);
-            page = null;
-            bar = null;
-            if (setupPage?.Setup != managerSetup || setupFrame is null || setupBand is null)
+            if (setupView is not { } view || view.Page.Setup != managerSetup)
             {
-                setupPage?.Close();
-                setupPage = new ManagerSetupPage(managerSetup, DispatcherQueue, title => AutomationProperties.SetName(PageHost, title), SetupChanged);
-                setupBand = new LineBand(services);
-                setupFrame = Banded.Wrap(setupPage, setupBand);
+                setupView?.Page.Close();
+                var setupPage = new ManagerSetupPage(managerSetup, DispatcherQueue, title => AutomationProperties.SetName(PageHost, title), SetupChanged);
+                var setupBand = new LineBand(services);
+                view = setupView = new SetupView(setupPage, Banded.Wrap(setupPage, setupBand), setupBand);
             }
             // **The window's line over the setup** (the read of U3, fault 3; the Mac's filled wizard keeps its notices'
             // band): with the hub not reached, "Setting up" or "Installing" would move with no end and no words, and
             // the sentences of a refused key of this PC would not show at all.
-            band = setupBand;
-            PageHost.Content = setupFrame;
+            Enter(new Showing.Setup(view, managerSetup.View.FirstSetup), view.Frame);
             ShowLine();
             ShowPane();
             return;
         }
-        Fill(false);
         source.OpenChat(current.Kind == PageKind.Chat ? current.Agent : null);
         source.OpenTask(current.Kind == PageKind.Task ? current.Task : null);
-        long? chosen = needToOpen;
-        needToOpen = null;
         // While the first read runs, the pages of the fleet wait: the content area is empty (the Mac's waitingPage).
-        waitingPage = WaitingPage(state);
-        page = waitingPage ? null : current.Kind switch
+        if (WaitingPage(state))
         {
-            PageKind.Chat => new ChatPage(current.Agent!, services),
-            PageKind.Needs => new NeedsPage(services, chosen),
-            PageKind.Tasks => new BoardPage(Go, OpenNeed, source),
-            PageKind.Task => new TaskPage(current.Task!.Value, services),
-            PageKind.Settings => new SettingsPage(source, Go, () => history.Start(Page.AddThisPc)),
-            PageKind.AddThisPc => new AddThisPcPage(source),
-            _ => null,
-        };
-        band = page?.Band ?? new LineBand(services);
-        bar = page?.Bar ?? new PendingBarView(services);
-        PageHost.Content = page is null ? new Grid() : page.Band is null ? Banded.Wrap(page.View, band, page.Bar is null ? bar : null) : page.View;
-        ShowLine();
-        page?.Show(state, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
-        if (page is ChatPage chat) Readings.ScrollWhenAsked(chat.Scroll);
+            Enter(new Showing.Waiting(), new Grid());
+        }
+        else
+        {
+            long? chosen = needToOpen;
+            needToOpen = null;
+            IPageView? made = current.Kind switch
+            {
+                PageKind.Chat => new ChatPage(current.Agent!, services),
+                PageKind.Needs => new NeedsPage(services, chosen),
+                PageKind.Tasks => new BoardPage(Go, OpenNeed, source),
+                PageKind.Task => new TaskPage(current.Task!.Value, services),
+                PageKind.Settings => new SettingsPage(source, Go, () => history.Start(Page.AddThisPc)),
+                PageKind.AddThisPc => new AddThisPcPage(source),
+                _ => null,
+            };
+            var lineBand = made?.Band ?? new LineBand(services);
+            var pendingBar = made?.Bar ?? new PendingBarView(services);
+            Enter(new Showing.Fleet(made, lineBand, pendingBar),
+                  made is null ? new Grid() : made.Band is null ? Banded.Wrap(made.View, lineBand, made.Bar is null ? pendingBar : null) : made.View);
+            ShowLine();
+            made?.Show(state, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
+            if (made is ChatPage chat) Readings.ScrollWhenAsked(chat.Scroll);
+        }
         string name = current.Kind switch
         {
             PageKind.Needs => "Needs you",
@@ -632,6 +752,17 @@ public sealed partial class MainWindow : Window
         ShowPane();
     }
 
+    /// <summary>**The one move of the content area**: the page that showed leaves (its timers and reads end), the window fills
+    /// or keeps its frame as the next one asks, and its element takes the content area.</summary>
+    private void Enter(Showing next, UIElement content)
+    {
+        var was = shown;
+        shown = next;
+        if (was is Showing.Fleet { Page: { } left } && !ReferenceEquals(left, page)) left.Detach();
+        Fill(next.Fills);
+        PageHost.Content = content;
+    }
+
     /// <summary>The search of this PC's Tailscale has not ended yet for a window that would open on the welcome page.</summary>
     private static bool Searching(StoreState s) => s.HasWelcome && s.HasNoHub && s.Search is HubSearch.None or HubSearch.Looking;
 
@@ -644,7 +775,9 @@ public sealed partial class MainWindow : Window
         {
             // **From "Connecting to your hub" to the manager's setup** (piece U3): the first run hands the window over by
             // itself, at the manager's page, where its setup shows while it gets its server and its sign-in.
-            setup.Changed += (_, s) => { if (s.HandedOver) DispatcherQueue.Enqueue(() => { if (!closed) HandedOver(); }); };
+            firstRunStore = setup;
+            firstRunChanged = (_, s) => { if (s.HandedOver) DispatcherQueue.Enqueue(() => { if (!closed) HandedOver(); }); };
+            setup.Changed += firstRunChanged;
         }
         Func<SetupState?>? sample = null;
 #if PROOFS
@@ -661,11 +794,9 @@ public sealed partial class MainWindow : Window
     {
         if (history.Current.Kind != PageKind.Welcome || (source as StoreSource)?.FirstRun()?.State is not { HandedOver: true, HandedTo: { } manager })
             return;
-        homeChosen = true;
+        Choose();
         history.Start(Page.Chat(manager));
     }
-
-    private ManagerSetupPage? setupPage;
 
     /// <summary>**The manager's first setup, in place of its chat and filling the window** (piece U3; the Mac's
     /// <c>fillsWindow</c>): while this PC keeps its mark for the hub that it owns and the setup shows, until the manager
@@ -694,23 +825,18 @@ public sealed partial class MainWindow : Window
     /// <summary>The setup that the window shows is not the one that it shows now: it comes, it goes, or it is another, the
     /// setup of a manager that took a new name.</summary>
     private bool SetupMoved() =>
-        SetupOf(history.Current) is var setup && ((setup is not null) != ShowsSetup || setup is not null && setupPage?.Setup != setup);
-
-    /// <summary>The setup's page with the window's line over it (the read of U3, fault 3): made with the page, so that the
-    /// page keeps its one place in the window's tree while it comes and goes.</summary>
-    private Grid? setupFrame;
-    private LineBand? setupBand;
+        SetupOf(history.Current) is var setup && ((setup is not null) != ShowsSetup || setup is not null && setupView?.Page.Setup != setup);
 
     /// <summary>The content area shows the manager's setup now.</summary>
-    private bool ShowsSetup => setupFrame is not null && ReferenceEquals(PageHost.Content, setupFrame);
+    private bool ShowsSetup => shown is Showing.Setup;
 
     /// <summary>**The first run fills the window** (set 8; the Mac's <c>fillsWindow</c>): no pane, no Back, Forward or
     /// Search in the title bar, the product's mark and name at its left, and one canvas under it with no band and no
     /// rounded corner. Any other page has step 1's frame.</summary>
     private void Fill(bool on)
     {
-        if (fills == on) return;
-        fills = on;
+        if (filled == on) return;
+        filled = on;
         var shown = on ? Visibility.Collapsed : Visibility.Visible;
         Pane.Visibility = shown;
         PaneColumn.Width = new GridLength(on ? 0 : Widths.Pane);
@@ -726,8 +852,16 @@ public sealed partial class MainWindow : Window
         Passthrough();
     }
 
+    /// <summary>The frame that <see cref="Fill"/> drew last (the one that <see cref="Showing.Fills"/> asks for after it).</summary>
+    private bool filled;
+
     private bool WaitingPage(StoreState s) =>
         s.ReadsTheHub && history.Current.Kind is PageKind.Chat or PageKind.Needs or PageKind.Tasks or PageKind.Task;
+
+    /// <summary>A page of the fleet shows, and the first read began or ended under it: the waiting page comes or goes. A
+    /// setup or the first run is no page of the fleet, and does not move with it.</summary>
+    private bool WaitingMoved(StoreState s) =>
+        shown is Showing.Waiting or Showing.Fleet && WaitingPage(s) != (shown is Showing.Waiting);
 
     /// <summary>The line over the page (Screens.Line): it comes and goes with the reading, and with the clock, since a
     /// reading turns old by itself.</summary>
@@ -743,8 +877,15 @@ public sealed partial class MainWindow : Window
 
     private void Go(Page page)
     {
-        homeChosen = true;
+        if (closed) return;
+        Choose();
         history.Go(page);
+    }
+
+    /// <summary>He went to a page: the first page is settled (the search's end still opens its own first page).</summary>
+    private void Choose()
+    {
+        if (phase == Phase.Choosing) phase = Phase.Chosen;
     }
 
     /// <summary>A press on a notification: the window to the front, and Needs you at its request when it still stands.</summary>
@@ -766,9 +907,19 @@ public sealed partial class MainWindow : Window
         else OpenNotice(null);
     }
 
-    /// <summary>A task's orange line: Needs you opens with that request at hand.</summary>
+    /// <summary>A task's orange line: Needs you opens with that request at hand. Where Needs you shows already, its page
+    /// brings the request to hand itself (a move to the page it is on makes no new page, and the request stayed held for a
+    /// later one).</summary>
     private void OpenNeed(long need)
     {
+        if (closed) return;
+        if (history.Current.Kind == PageKind.Needs && page is NeedsPage needs)
+        {
+            Choose();
+            needToOpen = null;
+            needs.OpenNeed(need);
+            return;
+        }
         needToOpen = need;
         Go(Page.Needs);
     }
@@ -780,14 +931,9 @@ public sealed partial class MainWindow : Window
     /// no drag: a press on the dim closes the card.</summary>
     private void OpenSearch()
     {
-        if (!pane.ShowsSearch || search.IsOpen) return;
-        if (Content?.XamlRoot is { } root)
-        {
-            double scale = root.RasterizationScale;
-            InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough,
-                [new RectInt32(0, 0, (int)Math.Round(TitleBar.ActualWidth * scale), (int)Math.Round(TitleBar.ActualHeight * scale))]);
-        }
+        if (closed || !pane.ShowsSearch || search.IsOpen) return;
         search.Open();
+        Passthrough();
     }
 
     private void Search_Click(object sender, RoutedEventArgs e) => OpenSearch();

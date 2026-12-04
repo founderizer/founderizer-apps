@@ -411,10 +411,12 @@ public sealed class CardQuestionsTests
             Assert.Contains("marks.Show(next.Id,", place.Body, place.Name);
         }
         CollectionAssert.Contains(HubClient.Draws.ToArray(), CardQuestions.Feature);
-        // and each press of an option there names its question, and the second click knows that the card has questions
+        // and each press of an option there names its question, and the second click knows that the card has questions: the
+        // options' tracker and Needs clarification's own (a press on the link or its Send then an option's press)
         var parts = Classes(File.ReadAllText(Path.Combine(root, "Pages", "Requests.cs")).Replace("\r\n", "\n")).Single(c => c.Name == "AnswerParts").Body;
         Assert.Contains("if (shown.OfQuestions) answers.PressQuestion(need, shown.Question, click.Index);", parts);
-        Assert.Contains("clicks.Questions = model.OfQuestions;", parts);
+        Assert.Contains("\n        clicks.Questions = model.OfQuestions;\n", parts, "the options' second click");
+        Assert.Contains("\n        clarifyClicks.Questions = model.OfQuestions;\n", parts, "Needs clarification's second click");
         // and Send of each place's box knows that a file alone does not go on a card with steps (section 5)
         Assert.Contains("wordsOnly: card.Answer.WordsOnly", File.ReadAllText(Path.Combine(root, "Pages", "ChatPage.cs")), "ChatPage");
         Assert.Contains("wordsOnly: hand.Answer.WordsOnly", File.ReadAllText(Path.Combine(root, "Pages", "NeedsPage.cs")), "NeedsPage");

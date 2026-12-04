@@ -98,24 +98,25 @@ internal sealed class ThreadList
         // keys, and a press on the scroll bar.
         Scroll.ViewChanged += (_, e) =>
         {
+            if (detached) return;
             Measure();
             if (e.IsIntermediate) return;
-            if (Trace) App.Note(FormattableString.Invariant($"thread {Environment.TickCount64 % 100000:D5} rested under {Under:F0} jumping {jumping} taken {taken}"));
+            if (Trace) App.Note(FormattableString.Invariant($"thread {Environment.TickCount64 % 100000:D5} rested under {Under:F0} jumping {scroll.Jumping} taken {scroll.Taken}"));
             // A rest after his scroll or after the view's own jump (ChatEnd.Rested); a rest after a correction of the
             // layout is neither, and changes nothing (measured: it stopped the following short of the end).
-            if (jumping || taken) End.Rested(Rows, jumping);
-            jumping = false;
+            var (counts, own) = scroll.Rest();
+            if (counts) End.Rested(Rows, own);
             Changed();
         };
-        Scroll.SizeChanged += (_, _) => Measure();
+        Scroll.SizeChanged += (_, _) => { if (!detached) Measure(); };
         // Measured on 14 November 2026 (FOUNDERIZER_THREAD_TRACE): the wheel's scroll comes as inertial changes of the
         // view; the corrections of the layout after a long jump (an end that became shorter as rows got their height,
         // rows put into place) come as changes that are not inertial, with no input of his. Those are not his.
         Scroll.ViewChanging += (_, e) =>
         {
             if (Trace) App.Note(FormattableString.Invariant(
-                $"thread {Environment.TickCount64 % 100000:D5} changing to {e.NextView.VerticalOffset:F0} final {e.FinalView.VerticalOffset:F0} inertial {e.IsInertial} jumping {jumping}"));
-            if (e.IsInertial) Take();
+                $"thread {Environment.TickCount64 % 100000:D5} changing to {e.NextView.VerticalOffset:F0} final {e.FinalView.VerticalOffset:F0} inertial {e.IsInertial} jumping {scroll.Jumping}"));
+            if (e.IsInertial && !detached) Take();
         };
         Scroll.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, e) =>
         {
@@ -134,7 +135,7 @@ internal sealed class ThreadList
             Scroll.DispatcherQueue.Enqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 measureQueued = false;
-                Measure();
+                if (!detached) Measure();
             });
         };
         Scroll.AddHandler(UIElement.PointerWheelChangedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => Take()), true);
@@ -152,14 +153,15 @@ internal sealed class ThreadList
             if (closing is null && fold.LaidOut(Natural)) Floor();
         };
         // A thread that follows its end goes there after the rows that came have their height (a few layouts).
+        // His hand ends every jump still due (ThreadScroll.Take): a layout after his scroll no longer takes the view back
+        // to the end.
         Scroll.LayoutUpdated += (_, _) =>
         {
             closesNow = false;
+            if (detached) return;
             // no settle jumps over a card that a press made taller (TopKeep): its growth stays under the view
-            if (keep.Keeps) settle = 0;
-            if (settle <= 0) return;
-            settle--;
-            Jump(animate: false);
+            if (keep.Keeps) scroll.StopSettling();
+            if (scroll.Layout()) Jump(animate: false);
         };
     }
 
@@ -174,8 +176,11 @@ internal sealed class ThreadList
     /// <summary>The end's answer may have changed: "Latest" draws again.</summary>
     public event Action? EndChanged;
 
-    private bool jumping, measureQueued;
-    private int settle;
+    /// <summary>Who moves the view, the layouts that still jump to its end, and its own scroll in flight.</summary>
+    private readonly ThreadScroll scroll = new();
+    private bool measureQueued;
+    /// <summary>The page left the window (<see cref="Detach"/>): nothing that comes later moves or measures the view.</summary>
+    private bool detached;
     private double offset = -1, extent = -1, room = -1;
     private readonly double endRoom;
 
@@ -238,12 +243,12 @@ internal sealed class ThreadList
             else if (smaller) CloseRoom();
         }
         // The view moved itself only by his hand: a move of the layout's own (rows put into place) is not his.
-        End.Stands(Rows, moved && taken);
+        End.Stands(Rows, moved && scroll.Taken);
         // A view at its true end is his own again: rows that grow there are the ones it brought (and a top that a press
         // kept is kept no more).
         if (Under <= 0.5)
         {
-            taken = false;
+            scroll.AtEnd();
             keep.End();
         }
         // While the view follows its end: a room that became smaller keeps the end in view; and while nobody took the
@@ -252,9 +257,9 @@ internal sealed class ThreadList
         // the Mac), and a long list puts its rows into place after a jump. After he took it, the view follows only the
         // rows that came at its end (Show), not a row near the view that changed its height. **Nor while a card that a press
         // made taller keeps the thread's top** (TopKeep): only a smaller room takes it to its end then.
-        if ((smaller || !taken) && End.FollowsLatest && Under > 0.5 && keep.Follows(smaller)) Follow(room: smaller);
+        if ((smaller || !scroll.Taken) && End.FollowsLatest && Under > 0.5 && keep.Follows(smaller)) Follow(room: smaller);
         if (Trace) App.Note(FormattableString.Invariant(
-            $"thread {Environment.TickCount64 % 100000:D5} offset {o:F0} extent {x:F0} room {v:F0} under {Under:F0} moved {moved} grew {grew} jumping {jumping} taken {taken} follows {End.FollowsLatest}"));
+            $"thread {Environment.TickCount64 % 100000:D5} offset {o:F0} extent {x:F0} room {v:F0} under {Under:F0} moved {moved} grew {grew} jumping {scroll.Jumping} taken {scroll.Taken} follows {End.FollowsLatest}"));
         Changed();
     }
 
@@ -274,7 +279,8 @@ internal sealed class ThreadList
         {
             bool forRoom = followRoom;
             followQueued = followRoom = false;
-            if (End.FollowsLatest && Under > 0.5 && (forRoom || !taken && !keep.Keeps)) Jump(animate: false);
+            if (detached) return;
+            if (End.FollowsLatest && Under > 0.5 && (forRoom || !scroll.Taken && !keep.Keeps)) Jump(animate: false);
         });
     }
 
@@ -295,16 +301,14 @@ internal sealed class ThreadList
         keep.Grows();
         // a settle that an earlier model left (each model sets one while the thread follows, the window's clock too)
         // jumped to the end in the layout of the press (both readings of 1 December 2026)
-        settle = 0;
+        scroll.StopSettling();
     }
 
-    /// <summary>He took the view in hand since its own last jump.</summary>
-    private bool taken;
-
+    /// <summary>He took the view in hand: no jump of its own is due or in flight any more (ThreadScroll.Take).</summary>
     private void Taken()
     {
         if (Trace) App.Note(FormattableString.Invariant($"thread {Environment.TickCount64 % 100000:D5} taken"));
-        taken = true;
+        scroll.Take();
         End.Taken();
     }
 
@@ -316,7 +320,7 @@ internal sealed class ThreadList
     public void Show(IReadOnlyList<ThreadItem> next, bool opening)
     {
         bool follow = opening || End.FollowsLatest;
-        if (opening) taken = false;
+        if (opening) scroll.Release();
         bool moved = Fold(next, opening, follow);
         bool first = items.Items.Count == 0 && next.Count > 32;
         if (first) repeater.ItemsSource = null;
@@ -324,7 +328,7 @@ internal sealed class ThreadList
         if (first) repeater.ItemsSource = items.Items;
         // (a model that only changed the rows of a card that a press made taller leaves the thread where it stands:
         // TopKeep)
-        if (follow && Count > 0 && keep.Follows(opening || moved)) settle = opening ? 6 : 2;
+        if (follow && Count > 0 && keep.Follows(opening || moved)) scroll.SettleFor(opening ? 6 : 2);
     }
 
     /// <summary>**The row <paramref name="key"/> in view** (the Mac's FleetStore.chatFocus, as Undo of the pane's badge
@@ -340,7 +344,6 @@ internal sealed class ThreadList
         var row = repeater.GetOrCreateElement(at);
         repeater.UpdateLayout();
         // the opening's own jumps to the end stop here (Show's settle), and the view no longer follows its end
-        settle = 0;
         Taken();
         row.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.5, AnimationDesired = false });
     }
@@ -349,7 +352,7 @@ internal sealed class ThreadList
     public void Latest()
     {
         End.FollowsLatest = true;
-        taken = false;
+        scroll.Release();
         keep.End();
         StopClosing();
         if (fold.Clear()) Floor();
@@ -494,8 +497,17 @@ internal sealed class ThreadList
     /// changes nothing ends with no rest, and the view would count his next scroll as its own.</summary>
     private void Jump(bool animate)
     {
-        if (Under <= 0.5) return;
-        jumping = Scroll.ChangeView(null, Scroll.ScrollableHeight, null, !animate) || jumping;
+        if (detached || Under <= 0.5) return;
+        scroll.Jumped(Scroll.ChangeView(null, Scroll.ScrollableHeight, null, !animate));
+    }
+
+    /// <summary>**The page left the window**: a room's close in motion stops (CompositionTarget.Rendering is the whole
+    /// app's, and its handler held the page), and a measure, a follow or a rest that comes later changes nothing.</summary>
+    public void Detach()
+    {
+        detached = true;
+        StopClosing();
+        scroll.StopSettling();
     }
 
     /// <summary>The rows' room: 28 between rows (21 in a task's thread), none under a stamp, which keeps its own 14.</summary>

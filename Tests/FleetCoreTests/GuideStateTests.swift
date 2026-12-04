@@ -152,6 +152,31 @@ struct GuideStateTests {
         #expect(state.thread.compactMap(\.card) == [first, second, servers])
     }
 
+    /// **The press of a revised team or servers card takes the place of the pressed card of its kind that the app did
+    /// not carry out**: else that card waits for ever, and `finish` with it. A card that was carried out stays pressed,
+    /// and a repair's card is for its own server.
+    @Test func aRevisedCardsPressTakesThePlaceOfAPressedCardThatWasNotCarriedOut() {
+        var state = Self.newState()
+        let first = state.show(team: Self.team)
+        _ = state.press(first)
+        let second = state.show(team: Self.team)
+        // Until the owner presses the revised card, the pressed one is the card that the app carries out.
+        #expect(state.card(first)?.state == .pressed && state.pressed(.team)?.id == first)
+        #expect(state.press(second) == .team(card: second))
+        #expect(state.card(first)?.state == .replaced && state.pressed(.team)?.id == second)
+        #expect(state.begin(step: "add_agent:iris", of: first) == nil)
+        #expect(GuideAppEvent.resumed(from: state).pressed == [GuideAppEvent.CardNote(card: second, kind: .team)])
+        let made = state.show(servers: [.init(name: "build-1", role: .hub)])
+        _ = state.press(made)
+        state.carriedOut(made)
+        _ = state.press(state.show(servers: [.init(name: "build-1", role: .agents)]))
+        #expect(state.card(made)?.state == .pressed && state.card(made)?.carriedOut == true)
+        let one = state.show(repair: "build-1")
+        _ = state.press(one)
+        _ = state.press(state.show(repair: "build-2"))
+        #expect(state.card(one)?.state == .pressed)
+    }
+
     @Test func aRepairsCardIsPressedOrLeftOut() {
         var state = Self.newState()
         state.note(.installStopped(server: "build-3", kind: .heldLock))

@@ -31,11 +31,29 @@ public sealed class EndedBlocks
     public string? Db { get; private set; }
     /// <summary>`older` of the newest window read, or null: the window held every head.</summary>
     public EndedOlder? Head { get; private set; }
+    /// <summary>**How far the blocks are the hub's own** (<see cref="BlocksSync"/>): one value, so a read that rests always
+    /// keeps the mark that its blocks were current at, and a new generation forgets both at once.</summary>
+    private BlocksSync sync = BlocksSync.Unknown.Instance;
     /// <summary>The mark of `older` at which every block here is the hub's own, or null: not known.</summary>
-    public string? Current { get; private set; }
+    public string? Current => sync switch
+    {
+        BlocksSync.CurrentAt at => at.Mark,
+        BlocksSync.RestedAt rested => rested.Current,
+        _ => null,
+    };
     /// <summary>The mark at which the read of the blocks rests although a block is not the hub's own: that block's answer
     /// could not be read <see cref="Tries"/> times at its mark. At a list with a new mark it is asked for once more.</summary>
-    public string? Rested { get; private set; }
+    public string? Rested => (sync as BlocksSync.RestedAt)?.Mark;
+
+    /// <summary>Where the blocks stand against the hub's marks, a closed set: not known; current at a mark; or resting at
+    /// a mark although a block is not the hub's own, with the mark that they were last current at (or null).</summary>
+    private abstract record BlocksSync
+    {
+        private BlocksSync() { }
+        public sealed record Unknown : BlocksSync { public static readonly Unknown Instance = new(); }
+        public sealed record CurrentAt(string Mark) : BlocksSync;
+        public sealed record RestedAt(string Mark, string? Current) : BlocksSync;
+    }
     /// <summary>The blocks, each once.</summary>
     public IReadOnlyCollection<EndedBlock> Held => blocks.Values;
 
@@ -62,7 +80,7 @@ public sealed class EndedBlocks
             gone = blocks.Keys.Order().ToList();
             blocks.Clear();
             failed.Clear();
-            Current = Rested = null;
+            sync = BlocksSync.Unknown.Instance;
             Db = window.Db;
         }
         Head = head;
@@ -125,15 +143,8 @@ public sealed class EndedBlocks
         foreach (var from in gone) blocks.Remove(from);
         foreach (var from in failed.Keys.Where(from => !named.Contains(from)).ToList()) failed.Remove(from);
         var behind = list.Blocks.Where(b => !blocks.TryGetValue(b.From, out var held) || held.Mark != b.Mark).ToList();
-        if (behind.Count == 0)
-        {
-            Current = list.Mark;
-            Rested = null;
-        }
-        else if (behind.All(GaveUp))
-        {
-            Rested = list.Mark;
-        }
+        if (behind.Count == 0) sync = new BlocksSync.CurrentAt(list.Mark);
+        else if (behind.All(GaveUp)) sync = new BlocksSync.RestedAt(list.Mark, Current);
         return gone;
     }
 

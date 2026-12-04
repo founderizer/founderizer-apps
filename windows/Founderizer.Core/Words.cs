@@ -391,13 +391,13 @@ public sealed partial record MessageBlock(MessageBlock.Kinds Kind, string Text, 
     private static partial Regex TableRule();
 }
 
+/// <summary>One run of a text's inline marks: its words, and what it is.</summary>
+public sealed record InlineRun(string Text, bool Bold, bool Italic, bool Struck, bool Code, string? Link);
+
 /// <summary>Inline Markdown read to its words: bold, italic, strikethrough, inline code, links and escapes, as the apps
 /// read a block's inline marks before they show its plain words (Swift's AttributedString with inline-only syntax). A
 /// mark that does not close stays as it is. It covers the marks that agents write; a rare form of CommonMark (nested
 /// brackets in a link's words, a run of three or more delimiters) can read differently.</summary>
-/// <summary>One run of a text's inline marks: its words, and what it is.</summary>
-public sealed record InlineRun(string Text, bool Bold, bool Italic, bool Struck, bool Code, string? Link);
-
 public static partial class InlineMarks
 {
     public static string Plain(string text)
@@ -958,6 +958,15 @@ public static class NeedsWords
         1 => "1 item needs you",
         _ => $"{count} items need you",
     };
+}
+
+/// <summary>What an assistive app hears for the state of a press that opens a part in place: a request's Details and an
+/// asking agent's fold, in the chat and in Needs you, and an ended row of several tasks, which opens them. The Mac's
+/// accessibilityValue of each of them (NeedRequestCard, NeedsBoard, ActivityBoard's restRows): its catalog's
+/// "Open (a state)", whose English is "Open", and "Closed".</summary>
+public static class FoldWords
+{
+    public static string State(bool open) => open ? "Open" : "Closed";
 }
 
 /// <summary>The hover of a composer's plus, the same for a chat and for an answer (AttachButton.words).</summary>

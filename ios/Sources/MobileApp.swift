@@ -35,7 +35,8 @@ struct FleetMobileApp: App {
                     // **His answer that waits with Undo goes as soon as the app is not in use** (`MobileStore.hold`):
                     // the app switcher raises `.inactive`, and an app closed there gets no `.background`, so an answer
                     // that only waited in memory would be lost.
-                    if now != .active { store.releaseHeldAnswers() }
+                    // The kept fleet and chats that wait for their write go to the disk at once too (`flushKept`).
+                    if now != .active { store.releaseHeldAnswers(); store.flushKept() }
                     store.setForeground(now != .background)
                 }
                 // The Mac's picture of a code, opened by the phone's camera: the phone joins with nothing typed.

@@ -33,10 +33,9 @@ public enum SetupPage
     Token,
     /// <summary>Other VPS: the address, the check, the password once (or the owner's key once), and Install.</summary>
     Vps,
-    /// <summary>The build page, and the hub's install with its checks.</summary>
+    /// <summary>The build page, and the hub's install with its checks. The first run ends here: the window goes to the
+    /// manager's setup (<see cref="SetupState.HandedOver"/>), with no page of its own after it.</summary>
     Installing,
-    /// <summary>The hub answers and this PC is its owner's computer.</summary>
-    Done,
 }
 
 /// <summary>The steps of Other VPS (the Mac's <c>FleetVPSModel.Phase</c>).</summary>
@@ -56,6 +55,12 @@ public sealed record VpsView(VpsPhase Phase, string Address, InstallTarget? Targ
 
     /// <summary>The server as the page's title names it.</summary>
     public string Host => Target?.Host ?? Address.Trim();
+
+    /// <summary>**The page of a <c>sudo</c> password.** It has two ways on, and the model's held key says which: the owner's
+    /// key, which got in and stays for the one call that goes again with the password, or the app's own key, which got
+    /// in and holds no owner's key (every check clears it first). A key that goes while the page shows takes the page
+    /// back to where it was chosen (<see cref="SetupStore.WithoutKey"/>).</summary>
+    public bool AsksSudo => Phase == VpsPhase.Password && Need == ServerCheck.PasswordNeed.Sudo;
 
     /// <summary>**Where the key's row "SSH key · Choose key" shows** (picture 13d; the owner's "Key row here too" of 21
     /// November 2026, picture 14b, W15): the stop of a server that takes keys only, and the password's page of an SSH
@@ -113,9 +118,9 @@ public sealed record InstallView(bool Running, IReadOnlyList<InstallProgress> St
 }
 
 /// <summary>Connect Tailscale: the press was made (the title waits for Tailscale), and its words.</summary>
-public sealed record NetworkView(bool Pressed, bool Busy, string? Failure)
+public sealed record NetworkView(bool Pressed, string? Failure)
 {
-    public static NetworkView Start { get; } = new(false, false, null);
+    public static NetworkView Start { get; } = new(false, null);
 }
 
 /// <summary>Your Tailscale key: the key is made now, its words, and the line to add to a policy file that the PC may not
@@ -222,7 +227,7 @@ public sealed record SetupState
 
     /// <summary>From here on the first run keeps the window: the hub answers in the middle of the first run, at the
     /// claim of an install, and what this PC proved comes after it.</summary>
-    public bool HoldsWindow => Page is SetupPage.Installing or SetupPage.Done;
+    public bool HoldsWindow => Page is SetupPage.Installing;
 
     /// <summary>The page's name, as the steps on Back's line read it (the Mac's <c>pageName</c>): <c>building</c> for a
     /// provider's page while its server is made.</summary>
@@ -238,8 +243,7 @@ public sealed record SetupState
         SetupPage.Cloud => "cloud",
         SetupPage.Token => Cloud?.Stage is CloudStep.Stage.Making or CloudStep.Stage.Joining ? "building" : "token",
         SetupPage.Vps => "vps",
-        SetupPage.Installing => "installing",
-        _ => "done",
+        _ => "installing",
     };
 
     /// <summary>**The steps on Back's line**, for the pages of the welcome page's first way.</summary>

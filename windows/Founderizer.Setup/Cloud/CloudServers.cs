@@ -331,7 +331,12 @@ public abstract partial class CloudServers : ICloud
     /// the call's mark. The one that comes is deleted with the call's firewall (<see cref="RemoveAsync"/>), and the reads
     /// go on while it stays: a deletion that failed, or Hetzner's <c>locked</c> while it still makes the server. Two with
     /// the mark are not the call's alone: nothing is deleted, and the reads go on. A firewall with no server stays: it
-    /// costs nothing, and a server can still come behind it.</summary>
+    /// costs nothing, and a server can still come behind it.
+    ///
+    /// **Its end is a count, and no cancel** (<see cref="FollowReads"/> reads, the join key's life): neither the owner's
+    /// stop of the call nor Start again ends it, because a server that the provider makes after them runs at the owner's
+    /// cost with no build record that finds it; it reads only the servers with this call's own mark, so it never touches
+    /// a server of another run. A read or a deletion that throws ends no follow-up: the next read goes on.</summary>
     private void FollowUp(Made made, CloudCall call)
     {
         var firewall = made.Firewall;
@@ -344,7 +349,8 @@ public abstract partial class CloudServers : ICloud
                 if (await MarkedAsync(made, call).ConfigureAwait(false) is not { Count: 1 } marked) continue;
                 var found = new Made(made.Name, made.FirewallName) { Server = marked[0], Firewall = firewall };
                 // Done once the server is gone: a firewall that stays after it costs nothing.
-                if (!(await RemoveAsync(found, call).ConfigureAwait(false)).ServerStays) return;
+                try { if (!(await RemoveAsync(found, call).ConfigureAwait(false)).ServerStays) return; }
+                catch (Exception e) when (e is not OutOfMemoryException) { }
             }
         });
     }

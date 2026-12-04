@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text.Json.Nodes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using static Founderizer.Core.Tests.SampleFleet;
 
@@ -24,6 +25,33 @@ public sealed class SwiftWordsTests
 
     private static string With(string literal, string swiftValue, object value) => literal.Replace(swiftValue, value.ToString());
 
+    /// <summary>The Swift of one button in <paramref name="file"/>: from the last <c>Button {</c> before its
+    /// <c>.accessibilityIdentifier("<paramref name="identifier"/></c> up to that call, with no other identifier between. A
+    /// word that a test reads there is that button's own, not a word anywhere in the file; the test fails when the file
+    /// has no such button.</summary>
+    private static string Control(string file, string identifier)
+    {
+        var source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", file));
+        var end = source.IndexOf(".accessibilityIdentifier(\"" + identifier, StringComparison.Ordinal);
+        Assert.IsTrue(end > 0, $"{file} has no control {identifier}");
+        var start = source.LastIndexOf("Button {", end, StringComparison.Ordinal);
+        Assert.IsTrue(start >= 0, $"{file} has no Button before {identifier}");
+        var control = source[start..end];
+        Assert.DoesNotContain(".accessibilityIdentifier(", control, $"{identifier}: another control stands between");
+        return control;
+    }
+
+    /// <summary>The argument of the <c>.accessibilityValue(…)</c> that ends <paramref name="control"/> (the last modifier
+    /// before its identifier), with its own brackets balanced; the test fails when the control ends with another
+    /// modifier.</summary>
+    private static string LastValue(string control, string identifier)
+    {
+        var value = System.Text.RegularExpressions.Regex.Match(control,
+            @"\.accessibilityValue\((?<v>(?>[^()]+|\((?<d>)|\)(?<-d>))*(?(d)(?!)))\)\s*$");
+        Assert.IsTrue(value.Success, $"{identifier}: its last modifier is no accessibilityValue");
+        return value.Groups["v"].Value;
+    }
+
     [TestMethod]
     public void APressedOptionSaysSendingAsTheMacsCard()
     {
@@ -39,6 +67,41 @@ public sealed class SwiftWordsTests
         var card = new RequestCard();
         Assert.AreEqual((Literal("NeedRequestCard.swift", "Undo"), Literal("NeedRequestCard.swift", "Pause"),
                          Literal("NeedRequestCard.swift", "Open the task")), (card.UndoWords, card.PauseWords, card.OpenWords));
+    }
+
+    /// <summary>**Narrator hears whether a request's Details and an asking agent's fold are open**, in the Mac's words (the
+    /// accessibilityValue of NeedRequestCard's Details and of its NeedQuestionFolds: the catalog's "Open (a state)", whose
+    /// English is "Open", and "Closed"), on each of the three presses: the card's Details, the Details of the request at
+    /// hand, and each fold (one method fills the folds of both); a fold's name is the Mac's "&lt;Agent&gt;'s question". The
+    /// window's views call WinUI, which loads in no test, so their wiring is read from the source that the build copies
+    /// beside the tests. The bugs: a press whose state Narrator does not hear (only its name, as each fold had after
+    /// 618d13d28f), the state of another press, or a name or a state word of the PC's own that the owner did not
+    /// approve.</summary>
+    [TestMethod]
+    public void NarratorHearsWhetherARequestsFoldsAreOpenInTheMacsWords()
+    {
+        var snapshot = Snapshot();
+        snapshot["needs"]![0]!["asked_questions"] = new JsonArray(new JsonObject { ["agent"] = "wren", ["text"] = "Which order is it?" });
+        var fleet = Decode(snapshot);
+        var names = State(fleet, Clock).Names;
+        // Each word where the Mac says it: the fold's name in the fold's own button, and the two states in the
+        // accessibilityValue of that button and of the Details button, the open word for a true state and the closed one
+        // for a false one.
+        const string fold = "need-question-fold-", details = "need-more-";
+        const string label = "\\(item.agent.agentLabel)'s question";
+        Assert.Contains("Text(\"" + label + "\")", Control("NeedRequestCard.swift", fold), "the fold's name in the fold's own button");
+        Assert.AreEqual(With(label, "\\(item.agent.agentLabel)", names.Label("wren")),
+                        Screens.BodyOf(fleet.Needs[0], step: false, names).AskedQuestions.Single().Label);
+        foreach (var identifier in new[] { fold, details })
+            Assert.IsTrue(System.Text.RegularExpressions.Regex.IsMatch(LastValue(Control("NeedRequestCard.swift", identifier), identifier),
+                              @"^\s*\w+\s*\?\s*String\(localized: ""Open \(a state\)"", defaultValue: """ + FoldWords.State(open: true) +
+                              @""",.*:\s*String\(l10n: """ + FoldWords.State(open: false) + @"""\)\s*$",
+                              System.Text.RegularExpressions.RegexOptions.Singleline),
+                          $"{identifier}: the Mac's state words, open for true and closed for false");
+        var requests = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "windows", "Pages", "Requests.cs"));
+        Assert.Contains("SetItemStatus(moreButton, FoldWords.State(whole));", requests, "the card's Details");
+        Assert.Contains("SetItemStatus(details, FoldWords.State(open));", requests, "the Details of the request at hand");
+        Assert.Contains("SetItemStatus(toggle, FoldWords.State(isOpen));", requests, "each asking agent's fold");
     }
 
     /// <summary>The badge of a held answer says the Mac's words (AnswerBadge.swift, F12): "Undo", an assistive app's

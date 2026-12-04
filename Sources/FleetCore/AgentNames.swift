@@ -19,21 +19,40 @@ public final class AgentNames: Observable, Sendable {
     public static let shared = AgentNames()
 
     private let registrar = ObservationRegistrar()
-    private let book = Mutex<[String: String]>([:])
+    private let book = Mutex(Book())
+
+    /// **The roles of one reading, with each of its agents' label and the role beside it, worked out once** (Slice 1):
+    /// every line of both apps that names an agent asks at each draw, and a lookup is one entry of a map. An agent that
+    /// the reading does not name is worked out at its ask.
+    private struct Book: Sendable {
+        var roles: [String: String] = [:]
+        var labels: [String: String] = [:]
+        /// The role beside each label (`role(_:roles:)`); an agent of `labels` that is not here has none.
+        var besides: [String: String] = [:]
+    }
 
     public init() {}
 
     /// Each agent's role, by its name: the agents that have one.
     public var roles: [String: String] {
         registrar.access(self, keyPath: \.roles)
-        return book.withLock { $0 }
+        return book.withLock { $0.roles }
     }
 
     /// The roles of one reading of the hub, which replace the ones before: a role that he removed is gone at once.
     public func read(_ agents: [(name: String, title: String?)]) {
-        let new = Self.roles(agents)
-        guard book.withLock({ $0 }) != new else { return }
-        registrar.withMutation(of: self, keyPath: \.roles) { book.withLock { $0 = new } }
+        let roles = Self.roles(agents)
+        var next = Book(roles: roles)
+        for name in Set(agents.map(\.name)).union(roles.keys) {
+            next.labels[name] = Self.label(name, roles: roles)
+            next.besides[name] = Self.role(name, roles: roles)
+        }
+        // The same roles give each agent the same label and role: nothing redraws, and the new names are known.
+        guard book.withLock({ $0.roles }) != roles else {
+            book.withLock { $0 = next }
+            return
+        }
+        registrar.withMutation(of: self, keyPath: \.roles) { book.withLock { $0 = next } }
     }
 
     /// The roles of a list of agents: one line each, with single spaces, and none for an empty title.
@@ -94,8 +113,14 @@ public final class AgentNames: Observable, Sendable {
             || roles[name]?.localizedStandardContains(words) == true
     }
 
-    public func label(_ name: String) -> String { Self.label(name, roles: roles) }
-    public func role(_ name: String) -> String? { Self.role(name, roles: roles) }
+    public func label(_ name: String) -> String {
+        registrar.access(self, keyPath: \.roles)
+        return book.withLock { $0.labels[name] ?? Self.label(name, roles: $0.roles) }
+    }
+    public func role(_ name: String) -> String? {
+        registrar.access(self, keyPath: \.roles)
+        return book.withLock { $0.labels[name] == nil ? Self.role(name, roles: $0.roles) : $0.besides[name] }
+    }
     public func graphLine(_ name: String, lead: Bool) -> GraphLine? { Self.graphLine(name, lead: lead, roles: roles) }
     public func matches(_ name: String, _ words: String) -> Bool { Self.matches(name, words, roles: roles) }
 }

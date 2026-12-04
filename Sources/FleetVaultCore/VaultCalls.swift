@@ -34,15 +34,23 @@ final class VaultCalls: @unchecked Sendable {
 
     /// A request whose child this vault process started.
     final class Running: @unchecked Sendable {
+        /// **Where the request is**, changed only with the lock. `waiting`: the child has nothing yet. `sending`: it
+        /// got its request (`release`). `canceled`: a `cancel` named the request, before or after its release.
+        /// `ended`: the vault took the status of its child (`end`), and whether a `cancel` had named it then.
+        enum Phase: Equatable, Sendable { case waiting, sending, canceled, ended(canceled: Bool) }
         let record: Record
         let scope: VaultCallScope
         let child: VaultCurl
-        /// `canceled`: a `cancel` named this request. `ended`: the vault took the status of its child (`end`).
-        fileprivate var canceled = false, ended = false
+        fileprivate var phase = Phase.waiting
+        fileprivate var ended: Bool { if case .ended = phase { true } else { false } }
         fileprivate init(record: Record, scope: VaultCallScope, child: VaultCurl) {
             self.record = record; self.scope = scope; self.child = child
         }
     }
+
+    /// What `send` gave: the child got no request (a `cancel` came first), or curl's result and whether a `cancel`
+    /// named the request before its end.
+    enum Sent { case stopped, answered(VaultCurl.Result, canceled: Bool) }
 
     /// `stopped`: a `cancel` named the task attempt. `repeated`: the journal has the identity. `unsaved`: the journal
     /// could not be read or written. In each of these the child gets nothing.
@@ -57,6 +65,10 @@ final class VaultCalls: @unchecked Sendable {
     private let patience: TimeInterval
     private let look: @Sendable (pid_t) -> VaultProcess.State
     private var records: [Record]?
+    /// The journal is behind `records`: a save of a record that lost its process failed. Each later read of the journal
+    /// saves it again first. Behind is the safe side: the journal then names a process that is gone, and a sweep of a
+    /// later vault finds it absent.
+    private var behind = false
     private var running: [Running] = []
     private var stopped: [VaultCallScope] = []
 
@@ -83,6 +95,7 @@ final class VaultCalls: @unchecked Sendable {
             records = read
             wait = patience
         }
+        if behind, let records { keep(records) }
         let deadline = Date().addingTimeInterval(wait)
         var pause: UInt32 = 1_000
         while !sweep(), Date() < deadline { usleep(pause); pause = min(pause * 2, 100_000) }
@@ -94,6 +107,12 @@ final class VaultCalls: @unchecked Sendable {
         let data = try encoder.encode(Journal(calls: records))
         guard data.count <= Self.limit else { throw VaultFailure.keychain }
         try store.save(data)
+    }
+
+    /// Saves `all`, which `records` holds already, and marks the journal `behind` when the save fails. Call with the
+    /// lock.
+    private func keep(_ all: [Record]) {
+        do { try save(all); behind = false } catch { behind = true }
     }
 
     /// One look at each process that an earlier vault process left: a record with a process that this vault process
@@ -115,7 +134,7 @@ final class VaultCalls: @unchecked Sendable {
             case .running, .absent: all[index].child = nil; changed = true
             }
         }
-        if changed { records = all; try? save(all) }
+        if changed { records = all; keep(all) }
         return clean
     }
 
@@ -155,6 +174,7 @@ final class VaultCalls: @unchecked Sendable {
             all = all.indices.filter { !old.contains($0) }.map { all[$0] } + [record]
             guard (try? save(all)) != nil else { return .unsaved }
             records = all
+            behind = false
             let entry = Running(record: record, scope: scope, child: child)
             running.append(entry)
             return .started(entry)
@@ -162,7 +182,27 @@ final class VaultCalls: @unchecked Sendable {
     }
 
     /// The step before the child gets its request. False after a `cancel` of its scope: the child then gets nothing.
-    func release(_ entry: Running) -> Bool { state.withLock { !entry.canceled && !entry.ended } }
+    func release(_ entry: Running) -> Bool {
+        state.withLock {
+            guard entry.phase == .waiting else { return entry.phase == .sending }
+            entry.phase = .sending
+            return true
+        }
+    }
+
+    /// **The one way of a started request to its end**: the release, curl's transfer off the Swift task threads, and
+    /// `end` on every path, so no caller can leave a record with its process or give a child a request after a
+    /// `cancel`.
+    func send(_ entry: Running, plan: VaultCall.Plan, keep: Int, limit: Int) async -> Sent {
+        guard release(entry) else {
+            end(entry)
+            return .stopped
+        }
+        let result = await withCheckedContinuation { (done: CheckedContinuation<VaultCurl.Result, Never>) in
+            DispatchQueue.global().async { done.resume(returning: entry.child.run(plan, keep: keep, limit: limit)) }
+        }
+        return .answered(result, canceled: end(entry))
+    }
 
     /// The end of a request: the record keeps the identity and loses the process. True when a `cancel` named this
     /// request. The vault has the status of the child after `run` or `abandon`; for a child that still runs, this
@@ -171,14 +211,16 @@ final class VaultCalls: @unchecked Sendable {
         entry.child.abandon()
         return state.withLock {
             running.removeAll { $0 === entry }
-            if !entry.ended, var all = records, let index = all.firstIndex(of: entry.record) {
+            if case .ended(let canceled) = entry.phase { return canceled }
+            if var all = records, let index = all.firstIndex(of: entry.record) {
                 all[index].child = nil
                 records = all
-                try? save(all)
+                keep(all)
             }
-            entry.ended = true
+            let canceled = entry.phase == .canceled
+            entry.phase = .ended(canceled: canceled)
             state.broadcast()
-            return entry.canceled
+            return canceled
         }
     }
 
@@ -194,7 +236,7 @@ final class VaultCalls: @unchecked Sendable {
         if stopped.count > Self.stoppedKept { stopped.removeFirst() }
         guard (try? journal()) != nil else { return nil }
         let mine = running.filter { $0.scope == scope }
-        for entry in mine { entry.canceled = true; entry.child.stop() }
+        for entry in mine where !entry.ended { entry.phase = .canceled; entry.child.stop() }
         // The request path takes the status of each child and says so (`end`). The wait gives the lock to it.
         let deadline = Date().addingTimeInterval(patience)
         while mine.contains(where: { !$0.ended }), state.wait(until: deadline) {}

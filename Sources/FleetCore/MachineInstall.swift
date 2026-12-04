@@ -681,11 +681,21 @@ public struct InstallPlan: Equatable, Sendable {
     /// its credential and its service (`hubsetup.AGENT_USER`, `server.AGENT_USER`): `fleet-<agent>`.
     public static func agentUser(_ agent: String) -> String { "fleet-\(agent)" }
 
+    /// **The OS user that an agent runs as**: the one that the hub's record names (`team.json`'s `user`, `hub.py`
+    /// `agent_os_user`), which an agent keeps when it is renamed (`server.py` `rename`), else `fleet-<agent>`. A user
+    /// of another shape than the hub's own (`AGENT_OS_USER`) is not taken: it would go into a command as root.
+    public static func agentUser(_ agent: String, kept user: String?) -> String {
+        guard let user, user.range(of: "^fleet-[a-z][a-z0-9-]{1,25}$", options: .regularExpression) != nil else {
+            return agentUser(agent)
+        }
+        return user
+    }
+
     /// One program as that agent's own OS user, from that user's own home, PATH and user services — the shape both
     /// installers use (`hub.sh`'s `as_agent`, `server.as_agent`). That home is of mode 700, so this is the only way
-    /// anything reaches the agent's own checkout.
-    static func asAgent(_ agent: String, run inner: String) -> String {
-        let user = agentUser(agent)
+    /// anything reaches the agent's own checkout. `user`: the user that it runs as (`agentUser(_:kept:)`).
+    static func asAgent(_ agent: String, user: String? = nil, run inner: String) -> String {
+        let user = user ?? agentUser(agent)
         return "runuser -u \(user) -- env HOME=/home/\(user) XDG_RUNTIME_DIR=/run/user/$(id -u \(user)) "
             + "PATH=/home/\(user)/.local/bin:/usr/local/bin:/usr/bin:/bin sh -c \(quote(inner))"
     }
@@ -712,8 +722,14 @@ public struct InstallPlan: Equatable, Sendable {
     /// words and with nothing changed, a checkout that has its own changes or that holds commits the configuration
     /// ref does not. `--ff-only` would refuse the second case as well; it is said here so that the owner reads the
     /// reason and the way out instead of a git error.
-    public static func update(target: InstallTarget, machine: MachineCheckout, agent: String) -> InstallPlan {
-        let kit = "/home/\(agentUser(agent))/fleet-\(agent)", ref = "refs/remotes/origin/\(configRef)"
+    ///
+    /// **An agent renamed since its install keeps its OS user** (`server.py` `rename`): `user` is the one that the
+    /// hub's record names (`team.json`'s `user`). The checkout and the service have the agent's name now, in that
+    /// user's home: `/home/<user>/fleet-<agent>` and `fleet-<agent>.service`. nil: `fleet-<agent>`.
+    public static func update(target: InstallTarget, machine: MachineCheckout, agent: String,
+                              user: String? = nil) -> InstallPlan {
+        let owner = agentUser(agent, kept: user)
+        let kit = "/home/\(owner)/fleet-\(agent)", ref = "refs/remotes/origin/\(configRef)"
         let unit = "fleet-\(agent).service"
         let read = "cd \(kit) 2>/dev/null || { echo 'the checkout \(kit) is not there'; exit 1; }; "
             + "said=$(git fetch -q origin 2>&1) || { echo \"the fetch of origin failed: $said\"; exit 1; }; "
@@ -735,13 +751,13 @@ public struct InstallPlan: Equatable, Sendable {
             // and system out of it.
             .init(id: "checkout", title: String(l10n: "Read the checkout"),
                   says: String(l10n: "What Founderizer on \(who)'s server has, and whether it can move on without losing anything."),
-                  action: .run(asAgent(agent, run: read))),
+                  action: .run(asAgent(agent, user: owner, run: read))),
             .init(id: "move", title: String(l10n: "Move the checkout on"),
                   says: String(l10n: "It fast-forwards onto \(configRef), as Founderizer's own update does."),
-                  action: .run(asAgent(agent, run: move))),
+                  action: .run(asAgent(agent, user: owner, run: move))),
             .init(id: "service", title: String(l10n: "Restart Founderizer"),
                   says: String(l10n: "\(who)'s own service, which is what loads the new checkout."),
-                  action: .run(asAgent(agent, run: service))),
+                  action: .run(asAgent(agent, user: owner, run: service))),
             .init(id: "verify", title: String(l10n: "Check the server"),
                   says: String(l10n: "Every check again, to say where the server stands after the update."),
                   action: .verify(verifyCommand(machine))),

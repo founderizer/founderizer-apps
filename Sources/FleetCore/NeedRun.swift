@@ -188,7 +188,7 @@ public final class NeedRunJob: @unchecked Sendable {
             // (`InstallTarget.hostKeyOptions`), whatever the owner's own `~/.ssh/config` says.
             let hostKey = InstallTarget(host: address, user: user, port: port, macServer: true).hostKeyOptions(strict: true)
             return (ssh, ["-T", "-o", "BatchMode=yes"] + hostKey + ["-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
-                          "-o", "ServerAliveCountMax=4", "-p", String(port), "\(user)@\(address)",
+                          "-o", "ServerAliveCountMax=4", "-p", String(port), "--", "\(user)@\(address)",
                           "exec \"${SHELL:-/bin/sh}\" -l 2>&1"])
         }
     }

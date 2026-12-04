@@ -48,7 +48,7 @@ public enum GuideBrief {
             if let asks = agent.asksFirst { line += " Asks first: \(asks)." }
             for use in agent.uses {
                 line += " Uses \(thing(use))"
-                if let result = card.settled[use.key(role: agent.role)] { line += " (\(result.replacingOccurrences(of: "_", with: " ")))" }
+                if let result = card.result(of: use, role: agent.role) { line += " (\(result.replacingOccurrences(of: "_", with: " ")))" }
                 line += "."
             }
             if agent.needsBrowser { line += " Needs a browser, so it runs on a Mac." }
@@ -63,7 +63,7 @@ public enum GuideBrief {
         guard !state.fleet.contains(.restored), let card = state.pressed(.team), let team = card.team else { return [] }
         return team.agents.flatMap { agent in
             agent.uses.compactMap { use -> String? in
-                let result = card.settled[use.key(role: agent.role)].flatMap(GuideUseResult.init(rawValue:))
+                let result = card.result(of: use, role: agent.role).flatMap(GuideUseResult.init(rawValue:))
                 let given = result == .saved || result == .connected
                 return given ? nil : "\(agent.role): \(thing(use))"
             }

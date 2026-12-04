@@ -77,6 +77,7 @@ final class FleetStore {
             AvatarTeams.read(state?.agents ?? [])     // the avatar that the hub keeps for each agent (UI-API 1.426)
             askedByMeCache = nil
             askCache = nil; subtaskWaitsCache = nil; waitingCache = [:]; workCards = [:]
+            boardCache = nil; boardSlices = [:]
             openTasksByAgent = Dictionary(grouping: (state?.windowTasks ?? []).lazy.filter { !$0.isTerminal }, by: \.owner)
             if let state, let cache = clientStateDB,
                let latest = try? cache.latestReports(agents: state.agents.map(\.name)) {
@@ -90,9 +91,7 @@ final class FleetStore {
             closeAnsweredTakeOvers()        // owner feature need_takeover: the way in closes at his answer
             forgetFilesOfAnotherFleet()     // a new hub or database numbers its files from 1 again
             dropUnsendableGuidanceFiles()   // a task's box that can send no more keeps no file
-            if let state, let cache = clientStateDB {
-                JobColumns.shared.note((try? cache.boardReading(state).state) ?? state)
-            } else { JobColumns.shared.note(state) }
+            JobColumns.shared.note(boardState ?? state)
             blocksDrawn = blocksTaken       // the blocks that this state was joined with (`showOlder`)
             // **The card over the window shows only what this reading lists** (`DetailCard.kept`): a task or a job that
             // the hub lists no more, another hub or generation, or a moment with no reading closes it, and nothing opens
@@ -112,6 +111,10 @@ final class FleetStore {
     /// The card that this start was asked to open on (`FleetStore.askedDetail`), until the first reading.
     @ObservationIgnored var askedCard = FleetStore.askedDetail
     @ObservationIgnored var askCache: [Ask]?
+    /// The board's reading of this state (`boardState`), once it was made.
+    @ObservationIgnored var boardCache: HubState?
+    /// The Tasks page's boards of this state, by period, agent and page (`boardSlice`).
+    @ObservationIgnored var boardSlices: [BoardSliceKey: (state: HubState, folded: Int, deferred: [ActivityColumn: Int])] = [:]
     @ObservationIgnored var answeredCache: (reading: Int, tasks: [Int: FleetTask?],
                                                     byNeed: [AnsweredKey: (mark: AnsweredMark, task: FleetTask?)]) = (-1, [:], [:])
     /// **The book of roles that `answered(_:)` names agents by**: the app's one book. A check can give its store a book

@@ -120,6 +120,65 @@ public sealed class SetupStoreTests
         Assert.AreEqual($"http://{rig.Status.AddressOf(hetzner.Orders[0].Name)}:8765/", rig.Connected[0].ToString());
     }
 
+    /// <summary>**A build that hands its server to the install has ended its turn**: the step stands on Token and is no
+    /// longer busy, together. Bug: the install's callback, and each page read in it, saw a step on Token that was still
+    /// busy, so a press of another provider or of the same one made nothing.</summary>
+    [TestMethod]
+    public async Task A_build_that_hands_its_server_to_the_install_is_no_longer_busy()
+    {
+        await using var rig = new SetupRig();
+        var step = new CloudStep(new CloudDeps(p => rig.Clouds[p], rig.Net, _ => Task.FromResult<string?>(rig.Status.Json()),
+                                               () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample example", rig.Records.Builds,
+                                               () => DateTimeOffset.UtcNow, (_, cancel) => Task.Delay(1, cancel)));
+        await step.OpenAsync(CloudProvider.Hetzner, CloudServerUse.Agent, lists: false);
+        var handed = new TaskCompletionSource<(CloudStep.Stage, bool)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.IsTrue(step.MakeNew("http://100.64.0.1:8765/", null, _ =>
+        {
+            handed.SetResult((step.Now.Stage, step.Busy));
+            return Task.CompletedTask;
+        }));
+        Assert.AreEqual((CloudStep.Stage.Token, false), await handed.Task.WaitAsync(SetupRig.HangWait));
+    }
+
+    /// <summary>**Start again lets go of an install that runs**: a new install starts at once, while the old one still waits
+    /// in its call. Bug: Start again left the old install holding the store's one install, so Install of the next first
+    /// run did nothing until the old call ended, and that call then wrote its steps into the new run's state.</summary>
+    [TestMethod]
+    public async Task Start_again_lets_go_of_an_install_that_runs()
+    {
+        var holdOnce = 0;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        await using var rig = new SetupRig(_ =>
+        {
+            if (Interlocked.Exchange(ref holdOnce, 0) == 1) { entered.Set(); release.Wait(SetupRig.HangWait); }
+            return null;
+        });
+        try
+        {
+            async Task ToInstall()
+            {
+                rig.ThroughTheFirstPages(ServersStep.One);
+                rig.Store.ChooseOtherVps();
+                await rig.Store.CheckVpsAsync("203.0.113.10");
+                Assert.AreEqual(VpsPhase.Ready, rig.Store.State.Vps.Phase, rig.Store.State.Vps.Why);
+            }
+            await ToInstall();
+            Interlocked.Exchange(ref holdOnce, 1);
+            rig.Store.InstallVps();
+            Assert.IsTrue(entered.Wait(SetupRig.HangWait), "the install's first call");
+
+            var steps = await rig.Store.StartAgainRunAsync(await rig.Store.StartAgainPlanAsync("http://100.64.0.9:8765/"));
+            Assert.IsTrue(steps.All(x => x.State == StartAgain.StepState.Done), string.Join("; ", steps.Select(x => $"{x.Title} {x.Says}")));
+            Assert.AreEqual((SetupPage.Welcome, false), (rig.Store.State.Page, rig.Store.State.Install.Running));
+
+            await ToInstall();
+            rig.Store.InstallVps();
+            Assert.AreEqual((SetupPage.Installing, true), (rig.Store.State.Page, rig.Store.State.Install.Running), "the new run's install starts");
+        }
+        finally { release.Set(); }
+    }
+
     /// <summary>**A build keeps the record of each server that it made, with the hub that it is for, so that Start again
     /// deletes those and no other**: not a server of another hub's record, not a server of the account that no record
     /// names; and Start again forgets the host keys and the records of this hub, and, as it deleted the hub's server, that
@@ -607,6 +666,7 @@ public sealed class SetupStoreTests
     {
         await using var rig = new SetupRig();
         new Agents.ManagerSetupMark(new Uri("http://100.64.0.9:8765/"), "db-1", "juno", "claude").Keep(rig.Choices);
+        Agents.ManagerSetupMark.NoteRename(new Uri("http://100.64.0.9:8765/"), "db-1", "juno");
         Agents.AgentSpellingNotes.Note(rig.Choices, new Uri("http://100.64.0.9:8765/"), "db-1", "juno", "JuNo");
         Agents.AgentSpellingNotes.Note(rig.Choices, new Uri("http://100.64.0.12:8765/"), "db-2", "nova", "NoVa");
         const string recorded = "http://100.64.0.9:8765/claim?from=install";
@@ -614,6 +674,7 @@ public sealed class SetupStoreTests
         var steps = await rig.Store.StartAgainRunAsync(plan);
         Assert.IsTrue(steps.All(x => x.State == StartAgain.StepState.Done), string.Join("; ", steps.Select(x => $"{x.Title} {x.State} {x.Says}")));
         Assert.IsNull(Agents.ManagerSetupMark.Read(rig.Choices), "the mark of that hub goes");
+        Assert.IsFalse(Agents.ManagerSetupMark.RenameNoted(new Uri("http://100.64.0.9:8765/"), "db-1", "juno"), "and this run's note of its rename");
         Assert.AreEqual("nova", Agents.AgentSpellingNotes.Read(rig.Choices).Single().Agent, "its spelling goes, and another hub's stays");
         CollectionAssert.AreEqual(new[] { (new Uri(recorded), false) }, rig.Forgotten, "the PC forgets the hub");
     }
@@ -733,8 +794,10 @@ public sealed class SetupStoreTests
     }
 
     /// <summary>**A fleet key that Tailscale ended says L2's sentence and asks for the key again**: on the install's page a
-    /// paste makes a new key and Install again shows; before a server the key's page comes again though the box holds the
-    /// ended key. The bug: "Connect Tailscale again" with no way to connect it.</summary>
+    /// paste makes a new key and Install again shows, and a paste that made no key because this PC may not write the
+    /// policy file shows the line to add there, as on the key's page; before a server the key's page comes again though the
+    /// box holds the ended key. The bugs: "Connect Tailscale again" with no way to connect it; a paste on the install's
+    /// page whose line to add never shows, so that the page stands with no word of what to do.</summary>
     [TestMethod]
     public async Task An_ended_fleet_key_asks_for_the_key_again()
     {
@@ -750,6 +813,15 @@ public sealed class SetupStoreTests
         Assert.AreEqual(new FleetKeyException(FleetKeyFailure.FleetKeyEnded).Message, screen.Warning, "L2's own sentence");
         Assert.IsTrue(screen.Controls.Any(c => c.Kind == SetupControlKind.Paste));
         Assert.IsFalse(screen.Controls.Any(c => c.Words == SetupScreens.InstallAgainWords), "no Install again before a new key");
+        const string tagLine = "\"tag:founderizer\": [\"autogroup:admin\"],";
+        var unwritten = new FleetKeySetup(false, false, tagLine, PolicyPlace.Tailscale);
+        rig.Net.Setup = unwritten;
+        await rig.Store.SendKeyAsync("tskey-api-kEXAMPLE07-NOTAKEYNOTAKEY");
+        screen = SetupScreens.Of(rig.Store.State);
+        var lines = screen.Controls.SingleOrDefault(c => c.Id == "first-run-key-lines");
+        Assert.AreEqual((unwritten.Asks, tagLine), (lines?.Words, lines?.Line), "the line to add, with the key page's words over it");
+        Assert.IsFalse(screen.Controls.Any(c => c.Words == SetupScreens.InstallAgainWords), "no key was made");
+        rig.Net.Setup = new FleetKeySetup(true, true, null, PolicyPlace.Tailscale);
         rig.Net.Refuses = null;
         await rig.Store.SendKeyAsync("tskey-api-kEXAMPLE07-NOTAKEYNOTAKEY");
         Assert.AreEqual(SetupPage.Installing, rig.Store.State.Page);
@@ -833,7 +905,9 @@ public sealed class SetupStoreTests
     /// <summary>**A second first run after Start again, in the same run of the app, hands over again**: Start again stands
     /// on the manager's pages, after the first run's hand-over, and proof A runs twice with it between. The bugs: the
     /// hand-over's flag, or the first run's hand-over, that stays set, so the second run's build page stays for good; and
-    /// the old hub's kept connections that stay, so a new install at that address is never the one that the root jobs use.</summary>
+    /// the old hub's kept connections that stay, so a new install at that address is never the one that the root jobs use;
+    /// and the old run's check mark on "Help improve Founderizer" that stays, so the second run's page shows a card chosen
+    /// that the owner of the new fleet never pressed.</summary>
     [TestMethod]
     public async Task A_second_first_run_after_start_again_hands_over()
     {
@@ -849,6 +923,9 @@ public sealed class SetupStoreTests
         Assert.IsTrue(steps.All(st => st.State == StartAgain.StepState.Done), string.Join("; ", steps.Select(st => $"{st.Title} {st.Says}")));
         Assert.AreEqual(SetupPage.Welcome, rig.Store.State.Page);
         Assert.IsNull(rig.Store.HandedOver, "Start again takes the first run's hand-over away");
+        // The answer on "Help improve Founderizer" goes with the run, its check mark too, so the second run asks again.
+        Assert.AreEqual((null as string, null as string, null as bool?),
+                        (rig.Choices.Get(SetupChoiceNames.Reports), rig.Choices.Get(SetupChoiceNames.ReportsWaiting), rig.Store.State.SendsReports));
         // The connections of the hub that ended go with it (piece U4b-1, the Mac's StartAgain): a new install at the same
         // address is the one that the root jobs use, not the old user or port.
         Assert.IsNull(kept.Target(Founderizer.Setup.RootJobs.KeptConnections.HubMark, new Uri(hub)));
@@ -859,5 +936,175 @@ public sealed class SetupStoreTests
         Assert.AreNotEqual(hub, second.Install.ClaimedHub, "a new hub");
         Assert.AreEqual(second.ManagersServer!.Name, rig.Store.HandedOver!.Joined);
         Assert.AreNotEqual(firstServer, rig.Store.HandedOver.Joined);
+    }
+
+    /// <summary>**The manager's token page on the build page has Back, which goes back to the manager's choice and leaves
+    /// the hub's install as it is** (the Mac's <c>runs</c>: no Runs while the manager's token page shows on the build
+    /// page). The bug: Runs said yes there, so the page had no Back, Esc did nothing and Back's own way back to the choice
+    /// never ran: an owner who chose a provider whose token this PC does not hold could only paste a token.</summary>
+    [TestMethod]
+    public async Task The_managers_token_page_on_the_build_page_has_Back_to_the_managers_choice()
+    {
+        await using var rig = new SetupRig();
+        rig.Clouds[CloudProvider.Hetzner].Refuses = order => order.Use == CloudServerUse.Agent ? new CloudException(CloudFailure.NoRoom, CloudProvider.Hetzner) : null;
+        await Built(rig);
+        await rig.Until(x => x.ManagersRefusal is not null && x.ManagersCloud?.Offer is not null && x.Install.Checklist is not null,
+                        "the refusal of the manager's server, its offer again, and the hub's install");
+        Assert.IsTrue(rig.Store.ShowsBuild && rig.Store.Runs, "the build page waits for the manager's choice, with no Back");
+
+        rig.Store.ManagersAt(CloudProvider.DigitalOcean);
+        var s = rig.Store.State;
+        Assert.AreEqual(CloudProvider.DigitalOcean, s.ManagersToken, "a provider whose token this PC does not hold: its token page");
+        Assert.IsTrue(rig.Store.ShowsBuild);
+        Assert.IsFalse(rig.Store.Runs, "the token page has Back");
+        var screen = SetupScreens.Of(s, rig.Store.Runs, rig.Store.ShowsBuild);
+        Assert.AreEqual((SetupScreens.TokenTitle(CloudProvider.DigitalOcean), true), (screen.Title, screen.Back));
+
+        rig.Store.Back();
+        s = await rig.Until(x => x.ManagersToken is null && x.ManagersCloud is { Provider: CloudProvider.Hetzner, Offer: not null },
+                            "the manager's choice at the hub's provider again");
+        Assert.AreEqual((SetupPage.Installing, null as CloudProvider?), (s.Page, s.ManagersProvider), "Back goes to the choice, on the build page");
+        Assert.IsNotNull(s.Install.Checklist, "the hub's install stays as it is");
+        Assert.IsTrue(rig.Store.Runs, "the choice that waits has no Back again");
+    }
+
+    /// <summary>**A press of the manager's server while its offer loads makes nothing and keeps the refusal's words**, so
+    /// that the first run still waits for that server; once the offer is there, the press makes it. The bug: the press
+    /// (Enter on the build page) took the refusal away first and then asked for a server that it could not make, which can
+    /// let the run hand over with no server for the manager.</summary>
+    [TestMethod]
+    public async Task A_press_of_the_managers_server_while_its_offer_loads_keeps_the_refusal()
+    {
+        await using var rig = new SetupRig();
+        var hetzner = rig.Clouds[CloudProvider.Hetzner];
+        var refusals = 0;
+        hetzner.Refuses = order => order.Use == CloudServerUse.Agent && Interlocked.Increment(ref refusals) == 1
+            ? new CloudException(CloudFailure.NoRoom, CloudProvider.Hetzner) : null;
+        // The second read of the manager's offer (the one after the refusal) waits for the test.
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        hetzner.Offering = use => use == CloudServerUse.Agent && Interlocked.Increment(ref reads) == 2 ? held.Task : null;
+        await Built(rig);
+        var s = await rig.Until(x => x.ManagersRefusal is not null && x.Install.Checklist is not null, "the refusal and the hub's install");
+        Assert.IsNull(s.ManagersCloud!.Offer, "the offer loads again");
+        Assert.IsTrue(rig.Store.ManagersHolds);
+        int Made() { lock (hetzner.Orders) return hetzner.Orders.Count(o => o.Use == CloudServerUse.Agent); }
+        var before = Made();
+
+        rig.Store.MakeManagersServerAgain();
+        Assert.AreEqual(s.ManagersRefusal, rig.Store.State.ManagersRefusal, "the refusal's words stay");
+        Assert.IsTrue(rig.Store.ManagersHolds, "the run still waits for the manager's server");
+        Assert.AreEqual(before, Made(), "nothing was asked for");
+
+        held.SetResult();
+        await rig.Until(x => x.ManagersCloud?.Offer is not null, "the offer");
+        // The read's own end comes a moment after its offer: the press makes nothing until then.
+        for (var i = 0; i < SetupRig.HangReads && Made() == before; i++)
+        {
+            rig.Store.MakeManagersServerAgain();
+            await Task.Delay(10);
+        }
+        await rig.Until(x => x.ManagersServer?.Address is not null, "the manager's server that the press made");
+        Assert.AreEqual(before + 1, Made());
+    }
+
+    /// <summary>**The answer on "Help improve Founderizer" reaches a hub that answers this PC only after the claim**: the
+    /// claim's own try has no reading of the new hub, and the next reading of the owner's store delivers the answer, once,
+    /// and ends the wait; the check mark stays. The bug: one try at the claim, so the answer of an owner whose hub had not
+    /// answered yet never reached it, and the hub's switch stayed off though the owner chose to send.</summary>
+    [TestMethod]
+    public async Task The_answer_on_reports_reaches_a_hub_that_answers_after_the_claim()
+    {
+        await using var rig = new SetupRig();
+        await Built(rig, ServersStep.One);
+        int Posted() { lock (rig.Calls.Posts) return rig.Calls.Posts.Count(p => p == "ui/error-reports"); }
+        await rig.Until(x => x.Install.Checklist is not null && rig.Connected.Count == 1, "the claim and the hub's install");
+        await Task.Delay(50);
+        Assert.AreEqual((0, "send"), (Posted(), rig.Choices.Get(SetupChoiceNames.ReportsWaiting)),
+                        "with no reading at the claim nothing went, and the answer waits");
+
+        rig.Fleet = SetupRig.NewFleet();
+        rig.Store.OwnerChanged();
+        await rig.Until(_ => rig.Choices.Get(SetupChoiceNames.ReportsWaiting) is null, "the answer at the hub's first reading");
+        await rig.Until(x => x.HandedOver, "the hand-over");
+        rig.Store.OwnerChanged();
+        await Task.Delay(50);
+        Assert.AreEqual(1, Posted(), "once");
+        Assert.AreEqual("send", rig.Choices.Get(SetupChoiceNames.Reports), "the check mark stays");
+    }
+
+    /// <summary>**An address typed with its user and its port is the server, its user and its port, also an IPv6 address
+    /// in its brackets** (Other VPS; the port is the owner's for that host). The bug: "[2001:db8::1]:2222" kept its port
+    /// in the host ("2001:db8::1]:2222", port 22), so the check went to no server.</summary>
+    [TestMethod]
+    public void An_address_with_its_user_and_port_is_read_also_for_an_IPv6_address_in_brackets()
+    {
+        foreach (var (typed, host, user, port) in new[]
+                 {
+                     ("203.0.113.10", "203.0.113.10", "root", 22), ("admin@203.0.113.10:2222", "203.0.113.10", "admin", 2222),
+                     ("[2001:db8::1]:2222", "2001:db8::1", "root", 2222), ("root@[2001:db8::1]:2222", "2001:db8::1", "root", 2222),
+                     ("[2001:db8::1]", "2001:db8::1", "root", 22), ("2001:db8::1", "2001:db8::1", "root", 22),
+                 })
+        {
+            var target = SetupStore.Target(typed);
+            Assert.AreEqual((host, user, port, host), (target.Host, target.User, target.Port, target.PortGivenFor), typed);
+            Assert.IsNull(target.Problem, typed);
+        }
+    }
+
+    /// <summary>**A fleet key that Tailscale ended under the manager's own server, at its build or at its join, is the
+    /// fleet's ended key**: the key's page comes again before the next server; a join that it stopped waits for the
+    /// network's key, its record says so, and the hand-over gives the server to the manager's setup, which joins it after a
+    /// new key. The bugs: only the hub's build set the mark, so the next card went on with the ended key and stopped at it
+    /// again; a join that it stopped was a plain stop.</summary>
+    [TestMethod]
+    public async Task An_ended_key_at_the_managers_server_asks_for_the_key_again_and_keeps_the_server()
+    {
+        await using var rig = new SetupRig();
+        rig.Net.Refuses = name => name == "worker-2" ? new FleetKeyException(FleetKeyFailure.FleetKeyEnded) : null;
+        await Built(rig);
+        var s = await rig.Until(x => x.ManagersCloud?.KeyEnded == true, "the manager's build, stopped by the ended key");
+        Assert.IsTrue(s.FleetKeyEnded, "the key's page comes again before the next server");
+        Assert.AreEqual(0, rig.Clouds[CloudProvider.Hetzner].Orders.Count(o => o.Use == CloudServerUse.Agent), "no server was asked for");
+
+        await using var join = new SetupRig { Fleet = SetupRig.NewFleet() };
+        // Only the join asks for a key by the server's private address.
+        join.Net.Refuses = name => name.StartsWith("100.64.", StringComparison.Ordinal) ? new FleetKeyException(FleetKeyFailure.FleetKeyEnded) : null;
+        await Built(join);
+        s = await join.Until(x => x.ManagerInstall.Failure is not null, "the join's stop");
+        Assert.IsTrue(s.ManagerInstall.NeedsNetworkKey && s.FleetKeyEnded, "the join waits for the network's key");
+        Assert.AreEqual(new FleetKeyException(FleetKeyFailure.FleetKeyEnded).Message, s.ManagerInstall.NetworkFailure);
+        Assert.IsTrue(join.Records.Installs.All().Single(r => r.Kind == InstallKind.Join).WaitsForNetwork, "its record says so");
+        s = await join.Until(x => x.HandedOver, "the hand-over");
+        Assert.AreEqual(s.ManagersServer, join.Store.HandedOver!.Made, "the manager's setup gets the server");
+    }
+
+    /// <summary>**A new server's name comes only from a reading of this PC's network** (the Mac's
+    /// <c>CloudServers.newName</c>): with none after five reads, the build stops before a join key and before the
+    /// provider is asked, with the line of a PC that is not on its private network over the press, whose list is read
+    /// again; with a reading the press makes the server. The bug: no reading counted as "no device", so a new server took
+    /// "worker-1" while the hub's worker-1 was there, and its install went to the hub's server.</summary>
+    [TestMethod]
+    public async Task A_new_server_is_named_only_from_a_reading_of_this_PCs_network()
+    {
+        await using var rig = new SetupRig();
+        rig.ThroughTheFirstPages(ServersStep.One);
+        rig.Store.ChooseProvider(CloudProvider.Hetzner);
+        await rig.Until(x => x.Cloud?.Offer is not null, "the hub's offer");
+        rig.Status.Connected = false;
+        var reads = rig.Status.Reads;
+        Assert.IsTrue(rig.Store.MakeFleet());
+        var s = await rig.Until(x => x.Cloud is { Stage: CloudStep.Stage.Choosing, Stopped: CloudStep.Stage.Making, Offer: not null }, "the stop and the list again");
+        Assert.AreEqual(Founderizer.Core.PairingCode.NotOnNetworkWords, s.Cloud!.Failure);
+        Assert.AreEqual(CloudStep.NameReads, rig.Status.Reads - reads, "five reads before the stop");
+        Assert.AreEqual((0, 0), (rig.Net.Keys.Count, rig.Clouds[CloudProvider.Hetzner].Orders.Count), "no key and no call for a server");
+
+        rig.Status.Connected = true;
+        // The list's read ends a moment after its offer shows: until then a press makes nothing.
+        var pressed = false;
+        for (var i = 0; i < SetupRig.HangReads && !(pressed = rig.Store.MakeFleet()); i++) await Task.Delay(10);
+        Assert.IsTrue(pressed);
+        await rig.Until(x => x.Install.Checklist is not null, "the hub's install");
+        Assert.AreEqual("worker-1", rig.Clouds[CloudProvider.Hetzner].Orders.Single().Name);
     }
 }

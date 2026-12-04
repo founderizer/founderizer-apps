@@ -14,12 +14,15 @@ public enum VaultBrowser {
     /// update on 4 November 2026, Setup Assistant held a Mac Studio's session for more than five hours, and the agents
     /// got no answer. Until the launch ends, browser work is refused at once: it keeps no later job of the queue
     /// waiting, and it fills no page hours after its request.
-    public static func launchEnded() { launch.withLock { $0 = true } }
-    private static let launch = OSAllocatedUnfairLock(initialState: false)
+    public static func launchEnded() { launch.withLock { $0 = .ended } }
+    /// The app's launch: it only ends, and never starts again.
+    enum Launch: Sendable { case running, ended }
+    private static let launch = OSAllocatedUnfairLock(initialState: Launch.running)
+    private static var launched: Bool { launch.withLock { $0 == .ended } }
 
     /// The only way of the browser's work to the main thread: refused at once before the launch ended.
     static func onMainThread<T: Sendable>(_ work: @MainActor @Sendable () throws -> T) async throws -> T {
-        guard launch.withLock({ $0 }) else { throw VaultFailure.vaultStarting }
+        guard launched else { throw VaultFailure.vaultStarting }
         return try await MainActor.run(body: work)
     }
 
@@ -417,7 +420,7 @@ public enum VaultBrowser {
     /// Mac's reading, with nobody there) shows no question of macOS; without it (the installer, with a person there)
     /// macOS asks now and waits for the answer, on a thread of its own.
     static func chromeCause(quiet: Bool) async -> (cause: String, number: Int?) {
-        guard launch.withLock({ $0 }) else { return ("launching", nil) }
+        guard launched else { return ("launching", nil) }
         // The HTTP discovery request is passive. Approval-only Chrome returns 404.
         return await chooseBrowser(candidateBrowsers(), devTools: { id -> (cause: String, number: Int?)? in
             guard let endpoint = await SignInBrowser.discover(id, checkPages: true) else { return nil }
@@ -432,9 +435,7 @@ public enum VaultBrowser {
             // after the tick would read the words of Automation, the wrong cause. The Mac's reading starts nothing.
             guard !quiet, await startChrome() else { return ("not_running", nil) }
         }
-        let allowed = quiet ? permission(ask: false) : await withCheckedContinuation { (asked: CheckedContinuation<OSStatus, Never>) in
-            Thread.detachNewThread { asked.resume(returning: permission(ask: true)) }
-        }
+        let allowed = quiet ? permission(ask: false) : await askedPermission()
         switch allowed {
         case 0: break
         case -1744: return ("not_asked", nil)
@@ -576,8 +577,44 @@ public enum VaultBrowser {
         return running.isEmpty ? [chromeID] : running
     }
 
-    /// A question of macOS that waits on the screen now (`chromeReady`).
-    private static let asking = OSAllocatedUnfairLock(initialState: false)
+    /// **macOS's question about Chrome**: none on the screen (`idle`), or one that waits for a person (`asking`), with
+    /// the callers that wait for its answer. One question at a time, for a job's `chromeReady` (which waits for no
+    /// answer) and for the installer's check (which waits): the check no longer asks a second time beside a job's
+    /// question.
+    private enum Question: Sendable {
+        case idle
+        case asking([CheckedContinuation<OSStatus, Never>])
+    }
+    private static let question = OSAllocatedUnfairLock(initialState: Question.idle)
+
+    /// Puts the question on the screen unless one is there, on a thread of its own; `waiter` gets the answer.
+    private static func ask(_ waiter: CheckedContinuation<OSStatus, Never>?) {
+        let asks = question.withLock { (state: inout Question) -> Bool in
+            switch state {
+            case .idle:
+                state = .asking(waiter.map { [$0] } ?? [])
+                return true
+            case .asking(let waiters):
+                state = .asking(waiters + (waiter.map { [$0] } ?? []))
+                return false
+            }
+        }
+        guard asks else { return }
+        Thread.detachNewThread {
+            let answer = permission(ask: true)
+            let waiters = question.withLock { (state: inout Question) -> [CheckedContinuation<OSStatus, Never>] in
+                defer { state = .idle }
+                if case .asking(let waiters) = state { return waiters }
+                return []
+            }
+            for waiter in waiters { waiter.resume(returning: answer) }
+        }
+    }
+
+    /// macOS's answer, after its question when it has not asked yet: the one that waits on the screen, or a new one.
+    private static func askedPermission() async -> OSStatus {
+        await withCheckedContinuation { (asked: CheckedContinuation<OSStatus, Never>) in ask(asked) }
+    }
     private static let log = Logger(subsystem: "com.founderizer.vault", category: "browser")
 
     /// **Chrome runs, and this app may control it**, read before any script and off the main thread (the spec,
@@ -585,7 +622,7 @@ public enum VaultBrowser {
     /// macOS ask its question, while the script waits with nobody there to answer it. Where macOS has not asked yet, it
     /// asks now, once, on a thread of its own, and this job says so at once: a person at the Mac clicks Allow.
     static func chromeReady() throws {
-        guard launch.withLock({ $0 }) else { throw VaultFailure.vaultStarting }
+        guard launched else { throw VaultFailure.vaultStarting }
         guard !NSRunningApplication.runningApplications(withBundleIdentifier: chromeID).isEmpty else {
             throw VaultFailure.chromeNotRunning
         }
@@ -593,9 +630,7 @@ public enum VaultBrowser {
         case 0: return
         case -1744:
             // The question waits on the screen for a person, and one is enough: each job meanwhile asks no other one.
-            if asking.withLock({ (on: inout Bool) -> Bool in defer { on = true }; return !on }) {
-                Thread.detachNewThread { _ = permission(ask: true); asking.withLock { $0 = false } }
-            }
+            ask(nil)
             throw VaultFailure.chromeNotAsked
         case -1743: throw VaultFailure.chromeRefused
         case -600: throw VaultFailure.chromeNotRunning
@@ -1052,81 +1087,160 @@ public enum VaultBrowser {
     /// went, a look comes after 3 seconds and then each second, until three looks give the same answer at the same
     /// address, 15 seconds at most (else `signinUnknown`): `none` is signed in, `otp` the code (once, with a seed),
     /// `password` the site's refusal (unknown when nothing shows that the page took the submit: `pressed`, which a page
-    /// can ignore, or `not-sent`), and a tab that left the site or closed is `left`, no failure: the login went, and the
-    /// agent looks at the page. An answer of no page's words keeps its tab, so that a last look wipes it. The whole job
+    /// can ignore, or `not-sent`; and always unknown after the code, as the code page came only after the site took the
+    /// password), and a tab that left the site or closed is `left`, no failure: the login went, and the agent looks at
+    /// the page. An end is final: a later answer gives the same move. An answer of no page's words keeps its tab, so that a last look wipes it. The whole job
     /// takes 50 seconds at most; the helper waits 90.
     struct SignInFlow {
         enum Move: Equatable {
             case step(tab: Int, after: Double), look(tab: Int, after: Double), code(tab: Int)
             case signedIn(code: Bool), left(code: Bool), failed(VaultFailure)
         }
-        enum Phase { case first, user, second, sent, code, coded }
+
+        /// The looks after a submit: in which tab, since when, and the answers so far.
+        struct Watch: Equatable {
+            let tab: Int
+            let since: Double
+            var seen: [[String]] = []
+        }
+
+        /// **Where a sign-in is.** Each case holds only what its next answer needs: the tab exists from the first step
+        /// that a tab answered, and `held` (nothing shows that the page took the submit) only for the password's
+        /// submit, whose refusal it judges. The code's own submit says nothing of the password: the code page came
+        /// only after the site took the password. `ended` is the end: it gives its move again, and changes no more.
+        enum Phase: Equatable {
+            /// The first step, in any tab of the origin: nothing typed.
+            case first
+            /// The user name went in `tab`: looks for the password page, until `since` + `looks`.
+            case user(tab: Int, since: Double)
+            /// The password page in `tab`: the step once more there.
+            case second(tab: Int)
+            /// The password went: looks for the end.
+            case sent(Watch, held: Bool)
+            /// The site asks for the code in `tab`.
+            case code(tab: Int)
+            /// The code went: looks for the end.
+            case coded(Watch)
+            /// The flow ended with `move`. `tab`: the tab that a last look wipes (0: none). `typed`: the password went,
+            /// or can have gone.
+            case ended(Move, tab: Int, typed: Bool)
+        }
         static let noForm = 10.0, looks = 15.0, settle = 3.0, job = 50.0
 
         let seed: Bool
         private(set) var phase = Phase.first
-        /// The tab that answered the first step that typed; 0 before.
-        private(set) var tab = 0
-        /// The password went, or can have gone: an end after it never asks for the sign-in page again.
-        private(set) var typed = false
-        private var coded = false, held = false, since = 0.0, seen: [[String]] = []
 
         init(seed: Bool) { self.seed = seed }
+
+        /// The tab that answered the first step that typed (or an answer of no page's words); 0 before.
+        var tab: Int {
+            switch phase {
+            case .first: return 0
+            case .user(let tab, _), .second(let tab), .code(let tab), .ended(_, let tab, _): return tab
+            case .sent(let watch, _), .coded(let watch): return watch.tab
+            }
+        }
+
+        /// The password went, or can have gone: an end after it never asks for the sign-in page again.
+        var typed: Bool {
+            switch phase {
+            case .first, .user, .second: return false
+            case .sent, .code, .coded: return true
+            case .ended(_, _, let typed): return typed
+            }
+        }
 
         /// The move after an answer of the step, of a look (with its address) or of the code, at `now` seconds.
         mutating func next(_ answer: String, tab id: Int = 0, address: String = "", at now: Double) -> Move {
             switch phase {
+            case .ended(let move, _, _):
+                return move
             case .first, .second:
+                let current = tab
                 switch answer {
                 case "filled", "pressed", "not-sent":
-                    typed = true
-                    guard id > 0, phase == .first || id == tab else { return .failed(.signinUnknown) }
-                    tab = id; held = answer != "filled"
-                    return watch(.sent, at: now)
+                    guard id > 0, phase == .first || id == current else {
+                        return end(.failed(.signinUnknown), tab: current, typed: true)
+                    }
+                    return watch(.sent(Watch(tab: id, since: now), held: answer != "filled"), at: now)
                 case "user" where phase == .first && id > 0:
-                    tab = id; phase = .user; since = now
-                    return within(since + Self.looks, .look(tab: tab, after: 1), at: now) ?? .failed(.signinChallenge)
-                case "user": return .failed(.signinChallenge)
+                    phase = .user(tab: id, since: now)
+                    return within(now + Self.looks, .look(tab: id, after: 1), at: now)
+                        ?? end(.failed(.signinChallenge), tab: id, typed: false)
+                case "user": return end(.failed(.signinChallenge), tab: current, typed: false)
                 case "no-form" where phase == .first:
-                    return within(Self.noForm, .step(tab: 0, after: 1), at: now) ?? .failed(.signinNoForm)
+                    return within(Self.noForm, .step(tab: 0, after: 1), at: now) ?? end(.failed(.signinNoForm), tab: 0, typed: false)
                 default:
-                    if id > 0 { tab = id }      // an answer of no page's words can come after the script typed
-                    return .failed(VaultBrowser.fillFailure(answer))
+                    // An answer of no page's words can come after the script typed: its tab gets the last look.
+                    return end(.failed(VaultBrowser.fillFailure(answer)), tab: id > 0 ? id : current, typed: false)
                 }
-            case .user:
+            case .user(let tab, let since):
                 if answer == "password" {
-                    phase = .second
-                    return within(Self.job, .step(tab: tab, after: 0), at: now) ?? .failed(.signinChallenge)
+                    phase = .second(tab: tab)
+                    return within(Self.job, .step(tab: tab, after: 0), at: now) ?? end(.failed(.signinChallenge), tab: tab, typed: false)
                 }
                 // A tab on another origin is looked at again: a site can pass through one for a moment.
-                if answer == "closed" { return .failed(.signinChallenge) }
-                return within(since + Self.looks, .look(tab: tab, after: 1), at: now) ?? .failed(.signinChallenge)
-            case .code:
-                guard ["filled", "pressed", "not-sent"].contains(answer) else { return .failed(VaultBrowser.codeFailure(answer)) }
-                coded = true; held = answer != "filled"
-                return watch(.coded, at: now)
-            case .sent, .coded:
-                seen.append([answer, address])
-                guard answer != "loading", seen.count >= 3, Set(seen.suffix(3)).count == 1 else {
-                    return within(since + Self.looks, .look(tab: tab, after: 1), at: now) ?? .failed(.signinUnknown)
+                if answer == "closed" { return end(.failed(.signinChallenge), tab: tab, typed: false) }
+                return within(since + Self.looks, .look(tab: tab, after: 1), at: now) ?? end(.failed(.signinChallenge), tab: tab, typed: false)
+            case .code(let tab):
+                guard ["filled", "pressed", "not-sent"].contains(answer) else {
+                    return end(.failed(VaultBrowser.codeFailure(answer)), tab: tab, typed: true)
                 }
-                switch answer {
-                case "none": return .signedIn(code: coded)
-                case "left", "closed": return .left(code: coded)
-                case "otp" where phase == .sent && seed:
-                    phase = .code
-                    return within(Self.job, .code(tab: tab), at: now) ?? .failed(.signinUnknown)
-                case "otp": return .failed(.signinCode)
-                case "password": return .failed(held ? .signinUnknown : .signinRefused)
-                default: return .failed(.signinUnknown)
+                return watch(.coded(Watch(tab: tab, since: now)), at: now)
+            case .sent(var watch, let held):
+                watch.seen.append([answer, address])
+                phase = .sent(watch, held: held)
+                guard let settled = settled(watch, at: now) else {
+                    return within(watch.since + Self.looks, .look(tab: watch.tab, after: 1), at: now)
+                        ?? end(.failed(.signinUnknown), tab: watch.tab, typed: true)
+                }
+                switch settled {
+                case "none": return end(.signedIn(code: false), tab: watch.tab, typed: true)
+                case "left", "closed": return end(.left(code: false), tab: watch.tab, typed: true)
+                case "otp" where seed:
+                    phase = .code(tab: watch.tab)
+                    return within(Self.job, .code(tab: watch.tab), at: now) ?? end(.failed(.signinUnknown), tab: watch.tab, typed: true)
+                case "otp": return end(.failed(.signinCode), tab: watch.tab, typed: true)
+                case "password": return end(.failed(held ? .signinUnknown : .signinRefused), tab: watch.tab, typed: true)
+                default: return end(.failed(.signinUnknown), tab: watch.tab, typed: true)
+                }
+            case .coded(var watch):
+                watch.seen.append([answer, address])
+                phase = .coded(watch)
+                guard let settled = settled(watch, at: now) else {
+                    return within(watch.since + Self.looks, .look(tab: watch.tab, after: 1), at: now)
+                        ?? end(.failed(.signinUnknown), tab: watch.tab, typed: true)
+                }
+                switch settled {
+                case "none": return end(.signedIn(code: true), tab: watch.tab, typed: true)
+                case "left", "closed": return end(.left(code: true), tab: watch.tab, typed: true)
+                case "otp": return end(.failed(.signinCode), tab: watch.tab, typed: true)
+                // The site took the password (its code page came), so a password page after the code is no refusal of
+                // the saved password.
+                default: return end(.failed(.signinUnknown), tab: watch.tab, typed: true)
                 }
             }
         }
 
+        /// The answer of three looks in a row that gave the same answer at the same address, other than `loading`.
+        private func settled(_ watch: Watch, at now: Double) -> String? {
+            guard let last = watch.seen.last, last[0] != "loading", watch.seen.count >= 3, Set(watch.seen.suffix(3)).count == 1 else {
+                return nil
+            }
+            return last[0]
+        }
+
         /// The looks after a submit, from now.
         private mutating func watch(_ next: Phase, at now: Double) -> Move {
-            phase = next; since = now; seen = []
-            return within(now + Self.looks, .look(tab: tab, after: Self.settle), at: now) ?? .failed(.signinUnknown)
+            phase = next
+            let tab = self.tab
+            return within(now + Self.looks, .look(tab: tab, after: Self.settle), at: now) ?? end(.failed(.signinUnknown), tab: tab, typed: true)
+        }
+
+        /// The end of the flow.
+        private mutating func end(_ move: Move, tab: Int, typed: Bool) -> Move {
+            phase = .ended(move, tab: tab, typed: typed)
+            return move
         }
 
         /// The move, when its wait ends by `limit` and by the end of the whole job; else nil.
@@ -1162,7 +1276,7 @@ public enum VaultBrowser {
     /// cannot give, or `signinUnknown`, never words that ask for the sign-in page again, which would invite a second
     /// typing. After a failure, a last look wipes what the tab still holds.
     static func signIn(_ login: VaultLogin) async throws -> (code: Bool, left: Bool) {
-        guard launch.withLock({ $0 }) else { throw VaultFailure.vaultStarting }
+        guard launched else { throw VaultFailure.vaultStarting }
         if let seed = login.totp { _ = try totp(seed: seed, at: Date().timeIntervalSince1970) }
         let step = try stepScript(login), check = try lookScript(login.origin)
         let browser = try await signInTabs(login.origin)
@@ -1173,15 +1287,14 @@ public enum VaultBrowser {
             return Double(gone.seconds) + Double(gone.attoseconds) / 1e18
         }
         var flow = SignInFlow(seed: login.totp != nil)
-        var move = SignInFlow.Move.step(tab: 0, after: 0), stepping = false
+        // The move that runs: it changes only after its answer, so an error belongs to it (`stepping`).
+        var move = SignInFlow.Move.step(tab: 0, after: 0)
         do {
             while true {
                 switch move {
                 case .step(let id, let after):
                     try await Task.sleep(for: .seconds(after))
-                    stepping = true
                     let said = try await browser.tab(origin: login.origin, script: step, id: id)
-                    stepping = false
                     move = flow.next(said.answer, tab: said.id, at: now())
                 case .look(let id, let after):
                     try await Task.sleep(for: .seconds(after))
@@ -1197,6 +1310,7 @@ public enum VaultBrowser {
                 }
             }
         } catch {
+            let stepping = if case .step = move { true } else { false }
             if flow.tab > 0 { _ = try? await browser.look(origin: login.origin, script: check, id: flow.tab) }
             if let chrome = error as? VaultChromeError, flow.typed || stepping {
                 log.notice("sign-in: Chrome error \(chrome.number, privacy: .public) \(flow.typed ? "after the fill" : "during a step", privacy: .public)")

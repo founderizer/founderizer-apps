@@ -318,9 +318,28 @@ public struct TokenStats: Sendable, Equatable {
 /// separator too, as a sheet writes it (Spanish 4.470), so it lines up under 57.007 in a column. Never in the form of the
 /// Mac's region, which wrote $2.545 for two thousand dollars in English.
 public enum TokenFormat {
+    private final class LanguageCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bundleID: ObjectIdentifier?
+        private var locale = Locale(identifier: "en")
+        func get() -> Locale {
+            let bundle = Localized.bundle
+            let id = ObjectIdentifier(bundle)
+            return lock.withLock {
+                if bundleID == id { return locale }
+                let resolved = Locale(identifier: AgentPrompt.language(of: bundle) ?? "en")
+                bundleID = id
+                locale = resolved
+                return resolved
+            }
+        }
+    }
+
+    private static let languageCache = LanguageCache()
+
     /// The locale of the language of the app's words now, as `AgentPrompt.language(of:)` reads it: the app's first
     /// language for this user, or the language of a test's table of one language.
-    public static var language: Locale { Locale(identifier: AgentPrompt.language(of: Localized.bundle) ?? "en") }
+    public static var language: Locale { languageCache.get() }
 
     /// A count of tokens, short, in the language's form: 737K and 4.47B in English.
     public static func tokens(_ count: Int, in locale: Locale = language) -> String {
@@ -359,6 +378,7 @@ public enum TokenFormat {
     /// `english`'s group and decimal marks as `locale` writes them, each mark at once, so "," and "." never swap twice.
     private static func marks(_ english: String, of locale: Locale) -> String {
         let group = locale.groupingSeparator ?? ",", decimal = locale.decimalSeparator ?? "."
+        if group == "," && decimal == "." { return english }
         return english.map { $0 == "," ? group : $0 == "." ? decimal : String($0) }.joined()
     }
 }

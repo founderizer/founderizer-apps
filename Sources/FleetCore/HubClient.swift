@@ -775,6 +775,32 @@ public final class HubClient: Sendable {
         return series
     }
 
+    /// **Fleet-wide per-task tokens by day, agent, task and model** (`GET /ui/costs?by=day,agent,task,model`), shared
+    /// across every agent's Tasks table, drilldown modal, and `TaskPanel` so delegated subtasks show their real cost and
+    /// every view draws on its first frame.
+    public func fleetTaskTokenSeries(hub: URL, database: String, from: String) async throws -> TaskTokenSeries {
+        var parts = URLComponents(url: hub.appendingPathComponent("ui/costs"), resolvingAgainstBaseURL: false)!
+        parts.queryItems = [.init(name: "db", value: database), .init(name: "from", value: from),
+                            .init(name: "by", value: TaskTokenSeries.fleetParts.joined(separator: ","))]
+        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: 16_777_216)
+        guard let series = try JSONDecoder().decode(TaskTokenSeries.self, from: data).checkedFleet(database: database) else {
+            throw HubError.invalidResponse
+        }
+        return series
+    }
+
+    /// **Rolling 24-hour fleet-wide per-task tokens by hour, agent, task and model** (`GET /ui/costs?by=hour,agent,task,model`).
+    public func hourlyFleetTaskTokenSeries(hub: URL, database: String, from: String) async throws -> TaskTokenSeries {
+        var parts = URLComponents(url: hub.appendingPathComponent("ui/costs"), resolvingAgainstBaseURL: false)!
+        parts.queryItems = [.init(name: "db", value: database), .init(name: "from", value: from),
+                            .init(name: "by", value: TaskTokenSeries.fleetHourlyParts.joined(separator: ","))]
+        let (data, _) = try await boundedArtifactRead(URLRequest(url: parts.url!), limit: 16_777_216)
+        guard let series = try JSONDecoder().decode(TaskTokenSeries.self, from: data).checkedFleetHourly(database: database) else {
+            throw HubError.invalidResponse
+        }
+        return series
+    }
+
     /// **The hub's record of its own server** (`GET /ui/vault`, its `hub`: the machine's name, its address and the
     /// fleet's `access` entry for it), or nil from a hub that names none. The key of this Mac needs it for a hub's
     /// server that runs no agent, which `machines` does not name (`OwnerKeyPlan.record`). It reads these two fields of

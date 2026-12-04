@@ -3,94 +3,189 @@ import FleetCore
 import Foundation
 
 final class ScreenSharingTunnels: @unchecked Sendable {
+    /// The tunnels' state, and nothing slow: a close never waits behind an open's 20 seconds of SSH and greetings.
     private let queue = DispatchQueue(label: "fleet.screen-sharing")
+    /// The slow steps of an open, one open at a time as before: SSH's master, its forward and the greeting.
+    private let opening = DispatchQueue(label: "fleet.screen-sharing.open")
+    /// The slow steps of a close: the end of SSH and of the relay.
+    private let closing = DispatchQueue(label: "fleet.screen-sharing.close")
     // `port` is what Screen Sharing opens: the relay's for an agent's screen on a Linux server, which checks the line
     // on each of Screen Sharing's own connections (ScreenRelay), and the tunnel's own `inner` port for a Mac.
     private struct Connection {
         let process: Process; let port: Int; let folder: URL; let inner: Int; let relay: ScreenRelay?
+        func same(_ other: Connection) -> Bool { process === other.process }
     }
-    private var connections: [ScreenSharingConnection: Connection] = [:]
+
+    /// **The line of the service's calls, on `queue`.** Each `open` and `close` takes the next number of the line as
+    /// it arrives, before any slow step. An open counts (`wanted`) only while no `closeAll` came, and no `close` of its
+    /// machine came after it: so `closeAll` (the app went away) ends every open, also one that waits on `opening` or
+    /// comes later, and a `close` ends each open of its machine that came before it, while a later open may serve
+    /// again. `tunnels` holds only tunnels that serve, and a tunnel ends only at the hand that took it out of `tunnels`
+    /// (`close`, `closeAll` or `drop`), so no `Process` is ended twice. An open that is no longer wanted ends what it
+    /// made itself, and keeps nothing.
+    private var tunnels: [ScreenSharingConnection: Connection] = [:]
+    private var arrivals = 0
+    private var closedAt: [ScreenSharingConnection: Int] = [:]
+    private var closedAll = false
     /// The app's ledger of its SSH accounts (`SSHKeyLedger`), which this service only reads: a record with the app's
     /// own key gets the master in app mode once the app's gate got in to that account.
     private static let ledger = SSHKeyLedger(folder: SSHKeyLedger.folder)
 
-    // XPC reply blocks are delivered on this private queue only.
+    // XPC reply blocks are delivered on these private queues only.
     private struct Reply: @unchecked Sendable { let call: (Int, String) -> Void }
     private struct Closed: @unchecked Sendable { let call: () -> Void }
+
+    private static let notOpened = "A local Screen Sharing connection could not be opened."
 
     func open(_ data: Data, reply: @escaping (Int, String) -> Void) {
         let reply = Reply(call: reply)
         queue.async {
             guard let request = self.request(data) else { reply.call(0, "The machine connection is invalid."); return }
-            if let existing = self.connections[request] {
-                if existing.relay?.refused == true {       // a connection of Screen Sharing met another program
-                    self.stop(existing); self.connections.removeValue(forKey: request)
-                    reply.call(0, ScreenGreeting.foreignDetail); return
+            self.arrivals += 1
+            let ticket = self.arrivals
+            self.opening.async {
+                let answer = self.open(request, ticket: ticket)
+                reply.call(answer.port, answer.detail)
+            }
+        }
+    }
+
+    /// Whether the open of `request` with this place in the line still counts. On `queue`.
+    private func wanted(_ request: ScreenSharingConnection, _ ticket: Int) -> Bool {
+        !closedAll && ticket > closedAt[request, default: 0]
+    }
+
+    /// One open, on `opening`.
+    private func open(_ request: ScreenSharingConnection, ticket: Int) -> (port: Int, detail: String) {
+        let existing: Connection?? = queue.sync { wanted(request, ticket) ? .some(tunnels[request]) : .none }
+        guard let existing else { return (0, Self.notOpened) }
+        if let existing {
+            if existing.relay?.refused == true {       // a connection of Screen Sharing met another program
+                drop(existing, for: request)
+                return (0, ScreenGreeting.foreignDetail)
+            }
+            // The greeting reads the tunnel off the state queue; the tunnel counts only if it is still the one there.
+            let greets = existing.process.isRunning && greeting(port: existing.inner, request) == .expected
+            let serves: Bool? = queue.sync {
+                guard wanted(request, ticket) else { return nil }
+                return greets && tunnels[request]?.same(existing) == true
+            }
+            switch serves {
+            case nil: return (0, Self.notOpened)       // a close came meanwhile, and ended that tunnel itself
+            case true?: return (existing.port, "")
+            case false?: drop(existing, for: request)
+            }
+        }
+        var made: Connection?
+        let answer = make(request, made: &made, wanted: { [self] in queue.sync { wanted(request, ticket) } })
+        guard let connection = made else { return answer }
+        let kept: Bool = queue.sync {
+            guard wanted(request, ticket), tunnels[request] == nil else { return false }
+            tunnels[request] = connection
+            return true
+        }
+        guard kept else {
+            // A close came while this open ran: what it made ends, and nothing stays.
+            stop(connection)
+            return (0, Self.notOpened)
+        }
+        return answer
+    }
+
+    /// Ends `connection` only when this call takes it out of `tunnels`: a close that took it first ends it itself.
+    private func drop(_ connection: Connection, for request: ScreenSharingConnection) {
+        let taken: Bool = queue.sync {
+            guard tunnels[request]?.same(connection) == true else { return false }
+            tunnels.removeValue(forKey: request)
+            return true
+        }
+        if taken { stop(connection) }
+    }
+
+    /// The slow steps of a new tunnel, off the state queue. `made`: the connection that serves, for the caller to keep;
+    /// nil after a failure, which ended what it started.
+    /// `wanted`: false once a close came for this open, which then stops waiting for SSH's master.
+    private func make(_ request: ScreenSharingConnection, made: inout Connection?,
+                      wanted: () -> Bool) -> (port: Int, detail: String) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fleet-vnc-" + String(UUID().uuidString.prefix(8)))
+        let control = folder.appendingPathComponent("c").path
+        guard control.utf8.count < 104, let first = availablePort(),
+              let arguments = request.masterArguments(controlPath: control, ledger: Self.ledger),
+              let firstForward = request.forwardArguments(controlPath: control, localPort: first) else {
+            return (0, Self.notOpened)
+        }
+        guard mkdir(folder.path, 0o700) == 0 else { return (0, "A private Screen Sharing connection could not be created.") }
+        let child = ssh(arguments)
+        var connection = Connection(process: child, port: 0, folder: folder, inner: 0, relay: nil)
+        var keep = false
+        defer { if !keep { stop(connection) } }
+        do { try child.run() } catch { return (0, "SSH could not start.") }
+        let deadline = Date().addingTimeInterval(15)
+        while child.isRunning && Date() < deadline {
+            if FileManager.default.fileExists(atPath: control) { break }
+            guard wanted() else { return (0, Self.notOpened) }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        guard child.isRunning, FileManager.default.fileExists(atPath: control) else {
+            return (0, "Screen Sharing did not answer through SSH. Open Terminal to check SSH sign-in, host trust and Screen Sharing on the Mac.")
+        }
+        // The free port is read, closed, and then given to SSH: another program can take it in between. A forward that
+        // fails gets one more free port; a program that took it and answers there is found by the greeting.
+        var port = first, forwarded = runControl(ssh(firstForward))
+        if !forwarded, let again = availablePort(), let forward = request.forwardArguments(controlPath: control, localPort: again) {
+            port = again
+            forwarded = runControl(ssh(forward))
+        }
+        guard forwarded else {
+            return (0, "Screen Sharing did not answer through SSH. Open Terminal to check SSH sign-in, host trust and Screen Sharing on the Mac.")
+        }
+        connection = Connection(process: child, port: port, folder: folder, inner: port, relay: nil)
+        // Only the program that should answer there opens Screen Sharing (ScreenGreeting); on a Linux agent's screen,
+        // Screen Sharing's own connections go through the relay, which checks each of them.
+        switch greeting(port: port, request) {
+        case .expected where child.isRunning:
+            if request.agent != nil {
+                guard let relay = ScreenRelay(inner: port, request: request) else {
+                    return (0, Self.notOpened)
                 }
-                if existing.process.isRunning, self.greeting(port: existing.inner, request) == .expected {
-                    reply.call(existing.port, ""); return
-                }
-                self.stop(existing); self.connections.removeValue(forKey: request)
+                connection = Connection(process: child, port: relay.port, folder: folder, inner: port, relay: relay)
             }
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fleet-vnc-" + String(UUID().uuidString.prefix(8)))
-            let control = folder.appendingPathComponent("c").path
-            guard control.utf8.count < 104, let port = self.availablePort(),
-                  let arguments = request.masterArguments(controlPath: control, ledger: Self.ledger),
-                  let forward = request.forwardArguments(controlPath: control, localPort: port) else {
-                reply.call(0, "A local Screen Sharing connection could not be opened."); return
-            }
-            let child = self.ssh(arguments)
-            var connection = Connection(process: child, port: port, folder: folder, inner: port, relay: nil)
-            guard mkdir(folder.path, 0o700) == 0 else {
-                reply.call(0, "A private Screen Sharing connection could not be created."); return
-            }
-            var keep = false
-            defer { if !keep { self.stop(connection) } }
-            do { try child.run() } catch { reply.call(0, "SSH could not start."); return }
-            let deadline = Date().addingTimeInterval(15)
-            while child.isRunning && Date() < deadline {
-                if FileManager.default.fileExists(atPath: control) { break }
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-            let forwarding = self.ssh(forward)
-            if child.isRunning, FileManager.default.fileExists(atPath: control), self.runControl(forwarding) {
-                // Only the program that should answer there opens Screen Sharing (ScreenGreeting); on a Linux
-                // agent's screen, Screen Sharing's own connections go through the relay, which checks each of them.
-                switch self.greeting(port: port, request) {
-                case .expected where child.isRunning:
-                    if request.agent != nil {
-                        guard let relay = ScreenRelay(inner: port, request: request) else {
-                            reply.call(0, "A local Screen Sharing connection could not be opened."); return
-                        }
-                        connection = Connection(process: child, port: relay.port, folder: folder, inner: port,
-                                                relay: relay)
-                    }
-                    self.connections[request] = connection; keep = true
-                    reply.call(connection.port, ""); return
-                case .foreign:
-                    reply.call(0, ScreenGreeting.foreignDetail); return
-                default:
-                    break
-                }
-            }
-            reply.call(0, "Screen Sharing did not answer through SSH. Open Terminal to check SSH sign-in, host trust and Screen Sharing on the Mac.")
+            keep = true
+            made = connection
+            return (connection.port, "")
+        case .foreign:
+            return (0, ScreenGreeting.foreignDetail)
+        default:
+            return (0, "Screen Sharing did not answer through SSH. Open Terminal to check SSH sign-in, host trust and Screen Sharing on the Mac.")
         }
     }
 
     func close(_ data: Data, reply: @escaping () -> Void) {
         let reply = Closed(call: reply)
         queue.async {
-            if let request = self.request(data), let connection = self.connections.removeValue(forKey: request) {
-                self.stop(connection)
+            // Each open of this machine that came before this close no longer counts, and ends what it makes.
+            var taken: Connection?
+            if let request = self.request(data) {
+                self.arrivals += 1
+                self.closedAt[request] = self.arrivals
+                taken = self.tunnels.removeValue(forKey: request)
             }
-            reply.call()
+            self.closing.async {
+                if let taken { self.stop(taken) }
+                reply.call()
+            }
         }
     }
 
+    /// The app went away: every tunnel ends, and no open, also one that waits or comes later, keeps one.
     func closeAll() {
         queue.async {
-            for connection in self.connections.values { self.stop(connection) }
-            self.connections.removeAll()
+            self.closedAll = true
+            let all = Array(self.tunnels.values)
+            self.tunnels.removeAll()
+            self.closing.async {
+                for connection in all { self.stop(connection) }
+            }
         }
     }
 

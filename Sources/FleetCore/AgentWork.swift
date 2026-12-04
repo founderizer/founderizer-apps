@@ -16,6 +16,8 @@ public struct AgentWork: Sendable, Equatable {
     public var done = Array(repeating: 0, count: FleetWork.days)
     /// Its tasks done in all those days.
     public var doneInDays: Int { done.reduce(0, +) }
+    /// Its results of the last 7 days that did not succeed, by the rule of `FleetWork.failedWeek`.
+    public var failedWeek = 0
 }
 
 /// **The fleet's counts over the Agents table** and the done tasks of each agent on each day, for the chart beside
@@ -41,6 +43,22 @@ public struct FleetWork: Sendable, Equatable {
     /// Tasks, as the done ones: a task that failed counts here also when a later task did the work again; a result
     /// that its requester did not accept counts only while no later task takes its work on (a review round).
     public let failedWeek: Int
+    /// Those results of the agents that are no longer in the team.
+    public let othersFailed: Int
+
+    /// **The hover of the tile Failed · 7 days, and its VoiceOver words** (the owner, 26 November 2026: "D: the tile
+    /// names its agents" and "Yes, build them as shown", to option D of the SMB audit's P6): one line for each agent
+    /// with such a result and its count, the most first, then in the table's order (`order`), and the agents that left
+    /// in one line, as a day of the chart says them. The lines add up to the tile's number; nil at 0, so no hover.
+    public func failedWords(order: [String]) -> String? {
+        guard failedWeek > 0 else { return nil }
+        let place = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        let rows = agents.compactMap { name, work in work.failedWeek > 0 ? (name, work.failedWeek) : nil }
+            .sorted { a, b in a.1 != b.1 ? a.1 > b.1 : (place[a.0] ?? .max, a.0) < (place[b.0] ?? .max, b.0) }
+        var lines = rows.map { "\($0.0.agentLabel) \($0.1)" }
+        if othersFailed > 0 { lines.append(String(l10n: "Agents no longer in the team \(othersFailed)")) }
+        return lines.joined(separator: "\n")
+    }
 
     /// The share of the last 7 days' results that did not succeed, in whole percent; nil with no result.
     public var failedPercent: Int? {
@@ -103,7 +121,7 @@ extension HubState {
         }
         for task in ownerTasks { if let name = row(task.owner) { work[name]?.needsYou += 1 } }
         let week = starts[FleetWork.days - 7]
-        var doneWeek = 0, doneWeekBefore = 0, failedWeek = 0
+        var doneWeek = 0, doneWeekBefore = 0, failedWeek = 0, othersFailed = 0
         // A result that its requester refused while a later task takes the work on (that task `follows` it) is a review
         // round, neither done nor failed (the owner, 25 November 2026: "Yes, change it"); a failed or rejected task
         // still counts, also with a follow-up. The task's own red mark stays (`endedBadly`). As the jobs' rule
@@ -123,14 +141,18 @@ extension HubState {
             guard task.isDone || task.endedBadly, let index = day(task.resultTime) else { continue }
             let inWeek = task.resultTime >= week
             if task.endedBadly {
-                if inWeek, !(task.state == "completed" && followed.contains(task.id)) { failedWeek += 1 }
+                if inWeek, !(task.state == "completed" && followed.contains(task.id)) {
+                    failedWeek += 1
+                    if team.contains(task.owner) { work[task.owner]?.failedWeek += 1 } else { othersFailed += 1 }
+                }
                 continue
             }
             if inWeek { doneWeek += 1 } else { doneWeekBefore += 1 }
             if team.contains(task.owner) { work[task.owner]?.done[index] += 1 } else { others[index] += 1 }
         }
         return FleetWork(dayStarts: starts, agents: work, others: others, inWork: work.values.reduce(0) { $0 + $1.inWork },
-                         needsYou: needsYouCount, doneWeek: doneWeek, doneWeekBefore: doneWeekBefore, failedWeek: failedWeek)
+                         needsYou: needsYouCount, doneWeek: doneWeek, doneWeekBefore: doneWeekBefore, failedWeek: failedWeek,
+                         othersFailed: othersFailed)
     }
 }
 

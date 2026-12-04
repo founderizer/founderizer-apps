@@ -45,6 +45,12 @@
 		AC00000000000000000050 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000050 /* NotificationService.swift */; };
 		AC00000000000000000051 /* NeedSeal.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = AA00000000000000000050 /* NeedSeal.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		AC00000000000000000052 /* SealedPing.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000053 /* SealedPing.swift */; };
+		AC0000000000000000B941 /* CompanyLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000B941 /* CompanyLinks.swift */; };
+		AC0000000000000000B942 /* CompanyLinkKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000B942 /* CompanyLinkKeys.swift */; };
+		AC0000000000000000B943 /* CompanyLinkPush.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000B943 /* CompanyLinkPush.swift */; };
+		AC0000000000000000B944 /* CompanyLinkCalls.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000B944 /* CompanyLinkCalls.swift */; };
+		AC0000000000000000B945 /* CompanyLinkDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000B945 /* CompanyLinkDevice.swift */; };
+		AC0000000000000000B946 /* CompanyLinksTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000000000000000B946 /* CompanyLinksTests.swift */; };
 		AC00000000000000000053 /* SealedPing.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB00000000000000000053 /* SealedPing.swift */; };
 		AA00000000000000000014 /* FleetCore in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000000000000000013 /* FleetCore */; };
 		AA00000000000000000016 /* FleetMark in Frameworks */ = {isa = PBXBuildFile; productRef = AA00000000000000000015 /* FleetMark */; };
@@ -164,6 +170,12 @@
 		AB00000000000000000051 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AB00000000000000000052 /* NeedSeal.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NeedSeal.entitlements; sourceTree = "<group>"; };
 		AB00000000000000000053 /* SealedPing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SealedPing.swift; sourceTree = "<group>"; };
+		AB0000000000000000B941 /* CompanyLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyLinks.swift; sourceTree = "<group>"; };
+		AB0000000000000000B942 /* CompanyLinkKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyLinkKeys.swift; sourceTree = "<group>"; };
+		AB0000000000000000B943 /* CompanyLinkPush.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyLinkPush.swift; sourceTree = "<group>"; };
+		AB0000000000000000B944 /* CompanyLinkCalls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyLinkCalls.swift; sourceTree = "<group>"; };
+		AB0000000000000000B945 /* CompanyLinkDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyLinkDevice.swift; sourceTree = "<group>"; };
+		AB0000000000000000B946 /* CompanyLinksTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanyLinksTests.swift; sourceTree = "<group>"; };
 		AB00000000000000000042 /* UserNotificationsUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UserNotificationsUI.framework; path = System/Library/Frameworks/UserNotificationsUI.framework; sourceTree = SDKROOT; };
 		AB00000000000000000030 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AB00000000000000000031 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -333,6 +345,11 @@
 				AB00000000000000000011 /* PushNotifications.swift */,
 				AB00000000000000000012 /* ChatAppMark.swift */,
 				AB00000000000000000053 /* SealedPing.swift */,
+				AB0000000000000000B941 /* CompanyLinks.swift */,
+				AB0000000000000000B942 /* CompanyLinkKeys.swift */,
+				AB0000000000000000B943 /* CompanyLinkPush.swift */,
+				AB0000000000000000B944 /* CompanyLinkCalls.swift */,
+				AB0000000000000000B945 /* CompanyLinkDevice.swift */,
 				AB00000000000000000060 /* SharedPlace.swift */,
 				AB00000000000000000061 /* HubBanner.swift */,
 				AB000000000000000000A0 /* SampleFleet.swift */,
@@ -388,6 +405,7 @@
 				AB000000000000000000E5 /* VoiceNoteTests.swift */,
 				AB000000000000000000D6 /* TalkTests.swift */,
 				AB00000000000000000104 /* SiriTests.swift */,
+				AB0000000000000000B946 /* CompanyLinksTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -687,6 +705,11 @@
 				AC00000000000000000011 /* PushNotifications.swift in Sources */,
 				AC00000000000000000012 /* ChatAppMark.swift in Sources */,
 				AC00000000000000000052 /* SealedPing.swift in Sources */,
+				AC0000000000000000B941 /* CompanyLinks.swift in Sources */,
+				AC0000000000000000B942 /* CompanyLinkKeys.swift in Sources */,
+				AC0000000000000000B943 /* CompanyLinkPush.swift in Sources */,
+				AC0000000000000000B944 /* CompanyLinkCalls.swift in Sources */,
+				AC0000000000000000B945 /* CompanyLinkDevice.swift in Sources */,
 				AC00000000000000000060 /* SharedPlace.swift in Sources */,
 				AC00000000000000000061 /* HubBanner.swift in Sources */,
 				AC000000000000000000A0 /* SampleFleet.swift in Sources */,
@@ -742,6 +765,7 @@
 				AC000000000000000000E5 /* VoiceNoteTests.swift in Sources */,
 				AC000000000000000000D6 /* TalkTests.swift in Sources */,
 				AC00000000000000000104 /* SiriTests.swift in Sources */,
+				AC0000000000000000B946 /* CompanyLinksTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -754,7 +778,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Share/Share.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Share/Info.plist;
@@ -780,7 +804,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Share/Share.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Share/Info.plist;
@@ -856,7 +880,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = FleetMobile.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
@@ -880,7 +904,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = FleetMobile.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
@@ -902,7 +926,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.5;
@@ -918,7 +942,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				MARKETING_VERSION = 1.5;
@@ -933,7 +957,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = NeedActions/Info.plist;
@@ -956,7 +980,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = NeedActions/Info.plist;
@@ -980,7 +1004,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = NeedSeal/NeedSeal.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = NeedSeal/Info.plist;
@@ -1004,7 +1028,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = NeedSeal/NeedSeal.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				DEVELOPMENT_TEAM = 6EBZ756H9Q;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = NeedSeal/Info.plist;

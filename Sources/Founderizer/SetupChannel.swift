@@ -622,8 +622,10 @@ final class SetupChannel {
     }
 
     /// **What a destination draws when nothing covers it**: a switch with no default, so that a new destination
-    /// does not build until it has a name. An agent's own page is its setup, "Setting up" or its chat, as `FleetView`
-    /// decides (`setupAgent`, `startingAgent`); its Runs on is its setup too while the setup shows (`AgentPage.part`).
+    /// does not build until it has a name. An agent's own page is its setup, its Runs on, "Setting up" or its chat, as
+    /// `FleetView` decides (`setupAgent`, `accountAgent`, `startingAgent`): an agent on a key or a model server has no
+    /// chat, and its chat's place moves to its Runs on (`chatShowsDetail`, `standIn`). Its Runs on is its setup too
+    /// while the setup shows (`AgentPage.part`).
     private static func destinationPlace(of store: FleetStore, _ destination: Destination) -> AppPlace {
         let pages = store.wizardPages
         let features = store.state?.ui_features ?? []
@@ -649,6 +651,7 @@ final class SetupChannel {
         case .addServer: return .addServer(pages.addServer)
         case .agent(let name):
             if store.setupShows(name) { return setup(name) }
+            if store.chatShowsDetail(name) { return .agentPart(name, .runsOn) }
             guard let state = store.state else { return .agent(name) }
             let starts = (store.isAdding(name) && !store.isFresh)
                 || AgentSetupFlow.chatStarts(state.agents.first { $0.name == name }, serverTime: state.time,
@@ -727,7 +730,8 @@ final class SetupChannel {
 
     /// **What the store says of a place that `setup_show` was asked to open**: an agent that the hub lists, with the
     /// part that was asked for (`AgentTab.available`, the list of the details' own sidebar), and whose own page draws
-    /// its chat and not its setup or its "Setting up"; a task that the hub has. Every other place is the rules' own.
+    /// its chat, or the Runs on of an agent on a key or a model server, and not its setup or its "Setting up"; a task
+    /// that the hub has. Every other place is the rules' own.
     private static func targetState(_ target: AppPlace, in store: FleetStore) -> ShowTarget {
         guard let state = store.state else { return .missing }
         func agent(_ name: String, part: AgentTab?) -> ShowTarget {
@@ -736,9 +740,13 @@ final class SetupChannel {
                 .contains(part) {
                 return .noPart
             }
-            // The agent's own page draws its setup or its "Setting up" (`destinationPlace`), or fills the window.
+            // The agent's own page draws its setup or its "Setting up" (`destinationPlace`), or fills the window. The
+            // Runs on that an agent on a key or a model server draws there is no setup: its other parts open, and the
+            // last check refuses its own page, which draws that Runs on and not `agent.<name>` (`showPlace`).
             let page = Destination.agent(name)
-            return destinationPlace(of: store, page) != .agent(name) || store.fillsWindow(page) ? .inSetup : .has
+            let own = destinationPlace(of: store, page)
+            let setup = own != .agent(name) && own != .agentPart(name, .runsOn)
+            return setup || store.fillsWindow(page) ? .inSetup : .has
         }
         switch target {
         case .agent(let name): return agent(name, part: nil)

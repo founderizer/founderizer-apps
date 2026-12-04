@@ -3540,6 +3540,16 @@
         }
       }
     },
+    "A claim code is twelve characters (XXXX-XXXX-XXXX)." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El código de reclamación debe tener doce caracteres (XXXX-XXXX-XXXX)."
+          }
+        }
+      }
+    },
     "A client id is the short code beside the credential in Tailscale, letters and digits only." : {
       "localizations" : {
         "es" : {
@@ -5460,6 +5470,26 @@
         }
       }
     },
+    "Asked by a connected app" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solicitado por una app conectada"
+          }
+        }
+      }
+    },
+    "Asked by a program" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solicitado por un programa"
+          }
+        }
+      }
+    },
     "Asked by me" : {
       "localizations" : {
         "es" : {
@@ -5476,6 +5506,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Lo solicitaste tú"
+          }
+        }
+      }
+    },
+    "Asked by your AI session" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solicitado por tu sesión de IA"
           }
         }
       }
@@ -26430,6 +26470,26 @@
         }
       }
     },
+    "This claim code was already used." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este código de reclamación ya se ha usado."
+          }
+        }
+      }
+    },
+    "This code did not work. Check the code and try again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este código no funcionó. Comprueba el código e inténtalo de nuevo."
+          }
+        }
+      }
+    },
     "This code did not work. Make a new one on your Mac." : {
       "localizations" : {
         "es" : {
@@ -27476,6 +27536,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Mañana por la mañana"
+          }
+        }
+      }
+    },
+    "Too many wrong codes. Start a new claim on the hub." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Demasiados códigos erróneos. Inicia una nueva reclamación en el hub."
           }
         }
       }

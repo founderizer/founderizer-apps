@@ -350,7 +350,8 @@ final class ShareModel {
     /// address, as the simulator reads it, needs none).
     private func phoneKey() async throws -> String? {
         if keyTaken { return key }
-        let holder = deviceKey
+        let perHub = deviceKey.hubKey == nil ? deviceKey.forHub(hub) : deviceKey
+        let holder = perHub.has ? perHub : deviceKey
         if holder.has { key = try await holder.key(reason: String(l10n: "Founderizer uses this phone's own key to reach the hub.")) }
         keyTaken = true
         return key

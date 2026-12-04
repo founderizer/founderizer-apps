@@ -21,9 +21,12 @@ public sealed class PictureLoads<T> where T : class
     private readonly Func<byte[], Task<T?>> decode;
     private readonly Action changed;
     private readonly object gate = new();
-    private readonly Dictionary<(long Id, string Sha256), T> done = new();
-    private readonly HashSet<(long Id, string Sha256)> failed = new();
-    private readonly List<MessageAttachment> waiting = new();
+    /// <summary>**Where each picture stands, one closed state each** (<see cref="Load"/>): waiting in the line, read now,
+    /// read, or failed. No picture is in two of them, and one with no entry was never asked for in this generation.</summary>
+    private readonly Dictionary<(long Id, string Sha256), Load> loads = new();
+    /// <summary>The pictures that wait, in the order asked: each has a <see cref="Load.Waiting"/> entry.</summary>
+    private readonly Queue<(long Id, string Sha256)> line = new();
+    /// <summary>The picture whose read runs now, or null: it has a <see cref="Load.Running"/> entry.</summary>
     private (long Id, string Sha256)? running;
     private string? generation;
     /// <summary>One more for each new generation: a read of an older one keeps nothing.</summary>
@@ -37,6 +40,16 @@ public sealed class PictureLoads<T> where T : class
         this.changed = changed;
     }
 
+    /// <summary>One picture's state.</summary>
+    private abstract record Load
+    {
+        private Load() { }
+        public sealed record Waiting(MessageAttachment File) : Load;
+        public sealed record Running : Load { public static readonly Running Instance = new(); }
+        public sealed record Loaded(T Picture) : Load;
+        public sealed record Failed : Load { public static readonly Failed Instance = new(); }
+    }
+
     private static (long, string) Key(MessageAttachment file) => (file.Id, file.Sha256);
 
     /// <summary>The hub and the generation that the page shows, at each draw: a new one forgets every picture, every
@@ -48,9 +61,8 @@ public sealed class PictureLoads<T> where T : class
             if (key == generation) return;
             generation = key;
             epoch++;
-            done.Clear();
-            failed.Clear();
-            waiting.Clear();
+            loads.Clear();
+            line.Clear();
             running = null;
         }
     }
@@ -62,11 +74,8 @@ public sealed class PictureLoads<T> where T : class
         if (!file.IsImage) return null;
         lock (gate)
         {
-            var key = Key(file);
-            if (done.TryGetValue(key, out var picture)) return picture;
-            if (failed.Contains(key) || running == key || waiting.Exists(w => Key(w) == key)) return null;
-            waiting.Add(file);
-            Start();
+            if (loads.TryGetValue(Key(file), out var load)) return (load as Load.Loaded)?.Picture;
+            Ask(file);
             return null;
         }
     }
@@ -74,25 +83,27 @@ public sealed class PictureLoads<T> where T : class
     /// <summary>Its read waits or runs: the tile says "Reading…".</summary>
     public bool Reads(MessageAttachment file)
     {
-        lock (gate) return running == Key(file) || waiting.Exists(w => Key(w) == Key(file));
+        lock (gate) return loads.GetValueOrDefault(Key(file)) is Load.Waiting or Load.Running;
     }
 
     /// <summary>Its last read failed, and no new one runs.</summary>
     public bool Failed(MessageAttachment file)
     {
-        lock (gate) return failed.Contains(Key(file));
+        lock (gate) return loads.GetValueOrDefault(Key(file)) is Load.Failed;
     }
 
-    /// <summary>Read again: the failure is forgotten, and its read goes to the end of the line.</summary>
+    /// <summary>Read again: the failure is forgotten, and its read goes to the end of the line, **in the same step**, so a
+    /// draw between the two can neither ask for it a second time nor find it neither failed nor waiting. A read that
+    /// waits or runs already stays as it is.</summary>
     public void Again(MessageAttachment file)
     {
+        if (!file.IsImage) return;
         lock (gate)
         {
-            var key = Key(file);
-            failed.Remove(key);
-            done.Remove(key);
+            if (loads.GetValueOrDefault(Key(file)) is Load.Waiting or Load.Running) return;
+            loads.Remove(Key(file));
+            Ask(file);
         }
-        Of(file);
     }
 
     /// <summary>A file's tile with "Reading…" while its read waits or runs here, so the tile's model changes when the
@@ -111,20 +122,33 @@ public sealed class PictureLoads<T> where T : class
             Task now;
             lock (gate)
             {
-                if (running is null && waiting.Count == 0) return;
+                if (running is null && line.Count == 0) return;
                 now = pump;
             }
             await now;
         }
     }
 
+    /// <summary>A picture with no entry goes to the end of the line, under <see cref="gate"/>.</summary>
+    private void Ask(MessageAttachment file)
+    {
+        loads[Key(file)] = new Load.Waiting(file);
+        line.Enqueue(Key(file));
+        Start();
+    }
+
+    /// <summary>The next picture of the line is read, while none is, under <see cref="gate"/>.</summary>
     private void Start()
     {
-        if (running is not null || waiting.Count == 0) return;
-        var file = waiting[0];
-        waiting.RemoveAt(0);
-        running = Key(file);
-        pump = LoadAsync(file, epoch);
+        if (running is not null) return;
+        while (line.TryDequeue(out var next))
+        {
+            if (loads.GetValueOrDefault(next) is not Load.Waiting waiting) continue;
+            loads[next] = Load.Running.Instance;
+            running = next;
+            pump = LoadAsync(waiting.File, epoch);
+            return;
+        }
     }
 
     private async Task LoadAsync(MessageAttachment file, long started)
@@ -144,9 +168,7 @@ public sealed class PictureLoads<T> where T : class
         lock (gate)
         {
             if (started != epoch) return;
-            var key = Key(file);
-            if (picture is null) failed.Add(key);
-            else done[key] = picture;
+            loads[Key(file)] = picture is null ? Load.Failed.Instance : new Load.Loaded(picture);
             running = null;
             Start();
         }

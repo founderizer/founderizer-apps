@@ -18,11 +18,53 @@ extension MobileStore {
     /// **A read that is slow leaves a write as it was** (fix round 3d, as the Mac's): the old look is the reading's,
     /// and a write has its own answer, so a slow read hides no button.
     var answersWrites: Bool {
-        guard snapshot != nil, readError == nil, let lastRead else { return false }
-        // Against the slowest cadence: a read that fails says so by itself (`readError`), and a chat or a task reads at
-        // once when it opens. Against the open page's own cadence, a chat or a task opened 25 to 45 seconds after a
-        // tab's read was "unavailable" in its first frame, before its own read had even started.
-        return max(clock, Date()).timeIntervalSince(lastRead) < Double(Self.restingSeconds) + 15
+        // A page follows `freshness`, which turns old by itself (`judgeFreshness`); the time itself still decides, so a
+        // write never goes in the moment between the reading's age and that wake.
+        guard snapshot != nil, readError == nil, freshness == .recent, let lastRead else { return false }
+        return max(clock, Date()).timeIntervalSince(lastRead) < Self.freshFor
+    }
+
+    /// How long a read that worked keeps the reading current: the slowest cadence and the client's own timeout. Against
+    /// the slowest cadence: a read that fails says so by itself (`readError`), and a chat or a task reads at once when it
+    /// opens. Against the open page's own cadence, a chat or a task opened 25 to 45 seconds after a tab's read was
+    /// "unavailable" in its first frame, before its own read had even started.
+    static var freshFor: TimeInterval { Double(restingSeconds) + 15 }
+
+    /// **`freshness` from the last read that worked** (slice 5): its new value only when it is another, and one wake for
+    /// the moment when the reading turns old, which nothing else would draw. At each change of `lastRead`.
+    func judgeFreshness() {
+        freshnessWake?.cancel()
+        freshnessWake = nil
+        guard let lastRead else {
+            if freshness != .never { freshness = .never }
+            return
+        }
+        let left = Self.freshFor - max(clock, Date()).timeIntervalSince(lastRead)
+        let judged: ReadFreshness = left > 0 ? .recent : .old
+        if freshness != judged { freshness = judged }
+        guard left > 0 else { return }
+        freshnessWake = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(left))
+            guard !Task.isCancelled else { return }
+            self?.judgeFreshness()
+        }
+    }
+
+    /// **A read attempt ended** (each pass of the loop: a read with a body, a 304, one that the locked key held back):
+    /// `clock` takes its time, and the values that the pages follow change only where what they draw can (slice 5: each
+    /// end set the observed `clock`, so every page that asks whether it is current, or how old a line is, drew again
+    /// with nothing changed). `ageClock` moves once in a read cadence, so the ages move as the reads come and not at
+    /// each quicker read of the hub's changes; `ageDay` at a new day of the hub's clock, which the chat rows' times
+    /// count in; `freshness` when the reading turned old.
+    func readTimeMoves() {
+        let now = Date()
+        clock = now
+        // (a clock that went back moves the ages back at once, as each read's end did)
+        let since = now.timeIntervalSince(ageClock)
+        if since < 0 || since >= TimeInterval(readSeconds) - 1 { ageClock = now }
+        let day = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: hubTime(at: now)))
+        if day != ageDay { ageDay = day }
+        if freshness == .recent, let lastRead, now.timeIntervalSince(lastRead) >= Self.freshFor { judgeFreshness() }
     }
 
     /// What shows may be drawn as current: a current read, or — for the first second of a launch or a return, while
@@ -43,10 +85,21 @@ extension MobileStore {
 
     /// The hub's own clock now, as well as this phone can tell: the time of the last body plus the time since it
     /// came. A 304 brings no time, so the ages on screen still move while the fleet is unchanged.
-    var hubNow: Double {
-        guard let snapshot else { return Date().timeIntervalSince1970 }
+    var hubNow: Double { hubTime(at: max(ageClock, Date())) }
+
+    /// **`hubNow` for words that change only with the day** (a chat row's time, `ChatList.time`): a page that draws only
+    /// those follows `ageDay`, which moves at a new day of the hub's clock, and draws nothing again as the reads of an
+    /// unchanged fleet come.
+    var hubNowOfTheDay: Double {
+        _ = ageDay          // (the page draws again at a new day: the time below is read now)
+        return hubTime(at: Date())
+    }
+
+    /// The hub's clock at `now` of this phone: the time of the last body plus the time since it came.
+    func hubTime(at now: Date) -> Double {
+        guard let snapshot else { return now.timeIntervalSince1970 }
         guard let snapshotAt else { return snapshot.time }
-        return snapshot.time + max(0, max(clock, Date()).timeIntervalSince(snapshotAt))
+        return snapshot.time + max(0, now.timeIntervalSince(snapshotAt))
     }
 
     /// What the owner must know about the connection, or nil while the read is current.

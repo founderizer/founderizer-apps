@@ -277,7 +277,7 @@ struct MachineInstallTests {
         func today(_ key: String) -> [String] {
             ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20",
              "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=0", "-p", "2222",
-             "-o", "IdentitiesOnly=yes", "-i", key, "deploy@100.84.1.2", "/bin/sh -s"]
+             "-o", "IdentitiesOnly=yes", "-i", key, "--", "deploy@100.84.1.2", "/bin/sh -s"]
         }
         func arguments(_ target: InstallTarget, _ ledger: SSHKeyLedger, runs: InstallPlan.Runs = .login) -> [String] {
             InstallPlan(job: .join, target: target, steps: [], redactions: []).arguments(for: "/bin/sh -s", runs: runs,
@@ -295,7 +295,7 @@ struct MachineInstallTests {
             "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ProxyCommand=none",
             "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30",
-            "-p", "2222", "deploy@100.84.1.2", "/bin/sh -s"])
+            "-p", "2222", "--", "deploy@100.84.1.2", "/bin/sh -s"])
         #expect(arguments(target, ledger, runs: .root).last == "sudo -n -i -- /bin/sh -c '/bin/sh -s'")
         // the owner's own key of the same entry, and the app's key at another port of that server: today's arguments
         #expect(arguments(entry("~/.ssh/shop_deploy"), ledger) == today(NSHomeDirectory() + "/.ssh/shop_deploy"))

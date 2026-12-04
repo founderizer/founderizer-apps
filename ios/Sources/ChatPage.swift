@@ -1744,11 +1744,12 @@ struct ReplyText: View {
         init(_ blocks: [Drawn]) { self.blocks = blocks }
     }
 
-    /// A reply is read once and drawn many times: a chat scrolls, and a read redraws it.
+    /// A reply is read once and drawn many times: a chat scrolls, and a read redraws it. **512 replies and 8 MB**
+    /// (slice 5): at 200 and 2 MB a long chat let its replies go while it scrolled, and read each one again.
     private static let cache: NSCache<NSString, Parsed> = {
         let cache = NSCache<NSString, Parsed>()
-        cache.countLimit = 200
-        cache.totalCostLimit = 2 * 1024 * 1024
+        cache.countLimit = 512
+        cache.totalCostLimit = 8 * 1024 * 1024
         return cache
     }()
 

@@ -24,6 +24,29 @@ public sealed partial class ClientStateDB
     private AgentRules[] boardAgents = [];
     private (bool Limits, bool Outcomes) boardFeatures;
 
+    /// <summary>board_counts: for each lane and owner, its tasks, the ones that ended badly and the open ones.</summary>
+    private const string CountsTable = "CREATE TABLE board_counts(lane INTEGER NOT NULL,owner TEXT NOT NULL,n INTEGER NOT NULL," +
+                                       "bad INTEGER NOT NULL,open INTEGER NOT NULL,PRIMARY KEY(lane,owner)) WITHOUT ROWID;";
+
+    /// <summary>**The three triggers that keep board_counts**, in one text that the open and each full build of
+    /// board_index make them from: an insert, a delete, and an update that moves a task's lane, owner, <c>bad</c> or
+    /// <c>open</c>.</summary>
+    private const string CountTriggers = """
+        CREATE TRIGGER board_count_in AFTER INSERT ON board_index BEGIN
+            INSERT INTO board_counts VALUES(new.lane,new.owner,1,new.bad,new.open) ON CONFLICT(lane,owner) DO UPDATE SET n=n+1,bad=bad+excluded.bad,open=open+excluded.open;
+        END;
+        CREATE TRIGGER board_count_out AFTER DELETE ON board_index BEGIN
+            UPDATE board_counts SET n=n-1,bad=bad-old.bad,open=open-old.open WHERE lane=old.lane AND owner=old.owner;
+        END;
+        CREATE TRIGGER board_count_move AFTER UPDATE OF lane,owner,bad,open ON board_index BEGIN
+            UPDATE board_counts SET n=n-1,bad=bad-old.bad,open=open-old.open WHERE lane=old.lane AND owner=old.owner;
+            INSERT INTO board_counts VALUES(new.lane,new.owner,1,new.bad,new.open) ON CONFLICT(lane,owner) DO UPDATE SET n=n+1,bad=bad+excluded.bad,open=open+excluded.open;
+        END;
+        """;
+
+    private const string NoCountTriggers =
+        "DROP TRIGGER IF EXISTS board_count_in; DROP TRIGGER IF EXISTS board_count_out; DROP TRIGGER IF EXISTS board_count_move;";
+
     private void TrackTask(string key, long? parent, string table)
     {
         if (!boardReady) return;
@@ -69,6 +92,19 @@ public sealed partial class ClientStateDB
         return rows.Values.ToList();
     }
 
+    /// <summary>**The board index and its counts.** board_index holds each task's place on the board, and it is built anew
+    /// at the first draw of each run of the app and after each snapshot (<see cref="boardReady"/>), then kept by the
+    /// changed tasks. board_counts holds, for each lane and owner, how many tasks it has, how many ended badly and how many
+    /// are open: SQLite's triggers on board_index keep it (an insert, a delete, and an update that moves a task's lane,
+    /// owner, <c>bad</c> or <c>open</c>), so a draw reads a few rows in place of counting the lane (R24: a draw does not
+    /// grow with the history). The open ones are a column of their own, not the sum of the open lanes: a task that ended
+    /// and needs the owner stands in Waiting (<see cref="Activity.Column"/>).
+    /// Each open makes board_counts and its triggers anew, and a full build empties both tables, so a file of an older
+    /// app (no counts, or counts of an older shape) has the right counts from its first draw on: no count is read before
+    /// that build. A full build runs with no trigger: a trigger for each of the history's rows made it about ten times
+    /// slower (each delete and each insert ran one), on the window's draw at the start of each run and after each whole
+    /// read. It takes the counts in one GROUP BY at its end and makes the triggers again, in its transaction, so a
+    /// ROLLBACK keeps them.</summary>
     private void UpdateBoardIndex(MobileSnapshot fleet)
     {
         if (boardReady && changedHeads.Count == 0 && ReferenceEquals(boardSnapshot, fleet)) return;
@@ -82,7 +118,7 @@ public sealed partial class ClientStateDB
         {
             if (!boardReady)
             {
-                Exec("DELETE FROM board_index");
+                Exec(NoCountTriggers + "DELETE FROM board_index; DELETE FROM board_counts;");
                 const string heads = "SELECT body FROM tasks WHERE state NOT IN ('completed','failed','rejected','canceled') " +
                     "UNION ALL SELECT body FROM history WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=history.id AND t.state NOT IN ('completed','failed','rejected','canceled')) " +
                     "UNION ALL SELECT body FROM tasks WHERE state IN ('completed','failed','rejected','canceled') AND NOT EXISTS (SELECT 1 FROM history h WHERE h.id=tasks.id)";
@@ -100,6 +136,8 @@ public sealed partial class ClientStateDB
                     Classify(fleet, batch);
                 }
                 finally { sqlite3_reset(all); }
+                Exec("INSERT INTO board_counts SELECT lane,owner,count(*),sum(bad),sum(open) FROM board_index GROUP BY lane,owner;" +
+                     CountTriggers);
             }
             else
             {
@@ -139,7 +177,11 @@ public sealed partial class ClientStateDB
         {
             var column = head.Column(held.Contains(head.Id) || TaskLimit.Of(fleet, head) is not null,
                                      owner.Contains(head.Id), children.ContainsKey(head.Id));
-            var s = Prepare("INSERT OR REPLACE INTO board_index VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+            // An update in place, not INSERT OR REPLACE: a REPLACE deletes the old row with no delete trigger (SQLite's
+            // recursive_triggers is off), so its count would stay and the new row would count twice.
+            var s = Prepare("INSERT INTO board_index VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET " +
+                            "lane=excluded.lane,owner=excluded.owner,at=excluded.at,attention=excluded.attention,bad=excluded.bad," +
+                            "open=excluded.open,in_work=excluded.in_work,marked=excluded.marked,moved=excluded.moved,doing=excluded.doing");
             Check(sqlite3_bind_int64(s, 1, head.Id));
             Check(sqlite3_bind_int64(s, 2, (long)column));
             Bind(s, 3, head.Owner);
@@ -221,7 +263,8 @@ public sealed partial class ClientStateDB
             var heads = new List<MobileTaskHead>();
             if (First("open=1 AND in_work=1 ORDER BY id") is { } working) heads.Add(working);
             if (First("open=1 AND marked=1 ORDER BY id") is { } waiting) heads.Add(waiting);
-            var count = Prepare("SELECT count(*) FROM board_index WHERE owner=? AND open=1");
+            // The owner's open tasks from board_counts: a few rows, not a read of each open task.
+            var count = Prepare("SELECT coalesce(sum(open),0) FROM board_counts WHERE owner=?");
             Bind(count, 1, agent);
             var result = sqlite3_step(count);
             if (result != Row) Check(result);
@@ -248,37 +291,57 @@ public sealed partial class ClientStateDB
             if (lastBoard is { } held && held.Key == selection) return held.Window;
             var columns = new Dictionary<ActivityColumn, IReadOnlyList<MobileTaskHead>>();
             var counts = new Dictionary<ActivityColumn, int>();
-            var filter = " FROM board_index WHERE lane=?1" + (agent is null ? "" : " AND owner=?2") +
-                         (start is null ? "" : " AND (attention=1 OR at>=?3)");
+            var filter = " FROM board_index WHERE lane=?1" + (agent is null ? "" : " AND owner=?2");
             nint Query(string sql, ActivityColumn lane)
             {
                 var s = Prepare(sql);
                 Check(sqlite3_bind_int64(s, 1, (long)lane));
                 if (agent is not null) Bind(s, 2, agent);
-                if (start is { } after) Check(sqlite3_bind_double(s, 3, after));
+                if (start is { } after && sql.Contains("?3", StringComparison.Ordinal)) Check(sqlite3_bind_double(s, 3, after));
                 return s;
             }
+            // A board of every task, or of one owner, reads its counts from board_counts: a few rows, whatever the history.
+            // A board of one period counts two ranges of the lane's index and adds them: the tasks that need the owner,
+            // and the others since the period's start. One test of "attention=1 OR at>=?3" would read the whole lane,
+            // and the Ended lane holds the whole history.
+            var counted = start is null
+                ? "SELECT coalesce(sum(n),0),coalesce(sum(bad),0) FROM board_counts WHERE lane=?1" + (agent is null ? "" : " AND owner=?2")
+                : "SELECT coalesce(sum(c),0),coalesce(sum(b),0) FROM (SELECT count(*) c,sum(bad) b" + filter + " AND attention=1" +
+                  " UNION ALL SELECT count(*),sum(bad)" + filter + " AND attention=0 AND at>=?3)";
             int endedRest = 0;
             foreach (var lane in Enum.GetValues<ActivityColumn>())
             {
-                var summary = Query("SELECT count(*),coalesce(sum(bad),0)" + filter, lane);
+                var summary = Query(counted, lane);
                 int r = sqlite3_step(summary);
                 if (r != Row) Check(r);
                 int count = counts[lane] = (int)sqlite3_column_int64(summary, 0);
                 if (lane == ActivityColumn.Done) endedRest = count - (int)sqlite3_column_int64(summary, 1);
                 sqlite3_reset(summary);
+                // Failed results always show in Ended (the partial indexes board_failed and board_owner_failed read them
+                // alone). Opening its existing disclosure asks for that period's groups.
                 string failedOnly = lane == ActivityColumn.Done && !expanded ? " AND bad=1" : "";
-                var ids = Query("SELECT id" + filter + failedOnly + " ORDER BY attention DESC,at DESC,id DESC LIMIT ?4", lane);
-                // Failed results always show in Ended. Opening its existing disclosure asks for that period's groups.
-                Check(sqlite3_bind_int64(ids, 4, lane == ActivityColumn.Done ? int.MaxValue : limit));
+                int most = lane == ActivityColumn.Done ? int.MaxValue : limit;
                 var page = new List<MobileTaskHead>();
-                while ((r = sqlite3_step(ids)) == Row)
-                    if (BoardHead(sqlite3_column_int64(ids, 0)) is { } head) page.Add(head);
-                if (r != Done) Check(r);
+                // In the index's order: a board of one period reads the tasks that need the owner, then the others since
+                // the period's start, each an ordered range of the index, not the whole lane.
+                foreach (var range in start is null
+                             ? new[] { " ORDER BY attention DESC,at DESC,id DESC LIMIT ?4" }
+                             : new[] { " AND attention=1 ORDER BY at DESC,id DESC LIMIT ?4", " AND attention=0 AND at>=?3 ORDER BY at DESC,id DESC LIMIT ?4" })
+                {
+                    if (page.Count >= most) break;
+                    var ids = Query("SELECT id" + filter + failedOnly + range, lane);
+                    Check(sqlite3_bind_int64(ids, 4, most - page.Count));
+                    while ((r = sqlite3_step(ids)) == Row)
+                        if (BoardHead(sqlite3_column_int64(ids, 0)) is { } head) page.Add(head);
+                    if (r != Done) Check(r);
+                }
                 columns[lane] = page;
             }
             var owners = new List<string>();
-            var names = Prepare("SELECT DISTINCT owner FROM board_index ORDER BY owner");
+            // The owners in order, by a skip scan of board_owner: one search for each owner, not a read of each task.
+            var names = Prepare("WITH RECURSIVE o(owner) AS (SELECT min(owner) FROM board_index UNION ALL " +
+                                "SELECT (SELECT min(owner) FROM board_index WHERE owner>o.owner) FROM o WHERE o.owner IS NOT NULL) " +
+                                "SELECT owner FROM o WHERE owner IS NOT NULL ORDER BY owner");
             int step;
             while ((step = sqlite3_step(names)) == Row) owners.Add(Text(names, 0));
             if (step != Done) Check(step);
@@ -286,6 +349,43 @@ public sealed partial class ClientStateDB
             var window = new BoardWindow(columns, counts, owners, endedRest, Activity.OwnerWaits(context), Activity.SubtaskWaits(context));
             lastBoard = (selection, window);
             return window;
+        }
+    }
+
+    /// <summary>**SQLite's work since the last call**: the steps of its virtual machine in each statement that this store
+    /// prepared (SQLITE_STMTSTATUS_VM_STEP, each counter set back to 0), and the rows that its writes changed so far,
+    /// the triggers' writes included (sqlite3_total_changes). A read of a whole lane or of a whole chat shows as tens of
+    /// thousands of steps on every machine, where a time shows it only as a few milliseconds (a test reads this around a
+    /// write, a draw or a read).</summary>
+    internal (long Steps, long Changes) Work()
+    {
+        lock (gate)
+        {
+            long steps = 0;
+            foreach (var s in statements.Values) steps += sqlite3_stmt_status(s, 4, 1);
+            return (steps, sqlite3_total_changes(db));
+        }
+    }
+
+    /// <summary>The board's counts as board_counts keeps them, and as a full count of board_index gives them: one line
+    /// "lane owner tasks bad open" for each lane and owner that has a task (a test holds the two equal).</summary>
+    internal (string Kept, string Counted) BoardCounts()
+    {
+        lock (gate)
+        {
+            string Lines(string sql)
+            {
+                var s = Prepare(sql);
+                var lines = new List<string>();
+                int r;
+                while ((r = sqlite3_step(s)) == Row)
+                    lines.Add(string.Create(CultureInfo.InvariantCulture,
+                        $"{sqlite3_column_int64(s, 0)} {Text(s, 1)} {sqlite3_column_int64(s, 2)} {sqlite3_column_int64(s, 3)} {sqlite3_column_int64(s, 4)}"));
+                if (r != Done) Check(r);
+                return string.Join('\n', lines);
+            }
+            return (Lines("SELECT lane,owner,n,bad,open FROM board_counts WHERE n<>0 OR bad<>0 OR open<>0 ORDER BY lane,owner"),
+                    Lines("SELECT lane,owner,count(*),coalesce(sum(bad),0),coalesce(sum(open),0) FROM board_index GROUP BY lane,owner ORDER BY lane,owner"));
         }
     }
 }

@@ -117,33 +117,90 @@ public enum StoreSaveResult: Equatable, Sendable {
 ///
 /// The form keeps one save for each value that it saves, so Try again goes on where the save stopped. The value
 /// leaves this save after the vault step.
+///
+/// **One try at a time.** The steps await the store, the hub and the vault, and an actor takes another call at each
+/// await: two tries side by side both created, or both made a vault entry. A call that comes while a try runs waits
+/// for that try and gets its result (`running`), and the save's progress is one closed state (`Phase`). A try runs to
+/// its end also when the task of the call that started it is canceled: the store or the hub may have the step, and the
+/// phase must say so.
 public actor StoreSave {
+    /// A first Save before the store confirmed an item to this save's own write.
+    enum Opening: Equatable, Sendable {
+        /// Nothing stands in the way of an open and, after `first`, a create.
+        case clean
+        /// A command whose `none` did not reach the hub: the next try sends it first.
+        case owesNone(String)
+        /// This save sent a create whose outcome was not known: it never creates again, whatever the hub says.
+        case createdOrUnknown
+    }
+
+    /// The path of a second Save: the record's item and the key's reference. Each Try again goes on there, so a first
+    /// Save whose row had its item never makes a second entry in the vault.
+    struct Again: Sendable {
+        enum Step: Sendable, CustomStringConvertible, CustomReflectable {
+            /// The value goes into the record's item. nil: this save no longer has the value.
+            case write(value: String?)
+            /// The store has the value; the vault's `replace` is next.
+            case replace
+            /// The vault has it; step `updated` is next.
+            case record
+
+            var description: String {
+                switch self {
+                case .write: return "write"
+                case .replace: return "replace"
+                case .record: return "record"
+                }
+            }
+            var customMirror: Mirror { Mirror(self, children: [:]) }
+        }
+        let remote: String
+        let secret: String
+        let recorded: StoreKeyMade?
+        var step: Step
+    }
+
+    /// **The save's progress.** Each case holds what its next step needs and nothing else: the value only until the
+    /// vault has the key, a `remote` only once the store confirmed it to this save's own write.
+    enum Phase: Sendable, CustomStringConvertible, CustomReflectable {
+        case opening(Opening, value: String)
+        /// The store confirmed `remote`; the vault step is next.
+        case stored(remote: String, value: String)
+        /// The vault has the key under `secret`; the signed record is next.
+        case vaulted(remote: String, secret: String)
+        /// The statement is signed; step `made` is next, again at each try until the hub takes it.
+        case signed(remote: String, secret: String, statement: String, signature: String)
+        case again(Again)
+
+        /// The name of the phase only: no print, interpolation or dump shows the value.
+        var description: String {
+            switch self {
+            case .opening: return "opening"
+            case .stored: return "stored"
+            case .vaulted: return "vaulted"
+            case .signed: return "signed"
+            case .again: return "again"
+            }
+        }
+        var customMirror: Mirror { Mirror(self, children: [:]) }
+    }
+
     private let job: StoreKeyJob
     private let store: any StoreProvider
     private let steps: any StoreKeySteps
     private let signer: StoreSigner?
     private let time: @Sendable () -> Int
-    private var value: String?
-    /// A command whose `none` did not reach the hub: the next try sends it first.
-    private var noneOwed: String?
-    /// This save sent a create whose outcome was not known, or that made the item: it never creates again.
-    private var createdOrUnknown = false
-    /// The item that the store confirmed to this save's own write, on the path of a first Save.
-    private var remote: String?
-    /// The reference of the key in the vault, once the vault step of a first Save ended.
-    private var secret: String?
-    private var signed: (statement: String, signature: String)?
-    /// The path of a second Save, once this save took it: the record's item and the key's reference. Each Try again
-    /// goes on there, so a first Save whose row had its item never makes a second entry in the vault.
-    private var again: (remote: String, secret: String, recorded: StoreKeyMade?)?
-    /// On that path: this save wrote the value into the item, and then into the vault.
-    private var againWritten = false
-    private var againReplaced = false
+    private var phase: Phase
+    /// The try that runs now, with its number: a call that comes meanwhile waits for it. The try itself clears it at
+    /// its end, on the actor, so a call after that end starts a new try and never gets an old result.
+    private var running: (number: Int, task: Task<StoreSaveResult, Never>)?
+    private var tries = 0
 
     public init(job: StoreKeyJob, value: String, store: any StoreProvider, steps: any StoreKeySteps, signer: StoreSigner?,
                 time: @escaping @Sendable () -> Int = { OwnerStatement.now() }) {
-        self.job = job; self.value = value; self.store = store; self.steps = steps; self.signer = signer
+        self.job = job; self.store = store; self.steps = steps; self.signer = signer
         self.time = time
+        phase = .opening(.clean, value: value)
     }
 
     /// **A first Save** (steps 0 to 5): open, then the create or the find path, the vault step (`vault`: seal, add and
@@ -151,42 +208,13 @@ public actor StoreSave {
     /// takes the path of a second Save, with `replace` (the replace of a key's value under its reference).
     public func first(clock: StoreClock, vault: @escaping @Sendable () async throws -> String,
                       replace: @escaping @Sendable (String) async throws -> Void) async -> StoreSaveResult {
-        if let stop = ready(clock) { return .stopped(stop) }
-        if let again { return await second(again, replace: replace) }
-        if remote == nil {
-            if let owed = noneOwed {
-                do { try await steps.none(openID: owed) } catch { return .stopped(.hub(Self.words(error))) }
-                noneOwed = nil
-            }
-            let openID = UUID().uuidString.lowercased()
-            let opened: StoreOpened
-            do { opened = try await steps.open(openID: openID) } catch { return .stopped(.hub(Self.words(error))) }
-            switch opened {
-            case .made(let secret, let remote):
-                again = (remote, secret, nil)
-                return await second((remote, secret, nil), replace: replace)
-            case .first where !createdOrUnknown:
-                if let stop = await create(openID: openID) { return .stopped(stop) }
-            case .first, .creating:
-                if let stop = await findOwn() { return .stopped(stop) }
+        await once { number in
+            Task {
+                let result = await self.firstTry(clock: clock, vault: vault, replace: replace)
+                self.ended(number)
+                return result
             }
         }
-        guard let remote else { return .stopped(.unknown) }
-        if secret == nil {
-            do { secret = try await vault() } catch { return .stopped(.vault(Self.words(error))) }
-            value = nil
-        }
-        guard let secret, let signer else { return .stopped(.noOwnerKey) }
-        if signed == nil {
-            let statement = job.statement(remote: remote, at: time())
-            guard let signature = try? signer.key.sign(statement) else { return .stopped(.sign) }
-            signed = (statement, signature)
-        }
-        guard let signed else { return .stopped(.sign) }
-        do {
-            try await steps.made(secret: secret, remote: remote, statement: signed.statement, signature: signed.signature)
-        } catch { return .stopped(.hub(Self.words(error))) }
-        return .saved(secret: secret)
     }
 
     /// **A second Save** of a key that the store has (a request with `failed`, the key's own card, Add secret under
@@ -194,11 +222,89 @@ public actor StoreSave {
     /// key's reference, and the job's `need` is the record's (`made.need`).
     public func second(secret: String, clock: StoreClock,
                        replace: @escaping @Sendable (String) async throws -> Void) async -> StoreSaveResult {
+        await once { number in
+            Task {
+                let result = await self.secondTry(secret: secret, clock: clock, replace: replace)
+                self.ended(number)
+                return result
+            }
+        }
+    }
+
+    /// Runs the try that `start` makes under the next number, or, while one runs, waits for that one and gives its
+    /// result. The try's task runs on this actor, so it starts only after `running` holds it.
+    private func once(_ start: (Int) -> Task<StoreSaveResult, Never>) async -> StoreSaveResult {
+        if let running { return await running.task.value }
+        tries += 1
+        let task = start(tries)
+        running = (tries, task)
+        return await task.value
+    }
+
+    /// The end of try `number`: a later call starts a new try.
+    private func ended(_ number: Int) {
+        if running?.number == number { running = nil }
+    }
+
+    private func firstTry(clock: StoreClock, vault: @Sendable () async throws -> String,
+                          replace: @Sendable (String) async throws -> Void) async -> StoreSaveResult {
+        if let stop = ready(clock) { return .stopped(stop) }
+        while true {
+            switch phase {
+            case .again(let path):
+                return await again(path, replace: replace)
+            case .opening(let opening, let value):
+                if case .owesNone(let owed) = opening {
+                    do { try await steps.none(openID: owed) } catch { return .stopped(.hub(Self.words(error))) }
+                    phase = .opening(.clean, value: value)
+                }
+                let openID = UUID().uuidString.lowercased()
+                let opened: StoreOpened
+                do { opened = try await steps.open(openID: openID) } catch { return .stopped(.hub(Self.words(error))) }
+                switch opened {
+                case .made(let secret, let remote):
+                    phase = .again(Again(remote: remote, secret: secret, recorded: nil, step: .write(value: value)))
+                case .first where opening != .createdOrUnknown:
+                    if let stop = await create(openID: openID, value: value) { return .stopped(stop) }
+                case .first, .creating:
+                    if let stop = await findOwn(value: value) { return .stopped(stop) }
+                }
+            case .stored(let remote, _):
+                let secret: String
+                do { secret = try await vault() } catch { return .stopped(.vault(Self.words(error))) }
+                phase = .vaulted(remote: remote, secret: secret)
+            case .vaulted(let remote, let secret):
+                guard let signer else { return .stopped(.noOwnerKey) }
+                let statement = job.statement(remote: remote, at: time())
+                guard let signature = try? signer.key.sign(statement) else { return .stopped(.sign) }
+                phase = .signed(remote: remote, secret: secret, statement: statement, signature: signature)
+            case .signed(let remote, let secret, let statement, let signature):
+                do { try await steps.made(secret: secret, remote: remote, statement: statement, signature: signature) } catch {
+                    return .stopped(.hub(Self.words(error)))
+                }
+                return .saved(secret: secret)
+            }
+        }
+    }
+
+    private func secondTry(secret: String, clock: StoreClock,
+                           replace: @Sendable (String) async throws -> Void) async -> StoreSaveResult {
         if let stop = ready(clock) { return .stopped(stop) }
         // The job of a second Save names the record's own item (`made.need`): the statement's fields are the row's.
         guard let made = job.target.made, made.need == job.need else { return .stopped(.notOwn) }
-        if again == nil { again = (made.remote, secret, made) }
-        return await second(again ?? (made.remote, secret, made), replace: replace)
+        if case .again(let path) = phase { return await again(path, replace: replace) }
+        let path = Again(remote: made.remote, secret: secret, recorded: made, step: .write(value: value))
+        phase = .again(path)
+        return await again(path, replace: replace)
+    }
+
+    /// The value, in the phases that still hold it.
+    private var value: String? {
+        switch phase {
+        case .opening(_, let value), .stored(_, let value): return value
+        case .again(let path): if case .write(let value) = path.step { return value } else { return nil }
+        case .vaulted, .signed: return nil
+        }
     }
 
     // MARK: the steps
@@ -210,36 +316,33 @@ public actor StoreSave {
         return nil
     }
 
-    /// Step 2: one create call. nil when it made the item.
-    private func create(openID: String) async -> StoreStop? {
-        guard let value else { return .unknown }
+    /// Step 2: one create call. nil when it made the item (`stored`).
+    private func create(openID: String, value: String) async -> StoreStop? {
         switch await store.create(name: job.itemName, value: value, note: job.mark, project: job.target.project) {
         case .made(let id):
-            createdOrUnknown = true
-            remote = id
+            phase = .stored(remote: id, value: value)
             return nil
         case .unknown:
             // Nothing goes to the hub: the row stays `creating`, and each Try again takes the find path.
-            createdOrUnknown = true
+            phase = .opening(.createdOrUnknown, value: value)
             return .unknown
         case .refused:
-            await deleteRow(openID)
+            await deleteRow(openID, value: value)
             // A token can end between the card's opening and the Save: the check says whether it did.
             return .refused(await StoreWriter.check(store, project: job.target.project))
         case .notSent:
-            await deleteRow(openID)
+            await deleteRow(openID, value: value)
             return .notSent
         }
     }
 
     /// Step `none` for the command that opened the row: nothing was made, so the next try may create again.
-    private func deleteRow(_ openID: String) async {
-        do { try await steps.none(openID: openID) } catch { noneOwed = openID }
+    private func deleteRow(_ openID: String, value: String) async {
+        do { try await steps.none(openID: openID) } catch { phase = .opening(.owesNone(openID), value: value) }
     }
 
     /// Step 3, the find path: never a create call. nil when the one item with the mark got this save's value.
-    private func findOwn() async -> StoreStop? {
-        guard let value else { return .unknown }
+    private func findOwn(value: String) async -> StoreStop? {
         switch await store.find(name: job.itemName, note: job.mark, project: job.target.project) {
         case .failed(let failure): return .store(failure)
         case .items(let items):
@@ -248,7 +351,7 @@ public actor StoreSave {
             guard let own = Self.own(items[0], id: items[0].id, job: job) else { return .notOwn }
             switch await store.update(own, value: value) {
             case .updated:
-                remote = own.id
+                phase = .stored(remote: own.id, value: value)
                 return nil
             case .gone: return .notFoundYet
             case .failed(let failure): return .store(failure)
@@ -257,48 +360,55 @@ public actor StoreSave {
     }
 
     /// The path of a second Save: read the record's item, update it, replace the vault's value, step `updated`.
-    private func second(_ path: (remote: String, secret: String, recorded: StoreKeyMade?),
-                        replace: @escaping @Sendable (String) async throws -> Void) async -> StoreSaveResult {
-        let (remote, secret, recorded) = path
+    private func again(_ start: Again, replace: @Sendable (String) async throws -> Void) async -> StoreSaveResult {
+        var path = start
         // The hub names the item and the key: an item that is no STORE_UUID, or a key that is no reference of the
         // list, reaches no call and no replace.
-        guard StoreUUID.valid(remote), LoginSecret.isReference(secret) else { return .stopped(.notOwn) }
-        if !againWritten {
-            guard let value else { return .stopped(.unknown) }
-            let own: OwnStoreItem
-            switch await store.read(id: remote) {
-            case .item(let item):
-                guard let mine = Self.own(item, id: remote, job: job) else { return .stopped(.notOwn) }
-                own = mine
-            case .gone: return .stopped(.gone)
-            case .failed(let failure): return .stopped(.store(failure))
+        guard StoreUUID.valid(path.remote), LoginSecret.isReference(path.secret) else { return .stopped(.notOwn) }
+        while true {
+            switch path.step {
+            case .write(let value):
+                guard let value else { return .stopped(.unknown) }
+                let own: OwnStoreItem
+                switch await store.read(id: path.remote) {
+                case .item(let item):
+                    guard let mine = Self.own(item, id: path.remote, job: job) else { return .stopped(.notOwn) }
+                    own = mine
+                case .gone: return .stopped(.gone)
+                case .failed(let failure): return .stopped(.store(failure))
+                }
+                switch await store.update(own, value: value) {
+                case .updated: path.step = .replace
+                case .gone: return .stopped(.gone)
+                case .failed(let failure): return .stopped(.store(failure))
+                }
+            case .replace:
+                do { try await replace(path.secret) } catch {
+                    phase = .again(path)
+                    return .stopped(.vault(Self.words(error)))
+                }
+                path.step = .record
+            case .record:
+                phase = .again(path)
+                guard let signer else { return .stopped(.noOwnerKey) }
+                // A record whose statement this Mac's owner key did not sign (a new Mac, a new owner key), or that this
+                // save does not know, gets a new statement of its own fields: only now, after this Mac's own update
+                // answered 200.
+                var statement: String?
+                var signature: String?
+                if !(path.recorded.map { Self.checks($0, job: job, key: signer.key) } ?? false) {
+                    let text = job.statement(remote: path.remote, at: time())
+                    guard let made = try? signer.key.sign(text) else { return .stopped(.sign) }
+                    statement = text
+                    signature = made
+                }
+                do { try await steps.updated(statement: statement, signature: signature) } catch {
+                    return .stopped(.hub(Self.words(error)))
+                }
+                return .saved(secret: path.secret)
             }
-            switch await store.update(own, value: value) {
-            case .updated: againWritten = true
-            case .gone: return .stopped(.gone)
-            case .failed(let failure): return .stopped(.store(failure))
-            }
+            phase = .again(path)
         }
-        if !againReplaced {
-            do { try await replace(secret) } catch { return .stopped(.vault(Self.words(error))) }
-            againReplaced = true
-            value = nil
-        }
-        guard let signer else { return .stopped(.noOwnerKey) }
-        // A record whose statement this Mac's owner key did not sign (a new Mac, a new owner key), or that this save
-        // does not know, gets a new statement of its own fields: only now, after this Mac's own update answered 200.
-        var statement: String?
-        var signature: String?
-        if !(recorded.map { Self.checks($0, job: job, key: signer.key) } ?? false) {
-            let text = job.statement(remote: remote, at: time())
-            guard let made = try? signer.key.sign(text) else { return .stopped(.sign) }
-            statement = text
-            signature = made
-        }
-        do { try await steps.updated(statement: statement, signature: signature) } catch {
-            return .stopped(.hub(Self.words(error)))
-        }
-        return .saved(secret: secret)
     }
 
     /// **The item as this Mac made it**: the id that the record names, the record's project, the name

@@ -34,6 +34,26 @@ struct StoreSaveTests {
         #expect(await store.count("find") == 2)
     }
 
+    /// The bug: a Try again while a try still runs (two presses, a form that saves twice) is a second try at the
+    /// actor's await: both create, or both make a vault entry. The second waits for the first and gets its result.
+    @Test func aTryThatComesWhileOneRunsWaitsForItAndMakesNothingTwice() async {
+        let store = FakeStore(), steps = FakeSteps()
+        let vaulted = Counter()
+        let slow: @Sendable () async throws -> String = {
+            await vaulted.add()
+            try await Task.sleep(for: .milliseconds(50))
+            return Invented.reference
+        }
+        let saving = save(store, steps)
+        async let one = saving.first(clock: Clocks.good, vault: slow, replace: replace)
+        async let two = saving.first(clock: Clocks.good, vault: slow, replace: replace)
+        let results = await [one, two]
+        #expect(results == [.saved(secret: Invented.reference), .saved(secret: Invented.reference)])
+        #expect(await store.count("create") == 1)
+        #expect(await vaulted.count == 1)
+        #expect(await steps.log == ["open", "made"])
+    }
+
     /// The bug: a row that a refused or unsent create leaves `creating`, so the request waits for an item that never
     /// comes; or a vault entry for a key that the store refused; or no new writer check after a refused create.
     @Test func aRefusedOrUnsentCreateDeletesItsOwnRowAndChecksTheWriterAgain() async {

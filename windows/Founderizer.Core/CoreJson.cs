@@ -45,6 +45,7 @@ namespace Founderizer.Core;
 [JsonSerializable(typeof(ComputerAnswer))]
 [JsonSerializable(typeof(KeptStaged))]
 [JsonSerializable(typeof(KeptLedger))]
+[JsonSerializable(typeof(KeptLeftHubs))]
 [JsonSerializable(typeof(TaskEventPage))]
 [JsonSerializable(typeof(EndedReading))]
 [JsonSerializable(typeof(EndedBlockList))]

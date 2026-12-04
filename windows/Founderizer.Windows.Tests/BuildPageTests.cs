@@ -171,4 +171,68 @@ public sealed class BuildPageTests
             Directory.Delete(folder, recursive: true);
         }
     }
+
+    /// <summary>**Another provider's token page is drawn for that provider** (the token page keeps its field while it
+    /// shows). The bug: the page made its controls again only when its view changed, so a change of provider on the same
+    /// token page left the provider before's steps, links and guide under the new provider's logo.</summary>
+    [TestMethod]
+    public void AnotherProvidersTokenPageIsANewView()
+    {
+        var hetzner = Fleet(CloudStep.Stage.Token) with { TokenOf = CloudProvider.Hetzner };
+        var vultr = hetzner with { TokenOf = CloudProvider.Vultr };
+        Assert.AreEqual(TokenMode.Token, TokenView.Of(hetzner).Mode);
+        Assert.IsTrue(TokenView.Of(vultr).NewViewAfter(TokenView.Of(hetzner)), "the steps of Vultr, not Hetzner's");
+        Assert.IsFalse(TokenView.Of(hetzner with { ManagerName = "Ada" }).NewViewAfter(TokenView.Of(hetzner)), "the same page keeps its field");
+        var managers = hetzner with { ManagersToken = CloudProvider.Akamai };
+        Assert.IsTrue(TokenView.Of(managers with { ManagersToken = CloudProvider.DigitalOcean }).NewViewAfter(TokenView.Of(managers)));
+        var list = Fleet(CloudStep.Stage.Choosing) with { TokenOf = CloudProvider.Hetzner, Shaped = false };
+        Assert.AreEqual(TokenMode.List, TokenView.Of(list).Mode);
+        Assert.IsFalse(TokenView.Of(list with { TokenOf = CloudProvider.Vultr }).NewViewAfter(TokenView.Of(list)), "the list keeps its rows");
+        Assert.IsFalse(TokenView.Of(Fleet(CloudStep.Stage.Joining)).NewViewAfter(TokenView.Of(Fleet(CloudStep.Stage.Making))), "one build page");
+    }
+
+    /// <summary>**The install's view comes from the page that the model gave, and its drawing changes with what it shows.**
+    /// The bugs: the page asked the store again whether the build page shows, so a proofs' sample (whose page the frame
+    /// made without the store) or a store that changed between the two reads drew another view than the model's page; and
+    /// checks whose state changed (a failure that became a warning) or a new Tailscale link kept the drawing before.</summary>
+    [TestMethod]
+    public void TheInstallsViewIsTheModelsPageAndRedrawsWhatChanged()
+    {
+        var running = Fleet(CloudStep.Stage.Token) with { Page = SetupPage.Installing, HubBuilt = true, Install = Running() };
+        Assert.AreEqual(InstallMode.Build, InstallModes.Of(running, SetupScreens.Installing(running, runs: true, showsBuild: true)));
+        Assert.AreEqual(InstallMode.Build, InstallModes.Of(running, SetupScreens.Installing(running, runs: true, showsBuild: false)),
+                        "a sample's page, made without the store");
+        var vps = running with { Shaped = false };
+        Assert.AreEqual(InstallMode.Wait, InstallModes.Of(vps, SetupScreens.Installing(vps, runs: true, showsBuild: false)),
+                        "an install on Other VPS has no fleet to build");
+        var token = running with { ManagersToken = CloudProvider.Vultr };
+        var tokenPage = SetupScreens.Installing(token, runs: true, showsBuild: true);
+        Assert.AreEqual(InstallMode.ManagersToken, InstallModes.Of(token, tokenPage));
+        Assert.AreNotEqual(InstallMode.ManagersToken, InstallModes.Of(token, SetupScreens.Installing(token, runs: true, showsBuild: false)));
+        Assert.AreEqual(InstallModes.Key(InstallMode.ManagersToken, token, tokenPage),
+                        InstallModes.Key(InstallMode.ManagersToken, token with { Key = token.Key with { Busy = true } }, tokenPage),
+                        "the token's field keeps what he pasted");
+
+        InstallView Checked(string state) =>
+            new(false, [], BuildRows.HubPlan, Now, null,
+                new VerifyChecklist([new VerifyCheck("disk", "fail", "The disk is full", "Free some space"), new VerifyCheck("memory", state, "Memory")]),
+                null, false);
+        var failing = running with { Install = Checked("fail") };
+        var warned = running with { Install = Checked("warn") };
+        var page = SetupScreens.Installing(failing, runs: false, showsBuild: false);
+        Assert.AreEqual(InstallMode.Checks, InstallModes.Of(failing, page));
+        Assert.AreNotEqual(InstallModes.Key(InstallMode.Checks, failing, page), InstallModes.Key(InstallMode.Checks, warned, page),
+                           "a check's new state is drawn");
+
+        SetupState Link(string code) => running with
+        {
+            Install = Running(new InstallProgress("network", "The private network", "", ProgressState.Running, ["https://login.tailscale.com/a/" + code])),
+        };
+        var first = Link("abc123");
+        var second = Link("def456");
+        var approve = SetupScreens.Installing(first, runs: true, showsBuild: false);
+        Assert.AreEqual(InstallMode.Approve, InstallModes.Of(first, approve));
+        Assert.AreNotEqual(InstallModes.Key(InstallMode.Approve, first, approve), InstallModes.Key(InstallMode.Approve, second, approve),
+                           "Tailscale's new link");
+    }
 }

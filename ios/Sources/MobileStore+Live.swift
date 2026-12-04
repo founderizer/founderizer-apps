@@ -78,16 +78,24 @@ extension MobileStore {
         await givePushToken()
     }
 
+    /// **Also when this phone keeps its copy already** (bug 32): the copy was kept before the hub heard of it, and a
+    /// phone that kept one looked no more, so a word that got no answer left the sealed box on the hub for good, also
+    /// across launches. A phone that keeps its copy looks once a launch: a hub with no box ends the look, and a box that
+    /// is still there is opened and told again.
     func takeRecoveryCopy() async {
         guard features.contains("recovery_copy"), !recoveryTaken, let key, let database = snapshot?.db,
-              ProcessInfo.processInfo.systemUptime - recoveryLooked >= 60,
-              recoveryKey.exists, !recoveryCopy.held else { return }
+              ProcessInfo.processInfo.systemUptime - recoveryLooked >= 60, recoveryKey.exists else { return }
         recoveryLooked = ProcessInfo.processInfo.systemUptime
         if device == nil { await readDevice() }
         guard let name = device?.device else { return }
         do {
-            guard let box = try await client.recoveryBox(device: name, hub: hub, key: key, database: database),
-                  let code = try recoveryKey.open(box, device: name) else { return }
+            guard let box = try await client.recoveryBox(device: name, hub: hub, key: key, database: database) else {
+                // No box: a phone that keeps its copy has nothing more to do in this launch (the hub heard it), and a
+                // phone with none looks again for the box that the Mac seals after its enrolment.
+                if recoveryCopy.held { recoveryTaken = true }
+                return
+            }
+            guard let code = try recoveryKey.open(box, device: name) else { return }
             try recoveryCopy.keep(code)
             try await client.recoveryHeld(device: name, hub: hub, key: key, database: database, label: installation)
             recoveryTaken = true
@@ -104,12 +112,16 @@ extension MobileStore {
         let seal = features.contains("sealed_push") ? SealKey().current() : nil
         let given = [hub.absoluteString, database, name, token, seal == nil ? "" : "sealed"].joined(separator: "|")
         guard pushGiven != given else { return }
+        // An answer for a key that a new enrolment replaced meanwhile is not this phone's now: the token goes again
+        // (`enrollAlone`).
         do {
             try await client.givePushToken(token, environment: PushRegistration.environment, seal: seal, device: name,
                                            hub: hub, key: key, database: database, label: installation)
-            pushGiven = given
+            if self.key == key { pushGiven = given }
+        } catch MobileError.refusal(let refusal, _) where refusal.status == 503 {
+            // A hub that starts or is busy (bug 33): the next read tries again, as after no answer.
         } catch let error as MobileError where error.isDefinitive {
-            pushGiven = given           // the hub said no: asking again at every read changes nothing
+            if self.key == key { pushGiven = given }    // the hub said no: asking again at every read changes nothing
         } catch {
             // No answer: the next read tries again. The app works without pings.
         }

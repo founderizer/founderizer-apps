@@ -3,6 +3,7 @@ import CryptoKit
 import FleetCore
 import Foundation
 import Network
+import Observation
 import SwiftUI
 import Synchronization
 import Testing
@@ -12,7 +13,7 @@ import UserNotifications
 
 /// The sample fleet (`SampleFleet.swift`): what a phone with no hub can look at, read through the phone's own client
 /// as a hub's answers, with every write refused in the hub's words and nothing of it kept.
-@Suite("The sample fleet", .serialized)
+@Suite("The sample fleet", .serialized, .sharedPhoneState)
 struct SampleFleetTests {
     private let client = MobileClient(answering: SampleHub.host, with: SampleHub.self)
     private let began = Date(timeIntervalSince1970: 1_800_000_000)
@@ -199,6 +200,135 @@ struct SampleFleetTests {
         }
     }
 
+    /// **A read that changes nothing changes nothing that a page follows, and the reading turns old by itself, once**
+    /// (`MobileStore.freshness`, `ageClock`, `readTimeMoves`; slice 5). The bugs that this stops: each read's end set an
+    /// observed clock, so every page that asks whether it is current, or how old a line is, drew again at each read of an
+    /// unchanged fleet (every 10 to 30 seconds, and at each frame of the hub's changes); or, with no read coming, the
+    /// reading never turns old, so a page shows it as current and a write goes.
+    @MainActor @Test("a read that changes nothing changes nothing that a page follows, and the reading turns old by itself",
+                     .timeLimit(.minutes(1)))
+    func aQuietReadDrawsNothingAgain() async throws {
+        try await Self.withoutHub {
+            try await Self.keepingReadings {
+                let store = MobileStore()
+                #expect(store.freshness == .never && !store.answersWrites)
+                store.startSample()
+                await store.refresh()
+                #expect(store.freshness == .recent && store.answersWrites)
+                let drawn = Flag()
+                withObservationTracking {
+                    _ = store.answersWrites; _ = store.hubNow; _ = store.hubNowOfTheDay
+                    _ = store.freshness; _ = store.ageClock; _ = store.ageDay
+                    _ = store.readError; _ = store.readWasRefused; _ = store.authProblem; _ = store.firstReadWaits
+                } onChange: { drawn.set() }
+                await store.refresh()                   // the sample answers 304: the fleet did not change
+                await store.refresh()
+                #expect(!drawn.value, "a read that changed nothing changed what a page follows")
+                #expect(store.freshness == .recent && store.answersWrites)
+                // No read comes: the reading turns old by itself when its age passes the slowest cadence and the timeout.
+                store.lastRead = Date().addingTimeInterval(0.2 - MobileStore.freshFor)
+                #expect(store.freshness == .recent)
+                try await Self.until { store.freshness == .old }
+                #expect(store.freshness == .old && !store.answersWrites && !store.isFresh)
+                // A read that works makes it current again, and a change of hub forgets it.
+                await store.refresh()
+                #expect(store.freshness == .recent && store.answersWrites)
+                store.leaveSample()
+                #expect(store.freshness == .never && !store.answersWrites)
+            }
+        }
+    }
+
+    /// **A kept file is written off the main actor at most once in its wait, with its newest content only, and a file
+    /// that the store removed never comes back** (`KeptWrites`; slice 5). The bugs that this stops: a write that waits
+    /// is lost at the app's leave (`flush`); a content that a newer one replaced is still made and written; a write goes
+    /// before its wait; or a write that waited brings back a file that the store removed with its generation.
+    @Test("a kept file is written at most once in its wait, with its newest content, and a removed file stays gone")
+    func keptWritesWaitGatherAndRemove() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("kept-writes-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("kept").appendingPathComponent("chats.json")
+        let writes = KeptWrites(), made = Made()
+        func content(_ words: String) -> KeptWrites.Content {
+            { made.names.withLock { $0.append(words) }; return Data(words.utf8) }
+        }
+        func onDisk() -> String? { (try? Data(contentsOf: file)).map { String(decoding: $0, as: UTF8.self) } }
+        // A quiet file is written at once, its folder too.
+        writes.keep(file, every: 60, content("one"))
+        writes.flush()
+        #expect(onDisk() == "one")
+        // Within its wait the next contents gather: none is written before it, and only the newest is made.
+        writes.keep(file, every: 60, content("two"))
+        writes.keep(file, every: 60, content("three"))
+        #expect(onDisk() == "one", "a write went before its wait")
+        writes.flush()
+        #expect(onDisk() == "three")
+        #expect(made.names.withLock { $0 } == ["one", "three"], "a content that a newer one replaced was made")
+        // A removed file stays gone: the write that waited goes neither at the flush nor at its time.
+        writes.keep(file, every: 60, content("four"))
+        writes.remove(file)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        writes.flush()
+        #expect(!FileManager.default.fileExists(atPath: file.path), "a write that waited brought back a removed file")
+        // A content given after the removal is new, and is written.
+        writes.keep(file, every: 60, content("five"))
+        writes.flush()
+        #expect(onDisk() == "five")
+        // A wait of none writes before the call returns; each write is atomic and has complete protection.
+        writes.keep(file, every: 0, content("six"))
+        #expect(onDisk() == "six")
+        #expect(KeptWrites.options == [.atomic, .completeFileProtection])
+    }
+
+    /// **The store's kept fleet and chats go through those writes**: read back in their form of before, written at the
+    /// app's leave, and gone for good with their generation (`keepSnapshot`, `keepChats`, `flushKept`, `forgetGeneration`;
+    /// slice 5). The bugs that this stops: a reading or a chat that waits for its write is lost at the leave, or the
+    /// chats of a generation that the phone forgot, or its last reading, come back from a write that waited.
+    @MainActor @Test("the kept fleet and chats are written at the leave in their own form, and nothing of a forgotten generation comes back")
+    func keptFilesWaitAndForget() async throws {
+        try await Self.withoutHub {
+            try await Self.keepingReadings {
+                let store = MobileStore()
+                store.keptWait = 60
+                store.keptDatabase = "gen-kept"
+                let done = try JSONDecoder().decode(MobileChatItem.self,
+                                                    from: Data(#"{"kind": "report", "ts": 10, "id": 5, "text": "Done."}"#.utf8))
+                let next = try JSONDecoder().decode(MobileChatItem.self,
+                                                    from: Data(#"{"kind": "report", "ts": 20, "id": 6, "text": "Next."}"#.utf8))
+                func reading(_ token: String) -> Data {
+                    Data((#"{"schema_version": 1, "db": "gen-kept", "time": 1800000000, "agents": [], "needs": [], "#
+                          + #""tasks": [], "recent": [], "holds": [], "outcomes": [], "token": "\#(token)"}"#).utf8)
+                }
+                @MainActor func keptChats() -> [String]? {
+                    MobileStore.keptChats(store.chatsFile, hub: store.hub)?.chats["nova"]?.map(\.id)
+                }
+                @MainActor func keptTag() -> String? { MobileStore.keptSnapshot(store.snapshotFile, hub: store.hub)?.etag }
+                store.chatItems = ["nova": [done]]
+                store.keepChats()
+                store.keepSnapshot(reading("a"), etag: "tag-a")
+                store.flushKept()
+                #expect(keptChats() == [done.id] && keptTag() == "tag-a")
+                // Within the wait a change waits for its write, and the leave writes it.
+                store.chatItems = ["nova": [done, next]]
+                store.keepChats()
+                store.keepSnapshot(reading("b"), etag: "tag-b")
+                #expect(keptChats() == [done.id] && keptTag() == "tag-a", "a write went before its wait")
+                store.flushKept()
+                #expect(keptChats() == [done.id, next.id] && keptTag() == "tag-b")
+                // A forgotten generation: its chats leave the disk, and neither they nor its newest reading come back.
+                store.chatItems = ["nova": [next]]
+                store.keepChats()
+                store.keepSnapshot(reading("c"), etag: "tag-c")
+                store.forgetGeneration()
+                #expect(!FileManager.default.fileExists(atPath: store.chatsFile.path))
+                store.flushKept()
+                #expect(!FileManager.default.fileExists(atPath: store.chatsFile.path),
+                        "the chats of a forgotten generation came back")
+                #expect(keptTag() == "tag-b", "the reading of a forgotten generation was written after it")
+            }
+        }
+    }
+
     /// **The Mac's code link joins with no line about the phone's key** (`MobileStore.openLink`). A recording on an
     /// iPhone 18 Pro (11 November 2026) showed "The hub wants this phone's key and the phone sent none" over Chats for
     /// the quarter second of the enrolment: the phone read the hub with no key before it had one.
@@ -224,6 +354,7 @@ struct SampleFleetTests {
                 defer { try? holder.remove() }
                 try holder.save("a-key-that-an-earlier-install-left")
                 let store = Self.store(holder, named: "device-key-link-check")
+                defer { try? store.deviceKey.remove() }
                 if sampleOpen { store.startSample() }
                 #expect((sampleOpen ? store.sample : store.hasNoHub) && store.keyState == .locked)
                 store.chatRoute = [.settings, .enroll]
@@ -241,7 +372,7 @@ struct SampleFleetTests {
                 // read after it the new one.
                 #expect(hub.log == ["POST /ui/owner/enroll", "GET /ui/mobile with the key"])
                 #expect(store.keyState == .ready && store.lastRead != nil && store.snapshot?.db == "gen-link")
-                #expect(try holder.pressKey() == LinkHub.key)
+                #expect(try store.deviceKey.pressKey() == LinkHub.key)
                 #expect(store.unavailableWords == nil && store.authProblem == nil && store.readError == nil)
                 #expect(store.tab == .chats && store.chatRoute.isEmpty)
             }
@@ -268,15 +399,90 @@ struct SampleFleetTests {
                 try holder.save("the-key-of-this-phones-own-hub")
                 UserDefaults.standard.set(ownAddress, forKey: "hubAddress")
                 let store = Self.store(holder, named: "device-key-link-check")
+                defer { try? store.deviceKey.remove() }
                 #expect(store.hub.absoluteString == ownAddress + "/" && store.keyState == .locked)
                 await store.openLink(try #require(URL(string: "fleet://enroll?hub=\(otherAddress)&code=ABCD-2345")))
                 #expect(other.log.isEmpty && own.log.isEmpty)
                 #expect(store.hub.absoluteString == ownAddress + "/" && store.keyState == .locked)
-                #expect(try holder.pressKey() == "the-key-of-this-phones-own-hub")
+                #expect(try store.deviceKey.pressKey() == "the-key-of-this-phones-own-hub")
                 let linked = try #require(store.takeLinkedCode())
                 #expect(linked.code == "ABCD-2345" && linked.otherHub)
                 #expect(linked.problem == "This code is for another hub. Forget this phone's key in Settings first.")
                 #expect(store.tab == .chats && store.chatRoute == [.settings, .enroll])
+            }
+        }
+    }
+
+    /// **Each code that a link brings reaches Add this phone, also while the page is open** (bug 39e-1): the page took a
+    /// link's code only when it appeared, so a second picture that failed while it was open left the first one's code
+    /// and words in the field, and the second one's waited unread. The route stays the same then, so the code's own
+    /// number is what tells the page, also for a second scan of the same picture.
+    @MainActor @Test("each code that a link brings tells Add this phone, also a second one of the same picture while the page is open")
+    func eachLinkedCodeTellsThePage() throws {
+        let name = "device-key-linked-code-check"
+        let store = Self.store(DeviceKey(account: name), named: name)
+        @MainActor func tells(_ show: () -> Void) -> Bool {
+            let told = Flag()
+            withObservationTracking { _ = store.linkedCodeID } onChange: { told.set() }
+            show()
+            return told.value
+        }
+        let first = tells { store.showEnrollment("ABCD-2345", problem: MobileError.codeDidNotWork) }
+        #expect(first && store.takeLinkedCode()?.code == "ABCD-2345")
+        let route = store.chatRoute
+        let second = tells { store.showEnrollment("ABCD-2345", problem: MobileError.codeDidNotWork) }
+        #expect(second && store.chatRoute == route)
+        let again = try #require(store.takeLinkedCode())
+        #expect(again.code == "ABCD-2345" && again.problem == MobileError.codeDidNotWork)
+    }
+
+    /// **Two code links at once: only the end of the newest one reads and opens a page** (bug 39e-2): a second scan
+    /// while the first one's enrolment waited joins too, and the end of the first one let reads go while the second
+    /// still joined, read the hub with no key, and put its refused code on Add this phone over the second one, which
+    /// then joined.
+    @MainActor @Test("two code links at once: the first one's end reads nothing and opens no page while the second joins, and the second one's end does both",
+                     .timeLimit(.minutes(1)))
+    func twoLinksAtOnce() async throws {
+        try await Self.withoutHub {
+            try await Self.keepingReadings {
+                let hub = CodeHub()
+                defer { hub.stop() }
+                let address = try await hub.start()
+                let name = "device-key-two-links-check"
+                func clear() {
+                    try? DeviceKey(account: name).remove()
+                    if let hubURL = try? MobileClient.address(address) {
+                        try? DeviceKey(account: name).forHub(hubURL).remove()
+                    }
+                    try? DeviceSigningKey(account: name + "-signing").remove()
+                    try? DeviceRecoveryKey(account: name + "-recovery").remove()
+                    RecoveryCodeCopy(account: name + "-copy").remove()
+                }
+                clear()
+                defer { clear() }
+                let store = Self.store(DeviceKey(account: name), named: name)
+                store.tab = .needs
+                let firstLink = try #require(URL(string: "fleet://enroll?hub=\(address)&code=ABCD-2345"))
+                let secondLink = try #require(URL(string: "fleet://enroll?hub=\(address)&code=EFGH-6789"))
+                let first = Task { await store.openLink(firstLink) }
+                try await Self.until { hub.waiting == 1 }
+                let second = Task { await store.openLink(secondLink) }
+                // The second waits on the phone, behind the first one's enrolment.
+                for _ in 0..<10 { await Task.yield() }
+                #expect(hub.waiting == 1 && store.joining)
+                hub.decide("ABCD2345", takes: false)
+                await first.value
+                // The first code was refused while the second joins: no read, and the pages stay where they were.
+                #expect(store.joining && store.linkedCode == nil)
+                #expect(store.tab == .needs && store.chatRoute.isEmpty)
+                #expect(!hub.log.contains { $0.hasPrefix("GET /ui/mobile") })
+                try await Self.until { hub.waiting == 1 }
+                hub.decide("EFGH6789", takes: true)
+                await second.value
+                #expect(!store.joining && store.linkedCode == nil && store.keyState == .ready)
+                #expect(store.tab == .chats && store.chatRoute.isEmpty)
+                #expect(hub.log == ["POST /ui/owner/enroll ABCD2345", "POST /ui/owner/enroll EFGH6789",
+                                    "GET /ui/mobile with the key of EFGH6789"])
             }
         }
     }
@@ -363,6 +569,7 @@ struct SampleFleetTests {
                 try copy.keep(Data("the copy of an earlier enrolment".utf8))
                 UserDefaults.standard.set(address, forKey: "hubAddress")
                 let store = MobileStore(deviceKey: key, signingKey: signing, recoveryKey: recovery, recoveryCopy: copy)
+                defer { try? store.deviceKey.remove() }
                 let bind = DeviceBinding.newBind()
                 let notKept = "This phone could not keep its key. Make a new code."
                 // The same code twice when the first is taken (a second scan of one picture), and two codes else.
@@ -398,7 +605,7 @@ struct SampleFleetTests {
                 }
                 if outcome == "the first taken and not kept" {
                     #expect(try Self.signs(signing, as: oldSigning) && Self.opens(recovery, sealedTo: oldRecovery))
-                    #expect(copy.held && !key.has)
+                    #expect(copy.held && !store.deviceKey.has)
                 } else {
                     let taken = outcome == "the first taken" ? "ABCD2345" : "EFGH6789"
                     let sent = try #require(hub.enrolment(taken))
@@ -406,7 +613,7 @@ struct SampleFleetTests {
                     #expect(try Self.signs(signing, as: sent["signing_key"]))
                     #expect(Self.opens(recovery, sealedTo: sent["recovery_key"]))
                     #expect(!copy.held)
-                    #expect(try key.pressKey() == CodeHub.key(for: taken) && store.keyState == .ready)
+                    #expect(try store.deviceKey.pressKey() == CodeHub.key(for: taken) && store.keyState == .ready)
                 }
             }
         }
@@ -463,6 +670,7 @@ struct SampleFleetTests {
                         .failing(failing.hasSuffix("cannot be read") ? KeyFault(reads: 1)
                                     : fault("the recovery key", "the signing key")),
                     recoveryCopy: copy)
+                defer { try? DeviceKey(account: "device-key-move-check", hub: store.hub).remove() }
                 let join = Task { await store.enroll(code: "ABCD-2345", bind: DeviceBinding.newBind(), read: false) }
                 try await Self.until { hub.waiting == 1 }
                 hub.decide("ABCD2345", takes: true,
@@ -481,9 +689,9 @@ struct SampleFleetTests {
                 #expect(copy.held)
                 if failing.hasPrefix("the copy for a press") {
                     // The save took the earlier key away before it wrote the hub's, and the hub's went again.
-                    #expect(!key.has && store.keyState != .ready)
+                    #expect(!store.deviceKey.has && store.keyState != .ready)
                 } else {
-                    #expect(try key.pressKey() == "the key of an earlier enrolment" && store.keyState == .locked)
+                    #expect(try store.deviceKey.pressKey() == "the key of an earlier enrolment" && store.keyState == .locked)
                 }
             }
         }
@@ -527,6 +735,7 @@ struct SampleFleetTests {
                     recoveryKey: DeviceRecoveryKey(account: "recovery-key-kept-check")
                         .failing(unreadable ? KeyFault(reads: 1) : link ? KeyFault(refusesNew: true) : nil),
                     recoveryCopy: copy)
+                defer { try? store.deviceKey.remove() }
                 let join = Task { await store.enroll(code: "ABCD-2345", bind: link ? DeviceBinding.newBind() : nil, read: false) }
                 try await Self.until { hub.waiting == 1 }
                 hub.decide("ABCD2345", takes: true)
@@ -544,7 +753,7 @@ struct SampleFleetTests {
                     #expect(!recovery.exists)
                 }
                 #expect(!copy.held)
-                #expect(try key.pressKey() == CodeHub.key(for: "ABCD2345") && store.keyState == .ready)
+                #expect(try store.deviceKey.pressKey() == CodeHub.key(for: "ABCD2345") && store.keyState == .ready)
             }
         }
     }
@@ -577,6 +786,7 @@ struct SampleFleetTests {
                 let store = Self.store(DeviceKey(account: "device-key-late-check").answering(presence)
                                            .failing(kept ? nil : KeyFault(adds: 1)),
                                        named: "device-key-late-check")
+                defer { try? DeviceKey(account: "device-key-late-check", hub: store.hub).remove() }
                 #expect(store.keyState == .locked)
                 let unlocking = Task { await store.unlock() }
                 try await Self.until { presence.asked }
@@ -588,8 +798,8 @@ struct SampleFleetTests {
                 // Face ID passes now, with the key that it read before the enrolment.
                 presence.answer("the key of an earlier enrolment")
                 await unlocking.value
-                #expect(try key.pressKey() == (kept ? CodeHub.key(for: "ABCD2345") : nil))
-                #expect(key.has == kept)
+                #expect(try store.deviceKey.pressKey() == (kept ? CodeHub.key(for: "ABCD2345") : nil))
+                #expect(store.deviceKey.has == kept)
                 switch enrolment {
                 case "kept":
                     #expect(store.keyState == .ready)
@@ -637,6 +847,7 @@ struct SampleFleetTests {
                 UserDefaults.standard.set(address, forKey: "hubAddress")
                 let store = MobileStore(deviceKey: key.failing(KeyFault(adds: 1, removalsAfterAdd: 1)),
                                         signingKey: signing, recoveryKey: recovery, recoveryCopy: copy)
+                defer { try? DeviceKey(account: "device-key-stays-check", hub: store.hub).remove() }
                 let join = Task { await store.enroll(code: "ABCD-2345", bind: DeviceBinding.newBind(), read: false) }
                 try await Self.until { hub.waiting == 1 }
                 hub.decide("ABCD2345", takes: true)
@@ -644,8 +855,8 @@ struct SampleFleetTests {
                 let sent = try #require(hub.enrolment("ABCD2345"))
                 #expect(try Self.signs(signing, as: sent["signing_key"]))
                 #expect(Self.opens(recovery, sealedTo: sent["recovery_key"]))
-                let pressCopy = try key.pressKey()
-                #expect(!copy.held && key.has && pressCopy == nil && store.keyState == .ready)
+                let pressCopy = try store.deviceKey.pressKey()
+                #expect(!copy.held && store.deviceKey.has && pressCopy == nil && store.keyState == .ready)
             }
         }
     }
@@ -681,6 +892,10 @@ struct SampleFleetTests {
                 try copy.keep(Data("the copy of an earlier enrolment".utf8))
                 UserDefaults.standard.set(address, forKey: "hubAddress")
                 let store = MobileStore(deviceKey: key, signingKey: signing, recoveryKey: recovery, recoveryCopy: copy)
+                defer {
+                    if let firstURL = try? MobileClient.address(address) { try? key.forHub(firstURL).remove() }
+                    if let otherURL = try? MobileClient.address(otherAddress) { try? key.forHub(otherURL).remove() }
+                }
                 let bind = DeviceBinding.newBind()
                 let first = Task { await store.enroll(code: "ABCD-2345", bind: bind, read: false) }
                 try await Self.until { hub.waiting == 1 }
@@ -699,7 +914,8 @@ struct SampleFleetTests {
                 }
                 #expect(hub.enrolment("EFGH6789") == nil && other.enrolment("EFGH6789") == nil)
                 let signsAsBefore = try Self.signs(signing, as: oldSigning)
-                #expect(signsAsBefore && !recovery.exists && copy.held && !key.has)
+                let firstURL = try MobileClient.address(address)
+                #expect(signsAsBefore && !recovery.exists && copy.held && !store.deviceKey.has && !key.forHub(firstURL).has)
             }
         }
     }
@@ -775,6 +991,80 @@ struct SampleFleetTests {
         }
     }
 
+    /// **A recovery copy whose word did not reach the hub is told again at the next launch** (bug 32): the phone kept
+    /// the code before it told the hub, and a phone that kept one looked no more, so one lost answer left the sealed box
+    /// on the hub for good, across every launch. A hub that holds no box any more hears nothing more.
+    @MainActor @Test("a recovery copy that the hub did not hear of is told again at the next launch, and a hub with no box hears nothing more",
+                     .timeLimit(.minutes(1)))
+    func theRecoveryCopyIsToldAgain() async throws {
+        let name = "device-key-recovery-told-check"
+        try await Self.atDeviceHub(name) { hub, launch in
+            let copy = RecoveryCodeCopy(account: name + "-copy")
+            let recoveryKey = try DeviceRecoveryKey(account: name + "-recovery").make()
+            hub.sealed = try RecoverySeal.seal(Data("ABCD-EFGH-JKLM-NPQR-STUV-WX".utf8), to: recoveryKey, device: "iphone")
+            let held = "POST /ui/owner/devices/iphone/recovery/held"
+            hub.refuse(held, with: [503])
+            // A launch with this phone's key in hand, as after Face ID, and its first read.
+            @MainActor func read() async -> MobileStore {
+                let store = launch()
+                store.key = DeviceHub.key
+                store.keyState = .ready
+                await store.refresh()
+                return store
+            }
+            // The phone keeps the code, and its word meets a hub that is starting.
+            let first = await read()
+            #expect(copy.held && hub.sealed != nil && !first.recoveryTaken)
+            #expect(hub.routes(endingWith: "/recovery/held") == [held])
+            // The next launch opens the box that is still there and tells it again, and the hub deletes the box.
+            let next = await read()
+            #expect(hub.routes(endingWith: "/recovery/held") == [held, held])
+            #expect(hub.sealed == nil && next.recoveryTaken && copy.held)
+            // A launch after that looks once, finds no box, and tells nothing.
+            let looks = hub.routes(endingWith: "/recovery").count
+            let after = await read()
+            #expect(after.recoveryTaken && hub.routes(endingWith: "/recovery/held") == [held, held])
+            #expect(hub.routes(endingWith: "/recovery").count == looks + 1)
+        }
+    }
+
+    /// **A phone that is added again gives the hub its push token again** (bug 33): the hub's new record of the phone
+    /// holds no token and may name the phone anew, and the phone kept the name and the token of before, so it gave the
+    /// token to a name that the hub refused, or gave none, and no ping came.
+    @MainActor @Test("a phone that is added again gives its push token again, under the name that the hub gives it now",
+                     .timeLimit(.minutes(1)), arguments: ["iphone", "iphone-2"])
+    func aNewEnrolmentGivesThePushTokenAgain(before: String) async throws {
+        try await Self.atDeviceHub("device-key-push-again-check") { hub, launch in
+            let store = launch()
+            hub.rename(before)
+            #expect(await store.enroll(code: "ABCD-2345") == nil)
+            #expect(hub.routes(endingWith: "/push") == ["POST /ui/owner/devices/\(before)/push"])
+            hub.rename("iphone")
+            #expect(await store.enroll(code: "EFGH-6789") == nil)
+            #expect(hub.routes(endingWith: "/push")
+                    == ["POST /ui/owner/devices/\(before)/push", "POST /ui/owner/devices/iphone/push"])
+            #expect(store.device?.device == "iphone")
+        }
+    }
+
+    /// **A hub that starts takes the push token at the next read** (bug 33): a 503 counted as the hub's no, so one
+    /// answer of a hub that restarted stopped the token for the whole launch, and no ping came.
+    @MainActor @Test("a hub that answers the push token with 503 gets it again at the next read, and then not again",
+                     .timeLimit(.minutes(1)))
+    func aStartingHubGetsThePushTokenLater() async throws {
+        try await Self.atDeviceHub("device-key-push-busy-check") { hub, launch in
+            let store = launch()
+            let push = "POST /ui/owner/devices/iphone/push"
+            hub.refuse(push, with: [503])
+            #expect(await store.enroll(code: "ABCD-2345") == nil)
+            #expect(hub.routes(endingWith: "/push") == [push])
+            await store.refresh()
+            #expect(hub.routes(endingWith: "/push") == [push, push])
+            await store.refresh()
+            #expect(hub.routes(endingWith: "/push") == [push, push])
+        }
+    }
+
     /// **A store whose key items are all the check's own** (`name`, and its own names for the signing key, the recovery
     /// key and the copy): an enrolment writes and removes each of them, and the keys of an enrolled phone are never
     /// touched.
@@ -829,10 +1119,18 @@ struct SampleFleetTests {
     /// Runs `body` on a phone with no hub address saved, and puts back the one that the simulator had.
     @MainActor private static func withoutHub(_ body: () async throws -> Void) async throws {
         let saved = UserDefaults.standard.string(forKey: "hubAddress")
+        let savedList = UserDefaults.standard.stringArray(forKey: MobileStore.savedHubsKey)
+        let legacyHub = UserDefaults.standard.string(forKey: MobileStore.legacyKeyHubKey)
         UserDefaults.standard.removeObject(forKey: "hubAddress")
+        UserDefaults.standard.removeObject(forKey: MobileStore.savedHubsKey)
+        UserDefaults.standard.removeObject(forKey: MobileStore.legacyKeyHubKey)
         defer {
             if let saved { UserDefaults.standard.set(saved, forKey: "hubAddress") }
             else { UserDefaults.standard.removeObject(forKey: "hubAddress") }
+            if let savedList { UserDefaults.standard.set(savedList, forKey: MobileStore.savedHubsKey) }
+            else { UserDefaults.standard.removeObject(forKey: MobileStore.savedHubsKey) }
+            if let legacyHub { UserDefaults.standard.set(legacyHub, forKey: MobileStore.legacyKeyHubKey) }
+            else { UserDefaults.standard.removeObject(forKey: MobileStore.legacyKeyHubKey) }
         }
         try await body()
     }
@@ -856,6 +1154,38 @@ struct SampleFleetTests {
             }
         }
         try await body()
+    }
+
+    /// **A phone at a hub of its own routes** (`DeviceHub`), with the token that Apple gave it and with key items that
+    /// are all the check's own (`name`): `body` gets the hub, and a new store at each call, as at each launch of the
+    /// app. iOS's question about notifications counts as asked, so no check puts it on the screen.
+    @MainActor private static func atDeviceHub(
+        _ name: String, _ body: (DeviceHub, @MainActor () -> MobileStore) async throws -> Void) async throws {
+        try await withoutHub {
+            try await keepingReadings {
+                let hub = DeviceHub()
+                defer { hub.stop() }
+                let address = try await hub.start()
+                func clear() {
+                    try? DeviceKey(account: name).remove()
+                    if let hubURL = try? MobileClient.address(address) {
+                        try? DeviceKey(account: name).forHub(hubURL).remove()
+                    }
+                    try? DeviceSigningKey(account: name + "-signing").remove()
+                    try? DeviceRecoveryKey(account: name + "-recovery").remove()
+                    RecoveryCodeCopy(account: name + "-copy").remove()
+                }
+                clear()
+                defer { clear() }
+                UserDefaults.standard.set(address, forKey: "hubAddress")
+                try await body(hub) {
+                    let store = Self.store(DeviceKey(account: name), named: name)
+                    store.pushAsked = true
+                    store.pushToken = DeviceHub.token
+                    return store
+                }
+            }
+        }
     }
 
     /// Waits until `done` holds: it looks again every 20 ms, and the event ends the wait, not a time. The bound, 20 s
@@ -1047,6 +1377,11 @@ private final class Flag: @unchecked Sendable {
     func set() { lock.withLock { done = true } }
 }
 
+/// The contents that a check's kept writes made, in order (`keptWritesWaitGatherAndRemove`).
+private final class Made: Sendable {
+    let names = Mutex<[String]>([])
+}
+
 /// **The network of a phone with no hub, as a check sees it** (`SampleFleetTests.noHub`): each request to the built-in
 /// address, which names no hub, is counted and answered as no network answers it, with no such host.
 private final class NoHubNetwork: URLProtocol {
@@ -1149,6 +1484,89 @@ private final class LinkHub: LoopbackHub, @unchecked Sendable {
 
     /// The hub's compact read of a fleet with nothing in it.
     private static let fleet = #"{"schema_version": 1, "db": "gen-link", "time": 1800000000, "ui_features": ["mobile"], "#
+        + #""agents": [], "needs": [], "tasks": [], "recent": [], "holds": [], "outcomes": []}"#
+}
+
+/// **A hub of an enrolled phone's own routes** (owner features `push` and `recovery_copy`): it takes each code with a
+/// key of its own and names the phone as `rename` said last, answers a read with each key that it gave, keeps the box
+/// that the Mac sealed to the phone's recovery key until the phone says that it holds the code, and takes the push
+/// token under the phone's own name. A route of another name is refused, as the hub refuses it, and `refuse` puts
+/// refusals before the next answers of one route.
+private final class DeviceHub: LoopbackHub, @unchecked Sendable {
+    /// The key of a phone that enrolled before the check, and the token that Apple gave it.
+    static let key = "a-key-that-the-device-hub-gave"
+    static let token = String(repeating: "ab", count: 32)
+    private var keys: Set<String> = [DeviceHub.key]
+    private var name = "iphone"
+    private var box: String?
+    private var refusals: [String: [Int]] = [:]
+
+    init() { super.init(label: "founderizer.check.device-hub") }
+
+    /// The name that the hub gives the phone at its next enrolment.
+    func rename(_ next: String) { lock.withLock { name = next } }
+
+    /// The box that the Mac sealed to the phone, until the phone says that it holds the code.
+    var sealed: String? {
+        get { lock.withLock { box } }
+        set { lock.withLock { box = newValue } }
+    }
+
+    /// The next answers to `route` are these refusals, one each, in order.
+    func refuse(_ route: String, with statuses: [Int]) { lock.withLock { refusals[route, default: []] += statuses } }
+
+    /// Each request so far whose route ends with `suffix`, in order.
+    func routes(endingWith suffix: String) -> [String] { log.filter { $0.hasSuffix(suffix) } }
+
+    override func answer(_ request: Request, on connection: NWConnection) {
+        let route = "\(request.method) \(request.path)"
+        note(route)
+        let bearer = request.headers["authorization"].map { String($0.dropFirst("Bearer ".count)) }
+        let (device, keyed, refusal) = lock.withLock { () -> (String, Bool, Int?) in
+            let refusal = refusals[route]?.isEmpty == false ? refusals[route]?.removeFirst() : nil
+            return (name, bearer.map { keys.contains($0) } ?? false, refusal)
+        }
+        if let refusal { return send(Self.reply(refusal, #"{"error": "the hub is starting"}"#), on: connection) }
+        let own = "/ui/owner/devices/\(device)"
+        switch route {
+        case "POST /ui/owner/enroll":
+            let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any]
+            let given = "a-key-for-" + (fields?["code"] as? String ?? "").lowercased()
+            lock.withLock { _ = keys.insert(given) }
+            send(Self.reply(200, Self.json(["device": device, "label": "iPhone", "key": given])), on: connection)
+        case _ where !keyed:
+            send(Self.reply(403, #"{"error": "device key required", "auth": "device_key_required"}"#), on: connection)
+        case "GET /ui/mobile":
+            send(Self.reply(200, Self.fleet), on: connection)
+        case "GET /ui/owner/devices":
+            let this: [String: Any] = ["device": device, "label": "iPhone", "address": "127.0.0.1", "this_device": true]
+            send(Self.reply(200, Self.json(["db": "gen-device", "devices": [this]])), on: connection)
+        case "GET \(own)/recovery":
+            send(Self.reply(200, Self.json(["device": device, "sealed": sealed.map { $0 as Any } ?? NSNull()])),
+                 on: connection)
+        case "POST \(own)/recovery/held":
+            let had = lock.withLock { () -> Bool in
+                defer { box = nil }
+                return box != nil
+            }
+            send(had ? Self.reply(200, Self.json(["device": device, "held": true]))
+                     : Self.reply(409, #"{"error": "the hub holds no sealed copy for this device"}"#), on: connection)
+        case "POST \(own)/push":
+            send(Self.reply(200, Self.json(["ok": true])), on: connection)
+        case _ where route.contains("/ui/owner/devices/"):
+            send(Self.reply(403, #"{"error": "a phone uses its own name, from its own address"}"#), on: connection)
+        default:
+            send(Self.reply(404, #"{"error": "not found"}"#), on: connection)
+        }
+    }
+
+    private static func json(_ value: [String: Any]) -> String {
+        String(decoding: (try? JSONSerialization.data(withJSONObject: value)) ?? Data(), as: UTF8.self)
+    }
+
+    /// The hub's compact read of a fleet with nothing in it, which sends pings and keeps recovery copies.
+    private static let fleet = #"{"schema_version": 1, "db": "gen-device", "time": 1800000000, "#
+        + #""ui_features": ["mobile", "push", "recovery_copy"], "#
         + #""agents": [], "needs": [], "tasks": [], "recent": [], "holds": [], "outcomes": []}"#
 }
 
@@ -5303,5 +5721,65 @@ extension SampleFleetTests {
                         "Not now went as \(hub.choices)")
             }
         }
+    }
+}
+
+/// **A suite of the phone's kept state has it to itself** (`.sharedPhoneState`): the app's settings
+/// (`UserDefaults.standard`: the hub's address, the saved hubs, the drafts, the seen marks, the staged files), its files in
+/// Application Support (`FleetMobile/`: the kept fleet, the chats, the Outbox) and the sample fleet's clock
+/// (`SampleHub.begin`), which each `MobileStore()` reads and writes. `.serialized` orders only the tests of its own suite,
+/// and Swift Testing runs the suites beside each other, so a suite that changed that state between a check's look before
+/// and its look after failed the check, in another test each run (3 December 2026: "Multi-hub & owner claim" kept its hub,
+/// its fleet and its seen marks in the middle of "opens, refuses a message and a file, and leaves nothing of itself
+/// behind", and `MobileQuoteTests` began the sample again in the middle of "reads as a hub answers it"). A suite with this
+/// trait waits for its turn and keeps it until its last test has ended; a suite that touches none of that state has no
+/// trait and runs beside them as before. A new suite that makes a `MobileStore` with the app's own settings, writes one of
+/// them or begins the sample takes it too.
+struct SharedPhoneState: SuiteTrait, TestScoping {
+    typealias TestScopeProvider = SharedPhoneState
+
+    var isRecursive: Bool { false }
+
+    /// The turn is the whole suite's, taken once around all its tests, and none of its tests takes it again.
+    func scopeProvider(for test: Test, testCase: Test.Case?) -> SharedPhoneState? {
+        test.isSuite && testCase == nil ? self : nil
+    }
+
+    func provideScope(for test: Test, testCase: Test.Case?,
+                      performing function: @Sendable () async throws -> Void) async throws {
+        await PhoneStateTurn.shared.take()
+        do {
+            try await function()
+        } catch {
+            await PhoneStateTurn.shared.give()
+            throw error
+        }
+        await PhoneStateTurn.shared.give()
+    }
+}
+
+extension Trait where Self == SharedPhoneState {
+    /// The suite reads or writes the phone's kept state, and has it to itself while it runs (`SharedPhoneState`).
+    static var sharedPhoneState: Self { SharedPhoneState() }
+}
+
+/// The turn of `SharedPhoneState`: one suite holds it, and the others wait for it in the order in which they came. A
+/// waiting suite holds no thread: its task waits on a continuation, which the holder's `give` resumes.
+private actor PhoneStateTurn {
+    static let shared = PhoneStateTurn()
+    private var held = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func take() async {
+        guard held else {
+            held = true
+            return
+        }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    /// The turn goes to the suite that waited longest, else it is free.
+    func give() {
+        if waiting.isEmpty { held = false } else { waiting.removeFirst().resume() }
     }
 }

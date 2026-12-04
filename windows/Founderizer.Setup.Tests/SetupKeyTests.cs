@@ -462,4 +462,20 @@ public sealed class SetupKeyTests
         Assert.AreEqual("sudo-pass\n", Encoding.UTF8.GetString(rig.Remote.Inputs[keyed[1].i]!));
         Assert.IsFalse(rig.Store.HoldsOwnerKey);
     }
+
+    /// <summary>**A key that goes while its sudo password's page shows takes the page back to the key's stop**: that page
+    /// has no way on without the key. Bug: the page stayed, and its password went with the app's own key, which the server
+    /// does not take yet, so the owner read a refusal that had nothing to do with the password.</summary>
+    [TestMethod]
+    public async Task A_key_that_goes_on_its_sudo_page_takes_the_page_back_to_the_key()
+    {
+        var server = new KeyServer("admin", (_, input) => input is null ? StandInRemote.Said(PasswordOnce.SudoMark + "refused") : null);
+        await using var rig = await AtTheKeysOnlyStop(server, "admin");
+        await rig.Store.ChooseKey(Key().File, "id_ed25519");
+        Assert.AreEqual((VpsPhase.Password, ServerCheck.PasswordNeed.Sudo as ServerCheck.PasswordNeed?), (rig.Store.State.Vps.Phase, rig.Store.State.Vps.Need));
+        rig.Store.ForgetKey();
+        var s = rig.Store.State;
+        Assert.AreEqual((VpsPhase.Stopped, true, false), (s.Vps.Phase, s.Vps.TakesKey, rig.Store.HoldsOwnerKey));
+        Assert.AreEqual($"{Server} takes SSH keys only, so a password cannot open it. Choose its key.", s.Vps.Why);
+    }
 }

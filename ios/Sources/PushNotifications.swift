@@ -179,7 +179,16 @@ enum NeedPress {
         let hub = MobileStore.savedHub()
         let client = MobileClient()
         let key: String?
-        do { key = try keys.pressKey() } catch {
+        do {
+            let hubKeys = keys.hubKey == nil ? keys.forHub(hub) : keys
+            if let perHub = try hubKeys.pressKey() {
+                key = perHub
+            } else if keys.hubKey == nil, MobileStore.legacyKeyMatches(hub) {
+                key = try keys.pressKey()
+            } else {
+                key = nil
+            }
+        } catch {
             return await tell(named ?? String(l10n: "Answer not sent"), String(l10n: "This phone could not read its key. Open Founderizer to answer."),
                               need: need)
         }

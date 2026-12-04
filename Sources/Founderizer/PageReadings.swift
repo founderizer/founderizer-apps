@@ -392,6 +392,7 @@ extension PagePrefetch {
         PeoplePage.rolesPrefetch, KnowledgePage.prefetch, AccessSettings.prefetch, AppsSettings.prefetch,
         SecretsPage.prefetch, SettingsPage.defaultsPrefetch, RepositoryPicking.prefetch, ErrorReportsSection.prefetch,
         StatsPage.prefetch, StatsPage.hourlyPrefetch,
+        AgentTaskCostsReader.prefetch, AgentTaskCostsReader.hourlyPrefetch,
     ]
     /// **The readings that a page judges against the hub's clock**: whether a server answers, whether a machine's
     /// reading is current, which helpers report. The store reads them again every 15 seconds while the app runs

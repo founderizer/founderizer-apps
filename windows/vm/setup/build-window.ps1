@@ -11,6 +11,8 @@
 # Copy app/windows/Directory.Build.props, global.json and nuget.config beside the project folder first: they are
 # the shared build settings of every Windows project (README.md in the folder above shows the commands).
 #
+# 0. Restores the app's projects in locked mode, once, for both runtimes; the steps below restore nothing, so the
+#    sources' packages.lock.json files stay as they are.
 # 1. Publishes the ARM64 build: Release, self-contained, not packaged (plan decision D3).
 # 2. Compiles the x64 build, to prove that it compiles; this ARM64 VM does not run it.
 # 3. Makes a code signing test key in the VM once (LocalMachine\My, RSA 3072), trusts its certificate in the
@@ -38,13 +40,25 @@ $extra = @(if ($Proofs) { '-p:FounderizerProofs=true' })
 
 function Step([string]$name) { Write-Output ("== {0} {1}" -f (Get-Date -Format o), $name) }
 
+# One restore, in locked mode, at the runtimes that the app's project declares (win-arm64 and win-x64), before the
+# publish, as release/build-release.ps1 does it; the publish and the build then restore nothing (--no-restore). A
+# publish's own restore gives its one runtime to every project of the graph, and so writes that runtime into the lock
+# file of each library (Core, Owner, Remote, Setup), whose lock file names none: the sources' lock files changed, and a
+# locked restore of those sources (or of a copy of them) then failed with NU1004 until the next sync (3 December 2026).
+# --force: NuGet reads each lock file again also in a folder that an earlier build restored.
+Step 'restore in locked mode'
+& $dotnet restore $project --locked-mode --force -nologo
+if ($LASTEXITCODE -ne 0) {
+    throw "the locked restore failed: exit $LASTEXITCODE (a lock file does not match its project, or a package does not match its lock file)"
+}
+
 Step "publish $platform"
-& $dotnet publish $project -c Release -r "win-$Arch" -p:Platform=$platform -o $built -nologo -clp:NoSummary @extra
+& $dotnet publish $project -c Release -r "win-$Arch" -p:Platform=$platform -o $built -nologo -clp:NoSummary --no-restore @extra
 if ($LASTEXITCODE -ne 0) { throw "the $platform publish failed: exit $LASTEXITCODE" }
 
 if (-not $Proofs -and $Arch -eq 'arm64') {
 Step 'build x64'
-& $dotnet build $project -c Release -r win-x64 -p:Platform=x64 -nologo -clp:NoSummary
+& $dotnet build $project -c Release -r win-x64 -p:Platform=x64 -nologo -clp:NoSummary --no-restore
 if ($LASTEXITCODE -ne 0) { throw "the x64 build failed: exit $LASTEXITCODE" }
 $x64 = Get-ChildItem -Path (Join-Path $Source 'bin\x64\Release') -Recurse -Filter 'Founderizer.App.exe' | Select-Object -First 1
 if (-not $x64) { throw 'no x64 Founderizer.App.exe' }

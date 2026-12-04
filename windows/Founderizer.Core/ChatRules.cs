@@ -4,15 +4,15 @@ using System.Linq;
 
 namespace Founderizer.Core;
 
-/// <summary>Where each request of an agent stands in its chat (FleetCore's ChatRequestPlaces, read over the device's
-/// chat items as the iPhone's ChatPage.places reads it): right after the agent's message that told the owner about it,
-/// else a waiting one at the end and an answered one in the place of his answer.</summary>
 /// <summary>One row of a chat: an item, or the card of a request.</summary>
 public sealed record ChatPart(MobileChatItem? Item, long? Need)
 {
     public string Id => Item?.Id ?? "need-" + Need;
 }
 
+/// <summary>Where each request of an agent stands in its chat (FleetCore's ChatRequestPlaces, read over the device's
+/// chat items as the iPhone's ChatPage.places reads it): right after the agent's message that told the owner about it,
+/// else a waiting one at the end and an answered one in the place of his answer.</summary>
 public sealed record ChatPlaces
 {
     /// <summary>The cards that stand right after an item, by the item's id ("report-17"), in the order raised.</summary>

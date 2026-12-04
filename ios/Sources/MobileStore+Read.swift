@@ -26,7 +26,7 @@ extension MobileStore {
     }
 
     func readOnce() async {
-        defer { lastReadUptime = ProcessInfo.processInfo.systemUptime; firstReadWaits = false }
+        defer { lastReadUptime = ProcessInfo.processInfo.systemUptime; if firstReadWaits { firstReadWaits = false } }
         // a talk that was freed without its End keeps no key: its leave runs now
         talkLeaveIfDone()
         // A phone with no hub reads nothing: no hub can answer the built-in address, and no line may say one did not.
@@ -37,9 +37,9 @@ extension MobileStore {
         guard !keyKeptForSends else { return }
         if snapshot == nil, fleetSince == nil { fleetSince = .now }
         refreshing = true
-        guard !keyIsHeldBack else { refreshing = false; clock = Date(); return }
+        guard !keyIsHeldBack else { refreshing = false; readTimeMoves(); return }
         let requested = hub
-        defer { refreshing = false; clock = Date() }
+        defer { refreshing = false; readTimeMoves() }
         readsBegun += 1
         let run = readsBegun
         // Each request of this read has its hold (`holding`); the slowest one sets the next read's.
@@ -77,9 +77,7 @@ extension MobileStore {
             // The read answered: the reading is current again, and the next read's hold follows this one's time.
             lastRequestTook = slowestRequest
             if readHeld { readHeld = false }
-            readError = nil
-            readWasRefused = false
-            authProblem = nil
+            readAnswered()
             replayTakenTalk()
             replayTakenPause()
             resendUnanswered()
@@ -96,12 +94,23 @@ extension MobileStore {
                 Task { await self.refresh() }
                 return
             }
-            readError = error.localizedDescription
-            readWasRefused = (error as? MobileError)?.isDefinitive == true
-            authProblem = (error as? MobileError)?.auth
+            // (each takes its value only when it is another: a hub that stays away fails each read in the same words)
+            let words = error.localizedDescription, refused = (error as? MobileError)?.isDefinitive == true
+            let auth = (error as? MobileError)?.auth
+            if readError != words { readError = words }
+            if readWasRefused != refused { readWasRefused = refused }
+            if authProblem != auth { authProblem = auth }
             // The hub took this phone off, or its key is not taken: nothing of that hub is this phone's to count.
             if authProblem != nil { Self.setIconCount(0) }
         }
+    }
+
+    /// The hub answered a read: no line of a failure stays. Each value takes its new value only when it is another, so
+    /// a page that reads one draws nothing again at each read of an unchanged fleet (slice 5).
+    func readAnswered() {
+        if readError != nil { readError = nil }
+        if readWasRefused { readWasRefused = false }
+        if authProblem != nil { authProblem = nil }
     }
 
     /// The cursor's cache of `hub` goes, its folder with it (`ClientStateDB.file`): its connection first.
@@ -111,13 +120,19 @@ extension MobileStore {
         Task { await engine.dropFrames() }
     }
 
+    /// **The cache's work and the decodes run off the main actor** (slice 5): `applyDelta`, `applySnapshot`,
+    /// `projection` and `MobileSnapshot.decode` ran on it at every frame of the hub's changes, so a scroll or a touch
+    /// waited for each. What the phone holds still changes on the main actor, frame after frame in their order, and only
+    /// while the phone still reads the hub that it asked (`requested`): a hub that changed meanwhile keeps nothing.
     func mobileReading(_ requested: URL, database: String?) async throws
         -> (snapshot: MobileSnapshot, etag: String?, body: Data)? {
         guard !sample, features.contains(HubClient.streamFeature), snapshot?.seq != nil,
               let cache = try? cursorCache.open(requested) else {
             let result = try await client.snapshot(at: requested, key: key, database: database, etag: etag)
-            if let result, requested == hub, result.snapshot.seq != nil, !sample {
-                try? cursorCache.open(requested).applySnapshot(result.body)
+            if let result, requested == hub, result.snapshot.seq != nil, !sample,
+               let cache = try? cursorCache.open(requested) {
+                let body = result.body
+                _ = await Task.detached(priority: .userInitiated) { try? cache.applySnapshot(body) }.value
             }
             return result
         }
@@ -133,63 +148,92 @@ extension MobileStore {
         }
         guard requested == hub else { throw CancellationError() }
         var changed = false, plain: (MobileSnapshot, Data)?
-        func take(_ bytes: Data) throws {
-            let envelope = try JSONDecoder().decode(HubClient.CursorEnvelope.self, from: bytes)
-            if envelope.since != nil, envelope.reset != true {
-                guard try cache.applyDelta(bytes) else { return }
-                try takeChatChanges(bytes)
-                changed = true; plain = nil
+        func take(_ bytes: Data) async throws {
+            // (the chats that follow the cursor as this frame comes: a frame before it in this read may have ended them)
+            let indexed = indexedChats
+            let frame = try await Task.detached(priority: .userInitiated) {
+                try MobileStore.takenFrame(bytes, cache: cache, indexed: indexed)
+            }.value
+            guard requested == hub else { throw CancellationError() }
+            switch frame {
+            case .unchanged:
                 return
+            case .delta(let chats):
+                if let chats { takeChatChanges(chats) }
+                changed = true; plain = nil
+            case .snapshot(let result, let failure):
+                // A snapshot names none of the chats' changes since the cursor: each chat reads its page again.
+                indexedChats = []; chatCursor = [:]
+                if let failure { throw failure }
+                changed = true; plain = (result, bytes)
             }
-            // A snapshot names none of the chats' changes since the cursor: each chat reads its page again.
-            let result = try MobileSnapshot.decode(bytes)
-            indexedChats = []; chatCursor = [:]
-            if result.seq != nil { try cache.applySnapshot(bytes) }
-            changed = true; plain = (result, bytes)
         }
-        do { for bytes in answers { try take(bytes) } }
+        do { for bytes in answers { try await take(bytes) } }
+        catch is CancellationError { throw CancellationError() }
         catch {
             // A gap, a newer field or a frame cut short: the changes from the cursor that the cache holds, and an
             // exact mobile snapshot when they cannot be applied either.
             do {
                 let again = try await client.cursorData(at: requested, key: key, from: (try? cache.cursor()) ?? nil)
                 guard requested == hub else { throw CancellationError() }
-                try take(again)
+                try await take(again)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 let result = try await client.snapshot(at: requested, key: key, database: nil, etag: nil)
                 indexedChats = []; chatCursor = [:]
-                if let result, requested == hub, result.snapshot.seq != nil { try? cache.applySnapshot(result.body) }
+                if let result, requested == hub, result.snapshot.seq != nil {
+                    let body = result.body
+                    _ = await Task.detached(priority: .userInitiated) { try? cache.applySnapshot(body) }.value
+                }
                 return result
             }
         }
         guard changed else { return nil }
         if let plain { return (plain.0, nil, plain.1) }
-        let body = try cache.projection()
-        return (try MobileSnapshot.decode(body), nil, body)
+        let projected = try await Task.detached(priority: .userInitiated) { () throws -> (MobileSnapshot, Data) in
+            let body = try cache.projection()
+            return (try MobileSnapshot.decode(body), body)
+        }.value
+        guard requested == hub else { throw CancellationError() }
+        return (projected.0, nil, projected.1)
     }
 
-    /// The cursor subscription owns changes to a chat after its first complete mobile page. A late
-    /// edit is applied to the row in place, even when its timestamp is behind the mobile page cursor.
-    /// Keep the original page boundary for a row the phone has never read.
-    func takeChatChanges(_ bytes: Data) throws {
-        guard !indexedChats.isEmpty,
-              let frame = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return }
-        var updates: [String: [MobileChatItem]] = [:], deleted = Set<String>()
+    /// **One frame of the cursor, off the main actor** (`mobileReading`): into the cache, and decoded, with the chats'
+    /// rows that it names for the chats in `indexed` (`chatChanges`). It reads and writes nothing of the store.
+    nonisolated static func takenFrame(_ bytes: Data, cache: ClientStateDB, indexed: Set<String>) throws -> CursorFrame {
+        let envelope = try JSONDecoder().decode(HubClient.CursorEnvelope.self, from: bytes)
+        if envelope.since != nil, envelope.reset != true {
+            guard try cache.applyDelta(bytes) else { return .unchanged }
+            return .delta(try chatChanges(bytes, indexed: indexed))
+        }
+        let result = try MobileSnapshot.decode(bytes)
+        do { if result.seq != nil { try cache.applySnapshot(bytes) } }
+        catch { return .snapshot(result, failure: error) }
+        return .snapshot(result, failure: nil)
+    }
+
+    /// **The chats' rows that one delta names**, read off the main actor: the rows that leave or change, and the new
+    /// rows of the chats in `indexed`, in the hub's own words as a chat's page gives them, **decoded in one pass for the
+    /// frame** (each row went to JSON and through the decoder on its own, on the main actor). nil when no chat follows
+    /// the cursor, or the frame names no row of a chat.
+    nonisolated static func chatChanges(_ bytes: Data, indexed: Set<String>) throws -> ChatChanges? {
+        guard !indexed.isEmpty,
+              let frame = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { return nil }
+        var changes = ChatChanges()
         for item in frame["tombstones"] as? [[String: Any]] ?? [] {
             guard let kind = item["kind"] as? String, ["messages","reports"].contains(kind),
                   let key = item["key"] as? String else { continue }
-            deleted.insert((kind == "reports" ? "report-" : "message-") + key)
+            changes.deleted.insert((kind == "reports" ? "report-" : "message-") + key)
         }
+        var rows: [[String: Any]] = [], owners: [String] = []
         for item in frame["changes"] as? [[String: Any]] ?? [] {
             guard let kind = item["kind"] as? String, ["messages","reports"].contains(kind),
                   let key = item["key"] as? String, var row = item["value"] as? [String: Any] else { continue }
             let message = kind == "messages"
             let agent = row[message ? "recipient" : "agent"] as? String ?? "manager"
-            let composite = (message ? "message-" : "report-") + key
-            deleted.insert(composite)
-            guard indexedChats.contains(agent) else { continue }
+            changes.deleted.insert((message ? "message-" : "report-") + key)
+            guard indexed.contains(agent) else { continue }
             row["id"] = key
             row["ts"] = row["created"]
             if message {
@@ -198,17 +242,28 @@ extension MobileStore {
                 row["replaces"] = row["replaces_request_id"]
             } else if let flag = row["pushed"] as? NSNumber { row["pushed"] = flag.boolValue }
             row["kind"] = message ? "message" : "report"
-            let entry = try JSONDecoder().decode(MobileChatItem.self, from: JSONSerialization.data(withJSONObject: row))
-            let held = chatItems[agent] ?? []
-            if entry.ts >= (held.first?.ts ?? 0) || held.contains(where: { $0.id == entry.id }) {
-                updates[agent, default: []].append(entry)
-            }
+            rows.append(row)
+            owners.append(agent)
         }
-        guard !deleted.isEmpty else { return }
+        guard !changes.deleted.isEmpty else { return nil }
+        if !rows.isEmpty {
+            let items = try JSONDecoder().decode([MobileChatItem].self, from: JSONSerialization.data(withJSONObject: rows))
+            for (agent, entry) in zip(owners, items) { changes.rows[agent, default: []].append(entry) }
+        }
+        return changes
+    }
+
+    /// The cursor subscription owns changes to a chat after its first complete mobile page. A late
+    /// edit is applied to the row in place, even when its timestamp is behind the mobile page cursor.
+    /// Keep the original page boundary for a row the phone has never read.
+    func takeChatChanges(_ changes: ChatChanges) {
+        let deleted = changes.deleted
         var changed = false
         for agent in indexedChats {
             let held = chatItems[agent] ?? []
-            let new = updates[agent] ?? []
+            let new = (changes.rows[agent] ?? []).filter { entry in
+                entry.ts >= (held.first?.ts ?? 0) || held.contains(where: { $0.id == entry.id })
+            }
             guard !new.isEmpty || held.contains(where: { deleted.contains($0.id) }) else { continue }
             let rows = (held.filter { !deleted.contains($0.id) } + new).sorted { ($0.ts,$0.id) < ($1.ts,$1.id) }
             guard rows != held else { continue }
@@ -233,19 +288,32 @@ extension MobileStore {
         // goes, so an unchanged fleet answers 304 and what was kept is current.
         let database = lastRead == nil ? nil : snapshot?.db
         do { answer = try await mobileReading(requested, database: database) }
-        catch MobileError.refusal(let refusal, _) where refusal.status == 404 { throw MobileError.noPhoneRoutes }
+        catch MobileError.refusal(let refusal, _) where refusal.status == 404 || refusal.status == 503 {
+            if await client.isUnclaimed(at: requested) {
+                if requested == hub {
+                    hubUnclaimed = true
+                    snapshot = nil
+                    readError = nil
+                    readWasRefused = false
+                    authProblem = nil
+                }
+                return
+            }
+            if refusal.status == 404 { throw MobileError.noPhoneRoutes }
+            throw MobileError.refusal(refusal, auth: nil)
+        }
         guard let answer else {
             // 304: the fleet did not change, so what the phone holds is current.
+            if requested == hub { hubUnclaimed = false }
             lastRead = Date()
-            readError = nil
-            readWasRefused = false
-            authProblem = nil
+            readAnswered()
             // (a request of another hub or generation that is still here leaves now too, as at a read with a body:
             // an unchanged fleet answers 304 at every read after the change, R23)
             if requested == hub, let database = snapshot?.db { dropOtherFleets(database: database) }
             return
         }
         guard requested == hub else { return }
+        hubUnclaimed = false
         // The pages' loading line, when it showed, stands half a second (item 84).
         if snapshot == nil, let since = fleetSince { await Self.settle(since: since) }
         fleetSince = nil
@@ -566,7 +634,11 @@ extension MobileStore {
         // The ended heads belong to the generation they were read in.
         endedAsks = [:]
         endedFailed = nil
-        if !keepSnapshot { snapshot = nil; snapshotAt = nil; dropCursorCache(of: hub) }
+        if !keepSnapshot {
+            snapshot = nil; snapshotAt = nil; dropCursorCache(of: hub)
+            // a reading of the generation that goes, which waits for its write, is never written (`KeptWrites`)
+            keptWrites.cancel(snapshotFile)
+        }
         stopWatching()
         cursorWhole = nil
         etag = nil
@@ -595,7 +667,9 @@ extension MobileStore {
         fileBytes.forgetAll()
         fileReads = []
         keptDatabase = nil
-        try? FileManager.default.removeItem(at: chatsFile)
+        // **After every write of them on its way, and with none that waits** (`KeptWrites.remove`): a write of the
+        // chats that waits its turn would write them back after the file is gone.
+        keptWrites.remove(chatsFile)
         taskPages = [:]
         taskCursor = [:]
         cancelCorrection()
@@ -611,33 +685,97 @@ extension MobileStore {
             addressError = nil
             // A hub of his own ends the sample fleet: the camera's link of a code comes here too.
             if sample { endSample() }
-            if next != hub {
+            let switching = DeviceKey.normalizedHubKey(next) != DeviceKey.normalizedHubKey(hub) || hasNoHub
+            addSavedHub(next)
+            if switching {
                 UserDefaults.standard.set(next.absoluteString, forKey: "hubAddress")
-                use(next)
+                use(next, keepSettings: true)
             }
+            if !joining, key == nil, hasStoredKey { await unlock() }
             await refresh()
         } catch { addressError = error.localizedDescription }
     }
 
+    /// Switches to a saved hub address, loading its per-hub key from Keychain and refreshing.
+    func switchHub(_ address: String) async {
+        guard let next = try? MobileClient.address(address),
+              next.host?.lowercased() != SampleHub.host else { return }
+        let targetKey = DeviceKey.normalizedHubKey(next)
+        guard targetKey != DeviceKey.normalizedHubKey(hub) || sample || hasNoHub else { return }
+        addressError = nil
+        addressText = next.absoluteString
+        if sample { endSample() }
+        addSavedHub(next)
+        UserDefaults.standard.set(next.absoluteString, forKey: "hubAddress")
+        use(next, keepSettings: true)
+        if !joining, key == nil, hasStoredKey { await unlock() }
+        await refresh()
+    }
+
+    /// Removes a saved hub and deletes its Keychain key (without touching other hubs' keys).
+    /// If it was the active hub, switches to the first remaining saved hub.
+    func removeHub(_ address: String) async {
+        let removedURL = try? MobileClient.address(address)
+        let removedKey = removedURL.map(DeviceKey.normalizedHubKey) ?? address
+        let wasActive = !hasNoHub && !sample && removedKey == DeviceKey.normalizedHubKey(hub)
+
+        savedHubs.removeAll { entry in
+            let entryKey = (try? MobileClient.address(entry)).map(DeviceKey.normalizedHubKey) ?? entry
+            return entryKey == removedKey
+        }
+        persistSavedHubs()
+
+        if let removedURL {
+            try? baseDeviceKey.forHub(removedURL).remove()
+            if Self.legacyKeyMatches(removedURL) {
+                try? baseDeviceKey.legacy.remove()
+                Self.clearLegacyKeyHub()
+            }
+            dropCursorCache(of: removedURL)
+        }
+
+        guard wasActive else { return }
+        if let first = savedHubs.first, let nextURL = try? MobileClient.address(first) {
+            addressError = nil
+            addressText = nextURL.absoluteString
+            UserDefaults.standard.set(nextURL.absoluteString, forKey: "hubAddress")
+            use(nextURL, keepSettings: true)
+            if !joining, key == nil, hasStoredKey { await unlock() }
+            await refresh()
+        } else {
+            addressError = nil
+            addressText = ""
+            UserDefaults.standard.removeObject(forKey: "hubAddress")
+            use(Self.noHub, keepSettings: true)
+        }
+    }
+
     /// The phone moves to another hub, or to or from the sample fleet: nothing of one shows under another.
-    func use(_ next: URL) {
+    func use(_ next: URL, keepSettings: Bool = false) {
+        claimRefreshTask?.cancel()
+        claimRefreshTask = nil
         // an upload to the hub of before stops, as on the Mac (`FleetStore.connect`): its file is of that hub's
         // generation, which the next read of the new one drops (`forgetComposers`)
         for send in uploadSends.values { send.cancel() }
         let left = hub
+        keyKeptForSends = false
+        key = nil
         hub = next
+        hubUnclaimed = false
+        keyState = hasStoredKey ? .locked : .none
         Self.setIconCount(0)        // the next read of that hub sets its own count (showCountOnIcon)
         forgetGeneration()
         dropCursorCache(of: left)   // as the Mac's `forgetFleet`: nothing of a hub that the phone left stays on it
         shareRoster()
         device = nil
+        recoveryTaken = false       // the box of this phone at the new hub is that hub's (`takeRecoveryCopy`)
         lastRead = nil
         readError = nil
         readWasRefused = false
         readHeld = false
         lastRequestTook = .zero
         authProblem = nil
-        chatRoute = []
+        if !(keepSettings && chatRoute == [.settings]) { chatRoute = [] }
         taskRoute = []
     }
 
@@ -651,4 +789,22 @@ extension MobileStore {
             device = list.thisDevice
         } catch { device = nil }
     }
+}
+
+/// What one frame of the cursor changed, as the work off the main actor gives it back (`MobileStore.takenFrame`).
+enum CursorFrame: Sendable {
+    /// A delta whose rows the cache holds already: a poll overtook a stream frame, and nothing changed.
+    case unchanged
+    /// A delta that the cache took, with the chats' rows that it names (`ChatChanges`), or nil for none.
+    case delta(ChatChanges?)
+    /// A whole reading, decoded, and why the cache could not take it, if it could not.
+    case snapshot(MobileSnapshot, failure: (any Error)?)
+}
+
+/// The chats' rows that one delta of the cursor names (`MobileStore.chatChanges`).
+struct ChatChanges: Sendable {
+    /// The ids of the rows that leave a chat or change (`MobileChatItem.id`).
+    var deleted = Set<String>()
+    /// The new rows of each chat that follows the cursor, by agent, in the frame's order.
+    var rows: [String: [MobileChatItem]] = [:]
 }

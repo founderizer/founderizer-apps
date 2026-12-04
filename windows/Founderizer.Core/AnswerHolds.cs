@@ -96,7 +96,9 @@ public sealed partial class OwnerStore
     /// 21 November 2026).</summary>
     public static readonly TimeSpan AnswerWait = TimeSpan.FromSeconds(5);
 
-    /// <summary>The wait of each answer that waits, by request: its hold's number and its cancel.</summary>
+    /// <summary>The wait of each answer that waits, by request: its hold's number and its cancel. Under
+    /// <see cref="gate"/>, with the card's press and quick reply that wait (<see cref="pressWaits"/>,
+    /// <see cref="replyWaits"/>).</summary>
     private readonly Dictionary<long, (long Number, CancellationTokenSource Cancel)> answerWaits = new();
     private long draftScrubs; // under gate, increased when a 422 clears the drafts
     private long holdNumbers;
@@ -182,25 +184,26 @@ public sealed partial class OwnerStore
         SendOthers(need);
         var number = Interlocked.Increment(ref holdNumbers);
         var held = new HeldAnswer(need, hub, fleet.Db, answer, shown, number) { Place = place, DraftScrub = scrub };
-        lock (pressWaits)
-        {
-            if (pressWaits.Remove(need, out var press)) press.Cancel.Cancel();
-        }
-        lock (replyWaits) replyWaits.Remove(need);
         var wait = new CancellationTokenSource();
+        var token = wait.Token;
         var inserted = false;
+        CancellationTokenSource? press = null, before = null;
+        // **The hold takes the card's place in one step** (under gate): the press and the quick reply that waited for the
+        // store go, and the hold before it, so no press of the card that comes meanwhile waits beside the hold. Their
+        // cancels end after the step.
         Update(x =>
         {
+            if (pressWaits.Remove(need, out var pressed)) press = pressed.Cancel;
+            replyWaits.Remove(need);
             if (answer.Kind == CardAnswerKind.Words && draftScrubs != scrub) return x;
-            lock (answerWaits)
-            {
-                if (answerWaits.Remove(need, out var before)) before.Cancel.Cancel();
-                answerWaits[need] = (number, wait);
-            }
+            if (answerWaits.Remove(need, out var replaced)) before = replaced.Cancel;
+            answerWaits[need] = (number, wait);
             inserted = true;
             return x with { HeldAnswers = x.HeldAnswers.SetItem(need, held), WaitingPresses = x.WaitingPresses.Remove(need) };
         });
-        if (inserted) _ = WaitAsync(need, number, wait.Token);
+        Stop(press);
+        Stop(before);
+        if (inserted) _ = WaitAsync(need, number, wait, token);
         else wait.Dispose();
         return null;
     }
@@ -254,14 +257,16 @@ public sealed partial class OwnerStore
             };
         });
         if (taken is null) return false;
-        lock (answerWaits)
+        CancellationTokenSource? cancel = null;
+        lock (gate)
         {
             if (answerWaits.TryGetValue(need, out var wait) && wait.Number == taken.Number)
             {
                 answerWaits.Remove(need);
-                wait.Cancel.Cancel();
+                cancel = wait.Cancel;
             }
         }
+        Stop(cancel);
         if (taken.Answer.Kind == CardAnswerKind.Words) KeepDrafts();
         return true;
     }
@@ -310,17 +315,27 @@ public sealed partial class OwnerStore
         questions.Count > 0 && pressed.Count == questions.Count && !CardQuestions.Ends(questions, pressed[0]) &&
         pressed.Select((index, k) => index >= 0 && index < questions[k].Options.Count).All(ok => ok);
 
-    private async Task WaitAsync(long need, long number, CancellationToken cancel)
+    private async Task WaitAsync(long need, long number, CancellationTokenSource source, CancellationToken cancel)
     {
         try
         {
-            await clock.Delay(AnswerWait, cancel);
+            try
+            {
+                await clock.Delay(AnswerWait, cancel);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            Release(need, number);
         }
-        catch (OperationCanceledException)
+        finally
         {
-            return;
+            // its entry goes with it, if Undo, Release or a newer hold has not taken it; then no one cancels it after
+            lock (gate)
+                if (answerWaits.TryGetValue(need, out var wait) && wait.Cancel == source) answerWaits.Remove(need);
+            source.Dispose();
         }
-        Release(need, number);
     }
 
     /// <summary>**The answer that waits on this request goes now**, once: at the end of its wait (<paramref name="number"/>,
@@ -338,10 +353,17 @@ public sealed partial class OwnerStore
             return x with { HeldAnswers = x.HeldAnswers.SetItem(need, held with { Leaving = true }) };
         });
         if (taken is null) return;
-        lock (answerWaits)
+        // its wait ends with it (at the app's end the 5 seconds still ran)
+        CancellationTokenSource? cancel = null;
+        lock (gate)
         {
-            if (answerWaits.TryGetValue(need, out var wait) && wait.Number == taken.Number) answerWaits.Remove(need);
+            if (answerWaits.TryGetValue(need, out var wait) && wait.Number == taken.Number)
+            {
+                answerWaits.Remove(need);
+                cancel = wait.Cancel;
+            }
         }
+        Stop(cancel);
         var s = State;
         var going = s.Hub == taken.Hub && s.Fleet?.Db == taken.Database
             ? Go(need, taken.Answer, taken.Hub, taken.Database, taken.DraftScrub) : Task.CompletedTask;
@@ -433,11 +455,18 @@ public sealed partial class OwnerStore
     /// current), and then they went nowhere. They go once it can write, only to the hub and generation of the press,
     /// while the request is open, the outbox can be used and the card's own request does not wait unsent; no clock ends
     /// the wait. A write that another write took the turn from in the meantime tries again: one that the outbox saved is
-    /// the card's own request then, and ends the wait. **They wait for the card's own scope only** (R23's first reader of
-    /// round 5): while every send slot is taken their request waits in line for one in the outbox, which a wait for a free
-    /// slot never did while four scopes stayed busy.</summary>
+    /// the card's own request then, and ends the wait. **Only words while the store cannot write to the card's scope try
+    /// again** (a reading that is not current while the window is in the back; a request of this card that waits in the
+    /// outbox, where the next pass ends at WaitsUnsent): the next pass decides. Words of the write's own cause, while the
+    /// store can still write to the scope (a file of its box that did not go up, a refusal before the outbox), end the
+    /// wait, so the card opens again with his words (LeftAsync), as the Mac's held go() ends when its send gives nil while
+    /// a file waits; a write again every 250 ms kept the card on its way with no end and no line.
+    /// **They wait for the card's own scope only** (R23's first reader of round 5): while every send slot is taken their
+    /// request waits in line for one in the outbox, which a wait for a free slot never did while four scopes stayed
+    /// busy.</summary>
     private async Task WritableAsync(long need, Uri hub, string database, Func<Task<string?>> write, long? scrub = null)
     {
+        var scope = OutboxScope.Need(need);
         while (!disposed)
         {
             if (scrub is { } epoch)
@@ -447,8 +476,15 @@ public sealed partial class OwnerStore
             if (s.Hub != hub || s.Fleet?.Db != database || s.StorageError is not null || s.WaitsUnsent(need) ||
                 s.Fleet?.Needs.Any(n => n.Id == need && n.IsOpen) != true)
                 return;
-            if (s.CanWrite(OutboxScope.Need(need), clock.Now) && await write() is null) return;
-            await clock.Delay(TimeSpan.FromMilliseconds(250), CancellationToken.None);
+            if (s.CanWrite(scope, clock.Now))
+            {
+                if (await write() is null) return;
+                // words while the store cannot write to the card's scope try again; the next pass decides
+                if (State.CanWrite(scope, clock.Now)) return;
+            }
+            // the store's end ends the wait: the answer goes nowhere, and its request stays open on the hub
+            try { await clock.Delay(TimeSpan.FromMilliseconds(250), ending); }
+            catch (OperationCanceledException) { return; }
         }
     }
 }

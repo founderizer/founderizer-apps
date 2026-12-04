@@ -46,7 +46,8 @@ public enum ServerCheck {
     /// `none`), `dpkg_lock` (`yes` or `no`), one `listen=<proto>/<port>/<process>` for each port open to more than this
     /// machine and the private network (the process is `-` where only root may see it), `ufw` (`active`, `inactive` or
     /// `absent`), `tailscale` (`none`, `loggedout` or `running`) with `tailnet=<name>` when it runs, and `end=yes` last,
-    /// so a reading that was cut short is no reading.
+    /// so a reading that was cut short is no reading. An answer that the run cut (`LocalShell.Answer.cut`) is no reading
+    /// either: past the run's limit it keeps the first and the last lines, `end=yes` with them, and not the middle.
     ///
     /// The paths it reads start with `$FOUNDERIZER_CHECK_ROOT`, which no server sets: the tests give it a folder that
     /// stands for a machine, as `hub.sh` takes a root of its own.
@@ -396,6 +397,8 @@ extension ServerCheck {
     public static func run(_ target: InstallTarget, job: InstallJob, holdsSudoPassword: Bool = false, tailnet: String? = nil,
                            keys: URL = InstallTarget.keyFolder, tries: KeyTries = .shared, ssh: String = "/usr/bin/ssh",
                            run: ShellRunner = Shell.local) async -> Result {
+        // A target that is not one (a user such as `-oProxyCommand=...`) reaches no `ssh`, not even its `-G`.
+        if let problem = target.problem { return Result(verdict: .stop(problem), reading: nil, target: target) }
         var answer: LocalShell.Answer
         do {
             answer = try await session(target, job: job, ssh: ssh, run: run)
@@ -422,7 +425,8 @@ extension ServerCheck {
         if answer.status == 255 {
             return Result(verdict: sshRefused(answer.output, host: target.host), reading: nil, target: target)
         }
-        guard let reading = read(answer.output) else {
+        // A cut answer has `user=` and `end=yes`, but a part of the `listen=` lines: the verdict would miss a port in use.
+        guard !answer.cut, let reading = read(answer.output) else {
             return Result(verdict: .stop(noAnswer(target.host)), reading: nil, target: reached)
         }
         return Result(verdict: verdict(reading, job: job, sshPort: target.port, holdsSudoPassword: holdsSudoPassword,
@@ -463,7 +467,7 @@ extension ServerCheck {
     static func offeredKeys(_ target: InstallTarget, answer: String, ssh: String, run: ShellRunner) async -> Set<String> {
         if answer.lowercased().contains("too many authentication failures") { return [] }
         if let key = target.identityFile { return [key] }
-        guard let printed = try? await run(ssh, ["-G", "-p", String(target.port), target.destination], nil, 20), printed.ok,
+        guard let printed = try? await run(ssh, ["-G", "-p", String(target.port), "--", target.destination], nil, 20), printed.ok,
               let options = SSHOptions.read(printed.output) else { return [] }
         return Set(options.identityFiles.compactMap {
             SSHOptions.path($0, home: NSHomeDirectory(), localUser: NSUserName(), host: target.host, user: target.user)

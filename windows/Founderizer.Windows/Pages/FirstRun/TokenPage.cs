@@ -36,10 +36,11 @@ internal sealed class TokenPage : IStepView
     private readonly TextBlock warning = StepControls.Warning("");
     private PasteField? paste;
     private Button? press;
-    private string? mode;
+    /// <summary>The view that shows and the provider that it was made for (null before the first); its controls are made
+    /// again when either changes (<see cref="TokenView"/>).</summary>
+    private TokenView? view;
     private string? drawnFleet;
-    private CloudProvider? markOf;
-    private bool quietMark;
+    private StepMark? mark;
 
     public TokenPage(StepHost host)
     {
@@ -51,65 +52,58 @@ internal sealed class TokenPage : IStepView
 
     public void Show(SetupState state, SetupScreen screen)
     {
-        var provider = state.ManagersToken ?? state.TokenOf ?? CloudProvider.Hetzner;
-        var building = state.CloudBuilds && state.Shaped;
-        var choosing = state.Cloud?.Stage == CloudStep.Stage.Choosing;
-        var showsFleet = state.ManagersToken is null && choosing && state.ShowsFleet;
-        var next = building ? "build" : state.ManagersToken is not null ? "managers-token" : showsFleet ? "fleet" : choosing ? "list" : "token";
-        if (building)
+        var next = TokenView.Of(state);
+        if (mark != next.Mark)
         {
-            if (!quietMark) { column.Mark = SetupParts.QuietMark(); quietMark = true; markOf = null; }
+            column.Mark = next.Provider is { } provider ? SetupParts.CloudTile(provider, StepLook.Mark) : SetupParts.QuietMark();
+            mark = next.Mark;
         }
-        else if (markOf != provider || quietMark)
-        {
-            column.Mark = SetupParts.CloudTile(provider, StepLook.Mark);
-            markOf = provider;
-            quietMark = false;
-        }
-        column.Width = next switch { "build" => BuildView.Width, "fleet" => 800, _ => StepLook.Width };
+        var building = next.Mode == TokenMode.Build;
+        column.Width = next.Mode switch { TokenMode.Build => BuildView.Width, TokenMode.Fleet => 800, _ => StepLook.Width };
         column.Show(screen.Title, building ? build.Waits(state) : screen.Waits, building ? null : screen.Detail, host.ReduceMotion());
-        if (next != mode)
+        // Another view, or the same token page of another provider: its controls again, with that provider's own steps,
+        // field and guide (a provider's steps and links never stand under another provider's logo).
+        if (next.NewViewAfter(view))
         {
-            if (mode == "build") build.Tick(false);
-            mode = next;
+            if (view?.Mode == TokenMode.Build && !building) build.Tick(false);
+            view = next;
             drawnFleet = null;
-            Build(state, screen, provider);
+            Build(next, screen);
         }
-        switch (mode)
+        switch (next.Mode)
         {
-            case "build": build.Show(state); break;
-            case "fleet": ShowFleet(state, screen); break;
-            case "list": ShowList(state, screen); break;
-        }
-        if (mode is "token" or "managers-token")
-        {
-            warning.Text = screen.Warning ?? "";
-            warning.Visibility = screen.Warning is null ? Visibility.Collapsed : Visibility.Visible;
+            case TokenMode.Build: build.Show(state); break;
+            case TokenMode.Fleet: ShowFleet(state, screen); break;
+            case TokenMode.List: ShowList(state, screen); break;
+            case TokenMode.Token or TokenMode.ManagersToken:
+                warning.Text = screen.Warning ?? "";
+                warning.Visibility = screen.Warning is null ? Visibility.Collapsed : Visibility.Visible;
+                break;
         }
     }
 
-    /// <summary>The page's controls for its state, made when the state comes.</summary>
-    private void Build(SetupState state, SetupScreen screen, CloudProvider provider)
+    /// <summary>The page's controls for its view, made when the view comes.</summary>
+    private void Build(TokenView shown, SetupScreen screen)
     {
         column.Controls.Children.Clear();
         paste = null;
         press = null;
-        switch (mode)
+        switch (shown.Mode)
         {
-            case "build":
+            case TokenMode.Build:
                 column.Controls.Children.Add(build.Boxes);
                 return;
-            case "token" or "managers-token":
+            case TokenMode.Token or TokenMode.ManagersToken:
                 var steps = screen.Controls.FirstOrDefault(c => c.Kind == SetupControlKind.Steps);
                 var field = screen.Controls.FirstOrDefault(c => c.Kind == SetupControlKind.Paste);
                 if (steps?.Lines is { } lines) column.Controls.Children.Add(SetupParts.Steps(lines, id: steps.Id));
                 if (field is not null)
                 {
-                    var managers = mode == "managers-token";
+                    var managers = shown.Mode == TokenMode.ManagersToken;
                     paste = new PasteField(field.Words, field.Id, t => t.Length >= 20 && !t.Contains(' '),
                                            token => _ = managers ? host.Store.SendManagersTokenAsync(token) : host.Store.SendTokenAsync(token));
                     column.Controls.Children.Add(paste.Field);
-                    column.Controls.Children.Add(SetupParts.Guide(provider));
+                    if (shown.Provider is { } provider) column.Controls.Children.Add(SetupParts.Guide(provider));
                 }
                 column.Controls.Children.Add(warning);
                 return;
@@ -196,10 +190,10 @@ internal sealed class TokenPage : IStepView
 
     public bool Enter()
     {
-        switch (mode)
+        switch (view?.Mode)
         {
-            case "build": return build.Enter();
-            case "fleet" or "list" when press is not null:
+            case TokenMode.Build: return build.Enter();
+            case TokenMode.Fleet or TokenMode.List when press is not null:
                 host.Store.MakeFleet();
                 return true;
             default: return paste?.Enter() ?? false;

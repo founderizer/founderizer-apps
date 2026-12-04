@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -24,7 +25,11 @@ public sealed class ClientStateDBTests
     private static byte[] Packet(long since, long seq, string changes, string removed = "[]") => Encoding.UTF8.GetBytes(
         $$"""{"db":"fleet","since":{{since}},"seq":{{seq}},"reset":false,"changes":{{changes}},"tombstones":{{removed}}}""");
 
-    private static byte[] History()
+    /// <summary>A fleet's history: <paramref name="tasks"/> open tasks of the manager; <paramref name="ended"/> ended
+    /// tasks of the manager and of a tester, five of them failed at every size (each failed task shows in Ended, by its
+    /// design); and <paramref name="lines"/> messages and as many reports in the manager's chat. Each task's time is its
+    /// id, long ago, so no task is of this week.</summary>
+    private static byte[] History(int tasks, int ended, int lines)
     {
         using var buffer = new MemoryStream();
         using (var json = new Utf8JsonWriter(buffer))
@@ -33,13 +38,13 @@ public sealed class ClientStateDBTests
             json.WriteString("db", "fleet");
             json.WriteNumber("seq", 1);
             json.WriteStartArray("tasks");
-            for (int id = 1; id <= 25_000; ++id)
+            for (int id = 1; id <= tasks + ended; ++id)
             {
                 json.WriteStartObject();
                 json.WriteNumber("id", id);
-                json.WriteString("state", "working");
-                json.WriteString("title", "Open task");
-                json.WriteString("owner", "manager");
+                json.WriteString("state", id <= tasks ? "working" : id - tasks <= 5 ? "failed" : "completed");
+                json.WriteString("title", id <= tasks ? "Open task" : "Ended task");
+                json.WriteString("owner", id <= tasks || id % 2 == 0 ? "manager" : "tester");
                 json.WriteString("requester", "manager");
                 json.WriteNumber("attempt", 1);
                 json.WriteNumber("created", id);
@@ -49,7 +54,7 @@ public sealed class ClientStateDBTests
             foreach (var section in new[] { "messages", "reports" })
             {
                 json.WriteStartArray(section);
-                for (int id = 1; id <= 50_000; ++id)
+                for (int id = 1; id <= lines; ++id)
                 {
                     json.WriteStartObject();
                     if (section == "messages") json.WriteString("request_id", $"request-{id}");
@@ -66,19 +71,45 @@ public sealed class ClientStateDBTests
         return buffer.ToArray();
     }
 
-    [TestMethod]
-    public void OneTaskAndMessageAtScaleKeepReadsAndWritesWithinTheActiveWindowsBudget()
+    /// <summary>One measure of a run: the time of each kept step, and SQLite's steps in it (<see cref="ClientStateDB.Work"/>).
+    /// The times are sorted at the run's end.</summary>
+    private sealed record Measure(List<double> Times, List<long> Steps)
     {
-        long before = GC.GetTotalMemory(forceFullCollection: true);
+        public double Median => (Times[9] + Times[10]) / 2;
+        public double P95 => Times[18];
+        public override string ToString() =>
+            string.Create(CultureInfo.InvariantCulture, $"median {Median:F2} ms, P95 {P95:F2} ms, {Steps.Max()} SQLite steps");
+    }
+
+    /// <summary>A run on one history: its four measures, and the rows that a full build of the board changed on a full
+    /// index, with the number of its tasks.</summary>
+    private sealed record Run(Measure Apply, Measure All, Measure Week, Measure Chat, long Rebuilt, long Tasks);
+
+    /// <summary>**The 21 steps of the active windows on a history** (<see cref="History"/>): a delta of one task and one
+    /// message, then the manager's board of every period and of this week, and the chat's window, each step checked for
+    /// what it shows. The first step also compiles the measuring code, so its numbers are not kept: 20 of each. Then a
+    /// full build of the board on its full index (a new agent changes the rules of every task). The process's memory stays
+    /// bounded while the history is open.</summary>
+    private static Run Steps(string folder, int tasks, int ended, int lines, long before)
+    {
         using var db = new ClientStateDB(folder);
-        db.ApplySnapshot(History());
-        Assert.AreEqual((25_000L, 100_000L, 0L, 0L), db.SidebarCounts());
+        db.ApplySnapshot(History(tasks, ended, lines));
+        Assert.AreEqual(((long)tasks + ended, 2L * lines, 0L, 0L), db.SidebarCounts());
         var fleet = SampleFleet.Decode(SampleFleet.Snapshot("fleet")) with { Seq = 1 };
         var state = SampleFleet.State(fleet, SampleFleet.Clock) with { ScreenDB = db, Screen = PageKind.Tasks };
         // Build the local classification once at bootstrap. Later screen reads select only the visible page.
         _ = Screens.Board(state, ActivityPeriod.All, "manager", SampleFleet.Clock, SampleFleet.Utc, limit: 10, endedOpen: false);
-        var writes = new List<double>();
-        var pages = new List<double>();
+        var run = new Run(new([], []), new([], []), new([], []), new([], []), 0, tasks + ended);
+        T Measured<T>(Measure into, bool kept, Func<T> work)
+        {
+            _ = db.Work();
+            long start = Stopwatch.GetTimestamp();
+            var result = work();
+            var took = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            var steps = db.Work().Steps;
+            if (kept) { into.Times.Add(took); into.Steps.Add(steps); }
+            return result;
+        }
         for (long seq = 2; seq <= 22; seq++)
         {
             var bytes = Packet(seq - 1, seq, $$$"""
@@ -86,26 +117,155 @@ public sealed class ClientStateDBTests
                  {"kind":"messages","key":"latest","value":{"request_id":"latest","recipient":"manager","created":100001,"text":"Changed {{{seq}}}"}}]
                 """);
             Assert.IsTrue(bytes.Length < 4096);
-            long start = Stopwatch.GetTimestamp();
-            db.ApplyDelta(bytes);
-            var elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            start = Stopwatch.GetTimestamp();
+            bool kept = seq > 2;
+            Measured(run.Apply, kept, () => { db.ApplyDelta(bytes); return 0; });
             state = state with { Fleet = fleet with { Seq = seq } };
-            var board = Screens.Board(state, ActivityPeriod.All, "manager", SampleFleet.Clock, SampleFleet.Utc, limit: 10, endedOpen: false);
-            var chat = db.ReadChatWindow("manager", 30);
-            var took = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            if (seq > 2) { writes.Add(elapsed); pages.Add(took); }  // First request also JITs the measuring code.
-            Assert.AreEqual(24_999, board.Lanes[(int)ActivityColumn.InProgress].Count);
+            var board = Measured(run.All, kept, () =>
+                Screens.Board(state, ActivityPeriod.All, "manager", SampleFleet.Clock, SampleFleet.Utc, limit: 10, endedOpen: false));
+            var week = Measured(run.Week, kept, () =>
+                Screens.Board(state, ActivityPeriod.Week, "manager", SampleFleet.Clock, SampleFleet.Utc, limit: 10, endedOpen: false));
+            var chat = Measured(run.Chat, kept, () => db.ReadChatWindow("manager", 30));
+            Assert.AreEqual(tasks - 1, board.Lanes[(int)ActivityColumn.InProgress].Count);
             Assert.AreEqual(10, board.Lanes[(int)ActivityColumn.InProgress].Cards.Count);
             Assert.AreEqual(1L, board.Lanes[(int)ActivityColumn.Waiting].Cards.Single().Id);
+            Assert.AreEqual(0, week.Lanes[(int)ActivityColumn.InProgress].Count, "no open task moved this week");
             Assert.AreEqual(30, chat.Count);
             Assert.AreEqual($"Changed {seq}", chat[^1].Text);
         }
-        writes.Sort();
-        pages.Sort();
-        Assert.IsTrue(writes[18] < 2, $"P95 apply {writes[18]} ms");
-        Assert.IsTrue(pages[18] < 5, $"P95 active queries {pages[18]} ms");
+        foreach (var measure in new[] { run.Apply, run.All, run.Week, run.Chat }) measure.Times.Sort();
+        // A new agent changes the rules of every task, so the next draw builds board_index anew on its full index.
+        var helper = fleet with { Seq = 22, Agents = [.. fleet.Agents, fleet.Agents[0] with { Name = "helper" }] };
+        long changes = db.Work().Changes;
+        _ = Screens.Board(state with { Fleet = helper }, ActivityPeriod.All, "manager", SampleFleet.Clock, SampleFleet.Utc, limit: 10, endedOpen: false);
+        run = run with { Rebuilt = db.Work().Changes - changes };
         Assert.IsTrue(GC.GetTotalMemory(forceFullCollection: true) - before < 65 * 1024 * 1024);
+        return run;
+    }
+
+    /// <summary>**An update and the active windows' reads do not grow with the history** (R24's client half): the apply of
+    /// a delta of one task and one message, the manager's board of every period (with each agent's line that it shows:
+    /// its first working task, its first marked one, its open count, its newest task) and of this week, and the chat's
+    /// window do about the same work on a history of 25,000 open tasks, 25,000 ended ones and 100,000 messages and reports
+    /// as on one of 250, 250 and 1,000, in the same run. The work is SQLite's own count of steps (the same on every
+    /// machine and under any load): the large history's at most 1.5 times the small one's plus 500, where a read of a
+    /// whole lane, of an owner's open tasks or of a chat adds tens of thousands. The time is only a guard: its P95 under
+    /// 20 ms for a write and 50 ms for a read, which only a collapse passes (a ratio of times failed on a lane machine,
+    /// whose B-tree depth and page reads add about 2.4 ms to a bounded draw). The test prints each median and P95. A full build of the board on a full index changes each task's row of
+    /// board_index twice (its delete and its insert) and the counts once for each lane and owner: a trigger for each row
+    /// would double that. The bugs that this catches: a read of the active windows that reads the whole history (a
+    /// count of every row, a range with an OR that the index cannot bound, a read of the failed tasks with no index of
+    /// its own, a first task of an owner that an index of other columns sorts from all of them), and a full build that
+    /// runs the counts' triggers for each row. The small history runs twice, and its
+    /// second run counts: the first compiles each path.</summary>
+    [TestMethod]
+    public void OneTaskAndMessageAtScaleKeepReadsAndWritesWithinTheActiveWindowsBudget()
+    {
+        long before = GC.GetTotalMemory(forceFullCollection: true);
+        _ = Steps(Path.Combine(folder, "warm"), 250, 250, 500, before);
+        var small = Steps(Path.Combine(folder, "small"), 250, 250, 500, before);
+        var large = Steps(Path.Combine(folder, "large"), 25_000, 25_000, 50_000, before);
+        foreach (var (what, big, little, guard) in new[]
+                 {
+                     ("apply", large.Apply, small.Apply, 20.0),
+                     ("board", large.All, small.All, 50.0),
+                     ("board of this week", large.Week, small.Week, 50.0),
+                     ("chat", large.Chat, small.Chat, 50.0),
+                 })
+        {
+            var said = $"{what}: {big} on the large history; {little} on the small one";
+            Console.WriteLine(said);
+            Assert.IsTrue(big.Steps.Max() <= 1.5 * little.Steps.Max() + 500, said);
+            Assert.IsTrue(big.P95 < guard, said);
+        }
+        Console.WriteLine($"a full build on a full index changed {large.Rebuilt} rows for {large.Tasks} tasks");
+        Assert.IsTrue(large.Rebuilt <= 2 * large.Tasks + 100, $"a full build changed {large.Rebuilt} rows for {large.Tasks} tasks");
+    }
+
+    /// <summary>**Every count that the board shows is the full count of its lane, and the sidebar's number of an agent's
+    /// open tasks is the full count of them** (R24: the counts of board_counts, which SQLite's triggers on board_index
+    /// keep, in place of a count at each draw), for every task, for one owner and for another: after the first build, a
+    /// new task, a task that moves to another lane, one that moves to another owner, one that ends badly, one that opens
+    /// again in the same lane, one that goes, and a fresh snapshot. A task that ended and needs the owner (a stop that was
+    /// not confirmed) stands in Waiting and is not open. The file begins with board_counts and its triggers in the shape
+    /// of a build before the column <c>open</c>. The bugs that this catches: a trigger that misses one kind of change, so
+    /// a lane's number or an agent's open count drifts from its tasks; a task written with INSERT OR REPLACE, whose delete
+    /// fires no trigger, so it counts twice; the counts of an earlier build that stay after a new one; and an older shape
+    /// of board_counts that CREATE IF NOT EXISTS keeps, so its reads of <c>open</c> or its writes fail.</summary>
+    [TestMethod]
+    public void TheBoardsCountsAreItsFullCountsAfterEachKindOfChange()
+    {
+        static string Task(long id, string state, string owner) =>
+            $$"""{"id":{{id}},"state":"{{state}}","title":"Task {{id}}","owner":"{{owner}}","requester":"manager","attempt":1,"created":{{id}}}""";
+        static byte[] Snapshot(int tasks) => Encoding.UTF8.GetBytes("""{"db":"fleet","seq":1,"tasks":[""" + string.Join(",",
+            Enumerable.Range(1, tasks).Select(i => Task(i, (i % 4) switch { 0 => "working", 1 => "input-required", 2 => "completed", _ => "failed" },
+                                                     i % 3 == 0 ? "tester" : "manager"))) + "]}");
+        // A file of a build before the column `open`: board_counts with two counts, and its triggers.
+        using (new ClientStateDB(folder)) { }
+        Assert.AreEqual(0, StateSqlite.sqlite3_open_v2(Path.Combine(folder, "state.sqlite"), out var older, 2 | 4, 0));
+        try
+        {
+            Assert.AreEqual(0, StateSqlite.sqlite3_exec(older, """
+                DROP TRIGGER IF EXISTS board_count_in; DROP TRIGGER IF EXISTS board_count_out;
+                DROP TRIGGER IF EXISTS board_count_move; DROP TABLE IF EXISTS board_counts;
+                CREATE TABLE board_counts(lane INTEGER NOT NULL,owner TEXT NOT NULL,n INTEGER NOT NULL,bad INTEGER NOT NULL,PRIMARY KEY(lane,owner)) WITHOUT ROWID;
+                CREATE TRIGGER board_count_in AFTER INSERT ON board_index BEGIN
+                    INSERT INTO board_counts VALUES(new.lane,new.owner,1,new.bad) ON CONFLICT(lane,owner) DO UPDATE SET n=n+1,bad=bad+excluded.bad;
+                END;
+                CREATE TRIGGER board_count_out AFTER DELETE ON board_index BEGIN
+                    UPDATE board_counts SET n=n-1,bad=bad-old.bad WHERE lane=old.lane AND owner=old.owner;
+                END;
+                CREATE TRIGGER board_count_move AFTER UPDATE OF lane,owner,bad ON board_index BEGIN
+                    UPDATE board_counts SET n=n-1,bad=bad-old.bad WHERE lane=old.lane AND owner=old.owner;
+                    INSERT INTO board_counts VALUES(new.lane,new.owner,1,new.bad) ON CONFLICT(lane,owner) DO UPDATE SET n=n+1,bad=bad+excluded.bad;
+                END;
+                """, 0, 0, 0));
+        }
+        finally { StateSqlite.sqlite3_close(older); }
+        using var db = new ClientStateDB(folder);
+        // Task 2 ended (completed) and its stop was not confirmed: it waits on the owner, and it is not open.
+        var fleet = SampleFleet.Decode(SampleFleet.Snapshot("fleet")) with { Seq = 1, Holds = [new TaskHold(1, 2, "pause", "not_confirmed", 1)] };
+        var state = SampleFleet.State(fleet, SampleFleet.Clock) with { ScreenDB = db, Screen = PageKind.Tasks };
+        long seq = 1;
+        void Holds(string after)
+        {
+            state = state with { Fleet = fleet with { Seq = seq } };
+            foreach (var agent in new string?[] { null, "manager", "tester" })
+            {
+                var window = db.VisibleBoard(state, agent, null, 10, false);
+                Assert.IsNotNull(window, after);
+                var (kept, counted) = db.BoardCounts();
+                Assert.AreEqual(counted, kept, after);
+                var lines = counted.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ')).ToArray();
+                foreach (var lane in Enum.GetValues<ActivityColumn>())
+                    Assert.AreEqual(lines.Where(l => int.Parse(l[0], CultureInfo.InvariantCulture) == (int)lane && (agent is null || l[1] == agent))
+                                         .Sum(l => int.Parse(l[2], CultureInfo.InvariantCulture)),
+                                    window.Counts[lane], $"{after}: {agent ?? "every owner"}, {lane}");
+                if (agent is null) continue;
+                // The sidebar's line of the agent: its newest open task, then "+" the number of its other open tasks.
+                int open = lines.Where(l => l[1] == agent).Sum(l => int.Parse(l[4], CultureInfo.InvariantCulture));
+                Assert.IsGreaterThan(1, open, after);
+                StringAssert.EndsWith(db.SidebarAgent(state, agent)!.Doing!, $"\u00b7 +{open - 1}", $"{after}: {agent}'s open tasks");
+            }
+        }
+        void Change(string after, string changes, string removed = "[]")
+        {
+            db.ApplyDelta(Packet(seq, seq + 1, changes, removed));
+            seq++;
+            Holds(after);
+        }
+        db.ApplySnapshot(Snapshot(24));
+        Holds("the first build");
+        Assert.IsGreaterThanOrEqualTo(6, db.BoardCounts().Kept.Split('\n').Length, "both owners in each lane");
+        Assert.Contains($"{(int)ActivityColumn.Waiting} manager 5 0 4", db.BoardCounts().Kept, "task 2 waits on the owner and is not open");
+        Change("a new task", $$"""[{"kind":"tasks","key":"25","value":{{Task(25, "working", "tester")}}}]""");
+        Change("a task to another lane", $$"""[{"kind":"tasks","key":"4","value":{{Task(4, "input-required", "manager")}}}]""");
+        Change("a task to another owner", $$"""[{"kind":"tasks","key":"8","value":{{Task(8, "working", "tester")}}}]""");
+        Change("a task that ends badly", $$"""[{"kind":"tasks","key":"16","value":{{Task(16, "failed", "manager")}}}]""");
+        Change("a task that opens again in the same lane", $$"""[{"kind":"tasks","key":"2","value":{{Task(2, "input-required", "manager")}}}]""");
+        Change("a task that goes", "[]", """[{"kind":"tasks","key":"20"}]""");
+        db.ApplySnapshot(Snapshot(12));
+        seq = 1;
+        Holds("a fresh snapshot");
     }
 
     [TestMethod]

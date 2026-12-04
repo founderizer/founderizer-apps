@@ -223,6 +223,17 @@ public sealed class NeedClarifyTests
         // he deletes them, and a draw of an older state comes: the field stays empty
         Assert.AreEqual(1L, field.Typed(""));
         Assert.AreEqual(((string?)null, false), field.Show(1, Stands(words), ""));
+
+        // (item 229) the card folds and opens again before the text box reported the first load: both reports are the
+        // view's, with the text that the box has at each, so the empty text of the fold never takes his words' place
+        Assert.AreEqual(1L, field.Typed(words));
+        Assert.AreEqual(("", false), field.Show(1, null, words));
+        Assert.AreEqual((words, false), field.Show(1, Stands(words), ""));
+        Assert.IsNull(field.Typed(""), "the fold's report, after the next load");
+        Assert.IsNull(field.Typed(words));
+        Assert.IsNull(field.Typed(words), "a second report of the same load");
+        Assert.AreEqual(1L, field.Typed(words + "!"), "his next key is his");
+        Assert.AreEqual(1L, field.Typed(words), "and so is the one that takes it back");
         // words that the store gave (a refused message's Discard) come
         Assert.AreEqual(("Can you ask them first?", false), field.Show(1, Stands("Can you ask them first?", given: 1), ""));
 

@@ -62,6 +62,7 @@ extension ClientStateDB {
 
     /// The Needs-you task cards and hand badges use the same owner-wait rules as the Tasks board.
     /// A closed task can still have an unknown outcome or an unconfirmed stop in a historical block.
+    /// One read transaction at `cursor`, else `gap`: the tasks and the requests are of one state of the cache.
     public func needsTaskReading(_ state: HubState, at cursor: Cursor) throws -> HubState {
         let outcomes = (state.outcomes ?? []).filter { $0.state == "unknown" }.map(\.task)
         let holds = (state.holds ?? []).filter { $0.state == "not_confirmed" }.map(\.task)
@@ -77,20 +78,23 @@ extension ClientStateDB {
             """
         var result = state
         let decoder = JSONDecoder()
-        result.tasks = try readRows(tasks, [.json(ids)]).map { try decoder.decode(FleetTask.self, from: $0) }
-        let waiting = Set(result.tasks.compactMap(\.waiting_on))
-        if waiting.isEmpty {
-            result.needs = []
-        } else {
-            let refs = try JSONEncoder().encode(waiting)
-            let matching = """
-                WITH refs AS (SELECT value FROM json_each(?))
-                SELECT value FROM needs WHERE value->>'$.answered' IS NULL AND value->>'$.answer' IS NULL
-                AND (('N-'||key) IN refs OR ('Q-'||(value->>'$.question')) IN refs) ORDER BY position
-                """
-            result.needs = try readRows(matching, [.json(refs)]).map { try decoder.decode(OwnerNeed.self, from: $0) }
+        try reader.snapshot { connection in
+            guard try connection.run("SELECT 1 FROM meta WHERE db_id=?1 AND seq=?2", [.text(cursor.db), .integer(cursor.seq)]) == 1
+            else { throw Failure.gap }
+            result.tasks = try connection.rows(tasks, [.json(ids)]).map { try decoder.decode(FleetTask.self, from: $0) }
+            let waiting = Set(result.tasks.compactMap(\.waiting_on))
+            if waiting.isEmpty {
+                result.needs = []
+            } else {
+                let refs = try JSONEncoder().encode(waiting)
+                let matching = """
+                    WITH refs AS (SELECT value FROM json_each(?))
+                    SELECT value FROM needs WHERE value->>'$.answered' IS NULL AND value->>'$.answer' IS NULL
+                    AND (('N-'||key) IN refs OR ('Q-'||(value->>'$.question')) IN refs) ORDER BY position
+                    """
+                result.needs = try connection.rows(matching, [.json(refs)]).map { try decoder.decode(OwnerNeed.self, from: $0) }
+            }
         }
-        guard try self.cursor() == cursor else { throw Failure.gap }
         return result
     }
 

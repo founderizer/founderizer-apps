@@ -478,7 +478,7 @@ struct MobileRefusalTests {
 /// clarification): the store holds them in memory for each card of the request, and nothing writes them to the app's
 /// settings, where the drafts of an answer are. A key that stayed in a file on the phone, after he pasted it into that
 /// field by mistake, is the bug that this holds.
-@Suite("The words about a key request", .serialized)
+@Suite("The words about a key request", .serialized, .sharedPhoneState)
 struct ClarifyDraftTests {
     @MainActor @Test("stay in memory only: no setting of the app holds them, and a new launch has none")
     func drafts() {
@@ -501,7 +501,7 @@ struct ClarifyDraftTests {
 /// pasted into the chat's box stayed in the app's settings file while it waited there, and a draft with a key that an
 /// earlier build kept stayed after every later start. A plain draft is still kept across a start. Synchronous on the
 /// main actor, so no other check's store writes the drafts between its steps.
-@Suite("A chat's draft", .serialized)
+@Suite("A chat's draft", .serialized, .sharedPhoneState)
 struct ChatDraftTests {
     @MainActor @Test("keeps no key-like words on the disk, also from an earlier build, and a plain draft survives a start")
     func drafts() {

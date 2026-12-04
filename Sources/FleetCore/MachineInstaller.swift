@@ -603,7 +603,7 @@ extension SSHOptions {
                                   home: String = NSHomeDirectory(), run: ShellRunner = Shell.local) async
         -> (mine: SSHOptions?, general: SSHOptions?, alias: Bool)? {
         func options(_ name: String) async -> SSHOptions? {
-            guard let answer = try? await run(ssh, ["-G", name], nil, 20), answer.ok else { return nil }
+            guard let answer = try? await run(ssh, ["-G", "--", name], nil, 20), answer.ok else { return nil }
             return SSHOptions.read(answer.output)
         }
         // A name `ssh` would read as one of its own options never reaches it.

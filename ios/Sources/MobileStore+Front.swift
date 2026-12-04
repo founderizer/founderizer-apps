@@ -67,6 +67,8 @@ extension MobileStore {
             picturesReading?.cancel()
             picturesReading = nil
             stopWatching()
+            // (also at the leave that a talk held back: what its reads kept goes to the disk now, `flushKept`)
+            flushKept()
             lockKeyAtTheLeave()
         }
     }

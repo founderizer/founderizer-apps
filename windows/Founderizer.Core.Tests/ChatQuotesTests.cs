@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -88,6 +89,68 @@ public sealed class ChatQuotesTests
             Assert.IsNull(await store.SendMessageAsync("manager"));
             Assert.AreEqual(0, store.State.QuotesFor("agent:manager").Count);
             Assert.IsFalse(store.State.Drafts.ContainsKey("manager"));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    /// <summary>**A task's guidance box keeps its words and its quotes until the outbox has his guidance** (the Mac's
+    /// guidanceDrafts and takeWords of a steer). The bugs that this catches: the quotes cleared at his press, and the words
+    /// gone with the box that emptied at the press, so a guidance that does not go (here a hub that takes no guidance now)
+    /// loses both with no line; a guidance that went that leaves its words and quotes for a second Send, also one of quotes
+    /// only (the readers' round 2); and words and quotes that stay for the task of that number in a new database, where
+    /// they would steer another task (the Mac keys them task:&lt;db&gt;:&lt;id&gt;).</summary>
+    [TestMethod]
+    public async Task TheGuidanceBoxKeepsItsWordsAndQuotesUntilTheOutboxHasThem()
+    {
+        var folder = Directory.CreateTempSubdirectory("founderizer-guidance-").FullName;
+        using var hub = new FakeHub();
+        var features = hub.Snapshot["ui_features"]!.AsArray();
+        features.Remove(features.First(f => f!.GetValue<string>() == "task_steering"));
+        try
+        {
+            await using var store = new OwnerStore(new StoreSettings
+            {
+                Folder = folder,
+                Keys = new MemoryKeyStore("device-key-1"),
+                ClientLabel = "founderizer-windows/1",
+                Client = new HubClientOptions(),
+            });
+            await store.ConnectAsync(hub.Address.ToString());
+            store.Unlock();
+            await store.RefreshAsync();
+
+            var quote = ChatQuote.Make("run the example check", "Run it on Windows too")!;
+            store.AddQuote("task:12", quote);
+            store.SetGuidanceDraft(12, "And on Windows.");
+            Assert.IsNull(await store.GuideAsync(12), "a hub that takes no guidance now: nothing goes");
+            Assert.IsFalse(hub.Writes.Any(w => w.Path == "/ui/tasks/12/steer"));
+            Assert.AreEqual("And on Windows.", store.State.GuidanceDrafts.GetValueOrDefault(12), "his words stay");
+            Assert.AreEqual(1, store.State.QuotesFor("task:12").Count, "and so does his quote");
+
+            features.Add((System.Text.Json.Nodes.JsonNode)"task_steering");
+            await store.RefreshAsync();
+            Assert.IsNull(await store.GuideAsync(12));
+            Assert.AreEqual(ChatQuote.Compose([quote], "And on Windows."),
+                            hub.Writes.Single(w => w.Path == "/ui/tasks/12/steer").Body.GetProperty("text").GetString());
+            Assert.IsFalse(store.State.GuidanceDrafts.ContainsKey(12), "the outbox has his words: the box's draft is empty");
+            Assert.AreEqual(0, store.State.QuotesFor("task:12").Count, "and its quotes went with them");
+
+            // a guidance of a quote only, with an empty box: the quote leaves the box with it too
+            store.AddQuote("task:12", quote);
+            Assert.IsNull(await store.GuideAsync(12));
+            Assert.AreEqual(ChatQuote.Compose([quote], ""), hub.Writes.Last(w => w.Path == "/ui/tasks/12/steer").Body.GetProperty("text").GetString());
+            Assert.AreEqual(0, store.State.QuotesFor("task:12").Count, "a quote that went does not go again with the next Send");
+
+            // words and a quote for task 12, then a new database, where task 12 is another task: they are not that task's
+            store.AddQuote("task:12", quote);
+            store.SetGuidanceDraft(12, "And on Windows.");
+            hub.Snapshot["db"] = "gen2";
+            await store.RefreshAsync();
+            Assert.AreEqual((0, 0), (store.State.GuidanceDrafts.Count, store.State.QuotesFor("task:12").Count),
+                            "the box of another database's task 12 is empty");
         }
         finally
         {

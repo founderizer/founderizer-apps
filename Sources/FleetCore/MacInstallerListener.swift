@@ -37,17 +37,71 @@ public final class MacInstallerListener: @unchecked Sendable {
         self.work = work
     }
 
-    /// Starts listening, and answers the port it listens on.
-    public func start(port: UInt16 = UInt16(MacInstallerClient.port)) throws -> UInt16 {
+    /// Starts listening, and answers the port it listens on, once the listener is ready: that port is what the owner
+    /// reads off this Mac's screen. **A port that it cannot take is an error, never the port**: another copy of the
+    /// installer, or another program, holds it (`EADDRINUSE`), and the owner's app would send its order there. A listener
+    /// that is not ready within `wait` seconds ends with that error too. `host`: one local address alone, which only a
+    /// test gives (loopback); else every address of this Mac.
+    public func start(port: UInt16 = UInt16(MacInstallerClient.port), host: String? = nil,
+                      wait: TimeInterval = 3) throws -> UInt16 {
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        let listener = try NWListener(using: parameters, on: port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? .any))
+        let local = port == 0 ? NWEndpoint.Port.any : (NWEndpoint.Port(rawValue: port) ?? .any)
+        let listener: NWListener
+        if let host {
+            parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: local)
+            listener = try NWListener(using: parameters)
+        } else {
+            listener = try NWListener(using: parameters, on: local)
+        }
+        let started = Started()
+        listener.stateUpdateHandler = { started.note($0) }
         listener.newConnectionHandler = { [weak self] connection in self?.take(connection) }
-        listener.start(queue: queue)
         lock.lock(); self.listener = listener; lock.unlock()
-        // The port is known once the listener is ready, which is what the owner reads off this Mac's screen.
-        for _ in 0..<150 where (listener.port?.rawValue ?? 0) == 0 { usleep(20_000) }
-        return listener.port?.rawValue ?? port
+        listener.start(queue: queue)
+        let failure: Error
+        switch started.end(within: wait) {
+        case .ready?:
+            if let bound = listener.port?.rawValue, bound != 0 { return bound }
+            failure = POSIXError(.EADDRINUSE)
+        case .failed(let error)?: failure = error
+        case nil: failure = POSIXError(.EADDRINUSE)
+        }
+        lock.lock(); if self.listener === listener { self.listener = nil }; lock.unlock()
+        listener.cancel()
+        throw failure
+    }
+
+    /// How a listener's start ended, from its state handler on the listener's queue to the caller that waits for it.
+    private final class Started: @unchecked Sendable {
+        enum End { case ready, failed(Error) }
+        private let lock = NSLock()
+        private let signal = DispatchSemaphore(value: 0)
+        private var outcome: End?
+
+        func note(_ state: NWListener.State) {
+            let now: End
+            switch state {
+            case .ready: now = .ready
+            case .failed(let error): now = .failed(error)
+            // A port that another holds can leave the listener waiting for it instead of failing.
+            case .waiting(let error) where error == .posix(.EADDRINUSE): now = .failed(error)
+            case .cancelled: now = .failed(POSIXError(.ECANCELED))
+            default: return
+            }
+            let first: Bool = lock.withLock {
+                guard outcome == nil else { return false }
+                outcome = now
+                return true
+            }
+            if first { signal.signal() }
+        }
+
+        /// The end, or nil when none came within `seconds`.
+        func end(within seconds: TimeInterval) -> End? {
+            _ = signal.wait(timeout: .now() + seconds)
+            return lock.withLock { outcome }
+        }
     }
 
     public func stop() {

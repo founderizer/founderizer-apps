@@ -83,10 +83,16 @@ public sealed partial class ClientStateDB : IDisposable
                 CREATE INDEX IF NOT EXISTS task_board ON tasks(state,id);
                 CREATE TABLE IF NOT EXISTS board_index(id INTEGER PRIMARY KEY,lane INTEGER NOT NULL,owner TEXT NOT NULL,at REAL NOT NULL,attention INTEGER NOT NULL,bad INTEGER NOT NULL,open INTEGER NOT NULL,in_work INTEGER NOT NULL,marked INTEGER NOT NULL,moved REAL NOT NULL,doing INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS board_lane ON board_index(lane,attention DESC,at DESC,id DESC,bad);
-                CREATE INDEX IF NOT EXISTS board_status ON board_index(owner,in_work,marked,id) WHERE open=1;
+                -- An agent's first working task and first marked one, each by its own partial index: one index of
+                -- (owner,in_work,marked,id) read every open task of the owner and sorted them, at each sidebar line.
+                DROP INDEX IF EXISTS board_status;
+                CREATE INDEX IF NOT EXISTS board_working ON board_index(owner,id) WHERE open=1 AND in_work=1;
+                CREATE INDEX IF NOT EXISTS board_marked ON board_index(owner,id) WHERE open=1 AND marked=1;
                 CREATE INDEX IF NOT EXISTS board_last ON board_index(owner,moved DESC,id) WHERE open=1;
                 CREATE INDEX IF NOT EXISTS board_doing ON board_index(owner,at DESC,id) WHERE doing=1;
                 CREATE INDEX IF NOT EXISTS board_owner ON board_index(owner,lane,attention DESC,at DESC,id DESC,bad);
+                CREATE INDEX IF NOT EXISTS board_failed ON board_index(lane,attention DESC,at DESC,id DESC) WHERE bad=1;
+                CREATE INDEX IF NOT EXISTS board_owner_failed ON board_index(lane,owner,attention DESC,at DESC,id DESC) WHERE bad=1;
                 CREATE TABLE IF NOT EXISTS rows(kind TEXT NOT NULL,key TEXT NOT NULL,agent TEXT NOT NULL,created REAL NOT NULL,body TEXT NOT NULL,mobile INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,key)) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS row_chat ON rows(agent,created,kind,key);
                 CREATE TABLE IF NOT EXISTS chats(agent TEXT PRIMARY KEY) WITHOUT ROWID;
@@ -95,6 +101,9 @@ public sealed partial class ClientStateDB : IDisposable
                 CREATE TABLE IF NOT EXISTS agents(name TEXT PRIMARY KEY,body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS extra(kind TEXT NOT NULL,key TEXT NOT NULL,body TEXT NOT NULL,task INTEGER,PRIMARY KEY(kind,key)) WITHOUT ROWID;
                 """);
+            // board_counts is a cache that the first draw of each run builds again: each open makes it and its triggers
+            // anew, so no older shape of them (a file of an older build) stays to fail a write or a read.
+            Exec(NoCountTriggers + "DROP TABLE IF EXISTS board_counts;" + CountsTable + CountTriggers);
         }
         catch { Dispose(); throw; }
     }

@@ -69,6 +69,9 @@ public sealed class InstallerTests
         Assert.AreEqual(6, hosts.Count - 2);
         Assert.AreEqual(Printed.PrivateAddress, installer.Reached.Host);
         Assert.AreEqual(new Uri($"http://{Printed.PrivateAddress}:8765/"), installer.ClaimedHub);
+        // An installer runs once. Bug: a second run starts at the private address with the first run's claim and a
+        // cleared sudo password, and claims nothing new.
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => installer.RunAsync(remote, seen.Add, CancellationToken.None));
 
         // A port that the owner typed is the owner's for that host, and for the private address that the server printed
         // over this very connection; any other port stays one that the owner did not give (the Mac's MachineInstaller.moved).

@@ -285,6 +285,27 @@ struct MacSittingTests {
         #expect(words == MacSetupParts.words)
     }
 
+    /// **The root daemon that restarts this Mac is armed last, and in a first sitting alone** (`setup.sh`
+    /// `restart_once`): any user of the Mac can write the file that starts it, so a run that stopped before the join
+    /// and the settings ended, and a later opening, must leave none armed. Such a run takes away one that an earlier
+    /// run left, and only a mark of the Mac user's own restarts it.
+    @Test func theRestartIsArmedLastAndInAFirstSittingAlone() throws {
+        let script = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Installer/setup.sh"), encoding: .utf8)
+        let lines = script.components(separatedBy: "\n")
+        let calls = lines.drop(while: { !$0.hasPrefix("exec >>") }).dropFirst().compactMap { $0.split(separator: " ").first.map(String.init) }
+        #expect(Array(calls.suffix(5)) == ["join", "chrome_extension_for_all", "settings", "restart_once", "word"])
+        #expect(!calls.contains("restart_daemon") && calls.filter { $0 == "restart_once" }.count == 1)
+        let start = try #require(lines.firstIndex { $0.hasPrefix("restart_once() {") })
+        let body = lines[start...].prefix { $0 != "}" }
+        #expect(body.contains { $0.contains("[ -f \"$work/first-sitting\" ]") && $0.contains("FileVault is On") })
+        #expect(body.contains { $0.contains("launchctl bootout system/com.founderizer.restart-once") })
+        #expect(body.contains { $0.contains("rm -f \"$RESTART_DAEMON\" \"$RESTART_MARK\"") })
+        // its one call is the one in restart_once
+        #expect(script.components(separatedBy: "restart_daemon").count == 3)
+        #expect(script.contains("[ \"\\$(stat -f %Su $RESTART_MARK)\" = '$user' ] || { rm -f $RESTART_MARK; exit 0; }"))
+    }
+
     @Test func theBarFillsUpToThePartThatRuns() {
         #expect(MacSetupParts.ended(at: nil) == nil)
         #expect(MacSetupParts.ended(at: "Developer tools") == 0)

@@ -129,6 +129,9 @@ public actor VaultWriter {
     private let session: @Sendable () throws -> (items: any VaultItems, project: String)
     private let clock: @Sendable () -> Double
     private var records: [VaultWriteRecord]
+    /// The journal is behind `records`: the save after a create call or a check failed. Each later step saves it again
+    /// first, so a refused create is not read back as `creating`, and so as `unknown`, by the next start.
+    private var behind = false
 
     /// `session`: opens the store and gives its calls and its place. It throws `setup` when the store does not open;
     /// any other failure counts as a refusal of the store.
@@ -143,7 +146,7 @@ public actor VaultWriter {
                 let time = clock()
                 loaded = loaded.map { old in
                     guard old.state == .creating else { return old }
-                    var record = old; record.state = .unknown; record.updated_at = time
+                    var record = old; record.settle(.unknown, at: time)
                     return record
                 }
                 try Self.save(loaded, to: store, limit: limit)
@@ -165,11 +168,15 @@ public actor VaultWriter {
     static func canonical(_ requestID: String) -> String? { UUID(uuidString: requestID)?.uuidString.lowercased() }
 
     /// The submissions that are not finished: open ones, and items that Fleet has not registered yet.
-    public func pending() -> [VaultWriteRecord] { records.filter { $0.isOpen || $0.state == .created } }
+    public func pending() -> [VaultWriteRecord] {
+        catchUp()
+        return records.filter { $0.isOpen || $0.state == .created }
+    }
 
     /// One submission. A `request_id` that has a record gets that record back and never a second create call.
     /// `hub` and `db`: where Fleet registers the login afterwards; the record keeps them, and the writer does not use them.
     public func add(requestID: String, label: String, hub: String, db: String, value: Data) throws -> VaultWriteRecord {
+        catchUp()
         guard let id = Self.canonical(requestID) else { throw VaultWriteRefusal.request }
         if let known = records.first(where: { $0.request_id == id }) { return known }
         guard let address = URLComponents(string: hub), ["https", "http"].contains(address.scheme ?? ""), address.host?.isEmpty == false,
@@ -188,6 +195,7 @@ public actor VaultWriter {
     /// sent, so a retry makes no new password. An unknown outcome is looked for by its mark and never sent again.
     public func create(requestID: String, binding: String, title: String, hub: String, db: String, mark: String,
                        value: () throws -> Data) throws -> VaultWriteRecord {
+        catchUp()
         guard let id = Self.canonical(requestID), binding.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
               mark.range(of: "^fleet-create:[a-z][a-z0-9-]{1,30}:" + id + "$", options: .regularExpression) != nil else {
             throw VaultWriteRefusal.request
@@ -235,15 +243,16 @@ public actor VaultWriter {
                                       updated_at: time, binding: binding, mark: mark)
         // Kept before the call. A journal without room for a new record refuses here, and nothing is sent.
         do { try Self.save(records + [record], to: store, limit: limit - Self.reserve) } catch { throw VaultWriteRefusal.journal }
+        behind = false
         switch items.create(name: title, value: text, note: mark ?? Self.mark(id), project: project, organization: organization) {
-        case .created(let item): record.state = .created; record.login = "bws://" + item.lowercased()
-        case .refused: record.state = .failed
-        case .unknown: record.state = .unknown
+        case .created(let item): record.settle(.created(login: "bws://" + item.lowercased()), at: clock())
+        case .refused: record.settle(.failed, at: clock())
+        case .unknown: record.settle(.unknown, at: clock())
         }
-        record.updated_at = clock()
         records.append(record)
-        // A record that stays `creating` in the journal becomes `unknown` at the next start, and a check then finds its item.
-        try? Self.save(records, to: store, limit: limit)
+        // A record that stays `creating` in the journal becomes `unknown` at the next start, and a check then finds
+        // its item; until then each step of this writer saves the journal again (`behind`).
+        keep()
         return record
     }
 
@@ -259,6 +268,7 @@ public actor VaultWriter {
     /// Reconciles a submission with an unknown outcome: it looks for the item with the mark and makes nothing. An
     /// item that is not found leaves the record `unknown`, because the first call can still arrive.
     public func check(requestID: String) throws -> VaultWriteRecord {
+        catchUp()
         let index = try index(of: requestID)
         guard records[index].state == .unknown else { return records[index] }
         let (items, project, organization) = try reach()
@@ -269,9 +279,8 @@ public actor VaultWriter {
             let mark = records[index].mark ?? Self.mark(records[index].request_id)
             found = ids.sorted().first { notes[$0] == mark }
         } catch { throw VaultWriteRefusal.check }
-        records[index].updated_at = clock()
-        if let found { records[index].state = .created; records[index].login = "bws://" + found.lowercased() }
-        try? Self.save(records, to: store, limit: limit)      // without it, the next check finds the same item again
+        records[index].settle(found.map { .created(login: "bws://" + $0.lowercased()) } ?? .unknown, at: clock())
+        keep()      // without it, the next start checks again, and finds the same item
         return records[index]
     }
 
@@ -279,26 +288,29 @@ public actor VaultWriter {
     /// to discard: an `unknown` submission, or a made item that Fleet does not register (its reference stays in the
     /// record). The record stays: a finished submission never gets a create call again.
     public func close(requestID: String, registered: Bool) throws -> VaultWriteRecord {
+        catchUp()
         let index = try index(of: requestID)
         var record = records[index]
-        switch (record.state, registered) {
-        case (.created, true): record.state = .registered
-        case (.created, false), (.unknown, false): record.state = .discarded
-        case (.registered, true), (.discarded, false), (.failed, false): return record
+        switch (record.outcome, registered) {
+        case (.created(let login)?, true): record.settle(.registered(login: login), at: clock())
+        case (.created(let login)?, false): record.settle(.discarded(login: login), at: clock())
+        case (.unknown?, false): record.settle(.discarded(login: nil), at: clock())
+        case (.registered?, true), (.discarded?, false), (.failed?, false): return record
         default: throw VaultWriteRefusal.state
         }
-        record.updated_at = clock()
         var next = records; next[index] = record
         do { try Self.save(next, to: store, limit: limit) } catch { throw VaultWriteRefusal.journal }
         records = next
+        behind = false
         return record
     }
 
     /// The salted fingerprints of a made item's own values, for the hub's message filter. The writer reads its own
     /// item again, so this also works after a restart, when no value is in memory. The answer has no value.
     public func fingerprints(requestID: String, salts: [String: String]) throws -> (login: String, items: [VaultFingerprint]) {
+        catchUp()
         let record = records[try index(of: requestID)]
-        guard record.state == .created, let login = record.login, Set(salts.keys) == ["password", "totp"],
+        guard case .created(let login)? = record.outcome, Set(salts.keys) == ["password", "totp"],
               salts.values.allSatisfy({ $0.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil }) else {
             throw VaultWriteRefusal.state
         }
@@ -326,6 +338,14 @@ public actor VaultWriter {
     }
 
     // MARK: the journal
+
+    /// Saves `records`, and marks the journal `behind` when that fails.
+    private func keep() {
+        do { try Self.save(records, to: store, limit: limit); behind = false } catch { behind = true }
+    }
+
+    /// The journal again, when an earlier save left it behind.
+    private func catchUp() { if behind { keep() } }
 
     /// A journal that cannot be read stops the writer: it can hold a submission with an unknown outcome.
     private static func read(_ store: any VaultJournalStore, limit: Int) throws -> [VaultWriteRecord] {

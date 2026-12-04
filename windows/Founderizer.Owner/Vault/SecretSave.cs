@@ -169,10 +169,37 @@ public sealed class SecretForm
     private Dictionary<string, SecretGrant> raised = [];
     private string? levelsOf;
     private CatalogEntry? levelsEntry;
-    private string? sameName;
+    private Armed? armed;                   // the line that the first Save showed, which a second Save of the same confirms
     private string? unconfirmed;            // the reference of a save that the hub did not confirm
+    private Step step;                      // the one press that runs now: Busy and Saving are read from it
+    private int readTurn;                   // each read of the vault's key and each press take a turn: a late read is dropped
     private string note;
     private Guid declineId = Guid.NewGuid(), clarifyId = Guid.NewGuid();
+
+    /// <summary>What runs now: one press at a time, and nothing else while it runs.</summary>
+    private enum Step
+    {
+        Idle,
+        /// <summary>Save, before its checks passed: the hub's catalog is read.</summary>
+        Checking,
+        /// <summary>A save that passed its checks, or an answer with a secret of the list, and their steps after it: the ring.</summary>
+        Saving,
+        /// <summary>Try again of the steps that are not done.</summary>
+        Retrying,
+        Declining,
+        Clarifying,
+    }
+
+    /// <summary>**The first Save of two**: its orange line says what a second Save of the same name does. A second Save
+    /// goes only for the very line that the first showed, never for the other one (a name that became a key of the list
+    /// after "a second key" was armed, or the reverse).</summary>
+    private abstract record Armed
+    {
+        /// <summary>A second key of a name that the list holds once already (<see cref="VaultWords.Second"/>).</summary>
+        public sealed record Second(string Title) : Armed;
+        /// <summary>A new value of the key of the list under <paramref name="Reference"/> (<see cref="VaultWords.Replaces"/>).</summary>
+        public sealed record Replace(string Title, string Reference) : Armed;
+    }
 
     /// <param name="preset">What the form starts from.</param>
     /// <param name="calls">The store's calls.</param>
@@ -214,9 +241,9 @@ public sealed class SecretForm
     /// <summary>The last problem or the next step: the form's one orange line.</summary>
     public string? Message { get; private set; }
     /// <summary>A step runs now.</summary>
-    public bool Busy { get; private set; }
+    public bool Busy => step != Step.Idle;
     /// <summary>The save passed the checks that end with a line of their own and has not ended: the ring.</summary>
-    public bool Saving { get; private set; }
+    public bool Saving => step == Step.Saving;
     /// <summary>The central vault's key, which the form seals to: the one that this PC pinned. Null while it is not known.</summary>
     public string? Central { get; private set; }
     /// <summary>The fields. Change one with <see cref="Edit"/>, which keeps the form's rules about the name.</summary>
@@ -265,7 +292,7 @@ public sealed class SecretForm
         unconfirmed = null;
         if (login.Title != title)
         {
-            sameName = null;
+            armed = null;
             DropLevels();
         }
         Notify();
@@ -277,7 +304,7 @@ public sealed class SecretForm
         if (Busy || login.Kind == kind) return;
         Blank(login);
         login = new LoginSecret { Kind = kind };
-        sameName = null;
+        armed = null;
         unconfirmed = null;
         Message = null;
         DropLevels();
@@ -317,7 +344,9 @@ public sealed class SecretForm
     /// save stays.</summary>
     public async Task StartAsync()
     {
-        if (Phase == SecretFormPhase.Saved) return;
+        // A press that runs owns the phase and the key: a read now would put them back under it.
+        if (Phase == SecretFormPhase.Saved || Busy) return;
+        var turn = ++readTurn;
         string? recipient = null;
         if (HasContext)
         {
@@ -334,7 +363,9 @@ public sealed class SecretForm
                 // no reading, or a pins file that does not read: no key
             }
         }
-        if (Phase == SecretFormPhase.Saved) return;
+        // A press or a newer read that started while this one waited has the last word: a save that the hub refused
+        // for no vault (503) stays NoVault, and a save that went stays Saved.
+        if (Phase == SecretFormPhase.Saved || Busy || turn != readTurn) return;
         Central = recipient;
         Phase = recipient is null ? SecretFormPhase.NoVault : SecretFormPhase.Form;
         Notify();
@@ -367,8 +398,7 @@ public sealed class SecretForm
         if (ShowsNote && HoldsKey(NoteWords)) { NoteOpened = true; Say(VaultWords.KeyInNote); return; }
         if (!HasContext) { Say(VaultWords.NoStatus); return; }
         if (Central is not { } recipient) { Phase = SecretFormPhase.NoVault; Notify(); return; }
-        Busy = true;
-        Notify();
+        Begin(Step.Checking);
         try
         {
             string title = login.Title;
@@ -406,16 +436,16 @@ public sealed class SecretForm
                             DropLevels();
                             Message = VaultWords.Twice(title);
                             return;
-                        case SecretNameHeld.Second when sameName != title:
-                            sameName = title;
+                        case SecretNameHeld.Second when armed != new Armed.Second(title):
+                            armed = new Armed.Second(title);
                             Message = VaultWords.Second(title);
                             return;
                         case SecretNameHeld.Key(var reference, var entry):
                             if (!replaces || entry.HasStore) { Message = VaultWords.NotYet(title); return; }
-                            if (sameName != title || levelsOf != reference)
+                            if (armed != new Armed.Replace(title, reference) || levelsOf != reference)
                             {
                                 // The first Save: the line says what the next one does, and the rows show who has the key now.
-                                sameName = title;
+                                armed = new Armed.Replace(title, reference);
                                 Message = VaultWords.Replaces(title);
                                 ShowLevels(reference, entry);
                                 return;
@@ -437,15 +467,13 @@ public sealed class SecretForm
                 Message = VaultWords.NoAnswerForSave(Why(e));
                 return;
             }
-            Saving = true;
+            step = Step.Saving;
             Notify();
             await SaveCentralAsync(recipient, title, kind, variable, grants, replacing);
         }
         finally
         {
-            Busy = false;
-            Saving = false;
-            Notify();
+            End();
         }
     }
 
@@ -547,9 +575,7 @@ public sealed class SecretForm
     public async Task AnswerWithAsync(string reference, CatalogEntry entry)
     {
         if (Busy) return;
-        Busy = true;                // the rows do not change while the levels are read again
-        Message = null;
-        Notify();
+        Begin(Step.Checking);       // the rows do not change while the levels are read again
         try
         {
             var kind = entry.IsApiKey ? SecretKind.ApiKey : SecretKind.Login;
@@ -584,7 +610,7 @@ public sealed class SecretForm
             // One that looks like a key stops the answer here, read before the fields are cleared.
             var goes = ShowsNote && Asked?.NoteGoes(entry) == true;
             if (goes && HoldsKey(NoteWords)) { NoteOpened = true; Message = VaultWords.KeyInNote; return; }
-            Saving = true;
+            step = Step.Saving;
             Clear();
             Progress = new SecretProgress(reference, entry.Name, kind, grants, Preset.Need, note: goes ? NoteWords : null);
             Phase = SecretFormPhase.Saved;
@@ -593,27 +619,31 @@ public sealed class SecretForm
         }
         finally
         {
-            Busy = false;
-            Saving = false;
-            Notify();
+            End();
         }
     }
 
     /// <summary>Try again: the steps that are not done.</summary>
-    public Task TryAgainAsync() => Busy ? Task.CompletedTask : ProceedAsync();
+    public async Task TryAgainAsync()
+    {
+        if (Busy || Progress is null) return;
+        if (!HasContext) { Say(VaultWords.NoStatusAgain); return; }
+        Begin(Step.Retrying);
+        try { await ProceedAsync(); }
+        finally { End(); }
+    }
 
     /// <summary>The steps after the registration, each once: the sealed value to the central vault, the grants, each signed
     /// with the owner key first, the answers of the requests and the message to the chat's agent. A step that is done is not
-    /// done again; Try again runs the rest. Nothing follows a save before the vault has its value.</summary>
+    /// done again; Try again runs the rest. Nothing follows a save before the vault has its value. It runs inside the press
+    /// that called it (<see cref="Step.Saving"/> or <see cref="Step.Retrying"/>), which ends with it.</summary>
     private async Task ProceedAsync()
     {
+        System.Diagnostics.Debug.Assert(step is Step.Saving or Step.Retrying);
         if (Progress is not { } progress) return;
         if (!HasContext) { Say(VaultWords.NoStatusAgain); return; }
-        var wasBusy = Busy;
-        Busy = true;
         Message = null;
         Notify();
-        try
         {
             if (progress.SealedCopy is { } sealedCopy)
             {
@@ -681,20 +711,13 @@ public sealed class SecretForm
             if (HasContext) await calls.RefreshAsync();
             if (progress is { IsDone: true, Tell: not null } && !progress.Given.Any(g => g.Warning)) Done?.Invoke(progress.Login);
         }
-        finally
-        {
-            Busy = wasBusy;
-            Notify();
-        }
     }
 
     /// <summary>The owner says no to the request, with one press: no reason, no second step.</summary>
     public async Task DeclineAsync()
     {
         if (Busy || Preset.Need is not { } need || !HasContext) return;
-        Busy = true;
-        Message = null;
-        Notify();
+        Begin(Step.Declining);
         try
         {
             await VaultRoutes.DeclineAsync(calls, need, declineId);
@@ -709,8 +732,7 @@ public sealed class SecretForm
         }
         finally
         {
-            Busy = false;
-            Notify();
+            End();
         }
     }
 
@@ -722,9 +744,7 @@ public sealed class SecretForm
         if (Busy || Preset.Need is not { } need || !Clarifies || !HasContext || words.Length == 0 ||
             SecretRequest.CodePoints(words) > SecretRequest.ClarifyMost) return false;
         if (HoldsKey(words)) { Say(VaultWords.KeyInWords); return false; }
-        Busy = true;
-        Message = null;
-        Notify();
+        Begin(Step.Clarifying);
         try
         {
             await VaultRoutes.ClarifyAsync(calls, need, words, clarifyId);
@@ -741,8 +761,7 @@ public sealed class SecretForm
         }
         finally
         {
-            Busy = false;
-            Notify();
+            End();
         }
     }
 
@@ -848,7 +867,23 @@ public sealed class SecretForm
     {
         Blank(login);
         login = Blank();
-        sameName = null;
+        armed = null;
+    }
+
+    /// <summary>A press starts: the one step that runs, and a read of the vault's key that waits is dropped.</summary>
+    private void Begin(Step next)
+    {
+        System.Diagnostics.Debug.Assert(step == Step.Idle && next != Step.Idle);
+        step = next;
+        readTurn++;
+        Message = null;
+        Notify();
+    }
+
+    private void End()
+    {
+        step = Step.Idle;
+        Notify();
     }
 
     /// <summary>The value's fields of an object that the form lets go, emptied: the window may hold it still.</summary>
@@ -915,40 +950,52 @@ public static class KeySaveLooks
 /// folded card takes its place.</summary>
 public sealed class KeySaveCard
 {
+    /// <summary>The card's one state: no look, a ring, a failed step, a check that draws itself, or a check that went
+    /// quiet. "Quiet" belongs to the check alone, so a quiet ring or a quiet failure cannot be.</summary>
+    private enum State { None, Goes, Failed, Drawing, Settled }
+    private State state;
+
     /// <summary>The form's last look.</summary>
-    public KeySaveLook? Look { get; private set; }
+    public KeySaveLook? Look => state switch
+    {
+        State.Goes => KeySaveLook.Goes,
+        State.Failed => KeySaveLook.Failed,
+        State.Drawing or State.Settled => KeySaveLook.Saved,
+        _ => null,
+    };
     /// <summary>The check of the save drew itself and went quiet: the folded card, which shows the same check, can take its
     /// place.</summary>
-    public bool Settled { get; private set; }
+    public bool Settled => state == State.Settled;
 
     /// <summary>The form's look. A form that went after its save (null) leaves the check where it stands. False: nothing
     /// changed.</summary>
     public bool Take(KeySaveLook? look)
     {
         if (look is null && Look == KeySaveLook.Saved || look == Look) return false;
-        Look = look;
-        Settled = false;
+        state = look switch
+        {
+            KeySaveLook.Goes => State.Goes,
+            KeySaveLook.Failed => State.Failed,
+            KeySaveLook.Saved => State.Drawing,
+            _ => State.None,
+        };
         return true;
     }
 
     /// <summary>The check has drawn itself and gone quiet.</summary>
     public void Settle()
     {
-        if (Look == KeySaveLook.Saved) Settled = true;
+        if (state == State.Drawing) state = State.Settled;
     }
 
     /// <summary>Done after a failed step or a warning, and every other end of the form.</summary>
-    public void End()
-    {
-        Look = null;
-        Settled = false;
-    }
+    public void End() => state = State.None;
 
     /// <summary>The card is its title and the mark at its end, with no words. A card that he opened stays open.</summary>
     public bool Collapsed(bool expanded) => !expanded && Look is KeySaveLook.Goes or KeySaveLook.Saved;
 
     /// <summary>The folded card waits: a save runs, a failed step stands with its Try again, or the check still draws.</summary>
-    public bool Holds => Look is KeySaveLook.Goes or KeySaveLook.Failed || Look == KeySaveLook.Saved && !Settled;
+    public bool Holds => state is State.Goes or State.Failed or State.Drawing;
 
     /// <summary>The card folds: the request has its answer, he did not open it, and no save holds it.</summary>
     public bool Folds(bool answered, bool expanded) => answered && !expanded && !Holds;

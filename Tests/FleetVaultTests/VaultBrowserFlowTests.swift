@@ -1029,6 +1029,19 @@ struct VaultBrowserFlowTests {
                               .look(tab: 5, after: 3), .look(tab: 5, after: 1), .look(tab: 5, after: 1), end], "\(last)")
         }
         #expect(Self.play([("filled", 5, "", 0.0)] + (3...5).map { ("otp", 5, "mfa", Double($0)) }).last == .failed(.signinCode))
+        // A password page after the code: the site took the password (its code page came), so it is no refusal of the
+        // saved password. The bug: the code's submit judged it, and a filled code after a pressed password read as
+        // `signinRefused`.
+        #expect(Self.play(seed: true, [("pressed", 5, "", 0.0)] + (3...5).map { ("otp", 5, "mfa", Double($0)) } +
+                          [("filled", 5, "", 6.0)] + (9...11).map { ("password", 5, "login", Double($0)) }).last
+                == .failed(.signinUnknown))
+        // An end is the end: a later answer changes nothing. `signIn` stops at an end, so this guards the flow's own
+        // rule for any caller that would ask again. The bug: a flow after a refusal (`bad-field`) took a `filled` and
+        // watched, a second typing.
+        var over = VaultBrowser.SignInFlow(seed: false)
+        let refusal = over.next("bad-field", tab: 3, at: 0)
+        #expect(refusal == .failed(.signinBadField) && over.next("filled", tab: 3, at: 1) == refusal)
+        #expect(!over.typed && over.tab == 3)
         // A page with no form yet: the step again each second, in any tab, 10 seconds at most.
         #expect(Self.play((0...9).map { ("no-form", 0, "", Double($0) + 0.5) })
                 == Array(repeating: Move.step(tab: 0, after: 1), count: 9) + [.failed(.signinNoForm)])

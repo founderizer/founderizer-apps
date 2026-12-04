@@ -303,31 +303,6 @@ public enum FileSymbol { Picture, Pdf, Zip, Text }
 /// closed fold (`&lt;Agent&gt;'s question`).</summary>
 public sealed record NeedAskedQuestion(string Agent, string Text);
 
-/// <summary>One Needs-you item (FleetCore's OwnerNeed). `secret` is read leniently, as Swift's NeedSecret reads it: see
-/// <see cref="NeedSecret.From"/>. `replaced_by` (owner API 1.274) is the id of the item that took this one's place (the
-/// manager raised it again with `replaces`, or a new plan of team changes replaced it), whose answer is the hub's own
-/// words; null on every other item and from a hub before that version. No page draws a card for it
-/// (<see cref="Activity.Drawn"/>). `team_state`, `team_reason` and `task` (owner API 1.280, feature `need_marks`) say what
-/// an answered card's mark stands on (<see cref="AnswerMark"/>): where a team card's plan stands after his yes ("making",
-/// "made", "not_made", else null), the hub's words for a plan that it did not make, and the task that his answer lets go
-/// on. They are no words of the card: no check of a pressed card compares them, as none compares `recommended`. `give`
-/// (the lane "Give on a card") is the grant that the item's first option makes, read only for whether it is there
-/// (<see cref="Gives"/>).
-/// `pictures` (owner API 1.285, feature `need_pictures`): one picture for each option,
-/// in the order of `options`, as a file of a message is; null for an item with none and from a hub before that version.
-/// All or none: the hub gives null when the bytes of one picture are gone. A card draws them only as
-/// <see cref="NeedPictures.Drawn"/> says, and the answer does not change: a press of an option's words sends its
-/// index.
-/// `clarify` and `talk` (owner API 1.272, feature `need_clarify`): the card takes his message under it now
-/// (<see cref="Clarifies"/>), and his talk with the manager there, oldest first (<see cref="NeedMessage"/>); a hub with
-/// `need_talk` alone sends `talk` empty, and one before it none.
-/// `steps` and `steps_chosen` (owner API 1.404, feature `need_steps`): the two or three questions of a card with steps,
-/// and the indexes that he pressed, one for each question pressed; null on every other card and from a hub before that
-/// version. They are read leniently, as `secret` is: a value that does not read gives the card of before
-/// (<see cref="CardQuestions.Of"/>), never a failed read of the whole state.
-/// `recommended` (owner API 1.269, feature `need_recommended`): the answer that the agent that raised the item
-/// recommends, one of `options` word for word or, on an item with no options, a line of its own words; null on an item
-/// with none (<see cref="NeedRecommended"/>). No check of a pressed card compares it.</summary>
 /// <summary>One diff row inside a read-only `change` proposal (owner API 1.429, feature `need_proposal`).</summary>
 public sealed record NeedProposalChange(string Name, string Old, string New);
 
@@ -364,6 +339,31 @@ public sealed record NeedProposal(
     [JsonIgnore] public bool HubExecSend => IsDraft && HubExec == true;
 }
 
+/// <summary>One Needs-you item (FleetCore's OwnerNeed). `secret` is read leniently, as Swift's NeedSecret reads it: see
+/// <see cref="NeedSecret.From"/>. `replaced_by` (owner API 1.274) is the id of the item that took this one's place (the
+/// manager raised it again with `replaces`, or a new plan of team changes replaced it), whose answer is the hub's own
+/// words; null on every other item and from a hub before that version. No page draws a card for it
+/// (<see cref="Activity.Drawn"/>). `team_state`, `team_reason` and `task` (owner API 1.280, feature `need_marks`) say what
+/// an answered card's mark stands on (<see cref="AnswerMark"/>): where a team card's plan stands after his yes ("making",
+/// "made", "not_made", else null), the hub's words for a plan that it did not make, and the task that his answer lets go
+/// on. They are no words of the card: no check of a pressed card compares them, as none compares `recommended`. `give`
+/// (the lane "Give on a card") is the grant that the item's first option makes, read only for whether it is there
+/// (<see cref="Gives"/>).
+/// `pictures` (owner API 1.285, feature `need_pictures`): one picture for each option,
+/// in the order of `options`, as a file of a message is; null for an item with none and from a hub before that version.
+/// All or none: the hub gives null when the bytes of one picture are gone. A card draws them only as
+/// <see cref="NeedPictures.Drawn"/> says, and the answer does not change: a press of an option's words sends its
+/// index.
+/// `clarify` and `talk` (owner API 1.272, feature `need_clarify`): the card takes his message under it now
+/// (<see cref="Clarifies"/>), and his talk with the manager there, oldest first (<see cref="NeedMessage"/>); a hub with
+/// `need_talk` alone sends `talk` empty, and one before it none.
+/// `steps` and `steps_chosen` (owner API 1.404, feature `need_steps`): the two or three questions of a card with steps,
+/// and the indexes that he pressed, one for each question pressed; null on every other card and from a hub before that
+/// version. They are read leniently, as `secret` is: a value that does not read gives the card of before
+/// (<see cref="CardQuestions.Of"/>), never a failed read of the whole state.
+/// `recommended` (owner API 1.269, feature `need_recommended`): the answer that the agent that raised the item
+/// recommends, one of `options` word for word or, on an item with no options, a line of its own words; null on an item
+/// with none (<see cref="NeedRecommended"/>). No check of a pressed card compares it.</summary>
 public sealed record OwnerNeed(
     long Id,
     string Title,

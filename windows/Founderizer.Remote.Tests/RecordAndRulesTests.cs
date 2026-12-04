@@ -220,4 +220,27 @@ public sealed class RecordAndRulesTests
         }
         Assert.IsTrue(password.All(c => c == '\0') && file.All(b => b == 0), "A call after the end kept its secrets.");
     }
+
+    /// <summary>
+    /// A login that a cancel left waiting on the server counts as running until it has ended and cleared the call's
+    /// password: DisposeAsync waits for it. Bug: DisposeAsync returned at once, while that login still held the password's
+    /// bytes, so a window that closed left them in the PC's memory behind it.
+    /// </summary>
+    [TestMethod]
+    public async Task Dispose_waits_for_a_login_that_a_cancel_left_behind()
+    {
+        using var greets = new Greets();
+        var app = new App();
+        using var cancel = new CancellationTokenSource();
+        var call = app.Run(new RemoteTarget("127.0.0.1", greets.Port, "nobody"), "true",
+                           login: new RemoteLogin.PasswordOnce("Tést-password".ToCharArray()), connect: TimeSpan.FromSeconds(3),
+                           cancel: cancel.Token, seconds: 30);
+        Assert.IsTrue(greets.InKeyExchange.Wait(TimeSpan.FromSeconds(30)), "the login reached the key exchange");
+        await cancel.CancelAsync();
+        Assert.AreEqual(RemoteFailure.Canceled, (await call).Result.Failure);
+        var disposing = app.Remote.DisposeAsync().AsTask();
+        Assert.IsFalse(disposing.IsCompleted, "the login that waits on the server still holds the password");
+        await disposing.WaitAsync(TimeSpan.FromSeconds(30));
+        await app.DisposeAsync();
+    }
 }

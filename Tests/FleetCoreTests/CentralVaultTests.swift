@@ -471,7 +471,7 @@ struct CentralVaultTests {
                               "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=100.80.1.2",
                               "-o", "ConnectTimeout=20",
                               "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=0", "-p", "2222",
-                              "-o", "IdentitiesOnly=yes", "-i", "/Users/owner/.ssh/id_ed25519", "sam@100.80.1.2", remote])
+                              "-o", "IdentitiesOnly=yes", "-i", "/Users/owner/.ssh/id_ed25519", "--", "sam@100.80.1.2", remote])
         // the port that the owner gave for this host: its own `[host]:2222` line, as before
         var given = target
         given.portGivenFor = "100.80.1.2"
@@ -492,7 +492,7 @@ struct CentralVaultTests {
         #expect(Array(confined.prefix(8)) == ["-F", "/dev/null", "-a", "-x", "-o", "IdentitiesOnly=yes", "-i", app])
         #expect(confined.contains("StrictHostKeyChecking=yes") && !confined.contains(where: { $0.contains("accept-new") }))
         #expect(confined.filter { $0 == "-a" || $0 == "ClearAllForwardings=yes" }.count == 2)
-        #expect(confined.suffix(4) == ["-p", "2222", "sam@100.80.1.2", remote])
+        #expect(confined.suffix(5) == ["-p", "2222", "--", "sam@100.80.1.2", remote])
     }
 
     /// **The central vault's install and update run only where this Mac's own Tailscale names the connection's host and

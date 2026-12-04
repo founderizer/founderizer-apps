@@ -63,8 +63,10 @@ struct TaskPanel: View {
         .environment(\.cardFill, FleetStyle.chrome)
         .background(FleetStyle.rail)
         .task(id: "\(store.hub)/\(state?.db ?? "")/\(store.isFresh)") { await readMachines() }
-        .task(id: "\(store.hub)/\(state?.db ?? "")/\(task.owner)/\(store.isFresh)") {
-            _ = try? await AgentTaskCostsReader.readOnce(store: store, agent: task.owner)
+        .task(id: "\(store.hub)/\(state?.db ?? "")/\(store.isFresh)") {
+            if (store.reading(AgentTaskCostsReader.fleetName) as TaskTokenSeries?) == nil {
+                _ = try? await AgentTaskCostsReader.readFleetOnce(store: store)
+            }
         }
     }
 
@@ -196,19 +198,22 @@ struct TaskPanel: View {
     }
 
     /// Who asked for the task: him, also for what he asked an agent for in its chat, where the hub makes the agent's line
-    /// its requester (`FleetTask.ownersWords`; the requester still checks the result, as the thread's result line says);
-    /// else an agent with its glyph, or an agent that the hub no longer lists by its words alone.
+    /// its requester (`FleetTask.chatRequest`; the requester still checks the result, as the thread's result line says),
+    /// and for words that he forwarded there; the hand that sent a message of his chat for him (an AI session, a program,
+    /// a connected app), with no mark; else an agent with its glyph, or an agent that the hub no longer lists by its
+    /// words alone.
     private var askedRow: some View {
-        let his = task.requester == "owner" || task.ownersWords != nil
+        let request = task.chatRequest
+        let his = task.requester == "owner" || request?.byOwner == true
         return HStack(spacing: 0) {
             RowMark {
                 if his {
                     Image(systemName: "person.crop.circle").font(IconMetrics.symbol(Self.mark)).foregroundStyle(FleetStyle.muted)
-                } else if listed(task.requester) {
+                } else if request == nil, listed(task.requester) {
                     AgentGlyph(name: task.requester, size: GlyphSize.inline)
                 }
             }.accessibilityHidden(true)
-            Text(his ? String(l10n: "Asked by you") : String(l10n: "Asked by \(task.requester.agentLabel)"))
+            Text(his ? String(l10n: "Asked by you") : request?.askedBy ?? String(l10n: "Asked by \(task.requester.agentLabel)"))
                 .font(FormMetrics.text).foregroundStyle(FleetStyle.text).lineLimit(1)
             Spacer(minLength: 8)
         }
@@ -246,7 +251,8 @@ struct TaskPanel: View {
     /// The task's list price, tokens, calls, and duration (SMB audit S6, owner approval of 2 December 2026), shown once
     /// the agent's `TaskTokenSeries` reading holds tokens for this task. Hover shows the 4-way token breakdown + models.
     @ViewBuilder private var costRow: some View {
-        if let series: TaskTokenSeries = store.reading(AgentTaskCostsReader.name(for: task.owner)) {
+        if let series: TaskTokenSeries = store.reading(AgentTaskCostsReader.fleetName)
+            ?? store.reading(AgentTaskCostsReader.name(for: task.owner)) {
             let totals = TaskCostBreakdown.taskLifetime(task.id, in: series)
             if !totals.isEmpty {
                 let now = state?.time ?? Date().timeIntervalSince1970

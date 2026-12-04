@@ -429,6 +429,32 @@ public sealed class AnswerHoldTests
         await Until(() => store.State is { Pending: null, Sending: false }, "no write waits");
     }
 
+    /// <summary>Bugs that this catches: his typed answer that waited its 5 seconds and did not go (here a file of its box
+    /// that did not go up) stays on its way with no end, because its write tries again every 250 ms (WritableAsync); or
+    /// it leaves the card open with the empty box of his Send while the draft keeps his words, so he types them again or
+    /// a later Send sends words that the box does not show. So: an answer that did not go ends its wait and gives its
+    /// words back to the card's box (AnswerBoxModel.Given), as an Undo does, and they are the draft's.</summary>
+    [TestMethod]
+    public async Task AHeldAnswerThatDidNotGoGivesItsWordsBackToTheBox()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await using var store = await Store(clock);
+        hub.RefuseUpload = (503, """{"error": "the hub is busy"}""");
+        Assert.IsNotNull(await store.AddFileAsync("need:2", "plan.md", "# Plan"u8.ToArray()), "the file did not go up");
+        var row = new AnswerBoxLoad();
+        var before = Card(store, 2);
+        row.Show(2, before.Options, before.Answer);
+        store.SetAnswerDraft(2, "Send it on Monday with the plan");
+        store.Hold(2, CardAnswer.Typed, Page.Needs);
+        store.SetAnswerDraft(2, "");
+        clock.Advance(TimeSpan.FromSeconds(5.1));
+        await Until(() => store.State.HeldAnswers.IsEmpty, "the wait ended, and the answer did not go");
+        Assert.AreEqual(0, Answers(2).Length, "nothing went");
+        var after = Card(store, 2);
+        Assert.AreEqual("Send it on Monday with the plan", row.Show(2, after.Options, after.Answer).Load, "the box gets his words back");
+        Assert.AreEqual("Send it on Monday with the plan", store.State.AnswerDrafts.GetValueOrDefault(2), "and they are the draft's");
+    }
+
     /// <summary>Bug that this catches: an answer that waits is lost when the app ends (the window closes, or an update's
     /// restart) before its 5 seconds end. So the app's end sends it at once: the hub has it, or the outbox keeps it for
     /// the next start.</summary>

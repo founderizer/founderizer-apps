@@ -27,9 +27,18 @@ and the kind of PC, signs every `.exe` and `.dll`, and writes:
 
 It signs with the build VM's test certificate (`vm/setup/build-window.ps1` makes it) or with `-Thumbprint`. Azure
 Artifact Signing (plan decision D2) takes that step's place, with a timestamp, once the owner's identity check is done.
-`-Proofs` makes the proofs' build; `-Reuse` packs the last publish again with a new version and build number (a tester
-build takes it only with `-Proofs`). Every build has the first run's welcome page: one variable of the script gives
+`-Proofs` makes the proofs' build; `-Reuse` packs the last publish again with a new version and build number, only
+with `-Proofs`, for every kind of build (a release would pack an older stage under a new number). The setup of a
+`-Reuse` build carries the new version in its version resource, and the files in its zip keep the version of the
+publish that made them. Every build has the first run's welcome page: one variable of the script gives
 `FounderizerWelcome` its value, and the build stops when the built `Founderizer.App.dll` says another one.
+
+Each of our `.exe` and `.dll` files and each setup carries the version in its version resource, which Windows shows
+in the file's Properties, a crash report and Task Manager: the product version `<version>+<build>` (`0.2.0-beta+70000`),
+and the file version from the numbers at the start of the version, four numbers of 0 to 65535 (`0.2.0.0`; the build
+number is not one of them, because it can be above 65535). A version with no such start, or with a number above 65535
+or of six digits or more, gives `0.0.0.0`. The build stops when one of the files that it published, or a setup, says
+another version.
 
 ## The two kinds: signed and tester
 

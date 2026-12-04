@@ -131,9 +131,10 @@ public static partial class PcNetwork
         return names.Distinct().Count() == 1 ? names[0] : null;
     }
 
-    /// <summary>The private address of the device <paramref name="name"/> in this PC's network, when it is online.</summary>
-    public static string? Online(string name, string? json) =>
-        json is null ? null : Devices(json).FirstOrDefault(d => d.Name == name && d.Online)?.Address;
+    /// <summary>The private address of the device <paramref name="name"/> in this PC's network, when it is online and is at
+    /// none of the addresses <paramref name="except"/> (the devices that were there before a new server was made).</summary>
+    public static string? Online(string name, string? json, IReadOnlySet<string>? except = null) =>
+        json is null ? null : Devices(json).FirstOrDefault(d => d.Name == name && d.Online && except?.Contains(d.Address) != true)?.Address;
 
     // Tailscale's installer
 

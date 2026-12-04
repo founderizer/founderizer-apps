@@ -581,10 +581,12 @@ public sealed class OwnerComputerTests
 
     /// <summary>**Start again's last step makes this PC a PC that was never given a hub** (step 2, piece L4; the Mac's
     /// <c>forgetFleet</c>): the store holds no hub, a new start reads none from its folder, the first page is the welcome
-    /// page, and the key of the owner's computer for that hub goes from the box only when the run deleted the hub's own
-    /// server. A store at another hub forgets nothing. The bug: Start again that leaves the dead hub in the app, so that
-    /// the next first run never shows and the PC keeps reading a hub that is gone; or a key that goes for a hub that
-    /// still runs.</summary>
+    /// page, the notifications' ledger of that fleet goes, and the key of the owner's computer for that hub goes from the
+    /// box only when the run deleted the hub's own server; a hub that stays alive is passed over by the search instead,
+    /// also after a new start (the Mac's <c>StartAgain.LeftHubs</c>). A store at another hub forgets nothing. The bug:
+    /// Start again that leaves the dead hub in the app, so that the next first run never shows and the PC keeps reading a
+    /// hub that is gone; a key that goes for a hub that still runs; the old fleet's ledger that stays; or a hub left
+    /// alive that the search takes again.</summary>
     [TestMethod]
     public async Task Forgetting_an_owned_hub_leaves_a_PC_that_was_never_given_one()
     {
@@ -601,15 +603,21 @@ public sealed class OwnerComputerTests
             {
                 await store.ConnectOwnerAsync(owned.Address);
                 Assert.IsNotNull(store.State.Fleet);
+                Assert.IsTrue(File.Exists(Path.Combine(folder, "notifications.json")), "a reading keeps the notifications' ledger");
                 store.ForgetOwnedHub(new Uri("http://127.0.0.2:8765/"), deleted);
                 Assert.AreEqual(owned.Address, store.State.Hub, "a store at another hub forgets nothing");
                 store.ForgetOwnedHub(owned.Address, deleted);
                 var s = store.State;
                 Assert.AreEqual((null as Uri, null as MobileSnapshot, HubRole.Device), (s.Hub, s.Fleet, s.Role));
                 Assert.IsTrue(s.HasNoHub && s.HasWelcome);
+                Assert.IsFalse(File.Exists(Path.Combine(folder, "notifications.json")), "the ledger of that fleet goes");
+                Assert.AreEqual(!deleted, store.PassesOver(owned.Address), deleted ? "a deleted hub is not passed over" : "a hub left alive is passed over");
             }
             await using (var again = new OwnerStore(settings))
+            {
                 Assert.IsTrue(again.State.HasNoHub, "a new start reads no hub from the folder");
+                Assert.AreEqual(!deleted, again.PassesOver(owned.Address), "also after a new start");
+            }
             Assert.AreEqual(!deleted, OwnerPcKey.Read(box, owned.Address) is not null,
                             deleted ? "the key of a deleted hub goes" : "the key of a hub that stays alive stays");
         }

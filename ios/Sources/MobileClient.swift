@@ -1,5 +1,6 @@
 import FleetCore
 import Foundation
+import Security
 
 /// What the hub answered, in the owner's words. The phone has its own refusals, because an owner device has two locks
 /// and each failure asks for a different step (UI-API.md, "The key of a device").
@@ -104,10 +105,35 @@ enum MobileError: LocalizedError, Sendable, Equatable {
     /// gives them and `refusedCode` knows a refused code by them, so the two agree in every language.
     static let codeDidNotWork = String(l10n: "This code did not work. Make a new one on your Mac.")
     static let tooManyCodes = String(l10n: "Too many wrong codes. Wait an hour, or make a new code.")
+    static let claimCodeDidNotWork = String(l10n: "This code did not work. Check the code and try again.")
+    static let claimCodeUsed = String(l10n: "This claim code was already used.")
+    static let tooManyClaimCodes = String(l10n: "Too many wrong codes. Start a new claim on the hub.")
+
+    /// What a refusal of an initial owner claim (`POST /claim`) means in concise words consistent with `enrollWords`.
+    static func claimWords(_ error: MobileError) -> String {
+        switch error {
+        case .refusal(let refusal, _) where refusal.status == 429:
+            return tooManyClaimCodes
+        case .refusal(let refusal, _) where refusal.status == 410:
+            return claimCodeUsed
+        case .refusal(let refusal, _) where refusal.status == 403:
+            return claimCodeDidNotWork
+        case .refusal(let refusal, _) where refusal.status == 400:
+            return String(l10n: "The hub did not take the code.")
+        case .noAnswer:
+            return String(l10n: "Your hub did not answer. Check that Tailscale is on on this phone.")
+        default:
+            return error.localizedDescription
+        }
+    }
 
     /// The words of a code that the hub refused, which cannot go again.
     static func refusedCode(_ words: String?) -> Bool {
-        words == codeDidNotWork || words?.hasPrefix(tooManyCodes) == true
+        words == codeDidNotWork
+            || words?.hasPrefix(tooManyCodes) == true
+            || words == claimCodeDidNotWork
+            || words == claimCodeUsed
+            || words == tooManyClaimCodes
     }
 
     /// What a refusal of this device means and what the owner does next. Each `auth` value is a different thing: not
@@ -474,6 +500,77 @@ final class MobileClient: Sendable {
         let enrollment = try JSONDecoder().decode(MobileEnrollment.self, from: data)
         guard !enrollment.key.isEmpty, !enrollment.device.isEmpty else { throw MobileError.invalidResponse }
         return enrollment
+    }
+
+    // MARK: Initial owner claim (`hubsetup.py` `ClaimServer`)
+
+    /// The twelve characters of an owner claim code (`hubsetup.py` `CODE_LENGTH`, `hub.LINK_ALPHABET`).
+    /// Strips whitespace and hyphens, uppercases, and verifies 12 characters of `codeAlphabet`.
+    static func normalizedClaimCode(_ typed: String) -> String? {
+        let code = typed.uppercased().filter { !$0.isWhitespace && $0 != "-" }
+        guard code.count == 12, code.allSatisfy({ codeAlphabet.contains($0) }) else { return nil }
+        return code
+    }
+
+    /// Generates a 32-byte cryptographically random secret as 64 lowercase hex characters.
+    static func makeClaimKey() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { throw DeviceKeyError.unreadable }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Builds the `POST /claim` request carrying the SHA-256 digest of the generated owner key (never the raw key).
+    static func claimRequest(hub: URL, code: String, keyDigest: String) -> URLRequest {
+        var request = URLRequest(url: hub.appendingPathComponent("claim"))
+        request.httpMethod = "POST"
+        request.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/plain", forHTTPHeaderField: "Accept")
+        request.setValue(keyDigest, forHTTPHeaderField: OwnerMacKey.claimHeader)
+        request.httpBody = Data(code.utf8)
+        return request
+    }
+
+    /// Checks whether `hub` is running `hubsetup.py`'s `ClaimServer` waiting for an initial owner claim (`GET /claim` 200).
+    /// Respects `hostsTests` / loopback safety via `data(for:)`.
+    func isUnclaimed(at hub: URL) async -> Bool {
+        var request = URLRequest(url: hub.appendingPathComponent("claim"))
+        request.httpMethod = "GET"
+        request.setValue("text/plain", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await self.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let text = String(data: data, encoding: .utf8)
+        else { return false }
+        return text.contains("FLEET_CLAIM") && text.contains("/claim")
+    }
+
+    /// `POST /claim` against an unclaimed hub (`hubsetup.py`).
+    /// Generates a fresh 32-byte random key (unless `key` is supplied), sends only its lowercase hex SHA-256 in
+    /// `X-Fleet-Owner-Key-Sha256`, and returns the raw key **only** when the server replies `200` with
+    /// `X-Fleet-Owner-Key: kept` (case-insensitive header lookup); returns `nil` on `200` without that confirmation.
+    func claim(at hub: URL, code: String, key providedKey: String? = nil) async throws -> String? {
+        guard let normalized = Self.normalizedClaimCode(code) else { throw MobileError.invalidResponse }
+        let rawKey = try providedKey ?? Self.makeClaimKey()
+        guard !rawKey.isEmpty else { throw MobileError.invalidResponse }
+        let digest = OwnerMacKey.digest(rawKey)
+        let request = Self.claimRequest(hub: hub, code: normalized, keyDigest: digest)
+        let data: Data, response: URLResponse
+        do { (data, response) = try await self.data(for: request) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw error is URLError ? MobileError.noAnswer : error }
+        guard let http = response as? HTTPURLResponse else { throw MobileError.invalidResponse }
+        guard http.statusCode == 200 else {
+            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw MobileError.refusal(
+                HubRefusal(status: http.statusCode,
+                           hubWords: text.isEmpty ? HubError.unexplained : String(text.prefix(500))),
+                auth: nil)
+        }
+        let kept = http.value(forHTTPHeaderField: OwnerMacKey.claimKept)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == "kept"
+        return kept ? rawKey : nil
     }
 
     // MARK: The writes

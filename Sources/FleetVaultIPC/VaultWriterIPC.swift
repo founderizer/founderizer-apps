@@ -20,6 +20,42 @@ public struct VaultWriteRecord: Codable, Equatable, Sendable {
     /// A create call was sent, or can have been sent, and no answer proves its outcome.
     public var isOpen: Bool { state == .creating || state == .unknown }
 
+    /// **The record's state with its reference, as one closed value**: a reference belongs only to an item that was
+    /// made (and stays with one that the owner discarded after it was made). The journal keeps `state` and `login` as
+    /// two fields, so a record whose state needs a reference that it does not have reads as nil here: no step uses it
+    /// as a made login.
+    public enum Outcome: Equatable, Sendable {
+        case creating, unknown, failed
+        case created(login: String)
+        case registered(login: String)
+        case discarded(login: String?)
+    }
+
+    public var outcome: Outcome? {
+        switch (state, login) {
+        case (.creating, nil): return .creating
+        case (.unknown, nil): return .unknown
+        case (.failed, nil): return .failed
+        case (.created, let login?): return .created(login: login)
+        case (.registered, let login?): return .registered(login: login)
+        case (.discarded, let login): return .discarded(login: login)
+        default: return nil
+        }
+    }
+
+    /// The one change of a record's state: its reference comes with it, and so does the time of the change.
+    public mutating func settle(_ outcome: Outcome, at time: Double) {
+        switch outcome {
+        case .creating: state = .creating; login = nil
+        case .unknown: state = .unknown; login = nil
+        case .failed: state = .failed; login = nil
+        case .created(let made): state = .created; login = made
+        case .registered(let made): state = .registered; login = made
+        case .discarded(let made): state = .discarded; login = made
+        }
+        updated_at = time
+    }
+
     public init(request_id: String, title: String, hub: String, db: String, state: State, login: String?, started_at: Double,
                 updated_at: Double, binding: String? = nil, mark: String? = nil) {
         self.request_id = request_id; self.title = title; self.hub = hub; self.db = db

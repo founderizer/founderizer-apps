@@ -3,55 +3,106 @@ import Darwin
 import FleetVaultCore
 import SwiftUI
 
+/// **The worker's vault, as its window shows it**: one closed state. The window reads `message`, `ready`, `saving`,
+/// `publicKey` and `configured`, which all come from `state`, so no two of them can disagree.
 @MainActor @Observable final class VaultSettings {
-    var message = "Starting vault…"
-    var ready = false
-    var saving = false
-    var publicKey = ""
-    var configured = false
-    private var config: VaultConfiguration?
-    private var socket: VaultSocket?
+    /// What this Mac's own store is, as the window last read it. `opening` holds the reading before the press, whose
+    /// words stay while the store is made.
+    indirect enum Store {
+        case notOpen
+        case open
+        case failed(String)
+        case opening(Store)
+    }
+
+    /// The vault serves: its configuration, its socket, which takes requests, the public handover key, and the store.
+    struct Serving {
+        let config: VaultConfiguration
+        let socket: VaultSocket
+        var publicKey: String
+        var store: Store
+    }
+
+    enum State {
+        /// The vault does not serve: the configuration, the signature or the socket failed, in these words. Nothing
+        /// in the window offers a setup then: the button made no socket, and its "Vault ready" hid the failure.
+        case stopped(String)
+        case serving(Serving)
+    }
+
+    private(set) var state: State
+
+    var message: String {
+        switch state {
+        case .stopped(let message): return message
+        case .serving(let serving): return Self.message(serving.store, agent: serving.config.agent)
+        }
+    }
+    var ready: Bool { if case .serving(let serving) = state, case .open = serving.store { true } else { false } }
+    var saving: Bool { if case .serving(let serving) = state, case .opening = serving.store { true } else { false } }
+    var publicKey: String { if case .serving(let serving) = state { serving.publicKey } else { "" } }
+    var configured: Bool { if case .serving = state { true } else { false } }
 
     init() {
         protectProcess()
         do {
             try VaultBroker.verifySignature()
             let configuration = try VaultBroker.loadConfiguration()
-            config = configuration
-            configured = true
             VaultKeyMove.atStart(agent: configuration.agent)      // package 7: the keys of this build's generation
             let broker = VaultBroker(configuration: configuration)
             let socket = VaultSocket(configuration: configuration, broker: broker)
-            try socket.start(); self.socket = socket
+            try socket.start()
             // The old items of the store that this vault opened before: no code uses them, so they go. A delete that
             // fails is tried again at the next start.
             _ = VaultOldItems.removeWorkerItems(agent: configuration.agent)
-            refresh()
-        } catch { message = (error as? VaultFailure)?.rawValue ?? "Founderizer Vault could not start." }
+            let read = Self.read(configuration)
+            state = .serving(Serving(config: configuration, socket: socket, publicKey: read.publicKey, store: read.store))
+        } catch {
+            state = .stopped((error as? VaultFailure)?.rawValue ?? "Founderizer Vault could not start.")
+        }
     }
 
-    private func refresh() {
-        guard let config else { return }
+    /// The handover key and the store as they are now. The first request of the broker makes the keys and an empty
+    /// store, so this window only reads them.
+    private static func read(_ config: VaultConfiguration) -> (publicKey: String, store: Store) {
         let keychain = VaultKeychain(agent: config.agent)
         let identity = VaultIdentity(keychain: keychain, programs: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers"))
-        publicKey = (try? identity.recipient()) ?? ""
-        // The first request of the broker makes the keys and an empty store, so this window only reads them.
-        ready = VaultStoreSetup.isOpen(agent: config.agent) && !publicKey.isEmpty
-        message = ready ? "Vault ready for \(config.agent). It opens this fleet’s own store."
-                        : "This Mac’s own store is not open yet. Fleet Vault makes it at the vault’s first request."
+        let publicKey = (try? identity.recipient()) ?? ""
+        return (publicKey, VaultStoreSetup.isOpen(agent: config.agent) && !publicKey.isEmpty ? .open : .notOpen)
+    }
+
+    private static func message(_ store: Store, agent: String) -> String {
+        switch store {
+        case .open: return "Vault ready for \(agent). It opens this fleet’s own store."
+        case .notOpen: return "This Mac’s own store is not open yet. Fleet Vault makes it at the vault’s first request."
+        case .failed(let message): return message
+        case .opening(let before): return message(before, agent: agent)
+        }
     }
 
     /// Makes the handover key and an empty store, and keeps both if they are there. The broker does the same at its
-    /// first request, so this is only for an owner who opens the window first.
+    /// first request, so this is only for an owner who opens the window first. Only a vault that serves, and whose
+    /// store is not open or being made, does it.
     func openStore() async {
-        guard let config, !saving else { return }
-        saving = true
-        defer { saving = false }
+        guard case .serving(var serving) = state else { return }
+        switch serving.store {
+        case .open, .opening: return
+        case .notOpen, .failed: break
+        }
+        serving.store = .opening(serving.store)
+        state = .serving(serving)
+        let agent = serving.config.agent
+        let store: Store
         do {
-            let agent = config.agent
             try await Task.detached { try VaultStoreSetup.open(agent: agent) }.value
-            refresh()
-        } catch { message = (error as? VaultFailure)?.rawValue ?? "This Mac’s own store was not made." }
+            let read = Self.read(serving.config)
+            serving.publicKey = read.publicKey
+            store = read.store
+        } catch {
+            store = .failed((error as? VaultFailure)?.rawValue ?? "This Mac’s own store was not made.")
+        }
+        serving.store = store
+        state = .serving(serving)
     }
 }
 

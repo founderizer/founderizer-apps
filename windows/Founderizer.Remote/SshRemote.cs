@@ -53,9 +53,8 @@ public sealed class SshRemote : IRemote
     private readonly Func<byte[]?> appKey;
     private readonly CancellationTokenSource closing = new();
     private readonly object gate = new();
-    private int running;
-    private bool disposed;
-    private TaskCompletionSource? idle;
+    private int running;                      // calls, plus logins that a call left behind (each clears its secrets)
+    private TaskCompletionSource? idle;       // null while open; set by the first DisposeAsync, done when running is 0
 
     /// <summary>
     /// <c>appKey</c> gives a fresh copy of the app key's private half from the secret box, or null while there is none;
@@ -75,7 +74,7 @@ public sealed class SshRemote : IRemote
             RemoteRules.Check(call);
             lock (gate)
             {
-                ObjectDisposedException.ThrowIf(disposed, this);
+                ObjectDisposedException.ThrowIf(idle is not null, this);
                 running++;
             }
         }
@@ -96,30 +95,51 @@ public sealed class SshRemote : IRemote
         }
         finally
         {
-            lock (gate)
-            {
-                running--;
-                if (running == 0) idle?.TrySetResult();
-            }
+            Leave();
         }
     }
 
-    /// <summary>Cancels each call that runs and waits for it to end.</summary>
+    /// <summary>A login that a call left behind counts as running until it has ended and cleared its secrets.</summary>
+    private void Hold()
+    {
+        lock (gate) running++;
+    }
+
+    private void Leave()
+    {
+        lock (gate)
+        {
+            running--;
+            if (running == 0) idle?.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// Cancels each call that runs and waits for it to end, and for each login that a call left behind to clear its
+    /// secrets. Only the first call cancels and disposes; a later one waits for the same end.
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         Task wait;
+        bool first;
         lock (gate)
         {
-            if (idle is null)
+            first = idle is null;
+            if (first)
             {
-                disposed = true;
                 idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (running == 0) idle.TrySetResult();
             }
-            wait = idle.Task;
+            wait = idle!.Task;
+        }
+        if (!first)
+        {
+            await wait.ConfigureAwait(false);
+            return;
         }
         await closing.CancelAsync().ConfigureAwait(false);
         await wait.ConfigureAwait(false);
+        closing.Dispose();   // nothing runs and nothing can start: no token of it is read again
     }
 
     /// <summary>One call: its connection, its program, and what it printed.</summary>
@@ -189,10 +209,16 @@ public sealed class SshRemote : IRemote
             {
                 if (connecting is { IsCompleted: false })
                 {
-                    // A login still waits on the server: its secrets are cleared once it has ended, not under it.
+                    // A login still waits on the server: its secrets are cleared once it has ended, not under it, and the
+                    // SshRemote's DisposeAsync waits for that clearing (Hold before this call's own Leave).
                     var left = client!;
-                    _ = connecting.ContinueWith(t => { _ = t.Exception; Quietly(left.Dispose); Release(); }, CancellationToken.None,
-                                                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    owner.Hold();
+                    _ = connecting.ContinueWith(t =>
+                    {
+                        _ = t.Exception;
+                        try { Quietly(left.Dispose); Release(); }
+                        finally { owner.Leave(); }
+                    }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 }
                 else
                 {
@@ -592,32 +618,59 @@ public sealed class SshRemote : IRemote
         }
     }
 
-    /// <summary>A password that the call sends once at most, by whichever method the server asks for first.</summary>
+    /// <summary>
+    /// A password that the call sends once at most, by whichever method the server asks for first. SSH.NET's threads
+    /// take it while the call's end may clear it, so each step holds the lock: once cleared, nothing gives it again.
+    /// </summary>
     private sealed class Once(byte[] bytes)
     {
-        private int taken;
+        private readonly object gate = new();
+        private bool taken;
+        private bool cleared;
         private string? text;
 
         public byte[] Bytes => bytes;
 
         /// <summary>Whether the password went already.</summary>
-        public bool Taken => Volatile.Read(ref taken) != 0;
+        public bool Taken
+        {
+            get { lock (gate) return taken; }
+        }
 
-        /// <summary>True for the first asker only.</summary>
-        public bool Take() => Interlocked.Exchange(ref taken, 1) == 0;
+        /// <summary>True for the first asker only, and never after <see cref="Clear"/>.</summary>
+        public bool Take()
+        {
+            lock (gate)
+            {
+                if (taken || cleared) return false;
+                taken = true;
+                return true;
+            }
+        }
 
         /// <summary>
         /// The password as text, for a keyboard-interactive answer (SSH.NET takes a string there): a string of its own,
-        /// never one that the runtime shares, because <see cref="Clear"/> overwrites it.
+        /// never one that the runtime shares, because <see cref="Clear"/> overwrites it. Empty once cleared.
         /// </summary>
-        public string Text() =>
-            text = string.Create(Encoding.UTF8.GetCharCount(bytes), bytes, static (chars, b) => Encoding.UTF8.GetChars(b, chars));
+        public string Text()
+        {
+            lock (gate)
+            {
+                if (cleared) return "";
+                return text = string.Create(Encoding.UTF8.GetCharCount(bytes), bytes,
+                                            static (chars, b) => Encoding.UTF8.GetChars(b, chars));
+            }
+        }
 
         /// <summary>Overwrites the bytes and the text, as far as .NET lets a program reach the memory it used.</summary>
         public void Clear()
         {
-            Array.Clear(bytes);
-            Overwrite(text);
+            lock (gate)
+            {
+                cleared = true;
+                Array.Clear(bytes);
+                Overwrite(text);
+            }
         }
     }
 

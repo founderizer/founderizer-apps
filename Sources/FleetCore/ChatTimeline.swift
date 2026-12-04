@@ -19,31 +19,71 @@ public struct ChatTimeline: Sendable {
     private var reports: [ManagerReport] = []
     private var rows: [String: [ChatEntry]] = [:]
     private var database: ClientStateDB?
+    private var kept = Kept()
     public init() {}
     public init(database: ClientStateDB) { self.database = database }
+
+    /// **The pages and counts that this timeline read from the cache** (Slice 1). A timeline of the cache is made for one
+    /// reading (`FleetStore.updateTimeline`), and a chat and its row in the sidebar ask for the same page and count at
+    /// each draw: each is read once. A smaller page is the end of a larger one, and a page shorter than it asked for
+    /// holds the whole chat, so its length is the count.
+    final class Kept: @unchecked Sendable {
+        private let lock = NSLock()
+        /// Each agent's largest page: how many rows it asked for, and its rows, the oldest first (nil: a row that is
+        /// neither a message nor a report).
+        private var pages: [String: (limit: Int, rows: [ChatEntry?])] = [:]
+        private var counts: [String: Int] = [:]
+
+        func page(_ agent: String, limit: Int) -> [ChatEntry?]? {
+            lock.withLock { pages[agent].flatMap { $0.limit >= limit ? Array($0.rows.suffix(limit)) : nil } }
+        }
+        func keep(_ agent: String, limit: Int, rows: [ChatEntry?]) {
+            lock.withLock {
+                if (pages[agent]?.limit ?? -1) < limit { pages[agent] = (limit, rows) }
+                if rows.count < limit { counts[agent] = rows.count }
+            }
+        }
+        func count(_ agent: String) -> Int? { lock.withLock { counts[agent] } }
+        func keep(_ agent: String, count: Int) { lock.withLock { counts[agent] = count } }
+    }
 
     public mutating func update(messages: [OwnerMessage], reports: [ManagerReport]) -> Bool {
         guard database != nil || self.messages != messages || self.reports != reports else { return false }
         database = nil
+        kept = Kept()
         self.messages = messages; self.reports = reports
         let entries = messages.map(ChatEntry.message) + reports.map(ChatEntry.report)
         rows = Dictionary(grouping: entries, by: \.agent).mapValues { $0.sorted { ($0.created, $0.id) < ($1.created, $1.id) } }
         return true
     }
     public func entries(for agent: String, limit: Int = 60) -> [ChatEntry] {
-        if let database, let page = try? database.chatPage(agent: agent, limit: limit) {
-            let decoder = JSONDecoder()
-            return page.reversed().compactMap { bytes in
-                if let message = try? decoder.decode(OwnerMessage.self, from: bytes) { return .message(message) }
-                if let report = try? decoder.decode(ManagerReport.self, from: bytes) { return .report(report) }
-                return nil
+        if let database {
+            let limit = max(0, limit)
+            if let page = kept.page(agent, limit: limit) { return page.compactMap { $0 } }
+            if let page = try? database.chatPageTyped(agent: agent, limit: limit) {
+                let decoder = JSONDecoder()
+                let rows = page.reversed().map { Self.entry($0.kind, $0.data, decoder) }
+                kept.keep(agent, limit: limit, rows: rows)
+                return rows.compactMap { $0 }
             }
         }
         return Array((rows[agent] ?? []).suffix(max(0, limit)))
     }
     public func count(for agent: String) -> Int {
-        if let database { return (try? database.chatCount(agent: agent)) ?? 0 }
+        if let database {
+            if let count = kept.count(agent) { return count }
+            guard let count = try? database.chatCount(agent: agent) else { return 0 }
+            kept.keep(agent, count: count)
+            return count
+        }
         return rows[agent]?.count ?? 0
+    }
+
+    /// One row of a chat as the type that its kind names; the other type only for a row that its own does not decode.
+    private static func entry(_ kind: String, _ data: Data, _ decoder: JSONDecoder) -> ChatEntry? {
+        func message() -> ChatEntry? { (try? decoder.decode(OwnerMessage.self, from: data)).map(ChatEntry.message) }
+        func report() -> ChatEntry? { (try? decoder.decode(ManagerReport.self, from: data)).map(ChatEntry.report) }
+        return kind == "reports" ? report() ?? message() : message() ?? report()
     }
 }
 

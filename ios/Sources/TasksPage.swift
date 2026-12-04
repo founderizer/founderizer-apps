@@ -11,17 +11,26 @@ struct TasksPage: View {
     let store: MobileStore
 
     var body: some View {
+        // **Each list once for the page** (audit #17): the open and the ended tasks, the holds, the outcomes that nobody
+        // knows and the heads by number, each made once and given to the rows. The page sorted and filtered each list up
+        // to three times, each row's mark filtered the outcomes again, and each hold's title looked for its task in both
+        // lists.
+        let open = store.openTasks, ended = store.endedTasks
+        let holds = store.openHolds, outcomes = store.openOutcomes
+        let unknown = Set(outcomes.map(\.task))
+        let heads = Dictionary((open + ended).map { ($0.id, $0) }) { first, _ in first }
+        let now = store.hubNow
         List {
             if store.readsTheHub {
                 Section { LoadingLine(String(l10n: "Reading the hub…")).listRowBackground(Color.clear) }
             }
-            if !store.openHolds.isEmpty || !store.openOutcomes.isEmpty { stopped }
-            if !store.openTasks.isEmpty {
-                Section { rows(store.openTasks) } header: { GroupHeading(String(localized: "Open (a lane)", defaultValue: "Open", bundle: Localized.bundle, locale: Localized.digits)) }
+            if !holds.isEmpty || !outcomes.isEmpty { stopped(holds: holds, outcomes: outcomes, heads: heads) }
+            if !open.isEmpty {
+                Section { rows(open, unknown: unknown, now: now) } header: { GroupHeading(String(localized: "Open (a lane)", defaultValue: "Open", bundle: Localized.bundle, locale: Localized.digits)) }
                 .brandRows()
             }
-            if !store.endedTasks.isEmpty {
-                Section { rows(store.endedTasks) } header: { GroupHeading(String(l10n: "Ended")) }
+            if !ended.isEmpty {
+                Section { rows(ended, unknown: unknown, now: now) } header: { GroupHeading(String(l10n: "Ended")) }
                 .brandRows()
             }
         }
@@ -29,7 +38,7 @@ struct TasksPage: View {
         .brandPage()
         .overlay {
             // One title and no second line (D-2); a hub that does not answer says so once, over the page.
-            if store.openTasks.isEmpty && store.endedTasks.isEmpty && store.openHolds.isEmpty && store.openOutcomes.isEmpty
+            if open.isEmpty && ended.isEmpty && holds.isEmpty && outcomes.isEmpty
                 && store.snapshot != nil && store.showsCurrent {
                 ContentUnavailableView("No tasks yet", systemImage: "checklist")
             }
@@ -39,23 +48,28 @@ struct TasksPage: View {
         .hubBanner(store)
     }
 
-    private func rows(_ tasks: [MobileTaskHead]) -> some View {
+    /// `unknown`: the tasks whose outcome nobody knows, from the page's one reading of the outcomes.
+    private func rows(_ tasks: [MobileTaskHead], unknown: Set<Int>, now: Double) -> some View {
         ForEach(tasks) { task in
-            NavigationLink(value: task.id) { TaskRow(task: task, words: store.stateWord(task), mark: store.mark(task), now: store.hubNow) }
+            NavigationLink(value: task.id) {
+                TaskRow(task: task, words: store.stateWord(task), mark: store.mark(task, unknown: unknown.contains(task.id)),
+                        now: now)
+            }
         }
     }
 
     /// What stops work now: a hold of the hub that is not released, and an action whose outcome nobody knows.
-    private var stopped: some View {
+    /// `heads`: the open and the ended tasks by number, for each hold's title.
+    private func stopped(holds: [TaskHold], outcomes: [TaskOutcome], heads: [Int: MobileTaskHead]) -> some View {
         Section {
-            ForEach(store.openHolds) { hold in
+            ForEach(holds) { hold in
                 MarkColumn {
-                    DetailRow(title: [store.head(hold.task)?.title, hubWords(hold.kind)].compactMap { $0 }.joined(separator: " · "),
+                    DetailRow(title: [heads[hold.task]?.title, hubWords(hold.kind)].compactMap { $0 }.joined(separator: " · "),
                               detail: hold.detail ?? String(l10n: "The hub holds this task."),
                               value: hubWords(hold.state), valueColor: Brand.warning)
                 }
             }
-            ForEach(store.openOutcomes) { outcome in
+            ForEach(outcomes) { outcome in
                 MarkColumn {
                     DetailRow(title: outcome.title,
                               detail: outcome.note ?? String(l10n: "The outcome of this action is not known."),
@@ -171,7 +185,13 @@ extension MobileStore {
     /// **A task's mark, the Mac's, on every screen of the phone** (fix round 3, item 27): its symbol, in the brand's green
     /// for work and a checked result, orange where it needs someone, red for a result that failed, muted otherwise.
     func mark(_ head: MobileTaskHead) -> (symbol: String, color: Color) {
-        let unknown = openOutcomes.contains { $0.task == head.id }, limited = limit(of: head) != nil
+        mark(head, unknown: openOutcomes.contains { $0.task == head.id })
+    }
+
+    /// The same mark, with whether the task's outcome is not known (`unknown`) from a list's one reading of
+    /// `openOutcomes` (audit #17): each row of Tasks read the outcomes again.
+    func mark(_ head: MobileTaskHead, unknown: Bool) -> (symbol: String, color: Color) {
+        let limited = limit(of: head) != nil
         let mark = head.mark(holds: openHolds, limited: limited, outcomeUnknown: unknown)
         // The board's own rule for its colour (`FleetTask.tint`), from the same mark.
         let tint: FleetTask.MarkTint = unknown ? .attention

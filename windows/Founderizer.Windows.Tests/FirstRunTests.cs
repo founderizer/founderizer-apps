@@ -107,6 +107,43 @@ public sealed class FirstRunTests
         }
     }
 
+    /// <summary>**One install at a time, and none after the close** (TailscaleSetup's phase): a second press of Connect
+    /// while the first one's download runs (the page left and came back) waits for that install and says its words,
+    /// and a press after the window closed asks for nothing. The bugs: two downloads and two Windows installers side by
+    /// side, or a download and Windows' installer started by a press that came after the close.</summary>
+    [TestMethod]
+    public async Task OnePressInstallsAtATimeAndNoneAfterTheClose()
+    {
+        var status = Path.Combine(scratch, "status.txt");
+        File.WriteAllText(status, "none");
+        var asked = new List<string>();
+        var list = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stand = new HeldList(asked, list.Task);
+        var setup = new TailscaleSetup(PcTailscale.StandIn(status), () => stand, Path.Combine(scratch, "downloads"));
+        var first = setup.ConnectAsync(CancellationToken.None);
+        var second = setup.ConnectAsync(CancellationToken.None);
+        list.SetResult();
+        var noInstaller = TailscaleSetup.CannotDownload(TailscaleSetup.NoInstaller);
+        Assert.AreEqual(noInstaller, await first);
+        Assert.AreEqual(noInstaller, await second, "the second press says the words of the install that it waited for");
+        Assert.AreEqual(1, asked.Count, "one list was asked for: " + string.Join(", ", asked));
+
+        setup.Dispose();
+        Assert.IsNull(await setup.ConnectAsync(CancellationToken.None));
+        Assert.AreEqual(1, asked.Count, "nothing is asked for after the close");
+    }
+
+    /// <summary>Tailscale's list, given once <paramref name="release"/> ends, with no installer for any kind of PC.</summary>
+    private sealed class HeldList(List<string> asked, Task release) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+        {
+            lock (asked) asked.Add(request.RequestUri!.AbsoluteUri);
+            await release.WaitAsync(cancel);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"MSIs":{},"MSIsVersion":"1.104.7"}"""), RequestMessage = request };
+        }
+    }
+
     /// <summary>**Tailscale's real installer for this kind of PC passes the strict check, and a changed copy does not**: the
     /// list and the MSI from <c>pkgs.tailscale.com</c>, as the press reads them, with the revocation of the whole chain.
     /// The bug: a check so strict that Tailscale's own installer never passes it, and the press never installs.</summary>

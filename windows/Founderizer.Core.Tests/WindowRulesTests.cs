@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -141,6 +142,57 @@ public sealed class WindowRulesTests
         Assert.IsGreaterThan(At(launcher, "if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))"),
                              launcher.LastIndexOf("folder.MarkFailed(next);", StringComparison.Ordinal), "a hand-over is not marked failed");
         Assert.Contains("public static string Store => OneCopy.UserStore;", Source("Fleet/WindowsParts.cs"), "the launcher reads the window's own store");
+    }
+
+    /// <summary>**The chat's box keeps his words until the store took them** (the store's part: FilePlaceTests'
+    /// AStoppedSendKeepsHisWordsAndASentOneTakesThem; the box's rule: BoxDraftTests). The bugs that this catches: the box
+    /// empties at his Send, and its empty text goes to the draft, so a Send that stops before it goes loses his words with
+    /// no line; a page that does not follow the store's draft (<see cref="BoxDraft"/>), so the box keeps the words that
+    /// went; a box whose texts do not all reach the draft; a page that gives its own shown text back as his words; a press
+    /// that a Send before stops with no line until the hub's receipt (the readers' round 2); and a page that left the
+    /// window that still gives.</summary>
+    [TestMethod]
+    public void TheChatsBoxKeepsHisWordsUntilTheStoreTookThem()
+    {
+        var page = Source("Pages/ChatPage.cs");
+        Assert.Contains("composer.Sent += () => _ = SendAsync();", page, "his Send sends, and empties nothing");
+        Assert.Contains("composer.Typed += Give;", page, "each text of the box goes to the draft");
+        Assert.Contains("boxDraft.Give(text, words => source.SetDraft(agent, words));", page, "by the box's rule, from its own version");
+        var send = Method(page, "private async Task SendAsync()");
+        Assert.DoesNotContain("composer.Clear()", send);
+        Assert.DoesNotContain("return;", send, "a press while a Send runs sends too: the store reads the draft in its turn");
+        Assert.Contains("boxDraft.Take(composer.Box.Text, s.Drafts.GetValueOrDefault(agent, \"\"), s.Version)",
+                        Method(page, "private void Sync(StoreState s)"), "the box follows the store's draft by its rule");
+        var show = Method(page, "public void Show(StoreState next, DateTimeOffset at, bool reduceMotion)");
+        Assert.Contains("boxDraft.Showed(model.Composer.Draft, next.Version);", show, "the page's own text is none of his");
+        Assert.Contains("else Sync(next);", show, "at each change of the store");
+        Assert.Contains("boxDraft.Gone = true;", page, "a page that left the window gives nothing more");
+        Assert.Contains("Loaded += (_, _) => boxDraft.Gone = false;", page);
+    }
+
+    /// <summary>**A task's guidance box keeps its words until the store took them**, as the chat's box (the Mac's
+    /// guidanceDrafts and takeWords of a steer; ChatQuotesTests.TheGuidanceBoxKeepsItsWordsAndQuotesUntilTheOutboxHasThem
+    /// holds the store's part). The bugs that this catches: the box empties at his Send, so a guidance that does not go
+    /// loses his words; a box whose words never reach the store's draft, so nothing tells it that they went; a box that
+    /// empties before the store took them, or never; and the chat's faults of the readers' round 2.</summary>
+    [TestMethod]
+    public void TheTasksGuidanceBoxKeepsItsWordsUntilTheStoreTookThem()
+    {
+        var page = Source("Pages/TasksPages.cs");
+        Assert.Contains("guidance.Sent += () => _ = GuideAsync();", page, "his Send sends, and empties nothing");
+        Assert.Contains("boxDraft.Give(text, words => source.SetGuidanceDraft(id, words));", page, "each text of the box goes to the draft");
+        Assert.Contains("            Give(text);", page, "as he types");
+        var guide = Method(page, "private async Task GuideAsync()");
+        Assert.DoesNotContain("guidance.Clear()", guide);
+        Assert.DoesNotContain("return;", guide, "a press while a guidance runs sends too");
+        Assert.Contains("await source.GuideAsync(id);", guide, "the store reads the draft in its turn");
+        Assert.Contains("boxDraft.Take(guidance.Box.Text, s.GuidanceDrafts.GetValueOrDefault(id, \"\"), s.Version)",
+                        Method(page, "private void Sync(StoreState s)"), "the box follows the store's draft by its rule");
+        var show = Method(page, "public void Show(StoreState next, DateTimeOffset at, bool reduceMotion)");
+        Assert.Contains("boxDraft.Showed(next.GuidanceDrafts.GetValueOrDefault(id, \"\"), next.Version);", show, "the page's own text is none of his");
+        Assert.Contains("else Sync(next);", show, "at each change of the store");
+        Assert.Contains("boxDraft.Gone = true;", page, "a page that left the window gives nothing more");
+        Assert.Contains("Loaded += (_, _) => boxDraft.Gone = false;", page);
     }
 
     /// <summary>An icon button has no grey ground at rest, as on the Mac (the owner, 23 November 2026: "dont add the grey
@@ -415,6 +467,83 @@ public sealed class WindowRulesTests
             .Select(file => Path.GetRelativePath(sources, file).Replace('\\', '/'))
             .OrderBy(name => name, StringComparer.Ordinal);
         Assert.AreEqual("", string.Join(", ", found));
+    }
+
+    /// <summary>The C# files of every program and library of the app, as the build copies them beside the tests.</summary>
+    private static IEnumerable<(string Name, string Text)> AppSources()
+    {
+        var sources = Path.Combine(AppContext.BaseDirectory, "sources");
+        return new[] { "windows", "launcher", "install", "core", "owner", "remote", "setup" }
+            .SelectMany(part => Directory.EnumerateFiles(Path.Combine(sources, part), "*.cs", SearchOption.AllDirectories))
+            .Select(file => (Path.GetRelativePath(sources, file).Replace('\\', '/'), File.ReadAllText(file).Replace("\r\n", "\n")))
+            .OrderBy(file => file.Item1, StringComparer.Ordinal);
+    }
+
+    /// <summary>**Each doc summary stands right above its own declaration.** The bug that this catches: a declaration put
+    /// between a summary and the one that it describes (5a7c677066, 618d13d28f), so that two summaries stand one above the
+    /// other: the upper one describes nothing, the declaration under them has the lower one's words, and the first cref
+    /// that a later change writes in the upper one breaks the build (CS1574, with warnings as errors).</summary>
+    [TestMethod]
+    public void EachDocSummaryStandsAboveItsOwnDeclaration()
+    {
+        var found = new List<string>();
+        foreach (var (name, text) in AppSources())
+        {
+            var lines = text.Split('\n').Select(line => line.Trim()).ToArray();
+            for (int i = 1; i < lines.Length; i++)
+                if (lines[i - 1].StartsWith("///", StringComparison.Ordinal) && lines[i - 1].EndsWith("</summary>", StringComparison.Ordinal) &&
+                    lines[i].StartsWith("/// <summary>", StringComparison.Ordinal))
+                    found.Add($"{name}:{i + 1}");
+        }
+        Assert.AreEqual("", string.Join(", ", found));
+    }
+
+    /// <summary>**Each feature of the hub that the app's code names has its line in PARITY.md, in one of parity.py's
+    /// states**, and each feature that the app names in <c>X-Fleet-Draws</c> is built there. The code names a feature in
+    /// five forms: "owner feature `name`" in a comment; a value of a name that holds <c>Feature</c>
+    /// (<c>OfficeFeature = "office_files"</c>); a check with a literal (<c>s.Offers("x")</c>, <c>features.Contains("x")</c>);
+    /// a check with a string constant, read by the constant's last name (<c>s.Offers(StateStreamFeature)</c>,
+    /// <c>features.Contains(FleetShapeHub.Kept)</c>); and a list of names (<c>Features = ["servers", …]</c>).
+    /// <c>parity.py</c> lists a feature with no line as one that the PC does not have, and a state that is none of its three
+    /// ("built", "waits", "not planned", each alone or with its piece in brackets) as no known state. The bugs that this
+    /// catches: a port that gives the PC a feature and no line (618d13d28f gave it need_proposal and need_question_fold;
+    /// office_files, ui_state_stream, key_table, fleet_shape and hub_shared_later had none either), so the next builder or
+    /// reader takes a built feature for missing; a line whose state is a typing error ("buit"), which no count of a state
+    /// takes; and a feature that the PC tells the hub it draws, so the hub gives the agents its parameter, while PARITY.md
+    /// says that it waits.</summary>
+    [TestMethod]
+    public void EachFeatureThatTheAppNamesHasItsLineInParity()
+    {
+        var lines = File.ReadLines(Path.Combine(AppContext.BaseDirectory, "PARITY.md"))
+            .Select(line => System.Text.RegularExpressions.Regex.Match(line, @"^\|\s*`([a-z0-9_]+)`\s*\|\s*([^|]+?)\s*\|"))
+            .Where(match => match.Success)
+            .ToDictionary(match => match.Groups[1].Value, match => match.Groups[2].Value, StringComparer.Ordinal);
+        Assert.AreEqual("", string.Join(", ", lines.Where(line => !System.Text.RegularExpressions.Regex.IsMatch(line.Value, @"^(built|waits|not planned)( \(.*\))?$"))
+                                                   .Select(line => $"{line.Key} ({line.Value})")),
+                        "a state that is none of parity.py's");
+        var sources = AppSources().ToList();
+        // The app's string constants by their names: a check through a constant names the constant's value.
+        var constants = sources
+            .SelectMany(file => System.Text.RegularExpressions.Regex.Matches(file.Text, @"\bconst string\b([^;]*);"))
+            .SelectMany(declaration => System.Text.RegularExpressions.Regex.Matches(declaration.Groups[1].Value, @"(\w+)\s*=\s*""([a-z0-9_]+)"""))
+            .ToLookup(constant => constant.Groups[1].Value, constant => constant.Groups[2].Value, StringComparer.Ordinal);
+        var named = new System.Text.RegularExpressions.Regex(
+            @"owner feature `(?<f>[a-z0-9_]+)`" +
+            @"|\b\w*Feature\w*\s*=\s*""(?<f>[a-z0-9_]+)""" +
+            @"|\b(?:Offers|\w*[Ff]eatures\??\.Contains)\(\s*(?:""(?<f>[a-z0-9_]+)""|(?:\w+\.)*(?<c>\w+))\s*\)" +
+            @"|\b\w*Features\w*\s*=\s*\[(?<a>[^\]]*)\]");
+        IEnumerable<string> Names(System.Text.RegularExpressions.Match m) =>
+            m.Groups["f"].Success ? new[] { m.Groups["f"].Value }
+            : m.Groups["c"].Success ? constants[m.Groups["c"].Value]
+            : System.Text.RegularExpressions.Regex.Matches(m.Groups["a"].Value, @"""([a-z0-9_]+)""").Select(item => item.Groups[1].Value);
+        var missing = sources
+            .SelectMany(file => named.Matches(file.Text).SelectMany(m => Names(m)).Select(feature => (Feature: feature, file.Name)))
+            .Where(use => !lines.ContainsKey(use.Feature))
+            .GroupBy(use => use.Feature)
+            .Select(use => $"{use.Key} ({use.First().Name})");
+        Assert.AreEqual("", string.Join(", ", missing));
+        Assert.AreEqual("", string.Join(", ", HubClient.Draws.Where(feature => !lines.TryGetValue(feature, out var state) || !state.StartsWith("built", StringComparison.Ordinal))),
+                        "a feature that the app names in X-Fleet-Draws");
     }
 
     /// <summary>Every callback that the window gives WinUI's queue, every tick of a queue's timer, every change handler of
@@ -757,5 +886,39 @@ public sealed class WindowRulesTests
         Assert.Contains("GlobalSize(data)", clipboard);
         Assert.Contains("Marshal.PtrToStringUni(at, length)", clipboard);
         Assert.DoesNotContain("Marshal.PtrToStringUni(at)", clipboard);
+    }
+
+    /// <summary>**A press on an asking agent's fold keeps the focus** (the Mac's NeedQuestionFolds keeps its button): the
+    /// press draws the folds again, with a new press for each fold, and the new press of the pressed fold takes the focus
+    /// that the old one had, once it stands in the window. A Show with no change of the folds (the window's clock shows the
+    /// page every 30 s, and each change of the store shows it too) draws them not again, on the chat's card and on the
+    /// request at hand. The bugs that this catches: a press by the keyboard takes the focus away from the fold, so the
+    /// keyboard starts again from the top of the window, and Narrator does not read whether the fold is open now; a fold
+    /// that got the focus back loses it at the next tick; and a fold that the key does not tell apart from its other
+    /// state, which a press then does not open.</summary>
+    [TestMethod]
+    public void APressOnAnAskedQuestionsFoldKeepsTheFocus()
+    {
+        var source = Source("Pages/Requests.cs");
+        var fill = Method(source, "internal static void FillAskedQuestions(");
+        var kept = fill.IndexOf("refocus = toggle.FocusState == FocusState.Unfocused ? null : (needId, key, toggle.FocusState);", StringComparison.Ordinal);
+        Assert.IsTrue(kept > 0 && kept < fill.IndexOf("onToggle();", StringComparison.Ordinal), "the press keeps its focus before it draws the folds again");
+        Assert.Contains("if (refocus is { } again && again.Need == needId && again.Key == key)", fill);
+        Assert.Contains("toggle.Loaded += Take;", fill);
+        Assert.Contains("toggle.Focus(again.How);", fill);
+        var key = source[source.IndexOf("internal static string FoldsKey(", StringComparison.Ordinal)..];
+        Assert.Contains("q.Label + \"\\u001d\" + q.Text + \"\\u001d\" + (answers.IsOpen(needId, $\"question-{i}\") ? \"open\" : \"closed\")", key,
+                        "the key holds each fold's name, words and open state");
+        var card = Method(source, "public void Show(RequestCard next, bool sendable)");
+        var cardCheck = card.IndexOf("if (foldsKey != shownFolds)", StringComparison.Ordinal);
+        Assert.IsTrue(cardCheck > 0 && cardCheck < card.IndexOf("askedQuestions.Children.Clear();", StringComparison.Ordinal) &&
+                      card.IndexOf("askedQuestions.Children.Clear();", StringComparison.Ordinal) == card.LastIndexOf("askedQuestions.Children.Clear();", StringComparison.Ordinal),
+                      "the chat's card draws its folds again only when their key changes");
+        var step = Method(source, "public void Show(RequestStep next, bool sendable)");
+        Assert.Contains("open ? RequestCardView.FoldsKey(next.Id, b.AskedQuestions, answers) : \"\");", step);
+        var stepCheck = step.IndexOf("if (!drawn.Equals(shownMore))", StringComparison.Ordinal);
+        Assert.IsTrue(stepCheck > 0 && stepCheck < step.IndexOf("more.Children.Clear();", StringComparison.Ordinal) &&
+                      step.IndexOf("more.Children.Clear();", StringComparison.Ordinal) == step.LastIndexOf("more.Children.Clear();", StringComparison.Ordinal),
+                      "the request at hand draws what stands behind its link again only when it changes");
     }
 }

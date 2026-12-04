@@ -13,7 +13,7 @@ struct MachineTests {
         #expect(master.contains("ControlPersist=no"))
         #expect(!master.contains("-F")) // Keep the owner's configured identity and known hosts.
         #expect(!master.contains("-L"))
-        #expect(Array(master.suffix(5)) == ["-p", "2222", "-l", "sam", "100.96.100.4"])
+        #expect(Array(master.suffix(6)) == ["-p", "2222", "-l", "sam", "--", "100.96.100.4"])
         // A record with the app's own key, once a run with it alone got in to that account: no configuration, and the
         // master keeps its control socket (bug: the app's rules for one command, `ControlMaster=no` or
         // `ControlPath=none`, reach the master, and no forward can be asked of it).
@@ -28,7 +28,7 @@ struct MachineTests {
                                                "-o", "IdentitiesOnly=yes", "-i", app])
         #expect(confined.contains("ControlMaster=yes") && !confined.contains("ControlMaster=no")
                 && !confined.contains("ControlPath=none") && confined.contains("StrictHostKeyChecking=yes"))
-        #expect(Array(confined.suffix(5)) == ["-p", "2222", "-l", "sam", "100.96.100.4"])
+        #expect(Array(confined.suffix(6)) == ["-p", "2222", "-l", "sam", "--", "100.96.100.4"])
         let forward = try #require(connection.forwardArguments(controlPath: "/private/tmp/fleet-vnc-test/c", localPort: 49152))
         #expect(Array(forward.prefix(8)) == ["-F", "/dev/null", "-S", "/private/tmp/fleet-vnc-test/c", "-O", "forward", "-L", "127.0.0.1:49152:127.0.0.1:5900"])
         #expect(connection.forwardArguments(controlPath: "/tmp/c", localPort: 22) == nil)

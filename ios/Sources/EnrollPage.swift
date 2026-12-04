@@ -26,16 +26,23 @@ struct EnrollPage: View {
     /// 2, item 47). Its line's way on is Settings, Forget the key.
     @State private var otherHub: String?
 
+    private var isClaim: Bool { store.hubUnclaimed }
+    private var placeholder: String { isClaim ? "XXXX-XXXX-XXXX" : "XXXX-XXXX" }
+
+    private func normalized(_ typed: String) -> String? {
+        isClaim ? MobileClient.normalizedClaimCode(typed) : MobileClient.normalizedCode(typed)
+    }
+
     private var canSend: Bool {
-        guard !working, let whole = MobileClient.normalizedCode(code) else { return false }
+        guard !working, let whole = normalized(code) else { return false }
         return whole != otherHub
     }
 
     var body: some View {
         Form {
             Section {
-                TextField(text: $code, prompt: Text(verbatim: "XXXX-XXXX").foregroundStyle(Brand.placeholder)) {
-                    Text(verbatim: "XXXX-XXXX")
+                TextField(text: $code, prompt: Text(verbatim: placeholder).foregroundStyle(Brand.placeholder)) {
+                    Text(verbatim: placeholder)
                 }
                 .font(.system(.title2, design: .monospaced).weight(.medium))
                 .multilineTextAlignment(.center)
@@ -44,7 +51,7 @@ struct EnrollPage: View {
                 .padding(.vertical, 6)
                 .accessibilityIdentifier("enroll-code")
                 .onChange(of: code) { _, typed in
-                    guard let whole = MobileClient.normalizedCode(typed), whole != sent, !working else { return }
+                    guard let whole = normalized(typed), whole != sent, !working else { return }
                     // At once, so the code that is about to go never shows a button for a frame.
                     working = true
                     Task { await add() }
@@ -54,8 +61,11 @@ struct EnrollPage: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     // Where the Mac keeps its devices since D-4: a group of Settings' Servers.
-                    Text("In the Mac app: Settings, Servers, Add device, New code. The code works for ten minutes and once.")
-                        .foregroundStyle(Brand.muted)
+                    // Hidden on an unclaimed hub, which has no Mac app yet.
+                    if !isClaim {
+                        Text("In the Mac app: Settings, Servers, Add device, New code. The code works for ten minutes and once.")
+                            .foregroundStyle(Brand.muted)
+                    }
                     // **A refusal comes under the line, with its way on, and moves nothing** (fix round 2, item 85):
                     // a "Try again" row in the card and the refusal came in one frame and pushed the line 52 points.
                     if let problem {
@@ -71,7 +81,7 @@ struct EnrollPage: View {
                     // no code (F7, piece A4).
                     ZStack(alignment: .leading) {
                         TextAction(title: String(l10n: "Try again"), font: .footnote) {}.hidden().accessibilityHidden(true)
-                        if canSend, sent == MobileClient.normalizedCode(code), !MobileError.refusedCode(problem),
+                        if canSend, sent == normalized(code), !MobileError.refusedCode(problem),
                            !store.hasNoHub {
                             TextAction(title: String(l10n: "Try again"), font: .footnote) { Task { await add() } }
                                 .accessibilityIdentifier("enroll-send")
@@ -82,24 +92,30 @@ struct EnrollPage: View {
             .brandRows()
         }
         .brandPage()
-        // A code that the Mac's picture brought and the hub refused: it stands in the field with the hub's words.
-        .task {
-            guard let linked = store.takeLinkedCode() else { return }
-            sent = MobileClient.normalizedCode(linked.code)
-            if linked.otherHub { otherHub = sent }
-            code = linked.code
-            problem = linked.problem
+        // A code that the Mac's picture brought and the hub refused: it stands in the field with the hub's words. Each
+        // new one takes the place of the one before, also while the page is open (`linkedCodeID`).
+        .task(id: store.linkedCodeID) {
+            if let linked = store.takeLinkedCode() {
+                sent = MobileClient.normalizedCode(linked.code)
+                otherHub = linked.otherHub ? sent : nil
+                code = linked.code
+                problem = linked.problem
+            } else if !store.hasNoHub && !store.sample && !store.isFresh {
+                await store.checkUnclaimed()
+            }
         }
         .navigationTitle("Add this phone")
         .navigationBarTitleDisplayMode(.inline)
     }
 
     private func add() async {
-        sent = MobileClient.normalizedCode(code)
+        let claiming = isClaim
+        sent = claiming ? MobileClient.normalizedClaimCode(code) : MobileClient.normalizedCode(code)
         working = true
         problem = nil
         defer { working = false }
-        if let words = await store.enroll(code: code) {
+        let words = claiming ? await store.claim(code: code) : await store.enroll(code: code)
+        if let words {
             problem = words
         } else {
             code = ""
