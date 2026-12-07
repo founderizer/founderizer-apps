@@ -21,28 +21,73 @@ struct InstallTargets {
         /// The name under which this Mac knows the host key (`InstallTarget.hostKeyName`): the hub's root route keeps the
         /// node's own address with the hub record's form of it. None on a connection that an install kept.
         var hostKeyName: String?
+        /// Who wrote it (`OwnerMacKeyRegistration.Writer`): none on a connection kept before 29 November 2026.
+        var writer: String?
     }
 
-    static func remember(_ target: InstallTarget, machine: String, hub: URL) {
+    /// **Keeps `target` for `machine`, with who wrote it** (the Door area's read of bind-tools round 14, MUST 1 (b)): a
+    /// proof of this Mac's key takes no connection whose host or user the hub's record gave
+    /// (`OwnerMacKeyRegistration.proofTarget`). So such a connection (`record`) replaces no connection that another
+    /// writer kept, nor one kept before the writers were recorded: a closer look cannot replace the install's.
+    static func remember(_ target: InstallTarget, machine: String, hub: URL, writer: OwnerMacKeyRegistration.Writer?) {
         var all = read()
-        all[name(machine, hub: hub)] = Kept(host: target.host, user: target.user, port: target.port,
-                                            identityFile: target.identityFile, portGivenFor: target.portGivenFor,
-                                            hostKeyName: target.hostKeyName)
+        let place = name(machine, hub: hub)
+        if writer == .record, let old = all[place], old.writer != OwnerMacKeyRegistration.Writer.record.rawValue {
+            return
+        }
+        all[place] = Kept(host: target.host, user: target.user, port: target.port, identityFile: target.identityFile,
+                          portGivenFor: target.portGivenFor, hostKeyName: target.hostKeyName, writer: writer?.rawValue)
         if let data = try? JSONEncoder().encode(all) { AppDefaults.store.set(data, forKey: key) }
     }
 
+    /// Who wrote the kept connection of `machine`, or nil (none kept, or kept before the writers were recorded).
+    static func writer(machine: String, hub: URL) -> OwnerMacKeyRegistration.Writer? {
+        read()[name(machine, hub: hub)]?.writer.flatMap(OwnerMacKeyRegistration.Writer.init(rawValue:))
+    }
+
+    /// **Every connection kept for the machines of `hub`, with who wrote it**: what the route of a proof is chosen from
+    /// (`OwnerMacKeyRegistration.proofTarget`), by the hub's number and never by a name of the hub's pages.
+    static func routes(hub: URL) -> [OwnerMacKeyRegistration.Route] {
+        let prefix = name("", hub: hub)
+        return read().filter { $0.key.hasPrefix(prefix) }.sorted { $0.key < $1.key }.compactMap { _, kept in
+            let target = InstallTarget(host: kept.host, user: kept.user, port: kept.port,
+                                       identityFile: kept.identityFile, portGivenFor: kept.portGivenFor,
+                                       hostKeyName: kept.hostKeyName)
+            return target.isValid ? OwnerMacKeyRegistration.Route(
+                target, writer: kept.writer.flatMap(OwnerMacKeyRegistration.Writer.init(rawValue:))) : nil
+        }
+    }
+
+    /// **The kept connection of `machine`**, as every step takes it, the root steps too (the vault's, the owner's
+    /// access line, the door's, the take-over's): never one whose host or user the hub's record gave (`record`; the
+    /// coordinator's decision (b) of bind-tools round 17). A closer look keeps such a one only for the route list
+    /// (`routes`), which no proof takes either.
     static func target(machine: String, hub: URL) -> InstallTarget? {
-        guard let kept = read()[name(machine, hub: hub)] else { return nil }
+        guard let kept = read()[name(machine, hub: hub)], kept.writer != OwnerMacKeyRegistration.Writer.record.rawValue
+        else { return nil }
         let target = InstallTarget(host: kept.host, user: kept.user, port: kept.port, identityFile: kept.identityFile,
                                    portGivenFor: kept.portGivenFor, hostKeyName: kept.hostKeyName)
         return target.isValid ? target : nil
+    }
+
+    /// **The pins of the owner tools that count for this Mac** (`OwnerMacKeyRegistration.pins`): only one beside this
+    /// Mac's own install connection of the same origin, as the route of a proof takes one
+    /// (`OwnerMacKeyRegistration.proofTarget`). The owner tools pin a host that a session chooses (`add_machine`'s
+    /// network step), so a pin alone proves nothing of this Mac's own (the Door area's D17-MUST, fix 2, of bind-tools
+    /// round 17).
+    /// Hosts compare in lower case, as `MachineChecksModel.metByOwnRecords` compares them (the Door area's NIT of
+    /// round 18).
+    static func ownPins(hub: URL, pins: [OwnerMacKeyRegistration.Pin]) -> [OwnerMacKeyRegistration.Pin] {
+        let installs = Set(routes(hub: hub).filter { $0.writer == .install }.map { $0.target.host.lowercased() })
+        return pins.filter { installs.contains($0.origin.lowercased()) }
     }
 
     /// The address kept for each machine of this hub, by its name: what a renamed server is recognized by.
     static func hosts(hub: URL) -> [String: String] {
         let prefix = name("", hub: hub)
         return Dictionary(read().compactMap { key, kept in
-            key.hasPrefix(prefix) ? (String(key.dropFirst(prefix.count)), kept.host) : nil
+            key.hasPrefix(prefix) && kept.writer != OwnerMacKeyRegistration.Writer.record.rawValue
+                ? (String(key.dropFirst(prefix.count)), kept.host) : nil
         }) { first, _ in first }
     }
 
@@ -51,7 +96,8 @@ struct InstallTargets {
     static func rootKeys(hub: URL) -> [String] {
         let prefix = name("", hub: hub)
         return Set(read().compactMap { key, kept in
-            key.hasPrefix(prefix) && kept.user == "root" ? kept.identityFile : nil
+            key.hasPrefix(prefix) && kept.user == "root"
+                && kept.writer != OwnerMacKeyRegistration.Writer.record.rawValue ? kept.identityFile : nil
         }).sorted()
     }
 
@@ -640,7 +686,7 @@ final class MachineInstallModel {
         guard let machine else { return }
         // The hub of a join, which the store may not read yet (`JoinHub`); the store's own for a hub's install.
         let fleet = plan.job == .join ? joinHub?.url ?? store.hub : store.hub
-        InstallTargets.remember(reached, machine: machine, hub: fleet)
+        InstallTargets.remember(reached, machine: machine, hub: fleet, writer: .install)
         MachineChecks.remember(answer, machine: machine, hub: fleet)
         // A server's install ran to its last step from this Mac (`InstallEnds`).
         if plan.job == .join {
@@ -674,7 +720,7 @@ final class MachineInstallModel {
             // one: the two lines before this wrote them under the address this Mac had before. So keep them again
             // under the address the app now uses, or that machine's own page would ask for an address, a user and
             // a key that this very install already used.
-            InstallTargets.remember(reached, machine: machine, hub: store.hub)
+            InstallTargets.remember(reached, machine: machine, hub: store.hub, writer: .install)
             MachineChecks.remember(answer, machine: machine, hub: store.hub)
             // The hub's own server, when "Use this server" chose it in the first run: by its id, for the hub's address
             // that the claim gave.

@@ -1,0 +1,363 @@
+{
+  "schema": "founderizer.soft-foundry.icons.v1",
+  "viewBox": "0 0 24 24",
+  "safeArea": {
+    "x": 2,
+    "y": 2,
+    "width": 20,
+    "height": 20
+  },
+  "motion": {
+    "spring": {
+      "response": 0.34,
+      "dampingFraction": 0.64,
+      "cssCubicBezier": "cubic-bezier(0.34, 1.48, 0.64, 1)"
+    },
+    "glidePill": {
+      "response": 0.32,
+      "dampingFraction": 0.74,
+      "cssCubicBezier": "cubic-bezier(0.28, 1.24, 0.44, 1)"
+    },
+    "reduceMotion": {
+      "durationMs": 120,
+      "easing": "ease-out",
+      "transformMotion": false
+    }
+  },
+  "palette": {
+    "restGradient": [
+      "#D0CEDB",
+      "#8E8C9C"
+    ],
+    "secondaryFill": "rgba(164, 162, 178, 0.52)",
+    "cutoutFill": "#1D1D21",
+    "activeViolet": [
+      "#AEA8FF",
+      "#635BFF"
+    ],
+    "semanticOrange": [
+      "#FFB26B",
+      "#EB7820"
+    ],
+    "semanticGreen": [
+      "#52E69E",
+      "#14B86B"
+    ],
+    "semanticRed": [
+      "#FF8A8A",
+      "#E5484D"
+    ]
+  },
+  "groups": [
+    {
+      "id": "chrome",
+      "title": "Main sidebar & chrome",
+      "sub": "Persistent window navigation and top actions"
+    },
+    {
+      "id": "settings",
+      "title": "Settings · all 11 sections",
+      "sub": "Every section in SettingsPage.swift"
+    },
+    {
+      "id": "agent",
+      "title": "Agent details & behaviour",
+      "sub": "Every tab in AgentPage.swift plus memory & channels"
+    },
+    {
+      "id": "status",
+      "title": "Form rows, status & actions",
+      "sub": "Recurring marks across cards, rows, and task states"
+    }
+  ],
+  "icons": [
+    {
+      "id": "needs",
+      "group": "chrome",
+      "name": "Needs you",
+      "replacesSFSymbol": "exclamationmark.bubble",
+      "semantic": "orange",
+      "microEffect": "Gentle attention nod + warm beacon pip",
+      "svgMarkup": "<g class=\"sf-nod\"> <path class=\"sf-body\" d=\"M3.4 9.3c0-4.35 2.55-6.5 8.6-6.5s8.6 2.15 8.6 6.5c0 4.2-2.45 6.35-8.2 6.45l-4.2 3.3c-.72.55-1.72.05-1.72-.82v-2.65C4.4 14.65 3.4 12.65 3.4 9.3Z\"/> <path class=\"sf-sheen\" d=\"M7.2 4.6c1.6-.45 3.4-.65 4.8-.65s3.2.2 4.8.65\"/> <rect class=\"sf-cut sf-pip-pulse\" x=\"10.85\" y=\"5.6\" width=\"2.3\" height=\"4.85\" rx=\"1.15\"/> <circle class=\"sf-cut sf-pip-pulse\" cx=\"12\" cy=\"12.65\" r=\"1.25\"/> <circle class=\"sf-accent sf-pip-pop\" cx=\"18.7\" cy=\"4.7\" r=\"2.15\"/> </g>"
+    },
+    {
+      "id": "tasks",
+      "group": "chrome",
+      "name": "Tasks",
+      "replacesSFSymbol": "rectangle.split.3x1",
+      "semantic": "violet",
+      "microEffect": "Three soft board lanes cascade smoothly",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"2.6\" y=\"3.4\" width=\"18.8\" height=\"17.2\" rx=\"5.2\"/> <path class=\"sf-sheen\" d=\"M7.4 4.8h9.2\"/> <rect class=\"sf-cut sf-lane-1\" x=\"5.4\" y=\"6.6\" width=\"3.45\" height=\"8.2\" rx=\"1.72\"/> <rect class=\"sf-cut sf-lane-2\" x=\"10.28\" y=\"6.6\" width=\"3.45\" height=\"10.6\" rx=\"1.72\"/> <rect class=\"sf-accent sf-lane-3\" x=\"15.15\" y=\"6.6\" width=\"3.45\" height=\"5.6\" rx=\"1.72\"/>"
+    },
+    {
+      "id": "agents",
+      "group": "chrome",
+      "name": "Agents",
+      "replacesSFSymbol": "person.2",
+      "semantic": "violet",
+      "microEffect": "Companion squad soft bounce & depth parallax",
+      "svgMarkup": "<g class=\"sf-back\"> <path class=\"sf-body-dim\" d=\"M12.4 12.4c0-3.2 1.85-5.15 4.55-5.15s4.55 1.95 4.55 5.15c0 2.95-1.45 4.55-4.55 4.55s-4.55-1.6-4.55-4.55Z\"/> <circle class=\"sf-cut\" cx=\"15.65\" cy=\"11.6\" r=\"0.88\"/> <circle class=\"sf-cut\" cx=\"18.25\" cy=\"11.6\" r=\"0.88\"/> </g> <g class=\"sf-front\"> <path class=\"sf-body\" d=\"M2.5 13.7c0-4.55 2.45-7.45 6.65-7.45s6.65 2.9 6.65 7.45c0 4.1-2.25 6.2-6.65 6.2S2.5 17.8 2.5 13.7Z\"/> <ellipse class=\"sf-cut\" cx=\"7.25\" cy=\"12.4\" rx=\"1.15\" ry=\"1.48\"/> <ellipse class=\"sf-cut\" cx=\"11.05\" cy=\"12.4\" rx=\"1.15\" ry=\"1.48\"/> <circle class=\"sf-accent sf-pip-pop\" cx=\"14.1\" cy=\"6.4\" r=\"1.95\"/> </g>"
+    },
+    {
+      "id": "settings",
+      "group": "chrome",
+      "name": "Settings",
+      "replacesSFSymbol": "gearshape",
+      "semantic": "violet",
+      "microEffect": "Plush 60° elastic detent turn",
+      "svgMarkup": "<g class=\"sf-spin\"> <path class=\"sf-body\" d=\"M10.1 2.7a2 2 0 0 1 3.8 0l.4 1.3a6.8 6.8 0 0 1 1.4.6l1.2-.7a2 2 0 0 1 2.7 2.7l-.7 1.2c.25.44.45.9.6 1.4l1.3.4a2 2 0 0 1 0 3.8l-1.3.4a6.8 6.8 0 0 1-.6 1.4l.7 1.2a2 2 0 0 1-2.7 2.7l-1.2-.7a6.8 6.8 0 0 1-1.4.6l-.4 1.3a2 2 0 0 1-3.8 0l-.4-1.3a6.8 6.8 0 0 1-1.4-.6l-1.2.7a2 2 0 0 1-2.7-2.7l.7-1.2a6.8 6.8 0 0 1-.6-1.4l-1.3-.4a2 2 0 0 1 0-3.8l1.3-.4c.15-.5.35-.96.6-1.4l-.7-1.2a2 2 0 0 1 2.7-2.7l1.2.7c.44-.25.9-.45 1.4-.6l.4-1.3Z\"/> <circle class=\"sf-cut\" cx=\"12\" cy=\"12\" r=\"3.45\"/> <circle class=\"sf-accent\" cx=\"12\" cy=\"12\" r=\"1.55\"/> </g>"
+    },
+    {
+      "id": "search",
+      "group": "chrome",
+      "name": "Search (⌘K)",
+      "replacesSFSymbol": "magnifyingglass",
+      "semantic": "violet",
+      "microEffect": "Soft lens tilts & refocuses",
+      "svgMarkup": "<g class=\"sf-tilt-lens\"> <circle class=\"sf-body\" cx=\"10.6\" cy=\"10.6\" r=\"7\"/> <circle class=\"sf-cut\" cx=\"10.6\" cy=\"10.6\" r=\"3.9\"/> <circle class=\"sf-accent\" cx=\"9.2\" cy=\"9.2\" r=\"1.15\"/> <path class=\"sf-body-stroke\" d=\"m16 16 4.4 4.4\"/> </g>"
+    },
+    {
+      "id": "add",
+      "group": "chrome",
+      "name": "Quick add",
+      "replacesSFSymbol": "plus",
+      "semantic": "violet",
+      "microEffect": "Plush cushion expands & rotates 90°",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"3.2\" y=\"3.2\" width=\"17.6\" height=\"17.6\" rx=\"5.8\"/> <g class=\"sf-plus-rot\"> <rect class=\"sf-cut\" x=\"10.8\" y=\"7.1\" width=\"2.4\" height=\"9.8\" rx=\"1.2\"/> <rect class=\"sf-cut\" x=\"7.1\" y=\"10.8\" width=\"9.8\" height=\"2.4\" rx=\"1.2\"/> </g>"
+    },
+    {
+      "id": "back",
+      "group": "chrome",
+      "name": "Back / History",
+      "replacesSFSymbol": "chevron.left",
+      "semantic": "violet",
+      "microEffect": "Soft capsule nudges backward",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"3.2\" y=\"4.2\" width=\"17.6\" height=\"15.6\" rx=\"5.5\"/> <path class=\"sf-cut-stroke sf-nudge-l\" d=\"M13.6 8.3 9.7 12l3.9 3.7\"/>"
+    },
+    {
+      "id": "general",
+      "group": "settings",
+      "name": "General",
+      "replacesSFSymbol": "switch.2",
+      "semantic": "violet",
+      "microEffect": "Opposing soft toggle beans glide",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"2.6\" y=\"4\" width=\"18.8\" height=\"6.8\" rx=\"3.4\"/> <circle class=\"sf-cut sf-knob-t\" cx=\"17.8\" cy=\"7.4\" r=\"2.2\"/> <rect class=\"sf-body-dim\" x=\"2.6\" y=\"13.2\" width=\"18.8\" height=\"6.8\" rx=\"3.4\"/> <circle class=\"sf-accent sf-knob-b\" cx=\"6.2\" cy=\"16.6\" r=\"2.2\"/>"
+    },
+    {
+      "id": "servers",
+      "group": "settings",
+      "name": "Servers",
+      "replacesSFSymbol": "server.rack",
+      "semantic": "green",
+      "microEffect": "Top blade lifts + sequential emerald LED pulse",
+      "svgMarkup": "<g class=\"sf-blade-t\"> <rect class=\"sf-body\" x=\"2.6\" y=\"3.4\" width=\"18.8\" height=\"7.4\" rx=\"3.2\"/> <circle class=\"sf-accent sf-led-1\" cx=\"6.8\" cy=\"7.1\" r=\"1.55\"/> <rect class=\"sf-cut\" x=\"10.4\" y=\"6.1\" width=\"7.8\" height=\"2\" rx=\"1\"/> </g> <g class=\"sf-blade-b\"> <rect class=\"sf-body-dim\" x=\"2.6\" y=\"13.2\" width=\"18.8\" height=\"7.4\" rx=\"3.2\"/> <circle class=\"sf-cut sf-led-2\" cx=\"6.8\" cy=\"16.9\" r=\"1.55\"/> <rect class=\"sf-cut\" x=\"10.4\" y=\"15.9\" width=\"7.8\" height=\"2\" rx=\"1\"/> </g>"
+    },
+    {
+      "id": "backup",
+      "group": "settings",
+      "name": "Backup",
+      "replacesSFSymbol": "clock.arrow.circlepath",
+      "semantic": "violet",
+      "microEffect": "Rewind ring sweeps back + minute hand settles",
+      "svgMarkup": "<circle class=\"sf-body\" cx=\"12\" cy=\"12\" r=\"8.8\"/> <g class=\"sf-rewind\"> <path class=\"sf-cut-stroke\" d=\"M6.4 10.6A5.8 5.8 0 1 1 7.6 15.8\"/> <path class=\"sf-cut-stroke\" d=\"M5.5 7.9v3h3\"/> </g> <g class=\"sf-hand\"> <path class=\"sf-accent-stroke\" d=\"M12 8.7V12l2.3 1.5\"/> <circle class=\"sf-accent\" cx=\"12\" cy=\"12\" r=\"1.2\"/> </g>"
+    },
+    {
+      "id": "status",
+      "group": "settings",
+      "name": "System status",
+      "replacesSFSymbol": "waveform.path.ecg",
+      "semantic": "green",
+      "microEffect": "Live heartbeat trace sweeps smoothly across scope",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"2.6\" y=\"4\" width=\"18.8\" height=\"16\" rx=\"5.2\"/> <path class=\"sf-cut-stroke\" d=\"M5.4 12.2h2.7l1.7-4.1 2.7 7.8 2-4.8 1.2 1.1h2.9\"/> <path class=\"sf-trace sf-accent-stroke\" d=\"M5.4 12.2h2.7l1.7-4.1 2.7 7.8 2-4.8 1.2 1.1h2.9\"/>"
+    },
+    {
+      "id": "stats",
+      "group": "settings",
+      "name": "Stats",
+      "replacesSFSymbol": "chart.bar.xaxis",
+      "semantic": "violet",
+      "microEffect": "Three plush bars spring upward in wave",
+      "svgMarkup": "<rect class=\"sf-body-dim sf-bar-1\" x=\"3.8\" y=\"11.6\" width=\"4.4\" height=\"8.6\" rx=\"2.2\"/> <rect class=\"sf-body sf-bar-2\" x=\"9.8\" y=\"7.4\" width=\"4.4\" height=\"12.8\" rx=\"2.2\"/> <rect class=\"sf-accent sf-bar-3\" x=\"15.8\" y=\"3.8\" width=\"4.4\" height=\"16.4\" rx=\"2.2\"/>"
+    },
+    {
+      "id": "secrets",
+      "group": "settings",
+      "name": "Secrets",
+      "replacesSFSymbol": "key",
+      "semantic": "violet",
+      "microEffect": "Sculpted vault key rotates 22° with soft settle",
+      "svgMarkup": "<g class=\"sf-key\"> <path class=\"sf-body\" d=\"M8.5 6.8a5.2 5.2 0 1 0 4.65 7.5h2.55v1.6a1.4 1.4 0 0 0 2.8 0v-1.6h.8a1.6 1.6 0 0 0 0-3.2h-6.15A5.2 5.2 0 0 0 8.5 6.8Z\"/> <circle class=\"sf-cut\" cx=\"7.8\" cy=\"12\" r=\"2.1\"/> <circle class=\"sf-accent\" cx=\"7.8\" cy=\"12\" r=\"0.95\"/> </g>"
+    },
+    {
+      "id": "knowledge",
+      "group": "settings",
+      "name": "Knowledge",
+      "replacesSFSymbol": "books.vertical",
+      "semantic": "violet",
+      "microEffect": "Center folio rises & leaning volume fans softly",
+      "svgMarkup": "<g class=\"sf-bk-1\"> <rect class=\"sf-body-dim\" x=\"3.2\" y=\"4.4\" width=\"4.8\" height=\"15.4\" rx=\"2.2\"/> <circle class=\"sf-cut\" cx=\"5.6\" cy=\"8.2\" r=\"1\"/> </g> <g class=\"sf-bk-2\"> <rect class=\"sf-body\" x=\"8.8\" y=\"3.2\" width=\"5\" height=\"16.6\" rx=\"2.2\"/> <rect class=\"sf-cut\" x=\"10.4\" y=\"6.6\" width=\"1.8\" height=\"4.8\" rx=\"0.9\"/> </g> <g class=\"sf-bk-3\"> <rect class=\"sf-accent\" x=\"15.2\" y=\"5\" width=\"4.6\" height=\"14.8\" rx=\"2.2\" transform=\"rotate(-11 17.5 12.4)\"/> </g>"
+    },
+    {
+      "id": "apps",
+      "group": "settings",
+      "name": "Apps",
+      "replacesSFSymbol": "puzzlepiece.extension",
+      "semantic": "violet",
+      "microEffect": "Floating module cushion snaps magnetically home",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"3\" y=\"3\" width=\"8\" height=\"8\" rx=\"3.2\"/> <rect class=\"sf-body-dim\" x=\"3\" y=\"13\" width=\"8\" height=\"8\" rx=\"3.2\"/> <rect class=\"sf-body\" x=\"13\" y=\"13\" width=\"8\" height=\"8\" rx=\"3.2\"/> <g class=\"sf-tile\"> <rect class=\"sf-accent\" x=\"13\" y=\"3\" width=\"8\" height=\"8\" rx=\"3.2\"/> <circle class=\"sf-cut\" cx=\"17\" cy=\"7\" r=\"1.4\"/> </g>"
+    },
+    {
+      "id": "people",
+      "group": "settings",
+      "name": "People",
+      "replacesSFSymbol": "person.crop.circle",
+      "semantic": "violet",
+      "microEffect": "Portrait lifts warmly inside soft medallion",
+      "svgMarkup": "<circle class=\"sf-body\" cx=\"12\" cy=\"12\" r=\"8.8\"/> <g class=\"sf-lift\"> <circle class=\"sf-cut\" cx=\"12\" cy=\"9.2\" r=\"2.7\"/> <path class=\"sf-cut\" d=\"M6.8 17.8c1-2.6 2.9-4 5.2-4s4.2 1.4 5.2 4a8.2 8.2 0 0 1-10.4 0Z\"/> </g>"
+    },
+    {
+      "id": "team",
+      "group": "settings",
+      "name": "Reporting lines",
+      "replacesSFSymbol": "arrow.triangle.branch",
+      "semantic": "violet",
+      "microEffect": "Delegation node pulses & cascades cleanly",
+      "svgMarkup": "<path class=\"sf-body-stroke\" d=\"M12 8.2v3.3M12 11.5H6.2v3.3M12 11.5h5.8v3.3\"/> <rect class=\"sf-body\" x=\"8.7\" y=\"2.8\" width=\"6.6\" height=\"5.6\" rx=\"2.5\"/> <rect class=\"sf-body-dim\" x=\"2.8\" y=\"14.8\" width=\"6.4\" height=\"5.6\" rx=\"2.5\"/> <rect class=\"sf-accent sf-pip-pop\" x=\"14.8\" y=\"14.8\" width=\"6.4\" height=\"5.6\" rx=\"2.5\"/>"
+    },
+    {
+      "id": "help",
+      "group": "settings",
+      "name": "Help",
+      "replacesSFSymbol": "lifepreserver",
+      "semantic": "violet",
+      "microEffect": "Soft compass needle swings & locks north",
+      "svgMarkup": "<circle class=\"sf-body\" cx=\"12\" cy=\"12\" r=\"8.8\"/> <g class=\"sf-compass\"> <polygon class=\"sf-accent\" points=\"12,6.6 14.5,12 12,11.1 9.5,12\"/> <polygon class=\"sf-cut\" points=\"12,17.4 14.5,12 12,12.9 9.5,12\"/> </g>"
+    },
+    {
+      "id": "runsOn",
+      "group": "agent",
+      "name": "Runs on",
+      "replacesSFSymbol": "desktopcomputer",
+      "semantic": "violet",
+      "microEffect": "Display screen wakes with soft status glow",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"2.6\" y=\"3.8\" width=\"18.8\" height=\"12.6\" rx=\"3.8\"/> <rect class=\"sf-cut\" x=\"5.4\" y=\"6.4\" width=\"13.2\" height=\"7.4\" rx=\"2\"/> <circle class=\"sf-accent sf-pip-pop\" cx=\"12\" cy=\"10.1\" r=\"1.5\"/> <rect class=\"sf-body-dim\" x=\"8.5\" y=\"18\" width=\"7\" height=\"2.4\" rx=\"1.2\"/>"
+    },
+    {
+      "id": "capabilities",
+      "group": "agent",
+      "name": "Capabilities",
+      "replacesSFSymbol": "bolt.circle / switch.2",
+      "semantic": "violet",
+      "microEffect": "Plush power bolt charges with gentle tilt",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"3.2\" y=\"3.2\" width=\"17.6\" height=\"17.6\" rx=\"5.8\"/> <path class=\"sf-cut sf-bolt\" d=\"M13.3 6.2 7.8 12.8h3.8l-.9 5 5.5-6.6h-3.8l.9-5Z\"/> <circle class=\"sf-accent sf-pip-pop\" cx=\"17.8\" cy=\"6.2\" r=\"1.8\"/>"
+    },
+    {
+      "id": "behaviour",
+      "group": "agent",
+      "name": "Behaviour & rules",
+      "replacesSFSymbol": "text.book.closed",
+      "semantic": "violet",
+      "microEffect": "Playbook bookmark bobs smoothly",
+      "svgMarkup": "<rect class=\"sf-body\" x=\"4.2\" y=\"2.8\" width=\"15.6\" height=\"18.4\" rx=\"4.2\"/> <rect class=\"sf-cut\" x=\"7.8\" y=\"8\" width=\"8.4\" height=\"2\" rx=\"1\"/> <rect class=\"sf-cut\" x=\"7.8\" y=\"11.8\" width=\"6.2\" height=\"2\" rx=\"1\"/> <path class=\"sf-accent sf-bm\" d=\"M14.2 2.8h3.2v5.4l-1.6-1.2-1.6 1.2V2.8Z\"/>"
+    },
+    {
+      "id": "kpis",
+      "group": "agent",
+      "name": "KPIs & goals",
+      "replacesSFSymbol": "chart.bar / target",
+      "semantic": "green",
+      "microEffect": "Bullseye core pulses & settles dead-center",
+      "svgMarkup": "<circle class=\"sf-body\" cx=\"12\" cy=\"12\" r=\"8.8\"/> <circle class=\"sf-cut\" cx=\"12\" cy=\"12\" r=\"5.6\"/> <circle class=\"sf-body-dim\" cx=\"12\" cy=\"12\" r=\"3.4\"/> <circle class=\"sf-accent sf-pip-pop\" cx=\"12\" cy=\"12\" r=\"1.75\"/>"
+    },
+    {
+      "id": "memory",
+      "group": "agent",
+      "name": "Memory & lessons",
+      "replacesSFSymbol": "lightbulb",
+      "semantic": "orange",
+      "microEffect": "Warm idea core brightens with gentle lift",
+      "svgMarkup": "<g class=\"sf-lift\"> <path class=\"sf-body\" d=\"M12 2.8a6.8 6.8 0 0 0-4.2 12.1c.6.5 1 1.2 1.1 2h6.2c.1-.8.5-1.5 1.1-2A6.8 6.8 0 0 0 12 2.8Z\"/> <circle class=\"sf-accent sf-pip-pop\" cx=\"12\" cy=\"9.4\" r=\"2.3\"/> </g> <rect class=\"sf-body-dim\" x=\"9.2\" y=\"18.4\" width=\"5.6\" height=\"2.4\" rx=\"1.2\"/>"
+    },
+    {
+      "id": "channels",
+      "group": "agent",
+      "name": "Channels",
+      "replacesSFSymbol": "bubble.left.and.bubble.right",
+      "semantic": "violet",
+      "microEffect": "Paired bubbles lean toward each other",
+      "svgMarkup": "<g class=\"sf-back\"> <rect class=\"sf-body-dim\" x=\"9\" y=\"8.4\" width=\"12.2\" height=\"9.4\" rx=\"4.2\"/> </g> <g class=\"sf-front\"> <rect class=\"sf-body\" x=\"2.8\" y=\"4.2\" width=\"13.4\" height=\"10\" rx=\"4.6\"/> <circle class=\"sf-cut\" cx=\"7.4\" cy=\"9.2\" r=\"1.15\"/> <circle class=\"sf-accent\" cx=\"11.6\" cy=\"9.2\" r=\"1.15\"/> </g>"
+    },
+    {
+      "id": "notifications",
+      "group": "status",
+      "name": "Notifications",
+      "replacesSFSymbol": "bell",
+      "semantic": "orange",
+      "microEffect": "Velvety bell swings with soft chime clapper",
+      "svgMarkup": "<g class=\"sf-bell\"> <path class=\"sf-body\" d=\"M12 3.2a5.8 5.8 0 0 0-5.8 5.8v3.1c0 1-.45 1.95-1.2 2.6l-.35.3a1.3 1.3 0 0 0 .85 2.3h13a1.3 1.3 0 0 0 .85-2.3l-.35-.3c-.75-.65-1.2-1.6-1.2-2.6V9A5.8 5.8 0 0 0 12 3.2Z\"/> <circle class=\"sf-accent\" cx=\"12\" cy=\"19.6\" r=\"1.85\"/> <circle class=\"sf-cut\" cx=\"12\" cy=\"9.8\" r=\"1.35\"/> </g>"
+    },
+    {
+      "id": "fleet",
+      "group": "status",
+      "name": "Your fleet",
+      "replacesSFSymbol": "shippingbox",
+      "semantic": "violet",
+      "microEffect": "Isometric release lid lifts & chimes home",
+      "svgMarkup": "<g> <path class=\"sf-body\" d=\"M3.8 9.2 12 13.8l8.2-4.6v6.8a2.8 2.8 0 0 1-1.45 2.45l-5.3 3a2.8 2.8 0 0 1-2.9 0l-5.3-3A2.8 2.8 0 0 1 3.8 16V9.2Z\"/> </g> <g class=\"sf-lid\"> <path class=\"sf-body-dim\" d=\"M10.7 3a2.6 2.6 0 0 1 2.6 0l6.2 3.5a1 1 0 0 1 0 1.74L12 12.4 4.5 8.24a1 1 0 0 1 0-1.74L10.7 3Z\"/> <path class=\"sf-accent-stroke\" d=\"M9.6 7.7 12 6.2l2.4 1.5\"/> </g>"
+    },
+    {
+      "id": "vault",
+      "group": "status",
+      "name": "Vault & security",
+      "replacesSFSymbol": "lock.shield",
+      "semantic": "green",
+      "microEffect": "Soft shield settles & keyhole locks",
+      "svgMarkup": "<path class=\"sf-body\" d=\"M12 2.8 4.4 5.8v5.8c0 4.9 3.2 8.2 7.6 9.6 4.4-1.4 7.6-4.7 7.6-9.6V5.8L12 2.8Z\"/> <g class=\"sf-lock\"> <circle class=\"sf-cut\" cx=\"12\" cy=\"10.4\" r=\"2.2\"/> <rect class=\"sf-cut\" x=\"10.8\" y=\"11.4\" width=\"2.4\" height=\"3.8\" rx=\"1.1\"/> <circle class=\"sf-accent\" cx=\"12\" cy=\"10.4\" r=\"1\"/> </g>"
+    },
+    {
+      "id": "folder",
+      "group": "status",
+      "name": "Backup location",
+      "replacesSFSymbol": "folder",
+      "semantic": "violet",
+      "microEffect": "Soft folder tab lifts gently",
+      "svgMarkup": "<path class=\"sf-body-dim sf-lid\" d=\"M3.2 6.8a2.8 2.8 0 0 1 2.8-2.8h3.4c.9 0 1.75.42 2.3 1.14l.8 1.06H18a2.8 2.8 0 0 1 2.8 2.8v2H3.2V6.8Z\"/> <rect class=\"sf-body\" x=\"2.8\" y=\"8.2\" width=\"18.4\" height=\"11.8\" rx=\"3.8\"/> <rect class=\"sf-accent\" x=\"7.4\" y=\"13.1\" width=\"9.2\" height=\"2\" rx=\"1\"/>"
+    },
+    {
+      "id": "checked",
+      "group": "status",
+      "name": "Done / Checked",
+      "replacesSFSymbol": "checkmark.circle.fill",
+      "semantic": "green",
+      "microEffect": "Soft check badge draws & pops with satisfaction",
+      "svgMarkup": "<circle class=\"sf-body\" cx=\"12\" cy=\"12\" r=\"8.8\"/> <path class=\"sf-cut-stroke sf-check\" d=\"M8.3 12.2 10.9 14.8 15.9 9.4\"/>"
+    },
+    {
+      "id": "working",
+      "group": "status",
+      "name": "Working",
+      "replacesSFSymbol": "circle.dotted",
+      "semantic": "green",
+      "microEffect": "Calm breathing orbit signals live progress",
+      "svgMarkup": "<g class=\"sf-orbit\"> <circle class=\"sf-body-dim\" cx=\"12\" cy=\"5.2\" r=\"2.3\"/> <circle class=\"sf-body\" cx=\"18.2\" cy=\"14.8\" r=\"2.3\"/> <circle class=\"sf-accent\" cx=\"5.8\" cy=\"14.8\" r=\"2.3\"/> </g>"
+    },
+    {
+      "id": "warning",
+      "group": "status",
+      "name": "Attention",
+      "replacesSFSymbol": "exclamationmark.triangle",
+      "semantic": "orange",
+      "microEffect": "Soft rounded beacon gives warm double nod",
+      "svgMarkup": "<g class=\"sf-nod\"> <path class=\"sf-body\" d=\"M9.6 4.4a2.8 2.8 0 0 1 4.8 0l6.2 10.7a2.8 2.8 0 0 1-2.4 4.2H5.8a2.8 2.8 0 0 1-2.4-4.2L9.6 4.4Z\"/> <rect class=\"sf-cut\" x=\"10.9\" y=\"8.6\" width=\"2.2\" height=\"4.5\" rx=\"1.1\"/> <circle class=\"sf-cut\" cx=\"12\" cy=\"15.3\" r=\"1.2\"/> </g>"
+    },
+    {
+      "id": "delete",
+      "group": "status",
+      "name": "Delete",
+      "replacesSFSymbol": "trash",
+      "semantic": "red",
+      "microEffect": "Soft lid tips back cleanly before removal",
+      "svgMarkup": "<g class=\"sf-trash-lid\"> <rect class=\"sf-body-dim\" x=\"4.5\" y=\"5.6\" width=\"15\" height=\"2.6\" rx=\"1.3\"/> <rect class=\"sf-body-dim\" x=\"9.2\" y=\"3.2\" width=\"5.6\" height=\"2.4\" rx=\"1.2\"/> </g> <path class=\"sf-body\" d=\"M6.2 9.4h11.6l-.8 9.2a2.6 2.6 0 0 1-2.6 2.4H9.6A2.6 2.6 0 0 1 7 18.6l-.8-9.2Z\"/> <rect class=\"sf-cut\" x=\"9.6\" y=\"12.2\" width=\"1.7\" height=\"5.4\" rx=\"0.85\"/> <rect class=\"sf-cut\" x=\"12.7\" y=\"12.2\" width=\"1.7\" height=\"5.4\" rx=\"0.85\"/>"
+    }
+  ]
+}

@@ -73,6 +73,18 @@ enum FleetStyle {
     /// The brand's soft accent (`#ecebff`) and its ink (`#111213`), for the places that carry the mark itself.
     static let accentSoft = Color(red: 0xEC / 255, green: 0xEB / 255, blue: 0xFF / 255)
     static let ink = Color(red: 0x11 / 255, green: 0x12 / 255, blue: 0x13 / 255)
+    /// **The colours of the three cloud logos that the app draws itself**: AWS, Google Cloud and Azure on the server
+    /// step (`HyperscalerMark` in `AutoServersLaunchView.swift`). A logo keeps its brand's own colours, as `CloudLogo`'s,
+    /// `BrandMark`'s and `ServiceMark`'s do (app/UI-PATTERNS.md), and no other view takes one of these.
+    enum HyperscalerColors {
+        static let awsOrange = Color(red: 1, green: 0x99 / 255, blue: 0)
+        static let googleBlue = Color(red: 0x42 / 255, green: 0x85 / 255, blue: 0xF4 / 255)
+        static let googleRed = Color(red: 0xEA / 255, green: 0x43 / 255, blue: 0x35 / 255)
+        static let googleGreen = Color(red: 0x34 / 255, green: 0xA8 / 255, blue: 0x53 / 255)
+        static let googleYellow = Color(red: 0xFB / 255, green: 0xBC / 255, blue: 0x05 / 255)
+        static let azureBlue = Color(red: 0, green: 0x78 / 255, blue: 0xD4 / 255)
+        static let azureCyan = Color(red: 0x50 / 255, green: 0xE6 / 255, blue: 0xFF / 255)
+    }
 
     /// **The higher-contrast scheme he gets when he turns on Increase Contrast** (Apple: provide "a higher contrast
     /// color scheme when the system setting Increase Contrast is turned on"; the app read no contrast at all). One

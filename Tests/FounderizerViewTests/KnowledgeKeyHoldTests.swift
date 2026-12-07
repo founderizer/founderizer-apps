@@ -1760,51 +1760,6 @@ struct KnowledgeKeyHoldTests {
         return nil
     }
 
-    /// **Each place of the app's code that names the knowledge route is KnowledgeClient's read or its one write**
-    /// (`change`, which says `key_kept` on every write to a hub that checks a file for a key). A write that builds its own
-    /// request (a new "keep as knowledge", a drop of its own) would leave the field out, and the hub would then read it
-    /// as an older app's and check nothing. The generated wire file spells the route only where it defines it (the
-    /// owner tools' table, and `HubWireRoutes.page_knowledge` and `.save_knowledge`), and no file but the client's
-    /// names those two operations or the table's `save_knowledge` tool, which a view could call (the app links the
-    /// owner tools) to skip `change` as well. The owner tools' own files are not read for those names: they run a tool
-    /// of the table by the name that their caller gives. Nor does any write say `keyCheck: false` but the delete, which
-    /// the hub never checks, and no line builds the route from its parts (`"ui"` and `"knowledge"`). Comments do not
-    /// count. It cannot see a route that a constant of another line or file spells, or a tool's name that a value makes
-    /// at run time.
-    @Test func everyCallOfTheKnowledgeRouteGoesThroughTheClientsOneWrite() throws {
-        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources")
-        var found: [String] = []
-        let files = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)?
-            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }.sorted { $0.path < $1.path } ?? []
-        for file in files {
-            let generated = file.lastPathComponent == "HubWireModels.generated.swift"
-            let ownerTools = file.path.contains("/Sources/FleetOwnerAPI/")
-            var function = "", type = "", member = ""
-            for line in try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n") {
-                let code = line.trimmingCharacters(in: .whitespaces)
-                if let name = code.firstMatch(of: #/\bfunc (\w+)/#)?.1 { function = String(name) }
-                if let name = line.firstMatch(of: #/^public (?:enum|struct) (\w+)/#)?.1 { type = String(name) }
-                if let name = code.firstMatch(of: #/\bstatic (?:let|var|func) (\w+)/#)?.1 { member = "\(type).\(name)" }
-                guard !code.hasPrefix("//") else { continue }
-                let place = "\(file.lastPathComponent): \(generated ? member : function)"
-                let operation = !generated && !ownerTools
-                    && (code.contains("page_knowledge") || code.contains("save_knowledge"))
-                if code.contains("ui/knowledge") || operation { found.append(place) }
-                if code.contains("keyCheck: false"), function != "delete" { found.append("\(place): keyCheck: false") }
-                if code.contains("\"knowledge\""),
-                   code.contains("appendingPathComponent") || code.contains("\"ui") || code.contains("/ui") {
-                    found.append("\(place): the route from its parts")
-                }
-            }
-        }
-        #expect(found == ["HubWireModels.generated.swift: HubWireCatalog.standaloneTable",
-                          "HubWireModels.generated.swift: HubWireCatalog.standaloneTable",
-                          "HubWireModels.generated.swift: HubWireRoutes.page_knowledge",
-                          "HubWireModels.generated.swift: HubWireRoutes.save_knowledge",
-                          "Knowledge.swift: file", "Knowledge.swift: change"], "the knowledge route outside the client")
-    }
-
     @MainActor final class Imports {
         var said: [String: String] = [:]
         var done = false

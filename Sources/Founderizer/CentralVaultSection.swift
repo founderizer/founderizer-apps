@@ -153,6 +153,17 @@ final class CentralVaultModel {
 
     init(hub: URL) { self.hub = hub }
 
+    /// **What the move of a kept public host reads** (`target`): the hub's list of servers, the device of this Mac's
+    /// Tailscale that a host is (`MacNetwork.device(of:)`), and this Mac's own pins (`OwnerMacKeyRegistration.pins`).
+    /// A test gives its own.
+    @ObservationIgnored var listedServers: @Sendable (URL, String) async throws -> [ServerEntry] = { hub, database in
+        try await HubClient().servers(hub: hub, database: database).servers
+    }
+    @ObservationIgnored var deviceName: @Sendable (String) async -> String? = { await MacNetwork.device(of: $0) }
+    @ObservationIgnored var ownerPins: @Sendable () -> [OwnerMacKeyRegistration.Pin] = {
+        OwnerMacKeyRegistration.pins()
+    }
+
     /// The central vault serves this hub now: it sends each server its secrets by grant, so the page shows no second
     /// way to put a copy into a machine's vault.
     var inUse: Bool { served == true && reading?.central?.ok == true }
@@ -1107,11 +1118,20 @@ final class CentralVaultModel {
                         status: () async -> String? = { await MacNetwork.status() }) async throws -> InstallTarget {
         if var kept = InstallTargets.target(machine: machine, hub: hub) {
             kept.becomeRoot = kept.user != "root"
-            // A public address lets no SSH in once the machine's installer has run (`MachineReach.reaching`). The list
-            // of servers has the private address also of a server that runs no agent yet.
-            if InstallTarget.isPublicAddress(kept.host),
-               let address = try await HubClient().servers(hub: hub, database: database).servers
-                   .first(where: { $0.name == machine })?.address {
+            // A public address lets no SSH in once the machine's installer has run (`MachineReach.reaching`). It moves
+            // only to an address of this Mac's own records (the coordinator's decision (c) of bind-tools round 17): the
+            // private address of the owner tools' pin of that origin, beside this Mac's own install there
+            // (`InstallTargets.ownPins`; the Door area's D17-MUST, fix 2), its host key read against the pin alone;
+            // else the address that the list of servers gives, only when this Mac's own Tailscale names it as that
+            // machine, as the owner's access line takes an address (`OwnerAccessModel.connection`). Never the list's
+            // word alone.
+            let own = InstallTargets.ownPins(hub: hub, pins: ownerPins())
+            if let pinned = OwnerMacKeyRegistration.pinnedMove(kept, pins: own) {
+                kept = pinned
+            } else if InstallTarget.isPublicAddress(kept.host),
+                      let address = try await listedServers(hub, database)
+                          .first(where: { $0.name == machine })?.address,
+                      await deviceName(address) == machine {
                 kept = MachineReach(address: address).reaching(kept)
             }
             return kept
@@ -1193,7 +1213,7 @@ final class CentralVaultModel {
         switch outcome {
         case .root(let byOwnerAccess):
             rootRouteStops[machine] = nil
-            InstallTargets.remember(target, machine: machine, hub: hub)
+            InstallTargets.remember(target, machine: machine, hub: hub, writer: .rootRoute)
             if byOwnerAccess { route.ledger.recordAdded(account) }
             route.ledger.recordPlain(account, now: now)
             Self.log.notice("\(machine, privacy: .public): root answered this Mac's own key at \(target.host, privacy: .public):\(target.port, privacy: .public)\(byOwnerAccess ? ", after the owner access key put it there" : "", privacy: .public), and this Mac keeps that connection")

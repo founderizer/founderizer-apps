@@ -241,7 +241,8 @@ final class MobileClient: Sendable {
         configuration.timeoutIntervalForRequest = idle
         configuration.timeoutIntervalForResource = whole
         if let protocolClass { configuration.protocolClasses = [protocolClass] + (configuration.protocolClasses ?? []) }
-        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        // The hub transport of every client (C4-S6): no redirect, and a cloud hub's pin and this phone's certificate.
+        return HubSessions.session(configuration: configuration)
     }
 
     static func address(_ text: String) throws -> URL {
@@ -854,15 +855,5 @@ struct HubInviteLink: Equatable, Sendable {
             return HubInviteLink(hub: hub, code: formatted, codeKind: .enroll, bind: bind)
         }
         return HubInviteLink(hub: hub, code: rawCode, codeKind: claimHint ? .claim : .enroll, bind: bind)
-    }
-}
-
-/// The hub is one address inside the tailnet. A redirect would take the phone somewhere else, so there are none.
-private final class NoRedirects: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }

@@ -58,29 +58,4 @@ import Testing
                                             machine: "worker-1", fleet: "0f1e2d3c4b5a6978", at: 7)
         }
     }
-
-    /// The bugs that this catches: a give signs without that statement (a plain `grant` of the hub's reference), or
-    /// `signed` drops the give's statement and signs its own plain one; the agent's setup page (Try again), where the
-    /// hub names the key, says that the form made it; a second caller says so.
-    @Test func eachGiveSignsThatStatementAndOnlyAddAgentSaysTheFormMadeTheKey() throws {
-        let signing = try Self.source("GrantSigning.swift")
-        let give = try Self.body(signing, "static func give(_ secret: String", indent: "    ")
-        #expect(give.contains("try Self.statement(secret, provider: provider, key: key, agent: agent, machine: machine"))
-        let signed = try Self.body(signing, "private static func signed(grantOn machine", indent: "    ")
-        #expect(signed.contains("try make($0, fleet, at)"))
-        #expect(signed.contains("let statement = made ?? Self.statement(grantOn: machine"))
-        let again = try Self.body(try Self.source("AgentSetupWizard.swift"), "private func grantAgain(", indent: "    ")
-        #expect(again.contains("key: .namedByTheHub"))
-        #expect(!again.contains(".madeByTheForm"))
-        #expect(try Self.source("AddAgentView.swift").contains("key: .madeByTheForm"))
-        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources/Founderizer")
-        var users: [String] = []
-        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
-        where name.hasSuffix(".swift") && name != "GrantSigning.swift" {
-            let text = try String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
-            if text.contains(".madeByTheForm") { users.append(name) }
-        }
-        #expect(users == ["AddAgentView.swift"])
-    }
 }

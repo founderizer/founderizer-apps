@@ -102,9 +102,49 @@ public enum HubRootRoute {
         return await known(node.name) ? node.name : nil
     }
 
-    /// Whether this Mac's own `known_hosts` has a line for `host`: `ssh-keygen -F`, which reads hashed lines too.
-    public static func knownHost(_ host: String) async -> Bool {
-        (try? await Shell.local("/usr/bin/ssh-keygen", ["-F", host], nil, 20))?.ok == true
+    /// **Whether this Mac's own known_hosts files have a line for `host`**: `ssh-keygen -F`, which reads hashed lines
+    /// too, in each file that `ssh` itself reads for that host (`knownHostsFiles`; the Door area's NIT of bind-tools
+    /// round 15), with the target's `user` and `port` where they are given, as the owner's configuration can name
+    /// other files for them. A host of another shape than an address or a name has none. `run`: a test's; else
+    /// `knownHostsRunner`.
+    public static func knownHost(_ host: String, user: String? = nil, port: Int? = nil,
+                                 run: ShellRunner = knownHostsRunner) async -> Bool {
+        guard host.range(of: "^[A-Za-z0-9_][A-Za-z0-9._:-]*$", options: .regularExpression) != nil,
+              user.map({ $0.range(of: "^[A-Za-z0-9_][A-Za-z0-9._-]*$", options: .regularExpression) != nil }) ?? true
+        else { return false }
+        for file in await knownHostsFiles(of: host, user: user, port: port, run: run)
+        where FileManager.default.fileExists(atPath: file) {
+            if (try? await run("/usr/bin/ssh-keygen", ["-F", host, "-f", file], nil, 20))?.ok == true { return true }
+        }
+        return false
+    }
+
+    /// **The runner of a call of `knownHost` that gives none**: this Mac's own programs. A test that must see what such
+    /// a call reads (a rule that must not count the owner's known_hosts, `MachineChecksModel.met`) gives one that
+    /// answers for its own made-up hosts from a known_hosts file of its own, and passes every other call on to the
+    /// runner of before, which it puts back at its end (the Door area's SHOULD of bind-tools round 19).
+    nonisolated(unsafe) public static var knownHostsRunner: ShellRunner = Shell.local
+
+    /// The known_hosts files that `ssh` reads for `host`: the values of `userknownhostsfile` and `globalknownhostsfile`
+    /// that `ssh -G -l <user> -p <port> -- <host>` prints with the owner's own configuration, with `~` for this user's
+    /// home; the files of `ssh`'s own default when it prints none. `ssh -G` prints the files of one line with a space
+    /// between them (OpenSSH on macOS 27: "userknownhostsfile ~/.ssh/known_hosts ~/.ssh/known_hosts2"), so each word
+    /// is one, and the rest of the line, whole, is one too, for a path with a space.
+    static func knownHostsFiles(of host: String, user: String? = nil, port: Int? = nil,
+                                run: ShellRunner = Shell.local) async -> [String] {
+        let asked = (user.map { ["-l", $0] } ?? []) + (port.map { ["-p", String($0)] } ?? []) + ["--", host]
+        let said = (try? await run("/usr/bin/ssh", ["-G"] + asked, nil, 20))?.lines ?? []
+        let home = NSHomeDirectory()
+        func expanded(_ path: String) -> String { path.hasPrefix("~/") ? home + "/" + path.dropFirst(2) : path }
+        let files = said.flatMap { line -> [String] in
+            let words = line.split(separator: " ", maxSplits: 1).map(String.init)
+            guard words.count == 2, ["userknownhostsfile", "globalknownhostsfile"].contains(words[0].lowercased())
+            else { return [] }
+            let each = words[1].split(separator: " ").map { expanded(String($0)) }
+            return each.count > 1 ? each + [expanded(words[1])] : each
+        }
+        return files.isEmpty ? [home + "/.ssh/known_hosts", home + "/.ssh/known_hosts2", "/etc/ssh/ssh_known_hosts"]
+            : files
     }
 
     /// The arguments of one try: app mode with `keyFile` alone, as root, with the strict host key rule and the

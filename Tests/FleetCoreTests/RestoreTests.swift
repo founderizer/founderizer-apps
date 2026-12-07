@@ -99,16 +99,43 @@ private func manifest(_ fields: [String: Any]) throws -> FleetManifest {
     }
 }
 
-/// Artifacts stage 1 (H4 release 1): the Mac app accepts `pages/PG-<id>/<file>` members before backups start writing
-/// them, while still refusing malformed paths under `pages/`.
+/// A copy's artifact files, `pages/PG-<id>/<path>`, by the hub's one rule: the `names` of `app/vectors/page-box.json`,
+/// which the hub's test (test_page_store) reads too. The bug (C5): the app's rule and the hub's drift apart, so the app
+/// shows and sends a copy whose member the hub's restore refuses (a seventh part, an extension that the box does not
+/// serve, an id of 19 digits), or refuses one that the hub takes.
 @Test func takesACopyThatCarriesArtifactFiles() throws {
+    let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("vectors").appendingPathComponent("page-box.json")
+    let names = try #require((JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])?["names"]
+        as? [String: Any])
+    #expect(names["longest"] as? Int == FleetManifest.pagePathLongest)
+    #expect(names["depth"] as? Int == FleetManifest.pageDepth)
+    #expect(names["part_longest"] as? Int == FleetManifest.pagePartLongest)
+    #expect(Set(names["extensions"] as? [String] ?? []) == FleetManifest.pageExtensions)
+    let groups = try #require(names["refused"] as? [String: [String]])
+    #expect(Set(groups.keys) == ["deploy", "instructions", "tools"])
+    #expect(Set(groups.values.joined()) == FleetManifest.pageRefusedNames)
+    #expect(names["refused_endings"] as? [String] == FleetManifest.pageRefusedEndings)
+    #expect(Set(names["devices"] as? [String] ?? []) == FleetManifest.pageDevices)
+    #expect(Set(names["deploy_tops"] as? [String] ?? []) == FleetManifest.pageDeployTops)
+    #expect(names["deploy_extension"] as? String == FleetManifest.pageDeployExtension)
+    let members = try #require(names["members"] as? [[String: Any]])
+    var taken = 0, refused = 0
+    for item in members {
+        let name = try #require(item["name"] as? String), member = try #require(item["member"] as? Bool)
+        #expect(FleetManifest.isPageMember(name) == member, "\(item["why"] ?? name)")
+        if member { taken += 1 } else { refused += 1 }
+    }
+    #expect(taken > 0 && refused > 0)
+    // and the check of a whole copy takes it by that rule
     let sha = String(repeating: "c", count: 64)
     let valid: [String: Any] = ["fleet.sqlite3": ["bytes": 4096, "sha256": String(repeating: "a", count: 64)],
                                 "pages/PG-12/index.html": ["bytes": 128, "sha256": sha],
                                 "pages/PG-12/sub/app.js": ["bytes": 64, "sha256": sha]]
     #expect(FleetManifest.pagesMember == "pages/")
     #expect(throws: Never.self) { try manifest(["files": valid]).check() }
-    for bad in ["pages/other/index.html", "pages/PG-12/../evil.html", "pages/PG-12/.hidden.html", "pages/PG-12/"] {
+    for bad in ["pages/other/index.html", "pages/PG-12/../evil.html", "pages/PG-12/a/b/c/d/e/f/g.js",
+                "pages/PG-12/run.py"] {
         #expect(throws: RestoreError.notACopy) {
             try manifest(["files": ["fleet.sqlite3": ["bytes": 4096, "sha256": sha],
                                     bad: ["bytes": 1, "sha256": sha]]]).check()

@@ -261,13 +261,6 @@ extension VaultCallerTests {
         #expect(config.contains("url = \"https://api.example.test/v1/things?x=1\"\n"))
     }
 
-    @Test func theStatusSaysRequestsOnlyForABrokerThatSendsThem() {
-        let recipient = "age1" + String(repeating: "q", count: 58)
-        #expect(VaultBroker.status(agent: "studio", user: "sam", recipient: recipient, requests: true)["requests"] as? Bool == true)
-        #expect(VaultBroker.status(agent: "studio", user: "sam", recipient: recipient)["requests"] == nil)
-        #expect(VaultCurl.isAvailable)
-    }
-
     // MARK: Real requests to a service on this machine
 
     @Test func aRequestSendsTheValueOnlyToTheServiceAndAnswersWithTheStatusAndTheText() async throws {

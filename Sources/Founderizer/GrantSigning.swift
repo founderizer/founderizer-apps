@@ -203,7 +203,9 @@ enum GrantSigning {
 
     /// Authorize the default for just the values this action put into the vault. Its status can still
     /// predate the intake, so read the current catalog standing. The vault also checks the actual value
-    /// and preserves every signed unpool when it receives a default pool statement.
+    /// and preserves every signed unpool when it receives a default pool statement. An action that gives
+    /// the door a value calls this only after the door's grant (`DoorKeys.put`), or not at all
+    /// (`SecretEntryView.proceed`): the standing and the vault keep it out of the pool only from then on.
     static func afterIntake(_ logins: Set<String>, store: FleetStore, hub: URL, database: String) async {
         guard !logins.isEmpty, store.hub == hub, store.state?.db == database,
               store.state?.ui_features?.contains("pool_default") == true,

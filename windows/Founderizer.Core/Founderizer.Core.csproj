@@ -18,6 +18,8 @@
   <ItemGroup>
     <!-- The marks' outlines as FleetMark draws them (Tests/FleetMarkTests/MarkVectorsTests.swift writes the file). -->
     <EmbeddedResource Include="../../vectors/agent-marks.json" LogicalName="agent-marks.json" />
+    <!-- The 32 Soft Foundry icons, the owner's approved catalog of 5 December 2026 (SoftFoundryIcons.cs). -->
+    <EmbeddedResource Include="../../vectors/soft-foundry-icons.json" LogicalName="soft-foundry-icons.json" />
   </ItemGroup>
   <!-- A tester build only (Directory.Build.props, FounderizerTesterOn): the line of release/tester-key.pub becomes the
        constant TesterManifest.KeyLine, so the file is the line's one copy and a signed build holds no tester key.

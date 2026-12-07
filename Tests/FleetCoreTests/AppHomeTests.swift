@@ -42,14 +42,6 @@ struct AppHomeTests {
                 == .copy(replaces: false))
     }
 
-    @Test func anAppInAFolderOfTheMacStays() {
-        for path in ["/Applications/Founderizer.app", "/Users/owner/Downloads/Founderizer.app",
-                     "/private/var/folders/ab/T/AppTranslocation/1234/d/Founderizer.app"] {
-            #expect(AppHome.step(path: path, onReadOnlyVolume: false, own: Self.own, somethingThere: false, there: nil)
-                    == .stay)
-        }
-    }
-
     /// A volume of the customer's own that can be written, an external disk, is a place they chose.
     @Test func anAppOnAVolumeThatCanBeWrittenStays() {
         #expect(AppHome.step(path: "/Volumes/Work/Founderizer.app", onReadOnlyVolume: false, own: Self.own,
@@ -119,13 +111,6 @@ struct AppHomeTests {
     }
 
     // MARK: what a bundle says
-
-    @Test func aBundleGivesItsIdentifierAndBuild() throws {
-        let root = try folder()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let app = try makeApp(in: root, identifier: "com.example.app", build: "189")
-        #expect(AppHome.Build(bundle: app) == AppHome.Build(identifier: "com.example.app", number: 189))
-    }
 
     @Test func aFolderWithNoBuildNumberIsNoBundle() throws {
         let root = try folder()

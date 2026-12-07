@@ -26,6 +26,10 @@ final class OwnerKeyModel {
     /// Where the keeping of the connection to the hub's server stands in this run of the app (`Remembering`).
     @ObservationIgnored private var remembering = Remembering.due
     @ObservationIgnored private var registered: Double?
+    /// Not before this time, the next read of the hub's own record (`prove`).
+    @ObservationIgnored private var proveAfter = 0.0
+    /// How long this Mac waits between two reads of the hub's own record while the hub takes its key.
+    private static let proofEvery: TimeInterval = 86_400
     /// This Mac could not register its key by itself, and the hub knows it by its address alone.
     private(set) var cannot = false
 
@@ -89,12 +93,25 @@ final class OwnerKeyModel {
                                  takesKeys: store.state?.ui_features?.contains(OwnerMacKey.feature) == true,
                                  fresh: store.isFresh, remembered: remembering.remembered, tries: tries, registered: registered,
                                  now: now.timeIntervalSince1970) {
-        case .nothing: return
+        case .nothing:
+            // Once a day while the hub takes this Mac's key: the hub's own record marks the key of this Mac that it
+            // names (`proveRecorded`).
+            if held, !refused, remembering.remembered, now.timeIntervalSince1970 >= proveAfter { await prove(store) }
+            return
         case .remember:
             // Once in each run: the connection to the hub's server, kept for a day on which this Mac has lost its
-            // key and so reads no list of servers. A read that failed is tried again ten minutes later.
+            // key and so reads no list of servers. A read that failed is tried again ten minutes later. Over that
+            // connection the hub's own record then marks the key of this Mac that it names (`prove`), also a key
+            // that a claim made, which no registration proves.
             guard !remembering.waits(at: now.timeIntervalSince1970) else { return }
-            remembering = await hubServer(store) == .unknown ? .after(Date().timeIntervalSince1970 + VaultTries.wait) : .kept
+            if await hubServer(store) == .unknown {
+                remembering = .after(Date().timeIntervalSince1970 + VaultTries.wait)
+            } else {
+                // The window went to another hub during the read: no SSH for a hub that it does not show.
+                guard store.hub == hub, !Task.isCancelled else { return }
+                remembering = .kept
+                await prove(store)
+            }
         case .register:
             await round(store)
         }
@@ -108,18 +125,15 @@ final class OwnerKeyModel {
         guard store.hub == hub, !Task.isCancelled else { return }
         do {
             guard case .target(let target) = reach else { throw OwnerMacKeyRegistration.Failure.noValue }
-            try await OwnerMacKeyRegistration.run(hub: hub, post: { target, body in
+            // The record after the promotion goes only over the route of a proof that this Mac's own kept connections
+            // give, as root (`OwnerMacKeyRegistration.proofTarget`), never over this target of the hub's pages.
+            let proof = try await OwnerMacKeyRegistration.run(hub: hub, post: { target, body in
                     try await OwnerMacKeyRegistration.post(hub: target, body: body)
                 },
-                read: { program in
-                    // As the user that this Mac logs in as, which is enough when that user runs the hub. Else as
-                    // root, which reads the file as its owner (`OwnerMacKeyRegistration.program`).
-                    let own = try? await SSHRun.run(OwnerMacKeyRegistration.arguments(
-                        target: target, program: program, asRoot: false), to: target, timeout: 60).output
-                    if let own, OwnerMacKeyRegistration.value(own) != nil || !target.becomeRoot { return own }
-                    return try await SSHRun.run(OwnerMacKeyRegistration.arguments(
-                        target: target, program: program, asRoot: true), to: target, timeout: 60).output
-                })
+                read: { try await Self.read($0, on: target) },
+                routes: Self.routes(hub: hub), pins: OwnerMacKeyRegistration.pins(),
+                asRoot: { try await Self.asRoot($0, $1) })
+            Self.note(proof, after: "its registration")
             tries = nil
             cannot = false
             registered = now
@@ -137,6 +151,52 @@ final class OwnerKeyModel {
             if OwnerKeyPlan.cannot(reach: reach, failures: failed.failures) { cannot = true }
             Self.log.notice("this Mac could not register its key for the hub: \(String(describing: error), privacy: .public)")
         }
+    }
+
+    /// **The hub's own record marks the key of this Mac that it names** (`OwnerMacKeyRegistration.proveRecorded`), as
+    /// root over the route of a proof that this Mac's own kept connections give (`OwnerMacKeyRegistration.proofTarget`,
+    /// by the hub's number and never by a name of the hub's pages): once in each run, then once a day. A read that
+    /// failed comes again the next day; the key heals by the keys of before meanwhile.
+    private func prove(_ store: FleetStore) async {
+        proveAfter = Date().timeIntervalSince1970 + Self.proofEvery
+        Self.note(await OwnerMacKeyRegistration.proveRecorded(hub: hub, routes: Self.routes(hub: hub),
+                                                              pins: OwnerMacKeyRegistration.pins(),
+                                                              asRoot: { try await Self.asRoot($0, $1) }),
+                  after: "its daily read")
+    }
+
+    /// **The connections that a proof is chosen from: every one that this Mac keeps for the hub's machines**
+    /// (`InstallTargets.routes`), never a list of the names that the hub's pages give (the Door area's NIT of round
+    /// 15: a test reads it).
+    static func routes(hub: URL) -> [OwnerMacKeyRegistration.Route] { InstallTargets.routes(hub: hub) }
+
+    /// One line of the log for each read of the hub's own record.
+    private static func note(_ proof: OwnerMacKeyRegistration.Proof, after step: String) {
+        let said: String
+        switch proof {
+        case .proven: said = "the hub's own server holds the SHA-256 of a key of this Mac: it is the proven key"
+        case .notProven: said = "the hub's own record proved no key of this Mac"
+        case .noRoute: said = "no connection of this Mac's own to the hub's number: no key of this Mac is proven"
+        }
+        log.notice("\(step, privacy: .public): \(said, privacy: .public)")
+    }
+
+    /// The record's program as root over `target` (`OwnerMacKeyRegistration.proofTarget`).
+    private nonisolated static func asRoot(_ target: InstallTarget, _ program: String) async throws -> String {
+        try await SSHRun.run(OwnerMacKeyRegistration.arguments(target: target, program: program, asRoot: true),
+                             to: target, timeout: 60).output
+    }
+
+    /// **A program on the hub's server**, over the pinned SSH of `target`: as the user that this Mac logs in as, which
+    /// is enough when that user runs the hub. Else as root, which reads the file as its owner
+    /// (`OwnerMacKeyRegistration.program`). The one-time value of a registration only: no proof goes this way
+    /// (`asRoot`).
+    private nonisolated static func read(_ program: String, on target: InstallTarget) async throws -> String {
+        let own = try? await SSHRun.run(OwnerMacKeyRegistration.arguments(
+            target: target, program: program, asRoot: false), to: target, timeout: 60).output
+        if let own, OwnerMacKeyRegistration.value(own) != nil || !target.becomeRoot { return own }
+        return try await SSHRun.run(OwnerMacKeyRegistration.arguments(
+            target: target, program: program, asRoot: true), to: target, timeout: 60).output
     }
 
     /// **How this Mac reaches the hub's own server**: as `OwnerAccessModel` reaches each server, from the hub's list

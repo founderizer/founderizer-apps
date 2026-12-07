@@ -51,7 +51,7 @@ internal sealed class FirstRunHost : Grid
     /// <summary><paramref name="named"/> gets the title of each page that opens: the window's name of its page, for
     /// assistive apps. <paramref name="sample"/>: a proofs' build only, a state of the first run to show in place of the
     /// store's.</summary>
-    public FirstRunHost(SetupStore store, PcTailscale pc, TailscaleSetup tailscale, Action addThisPc, DispatcherQueue queue, Action<string> named,
+    public FirstRunHost(SetupStore store, PcTailscale pc, TailscaleSetup tailscale, Action addThisPc, Action joinWithACode, DispatcherQueue queue, Action<string> named,
                         IntPtr window = default, Func<Founderizer.Setup.Cloud.CloudProvider, bool>? holds = null,
                         Func<SetupState?>? sample = null)
     {
@@ -64,6 +64,7 @@ internal sealed class FirstRunHost : Grid
             Pc = pc,
             Tailscale = tailscale,
             AddThisPc = addThisPc,
+            JoinWithACode = joinWithACode,
             ReduceMotion = () => !settings.AnimationsEnabled,
             Queue = queue,
             Window = window,

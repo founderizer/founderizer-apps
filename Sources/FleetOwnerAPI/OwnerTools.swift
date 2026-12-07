@@ -29,8 +29,9 @@ public struct OwnerContext: Sendable {
     /// **The program of the app that replaced this one** (`ProgramRelay`), which takes a call after an update: `main`
     /// gives the program behind its start path, a test its own. None refuses each call after an update.
     public var relay: ProgramRelay?
-    /// **The cloud's own programs on this computer** (`aws`, `az`, `gcloud`), for the three tools of a cloud
-    /// (`OwnerCloud`): `main` gives this computer's, a test its own.
+    /// **The cloud's own programs on this computer** (`aws`, `az`, `gcloud`, and `ssh-add` and `ssh-keygen` for the
+    /// check that a public key is this computer's), for the three tools of a cloud (`OwnerCloud`): `main` gives this
+    /// computer's, a test its own.
     public var programs: CloudPrograms
 
     public init(hubSetting: @escaping @Sendable () -> String?, transport: HubTransport, home: URL, userAgent: String,
@@ -301,7 +302,9 @@ public final class OwnerTools: @unchecked Sendable {
             let hub = OwnerHub(base: base, transport: context.transport, userAgent: context.userAgent,
                                clientLabel: context.clientLabel,
                                lockFile: FleetClientBuild.current.clientDirectory(in: home).appendingPathComponent("lock"),
-                               ownerKey: { OwnerComputerKey.find(base: $0, home: home) })
+                               ownerKey: { OwnerComputerKey.find(base: $0, home: home) },
+                               otherKeys: { OwnerComputerKey.others(base: $0, number: $1, home: home) },
+                               keepKey: { OwnerComputerKey.promote(base: $0, number: $1, key: $2, home: home) })
             changing.hub = hub
             return (hub, true)
         }
@@ -351,7 +354,7 @@ public final class OwnerTools: @unchecked Sendable {
         // **The three tools of a cloud** (design 9) run the cloud's own program on this computer, and call no hub.
         if OwnerCloud.names.contains(name), tool.kind == .swift {
             return OwnerCloud.call(name, arguments?.object ?? [:], recipes: table.cloudRecipes,
-                                   programs: context.programs, cancelled: cancelled)
+                                   programs: context.programs, home: context.home, cancelled: cancelled)
         }
         // `owner_mcp.py`'s `read_page` refuses a page and its words before any other check, also before a hub.
         if tool.name == "fleet_read", let refused = pageRefusal(arguments?.object ?? [:]) { return (refused, true) }

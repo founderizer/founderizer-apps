@@ -731,12 +731,14 @@ struct StartAgainTests {
         #expect(MadeServers.hubsOwn(hub: claimed, builds: [record, agent, elsewhere]) == ["101"])
     }
 
+    /// **This Mac's key for a deleted hub goes with the key that waits and the keys of before.** Bug: a `.previous`
+    /// stays behind, the owner's MCP server counts it as a key of another hub, and it claims no new hub for good.
     @Test func thisMacsKeyForAHubGoesWithTheKeyThatWaits() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("start-again-home-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: home) }
         let folder = OwnerMacKey.folder(home: home)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for name in ["100.64.0.1_8765", "100.64.0.1_8765.pending", "100.64.0.10_8765"] {
+        for name in ["100.64.0.1_8765", "100.64.0.1_8765.pending", "100.64.0.1_8765.previous", "100.64.0.10_8765"] {
             try Data("a-key-of-a-test".utf8).write(to: folder.appendingPathComponent(name))
         }
         StartAgain.forgetMacKey(hub: hub, home: home, lookup: { _ in nil })

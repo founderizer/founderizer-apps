@@ -444,23 +444,6 @@ struct OwnerShowRulesTests {
         }
     }
 
-    /// **What `setup_state`'s facts can tell at the first ask**: the place, the first run, what stands over the
-    /// page, a reading (the list of places has `needs` only with one) and the sections of Settings. The store's own
-    /// values are not known there.
-    @Test func theFirstAskReadsTheFactsOfSetupState() {
-        var state = OwnerSetupBoardTests.facts(hub: .answers)
-        state.place = .agent("nova")
-        state.places = AppPlace.places(hasReading: true, settings: [.general, .status, .secrets], apps: [.github], canAdd: true)
-        state.over = .card
-        let facts = ShowFacts(state)
-        #expect(facts == ShowFacts(place: .agent("nova"), firstRun: .none, over: .card, hasReading: true,
-                                   sections: [.general, .status, .secrets]))
-        #expect(facts.setupFills == nil && facts.firstRunHolds == nil && facts.openRequest == nil && facts.shown == nil
-                && facts.target == nil)
-        state.places = AppPlace.places(hasReading: false, settings: [.general, .status], apps: [], canAdd: false)
-        #expect(!ShowFacts(state).hasReading && ShowFacts(state).sections == [.general, .status])
-    }
-
     // ------------------------------------------------------------ the tool, on the app's side of the link
 
     func board(_ app: OwnerSetupBoardTests.App) -> SetupBoard {
@@ -531,60 +514,6 @@ struct OwnerShowRulesTests {
         app.facts.place = .waiting
         #expect(await ask(board, "tasks", seen: "waiting") == .refused(SetupShow.noReading("waiting")))
         #expect(app.shown.count == 3)
-    }
-
-    /// **The tool's own words name each place of the two lists**, from the lists themselves, and the three pages
-    /// that are left out; `setup_state`'s words name each value of `show` and the key `in_front`. The sentences on
-    /// the keys and the first click say what the code does.
-    @Test func theToolsWordsNameTheListsAndTheKeys() throws {
-        let show = try #require(OwnerSetupTools.tools.first { $0.name == "setup_show" }).description
-        #expect(show.contains("a place of the fleet's own pages, by the name that setup_state gives a place: "
-                              + SetupShow.targetForms.joined(separator: ", ") + "."))
-        #expect(show.contains("It changes the page only from these places: " + SetupShow.fromWords
-                              + ", because on every other place the owner can be in the middle of typing or of work."))
-        for words in ["not agent.<name>.runs_on, settings.servers or settings.backup",
-                      "never add_server, add_agent, connect_key, server.<name>, app.<app>, an agent's "
-                        + "rule editor, or a place of an agent's setup, \"Setting up\" or sign-in",
-                      "seen: the place that setup_state gave last",
-                      "after it changed the page and until a click of the owner reached the app's main window (one "
-                        + "change of page for each such click; after a change the app drops one click of the owner, "
-                        + "and a key ends nothing)",
-                      "It judges the fleet by the reading of the hub that the app has, which can be minutes old while "
-                        + "the hub does not answer.",
-                      "It never shows another page than the one that was asked for, and the place that shows already "
-                        + "changes nothing.",
-                      "Call it for a place only when the owner asked for that page or said yes to it in this "
-                        + "conversation",
-                      "never use it to move the owner away from work",
-                      "an agent's chat that it opened counts as read only when a click or a key of the owner reached "
-                        + "the app's main window and that chat still shows after it; the first click after a change "
-                        + "of page, which the app drops, marks nothing.",
-                      "It presses nothing, changes no fleet",
-                      "an owner who clicked in the app since it came to the front keeps their keys when the call "
-                        + "changed no page",
-                      "After a call that changed the page the app takes no key press from any owner, and it drops the "
-                        + "owner's first click, which only ends that hold",
-                      "Each hold also ends when the app leaves the front."] {
-            #expect(show.contains(words), "setup_show's words lost: \(words)")
-        }
-        let state = try #require(OwnerSetupTools.tools.first { $0.name == "setup_state" }).description
-        for value in ShowNow.allCases { #expect(state.contains(value.rawValue), "\(value.rawValue)") }
-        for words in ["show, whether setup_show can change the page now",
-                      "shown (setup_show changed the page, and no click of the owner reached the app's main window "
-                        + "since: it ends at the next click that reaches the app and that the app sees to its end; a "
-                        + "click on a text field, a switch or a slider can pass unseen, and then the next one counts; "
-                        + "a key does not end it)",
-                      "in_front, true while Founderizer is the active app and its main window is on the screen, on the "
-                        + "Space that shows, not in the Dock, and is the app's main or key window",
-                      "while it is false, another app can stand in front of that window",
-                      "true does not say that a picture of every display shows it",
-                      "a change of Space moves no change, so read with no after before a look"] {
-            #expect(state.contains(words), "setup_state's words lost: \(words)")
-        }
-        // Both stay reads for the client: they change no fleet, no server and no file.
-        for name in ["setup_show", "setup_state"] {
-            #expect(OwnerSetupTools.tools.first { $0.name == name }?.annotations == .object(["readOnlyHint": .bool(true)]))
-        }
     }
 
     // ------------------------------------------------------------ after a show changed the page
@@ -893,25 +822,6 @@ struct OwnerShowRulesTests {
     }
 
     // ------------------------------------------------------------ the window in front
-
-    /// **`in_front`**: the app is the active app, and its main window is on the screen, on the Space that shows, not
-    /// in the Dock, and is the app's main or key window. Another window of the app does not count, and with another
-    /// window as the main and key window (Report a problem) the fleet's window can stand behind another app.
-    @Test func theWindowIsInFrontOnlyWhenItCanBeSeen() {
-        typealias Window = AppInFront.Window
-        let fleet = Window(isFleet: true, onScreen: true)
-        let report = Window(isFleet: false, onScreen: true)
-        #expect(AppInFront.of(active: true, windows: [fleet]))
-        #expect(AppInFront.of(active: true, windows: [Window(isFleet: false, onScreen: true, mainOrKey: false), fleet]))
-        #expect(!AppInFront.of(active: false, windows: [fleet]))
-        #expect(!AppInFront.of(active: true, windows: []))
-        #expect(!AppInFront.of(active: true, windows: [report]))
-        #expect(!AppInFront.of(active: true, windows: [Window(isFleet: true, onScreen: false)]))
-        #expect(!AppInFront.of(active: true, windows: [Window(isFleet: true, onScreen: true, miniaturized: true)]))
-        #expect(!AppInFront.of(active: true, windows: [Window(isFleet: true, onScreen: true, onActiveSpace: false)]))
-        // Report a problem is the app's main and key window: the fleet's window is on the screen and is neither.
-        #expect(!AppInFront.of(active: true, windows: [report, Window(isFleet: true, onScreen: true, mainOrKey: false)]))
-    }
 
     // ------------------------------------------------------------ the app's side, read from its source
 

@@ -1,0 +1,1892 @@
+{
+  "made_by": "app/vectors/makers/page_box.py",
+  "names": {
+    "about": "A member of a backup copy is an artifact's file when it is pages/PG-<id>/<path>: an id of 1 to 18 digits with no zero in front, and a path of at most `longest` characters and `depth` parts, each part of ASCII letters, digits, \".\", \"_\" and \"-\" (the pattern `part`), of at most `part_longest` characters, with no \".\" first or last, with no name of `devices` as its text before its first \".\", and in no case of its letters one of `refused` or a name that ends in one of `refused_endings`; the last part ends in one of `extensions`, as written; and no file whose extension is `deploy_extension` is below a first part that is one of `deploy_tops`, in any case. `refused` holds the files from which a tool that a session runs in the folder takes code or commands, an AI runtime's instructions and settings, which a later session there reads as its rules, and a deploy's server code: no part of a path, a file or a folder, takes one at any depth. `devices` are Windows' device names, in small letters. page_names.py holds the rule for the hub's restore (page_backup_member), for the files of a version (page_path_valid) and for the helper that sends them (fleet.collect_page); the Mac app's check of a copy (FleetRestore.Manifest.isPageMember) is tested against this file. The rule's limit: a tool that reads another name, or that loads what a page file names in its content (a CSS file's @plugin or @config line for Tailwind, for example), run by a session's own choice in a page folder, can still run a file that another session put there.",
+    "longest": 200,
+    "depth": 6,
+    "part": "[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,118}[A-Za-z0-9_-])?",
+    "part_longest": 120,
+    "extensions": [
+      "css",
+      "csv",
+      "html",
+      "jpg",
+      "js",
+      "json",
+      "png",
+      "svg",
+      "txt",
+      "webp",
+      "woff2"
+    ],
+    "refused": {
+      "tools": [
+        "bs-config.js",
+        "bs-config.json",
+        "composer.json",
+        "deno.json",
+        "firebase.json",
+        "gatsby-config.js",
+        "gatsby-node.js",
+        "gruntfile.js",
+        "gulpfile.babel.js",
+        "gulpfile.esm.js",
+        "gulpfile.js",
+        "jakefile.js",
+        "jsconfig.json",
+        "node_modules",
+        "nodemon.json",
+        "now.json",
+        "nx.json",
+        "package-lock.json",
+        "package.json",
+        "tsconfig.json",
+        "vercel.json",
+        "webpackfile.js",
+        "wrangler.json"
+      ],
+      "instructions": [
+        ".agents",
+        ".aider.conf.yml",
+        ".claude",
+        ".clinerules",
+        ".codex",
+        ".continue",
+        ".cursor",
+        ".cursorrules",
+        ".gemini",
+        ".github",
+        ".grok",
+        ".grok-plugin",
+        ".husky",
+        ".junie",
+        ".kiro",
+        ".mcp.json",
+        ".opencode",
+        ".roo",
+        ".roorules",
+        ".vscode",
+        ".windsurf",
+        ".windsurfrules",
+        "agent.md",
+        "agents.md",
+        "agents.override.md",
+        "claude.local.md",
+        "claude.md",
+        "crush.json",
+        "gemini.md",
+        "opencode.json",
+        "opencode.jsonc"
+      ],
+      "deploy": [
+        "_worker.js",
+        "middleware.js"
+      ]
+    },
+    "refused_endings": [
+      ".config.js",
+      ".config.json",
+      ".conf.js",
+      ".conf.json"
+    ],
+    "devices": [
+      "aux",
+      "com0",
+      "com1",
+      "com2",
+      "com3",
+      "com4",
+      "com5",
+      "com6",
+      "com7",
+      "com8",
+      "com9",
+      "con",
+      "lpt0",
+      "lpt1",
+      "lpt2",
+      "lpt3",
+      "lpt4",
+      "lpt5",
+      "lpt6",
+      "lpt7",
+      "lpt8",
+      "lpt9",
+      "nul",
+      "prn"
+    ],
+    "deploy_tops": [
+      "api",
+      "functions",
+      "netlify"
+    ],
+    "deploy_extension": "js",
+    "members": [
+      {
+        "name": "pages/PG-1/index.html",
+        "member": true,
+        "why": "the page of an artifact"
+      },
+      {
+        "name": "pages/PG-123456789012345678/index.html",
+        "member": true,
+        "why": "an id of 18 digits"
+      },
+      {
+        "name": "pages/PG-7/assets/app.js",
+        "member": true,
+        "why": "a file in a folder"
+      },
+      {
+        "name": "pages/PG-7/a/b/c/d/e/f.css",
+        "member": true,
+        "why": "a path of 6 parts"
+      },
+      {
+        "name": "pages/PG-7/_x/-y.json",
+        "member": true,
+        "why": "parts that start with _ and -"
+      },
+      {
+        "name": "pages/PG-7/data.v2.csv",
+        "member": true,
+        "why": "dots inside a name"
+      },
+      {
+        "name": "pages/PG-7/a..txt",
+        "member": true,
+        "why": "two dots inside a name"
+      },
+      {
+        "name": "pages/PG-7/agents.md.txt",
+        "member": true,
+        "why": "a name that only starts with agents.md"
+      },
+      {
+        "name": "pages/PG-7/fonts/Inter.woff2",
+        "member": true,
+        "why": "a font"
+      },
+      {
+        "name": "pages/PG-7/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt",
+        "member": true,
+        "why": "a path of 200 characters"
+      },
+      {
+        "name": "pages/PG-7/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.css",
+        "member": true,
+        "why": "a part of 120 characters"
+      },
+      {
+        "name": "pages/PG-7/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.txt",
+        "member": false,
+        "why": "a path of 201 characters"
+      },
+      {
+        "name": "pages/PG-7/ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.css",
+        "member": false,
+        "why": "a part of 121 characters"
+      },
+      {
+        "name": "pages/PG-7/a/b/c/d/e/f/g.js",
+        "member": false,
+        "why": "a path of 7 parts"
+      },
+      {
+        "name": "pages/PG-0/index.html",
+        "member": false,
+        "why": "the id 0"
+      },
+      {
+        "name": "pages/PG-01/index.html",
+        "member": false,
+        "why": "a zero in front of the id"
+      },
+      {
+        "name": "pages/PG-1234567890123456789/index.html",
+        "member": false,
+        "why": "an id of 19 digits"
+      },
+      {
+        "name": "pages/PG-/index.html",
+        "member": false,
+        "why": "no id"
+      },
+      {
+        "name": "pages/PG-\u0661/index.html",
+        "member": false,
+        "why": "a digit that is not ASCII"
+      },
+      {
+        "name": "pages/PG-\uff11/index.html",
+        "member": false,
+        "why": "a full-width digit"
+      },
+      {
+        "name": "pages/pg-1/index.html",
+        "member": false,
+        "why": "pg- in small letters"
+      },
+      {
+        "name": "Pages/PG-1/index.html",
+        "member": false,
+        "why": "Pages with a capital"
+      },
+      {
+        "name": "/pages/PG-1/index.html",
+        "member": false,
+        "why": "a slash in front"
+      },
+      {
+        "name": "pages/PG-1",
+        "member": false,
+        "why": "no path"
+      },
+      {
+        "name": "pages/PG-1/",
+        "member": false,
+        "why": "an empty path"
+      },
+      {
+        "name": "pages/PG-1/index.html/",
+        "member": false,
+        "why": "a slash at the end"
+      },
+      {
+        "name": "pages/PG-1/a//b.txt",
+        "member": false,
+        "why": "an empty part"
+      },
+      {
+        "name": "pages/PG-1/.hidden.txt",
+        "member": false,
+        "why": "a name that starts with a dot"
+      },
+      {
+        "name": "pages/PG-1/../x.txt",
+        "member": false,
+        "why": "a part .."
+      },
+      {
+        "name": "pages/PG-1/a/./b.txt",
+        "member": false,
+        "why": "a part ."
+      },
+      {
+        "name": "pages/PG-1/Agents.MD/x.txt",
+        "member": false,
+        "why": "a folder AGENTS.md, in any case"
+      },
+      {
+        "name": "pages/PG-1/index",
+        "member": false,
+        "why": "no extension"
+      },
+      {
+        "name": "pages/PG-1/index.",
+        "member": false,
+        "why": "an empty extension"
+      },
+      {
+        "name": "pages/PG-1/run.py",
+        "member": false,
+        "why": "an extension that the box does not serve"
+      },
+      {
+        "name": "pages/PG-1/index.HTML",
+        "member": false,
+        "why": "an extension in capitals"
+      },
+      {
+        "name": "pages/PG-1/a b.txt",
+        "member": false,
+        "why": "a space"
+      },
+      {
+        "name": "pages/PG-1/a\\b.txt",
+        "member": false,
+        "why": "a backslash"
+      },
+      {
+        "name": "pages/PG-1/caf\u00e9.txt",
+        "member": false,
+        "why": "a letter that is not ASCII"
+      },
+      {
+        "name": "pages/PG-1/index.html\n",
+        "member": false,
+        "why": "a line end at the end"
+      },
+      {
+        "name": "pages/PG-1/a\u0000.txt",
+        "member": false,
+        "why": "a zero character"
+      },
+      {
+        "name": "pages/PG-1/owner-access.key",
+        "member": false,
+        "why": "the name of a copy's key"
+      },
+      {
+        "name": "pages/PG-1/x/owner-access.pub.",
+        "member": false,
+        "why": "the name of a copy's key, with a dot after it"
+      },
+      {
+        "name": "pages/PG-3/claude.md.txt",
+        "member": true,
+        "why": "a name that only starts with claude.md"
+      },
+      {
+        "name": "pages/PG-3/packages.json",
+        "member": true,
+        "why": "a name near package.json"
+      },
+      {
+        "name": "pages/PG-3/config.js",
+        "member": true,
+        "why": "config.js alone, with no name before .config.js"
+      },
+      {
+        "name": "pages/PG-3/site.configs.js",
+        "member": true,
+        "why": "a name near .config.js"
+      },
+      {
+        "name": "pages/PG-3/vite.config.json.txt",
+        "member": true,
+        "why": "a name that only holds .config.json"
+      },
+      {
+        "name": "pages/PG-3/Webpack.CONFIG.json",
+        "member": false,
+        "why": "a name that ends in .config.json, in capitals"
+      },
+      {
+        "name": "pages/PG-3/astro.config.js/index.html",
+        "member": false,
+        "why": "a folder that ends in .config.js"
+      },
+      {
+        "name": "pages/PG-4/gulpfile.js./index.js",
+        "member": false,
+        "why": "a folder gulpfile.js with a last dot, which Windows drops"
+      },
+      {
+        "name": "pages/PG-4/a./x.txt",
+        "member": false,
+        "why": "a folder with a last dot"
+      },
+      {
+        "name": "pages/PG-4/a /x.txt",
+        "member": false,
+        "why": "a folder with a last space"
+      },
+      {
+        "name": "pages/PG-4/a.b/x.txt",
+        "member": true,
+        "why": "a folder with a dot inside"
+      },
+      {
+        "name": "pages/PG-4/con.js",
+        "member": false,
+        "why": "a Windows device name: con"
+      },
+      {
+        "name": "pages/PG-4/NUL.txt",
+        "member": false,
+        "why": "a Windows device name in capitals: NUL"
+      },
+      {
+        "name": "pages/PG-4/assets/Lpt1/a.css",
+        "member": false,
+        "why": "a folder with a Windows device name: lpt1"
+      },
+      {
+        "name": "pages/PG-4/com0.json",
+        "member": false,
+        "why": "a Windows device name: com0"
+      },
+      {
+        "name": "pages/PG-4/aux.min.js",
+        "member": false,
+        "why": "a Windows device name before the first dot: aux"
+      },
+      {
+        "name": "pages/PG-4/prn/index.html",
+        "member": false,
+        "why": "a folder with a Windows device name: prn"
+      },
+      {
+        "name": "pages/PG-4/console.js",
+        "member": true,
+        "why": "a name that starts with con"
+      },
+      {
+        "name": "pages/PG-4/com10.txt",
+        "member": true,
+        "why": "com and two digits"
+      },
+      {
+        "name": "pages/PG-4/conf.js",
+        "member": true,
+        "why": "conf.js alone, with no name before .conf.js"
+      },
+      {
+        "name": "pages/PG-4/Karma.CONF.js",
+        "member": false,
+        "why": "a name that ends in .conf.js, in capitals"
+      },
+      {
+        "name": "pages/PG-4/tauri.conf.json",
+        "member": false,
+        "why": "a name that ends in .conf.json"
+      },
+      {
+        "name": "pages/PG-4/x.conf.txt",
+        "member": true,
+        "why": "a name that holds .conf before another extension"
+      },
+      {
+        "name": "pages/PG-5/api/x.js",
+        "member": false,
+        "why": "a .js file below a top folder api: a deploy's server code"
+      },
+      {
+        "name": "pages/PG-5/api/data.json",
+        "member": true,
+        "why": "a .json file below a top folder api"
+      },
+      {
+        "name": "pages/PG-5/assets/api/x.js",
+        "member": true,
+        "why": "a .js file below a folder api that is not a top folder"
+      },
+      {
+        "name": "pages/PG-5/FUNCTIONS/a/b.js",
+        "member": false,
+        "why": "a .js file deeper below a top folder functions, in capitals"
+      },
+      {
+        "name": "pages/PG-5/Netlify/edge-functions/a.js",
+        "member": false,
+        "why": "a .js file below a top folder netlify"
+      },
+      {
+        "name": "pages/PG-5/netlify/style.css",
+        "member": true,
+        "why": "a .css file below a top folder netlify"
+      },
+      {
+        "name": "pages/PG-5/functions.js",
+        "member": true,
+        "why": "a file functions.js at the top"
+      },
+      {
+        "name": "pages/PG-5/api.js",
+        "member": true,
+        "why": "a file api.js at the top"
+      },
+      {
+        "name": "pages/PG-3/_worker.js",
+        "member": false,
+        "why": "deploy: _worker.js, a file"
+      },
+      {
+        "name": "pages/PG-3/_worker.js/index.html",
+        "member": false,
+        "why": "deploy: _worker.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/_WORKER.js",
+        "member": false,
+        "why": "deploy: _worker.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/_WORKER.JS/app.js",
+        "member": false,
+        "why": "deploy: _worker.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/_worker.js./index.html",
+        "member": false,
+        "why": "deploy: _worker.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/middleware.js",
+        "member": false,
+        "why": "deploy: middleware.js, a file"
+      },
+      {
+        "name": "pages/PG-3/middleware.js/index.html",
+        "member": false,
+        "why": "deploy: middleware.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/MIDDLEWARE.js",
+        "member": false,
+        "why": "deploy: middleware.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/MIDDLEWARE.JS/app.js",
+        "member": false,
+        "why": "deploy: middleware.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/middleware.js./index.html",
+        "member": false,
+        "why": "deploy: middleware.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.agents",
+        "member": false,
+        "why": "instructions: .agents, a file"
+      },
+      {
+        "name": "pages/PG-3/.agents/index.html",
+        "member": false,
+        "why": "instructions: .agents, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.AGENTS",
+        "member": false,
+        "why": "instructions: .agents in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.AGENTS/app.js",
+        "member": false,
+        "why": "instructions: .agents in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.agents./index.html",
+        "member": false,
+        "why": "instructions: .agents with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.aider.conf.yml",
+        "member": false,
+        "why": "instructions: .aider.conf.yml, a file"
+      },
+      {
+        "name": "pages/PG-3/.aider.conf.yml/index.html",
+        "member": false,
+        "why": "instructions: .aider.conf.yml, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.AIDER.CONF.yml",
+        "member": false,
+        "why": "instructions: .aider.conf.yml in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.AIDER.CONF.YML/app.js",
+        "member": false,
+        "why": "instructions: .aider.conf.yml in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.aider.conf.yml./index.html",
+        "member": false,
+        "why": "instructions: .aider.conf.yml with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.claude",
+        "member": false,
+        "why": "instructions: .claude, a file"
+      },
+      {
+        "name": "pages/PG-3/.claude/index.html",
+        "member": false,
+        "why": "instructions: .claude, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CLAUDE",
+        "member": false,
+        "why": "instructions: .claude in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CLAUDE/app.js",
+        "member": false,
+        "why": "instructions: .claude in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.claude./index.html",
+        "member": false,
+        "why": "instructions: .claude with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.clinerules",
+        "member": false,
+        "why": "instructions: .clinerules, a file"
+      },
+      {
+        "name": "pages/PG-3/.clinerules/index.html",
+        "member": false,
+        "why": "instructions: .clinerules, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CLINERULES",
+        "member": false,
+        "why": "instructions: .clinerules in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CLINERULES/app.js",
+        "member": false,
+        "why": "instructions: .clinerules in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.clinerules./index.html",
+        "member": false,
+        "why": "instructions: .clinerules with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.codex",
+        "member": false,
+        "why": "instructions: .codex, a file"
+      },
+      {
+        "name": "pages/PG-3/.codex/index.html",
+        "member": false,
+        "why": "instructions: .codex, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CODEX",
+        "member": false,
+        "why": "instructions: .codex in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CODEX/app.js",
+        "member": false,
+        "why": "instructions: .codex in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.codex./index.html",
+        "member": false,
+        "why": "instructions: .codex with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.continue",
+        "member": false,
+        "why": "instructions: .continue, a file"
+      },
+      {
+        "name": "pages/PG-3/.continue/index.html",
+        "member": false,
+        "why": "instructions: .continue, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CONTINUE",
+        "member": false,
+        "why": "instructions: .continue in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CONTINUE/app.js",
+        "member": false,
+        "why": "instructions: .continue in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.continue./index.html",
+        "member": false,
+        "why": "instructions: .continue with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.cursor",
+        "member": false,
+        "why": "instructions: .cursor, a file"
+      },
+      {
+        "name": "pages/PG-3/.cursor/index.html",
+        "member": false,
+        "why": "instructions: .cursor, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CURSOR",
+        "member": false,
+        "why": "instructions: .cursor in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CURSOR/app.js",
+        "member": false,
+        "why": "instructions: .cursor in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.cursor./index.html",
+        "member": false,
+        "why": "instructions: .cursor with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.cursorrules",
+        "member": false,
+        "why": "instructions: .cursorrules, a file"
+      },
+      {
+        "name": "pages/PG-3/.cursorrules/index.html",
+        "member": false,
+        "why": "instructions: .cursorrules, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CURSORRULES",
+        "member": false,
+        "why": "instructions: .cursorrules in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.CURSORRULES/app.js",
+        "member": false,
+        "why": "instructions: .cursorrules in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.cursorrules./index.html",
+        "member": false,
+        "why": "instructions: .cursorrules with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.gemini",
+        "member": false,
+        "why": "instructions: .gemini, a file"
+      },
+      {
+        "name": "pages/PG-3/.gemini/index.html",
+        "member": false,
+        "why": "instructions: .gemini, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GEMINI",
+        "member": false,
+        "why": "instructions: .gemini in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GEMINI/app.js",
+        "member": false,
+        "why": "instructions: .gemini in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.gemini./index.html",
+        "member": false,
+        "why": "instructions: .gemini with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.github",
+        "member": false,
+        "why": "instructions: .github, a file"
+      },
+      {
+        "name": "pages/PG-3/.github/index.html",
+        "member": false,
+        "why": "instructions: .github, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GITHUB",
+        "member": false,
+        "why": "instructions: .github in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GITHUB/app.js",
+        "member": false,
+        "why": "instructions: .github in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.github./index.html",
+        "member": false,
+        "why": "instructions: .github with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.grok",
+        "member": false,
+        "why": "instructions: .grok, a file"
+      },
+      {
+        "name": "pages/PG-3/.grok/index.html",
+        "member": false,
+        "why": "instructions: .grok, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GROK",
+        "member": false,
+        "why": "instructions: .grok in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GROK/app.js",
+        "member": false,
+        "why": "instructions: .grok in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.grok./index.html",
+        "member": false,
+        "why": "instructions: .grok with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.grok-plugin",
+        "member": false,
+        "why": "instructions: .grok-plugin, a file"
+      },
+      {
+        "name": "pages/PG-3/.grok-plugin/index.html",
+        "member": false,
+        "why": "instructions: .grok-plugin, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GROK-PLUGIN",
+        "member": false,
+        "why": "instructions: .grok-plugin in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.GROK-PLUGIN/app.js",
+        "member": false,
+        "why": "instructions: .grok-plugin in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.grok-plugin./index.html",
+        "member": false,
+        "why": "instructions: .grok-plugin with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.husky",
+        "member": false,
+        "why": "instructions: .husky, a file"
+      },
+      {
+        "name": "pages/PG-3/.husky/index.html",
+        "member": false,
+        "why": "instructions: .husky, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.HUSKY",
+        "member": false,
+        "why": "instructions: .husky in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.HUSKY/app.js",
+        "member": false,
+        "why": "instructions: .husky in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.husky./index.html",
+        "member": false,
+        "why": "instructions: .husky with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.junie",
+        "member": false,
+        "why": "instructions: .junie, a file"
+      },
+      {
+        "name": "pages/PG-3/.junie/index.html",
+        "member": false,
+        "why": "instructions: .junie, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.JUNIE",
+        "member": false,
+        "why": "instructions: .junie in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.JUNIE/app.js",
+        "member": false,
+        "why": "instructions: .junie in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.junie./index.html",
+        "member": false,
+        "why": "instructions: .junie with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.kiro",
+        "member": false,
+        "why": "instructions: .kiro, a file"
+      },
+      {
+        "name": "pages/PG-3/.kiro/index.html",
+        "member": false,
+        "why": "instructions: .kiro, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.KIRO",
+        "member": false,
+        "why": "instructions: .kiro in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.KIRO/app.js",
+        "member": false,
+        "why": "instructions: .kiro in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.kiro./index.html",
+        "member": false,
+        "why": "instructions: .kiro with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.mcp.json",
+        "member": false,
+        "why": "instructions: .mcp.json, a file"
+      },
+      {
+        "name": "pages/PG-3/.mcp.json/index.html",
+        "member": false,
+        "why": "instructions: .mcp.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.MCP.json",
+        "member": false,
+        "why": "instructions: .mcp.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.MCP.JSON/app.js",
+        "member": false,
+        "why": "instructions: .mcp.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.mcp.json./index.html",
+        "member": false,
+        "why": "instructions: .mcp.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.opencode",
+        "member": false,
+        "why": "instructions: .opencode, a file"
+      },
+      {
+        "name": "pages/PG-3/.opencode/index.html",
+        "member": false,
+        "why": "instructions: .opencode, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.OPENCODE",
+        "member": false,
+        "why": "instructions: .opencode in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.OPENCODE/app.js",
+        "member": false,
+        "why": "instructions: .opencode in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.opencode./index.html",
+        "member": false,
+        "why": "instructions: .opencode with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.roo",
+        "member": false,
+        "why": "instructions: .roo, a file"
+      },
+      {
+        "name": "pages/PG-3/.roo/index.html",
+        "member": false,
+        "why": "instructions: .roo, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.ROO",
+        "member": false,
+        "why": "instructions: .roo in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.ROO/app.js",
+        "member": false,
+        "why": "instructions: .roo in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.roo./index.html",
+        "member": false,
+        "why": "instructions: .roo with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.roorules",
+        "member": false,
+        "why": "instructions: .roorules, a file"
+      },
+      {
+        "name": "pages/PG-3/.roorules/index.html",
+        "member": false,
+        "why": "instructions: .roorules, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.ROORULES",
+        "member": false,
+        "why": "instructions: .roorules in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.ROORULES/app.js",
+        "member": false,
+        "why": "instructions: .roorules in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.roorules./index.html",
+        "member": false,
+        "why": "instructions: .roorules with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.vscode",
+        "member": false,
+        "why": "instructions: .vscode, a file"
+      },
+      {
+        "name": "pages/PG-3/.vscode/index.html",
+        "member": false,
+        "why": "instructions: .vscode, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.VSCODE",
+        "member": false,
+        "why": "instructions: .vscode in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.VSCODE/app.js",
+        "member": false,
+        "why": "instructions: .vscode in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.vscode./index.html",
+        "member": false,
+        "why": "instructions: .vscode with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.windsurf",
+        "member": false,
+        "why": "instructions: .windsurf, a file"
+      },
+      {
+        "name": "pages/PG-3/.windsurf/index.html",
+        "member": false,
+        "why": "instructions: .windsurf, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.WINDSURF",
+        "member": false,
+        "why": "instructions: .windsurf in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.WINDSURF/app.js",
+        "member": false,
+        "why": "instructions: .windsurf in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.windsurf./index.html",
+        "member": false,
+        "why": "instructions: .windsurf with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/.windsurfrules",
+        "member": false,
+        "why": "instructions: .windsurfrules, a file"
+      },
+      {
+        "name": "pages/PG-3/.windsurfrules/index.html",
+        "member": false,
+        "why": "instructions: .windsurfrules, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.WINDSURFRULES",
+        "member": false,
+        "why": "instructions: .windsurfrules in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/.WINDSURFRULES/app.js",
+        "member": false,
+        "why": "instructions: .windsurfrules in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/.windsurfrules./index.html",
+        "member": false,
+        "why": "instructions: .windsurfrules with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/agent.md",
+        "member": false,
+        "why": "instructions: agent.md, a file"
+      },
+      {
+        "name": "pages/PG-3/agent.md/index.html",
+        "member": false,
+        "why": "instructions: agent.md, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/AGENT.md",
+        "member": false,
+        "why": "instructions: agent.md in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/AGENT.MD/app.js",
+        "member": false,
+        "why": "instructions: agent.md in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/agent.md./index.html",
+        "member": false,
+        "why": "instructions: agent.md with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/agents.md",
+        "member": false,
+        "why": "instructions: agents.md, a file"
+      },
+      {
+        "name": "pages/PG-3/agents.md/index.html",
+        "member": false,
+        "why": "instructions: agents.md, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/AGENTS.md",
+        "member": false,
+        "why": "instructions: agents.md in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/AGENTS.MD/app.js",
+        "member": false,
+        "why": "instructions: agents.md in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/agents.md./index.html",
+        "member": false,
+        "why": "instructions: agents.md with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/agents.override.md",
+        "member": false,
+        "why": "instructions: agents.override.md, a file"
+      },
+      {
+        "name": "pages/PG-3/agents.override.md/index.html",
+        "member": false,
+        "why": "instructions: agents.override.md, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/AGENTS.OVERRIDE.md",
+        "member": false,
+        "why": "instructions: agents.override.md in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/AGENTS.OVERRIDE.MD/app.js",
+        "member": false,
+        "why": "instructions: agents.override.md in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/agents.override.md./index.html",
+        "member": false,
+        "why": "instructions: agents.override.md with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/claude.local.md",
+        "member": false,
+        "why": "instructions: claude.local.md, a file"
+      },
+      {
+        "name": "pages/PG-3/claude.local.md/index.html",
+        "member": false,
+        "why": "instructions: claude.local.md, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/CLAUDE.LOCAL.md",
+        "member": false,
+        "why": "instructions: claude.local.md in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/CLAUDE.LOCAL.MD/app.js",
+        "member": false,
+        "why": "instructions: claude.local.md in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/claude.local.md./index.html",
+        "member": false,
+        "why": "instructions: claude.local.md with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/claude.md",
+        "member": false,
+        "why": "instructions: claude.md, a file"
+      },
+      {
+        "name": "pages/PG-3/claude.md/index.html",
+        "member": false,
+        "why": "instructions: claude.md, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/CLAUDE.md",
+        "member": false,
+        "why": "instructions: claude.md in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/CLAUDE.MD/app.js",
+        "member": false,
+        "why": "instructions: claude.md in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/claude.md./index.html",
+        "member": false,
+        "why": "instructions: claude.md with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/crush.json",
+        "member": false,
+        "why": "instructions: crush.json, a file"
+      },
+      {
+        "name": "pages/PG-3/crush.json/index.html",
+        "member": false,
+        "why": "instructions: crush.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/CRUSH.json",
+        "member": false,
+        "why": "instructions: crush.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/CRUSH.JSON/app.js",
+        "member": false,
+        "why": "instructions: crush.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/crush.json./index.html",
+        "member": false,
+        "why": "instructions: crush.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/gemini.md",
+        "member": false,
+        "why": "instructions: gemini.md, a file"
+      },
+      {
+        "name": "pages/PG-3/gemini.md/index.html",
+        "member": false,
+        "why": "instructions: gemini.md, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GEMINI.md",
+        "member": false,
+        "why": "instructions: gemini.md in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GEMINI.MD/app.js",
+        "member": false,
+        "why": "instructions: gemini.md in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/gemini.md./index.html",
+        "member": false,
+        "why": "instructions: gemini.md with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/opencode.json",
+        "member": false,
+        "why": "instructions: opencode.json, a file"
+      },
+      {
+        "name": "pages/PG-3/opencode.json/index.html",
+        "member": false,
+        "why": "instructions: opencode.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/OPENCODE.json",
+        "member": false,
+        "why": "instructions: opencode.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/OPENCODE.JSON/app.js",
+        "member": false,
+        "why": "instructions: opencode.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/opencode.json./index.html",
+        "member": false,
+        "why": "instructions: opencode.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/opencode.jsonc",
+        "member": false,
+        "why": "instructions: opencode.jsonc, a file"
+      },
+      {
+        "name": "pages/PG-3/opencode.jsonc/index.html",
+        "member": false,
+        "why": "instructions: opencode.jsonc, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/OPENCODE.jsonc",
+        "member": false,
+        "why": "instructions: opencode.jsonc in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/OPENCODE.JSONC/app.js",
+        "member": false,
+        "why": "instructions: opencode.jsonc in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/opencode.jsonc./index.html",
+        "member": false,
+        "why": "instructions: opencode.jsonc with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/bs-config.js",
+        "member": false,
+        "why": "tools: bs-config.js, a file"
+      },
+      {
+        "name": "pages/PG-3/bs-config.js/index.html",
+        "member": false,
+        "why": "tools: bs-config.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/BS-CONFIG.js",
+        "member": false,
+        "why": "tools: bs-config.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/BS-CONFIG.JS/app.js",
+        "member": false,
+        "why": "tools: bs-config.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/bs-config.js./index.html",
+        "member": false,
+        "why": "tools: bs-config.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/bs-config.json",
+        "member": false,
+        "why": "tools: bs-config.json, a file"
+      },
+      {
+        "name": "pages/PG-3/bs-config.json/index.html",
+        "member": false,
+        "why": "tools: bs-config.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/BS-CONFIG.json",
+        "member": false,
+        "why": "tools: bs-config.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/BS-CONFIG.JSON/app.js",
+        "member": false,
+        "why": "tools: bs-config.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/bs-config.json./index.html",
+        "member": false,
+        "why": "tools: bs-config.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/composer.json",
+        "member": false,
+        "why": "tools: composer.json, a file"
+      },
+      {
+        "name": "pages/PG-3/composer.json/index.html",
+        "member": false,
+        "why": "tools: composer.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/COMPOSER.json",
+        "member": false,
+        "why": "tools: composer.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/COMPOSER.JSON/app.js",
+        "member": false,
+        "why": "tools: composer.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/composer.json./index.html",
+        "member": false,
+        "why": "tools: composer.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/deno.json",
+        "member": false,
+        "why": "tools: deno.json, a file"
+      },
+      {
+        "name": "pages/PG-3/deno.json/index.html",
+        "member": false,
+        "why": "tools: deno.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/DENO.json",
+        "member": false,
+        "why": "tools: deno.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/DENO.JSON/app.js",
+        "member": false,
+        "why": "tools: deno.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/deno.json./index.html",
+        "member": false,
+        "why": "tools: deno.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/firebase.json",
+        "member": false,
+        "why": "tools: firebase.json, a file"
+      },
+      {
+        "name": "pages/PG-3/firebase.json/index.html",
+        "member": false,
+        "why": "tools: firebase.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/FIREBASE.json",
+        "member": false,
+        "why": "tools: firebase.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/FIREBASE.JSON/app.js",
+        "member": false,
+        "why": "tools: firebase.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/firebase.json./index.html",
+        "member": false,
+        "why": "tools: firebase.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/gatsby-config.js",
+        "member": false,
+        "why": "tools: gatsby-config.js, a file"
+      },
+      {
+        "name": "pages/PG-3/gatsby-config.js/index.html",
+        "member": false,
+        "why": "tools: gatsby-config.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GATSBY-CONFIG.js",
+        "member": false,
+        "why": "tools: gatsby-config.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GATSBY-CONFIG.JS/app.js",
+        "member": false,
+        "why": "tools: gatsby-config.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/gatsby-config.js./index.html",
+        "member": false,
+        "why": "tools: gatsby-config.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/gatsby-node.js",
+        "member": false,
+        "why": "tools: gatsby-node.js, a file"
+      },
+      {
+        "name": "pages/PG-3/gatsby-node.js/index.html",
+        "member": false,
+        "why": "tools: gatsby-node.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GATSBY-NODE.js",
+        "member": false,
+        "why": "tools: gatsby-node.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GATSBY-NODE.JS/app.js",
+        "member": false,
+        "why": "tools: gatsby-node.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/gatsby-node.js./index.html",
+        "member": false,
+        "why": "tools: gatsby-node.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/gruntfile.js",
+        "member": false,
+        "why": "tools: gruntfile.js, a file"
+      },
+      {
+        "name": "pages/PG-3/gruntfile.js/index.html",
+        "member": false,
+        "why": "tools: gruntfile.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GRUNTFILE.js",
+        "member": false,
+        "why": "tools: gruntfile.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GRUNTFILE.JS/app.js",
+        "member": false,
+        "why": "tools: gruntfile.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/gruntfile.js./index.html",
+        "member": false,
+        "why": "tools: gruntfile.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.babel.js",
+        "member": false,
+        "why": "tools: gulpfile.babel.js, a file"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.babel.js/index.html",
+        "member": false,
+        "why": "tools: gulpfile.babel.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GULPFILE.BABEL.js",
+        "member": false,
+        "why": "tools: gulpfile.babel.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GULPFILE.BABEL.JS/app.js",
+        "member": false,
+        "why": "tools: gulpfile.babel.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.babel.js./index.html",
+        "member": false,
+        "why": "tools: gulpfile.babel.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.esm.js",
+        "member": false,
+        "why": "tools: gulpfile.esm.js, a file"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.esm.js/index.html",
+        "member": false,
+        "why": "tools: gulpfile.esm.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GULPFILE.ESM.js",
+        "member": false,
+        "why": "tools: gulpfile.esm.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GULPFILE.ESM.JS/app.js",
+        "member": false,
+        "why": "tools: gulpfile.esm.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.esm.js./index.html",
+        "member": false,
+        "why": "tools: gulpfile.esm.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.js",
+        "member": false,
+        "why": "tools: gulpfile.js, a file"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.js/index.html",
+        "member": false,
+        "why": "tools: gulpfile.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GULPFILE.js",
+        "member": false,
+        "why": "tools: gulpfile.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/GULPFILE.JS/app.js",
+        "member": false,
+        "why": "tools: gulpfile.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/gulpfile.js./index.html",
+        "member": false,
+        "why": "tools: gulpfile.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/jakefile.js",
+        "member": false,
+        "why": "tools: jakefile.js, a file"
+      },
+      {
+        "name": "pages/PG-3/jakefile.js/index.html",
+        "member": false,
+        "why": "tools: jakefile.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/JAKEFILE.js",
+        "member": false,
+        "why": "tools: jakefile.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/JAKEFILE.JS/app.js",
+        "member": false,
+        "why": "tools: jakefile.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/jakefile.js./index.html",
+        "member": false,
+        "why": "tools: jakefile.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/jsconfig.json",
+        "member": false,
+        "why": "tools: jsconfig.json, a file"
+      },
+      {
+        "name": "pages/PG-3/jsconfig.json/index.html",
+        "member": false,
+        "why": "tools: jsconfig.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/JSCONFIG.json",
+        "member": false,
+        "why": "tools: jsconfig.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/JSCONFIG.JSON/app.js",
+        "member": false,
+        "why": "tools: jsconfig.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/jsconfig.json./index.html",
+        "member": false,
+        "why": "tools: jsconfig.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/node_modules",
+        "member": false,
+        "why": "tools: node_modules, a file"
+      },
+      {
+        "name": "pages/PG-3/node_modules/index.html",
+        "member": false,
+        "why": "tools: node_modules, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NODE_MODULES",
+        "member": false,
+        "why": "tools: node_modules in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NODE_MODULES/app.js",
+        "member": false,
+        "why": "tools: node_modules in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/node_modules./index.html",
+        "member": false,
+        "why": "tools: node_modules with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/nodemon.json",
+        "member": false,
+        "why": "tools: nodemon.json, a file"
+      },
+      {
+        "name": "pages/PG-3/nodemon.json/index.html",
+        "member": false,
+        "why": "tools: nodemon.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NODEMON.json",
+        "member": false,
+        "why": "tools: nodemon.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NODEMON.JSON/app.js",
+        "member": false,
+        "why": "tools: nodemon.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/nodemon.json./index.html",
+        "member": false,
+        "why": "tools: nodemon.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/now.json",
+        "member": false,
+        "why": "tools: now.json, a file"
+      },
+      {
+        "name": "pages/PG-3/now.json/index.html",
+        "member": false,
+        "why": "tools: now.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NOW.json",
+        "member": false,
+        "why": "tools: now.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NOW.JSON/app.js",
+        "member": false,
+        "why": "tools: now.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/now.json./index.html",
+        "member": false,
+        "why": "tools: now.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/nx.json",
+        "member": false,
+        "why": "tools: nx.json, a file"
+      },
+      {
+        "name": "pages/PG-3/nx.json/index.html",
+        "member": false,
+        "why": "tools: nx.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NX.json",
+        "member": false,
+        "why": "tools: nx.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/NX.JSON/app.js",
+        "member": false,
+        "why": "tools: nx.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/nx.json./index.html",
+        "member": false,
+        "why": "tools: nx.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/package-lock.json",
+        "member": false,
+        "why": "tools: package-lock.json, a file"
+      },
+      {
+        "name": "pages/PG-3/package-lock.json/index.html",
+        "member": false,
+        "why": "tools: package-lock.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/PACKAGE-LOCK.json",
+        "member": false,
+        "why": "tools: package-lock.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/PACKAGE-LOCK.JSON/app.js",
+        "member": false,
+        "why": "tools: package-lock.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/package-lock.json./index.html",
+        "member": false,
+        "why": "tools: package-lock.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/package.json",
+        "member": false,
+        "why": "tools: package.json, a file"
+      },
+      {
+        "name": "pages/PG-3/package.json/index.html",
+        "member": false,
+        "why": "tools: package.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/PACKAGE.json",
+        "member": false,
+        "why": "tools: package.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/PACKAGE.JSON/app.js",
+        "member": false,
+        "why": "tools: package.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/package.json./index.html",
+        "member": false,
+        "why": "tools: package.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/tsconfig.json",
+        "member": false,
+        "why": "tools: tsconfig.json, a file"
+      },
+      {
+        "name": "pages/PG-3/tsconfig.json/index.html",
+        "member": false,
+        "why": "tools: tsconfig.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/TSCONFIG.json",
+        "member": false,
+        "why": "tools: tsconfig.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/TSCONFIG.JSON/app.js",
+        "member": false,
+        "why": "tools: tsconfig.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/tsconfig.json./index.html",
+        "member": false,
+        "why": "tools: tsconfig.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/vercel.json",
+        "member": false,
+        "why": "tools: vercel.json, a file"
+      },
+      {
+        "name": "pages/PG-3/vercel.json/index.html",
+        "member": false,
+        "why": "tools: vercel.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/VERCEL.json",
+        "member": false,
+        "why": "tools: vercel.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/VERCEL.JSON/app.js",
+        "member": false,
+        "why": "tools: vercel.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/vercel.json./index.html",
+        "member": false,
+        "why": "tools: vercel.json with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/webpackfile.js",
+        "member": false,
+        "why": "tools: webpackfile.js, a file"
+      },
+      {
+        "name": "pages/PG-3/webpackfile.js/index.html",
+        "member": false,
+        "why": "tools: webpackfile.js, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/WEBPACKFILE.js",
+        "member": false,
+        "why": "tools: webpackfile.js in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/WEBPACKFILE.JS/app.js",
+        "member": false,
+        "why": "tools: webpackfile.js in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/webpackfile.js./index.html",
+        "member": false,
+        "why": "tools: webpackfile.js with a last dot, a folder"
+      },
+      {
+        "name": "pages/PG-3/wrangler.json",
+        "member": false,
+        "why": "tools: wrangler.json, a file"
+      },
+      {
+        "name": "pages/PG-3/wrangler.json/index.html",
+        "member": false,
+        "why": "tools: wrangler.json, a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/WRANGLER.json",
+        "member": false,
+        "why": "tools: wrangler.json in capitals, a file in a folder"
+      },
+      {
+        "name": "pages/PG-3/assets/WRANGLER.JSON/app.js",
+        "member": false,
+        "why": "tools: wrangler.json in capitals, a folder in a folder"
+      },
+      {
+        "name": "pages/PG-3/wrangler.json./index.html",
+        "member": false,
+        "why": "tools: wrangler.json with a last dot, a folder"
+      }
+    ]
+  }
+}

@@ -603,7 +603,8 @@ public actor MachineInstaller {
     /// that waits. A claim that is made again sends the key that waits, and a claim that the listener refused takes
     /// none away. The key becomes this Mac's when the installer says that it kept the SHA-256; an installer from
     /// before the key says nothing, and the key that waited then goes. A Mac that cannot write the file claims with
-    /// no key: its hub then knows it by its address until the app registers one. `home`, `session`: for a test.
+    /// no key: its hub then knows it by its address until the app registers one. A folder where the keys of before go
+    /// stops the claim before anything is sent (`OwnerMacKey.NotKept.folder`). `home`, `session`: for a test.
     public static func sendClaim(code: String, to url: URL, home: URL? = OwnerMacKey.home,
                                  session: URLSession? = nil) async throws {
         guard AppFolders.build.permitsHub(url), url.scheme == "http", let host = url.host, ClaimCode.isPrivateAddress(host),
@@ -620,14 +621,24 @@ public actor MachineInstaller {
         parts?.path = ""
         var key: String?
         // The claim's address is a number of the private network (the check above), so nothing is looked up here.
-        if let hub = parts?.url, let made = OwnerMacKey.waiting(hub: hub, home: home) ?? (try? OwnerMacKey.make()),
-           (try? OwnerMacKey.keepWaiting(made, hub: hub, home: home)) != nil {
-            key = made
-            request.setValue(OwnerMacKey.digest(made), forHTTPHeaderField: OwnerMacKey.claimHeader)
+        if let hub = parts?.url, let made = OwnerMacKey.waiting(hub: hub, home: home) ?? (try? OwnerMacKey.make()) {
+            do {
+                try OwnerMacKey.keepWaiting(made, hub: hub, home: home)
+                key = made
+                request.setValue(OwnerMacKey.digest(made), forHTTPHeaderField: OwnerMacKey.claimHeader)
+            } catch let refusal as OwnerMacKey.NotKept where refusal.folder {
+                // A folder where the keys of before go: the new key could not become this Mac's key, and a claim with
+                // no key would make the hub drop the key that it holds. So nothing is sent, as `owner_mcp.py`
+                // `claim_hub` refuses it (the Door area's D15-S1 of bind-tools round 15).
+                throw InstallError.step(String(l10n: "Claim the hub"), refusal.errorDescription ?? refusal.reason)
+            } catch {
+                // as before: a key that cannot be written goes with no key, and the hub keeps its address rule
+            }
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
-        let transport = session ?? URLSession(configuration: configuration)
+        let transport = session ?? HubSessions.session(configuration: configuration, redirects: .follow)
+        defer { if session == nil { transport.finishTasksAndInvalidate() } }
         let (data, answer) = try await transport.data(for: request, delegate: AppFolders.build.isolated ? NoRedirects() : nil)
         let said = String(decoding: data.prefix(300), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let http = answer as? HTTPURLResponse, http.statusCode == 200 else {

@@ -116,6 +116,31 @@ def owner_model_grant(hub, vault):
             "made_by": MADE_BY, "public_key": public, "cases": cases}
 
 
+def owner_launch(vault):
+    make = tools()
+    d = make.scalar("owner key", vault.P256_N)
+    public = make.point_b64(vault, d)
+    given = ["app-2", "app-1", "app-2"]
+    machines = ",".join(sorted(set(given)))
+    at = 1790000000
+    ttl = 3600
+    fields = {"v": 1, "kind": "launch", "fleet": "0123456789abcdef",
+              "machines": machines, "at": at, "expires": at + ttl}
+    if set(fields) != vault.STATEMENTS["launch"]:
+        raise SystemExit("the launch statement's fields are not vault.STATEMENTS['launch']")
+    statement = vault.canonical(fields)
+    signature = make.b64(make.der(*make.ecdsa_sign(vault, d, statement)))
+    if not vault.owner_signed({"owner_keys": [public]}, statement, signature):
+        raise SystemExit("vault.owner_signed refuses the launch vector's own signature")
+    return {"about": "The owner's signed 1-hour cloud launch authorization (vault.py STATEMENTS 'launch', "
+                     "OwnerStatement.launch): unsorted/duplicate machine names normalized to sorted unique CSV, "
+                     "at + ttl <= 3600, canonical JSON and ECDSA P-256 signature (RFC 6979).",
+            "made_by": MADE_BY, "public_key": public, "machines_given": given, "ttl": ttl,
+            "fields": fields, "statement": statement, "signature": signature}
+
+
 def python(hub, vault, releases, autopublish):
     check_seal_file(vault)
-    return {"owner-replace.json": owner_replace(vault), "owner-model-grant.json": owner_model_grant(hub, vault)}
+    return {"owner-replace.json": owner_replace(vault),
+            "owner-model-grant.json": owner_model_grant(hub, vault),
+            "owner-launch.json": owner_launch(vault)}

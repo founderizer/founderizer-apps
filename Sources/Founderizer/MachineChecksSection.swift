@@ -123,15 +123,61 @@ final class MachineChecksModel {
     /// **The user that the fleet's record put in the fields**, nil for a kept connection's. A closer look keeps no
     /// connection with that user when it is not root (`keeps`).
     private var recordUser: String?
+    /// **The host that the fleet's record put in the fields**, or to which it moved a kept host (`fleetSays`), nil for
+    /// a kept connection's and the owner's. A closer look keeps no connection with that host at a host that this Mac
+    /// has not met, and one that it keeps is the record's (`writer`; the Door area's read of bind-tools round 14,
+    /// MUST 1 (b) and (c)).
+    private var recordHost: String?
+    /// The kept connection that the page began with, and who wrote it (`InstallTargets.writer`).
+    private var kept: (host: String, user: String, writer: OwnerMacKeyRegistration.Writer?)?
 
     /// **Whether a closer look keeps the connection that it used** (`InstallTargets`): not with a user of the fleet's
     /// record other than root, also when he enters it again unchanged (the validation of 23 November 2026, M1). That
     /// user owns its `~/.ssh/authorized_keys`, so a forced command there prints what it likes for the whole session, and
     /// every root step of this Mac takes a kept connection as it is: the vault's, the owner's access line, the door's.
     /// `hub.sh` records the hub's own user, `fleet`, for its server. Root, and a user that he gave, are kept.
-    func keeps(_ target: InstallTarget) -> Bool { target.user == "root" || target.user != recordUser }
+    ///
+    /// **Nor one whose host the record gave, at a host that this Mac had not met before** (`met`: this Mac's own
+    /// `known_hosts` had a line for it before the look; the Door area's read of bind-tools round 14, MUST 1 (c)): at
+    /// port 22 the look keeps a first host key (`accept-new`), so the record could name any machine there.
+    func keeps(_ target: InstallTarget, met: Bool = true) -> Bool {
+        (target.user == "root" || target.user != recordUser) && (met || !hostOfRecord(target))
+    }
 
-    init(machine: String, hub: URL, kind: MachineCheckout, linux: Bool = false) {
+    /// **The host of `target` is one that the fleet's record gave**: in this page (`recordHost`), or the kept
+    /// connection, unchanged, that was kept before the writers were recorded, which an older build's closer look can
+    /// have kept from the record (the Door area's D16-S1 of bind-tools round 16). A kept connection whose writer is the
+    /// record never reaches a page (`InstallTargets.target`), so the record's own writer needs no branch here.
+    func hostOfRecord(_ target: InstallTarget) -> Bool {
+        if recordHost.map({ $0 == target.host }) ?? false { return true }
+        guard let kept, kept.host == target.host, kept.user == target.user else { return false }
+        return kept.writer == nil
+    }
+
+    /// A new folder of one look, mode 0700, with a name that no other run knows in advance (`mkdtemp`), or nil.
+    nonisolated static func lookFolder() -> URL? {
+        var template = Array((NSTemporaryDirectory() + "founderizer-look-XXXXXXXX").utf8CString)
+        guard mkdtemp(&template) != nil else { return nil }
+        return URL(fileURLWithPath: String(decoding: template.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
+                                           as: UTF8.self), isDirectory: true)
+    }
+
+    /// **Who wrote the connection that a closer look keeps** (`InstallTargets.remember`): the record (`record`) when
+    /// its host or its user is the record's, also when he entered it again unchanged; the writer of the kept connection
+    /// when it is that one unchanged; else the owner, who gave it in the fields.
+    func writer(of target: InstallTarget) -> OwnerMacKeyRegistration.Writer? {
+        if let kept, kept.host == target.host, kept.user == target.user { return kept.writer }
+        if hostOfRecord(target) || recordUser.map({ $0 == target.user }) == true { return .record }
+        return .owner
+    }
+
+    /// This Mac's own pins of the owner tools (`OwnerMacKeyRegistration.pins`): a test gives its own.
+    private let pins: @Sendable () -> [OwnerMacKeyRegistration.Pin]
+
+    init(machine: String, hub: URL, kind: MachineCheckout, linux: Bool = false,
+         pins: @escaping @Sendable () -> [OwnerMacKeyRegistration.Pin] = { OwnerMacKeyRegistration.pins() }) {
+        self.pins = pins
+        met = { target in Self.metByOwnRecords(target, hub: hub, pins: pins()) }
         self.machine = machine
         self.kind = kind
         self.linux = linux
@@ -141,6 +187,7 @@ final class MachineChecksModel {
             portGivenFor = kept.portGivenFor
             if !kept.portIsOwners { recordPort = port }
             settled = true
+            self.kept = (kept.host, kept.user, InstallTargets.writer(machine: machine, hub: hub))
         }
     }
 
@@ -169,14 +216,17 @@ final class MachineChecksModel {
     func fleetSays(_ reach: MachineReach?, address: String? = nil) {
         // A connection kept from an install names the public address that was typed, where the machine lets no SSH
         // in once its installer has run: it goes to the private address the fleet reports (`MachineReach.reaching`).
-        if !asksForTheMachine { host = MachineReach(address: reach?.address ?? address).reaching(target).host }
+        if !asksForTheMachine {
+            let reached = MachineReach(address: reach?.address ?? address).reaching(target).host
+            if reached != host { host = reached; recordHost = reached }
+        }
         guard let reach else { return }
         fleetReach = reach
         fleetHasNoConnection = reach.onRecord == nil
         guard !settled, !asksForTheMachine, let known = reach.onRecord else { return }
         settled = true
         host = known.address; user = known.user; port = String(known.port)
-        recordPort = port; recordUser = user
+        recordPort = port; recordUser = user; recordHost = host
     }
 
     /// Back to the fleet's own record, after the owner opened the fields and would rather not.
@@ -184,7 +234,7 @@ final class MachineChecksModel {
         guard let known = fleetReach?.onRecord else { return }
         host = known.address; user = known.user; port = String(known.port)
         identityFile = nil
-        portGivenFor = nil; typedPort = false; recordPort = port; recordUser = user
+        portGivenFor = nil; typedPort = false; recordPort = port; recordUser = user; recordHost = host
         asksForTheMachine = false
     }
 
@@ -246,7 +296,8 @@ final class MachineChecksModel {
     func check(hub: URL) {
         guard canStart() else { return }
         failure = nil
-        run(InstallPlan.check(target: target, machine: kind), as: .checking, hub: hub)
+        let kind = kind
+        run({ InstallPlan.check(target: $0, machine: kind) }, as: .checking, hub: hub)
     }
 
     /// Restarts that machine over the same SSH connection, waits for it to come back, and reads its checks again.
@@ -255,8 +306,9 @@ final class MachineChecksModel {
     func restart(hub: URL) {
         guard canStart() else { return }
         failure = nil
-        run(InstallPlan.restart(target: target, machine: kind), as: .restarting(says: String(l10n: "Restarting \(machine)…")),
-            hub: hub)
+        let kind = kind
+        run({ InstallPlan.restart(target: $0, machine: kind) },
+            as: .restarting(says: String(l10n: "Restarting \(machine)…")), hub: hub)
     }
 
     /// Updates one agent's helper on that machine over the same connection its checks come over: the checkout onto
@@ -272,7 +324,8 @@ final class MachineChecksModel {
     func update(agent: String, hub: URL, user: String? = nil) {
         guard canStart() else { return }
         updateFailure = nil
-        run(InstallPlan.update(target: target, machine: kind, agent: agent, user: user),
+        let kind = kind
+        run({ InstallPlan.update(target: $0, machine: kind, agent: agent, user: user) },
             as: .updating(agent: agent, says: String(l10n: "Updating Founderizer on \(agent.agentLabel)'s server…")), hub: hub)
     }
 
@@ -283,12 +336,81 @@ final class MachineChecksModel {
         if updating != nil { updateFailure = says } else { failure = says }
     }
 
-    /// One plan over the owner's own connection: each step's line while it runs, then the checklist it ends with.
-    /// A plan that failed leaves the last checklist alone, because what it said is still the last thing that was
-    /// read; `failure` says what could not be done now.
-    private func run(_ plan: InstallPlan, as operation: MachineOps.Operation, hub: URL) {
+    /// The `ssh` of a look (`MachineInstaller`): a test gives a stand-in.
+    var ssh = "/usr/bin/ssh"
+    /// **Whether this Mac has met a host of the hub's record** (`metByOwnRecords`): a test gives its own.
+    var met: @Sendable (InstallTarget) async -> Bool
+
+    /// **This Mac has met a host only by its own records** (the coordinator's decision (a) of bind-tools round 17): a
+    /// connection that it keeps at that host from one of its own writers (the install, the owner, the root route), or a
+    /// pin of the owner tools that names it beside this Mac's own install at its origin (`InstallTargets.ownPins`;
+    /// the Door area's D17-MUST, fix 2, of bind-tools round 17). A line of the owner's known_hosts files
+    /// alone is not enough: one call of a tool in a steered session can write one (the coordinator's validator,
+    /// BT16-M1).
+    nonisolated static func metByOwnRecords(_ target: InstallTarget, hub: URL,
+                                            pins: [OwnerMacKeyRegistration.Pin]) -> Bool {
+        let host = target.host.lowercased(), own: [OwnerMacKeyRegistration.Writer] = [.install, .owner, .rootRoute]
+        if InstallTargets.routes(hub: hub).contains(where: { route in
+            route.writer.map(own.contains) == true && route.target.host.lowercased() == host
+        }) { return true }
+        return InstallTargets.ownPins(hub: hub, pins: pins).contains {
+            $0.origin.lowercased() == host || $0.address.lowercased() == host
+        }
+    }
+
+    /// **The target with which one look runs** (`run`). A host of the record that this Mac has met is read strictly
+    /// and keeps no key: at the address of this Mac's own pin (`InstallTargets.ownPins`), against that pin alone, under
+    /// its name and at its port (the Vault area's N3 of round 18); else against the owner's own files, under the name
+    /// under which this Mac's own connection at that host knows its key (`hostKeyName`, such as the root route's
+    /// MagicDNS name; the Vault area's N1), or under the host itself. A host of the record that it has not met is read
+    /// with the throwaway file of `look`; nil when there is no such folder, and no look runs. Every other host runs as
+    /// the page gives it.
+    nonisolated static func lookTarget(_ target: InstallTarget, ofRecord: Bool, met: Bool, hub: URL,
+                                       pins: [OwnerMacKeyRegistration.Pin], look: URL?) -> InstallTarget? {
+        var used = target
+        let host = target.host.lowercased()
+        if ofRecord, met {
+            let own = InstallTargets.ownPins(hub: hub, pins: pins)
+            if let pin = own.first(where: { $0.address.lowercased() == host }) {
+                used.hostKeyName = pin.name
+                used.port = pin.port ?? 22
+                used.ownHostKeys = .pinned(pin.file)
+            } else {
+                let writers: [OwnerMacKeyRegistration.Writer] = [.rootRoute, .install, .owner]
+                let named = InstallTargets.routes(hub: hub).first { route in
+                    route.writer.map(writers.contains) == true && route.target.host.lowercased() == host
+                        && route.target.hostKeyName != nil
+                }
+                used.hostKeyName = named?.target.hostKeyName ?? target.hostKeyName
+                used.ownHostKeys = .strict
+            }
+        } else if !met {
+            guard let look else { return nil }
+            used.ownHostKeys = .look(look.appendingPathComponent("known_hosts").path)
+        }
+        return used
+    }
+
+    /// **One plan over the owner's own connection, the one path of every look** (Check, Restart, Update): each step's
+    /// line while it runs, then the checklist it ends with. A plan that failed leaves the last checklist alone, because
+    /// what it said is still the last thing that was read; `failure` says what could not be done now. `make` gives the
+    /// plan for the target that it runs with.
+    ///
+    /// **A host that the hub's record gave and that this Mac has met** is looked at against the owner's own files read
+    /// strictly, or against this Mac's own pin of it, and its key goes into no file of his (`lookTarget`; the Door
+    /// area's D17-MUST, fix 1, of bind-tools round 17).
+    ///
+    /// **A host that the hub's record gave and that this Mac has not met** (`met`, read before the first `ssh`)
+    /// is looked at with a known_hosts file of that one look (`InstallTarget.OwnHostKeys.look`, in a new folder of mode
+    /// 0700 whose name no other run knows in advance), which goes with the look, also when it fails: its first key goes
+    /// into no file of the owner's, so no later step trusts it, and a second look finds the host unmet again; and the
+    /// look keeps no connection (`keeps`; the coordinator's fix of the Door area's D15-MUST, with Door's conditions).
+    private func run(_ make: @escaping @Sendable (InstallTarget) -> InstallPlan, as operation: MachineOps.Operation,
+                     hub: URL) {
         guard let run = ops.begin(operation) else { return }
-        let machine = self.machine, target = plan.target, count = MachineStepCount()
+        let machine = self.machine, target = self.target, ssh = self.ssh, hasMet = self.met, pins = self.pins
+        let writer = self.writer(of: target), ofRecord = self.hostOfRecord(target)
+        let count = MachineStepCount()
         let step: @Sendable (String) -> Void = { [weak self] says in
             let order = count.next()
             Task { @MainActor in self?.ops.step(says, run: run, order: order) }
@@ -296,8 +418,19 @@ final class MachineChecksModel {
         Task { [weak self] in
             var ok = false
             defer { self?.ops.end(run: run, ok: ok, at: Date().timeIntervalSince1970) }
+            // Whether this Mac had met the host before the look, which then keeps its first key in the owner's files.
+            let met = ofRecord ? await hasMet(target) : true
+            let look = met ? nil : Self.lookFolder()
+            let made = errno
+            defer { if let look { try? FileManager.default.removeItem(at: look) } }
+            guard let used = Self.lookTarget(target, ofRecord: ofRecord, met: met, hub: hub, pins: pins(), look: look)
+            else {
+                self?.problem(String(cString: strerror(made)))
+                return
+            }
+            let plan = make(used)
             do {
-                let answer = try await MachineInstaller(plan: plan, authKey: "").run { progress in
+                let answer = try await MachineInstaller(plan: plan, authKey: "", ssh: ssh).run { progress in
                     if progress.state == .running { step(progress.says) }
                 }
                 guard let self else { return }
@@ -312,7 +445,9 @@ final class MachineChecksModel {
                 portGivenFor = target.portGivenFor; typedPort = false
                 if target.portGivenFor != nil { recordPort = nil }
                 MachineChecks.remember(answer, machine: machine, hub: hub)
-                if keeps(target) { InstallTargets.remember(target, machine: machine, hub: hub) }
+                if keeps(target, met: met) {
+                    InstallTargets.remember(target, machine: machine, hub: hub, writer: writer)
+                }
             } catch {
                 guard let self else { return }
                 problem((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)

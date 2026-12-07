@@ -103,6 +103,14 @@ final class KeyedHub: URLProtocol, @unchecked Sendable {
     }
 }
 
+/// What a stand-in saw, from any thread.
+private final class StandInSeen: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func add(_ line: String) { lock.withLock { lines.append(line) } }
+    var all: [String] { lock.withLock { lines } }
+}
+
 /// An address of its own for each hub of a test, written as a number of the private network's range: the key's file
 /// of a hub that is called by a name is found by a lookup, and no test asks a resolver.
 enum TestHub {
@@ -148,7 +156,7 @@ struct OwnerMacKeyTests {
     // ------------------------------------------------------------ the file
 
     /// The same name in `owner_mcp.py` (`owner_key_file`), in `hubsetup.py`'s claim script and in `founderizer-cli`.
-    @Test func theFileOfAHubIsItsHostAndItsPort() {
+    @Test func theFileOfAHubIsItsHostAndItsPort() throws {
         #expect(OwnerMacKey.name(hub: URL(string: "http://100.64.0.9:8765")!) == "100.64.0.9_8765")
         #expect(OwnerMacKey.name(hub: URL(string: "http://100.64.0.9:8765/")!) == "100.64.0.9_8765")
         #expect(OwnerMacKey.name(hub: URL(string: "http://Hub.Example.COM:9000/ui/state?db=1")!) == "hub.example.com_9000")
@@ -162,7 +170,7 @@ struct OwnerMacKeyTests {
         // A test run reads no key of the user that runs it: only a test that gives a home has one.
         #expect(OwnerMacKey.inTestRun && OwnerMacKey.home == nil)
         #expect(OwnerMacKey.file(hub: hub) == nil)
-        #expect(OwnerMacKey.authorized(URLRequest(url: hub)).value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(try OwnerMacKey.authorized(URLRequest(url: hub), for: HubSessions.common).value(forHTTPHeaderField: "Authorization") == nil)
         // A hub that is called by a name has the file of its number, and no file while the name has no number.
         let byName = URL(string: "http://hub-1.tail1234.ts.net:8765")!
         #expect(OwnerMacKey.file(hub: byName, home: home, lookup: { _ in "100.64.0.9" })?.lastPathComponent == "100.64.0.9_8765")
@@ -188,10 +196,13 @@ struct OwnerMacKeyTests {
         #expect(mode(file) == 0o600)
         #expect(mode(file.deletingLastPathComponent()) == 0o700)
         #expect(try String(contentsOf: file, encoding: .utf8) == Self.key + "\n")
-        // A second key takes its place, and nothing else is left in the folder.
+        // A second key takes its place, the key before it goes into `.previous` beside it (the keys of before), and
+        // nothing else is left in the folder.
         try OwnerMacKey.keep(Self.other, hub: hub, home: home)
         #expect(OwnerMacKey.read(hub: hub, home: home) == Self.other)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path) == [file.lastPathComponent])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path).sorted()
+                == [file.lastPathComponent, file.lastPathComponent + ".previous"])
+        #expect(OwnerMacKey.previousLines(file) == [Self.key])
         // The key of another hub, and of the same host on another port, is another file.
         #expect(OwnerMacKey.read(hub: URL(string: "http://\(host):9000")!, home: home) == nil)
         #expect(throws: OwnerMacKey.NotKept.self) { try OwnerMacKey.keep("short", hub: hub, home: home) }
@@ -213,22 +224,22 @@ struct OwnerMacKeyTests {
     @Test func aCallCarriesTheKeyOfItsOwnHubAndOfNoOther() throws {
         try OwnerMacKey.keep(Self.key, hub: hub, home: home)
         let request = URLRequest(url: hub.appendingPathComponent("ui/state"))
-        #expect(OwnerMacKey.authorized(request, home: home).value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
+        #expect(try OwnerMacKey.authorized(request, for: HubSessions.common, home: home).value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
         for elsewhere in ["http://\(host):9000/ui/state", "http://other.example.com:8765/ui/state",
                           "https://api.github.com/app", "https://\(host)/ui/state"] {
             let other = URLRequest(url: URL(string: elsewhere)!)
-            #expect(OwnerMacKey.authorized(other, home: home, lookup: { _ in nil }).value(forHTTPHeaderField: "Authorization") == nil, "\(elsewhere)")
+            #expect(try OwnerMacKey.authorized(other, for: HubSessions.common, home: home, lookup: { _ in nil }).value(forHTTPHeaderField: "Authorization") == nil, "\(elsewhere)")
         }
         // A name that is another address gets no key, and a name that is this hub's address gets this hub's key.
         let named = URLRequest(url: URL(string: "http://other.example.com:8765/ui/state")!)
-        #expect(OwnerMacKey.authorized(named, home: home, lookup: { _ in "100.64.0.99" }).value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(try OwnerMacKey.authorized(named, for: HubSessions.common, home: home, lookup: { _ in "100.64.0.99" }).value(forHTTPHeaderField: "Authorization") == nil)
         let host = host
-        #expect(OwnerMacKey.authorized(named, home: home, lookup: { _ in host }).value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
+        #expect(try OwnerMacKey.authorized(named, for: HubSessions.common, home: home, lookup: { _ in host }).value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
         // A request with a credential of its own keeps it: a phone's read carries the phone's key.
         var phone = request
         phone.setValue("Bearer phone-key", forHTTPHeaderField: "Authorization")
-        #expect(OwnerMacKey.authorized(phone, home: home).value(forHTTPHeaderField: "Authorization") == "Bearer phone-key")
-        #expect(OwnerMacKey.authorized(request, home: nil).value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(try OwnerMacKey.authorized(phone, for: HubSessions.common, home: home).value(forHTTPHeaderField: "Authorization") == "Bearer phone-key")
+        #expect(try OwnerMacKey.authorized(request, for: HubSessions.common, home: nil).value(forHTTPHeaderField: "Authorization") == nil)
     }
 
     @Test func aHubThatHasTheKeyTakesTheCallAndRefusesTheAddressAlone() async throws {
@@ -475,7 +486,7 @@ struct OwnerMacKeyTests {
     }
 
     /// One answer for one set of a name's addresses, in any order: the fleet's private network first.
-    @Test func aNameWithTwoAddressesHasOneNumber() {
+    @Test func aNameWithTwoAddressesHasOneNumber() throws {
         #expect(OwnerMacKey.chosen(["192.0.2.28", "100.64.0.9", "fd7a:115c:a1e0::1"]) == "100.64.0.9")
         #expect(OwnerMacKey.chosen(["fd7a:115c:a1e0::1", "100.64.0.9", "192.0.2.28"]) == "100.64.0.9")
         #expect(OwnerMacKey.chosen(["192.0.2.28", "192.0.2.5"]) == "192.0.2.5")
@@ -496,14 +507,24 @@ struct OwnerMacKeyTests {
         #expect(OwnerMacKey.file(hub: long, home: home, lookup: Self.noLookup) == OwnerMacKey.file(hub: short, home: home, lookup: Self.noLookup))
         #expect(OwnerMacKey.file(hub: long, home: home, lookup: Self.noLookup)?.lastPathComponent == "fd7a-115c-a1e0--1_8765")
         #expect(throws: Never.self) { try OwnerMacKey.keep(Self.key, hub: short, home: home, lookup: Self.noLookup) }
-        let signed = OwnerMacKey.authorized(URLRequest(url: long.appendingPathComponent("ui/state")), home: home, lookup: Self.noLookup)
+        let signed = try OwnerMacKey.authorized(URLRequest(url: long.appendingPathComponent("ui/state")), for: HubSessions.common, home: home, lookup: Self.noLookup)
         #expect(signed.url?.absoluteString == "http://[fd7a:115c:a1e0::1]:8765/ui/state")
         #expect(signed.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
     }
 
-    private func register(read: @escaping @Sendable (String) async throws -> String) async throws {
+    @discardableResult
+    private func register(routes: [OwnerMacKeyRegistration.Route] = [],
+                          asRoot: (@Sendable (InstallTarget, String) async throws -> String)? = nil,
+                          read: @escaping @Sendable (String) async throws -> String)
+        async throws -> OwnerMacKeyRegistration.Proof {
         try await OwnerMacKeyRegistration.run(hub: hub, home: home,
-            post: { try await OwnerMacKeyRegistration.post(hub: $0, body: $1, session: KeyedHub.session) }, read: read)
+            post: { try await OwnerMacKeyRegistration.post(hub: $0, body: $1, session: KeyedHub.session) }, read: read,
+            routes: routes, pins: [], asRoot: asRoot)
+    }
+
+    /// The install's connection to the hub's own number, the route of a proof in these tests.
+    private var installRoute: [OwnerMacKeyRegistration.Route] {
+        [OwnerMacKeyRegistration.Route(InstallTarget(host: host), writer: .install)]
     }
 
     @Test func theMacRegistersItsKeyWithTheValueOfTheFileOnTheHubsServer() async throws {
@@ -601,7 +622,7 @@ struct OwnerMacKeyTests {
         try OwnerMacKey.keep(Self.key, hub: byNumber, home: home, lookup: Self.noLookup)
         #expect(OwnerMacKey.read(hub: byName, home: home, lookup: lookup) == Self.key)
         let request = URLRequest(url: byName.appendingPathComponent("ui/state"))
-        #expect(OwnerMacKey.authorized(request, home: home, lookup: lookup).value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
+        #expect(try OwnerMacKey.authorized(request, for: HubSessions.common, home: home, lookup: lookup).value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
         #expect(OwnerMacKey.read(hub: URL(string: "http://other.tail1234.ts.net:8765")!, home: home, lookup: lookup) == nil)
         #expect(OwnerMacKey.read(hub: URL(string: "http://hub-1.tail1234.ts.net:9000")!, home: home, lookup: lookup) == nil)
         #expect(OwnerMacKey.read(hub: URL(string: "http://100.64.0.10:8765")!, home: home, lookup: Self.noLookup) == nil)
@@ -614,7 +635,7 @@ struct OwnerMacKeyTests {
         try Data((Self.other + "\n").utf8).write(to: folder.appendingPathComponent("hub-1.tail1234.ts.net_8765"))
         #expect(OwnerMacKey.read(hub: byName, home: home, lookup: lookup) == Self.key)
         #expect(OwnerMacKey.read(hub: byName, home: home, lookup: { _ in nil }) == nil)
-        #expect(OwnerMacKey.authorized(request, home: home, lookup: { _ in nil }).value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(try OwnerMacKey.authorized(request, for: HubSessions.common, home: home, lookup: { _ in nil }).value(forHTTPHeaderField: "Authorization") == nil)
         try FileManager.default.removeItem(at: folder.appendingPathComponent("hub-1.tail1234.ts.net_8765"))
 
         // A name with no number now has no place: nothing is kept for it, as a key or as a key that waits.
@@ -629,11 +650,15 @@ struct OwnerMacKeyTests {
         try OwnerMacKey.keepWaiting(third, hub: byName, home: home, lookup: lookup)
         #expect(try files() == ["100.64.0.9_8765", "100.64.0.9_8765.pending"])
         #expect(OwnerMacKey.waiting(hub: byNumber, home: home, lookup: Self.noLookup) == third)
+        // The key that it replaces goes into the number's `.previous` (the keys of before), and back again.
+        let numbered = folder.appendingPathComponent("100.64.0.9_8765")
         OwnerMacKey.promote(third, hub: byName, home: home, lookup: lookup)
-        #expect(try files() == ["100.64.0.9_8765"])
+        #expect(try files() == ["100.64.0.9_8765", "100.64.0.9_8765.previous"])
+        #expect(OwnerMacKey.previousLines(numbered) == [Self.key])
         #expect(OwnerMacKey.read(hub: byNumber, home: home, lookup: Self.noLookup) == third)
         try OwnerMacKey.keep(Self.key, hub: byName, home: home, lookup: lookup)
-        #expect(try files() == ["100.64.0.9_8765"])
+        #expect(try files() == ["100.64.0.9_8765", "100.64.0.9_8765.previous"])
+        #expect(OwnerMacKey.previousLines(numbered) == [third])
         #expect(OwnerMacKey.read(hub: byNumber, home: home, lookup: Self.noLookup) == Self.key)
     }
 
@@ -652,17 +677,17 @@ struct OwnerMacKeyTests {
             asked.add(host)
             return asked.all.count == 1 ? number : "100.64.0.99"
         }
-        let signed = OwnerMacKey.authorized(request, home: home, lookup: turning)
+        let signed = try OwnerMacKey.authorized(request, for: HubSessions.common, home: home, lookup: turning)
         #expect(asked.all == [name])
         #expect(signed.url?.absoluteString == "http://\(number):8765/ui/state?db=g1")
         #expect(signed.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.key)
-        let second = OwnerMacKey.authorized(request, home: home, lookup: turning)       // the name is another host now
+        let second = try OwnerMacKey.authorized(request, for: HubSessions.common, home: home, lookup: turning)       // the name is another host now
         #expect(second.url == request.url)
         #expect(second.value(forHTTPHeaderField: "Authorization") == nil)
         // A number of the other kind, in the brackets that an address needs.
         let six = URL(string: "http://[fd7a:115c:a1e0::1]:8765")!
         try OwnerMacKey.keep(Self.other, hub: six, home: home, lookup: Self.noLookup)
-        let toSix = OwnerMacKey.authorized(request, home: home, lookup: { _ in "FD7A:115C:A1E0::1" })
+        let toSix = try OwnerMacKey.authorized(request, for: HubSessions.common, home: home, lookup: { _ in "FD7A:115C:A1E0::1" })
         #expect(toSix.url?.absoluteString == "http://[fd7a:115c:a1e0::1]:8765/ui/state?db=g1")
         #expect(toSix.value(forHTTPHeaderField: "Authorization") == "Bearer " + Self.other)
 
@@ -745,7 +770,8 @@ struct OwnerMacKeyTests {
         // What the program prints on the hub's own server, which has the number among its addresses.
         let printed = "founderizer-proof:" + proof + "\nfounderizer-addresses:1: lo    inet 127.0.0.1/8 scope host lo 3: tailscale0    inet \(number)/32 scope global\n"
         await #expect(throws: OwnerMacKeyRegistration.Failure.notKept) {
-            try await OwnerMacKeyRegistration.run(hub: hub, home: home, lookup: { _ in nil }, post: post, read: { _ in printed })
+            try await OwnerMacKeyRegistration.run(hub: hub, home: home, lookup: { _ in nil }, post: post,
+                                                  read: { _ in printed }, pins: [])
         }
         #expect(state.seen.isEmpty && KeyedHub.hub(name).seen.isEmpty)      // nothing was sent
         #expect(state.sha == nil)
@@ -755,7 +781,7 @@ struct OwnerMacKeyTests {
         try await OwnerMacKeyRegistration.run(hub: hub, home: home, lookup: { host in
             asked.add(host)
             return asked.all.count == 1 ? number : nil
-        }, post: post, read: { _ in printed })
+        }, post: post, read: { _ in printed }, pins: [])
         #expect(asked.all == [name])
         #expect(state.seen.map(\.path) == ["/ui/owner/key", "/ui/owner/key"])
         #expect(KeyedHub.hub(name).seen.isEmpty)
@@ -781,7 +807,8 @@ struct OwnerMacKeyTests {
                         "founderizer-proof:" + proof + "\n",
                         "founderizer-addresses:inet \(other)\nfounderizer-proof:" + proof + "\nfounderizer-addresses:inet 100.64.0.9\n"] {
             await #expect(throws: OwnerMacKeyRegistration.Failure.notThisServer) {
-                try await OwnerMacKeyRegistration.run(hub: hub, home: home, lookup: { _ in other }, post: post, read: { _ in printed })
+                try await OwnerMacKeyRegistration.run(hub: hub, home: home, lookup: { _ in other }, post: post,
+                                                      read: { _ in printed }, pins: [])
             }
         }
         #expect(state.seen.count == 4)
@@ -799,7 +826,8 @@ struct OwnerMacKeyTests {
         for number in everywhere {
             #expect(!OwnerMacKey.isOfFleetNetwork(number), "\(number)")
             await #expect(throws: OwnerMacKeyRegistration.Failure.notThisServer) {
-                try await OwnerMacKeyRegistration.run(hub: hub, home: home, lookup: { _ in number }, post: post, read: { _ in printed })
+                try await OwnerMacKeyRegistration.run(hub: hub, home: home, lookup: { _ in number }, post: post,
+                                                      read: { _ in printed }, pins: [])
             }
             #expect(KeyedHub.hub(number).seen.allSatisfy { $0.body.isEmpty }, "\(number)")       // the value went to nobody
         }
@@ -814,7 +842,11 @@ struct OwnerMacKeyTests {
         }
         // A hub that is written as a number is the owner's own word for where the hub is: no such check.
         try await OwnerMacKeyRegistration.run(hub: self.hub, home: home, lookup: Self.noLookup, post: post,
-                                              read: { _ in "founderizer-proof:" + proof + "\nfounderizer-addresses:inet 100.64.0.9\n" })
+                                              read: { _ in
+                                                  "founderizer-proof:" + proof
+                                                      + "\nfounderizer-addresses:inet 100.64.0.9\n"
+                                              },
+                                              pins: [])
         #expect(OwnerMacKey.read(hub: self.hub, home: home, lookup: Self.noLookup) != nil)
     }
 
@@ -904,6 +936,519 @@ struct OwnerMacKeyTests {
         #expect(OwnerMacKey.lookedUp(never, ask: { _ in [] }, clock: { start }) == nil)
     }
 
+    /// **A key that a program other than the hub made this Mac's key gives way when the hub answers again**
+    /// (`.previous`, by the rule of `owner_mcp.py`'s `previous_after`; the Door area's read of bind-tools round 11,
+    /// MUST 1, and the Door and Vault areas' rule of round 13). Where no firewall rule keeps the hub's port for the
+    /// hub, a program of the hub's machine can take that port: it refuses the key and takes a second claim's new key,
+    /// which the app makes the key. When the hub answers again and refuses that key, the next requests carry the keys
+    /// of before, and the one that the hub takes is the key again: after one and four such claims in a row; after five
+    /// only when this Mac proved the hub's key (`prove`), whose line no new key pushes out, and with no proof the fifth
+    /// pushes the hub's key out (the written limit). Bug: the app writes the new key over the hub's own key, or pushes
+    /// the proven key out of `.previous`, and it is locked out of its own hub until a second claim.
+    @Test func aKeyThatAProgramAtTheHubsPortTookGivesWayWhenTheHubAnswersAgain() async throws {
+        let made = (1...5).map { "f" + String(repeating: "e", count: 41) + "\($0)" }
+        let file = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+        let proven = "\(OwnerMacKey.proven) \(Self.key)"
+        let runs: [(claims: Int, proof: Bool, lines: [String], heals: Bool)] = [
+            (1, false, [made[0]], true), (4, false, [made[2], made[1], made[0], made[3]], true),
+            (5, false, [made[3], made[2], made[1], made[0]], false),
+            (5, true, [made[4], made[3], made[2], made[1], proven], true)]
+        for run in runs {
+            try OwnerMacKey.keep(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+            OwnerMacKey.forget(hub: hub)
+            try? FileManager.default.removeItem(at: OwnerMacKey.previousFile(file))
+            if run.proof {
+                OwnerMacKey.prove(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+                #expect(OwnerMacKey.previousLines(file) == [proven])
+            }
+            for one in made.prefix(run.claims) {
+                try OwnerMacKey.keepWaiting(one, hub: hub, home: home, lookup: Self.noLookup)
+                state.sha = OwnerMacKey.digest(one)         // the program at the hub's port takes the new key alone
+                #expect(status(try await read()) == 403)                    // the key
+                #expect(status(try await read()) == 200)                    // the key that waits
+            }
+            #expect(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == made[run.claims - 1])
+            #expect(OwnerMacKey.waiting(hub: hub, home: home, lookup: Self.noLookup) == nil)
+            #expect(mode(OwnerMacKey.previousFile(file)) == 0o600)
+            state.sha = OwnerMacKey.digest(Self.key)        // the hub answers again
+            var answers: [Int?] = []
+            for _ in 0..<8 where answers.last != 200 { answers.append(status(try await read())) }
+            #expect((answers.last == 200) == run.heals, "\(run.claims), \(run.proof): \(answers)")
+            #expect(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == (run.heals ? Self.key : made[4]))
+            #expect(OwnerMacKey.previousLines(file) == run.lines, "\(run.claims), \(run.proof)")
+            if run.heals {
+                #expect(status(try await read()) == 200)
+                #expect(state.seen.last?.bearer == Self.key)
+            }
+        }
+    }
+
+    /// **The keys of before follow one rule in the app and in the owner's MCP server** (`previousLines`, `shifted`;
+    /// `owner_mcp.py` `previous_lines` and `previous_after`): the cases of `Fixtures/previous-keys.json`, which
+    /// `test_owner_key.py` and the owner program's tests read too: the lines that each program reads from a text, the
+    /// mark of the proven key among them; the lines after one change; and sequences of changes. Bug: the programs write
+    /// the file by two rules, or read two marks, and a key that one keeps the other drops.
+    @Test func theKeysOfBeforeFollowTheRuleOfTheOwnersMCPServer() throws {
+        let url = try #require(Bundle.module.url(forResource: "previous-keys", withExtension: "json",
+                                                 subdirectory: "Fixtures"))
+        let all = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let reads = try #require(all["reads"] as? [[String: Any]])
+        let file = home.appendingPathComponent("100.64.0.9_8765")
+        #expect(reads.count > 10)
+        for one in reads {
+            let text = try #require(one["text"] as? String)
+            try Data(text.utf8).write(to: OwnerMacKey.previousFile(file))
+            #expect(OwnerMacKey.previousLines(file) == one["lines"] as? [String], "\(one["name"] ?? "")")
+        }
+        let cases = try #require(all["cases"] as? [[String: Any]])
+        #expect(cases.count > 10)
+        for one in cases {
+            let earlier = try #require(one["earlier"] as? [String]), new = try #require(one["new"] as? String)
+            #expect(OwnerMacKey.shifted(old: one["old"] as? String, new: new, earlier: earlier)
+                    == one["after"] as? [String], "\(one["name"] ?? "")")
+        }
+        let sequences = try #require(all["sequences"] as? [[String: Any]])
+        #expect(sequences.count > 5)
+        for sequence in sequences {
+            var key = try #require(sequence["key"] as? String)
+            var lines = try #require(sequence["earlier"] as? [String])
+            for step in try #require(sequence["steps"] as? [[String: Any]]) {
+                if let to = step["to"] as? String {
+                    lines = OwnerMacKey.shifted(old: key, new: to, earlier: lines)
+                    key = to
+                } else {
+                    // A proof, by `prove` itself on the files of this test's hub.
+                    let proven = try #require(step["proven"] as? String)
+                    try OwnerMacKey.keep(key, hub: hub, home: home, lookup: Self.noLookup)
+                    let place = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+                    try Data(lines.joined(separator: "\n").utf8).write(to: OwnerMacKey.previousFile(place))
+                    OwnerMacKey.prove(proven, hub: hub, home: home, lookup: Self.noLookup)
+                    lines = OwnerMacKey.previousLines(place)
+                }
+                #expect(key == step["key"] as? String, "\(sequence["name"] ?? "")")
+                #expect(lines == step["earlier"] as? [String], "\(sequence["name"] ?? "")")
+            }
+        }
+    }
+
+    /// **A registration puts its key in place while four keys of before wait** (the Door area's read of bind-tools
+    /// round 13, A2): the oldest of them goes, never the new key, which the hub holds now. Bug: a full `.previous`
+    /// keeps the new key waiting, and each read of this Mac carries a key that the hub takes no more.
+    @Test func aRegistrationPutsItsKeyInPlaceWhileFourKeysOfBeforeWait() async throws {
+        let before = (1...4).map { "f" + String(repeating: "d", count: 41) + "\($0)" }
+        try OwnerMacKey.keep(Self.other, hub: hub, home: home, lookup: Self.noLookup)
+        let file = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+        try Data(before.joined(separator: "\n").utf8).write(to: OwnerMacKey.previousFile(file))
+        let proof = state.proof
+        try await register { _ in "founderizer-proof:" + proof }
+        let key = try #require(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup))
+        #expect(key != Self.other && state.sha == OwnerMacKey.digest(key))
+        #expect(OwnerMacKey.waiting(hub: hub, home: home, lookup: Self.noLookup) == nil)
+        #expect(OwnerMacKey.previousLines(file) == [Self.other, before[0], before[1], before[2]])
+        #expect(status(try await read()) == 200)
+        #expect(state.seen.last?.bearer == key)
+    }
+
+    /// **A registration proves a key only by the record of the hub's own server** (`OwnerMacKeyRegistration.record`,
+    /// `proven`, read over the same pinned SSH; the Door and Vault areas' rule of bind-tools round 13, the Vault area's
+    /// read of rounds 12 and 13, SHOULD 1, and the validator's BT13-S1). A read of the record that fails, that names a
+    /// key that this Mac does not hold, or that comes from a server without the hub's own number among its addresses
+    /// proves nothing, and the mark of before stays where it is. A record that names a key of before, which the hub
+    /// still holds while a program at its port answered the registration, marks that key; the record's SHA-256 of the
+    /// new key makes `.previous` hold the new key alone. Bug: an answer of the hub's port, which any program there can
+    /// give, proves a key; or another server of the owner's, which that program names in the hub's list of servers,
+    /// proves one and erases the hub's key at once; or a failed read takes the mark away.
+    @Test func aRegistrationProvesAKeyOnlyByTheRecordOfTheHubsOwnServer() async throws {
+        let marked = "k" + String(repeating: "p", count: 42), plain = "k" + String(repeating: "q", count: 42)
+        try OwnerMacKey.keep(Self.other, hub: hub, home: home, lookup: Self.noLookup)
+        let file = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+        try Data("\(OwnerMacKey.proven) \(marked)\n\(plain)\n".utf8).write(to: OwnerMacKey.previousFile(file))
+        let state = state, proof = state.proof, record = OwnerMacKeyRegistration.record(), host = host
+        let mark = "\(OwnerMacKey.proven) \(marked)"
+        let routes = installRoute
+        func registers(_ sha: @escaping @Sendable () -> String?, at address: String) async throws -> String {
+            try await register(routes: routes, asRoot: { target, program in
+                #expect(program == record && target.host == host && target.user == "root")
+                guard let sha = sha() else { throw URLError(.timedOut) }
+                return "a line of sudo\nfounderizer-record:\(sha)\n"
+                    + "founderizer-addresses:inet \(address)/32 inet 127.0.0.1/8\n"
+            }) { program in
+                #expect(program != record)                  // the registration's own target reads no record
+                return "founderizer-proof:" + proof
+            }
+            return try #require(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup))
+        }
+        let new: @Sendable () -> String? = { state.lock.withLock { state.sha } }
+        let first = try await registers({ nil }, at: host)                                  // the read fails
+        #expect(OwnerMacKey.previousLines(file) == [Self.other, mark, plain])
+        let second = try await registers({ OwnerMacKey.digest(Self.key) }, at: host)       // a key that this Mac lacks
+        #expect(OwnerMacKey.previousLines(file) == [first, Self.other, mark, plain])
+        let third = try await registers(new, at: "100.64.0.99")                         // another server
+        #expect(OwnerMacKey.previousLines(file) == [second, first, Self.other, mark, plain])
+        OwnerMacKey.prove(Self.key, hub: hub, home: home, lookup: Self.noLookup)   // a key that this Mac does not hold
+        #expect(OwnerMacKey.previousLines(file) == [second, first, Self.other, mark, plain])
+        let fourth = try await registers({ OwnerMacKey.digest(first) }, at: host)          // a key of before
+        #expect(OwnerMacKey.previousLines(file) == ["\(OwnerMacKey.proven) \(first)"])
+        #expect(fourth != third && OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == fourth)
+        let fifth = try await registers(new, at: host)                                     // the new key
+        #expect(state.sha == OwnerMacKey.digest(fifth))
+        #expect(OwnerMacKey.previousLines(file) == ["\(OwnerMacKey.proven) \(fifth)"])
+        #expect(mode(OwnerMacKey.previousFile(file)) == 0o600)
+        #expect(status(try await read()) == 200)
+    }
+
+    /// **The record of the hub's own server marks the key of this Mac that it names**
+    /// (`OwnerMacKeyRegistration.proveRecorded`, which the app's sweep runs once in each run and then once a day; the
+    /// Vault area's read of bind-tools rounds 12 and 13, SHOULD 2, and the validator's BT13-S1): a key that a claim
+    /// made, which no registration proves, gets the mark; after a second claim the mark of the key of before moves to
+    /// the new key at the next read; a key that waits, which the record names, gets it too. A record of another
+    /// server, of a key that this Mac does not hold, or a read that fails proves nothing and changes nothing, and a
+    /// Mac with no key reads nothing. Bug: a Mac whose key a claim made, as most are, keeps the bound of five new keys
+    /// alone, or a dead mark lowers it to four for good.
+    @Test func theRecordOfTheHubsOwnServerMarksTheKeyOfThisMacThatItNames() async throws {
+        let waits = "k" + String(repeating: "w", count: 42), next = "k" + String(repeating: "n", count: 42)
+        let record = OwnerMacKeyRegistration.record(), host = host
+        let routes = installRoute
+        let none = await OwnerMacKeyRegistration.proveRecorded(hub: hub, home: home, lookup: Self.noLookup,
+                                                               routes: routes, pins: []) { _, _ in
+            Issue.record("a read with no key")
+            return ""
+        }
+        #expect(none == .notProven)
+        let noRoute = await OwnerMacKeyRegistration.proveRecorded(hub: hub, home: home, lookup: Self.noLookup,
+                                                                  routes: [], pins: []) { _, _ in "" }
+        #expect(noRoute == .noRoute)
+        try OwnerMacKey.keep(Self.key, hub: hub, home: home, lookup: Self.noLookup)      // as a claim keeps it
+        let file = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+        let before = "\(Self.other)\n"
+        try Data(before.utf8).write(to: OwnerMacKey.previousFile(file))
+        func said(_ key: String, at address: String) -> @Sendable (InstallTarget, String) async throws -> String {
+            { target, program in
+                #expect(program == record && target.host == host)
+                return "founderizer-record:\(OwnerMacKey.digest(key))\n"
+                    + "founderizer-addresses:1: lo inet 127.0.0.1/8 2: eth0 inet \(address)/32\n"
+            }
+        }
+        func proves(_ read: @escaping @Sendable (InstallTarget, String) async throws -> String) async -> Bool {
+            await OwnerMacKeyRegistration.proveRecorded(hub: hub, home: home, lookup: Self.noLookup, routes: routes,
+                                                        pins: [], asRoot: read) == .proven
+        }
+        let nothing: [@Sendable (InstallTarget, String) async throws -> String] = [
+            said(Self.key, at: "100.64.0.99"), said(waits, at: host), { _, _ in throw URLError(.timedOut) }]
+        for read in nothing {
+            #expect(!(await proves(read)))
+            #expect(try String(contentsOf: OwnerMacKey.previousFile(file), encoding: .utf8) == before)
+        }
+        #expect(await proves(said(Self.key, at: host)))                     // the key that a claim made
+        #expect(OwnerMacKey.previousLines(file) == ["\(OwnerMacKey.proven) \(Self.key)"])
+        try OwnerMacKey.keepWaiting(next, hub: hub, home: home, lookup: Self.noLookup)   // a true second claim
+        OwnerMacKey.promote(next, hub: hub, home: home, lookup: Self.noLookup)
+        #expect(OwnerMacKey.previousLines(file) == ["\(OwnerMacKey.proven) \(Self.key)"])   // a mark of before
+        #expect(await proves(said(next, at: host)))                         // moves at the next read
+        #expect(OwnerMacKey.previousLines(file) == ["\(OwnerMacKey.proven) \(next)"])
+        try OwnerMacKey.keepWaiting(waits, hub: hub, home: home, lookup: Self.noLookup)
+        #expect(await proves(said(waits, at: host)))                        // a key that waits
+        #expect(OwnerMacKey.previousLines(file) == ["\(OwnerMacKey.proven) \(waits)"])
+        #expect(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == next)
+        #expect(OwnerMacKey.waiting(hub: hub, home: home, lookup: Self.noLookup) == waits)
+    }
+
+    /// **A promotion waits while another program holds the lock of the writers** (`withWriteLock`, the file
+    /// `owner-keys.write.lock`, which `owner_mcp.py` `keys_lock` and the owner program take too; the Door area's read
+    /// of bind-tools rounds 12 and 13, SHOULD 3). Bug: the app stops taking the lock, and its write of `.previous`
+    /// meets another program's at one time, so one of them drops a key of before.
+    @Test func aPromotionWaitsForTheLockOfTheWriters() throws {
+        try OwnerMacKey.keep(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+        let file = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+        let lock = open(home.appendingPathComponent(".founderizer/owner-keys.write.lock").path,
+                        O_WRONLY | O_CREAT, 0o600)
+        try #require(lock >= 0)
+        defer { close(lock) }
+        try #require(flock(lock, LOCK_EX) == 0)
+        let done = DispatchSemaphore(value: 0), hub = hub, home = home
+        DispatchQueue.global().async {
+            OwnerMacKey.promote(Self.other, hub: hub, home: home, lookup: Self.noLookup)
+            done.signal()
+        }
+        #expect(done.wait(timeout: .now() + 0.3) == .timedOut)          // it waits for the lock
+        #expect(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == Self.key)
+        _ = flock(lock, LOCK_UN)
+        #expect(done.wait(timeout: .now() + 10) == .success)
+        #expect(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == Self.other)
+        #expect(OwnerMacKey.previousLines(file) == [Self.key])
+    }
+
+    /// **A link or a named pipe at `.previous` holds no keys, and nothing waits for it** (`previousLines`, with no link
+    /// followed and no wait, as `owner_mcp.py` reads it; the Door area's read of bind-tools rounds 12 and 13, SHOULD
+    /// 3): a promotion then writes a file of its own in that place, and never through the link. Bug: the app reads or
+    /// writes the keys of another file that a link names, or waits for ever on a pipe.
+    @Test func aLinkOrAPipeAtThePreviousFileHoldsNoKeys() throws {
+        try OwnerMacKey.keep(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+        let file = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+        let elsewhere = home.appendingPathComponent("elsewhere.previous"), text = Self.other + "\n"
+        try Data(text.utf8).write(to: elsewhere)
+        try FileManager.default.createSymbolicLink(at: OwnerMacKey.previousFile(file), withDestinationURL: elsewhere)
+        #expect(OwnerMacKey.previousLines(file).isEmpty)
+        OwnerMacKey.promote("k" + String(repeating: "n", count: 42), hub: hub, home: home, lookup: Self.noLookup)
+        #expect(try String(contentsOf: elsewhere, encoding: .utf8) == text)
+        #expect(OwnerMacKey.previousLines(file) == [Self.key])
+        // a link to a folder is a link, no folder (`aFolder` reads the link itself): a new key may wait, and a
+        // promotion puts a file in the link's place
+        let aside = home.appendingPathComponent("a-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: aside, withIntermediateDirectories: false)
+        try FileManager.default.removeItem(at: OwnerMacKey.previousFile(file))
+        try FileManager.default.createSymbolicLink(at: OwnerMacKey.previousFile(file), withDestinationURL: aside)
+        #expect(throws: Never.self) {
+            try OwnerMacKey.keepWaiting(Self.other, hub: hub, home: home, lookup: Self.noLookup)
+        }
+        OwnerMacKey.promote(Self.other, hub: hub, home: home, lookup: Self.noLookup)
+        #expect(try FileManager.default.attributesOfItem(atPath: OwnerMacKey.previousFile(file).path)[.type]
+                as? FileAttributeType == .typeRegular)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: aside.path).isEmpty)
+        OwnerMacKey.promote("k" + String(repeating: "n", count: 42), hub: hub, home: home, lookup: Self.noLookup)
+        try FileManager.default.removeItem(at: OwnerMacKey.previousFile(file))
+        try #require(mkfifo(OwnerMacKey.previousFile(file).path, 0o600) == 0)
+        #expect(OwnerMacKey.previousLines(file).isEmpty)
+        let done = DispatchSemaphore(value: 0), hub = hub, home = home
+        DispatchQueue.global().async {
+            OwnerMacKey.promote(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+            done.signal()
+        }
+        #expect(done.wait(timeout: .now() + 10) == .success)           // a promotion waits for no writer either
+        #expect(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == Self.key)
+        #expect(OwnerMacKey.previousLines(file) == ["k" + String(repeating: "n", count: 42)])
+    }
+
+    /// **A folder where the keys of before go stops a new key before anything is sent** (`keepWaiting`, as
+    /// `owner_mcp.py` `claim_hub` refuses it; the Door and Vault areas' reads of bind-tools round 14, D2 = V2): a
+    /// registration then sends no SHA-256, and a link there stops nothing. Bug: the hub takes a key that this Mac
+    /// cannot make its own key, because the write of its key of before fails afterwards.
+    @Test func aFolderAtThePreviousFileStopsANewKeyBeforeAnythingIsSent() async throws {
+        try OwnerMacKey.keep(Self.other, hub: hub, home: home, lookup: Self.noLookup)
+        let file = try #require(OwnerMacKey.file(hub: hub, home: home, lookup: Self.noLookup))
+        try FileManager.default.createDirectory(at: OwnerMacKey.previousFile(file), withIntermediateDirectories: false)
+        let refusal = OwnerMacKey.NotKept(reason: "\(OwnerMacKey.previousFile(file).path) is a folder", folder: true)
+        #expect(throws: refusal) {
+            try OwnerMacKey.keepWaiting(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+        }
+        // the app's own claim stops there too, before anything is sent (the Door area's D15-S1 of round 15)
+        await #expect(throws: InstallError.self) {
+            try await MachineInstaller.sendClaim(code: "7KMQ2PRJ4TVW", to: hub.appendingPathComponent("claim"),
+                                                 home: home, session: KeyedHub.session)
+        }
+        #expect(state.seen.isEmpty && OwnerMacKey.waiting(hub: hub, home: home, lookup: Self.noLookup) == nil)
+        let proof = state.proof
+        await #expect(throws: OwnerMacKeyRegistration.Failure.self) {
+            try await register { _ in "founderizer-proof:" + proof }
+        }
+        #expect(state.seen.map(\.path) == ["/ui/owner/key"])      // the question alone: no SHA-256 went
+        #expect(state.sha == nil)
+        try FileManager.default.removeItem(at: OwnerMacKey.previousFile(file))
+        try FileManager.default.createSymbolicLink(at: OwnerMacKey.previousFile(file),
+                                                   withDestinationURL: home.appendingPathComponent("elsewhere"))
+        #expect(throws: Never.self) {
+            try OwnerMacKey.keepWaiting(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+        }
+    }
+
+    /// **An install's connection at the origin of this Mac's own pin of the hub's number is a route of a proof, read
+    /// strictly against that pinned line** (`OwnerMacKeyRegistration.pins` and `proofTarget`,
+    /// `InstallTarget.OwnHostKeys .pinned`; the Vault area's SHOULD of round 15): it goes to the hub's number at the
+    /// pin's port, its host key is read under "<origin>@<number>" in the pins' file alone, with
+    /// `StrictHostKeyChecking=yes` and never `accept-new`; a pin of another number, a pin of a server that this Mac
+    /// made, and a connection of the record at that origin give none. Bug: a Mac whose install went to the server's
+    /// public address has no route of a proof, or one that keeps a first key at the hub's number.
+    @Test func anInstallAtTheOriginOfThisMacsPinIsARouteReadStrictlyAgainstThePin() throws {
+        let folder = home.appendingPathComponent(".founderizer", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("known_hosts")
+        try Data(("# a comment\n203.0.113.9@100.64.0.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk port=2222\n"
+                  + "203.0.113.9@100.64.0.9 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY port=2222\n"
+                  + "made@100.64.0.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk\n"
+                  + "203.0.113.10@100.64.0.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXk\n").utf8).write(to: file)
+        let pins = OwnerMacKeyRegistration.pins(home: home)
+        typealias Pin = OwnerMacKeyRegistration.Pin
+        #expect(pins == [Pin(origin: "203.0.113.9", address: "100.64.0.9", port: 2222, file: file.path),
+                         Pin(origin: "203.0.113.10", address: "100.64.0.10", port: nil, file: file.path)])
+        typealias Route = OwnerMacKeyRegistration.Route
+        let install = Route(InstallTarget(host: "203.0.113.9", user: "admin", identityFile: "/k"), writer: .install)
+        let chosen = try #require(OwnerMacKeyRegistration.proofTarget([install], number: "100.64.0.9", pins: pins))
+        #expect(chosen.host == "100.64.0.9" && chosen.port == 2222 && chosen.user == "admin" && chosen.becomeRoot)
+        #expect(chosen.identityFile == "/k" && chosen.hostKeyName == "203.0.113.9@100.64.0.9")
+        for strict in [false, true] {
+            let options = chosen.hostKeyOptions(strict: strict).joined(separator: " ")
+            #expect(options.contains("-o UserKnownHostsFile=\(file.path) -o GlobalKnownHostsFile=/dev/null"))
+            #expect(options.contains("StrictHostKeyChecking=yes -o HostKeyAlias=203.0.113.9@100.64.0.9"))
+            #expect(!options.contains("accept-new"))
+            #expect(options.contains("ControlMaster=no -o ControlPath=none"))
+        }
+        #expect(OwnerMacKeyRegistration.proofTarget([install], number: "100.64.0.10", pins: pins) == nil)
+        #expect(OwnerMacKeyRegistration.proofTarget([Route(install.target, writer: .record)], number: "100.64.0.9",
+                                                    pins: pins) == nil)
+        #expect(OwnerMacKeyRegistration.proofTarget([install], number: "100.64.0.9") == nil)       // no pin
+    }
+
+    /// **A kept public address moves for a root step only by this Mac's own pin**
+    /// (`OwnerMacKeyRegistration.pinnedMove`; the coordinator's decision (c) of bind-tools round 17): to the pin's
+    /// private address and port, its host key read strictly against that pinned line; with no pin of that origin, or
+    /// at an address that is no public one, there is no move. Bug: a root step goes to the address that only the hub's
+    /// list of servers gives, which a hub that is broken into chooses.
+    @Test func aKeptPublicAddressMovesOnlyByThisMacsOwnPin() throws {
+        typealias Pin = OwnerMacKeyRegistration.Pin
+        let pins = [Pin(origin: "203.0.113.9", address: "100.64.0.9", port: 2222, file: "/pins/known_hosts")]
+        let moved = try #require(OwnerMacKeyRegistration.pinnedMove(InstallTarget(host: "203.0.113.9", user: "admin"),
+                                                                    pins: pins))
+        #expect(moved.host == "100.64.0.9" && moved.port == 2222 && moved.user == "admin")
+        #expect(moved.hostKeyName == "203.0.113.9@100.64.0.9" && moved.ownHostKeys == .pinned("/pins/known_hosts"))
+        let options = moved.hostKeyOptions(strict: true).joined(separator: " ")
+        #expect(options.contains("StrictHostKeyChecking=yes") && !options.contains("accept-new"))
+        #expect(OwnerMacKeyRegistration.pinnedMove(InstallTarget(host: "203.0.113.10"), pins: pins) == nil)
+        #expect(OwnerMacKeyRegistration.pinnedMove(InstallTarget(host: "100.64.0.9"), pins: pins) == nil)
+    }
+
+    /// **The host key options of a target with a file of its own, and of one with none**
+    /// (`InstallTarget.hostKeyOptions`; Door's conditions of bind-tools round 16): a look's throwaway file alone,
+    /// `accept-new` there, no key that `ssh` updates and no master connection of the owner's configuration; a target
+    /// with no such file, a strict root step of a met host, reads the owner's own files with
+    /// `StrictHostKeyChecking=yes`; and a strict look at a met host of the record (`strict`; Door's D17-MUST, fix 1)
+    /// reads them strictly also where a step of his would keep a first key, with no key that `ssh` updates and no
+    /// master connection; a file whose path holds a space is one file, in quotes (the Vault area's NIT 8). Bug: a
+    /// look's first key goes into the owner's known_hosts, or through a master connection that his `~/.ssh/config`
+    /// keeps open; a pin in a folder with a space is read as two files that do not exist.
+    @Test func aLooksHostKeysGoIntoItsOwnFileAndAMetHostsRootStepsStayStrict() {
+        let look = InstallTarget(host: "100.64.0.9", ownHostKeys: .look("/tmp/founderizer-look-AbCd/known_hosts"))
+        #expect(look.hostKeyOptions(strict: false) == [
+            "-o", "UserKnownHostsFile=/tmp/founderizer-look-AbCd/known_hosts", "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "KnownHostsCommand=none", "-o", "StrictHostKeyChecking=accept-new", "-o", "UpdateHostKeys=no",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none"])
+        #expect(InstallTarget(host: "100.64.0.9").hostKeyOptions(strict: true) == ["-o", "StrictHostKeyChecking=yes"])
+        #expect(!InstallTarget(host: "100.64.0.9").hostKeyOptions(strict: false).joined().contains("KnownHostsFile"))
+        let met = InstallTarget(host: "100.64.0.9", ownHostKeys: .strict)
+        #expect(met.hostKeyOptions(strict: false) == [
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ControlMaster=no",
+            "-o", "ControlPath=none"])
+        let pinFile = "/tmp/fleet pins/known_hosts"
+        let spaced = InstallTarget(host: "100.64.0.9", ownHostKeys: .pinned(pinFile))
+        #expect(spaced.hostKeyOptions(strict: true).contains("UserKnownHostsFile=\"\(pinFile)\""))
+    }
+
+    /// **Whether this Mac has met a host reads each known_hosts file that `ssh` itself reads for it** (`HubRootRoute
+    /// .knownHost`, with the files that `ssh -G` names; the Door area's NIT of round 15), and a host of another shape
+    /// runs nothing. Bug: a host that the owner's `~/.ssh/config` keeps in another file counts as unmet, or one in no
+    /// file of his counts as met.
+    @Test func aMetHostIsOneInAFileThatSshReadsForIt() async throws {
+        let own = home.appendingPathComponent("theirs"), global = home.appendingPathComponent("global")
+        try Data("x\n".utf8).write(to: own)
+        try Data("x\n".utf8).write(to: global)
+        let seen = StandInSeen()
+        func runner(_ holds: String?) -> ShellRunner {
+            { program, arguments, _, _ in
+                seen.add(([program] + arguments).joined(separator: " "))
+                if arguments.first == "-G" {
+                    return LocalShell.Answer(status: 0, output: "user root\nuserknownhostsfile \(own.path) "
+                                             + "/nowhere/known_hosts\nglobalknownhostsfile \(global.path)\n")
+                }
+                return LocalShell.Answer(status: arguments.last == holds ? 0 : 1, output: "")
+            }
+        }
+        #expect(await HubRootRoute.knownHost("100.64.0.9", run: runner(global.path)))
+        #expect(seen.all.contains("/usr/bin/ssh -G -- 100.64.0.9"))
+        #expect(seen.all.contains("/usr/bin/ssh-keygen -F 100.64.0.9 -f \(own.path)"))
+        #expect(!seen.all.contains { $0.contains("/nowhere/") })                 // a file that is not there
+        #expect(!(await HubRootRoute.knownHost("100.64.0.9", run: runner(nil))))
+        let before = seen.all.count
+        #expect(!(await HubRootRoute.knownHost("-oProxyCommand=x", run: runner(own.path))))
+        #expect(seen.all.count == before)
+        // the target's user and port, as `ssh` reads them for the files, and a file whose path holds a space, which
+        // `ssh -G` prints as the rest of its line (the Door area's NIT of round 16)
+        let spaced = home.appendingPathComponent("known hosts")
+        try Data("x\n".utf8).write(to: spaced)
+        let one: ShellRunner = { program, arguments, _, _ in
+            seen.add(([program] + arguments).joined(separator: " "))
+            if arguments.first == "-G" {
+                return LocalShell.Answer(status: 0, output: "userknownhostsfile \(spaced.path)\n")
+            }
+            return LocalShell.Answer(status: arguments.last == spaced.path ? 0 : 1, output: "")
+        }
+        #expect(await HubRootRoute.knownHost("100.64.0.9", user: "root", port: 2222, run: one))
+        #expect(seen.all.contains("/usr/bin/ssh -G -l root -p 2222 -- 100.64.0.9"))
+        #expect(!(await HubRootRoute.knownHost("100.64.0.9", user: "-oProxyCommand=x", port: 22, run: one)))
+    }
+
+    /// **The route of a proof comes from this Mac's own kept connections, by the hub's number** (`proofTarget`; the
+    /// Door area's read of bind-tools round 14, MUST 1, and the Vault area's V1). Door's attack: the hub's record names
+    /// a server at root@Y, a closer look kept that connection, and the hub's list then names that server as its own: no
+    /// route goes to Y. A connection whose host or user the record gave is none, also at the hub's number; the root
+    /// route's (first), and the install's or the owner's at the hub's number, are; one kept before the writers were
+    /// recorded is one only as root at the hub's number. It runs as root. Bug: the proof takes the hub's word for which
+    /// machine is its server, and root there prints a record of a false key.
+    @Test func theRouteOfAProofComesFromThisMacsOwnConnectionsByTheHubsNumber() {
+        typealias Route = OwnerMacKeyRegistration.Route
+        let number = "100.64.0.9", other = "100.64.0.99"
+        let pick: ([Route], String) -> InstallTarget? = { OwnerMacKeyRegistration.proofTarget($0, number: $1) }
+        func at(_ host: String, _ user: String = "root", name: String? = nil) -> InstallTarget {
+            InstallTarget(host: host, user: user, hostKeyName: name)
+        }
+        #expect(pick([Route(at(other), writer: .record)], number) == nil)              // Door's attack
+        #expect(pick([Route(at(number), writer: .record), Route(at(number, "fleet"), writer: .record)], number) == nil)
+        #expect(pick([Route(at(other), writer: .install), Route(at(other), writer: .owner)], number) == nil)
+        #expect(pick([Route(at(number, "admin"), writer: nil), Route(at(other), writer: nil)], number) == nil)
+        #expect(pick([Route(at(other), writer: .rootRoute)], number) == nil)          // no name of its own, no number
+        let install = Route(at(number), writer: .install)
+        #expect(pick([Route(at(other), writer: .record), install], number)?.host == number)
+        let root = Route(at(other, name: "hub-box.tail1234.ts.net"), writer: .rootRoute)
+        #expect(pick([install, root], number)?.host == other)
+        #expect(pick([Route(at(number), writer: nil)], number)?.host == number)
+        let admin = pick([Route(at(number, "admin"), writer: .owner)], number)
+        #expect(admin?.user == "admin" && admin?.becomeRoot == true)
+        #expect(pick([Route(at("FD7A:115C:A1E0:0:0:0:0:1"), writer: .install)], "fd7a:115c:a1e0::1") != nil)
+    }
+
+    /// **The program of the record reads only a file of the hub's own user** (`OwnerMacKeyRegistration.record`), run
+    /// here in `/bin/sh` with a home folder of the test: a regular file that the user owns gives its `sha256` and the
+    /// server's addresses; a link to that same file, a folder, a file with no SHA-256, a file of more than 4,096 bytes,
+    /// and the file for another user (`root`, whose uid does not own it) give none, and the proof's own program gives
+    /// nothing when it does not run as root. The real path of a server (`getent`, `sudo -n -u`) runs on Linux only.
+    /// Bug: a link that an agent's user puts there, or a file of another user, proves a key that the hub's own server
+    /// never held.
+    @Test func theRecordOfTheHubsOwnServerIsARegularFileOfTheHubsOwnUser() throws {
+        let user = home.appendingPathComponent("fleet", isDirectory: true)
+        try FileManager.default.createDirectory(at: user.appendingPathComponent(".fleet"),
+                                                withIntermediateDirectories: true)
+        let sha = OwnerMacKey.digest(Self.key), place = user.appendingPathComponent(".fleet/owner-key.json")
+        let real = home.appendingPathComponent("elsewhere.json")
+        try Data(#"{"sha256": "\#(sha)", "since": 1}"#.utf8).write(to: real)
+        func printed(as name: String = NSUserName(), root: Bool = false) throws -> String {
+            let shell = Process(), out = Pipe()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.arguments = ["-c", OwnerMacKeyRegistration.record(user: name, home: user.path, root: root)]
+            shell.standardOutput = out
+            shell.standardError = FileHandle.nullDevice
+            try shell.run()
+            shell.waitUntilExit()
+            return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        }
+        func recorded(as name: String = NSUserName()) throws -> String? {
+            OwnerMacKeyRegistration.recorded(try printed(as: name))
+        }
+        try FileManager.default.createSymbolicLink(at: place, withDestinationURL: real)
+        #expect(try recorded() == nil)                              // a link
+        try FileManager.default.removeItem(at: place)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: false)
+        #expect(try recorded() == nil)                              // a folder
+        try FileManager.default.removeItem(at: place)
+        try Data(#"{"since": 1}"#.utf8).write(to: place)
+        #expect(try recorded() == nil)                              // no SHA-256
+        try FileManager.default.removeItem(at: place)
+        try FileManager.default.copyItem(at: real, to: place)
+        #expect(try recorded() == sha)                              // the user's own file
+        #expect(OwnerMacKeyRegistration.addresses(try printed()).contains("127.0.0.1"))     // and its addresses
+        #expect(try printed(root: true).isEmpty)                    // the proof's own program runs as root alone
+        #expect(try recorded(as: "root") == nil)                    // a file of a uid that is not the hub user's
+        try Data((#"{"sha256": "\#(sha)", "since": 1}"# + String(repeating: " ", count: 4096)).utf8).write(to: place)
+        #expect(try recorded() == nil)                              // more than 4,096 bytes: none, not a part
+    }
+
     /// **A key that waits and that the hub refused goes once more after half a minute**, while the hub still refuses
     /// the key: the hub can have taken the registration after it answered the first call with that key (an answer
     /// that was lost, and a hub that was slow). The hub's yes then makes it the key.
@@ -970,7 +1515,7 @@ struct OwnerMacKeyTests {
             let answer = try await OwnerMacKeyRegistration.post(hub: target, body: body, session: KeyedHub.session)
             if body["proof"] != nil { try OwnerMacKey.keepWaiting(Self.other, hub: hub, home: home, lookup: Self.noLookup) }
             return answer
-        }, read: { _ in "founderizer-proof:" + proof })
+        }, read: { _ in "founderizer-proof:" + proof }, pins: [])
         let key = try #require(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup))
         #expect(key != Self.other)
         #expect(state.sha == OwnerMacKey.digest(key))
@@ -982,7 +1527,7 @@ struct OwnerMacKeyTests {
                 let answer = try await OwnerMacKeyRegistration.post(hub: target, body: body, session: KeyedHub.session)
                 if body["proof"] != nil { try OwnerMacKey.keepWaiting(Self.other, hub: hub, home: home, lookup: Self.noLookup) }
                 return answer
-            }, read: { _ in "founderizer-proof:" + proof })
+            }, read: { _ in "founderizer-proof:" + proof }, pins: [])
         }
         #expect(OwnerMacKey.waiting(hub: hub, home: home, lookup: Self.noLookup) == Self.other)
         #expect(OwnerMacKey.read(hub: hub, home: home, lookup: Self.noLookup) == key)
@@ -1069,15 +1614,6 @@ struct OwnerMacKeyTests {
         #expect(retry(held: true, tries: failed, now: 10_100) == nil)       // the hub takes this Mac's key
         #expect(retry(tries: failed, now: due) == nil)                      // due now: the pass took its step
         #expect(retry(tries: VaultTries(failures: VaultTries.most, last: 10_000, reason: "x"), now: 10_100) == nil)
-    }
-
-    @Test func theBlockShowsAtOnceOnlyWhenNoConnectionIsOnRecord() {
-        let target = OwnerKeyPlan.Reach.target(InstallTarget(host: "100.64.0.9"))
-        #expect(OwnerKeyPlan.cannot(reach: .none, failures: 1))         // the record is known: another try changes nothing
-        #expect(!OwnerKeyPlan.cannot(reach: .unknown, failures: 1))     // one read that failed puts nothing on a page
-        #expect(!OwnerKeyPlan.cannot(reach: target, failures: 1))       // and neither does one lost connection
-        #expect(OwnerKeyPlan.cannot(reach: .unknown, failures: 2))
-        #expect(OwnerKeyPlan.cannot(reach: target, failures: 2))
     }
 
     /// 15 November 2026: a hub from before the key, installed by hand on a server that runs no agent. The list of
@@ -1173,14 +1709,6 @@ struct OwnerMacKeyTests {
         #expect(await record(nil, own: .success(try Self.own(#""ssh": null"#, machine: "hub-2"))) == (.unknown, 1))
         #expect(await record(nil, own: .success(nil)) == (.unknown, 1))
         #expect(await record(nil, own: .failure(NoAnswer())) == (.unknown, 1))
-    }
-
-    @Test func withNoConnectionOnRecordThisMacHasTheOneThatItKeeps() {
-        let kept = InstallTarget(host: "100.64.0.9")
-        #expect(OwnerKeyPlan.reach(without: .none, kept: nil) == .none)
-        #expect(OwnerKeyPlan.reach(without: .unknown, kept: nil) == .unknown)
-        #expect(OwnerKeyPlan.reach(without: .none, kept: kept) == .target(kept))
-        #expect(OwnerKeyPlan.reach(without: .unknown, kept: kept) == .target(kept))
     }
 
     /// The page's bytes: the record of a machine of any name that the list of servers can have, and none from a page
@@ -1369,6 +1897,8 @@ struct OwnerMacKeyTests {
             "OwnerHub.swift": "the program inside the app, which reads the key for its own request (OwnerKeyTests)",
             "SharedLinksMailbox.swift": "the platform's link mailbox (/api/link/wait and /api/link/put), which a member's "
                 + "device reads with its link's own keys, never the owner's hub",
+            "CloudPlatformClient.swift": "the platform's Founderizer Cloud API (/api/cloud), with the owner's signed "
+                + "statements and the sealed pairing mailbox, never the owner's hub",
         ]
         #expect(Self.bareSends(in: "session.data(for: request)") == 1)
         #expect(Self.bareSends(in: "try await session\n    .data(\n        for: request)") == 1)

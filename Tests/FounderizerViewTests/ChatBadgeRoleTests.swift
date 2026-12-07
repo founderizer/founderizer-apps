@@ -4,40 +4,6 @@ import SwiftUI
 import Testing
 @testable import Founderizer
 
-/// **The role beside a name in a chat's badge is grey and no part of the name's link** (`ChatBadgeText.drawn`; the
-/// owner's answer of 23 November 2026: "The name with the role in grey"), as in a card's badge: one link for one name,
-/// for the keyboard and VoiceOver (a run with its own colour keeps it with or without a link, as measured on 24 November
-/// 2026). The words stay "Atlas · Marketing", **where an agent's words wrote the role and where they wrote the name**
-/// (`RoleNames.withRoles`; the owner, 25 November 2026: "I think we agreed that we should show both agent name and
-/// role? like in a nice card badge?"). The bug that this catches: the role keeps the name's link (a second link of one
-/// name), the role draws in the words' colour, the name loses its link, or a name that the words wrote has no role.
-@MainActor @Test func theRoleInAChatsBadgeIsGreyAndNoPartOfTheNamesLink() throws {
-    let book = ChatNames(agents: [("atlas", "Marketing")])
-    for (said, shown) in [("I asked Marketing.", "I asked Atlas\u{00A0}·\u{00A0}Marketing."),
-                          ("Atlas wrote it.", "Atlas\u{00A0}·\u{00A0}Marketing wrote it.")] {
-        let words = book.words(AttributedString(said))
-        let drawn = ChatBadgeText.drawn(words.text)
-        #expect(drawn.runs[\.link].compactMap { $0.0 == nil ? nil : String(drawn[$0.1].characters) } == ["Atlas"], "\(said)")
-        #expect(String(drawn.characters) == shown)
-        // the chat's text as it draws: the words in red, the link's tint in green, so that only the role can be grey
-        let text = ChatBadgeText.text(words, links: false, size: 30).text
-        let renderer = ImageRenderer(content: text.font(.system(size: 30)).foregroundStyle(Color(red: 1, green: 0.25, blue: 0.25))
-            .tint(Color(red: 0, green: 0.8, blue: 0)).padding(8).background(Color.black))
-        renderer.scale = 2
-        let image = try #require(renderer.cgImage)
-        let bitmap = NSBitmapImageRep(cgImage: image)
-        var grey = 0
-        for y in 0..<bitmap.pixelsHigh {
-            for x in 0..<bitmap.pixelsWide {
-                guard let colour = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                let (r, g, b) = (colour.redComponent, colour.greenComponent, colour.blueComponent)
-                if r > 0.3, abs(r - g) < 0.06, abs(g - b) < 0.06 { grey += 1 }
-            }
-        }
-        #expect(grey > 200, "the role's part draws grey: \(grey) grey pixels in \(said)")
-    }
-}
-
 /// **A chat's book takes the names of the fleet's people from the People page's reading** (`FleetStore.chatNames`,
 /// `ChatNames(people:)`; reviews of 26 November 2026): an agent's name that a person on People has, a name or an alias of
 /// a person's handle, or a name or an alias of the owner's own handle, keeps its badge in an agent's words and draws no

@@ -881,7 +881,7 @@ public final class PeopleClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 45
-        return URLSession(configuration: configuration, delegate: PeopleNoRedirect(), delegateQueue: nil)
+        return HubSessions.session(configuration: configuration)
     }()
 
     public init() {}
@@ -1087,12 +1087,5 @@ public struct ConversationReceipt: Decodable, Sendable {
 
     func validate(requestID: String, client: String) throws {
         guard ok, request_id.lowercased() == requestID, self.client == client else { throw HubError.invalidResponse }
-    }
-}
-
-private final class PeopleNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }

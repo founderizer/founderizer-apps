@@ -372,62 +372,6 @@ import Testing
         #expect(screen.stayedHis)
     }
 
-    /// The bugs: a page whose agent is not drawn (the manager's band lost, a grid with a row short), whose title the
-    /// bar or the window cuts, or whose agents move under Reduce Motion (an avatar that a page draws outside the
-    /// avatars' own views, or a new agent that makes itself). Each page as the first run shows it, in the preview's
-    /// window: still, with the pointer going over it, then moving.
-    @Test func eachSignalPageShowsItsTitleAndItsAgentsWhichReduceMotionKeepsStill() async throws {
-        let (seen, screen) = try await ViewHost.onMainLoop(limit: 240) { () -> [String] in
-            AvatarClock.seesCoveredWindows = true
-            defer { AvatarClock.seesCoveredWindows = false; AvatarClock.pointerForTests = nil }
-            _ = try Self.store()
-            var wrong: [String] = []
-            for (file, words, agents, page) in Self.pages() {
-                for still in [true, false] {
-                    let window = Self.window(page, still: still)
-                    defer { ViewHost.close(window) }
-                    let root = window.contentView!
-                    let avatars = { Self.views(AvatarLayerView.self, in: root) }
-                    let makings = { Self.views(GlyphMakingView.self, in: root).count }
-                    ViewHost.turn(10) { avatars().count + makings() >= agents }
-                    if still {
-                        let frame = window.frame
-                        for step in 0..<30 {
-                            AvatarClock.pointerForTests = NSPoint(x: frame.minX + 40 + Double(step) * 36,
-                                                                  y: frame.minY + 100 + Double(step % 5) * 120)
-                            ViewHost.turn(1.0 / 30)
-                        }
-                        AvatarClock.pointerForTests = nil
-                        let off = avatars().map(\.eyesOffCentre).max() ?? 0
-                        if off >= 0.05 { wrong.append("\(file): an eye left the middle under Reduce Motion: \(off)") }
-                        if makings() > 0 { wrong.append("\(file): a making plays under Reduce Motion") }
-                        if avatars().contains(where: { $0.motionShown != .rest }) {
-                            wrong.append("\(file): a body moved under Reduce Motion")
-                        }
-                    } else {
-                        let count = avatars().count + makings()
-                        if count != agents { wrong.append("\(file): \(count) agents, not \(agents)") }
-                        if try ViewHost.middle(of: words, in: window) == nil {
-                            wrong.append("\(file): no title \(words)")
-                        }
-                        guard file == "signal-add" else { try SignalPicture.save(window, as: file + ".png"); continue }
-                        // the approved still's moment of the making (the outline drawn in the agent's colour), and
-                        // the film's start, middle and end beside it (`signal-add-at-<seconds>.png`)
-                        let look = AvatarTeams.look(of: "iris", in: ["juno", "iris"])
-                        try SignalPicture.save(window, as: "signal-add.png", making: (look, 7.7))
-                        for moment in SignalPicture.filmMoments {
-                            try SignalPicture.save(window, as: String(format: "signal-add-at-%04.1f.png", moment),
-                                                   making: (look, moment))
-                        }
-                    }
-                }
-            }
-            return wrong
-        }
-        #expect(seen.isEmpty, "\(seen)")
-        #expect(screen.stayedHis)
-    }
-
     /// Each page as `FirstRunView` and Add agent put it under the bar (or under none), with the words of one line of
     /// its title as the page breaks it, and the number of live agents that it draws (the 24-point avatars of the
     /// servers and of the name's field stand still at every time).

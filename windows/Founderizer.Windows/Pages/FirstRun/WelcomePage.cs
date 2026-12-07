@@ -4,6 +4,7 @@ using System.Linq;
 using Founderizer.Core;
 using Founderizer.Setup.FirstRun;
 using Founderizer.Windows.Marks;
+using Founderizer.Windows.Pages.Members;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -15,16 +16,16 @@ using Windows.UI;
 
 namespace Founderizer.Windows.Pages.FirstRun;
 
-/// <summary>**The welcome page** (set 8, picture 1; the Mac's <c>WelcomePage</c> with its first way alone, as on a Mac
-/// with neither Claude Code nor Codex; plan section 7, 2.1): the team with its one sequence (<see cref="WelcomePlan"/>),
-/// the title at 30 with its full stop and the sentence under it (the Mac's Signal page, "Match the Mac"), the card "Set
-/// it up yourself" with "Step by step in this app", and W8, the quiet link "Add this PC" for an owner who has a Mac (his
-/// yes of 20 November 2026). Over the card, the marks' dots look a little toward it. The page fits its window with no
-/// scroll: in a shorter or a narrower one the team, its lines and the two gaps take one smaller scale.</summary>
+/// <summary>**The welcome page** (set 8, picture 1; the Mac's <c>WelcomePage</c> with the ways of a Mac that has neither
+/// Claude Code nor Codex; plan section 7, 2.1): the team with its one sequence (<see cref="WelcomePlan"/>),
+/// the title at 30 with its full stop and the sentence under it (the Mac's Signal page, "Match the Mac"), two cards of one
+/// width in a row: "Join with a code" with "From your company" for a person whose company runs Founderizer (the owner's
+/// way A of 25 November 2026, 11-welcome-a.png, E17a), and "Set it up yourself" with "Step by step in this app"; and W8,
+/// the quiet link "Add this PC" for an owner who has a Mac (his yes of 20 November 2026). Over a card, the marks' dots look
+/// a little toward it. The page fits its window with no scroll: in a shorter or a narrower one the team, its lines and the
+/// two gaps take one smaller scale.</summary>
 internal sealed class WelcomePage : IStepView
 {
-    private static readonly double WayWidth = (StepLook.CardsWidth - 14) / 2;
-
     private readonly StepHost host;
     private readonly StackPanel column = new() { Width = StepLook.WelcomeWidth, HorizontalAlignment = HorizontalAlignment.Center };
     private readonly Grid teamRoom = new() { HorizontalAlignment = HorizontalAlignment.Center };
@@ -33,8 +34,9 @@ internal sealed class WelcomePage : IStepView
     private readonly TextBlock title = StepLook.Words("", size: 30, line: 36, semibold: true);
     /// <summary>The sentence under the title (the screen's line).</summary>
     private readonly TextBlock sentence = StepLook.Words("", Look.Muted);
-    private readonly Button way;
-    /// <summary>The card in the gap over it: the gap is this holder's, so that the card's own height holds no scale.</summary>
+    /// <summary>The row of the two cards.</summary>
+    private readonly Grid way = new() { Width = StepLook.CardsWidth, ColumnSpacing = 14, HorizontalAlignment = HorizontalAlignment.Center };
+    /// <summary>The cards in the gap over them: the gap is this holder's, so that the cards' own height holds no scale.</summary>
     private readonly Border wayRoom = new();
     private readonly Button addThisPc;
     private readonly List<Path> lines = new();
@@ -90,29 +92,17 @@ internal sealed class WelcomePage : IStepView
         AutomationProperties.SetAccessibilityView(teamRoom, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
         column.Children.Add(teamRoom);
 
-        // The title, the one way, and W8 under it.
-        var tile = new Border
-        {
-            Width = 34,
-            Height = 34,
-            CornerRadius = new CornerRadius(9),
-            Background = Look.SurfaceBrush,
-            BorderBrush = Look.Brush(StepLook.TileEdge),
-            BorderThickness = new Thickness(1),
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Margin = new Thickness(0, 0, 0, 14),
-            Child = StepMarks.Chevrons(18, Look.Brush(Look.Rgb(0xD0, 0xD0, 0xD0))),
-        };
-        var wayWords = new StackPanel { Padding = new Thickness(18) };
-        wayWords.Children.Add(tile);
-        wayWords.Children.Add(Look.Words(SetupScreens.SetItUp, StepLook.Text, 20, semibold: true));
-        wayWords.Children.Add(Look.Words(SetupScreens.StepByStep, StepLook.Text, 20, Look.Muted));
-        way = StepControls.Card(wayWords, SetupScreens.SetItUp, "first-run-set-up", minHeight: 104);
-        way.Width = WayWidth;
-        way.HorizontalAlignment = HorizontalAlignment.Center;
-        way.Click += (_, _) => host.Store.SetUp();
-        way.PointerEntered += (_, _) => LookAt(0.06);
-        way.PointerExited += (_, _) => LookAt(0);
+        // The title, the two ways, and W8 under them.
+        var tileInk = Look.Brush(Look.Rgb(0xD0, 0xD0, 0xD0));
+        way.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        way.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var join = Way(MemberLook.CodeBadge(18, tileInk), MemberWords.JoinWithACode, MemberWords.FromYourCompany, "first-run-join-with-a-code");
+        join.Click += (_, _) => host.JoinWithACode();
+        way.Children.Add(join);
+        var setUp = Way(StepMarks.Chevrons(18, tileInk), SetupScreens.SetItUp, SetupScreens.StepByStep, "first-run-set-up");
+        setUp.Click += (_, _) => host.Store.SetUp();
+        Grid.SetColumn(setUp, 1);
+        way.Children.Add(setUp);
         addThisPc = StepControls.Link(SetupScreens.AddThisPc, "first-run-add-this-pc");
         addThisPc.Margin = new Thickness(0, 22 - 2, 0, 0);
         addThisPc.Click += (_, _) => host.AddThisPc();
@@ -156,6 +146,31 @@ internal sealed class WelcomePage : IStepView
 
     public FrameworkElement View => column;
 
+    /// <summary>**A way of the welcome page** (the Mac's <c>SetupChoice</c>): its mark on a tile of 34, its name, and its
+    /// line muted under it; the team's dots look toward it under the pointer.</summary>
+    private Button Way(FrameworkElement mark, string name, string line, string id)
+    {
+        var words = new StackPanel { Padding = new Thickness(18) };
+        words.Children.Add(new Border
+        {
+            Width = 34,
+            Height = 34,
+            CornerRadius = new CornerRadius(9),
+            Background = Look.SurfaceBrush,
+            BorderBrush = Look.Brush(StepLook.TileEdge),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 0, 0, 14),
+            Child = mark,
+        });
+        words.Children.Add(Look.Words(name, StepLook.Text, 20, semibold: true));
+        words.Children.Add(Look.Words(line, StepLook.Text, 20, Look.Muted));
+        var card = StepControls.Card(words, name, id, minHeight: 104);
+        card.PointerEntered += (_, _) => LookAt(0.06);
+        card.PointerExited += (_, _) => LookAt(0);
+        return card;
+    }
+
     /// <summary>The window's root while the page shows: its size changes fit the page again.</summary>
     private XamlRoot? root;
 
@@ -185,8 +200,8 @@ internal sealed class WelcomePage : IStepView
         looking.Stop();
     }
 
-    /// <summary>The marks' dots look toward the card under the pointer (6 % of a mark's size down: the one card stands
-    /// straight under the team), and back; not where Windows' animation effects are off.</summary>
+    /// <summary>The marks' dots look toward the card under the pointer (6 % of a mark's size down: the cards stand under
+    /// the team), and back; not where Windows' animation effects are off.</summary>
     private void LookAt(double to)
     {
         if (host.ReduceMotion()) return;
@@ -214,7 +229,7 @@ internal sealed class WelcomePage : IStepView
     }
 
     /// <summary>The team's one scale (<see cref="WelcomePlan.Scale"/>), from the window's height and the heights of the
-    /// title, the sentence, the card and the link alone: never from a height that holds a gap of the scale, which would make
+    /// title, the sentence, the cards and the link alone: never from a height that holds a gap of the scale, which would make
     /// the scale change its own input at each layout. WinUI's DesiredSize holds an element's margin: the sentence's 10 and
     /// the link's 20 over them are in their heights already.</summary>
     private void Fit()

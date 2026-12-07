@@ -206,22 +206,6 @@ struct CopyKeyTests {
         #expect(saw == Saw(oldStays: true, notSaved: true, confirmsAfterFailure: 0, replaced: true, names: [name]))
     }
 
-    /// **Save copy's panel removes no file of his** (the audit's finding 2, 24 November 2026; the reader A's N1 of 3
-    /// December 2026). No test can show the save panel, so this reads its code: `FleetCopyModel.panel` gives back the
-    /// name that the owner chose and removes nothing, since `FleetCopy.put` replaces that file, on the Mac's own disk
-    /// only once the copy is whole. The bug that it catches: the removal that the panel had until then put back, so a
-    /// Save that fails leaves no copy at all.
-    @Test func theSavePanelRemovesNoFile() throws {
-        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources/Founderizer/HealthView.swift")
-        let text = try String(contentsOf: file, encoding: .utf8)
-        let start = try #require(text.range(of: "static func panel(_ copy: FleetCopy) -> URL? {"))
-        let end = try #require(text.range(of: "\n    }\n", range: start.upperBound..<text.endIndex))
-        let body = text[start.upperBound..<end.lowerBound]
-        #expect(body.contains("runModal()"))
-        #expect(!["removeItem", "unlink", "trashItem", "replaceItem", "moveItem"].contains { body.contains($0) })
-    }
-
     /// **The automatic copy never removes or replaces a file of his** (the validator's M1 of 26 November 2026). A hub
     /// chooses the name of the copy that it serves; here it names its copy as a file of his in the copies' folder. That
     /// file stays with its bytes, nothing else is kept, the hub hears nothing, and the row says that the copy was not

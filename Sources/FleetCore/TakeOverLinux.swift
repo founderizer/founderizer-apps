@@ -74,7 +74,7 @@ public final class TakeOverClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = TakeOverLinux.wait
         configuration.timeoutIntervalForResource = TakeOverLinux.wait + 5
-        session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        session = HubSessions.session(configuration: configuration)
     }
 
     /// **His press of Take over on a Linux agent's item**: the hub has the agent's helper start the sharing of its

@@ -715,11 +715,9 @@ public struct SecretGrantReceipt: Decodable, Sendable {
 /// The two commands of the Secrets page, sent at once and never kept in the outbox, as the other commands of Add
 /// secret: the hub's receipt is the record, and the same click again gives the same result.
 public final class SecretsClient: Sendable {
-    private let session: URLSession
-    /// The import's one command: up to 256 entries, each with its fingerprints, before one commit at the hub.
-    private let slow: URLSession
-
-    public init() {
+    /// The two sessions of every client of this kind: a hub session has a delegate, so it lives until it is invalidated
+    /// (`HubSessions`).
+    private static let sessions: (session: URLSession, slow: URLSession) = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -727,11 +725,16 @@ public final class SecretsClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 20      // a change commits team.json at the hub
         configuration.timeoutIntervalForResource = 30
-        session = URLSession(configuration: configuration)
+        let session = HubSessions.session(configuration: configuration, redirects: .follow)
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 120
-        slow = URLSession(configuration: configuration)
-    }
+        return (session, HubSessions.session(configuration: configuration, redirects: .follow))
+    }()
+    private let session = SecretsClient.sessions.session
+    /// The import's one command: up to 256 entries, each with its fingerprints, before one commit at the hub.
+    private let slow = SecretsClient.sessions.slow
+
+    public init() {}
 
     /// The hub step of an import's items (feature `secrets_import`): their fingerprints and their catalog entries in
     /// one command and one commit. Each entry's answer, in the order of `entries`: nil when the hub took it, else the

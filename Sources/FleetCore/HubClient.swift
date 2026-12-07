@@ -281,15 +281,13 @@ public final class HubClient: Sendable {
     /// places, and each one used to make a session of its own with a delegate. A session with a delegate lives until
     /// it is invalidated, and none of them ever was, so every client stayed in memory for as long as the app ran. The
     /// configuration and the delegate are the same for all of them, so one session serves them all.
-    private static let shared = URLSession(configuration: hardened(idle: 10, whole: 15), delegate: NoRedirects(),
-                                           delegateQueue: nil)
+    private static let shared = HubSessions.session(configuration: hardened(idle: 10, whole: 15))
     /// **The one session of the two routes that move a file's bytes** (`upload`, `attachment`), with a file's limits
     /// (`MessageAttachment.fileWhole`, `fileIdle`; an upload's own, `uploadIdle`): with the 10 s and 15 s of a read, a
     /// file of some megabytes did not go on a slow link, and its Try again did not either. The words of a failure do
     /// not change.
-    private static let files = URLSession(configuration: hardened(idle: MessageAttachment.fileIdle,
-                                                                  whole: MessageAttachment.fileWhole),
-                                          delegate: NoRedirects(), delegateQueue: nil)
+    private static let files = HubSessions.session(configuration: hardened(idle: MessageAttachment.fileIdle,
+                                                                          whole: MessageAttachment.fileWhole))
 
     /// A session's configuration: ephemeral, no cookie, no credential and no cache, and its two time limits (`idle`:
     /// the seconds with no data after which a request ends; `whole`: the seconds that a request has in all).
@@ -404,8 +402,7 @@ public final class HubClient: Sendable {
     }
 
     public static let streamFeature = "ui_state_stream"
-    private static let streams = URLSession(configuration: hardened(idle: 60, whole: 3600),
-                                            delegate: NoRedirects(), delegateQueue: nil)
+    private static let streams = HubSessions.session(configuration: hardened(idle: 60, whole: 3600))
 
     public static func cursorRequest(hub: URL, cursor: ClientStateDB.Cursor?, view: ClientStateDB.View,
                                      stream: Bool, present: Bool = false, key: String? = nil) throws -> URLRequest {
@@ -1203,7 +1200,7 @@ public final class HubClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 45
         configuration.timeoutIntervalForResource = 45
-        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        return HubSessions.session(configuration: configuration)
     }()
 
     private func releaseCommand(_ press: String, hub: URL, database: String, client: String, requestID: UUID,
@@ -1513,7 +1510,7 @@ public final class HubClient: Sendable {
     private func transferRead(_ request: URLRequest, limit: Int, checkedOutputs: Bool, file: Bool,
                               validate: @Sendable (HTTPURLResponse) throws -> Void) async throws -> (Data, HTTPURLResponse) {
         // A separate ephemeral session lets every failure/cancellation stop the transfer immediately.
-        let transfer = URLSession(configuration: limits(file: file), delegate: NoRedirects(), delegateQueue: nil)
+        let transfer = HubSessions.session(configuration: limits(file: file))
         defer { transfer.invalidateAndCancel() }
         // With this Mac's key, to the hub's number, and its answer under this request's own address (`hubBytes`).
         // `hubRead` reads the body of an answer that is no 2xx, so that a refusal of this Mac's key counts as in `hubData`.

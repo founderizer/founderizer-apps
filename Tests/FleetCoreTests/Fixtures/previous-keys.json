@@ -1,0 +1,917 @@
+{
+ "about": "The lines of a key file's .previous, slots with the newest first (owner_mcp.py previous_lines and previous_after, OwnerMacKey.previousLines and shifted, OwnerComputerKey.previousLines and shifted). A line is a key, or \"proven <key>\" for the one key that this Mac proved by the hub's own record, read as root over the owner's own install connection to the hub's server: a key of before that is the key again changes place with the key and no slot gets younger; a new key puts the key into a new slot at the front; past four slots that are not proven the oldest of them goes, and the proven line is one more; only a new proof moves the mark. \"reads\": the lines that each program reads from the text of a .previous. \"cases\": one change. \"sequences\": steps \"to\" (a key takes the place of the key) and \"proven\" (a proof of one of this Mac's keys: .previous then holds it alone, and the key stays), each with the key and the lines after it. Each program reads these cases.",
+ "reads": [
+  {
+   "name": "a proven key and a key",
+   "text": "proven k111111111111111111111111111111111111111111\nk222222222222222222222222222222222222222222\n",
+   "lines": [
+    "proven k111111111111111111111111111111111111111111",
+    "k222222222222222222222222222222222222222222"
+   ]
+  },
+  {
+   "name": "CR LF ends a line too",
+   "text": "k111111111111111111111111111111111111111111\r\nproven k222222222222222222222222222222222222222222\r\n",
+   "lines": [
+    "k111111111111111111111111111111111111111111",
+    "proven k222222222222222222222222222222222222222222"
+   ]
+  },
+  {
+   "name": "only the first mark counts: a later one is a key",
+   "text": "proven k111111111111111111111111111111111111111111\nproven k222222222222222222222222222222222222222222\n",
+   "lines": [
+    "proven k111111111111111111111111111111111111111111",
+    "k222222222222222222222222222222222222222222"
+   ]
+  },
+  {
+   "name": "spaces and tabs split the words",
+   "text": "  k111111111111111111111111111111111111111111 \t\nproven\t \tk222222222222222222222222222222222222222222\n",
+   "lines": [
+    "k111111111111111111111111111111111111111111",
+    "proven k222222222222222222222222222222222222222222"
+   ]
+  },
+  {
+   "name": "two keys on a line, a mark in capitals or a mark alone: no key",
+   "text": "k111111111111111111111111111111111111111111 k222222222222222222222222222222222222222222\nPROVEN k333333333333333333333333333333333333333333\nproven\n",
+   "lines": []
+  },
+  {
+   "name": "a key that a line before names counts once, and its mark is no mark",
+   "text": "k111111111111111111111111111111111111111111\nproven k111111111111111111111111111111111111111111\nk111111111111111111111111111111111111111111\nproven k222222222222222222222222222222222222222222\n",
+   "lines": [
+    "k111111111111111111111111111111111111111111",
+    "proven k222222222222222222222222222222222222222222"
+   ]
+  },
+  {
+   "name": "more than four lines: the first four",
+   "text": "k111111111111111111111111111111111111111111\nk222222222222222222222222222222222222222222\nk333333333333333333333333333333333333333333\nk444444444444444444444444444444444444444444\nk555555555555555555555555555555555555555555\nk666666666666666666666666666666666666666666\n",
+   "lines": [
+    "k111111111111111111111111111111111111111111",
+    "k222222222222222222222222222222222222222222",
+    "k333333333333333333333333333333333333333333",
+    "k444444444444444444444444444444444444444444"
+   ]
+  },
+  {
+   "name": "two CRs, another line end, a no-break space or a vertical tab: no key",
+   "text": "k111111111111111111111111111111111111111111\r\r\nk222222222222222222222222222222222222222222\u2028\nk333333333333333333333333333333333333333333\u00a0\nk444444444444444444444444444444444444444444\u000b\n",
+   "lines": []
+  },
+  {
+   "name": "no line end at the end",
+   "text": "k111111111111111111111111111111111111111111",
+   "lines": [
+    "k111111111111111111111111111111111111111111"
+   ]
+  },
+  {
+   "name": "an empty file",
+   "text": "",
+   "lines": []
+  },
+  {
+   "name": "a key too short or too long: no key",
+   "text": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\nkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\n",
+   "lines": []
+  },
+  {
+   "name": "a file of more than 4,096 bytes holds none",
+   "text": "proven k111111111111111111111111111111111111111111\nxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n",
+   "lines": []
+  },
+  {
+   "name": "a mark on the fifth line: four keys and the mark",
+   "text": "k111111111111111111111111111111111111111111\nk222222222222222222222222222222222222222222\nk333333333333333333333333333333333333333333\nk444444444444444444444444444444444444444444\nproven k555555555555555555555555555555555555555555\n",
+   "lines": [
+    "k111111111111111111111111111111111111111111",
+    "k222222222222222222222222222222222222222222",
+    "k333333333333333333333333333333333333333333",
+    "k444444444444444444444444444444444444444444",
+    "proven k555555555555555555555555555555555555555555"
+   ]
+  },
+  {
+   "name": "five keys and a mark on the sixth line: the first four keys and the mark",
+   "text": "k111111111111111111111111111111111111111111\nk222222222222222222222222222222222222222222\nk333333333333333333333333333333333333333333\nk444444444444444444444444444444444444444444\nk555555555555555555555555555555555555555555\nproven k666666666666666666666666666666666666666666\n",
+   "lines": [
+    "k111111111111111111111111111111111111111111",
+    "k222222222222222222222222222222222222222222",
+    "k333333333333333333333333333333333333333333",
+    "k444444444444444444444444444444444444444444",
+    "proven k666666666666666666666666666666666666666666"
+   ]
+  },
+  {
+   "name": "a mark of no key: no line",
+   "text": "proven not-a-key\nproven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk\nk111111111111111111111111111111111111111111\n",
+   "lines": [
+    "k111111111111111111111111111111111111111111"
+   ]
+  },
+  {
+   "name": "a last line that ends in one \"\\r\" and no \"\\n\"",
+   "text": "k111111111111111111111111111111111111111111\nk222222222222222222222222222222222222222222\r",
+   "lines": [
+    "k111111111111111111111111111111111111111111",
+    "k222222222222222222222222222222222222222222"
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "name": "no key before: nothing changes",
+   "old": null,
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ],
+   "after": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ]
+  },
+  {
+   "name": "the same key: nothing changes",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   ],
+   "after": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   ]
+  },
+  {
+   "name": "a new key: the key of before takes a new slot at the front",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   ],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   ]
+  },
+  {
+   "name": "a new key into no keys of before",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ]
+  },
+  {
+   "name": "a key of before changes place with the key, and the order of the slots stays",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc"
+   ],
+   "after": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "ccccccccccccccccccccccccccccccccccccccccccc"
+   ]
+  },
+  {
+   "name": "the oldest key of before changes place with the key, and nothing goes",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "ddddddddddddddddddddddddddddddddddddddddddd",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd"
+   ],
+   "after": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ]
+  },
+  {
+   "name": "a new key while four keys of before wait: the oldest slot goes",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd"
+   ],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc"
+   ]
+  },
+  {
+   "name": "a new key while three keys of before wait",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc"
+   ],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc"
+   ]
+  },
+  {
+   "name": "a new key after a proof: the proven key that was in use keeps its line",
+   "old": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ],
+   "after": [
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ]
+  },
+  {
+   "name": "a new key while four wait, one of them proven: the oldest slot that is not proven goes",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "proven ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd"
+   ],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "proven ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd"
+   ]
+  },
+  {
+   "name": "a new key while four wait, the oldest proven: it stays",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "proven ddddddddddddddddddddddddddddddddddddddddddd"
+   ],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "proven ddddddddddddddddddddddddddddddddddddddddddd"
+   ]
+  },
+  {
+   "name": "the proven key is the key again: its line stays, and the key of before takes a new slot",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ]
+  },
+  {
+   "name": "the proven key is the key again while four wait: the oldest slot that is not proven goes",
+   "old": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "new": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ],
+   "after": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ]
+  },
+  {
+   "name": "a key of before is the key in the place of the proven key: the proven key keeps its line",
+   "old": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+   "new": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ],
+   "after": [
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ]
+  },
+  {
+   "name": "a new key while four keys and a proven one wait: the oldest that is not proven goes, the mark stays",
+   "old": "ooooooooooooooooooooooooooooooooooooooooooo",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd",
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ],
+   "after": [
+    "ooooooooooooooooooooooooooooooooooooooooooo",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ]
+  },
+  {
+   "name": "a new key while four keys wait and the proven line is the first: the oldest key goes",
+   "old": "ooooooooooooooooooooooooooooooooooooooooooo",
+   "new": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "earlier": [
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd"
+   ],
+   "after": [
+    "ooooooooooooooooooooooooooooooooooooooooooo",
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc"
+   ]
+  },
+  {
+   "name": "the new key is the proven line while four keys wait: no key goes but the oldest beyond four",
+   "old": "ooooooooooooooooooooooooooooooooooooooooooo",
+   "new": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd",
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ],
+   "after": [
+    "ooooooooooooooooooooooooooooooooooooooooooo",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ]
+  },
+  {
+   "name": "a key of before changes place while four keys and a proven one wait: nothing goes",
+   "old": "ooooooooooooooooooooooooooooooooooooooooooo",
+   "new": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd",
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ],
+   "after": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ooooooooooooooooooooooooooooooooooooooooooo",
+    "ccccccccccccccccccccccccccccccccccccccccccc",
+    "ddddddddddddddddddddddddddddddddddddddddddd",
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ]
+  }
+ ],
+ "sequences": [
+  {
+   "name": "the basic attack: a program at the hub's port takes a new key, then the hub answers again",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [],
+   "steps": [
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a program that takes the keys in turn, with new claims between, does not age the hub's key",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [],
+   "steps": [
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "ffffffffffffffffffffffffffffffffffffffffff1"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "ffffffffffffffffffffffffffffffffffffffffff2"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "ffffffffffffffffffffffffffffffffffffffffff2"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "ffffffffffffffffffffffffffffffffffffffffff3"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "ffffffffffffffffffffffffffffffffffffffffff3"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "ffffffffffffffffffffffffffffffffffffffffff4"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff5",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff5",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "ffffffffffffffffffffffffffffffffffffffffff5"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "one second claim, then the hub",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [],
+   "steps": [
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "four second claims, then the hub",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [],
+   "steps": [
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "ffffffffffffffffffffffffffffffffffffffffff4"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "five second claims with no proof: the hub's own key leaves the file (the written limit)",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [],
+   "steps": [
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff5",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff5",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff4",
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "five false claims after a proof: the proven key stays, and the hub's answer heals to it",
+   "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+   "earlier": [
+    "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   ],
+   "steps": [
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff1",
+     "earlier": [
+      "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff2",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff3",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff4",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+     ]
+    },
+    {
+     "to": "ffffffffffffffffffffffffffffffffffffffffff5",
+     "key": "ffffffffffffffffffffffffffffffffffffffffff5",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff4",
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "ffffffffffffffffffffffffffffffffffffffffff1",
+      "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+     ]
+    },
+    {
+     "to": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+     "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+     "earlier": [
+      "ffffffffffffffffffffffffffffffffffffffffff5",
+      "ffffffffffffffffffffffffffffffffffffffffff4",
+      "ffffffffffffffffffffffffffffffffffffffffff3",
+      "ffffffffffffffffffffffffffffffffffffffffff2",
+      "proven kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a proven key, then a true second claim and five false keys: the new key stays through four (Door, MUST 2)",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ],
+   "steps": [
+    {
+     "to": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "key": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "earlier": [
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+     "earlier": [
+      "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a key that a claim made, proven at the daily read, five false claims, then the hub's answer heals to it",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [],
+   "steps": [
+    {
+     "proven": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+     "earlier": [
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a stale mark moves after a second claim and the next read",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [
+    "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ],
+   "steps": [
+    {
+     "to": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "key": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "earlier": [
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "proven": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "key": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "earlier": [
+      "proven nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a proof of a key of before, then the hub's answer makes it the key",
+   "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+   "earlier": [
+    "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+   ],
+   "steps": [
+    {
+     "proven": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+     "earlier": [
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    },
+    {
+     "to": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "feeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+      "proven rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "a proof of a key that this Mac does not hold marks nothing",
+   "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+   "earlier": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   ],
+   "steps": [
+    {
+     "proven": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+     "key": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "earlier": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     ]
+    },
+    {
+     "to": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "key": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "earlier": [
+      "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     ]
+    }
+   ]
+  }
+ ]
+}

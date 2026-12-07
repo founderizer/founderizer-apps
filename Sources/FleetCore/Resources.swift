@@ -390,9 +390,9 @@ public struct ResourceGroup: Identifiable, Equatable, Sendable {
 /// out. The manager's own `grant_access` writes the second one's result, and this page is where the owner reads who
 /// holds what, who gave it, and ends it.
 public final class ResourcesClient: Sendable {
-    private let session: URLSession
-
-    public init() {
+    /// One session for every client of this kind: a hub session has a delegate, so it lives until it is invalidated
+    /// (`HubSessions`).
+    private static let shared: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -400,8 +400,11 @@ public final class ResourcesClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 60        // the hub commits and pushes team.json before it answers
         configuration.timeoutIntervalForResource = 90
-        session = URLSession(configuration: configuration)
-    }
+        return HubSessions.session(configuration: configuration, redirects: .follow)
+    }()
+    private let session = ResourcesClient.shared
+
+    public init() {}
 
     public func read(hub: URL, database: String) async throws -> ResourceList {
         var request = try HubWireRoutes.page_resources.read(at: hub, queryItems: [.init(name: "db", value: database)])

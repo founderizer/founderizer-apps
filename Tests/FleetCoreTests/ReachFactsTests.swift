@@ -31,6 +31,11 @@ struct ReachFactsTests {
             (URLError(.timedOut), .timedOut),
             (URLError(.secureConnectionFailed), .notSecure),
             (URLError(.serverCertificateUntrusted), .notSecure),
+            (URLError(.serverCertificateHasBadDate), .notSecure),
+            (URLError(.serverCertificateHasUnknownRoot), .notSecure),
+            (URLError(.serverCertificateNotYetValid), .notSecure),
+            (URLError(.clientCertificateRejected), .notSecure),
+            (URLError(.clientCertificateRequired), .notSecure),
             (URLError(.cancelled), .other),
             (URLError(.badServerResponse), .other),
             (Elsewhere(), .other),
@@ -51,7 +56,9 @@ struct ReachFactsTests {
                                URLError(.dnsLookupFailed), URLError(.cannotConnectToHost),
                                URLError(.networkConnectionLost), URLError(.notConnectedToInternet),
                                URLError(.timedOut), URLError(.secureConnectionFailed),
-                               URLError(.serverCertificateUntrusted)]
+                               URLError(.serverCertificateUntrusted), URLError(.serverCertificateHasBadDate),
+                               URLError(.serverCertificateHasUnknownRoot), URLError(.serverCertificateNotYetValid),
+                               URLError(.clientCertificateRejected), URLError(.clientCertificateRequired)]
         for error in errors {
             #expect(HubReach.words(error, hub: nil) != otherLine)
             #expect(ReachFacts.readKind(error) != .other, "\(error)")

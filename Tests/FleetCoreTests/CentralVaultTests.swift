@@ -463,11 +463,16 @@ struct CentralVaultTests {
     /// November 2026): bug, the strict check reads the `[host]:2222` line that an earlier `accept-new` run kept at a
     /// port that the hub named, where an agent's own SSH server answered, so every vault step after it takes that
     /// program's answer for root's (the central vault's key of the hub's own server too).
+    ///
+    /// **And no master connection of the owner's configuration** (`ControlMaster=no`, `ControlPath=none`; the
+    /// coordinator's decision (e) of bind-tools round 17): bug, with his `ControlMaster auto`, a root step goes through
+    /// a master that his own `ssh` to that host opened, with no host key check of its own.
     @Test func theVaultsStepsCheckTheHostKeyStrictly() {
         let target = InstallTarget(host: "100.80.1.2", user: "sam", port: 2222, identityFile: "/Users/owner/.ssh/id_ed25519", becomeRoot: true)
         let arguments = CentralVaultRemote.arguments(target: target, program: "echo 'hi'")
         let remote = #"sudo -n -i -- /bin/sh -c 'echo '\''hi'\'''"#
         #expect(arguments == ["-a", "-x", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+                              "-o", "ControlMaster=no", "-o", "ControlPath=none",
                               "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=100.80.1.2",
                               "-o", "ConnectTimeout=20",
                               "-o", "ServerAliveInterval=30", "-o", "NumberOfPasswordPrompts=0", "-p", "2222",

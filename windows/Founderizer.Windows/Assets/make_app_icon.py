@@ -8,12 +8,17 @@ times the mark's, the owner's yes of 28 October and 3 November 2026), which the 
 in its own rounded frame; Windows draws an icon as it is, so this script gives the plate the corner of the product's
 mark (founderizer-mark.svg: rx 116 of 512, as the window's title bar draws it) and makes the corners clear.
 
+--source names another master of 1024 square. A master with its own clear corners keeps them, as the Soft Foundry
+app icon (the owner's yes of 5 December 2026, P1: AppIcon-SoftFoundry-macOS-1024.png of its brand pack, a masked
+squircle), which Founderizer.ico has been made from since then, until P1 makes it app/AppIcon-1024.png.
+
 Windows reads one picture for each size that it shows: 16 to 48 for the title bar, the taskbar, Alt+Tab and the Start
 menu at each display scale, up to 256 for File Explorer's large icons. Each size up to 128 is a 32-bit bitmap with its
-mask; 256 is a PNG, as Windows' own icons have it. Run it again after AppIcon-1024.png changes:
+mask; 256 is a PNG, as Windows' own icons have it. Run it again after the master changes:
 
-    python3 app/windows/Founderizer.Windows/Assets/make_app_icon.py
+    python3 app/windows/Founderizer.Windows/Assets/make_app_icon.py [--source <master.png>]
 """
+import argparse
 import io
 import pathlib
 import struct
@@ -21,17 +26,21 @@ import struct
 from PIL import Image, ImageDraw
 
 here = pathlib.Path(__file__).resolve().parent
-source = here.parents[2] / "AppIcon-1024.png"
 target = here / "Founderizer.ico"
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 CORNER = 116 / 512  # the mark's plate: rx 116 of its 512
 
 
-def art():
-    """The Mac's icon with the mark's corner, its corners clear: drawn at four times its size, then made smaller, so the
-    edge is smooth."""
+def art(source):
+    """The master with clear corners: its own, or the mark's corner, drawn at four times its size, then made smaller,
+    so the edge is smooth."""
     square = Image.open(source).convert("RGBA")
+    if square.width != square.height:
+        raise SystemExit(f"{source}: a master is square, not {square.width} x {square.height}")
     side = square.width
+    corners = [(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)]
+    if all(square.getpixel(corner)[3] == 0 for corner in corners):
+        return square
     big = side * 4
     mask = Image.new("L", (big, big), 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, big - 1, big - 1), radius=round(big * CORNER), fill=255)
@@ -65,7 +74,10 @@ def png(picture):
 
 
 def main():
-    picture = art()
+    parser = argparse.ArgumentParser(description="Writes Founderizer.ico from a master of 1024 square.")
+    parser.add_argument("--source", type=pathlib.Path, default=here.parents[2] / "AppIcon-1024.png",
+                        help="the master (default: the Mac's app/AppIcon-1024.png)")
+    picture = art(parser.parse_args().source)
     images = [(size, png(scaled(picture, size)) if size == 256 else bitmap(scaled(picture, size))) for size in SIZES]
     out = io.BytesIO()
     out.write(struct.pack("<HHH", 0, 1, len(images)))

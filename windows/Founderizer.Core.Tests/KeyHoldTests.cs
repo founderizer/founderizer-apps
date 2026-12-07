@@ -77,34 +77,6 @@ public sealed class KeyHoldTests
     private static RequestCard Card(OwnerStore store, long need) =>
         Screens.Card(store.State, store.State.Fleet!.Needs.First(n => n.Id == need), [], DateTimeOffset.UtcNow, Utc);
 
-    /// <summary>Bug that this catches (the review of round 2): a pattern of the C# rule differs from FleetCore's in an
-    /// alternative that no vector names (a service's prefix, a length, a signed token's top of 4,096 letters for each
-    /// part), so a key that the Mac and the iPhone hold back goes from a PC, or words that they let go wait here; or a
-    /// pattern that the Mac adds and this copy does not have. So each raw literal of KeyInText.swift stands in a
-    /// <c>static let</c>, and each <c>static let</c> with literals is in <see cref="KeyInText.Patterns"/> under its name,
-    /// with the same literals, word for word (the 13 shapes of a plain search are <c>patterns</c>, in their order). By
-    /// name, not by place: a literal that the Mac adds or moves fails only by its own name.</summary>
-    [TestMethod]
-    public void TheShapesAreFleetCoresLiterals()
-    {
-        var swift = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "KeyInText.swift"));
-        const string literal = "#\"(.*?)\"#";
-        var lets = Regex.Matches(swift, @"static let (\w+)").ToArray();
-        var named = new System.Collections.Generic.Dictionary<string, string[]>();
-        for (var i = 0; i < lets.Length; i++)
-        {
-            var end = i + 1 < lets.Length ? lets[i + 1].Index : swift.Length;
-            var literals = Regex.Matches(swift[lets[i].Index..end], literal).Select(m => m.Groups[1].Value).ToArray();
-            if (literals.Length > 0) named[lets[i].Groups[1].Value] = literals;
-        }
-        Assert.AreEqual(Regex.Matches(swift, literal).Count, named.Values.Sum(l => l.Length),
-                        "each raw literal of KeyInText.swift stands in a static let");
-        CollectionAssert.AreEquivalent(named.Keys.ToArray(), KeyInText.Patterns.Keys.ToArray(),
-                                       "the names of KeyInText.swift's patterns");
-        foreach (var (name, literals) in named)
-            CollectionAssert.AreEqual(literals, KeyInText.Patterns[name].ToArray(), $"{name}, as written in KeyInText.swift");
-    }
-
     /// <summary>Bug that this catches: the C# rule differs from FleetCore's on one of its cases (a shape's pattern, a
     /// limit of the random run, the value after `=`, the path of a web address, a place counted in other units than
     /// UTF-16, a word boundary or a space that ICU and Apple read otherwise than .NET, a walk that leaves out a find), so

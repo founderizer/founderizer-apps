@@ -11,6 +11,7 @@ using Founderizer.Windows.Navigation;
 using Founderizer.Windows.Pages;
 using Founderizer.Windows.Pages.Agents.Setup;
 using Founderizer.Windows.Pages.FirstRun;
+using Founderizer.Windows.Pages.Members;
 using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
@@ -87,6 +88,12 @@ public sealed partial class MainWindow : Window
 
         /// <summary>A page of the fleet (or none for a page of a later slice), its line and its request line.</summary>
         public sealed record Fleet(IPageView? Page, LineBand Band, PendingBarView Bar) : Showing;
+
+        /// <summary>The member's side (design 4w): its join fills the window, its window has the companies' pane.</summary>
+        public sealed record Member(MemberMode Mode) : Showing
+        {
+            public override bool Fills => Mode.Fills;
+        }
     }
 
     /// <summary>The setup's page with the window's line over it (the read of U3, fault 3): made with the page, so that the
@@ -94,6 +101,12 @@ public sealed partial class MainWindow : Window
     private sealed record SetupView(ManagerSetupPage Page, Grid Frame, LineBand Band);
 
     private readonly IFleetSource source;
+    /// <summary>**The member's companies of this PC** (Founderizer for Teams, design 4w): the window owns them, and ends
+    /// them at its close.</summary>
+    private readonly IMemberSource members = MemberSources.Open();
+    /// <summary>The member's side while it shows, else null.</summary>
+    private MemberMode? memberMode;
+    private readonly Action<Founderizer.Core.Members.SharedLinksSnapshot> membersChanged;
     private readonly PageServices services;
     private readonly History history;
     private readonly ObservableCollection<AgentRowView> rows = new();
@@ -144,6 +157,8 @@ public sealed partial class MainWindow : Window
     private readonly EventHandler<FleetChange> storeChanged;
     private readonly global::Windows.Foundation.TypedEventHandler<UISettings, UISettingsAnimationsEnabledChangedEventArgs> animationsChanged;
     private readonly Action widthsChanged;
+    /// <summary>The Soft Foundry icons of the pane's rows, lit while their page shows (<see cref="ShowPane"/>).</summary>
+    private readonly SoftFoundryGlyph needsMark, tasksMark, settingsMark;
 
     /// <param name="beginExit">The app's exit begins (the UI thread's context and the queue's wrapper): the window's first
     /// Closed handler calls it.</param>
@@ -190,8 +205,12 @@ public sealed partial class MainWindow : Window
         {
             Rect = new global::Windows.Foundation.Rect(0, 0, e.NewSize.Width, e.NewSize.Height),
         };
-        NeedsIcon.Content = Icons.Of(Icons.NeedsYou);
-        TasksIcon.Content = Icons.Of(Icons.Tasks);
+        NeedsIcon.Content = needsMark = Mark(NeedsButton, SoftFoundryIconId.Needs, pane: true);
+        TasksIcon.Content = tasksMark = Mark(TasksButton, SoftFoundryIconId.Tasks, pane: true);
+        SettingsIcon.Content = settingsMark = Mark(SettingsButton, SoftFoundryIconId.Settings, pane: true);
+        BackButton.Content = Mark(BackButton, SoftFoundryIconId.Back, pane: false);
+        ForwardButton.Content = Mark(ForwardButton, SoftFoundryIconId.Back, pane: false, mirrored: true);
+        SearchButton.Content = Mark(SearchButton, SoftFoundryIconId.Search, pane: false);
         AgentRows.ItemsSource = rows;
 
         // The title bar is the window's own (W1, W2): tall, as it carries Back, with Windows' caption buttons in the
@@ -236,6 +255,18 @@ public sealed partial class MainWindow : Window
               : Phase.Choosing;
         history = new History(asked ?? Screens.FirstPage(state));
         history.Changed += ShowPage;
+        // **A member's PC opens on its companies** (design 4w, section 0, point 6): a PC that is no fleet's own, with a company
+        // that let it in, checks it or waits for it, or a Leave's notice that it has not shown, before the welcome page and
+        // Add this PC. A hub that the search found on the company's tailnet does not make the PC a fleet's own.
+        var opening = MemberSources.Opening(members);
+        var companies = members.Snapshot;
+        if (asked is null && !MemberSources.IsEnrolledOwner(state) && (companies.HasMemberLinks || companies.LeftAlone.Count > 0 || opening is not null))
+            memberMode = MemberModeAt(opening);
+        membersChanged = _ => DispatcherQueue.Enqueue(() =>
+        {
+            if (!closed) memberMode?.Show();
+        });
+        members.Changed += membersChanged;
         ShowPane();
         ShowPage();
         // **A window that closed draws nothing more** (PC piece E1): the store's dispose ends its reads, and their last
@@ -251,6 +282,7 @@ public sealed partial class MainWindow : Window
             if (closed) return;
             ShowPane();
             page?.Show(state, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
+            memberMode?.Show();
         });
         settings.AnimationsEnabledChanged += animationsChanged;
 
@@ -344,6 +376,9 @@ public sealed partial class MainWindow : Window
         End(() => tailscaleSetup?.Dispose());
         End(() => notices.Stop());
         End(() => taskbar?.Dispose());
+        End(() => members.Changed -= membersChanged);
+        End(() => memberMode?.Detach());
+        End(() => _ = DisposeEnd.Ended(members.DisposeAsync(), dropped));
         needToOpen = null;
     }
 
@@ -364,6 +399,8 @@ public sealed partial class MainWindow : Window
                 ShowPane();
                 ShowLine();
                 page?.Show(state, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
+                // the member's pane writes its rows' times again ("10:40" becomes yesterday's day)
+                memberMode?.Show();
             });
         }
         if (front) clock.Start();
@@ -493,30 +530,14 @@ public sealed partial class MainWindow : Window
         if (next.Version < state.Version) next = state;
         var before = state;
         state = next;
-        // The search ended: the first page now (the welcome page, or Add this PC for a hub on this PC's network).
-        if (phase == Phase.Searching && !Searching(next))
+        // The member's side keeps the window (design 4w): the owner's first page follows the store when the person leaves it.
+        if (memberMode is null)
         {
-            phase = Phase.Chosen;
-            var first = Screens.FirstPage(next);
-            if (first == history.Current) ShowPage();
-            else history.Start(first);
-        }
-        // While the welcome page shows and no press was made, a hub that appears opens Add this PC (plan 5.1).
-        if (history.Current.Kind == PageKind.Welcome && !next.HasNoHub &&
-            (source as StoreSource)?.FirstRun() is not { State.Page: not SetupPage.Welcome })
-            history.Start(Screens.FirstPage(next));
-        // A PC that took its key and read its fleet leaves Add this PC for its first page, as the iPhone's EnrollPage
-        // closes: the launch's first page, with no way back to the code.
-        if (history.Current.Kind == PageKind.AddThisPc && next.Key == KeyState.InHand && next.Fleet is not null &&
-            (before.Key != KeyState.InHand || before.Fleet is null))
-        {
-            Choose();
-            history.Start(Screens.FirstPage(next));
-        }
-        if (phase == Phase.Choosing && next.Fleet is not null)
-        {
-            phase = Phase.Chosen;
-            history.Start(Screens.FirstPage(next));
+            var at = history.Current;
+            bool searched = phase == Phase.Searching;
+            FollowFirstPage(before, next);
+            // the search's end draws the first page also where the history already stands on it
+            if (searched && phase != Phase.Searching && history.Current == at) ShowPage();
         }
         // A manager that its own setup renamed on this run: its pages go to its new name before an agent's page that is
         // gone leaves (the Mac's FleetStore.notePlacing with renamedManager).
@@ -532,13 +553,45 @@ public sealed partial class MainWindow : Window
         search.Show();
         notices.Prune(next);
         if (taskbar is not null) _ = taskbar.Show(Screens.TaskbarCount(next), Screens.TaskbarWords(next));
-        if (WaitingMoved(next)) ShowPage();
-        // The manager's first setup comes with the reading that says that this PC owns its hub, and goes when it ends.
-        else if (SetupMoved()) ShowPage();
+        // the member's side draws its own pages
+        if (memberMode is null)
+        {
+            if (WaitingMoved(next)) ShowPage();
+            // The manager's first setup comes with the reading that says that this PC owns its hub, and goes when it ends.
+            else if (SetupMoved()) ShowPage();
+        }
         ShowLine();
         page?.Show(next, DateTimeOffset.UtcNow, !settings.AnimationsEnabled);
         var now = pane;
         Readings.ChangeShown(arrived, () => Shown(was, now));
+    }
+
+    /// <summary>**The owner's first page follows the store** (plan 5.1; the Mac's FleetStore.chooseHome): the search's end
+    /// opens the first page (the welcome page, or Add this PC for a hub on this PC's network); a hub that appears while the
+    /// welcome page shows and no press was made opens Add this PC; a PC that took its key and read its fleet leaves Add this
+    /// PC; the first reading of a fleet chooses its first page. Each move starts the history, with no way back.</summary>
+    private void FollowFirstPage(StoreState before, StoreState next)
+    {
+        if (phase == Phase.Searching && !Searching(next))
+        {
+            phase = Phase.Chosen;
+            history.Start(Screens.FirstPage(next));
+        }
+        if (history.Current.Kind == PageKind.Welcome && !next.HasNoHub &&
+            (source as StoreSource)?.FirstRun() is not { State.Page: not SetupPage.Welcome })
+            history.Start(Screens.FirstPage(next));
+        // as the iPhone's EnrollPage closes: the launch's first page, with no way back to the code
+        if (history.Current.Kind == PageKind.AddThisPc && next.Key == KeyState.InHand && next.Fleet is not null &&
+            (before.Key != KeyState.InHand || before.Fleet is null))
+        {
+            Choose();
+            history.Start(Screens.FirstPage(next));
+        }
+        if (phase == Phase.Choosing && next.Fleet is not null)
+        {
+            phase = Phase.Chosen;
+            history.Start(Screens.FirstPage(next));
+        }
     }
 
     /// <summary>For the timing log: what the pane shows differently after a change.</summary>
@@ -557,14 +610,14 @@ public sealed partial class MainWindow : Window
     {
         var next = Screens.Pane(state, history.Current, DateTimeOffset.UtcNow, ScreenContext.Local, reduceMotion: !settings.AnimationsEnabled);
         NeedsButton.Visibility = next.ShowsNeeds ? Visibility.Visible : Visibility.Collapsed;
-        if (fills) next = next with { ShowsSearch = false };
+        if (fills || memberMode is not null) next = next with { ShowsSearch = false };
         var badge = Navigation.PaneMarks.NeedsBadge(next);
         NeedsCount.Text = badge ?? "";
         NeedsPill.Visibility = badge is null ? Visibility.Collapsed : Visibility.Visible;
         SearchButton.Visibility = next.ShowsSearch ? Visibility.Visible : Visibility.Collapsed;
-        Show(NeedsFill, NeedsBar, next.NeedsSelected);
-        Show(TasksFill, TasksBar, next.TasksSelected);
-        Show(SettingsFill, SettingsBar, next.SettingsSelected);
+        Show(NeedsFill, NeedsBar, needsMark, next.NeedsSelected);
+        Show(TasksFill, TasksBar, tasksMark, next.TasksSelected);
+        Show(SettingsFill, SettingsBar, settingsMark, next.SettingsSelected);
 
         var changes = RowDiff.Of(pane.Agents, next.Agents, row => row.Key);
         if (!changes.None || rows.Count != next.Agents.Count)
@@ -670,6 +723,13 @@ public sealed partial class MainWindow : Window
     private void ShowPage()
     {
         if (closed) return;
+        if (memberMode is { } mode)
+        {
+            source.OpenChat(null);
+            source.OpenTask(null);
+            mode.Show();
+            return;
+        }
         BackButton.IsEnabled = history.CanGoBack;
         ForwardButton.IsEnabled = history.CanGoForward;
         var current = history.Current;
@@ -727,7 +787,7 @@ public sealed partial class MainWindow : Window
                 PageKind.Tasks => new BoardPage(Go, OpenNeed, source),
                 PageKind.Task => new TaskPage(current.Task!.Value, services),
                 PageKind.Settings => new SettingsPage(source, Go, () => history.Start(Page.AddThisPc)),
-                PageKind.AddThisPc => new AddThisPcPage(source),
+                PageKind.AddThisPc => new AddThisPcPage(source, OpenMembers),
                 _ => null,
             };
             var lineBand = made?.Band ?? new LineBand(services);
@@ -760,7 +820,80 @@ public sealed partial class MainWindow : Window
         shown = next;
         if (was is Showing.Fleet { Page: { } left } && !ReferenceEquals(left, page)) left.Detach();
         Fill(next.Fills);
+        ShowPanes();
         PageHost.Content = content;
+    }
+
+    /// <summary>**The member's side in the window**, after each of its moves: its content in the content area, its pane in
+    /// the pane's place, its own Back and Forward; its join fills the window as the first run does.</summary>
+    private void ShowMember(MemberMode mode)
+    {
+        if (closed || memberMode != mode) return;
+        BackButton.IsEnabled = mode.CanGoBack;
+        ForwardButton.IsEnabled = mode.CanGoForward;
+        if (shown is not Showing.Member) Enter(new Showing.Member(mode), mode.Content);
+        else
+        {
+            Fill(mode.Fills);
+            ShowPanes();
+        }
+        AutomationProperties.SetName(PageHost, mode.Title);
+        ShowPane();
+    }
+
+    /// <summary>The member's side, at its first place (its own first place where none is asked).</summary>
+    private MemberMode MemberModeAt(MemberPlace? first)
+    {
+        MemberMode? made = null;
+        made = new MemberMode(new MemberContext(members, () => !settings.AnimationsEnabled), first,
+                              () => { if (made is not null) ShowMember(made); }, LeaveMembers);
+        MemberPane.Content = made.Sidebar;
+        return made;
+    }
+
+    /// <summary>"Join with a code" of the welcome page or Add this PC: the member's join, in place of the owner's side.</summary>
+    private void OpenMembers()
+    {
+        if (closed) return;
+        if (memberMode is { } mode)
+        {
+            mode.Go(new MemberPlace.Code(null));
+            return;
+        }
+        // the store reads no chat or task of the owner's side behind the member's side; the page that showed leaves at
+        // the member's side's first draw (Enter)
+        source.OpenChat(null);
+        source.OpenTask(null);
+        (memberMode = MemberModeAt(new MemberPlace.Code(null))).Show();
+    }
+
+    /// <summary>**The member's side gives the window back**: "Set up your fleet" opens the owner's first page (the welcome
+    /// page, or Add this PC); Back where the join began goes back to the owner's page that showed.</summary>
+    private void LeaveMembers(bool setUp)
+    {
+        if (closed || memberMode is not { } mode) return;
+        mode.Detach();
+        memberMode = null;
+        MemberPane.Content = null;
+        // what the owner's side did not follow while the member's side kept the window (the search's end, a hub found)
+        var at = history.Current;
+        FollowFirstPage(state, state);
+        if (history.Current != at) return; // its move drew the page
+        var first = Screens.FirstPage(state);
+        if (setUp && first != history.Current)
+        {
+            Choose();
+            history.Start(first);
+        }
+        else ShowPage();
+    }
+
+    /// <summary>The pane of the fleet or of the member's companies, by what shows; neither while the window fills.</summary>
+    private void ShowPanes()
+    {
+        bool member = shown is Showing.Member;
+        Pane.Visibility = !filled && !member ? Visibility.Visible : Visibility.Collapsed;
+        MemberPane.Visibility = !filled && member ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>The search of this PC's Tailscale has not ended yet for a window that would open on the welcome page.</summary>
@@ -783,7 +916,7 @@ public sealed partial class MainWindow : Window
 #if PROOFS
         sample = SetupStandIn.Sample() is null ? null : SetupStandIn.Sample;
 #endif
-        return firstRun ??= new FirstRunHost(setup, pc, tailscaleSetup, () => Go(Page.AddThisPc), DispatcherQueue,
+        return firstRun ??= new FirstRunHost(setup, pc, tailscaleSetup, () => Go(Page.AddThisPc), OpenMembers, DispatcherQueue,
                                              title => AutomationProperties.SetName(PageHost, title),
                                              WinRT.Interop.WindowNative.GetWindowHandle(this), store.HoldsToken, sample);
     }
@@ -872,8 +1005,26 @@ public sealed partial class MainWindow : Window
         bar?.Show(Screens.PendingBar(state, now));
     }
 
-    private static void Show(UIElement fill, UIElement bar, bool on) =>
+    /// <summary>A row of the pane says whether its page shows: its fill, its bar and its lit icon.</summary>
+    private static void Show(UIElement fill, UIElement bar, SoftFoundryGlyph mark, bool on)
+    {
         fill.Visibility = bar.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        mark.Selected = on;
+    }
+
+    /// <summary>**A Soft Foundry icon of the chrome on its button** (the owner's yes of 5 December 2026 to P2 and P3, at the
+    /// approved page's sizes): 18 in a row of the pane, which lights it under the pointer and while its page shows; 16 in
+    /// the title bar, where the button's own fill answers the pointer.</summary>
+    private static SoftFoundryGlyph Mark(Button button, SoftFoundryIconId icon, bool pane, bool mirrored = false)
+    {
+        var mark = new SoftFoundryGlyph(icon, pane ? 18 : 16, mirrored)
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        mark.Follow(button, lightsOnHover: pane);
+        return mark;
+    }
 
     private void Go(Page page)
     {
@@ -924,8 +1075,17 @@ public sealed partial class MainWindow : Window
         Go(Page.Needs);
     }
 
-    private void GoBack() => history.GoBack();
-    private void GoForward() => history.GoForward();
+    private void GoBack()
+    {
+        if (memberMode is { } mode) mode.GoBack();
+        else history.GoBack();
+    }
+
+    private void GoForward()
+    {
+        if (memberMode is { } mode) mode.GoForward();
+        else history.GoForward();
+    }
 
     /// <summary>The search card, while the pane offers Search (a hub's reading). While it is open, the title bar takes
     /// no drag: a press on the dim closes the card.</summary>

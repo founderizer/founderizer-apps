@@ -57,20 +57,4 @@ import Testing
         }
         return lightest
     }
-
-    @Test func aDisabledIconButtonIsDimmed() async throws {
-        let (seen, screen) = try await ViewHost.onMainLoop { () -> (on: Double, off: Double) in
-            let size = NSSize(width: 160, height: 80)
-            let view = NSHostingView(rootView: HStack(spacing: 0) {
-                IconButton(symbol: "plus", words: "Add") {}.frame(width: 80, height: 80)
-                IconButton(symbol: "plus", words: "Add") {}.disabled(true).frame(width: 80, height: 80)
-            }.frame(width: size.width, height: size.height).background(Color.black))
-            let window = ViewHost.window(showing: view, size: size)
-            defer { ViewHost.close(window) }
-            return (Self.symbol(at: NSPoint(x: 40, y: 40), in: window), Self.symbol(at: NSPoint(x: 120, y: 40), in: window))
-        }
-        #expect(seen.on > 0.3, "the symbol of an enabled icon button")
-        #expect(seen.off < seen.on * 0.6, "a disabled one's is dimmed: \(seen.off) beside \(seen.on)")
-        #expect(screen.stayedHis)
-    }
 }

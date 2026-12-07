@@ -17,6 +17,10 @@ final class ScreenSharingSession {
     var errors: [ScreenSharingConnection: String] { tunnels.errors }
     private var connection: NSXPCConnection?
     private var connectionID: UUID?
+    /// **The device of this Mac's Tailscale that a host is** (`MacNetwork.device(of:)`), and the call that opens a
+    /// tunnel (nil: the setup helper's, over XPC): a test gives its own.
+    @ObservationIgnored var device: @Sendable (String) async -> String? = { await MacNetwork.device(of: $0) }
+    @ObservationIgnored var helper: (@MainActor (Data) async -> (Int, String))?
 
     private func service(onError: @escaping @Sendable (Error) -> Void) -> FleetSetupServiceProtocol? {
         if connection == nil {
@@ -40,9 +44,11 @@ final class ScreenSharingSession {
 
     /// `secret`: for an agent's screen on a Linux server (build plan 04, S6), the call that has the hub open that screen
     /// and gives its one-time password, which goes into Screen Sharing's address and nowhere else; the words of its
-    /// refusal are this connection's error, as the card's line shows them.
-    func open(_ request: ScreenSharingConnection, secret: (@MainActor () async throws -> String)? = nil) async {
-        guard let tunnel = await openTunnel(request, secret: secret) else { return }
+    /// refusal are this connection's error, as the card's line shows them. `machine`: the machine that the way must
+    /// reach (`openTunnel`).
+    func open(_ request: ScreenSharingConnection, machine: String,
+              secret: (@MainActor () async throws -> String)? = nil) async {
+        guard let tunnel = await openTunnel(request, machine: machine, secret: secret) else { return }
         // An agent's screen on a Linux server opens with its one-time password in the address (build plan 04, S6); a
         // Mac's own screen as that machine's own user (screenSharingAddress), so that no sign-in saved for 127.0.0.1
         // is tried.
@@ -61,9 +67,23 @@ final class ScreenSharingSession {
     /// the tunnel to the screen, and a Linux agent's one-time password, with no app opened; nil with this
     /// connection's error in `errors`. The card speaks to the screen itself (`RFBSession`), so neither the picture nor
     /// his input passes through the hub.
-    func openTunnel(_ request: ScreenSharingConnection,
+    ///
+    /// **Only at an address that this Mac's own Tailscale names as `machine`** (`device`), for every way: a Mac's
+    /// screen from its page or from a take-over (the machine of its reading), and a Linux agent's screen (its server).
+    /// The address is the hub's word, and the tunnel logs in with the owner's own key there: a hub that is broken into
+    /// could give, for a Mac agent's take-over, another Mac of the fleet whose key the owner's key opens, where a
+    /// program of that Mac's agent holds 127.0.0.1:5900 and asks for his password (the Door area's D18-MUST of
+    /// bind-tools round 18). The check binds the address to the machine that the hub names for the way, not to the
+    /// agent: a hub that is broken into can name another Mac of the fleet as the agent's machine, where a program of
+    /// that machine's agent can ask for the owner's password (the coordinator's validator, BT19-S3; a binding of an
+    /// agent to its machine that the hub does not write is a piece of its own).
+    func openTunnel(_ request: ScreenSharingConnection, machine: String,
                     secret: (@MainActor () async throws -> String)? = nil) async -> (port: Int, password: String?)? {
         guard request.isValid, let data = try? JSONEncoder().encode(request), tunnels.beginOpen(request) else { return nil }
+        guard await device(request.address) == machine else {
+            tunnels.openFailed(request, said: String(l10n: "Screen Sharing could not connect."), tunnelGone: false)
+            return nil
+        }
         var password: String?
         if let secret {
             do {
@@ -76,8 +96,13 @@ final class ScreenSharingSession {
             }
         }
         let unavailable = String(l10n: "The local connection helper is unavailable.")
-        let answer = await call(failed: (0, unavailable)) { service, reply in
-            service.openScreenSharing(configuration: data) { port, detail in reply.finish((port, detail)) }
+        let answer: (value: (Int, String), lost: Bool)
+        if let helper {
+            answer = (await helper(data), false)
+        } else {
+            answer = await call(failed: (0, unavailable)) { service, reply in
+                service.openScreenSharing(configuration: data) { port, detail in reply.finish((port, detail)) }
+            }
         }
         // the helper that answered is gone since (it closes every tunnel as it goes): the port leads nowhere
         guard !answer.lost else { tunnels.openFailed(request, said: Self.lostWords, tunnelGone: true); return nil }

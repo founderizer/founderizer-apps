@@ -107,7 +107,9 @@ public enum ReachFacts {
         case .cannotConnectToHost, .networkConnectionLost: return .noConnection
         case .notConnectedToInternet: return .noNetwork
         case .timedOut: return .timedOut
-        case .secureConnectionFailed, .serverCertificateUntrusted: return .notSecure
+        case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+             .clientCertificateRequired: return .notSecure
         default: return .other
         }
     }

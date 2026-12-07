@@ -955,15 +955,29 @@ public enum StartAgain {
         defaults.set(kept, forKey: key)
     }
 
-    /// **This Mac's key for a hub goes**, with the key that waits beside it: only for a hub whose own server a run
+    /// **This Mac's key for a hub goes**, with the key that waits beside it and its keys of before (`.previous`): only
+    /// for a hub whose own server a run
     /// deleted. A hub that stays alive keeps this Mac's key: without it, a later install on its server ends in "Your
     /// hub answered, and it does not serve its pages to this Mac". A hub that is called by a name that no longer
     /// answers has no file that this can find, and nothing is removed.
     public static func forgetMacKey(hub: URL, home: URL? = OwnerMacKey.home,
                                     lookup: (String) -> String? = OwnerMacKey.systemLookup) {
-        guard AppFolders.build.permitsHub(hub), let file = OwnerMacKey.file(hub: hub, home: home, lookup: lookup) else { return }
-        try? FileManager.default.removeItem(at: file)
-        try? FileManager.default.removeItem(at: file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + ".pending"))
+        guard AppFolders.build.permitsHub(hub), let file = OwnerMacKey.file(hub: hub, home: home, lookup: lookup) else {
+            return
+        }
+        // Under the lock of the writers of the key files (`OwnerMacKey.withWriteLock`), so that no promotion of the
+        // owner's MCP server or owner program writes them again halfway (the Door area's read of bind-tools rounds 12
+        // and 13). With no lock the files go all the same: Start again is the owner's own step.
+        let remove = {
+            try? FileManager.default.removeItem(at: file)
+            // and the key that waits, and the keys of before: a `.previous` left behind would count as a key of
+            // another hub for the owner's MCP server, which then claims no new hub (`owner_keys_held`)
+            for ending in [".pending", ".previous"] {
+                try? FileManager.default.removeItem(at: file.deletingLastPathComponent()
+                    .appendingPathComponent(file.lastPathComponent + ending))
+            }
+        }
+        if OwnerMacKey.withWriteLock(file.deletingLastPathComponent(), remove) == nil { remove() }
     }
 
     /// **The kept readings of this hub** in the app's own folder: `state-`, `health-`, `releases-` and `app-update-`

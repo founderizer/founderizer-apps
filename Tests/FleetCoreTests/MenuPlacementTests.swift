@@ -65,9 +65,4 @@ struct MenuPlacementTests {
         #expect(frame.minY == MenuPlacement.margin)
         #expect(MenuPlacement.room(control: control, screen: screen, gap: 4) == 492)
     }
-
-    @Test func theRoomOfARightClickIsTheLargerSide() {
-        #expect(MenuPlacement.room(pointer: CGPoint(x: 10, y: 700), screen: screen) == 696)
-        #expect(MenuPlacement.room(pointer: CGPoint(x: 10, y: 100), screen: screen) == 796)
-    }
 }

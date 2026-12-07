@@ -95,6 +95,7 @@ if ($Mode -eq 'build') {
         } else { Copy-Item -LiteralPath $from -Destination "$src\$name" }
     }
     Copy-Item C:\fz\src\vectors\agent-marks.json "$top\src\vectors\agent-marks.json"
+    Copy-Item C:\fz\src\vectors\soft-foundry-icons.json "$top\src\vectors\soft-foundry-icons.json"
     'sources: ' + (Get-Content C:\fz\src\SOURCE.txt)
     Set-Location "$src\release"
     foreach ($project in '..\Founderizer.Windows\Founderizer.Windows.csproj', '..\Founderizer.Launcher\Founderizer.Launcher.csproj') {

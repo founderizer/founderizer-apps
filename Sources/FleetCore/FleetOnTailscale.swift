@@ -146,7 +146,7 @@ extension FleetOnTailscale {
         guard AppFolders.build.permitsHub(hub) else { return false }
         var request = URLRequest(url: hub.appendingPathComponent("health"), timeoutInterval: 2)
         request.httpMethod = "GET"
-        let session = URLSession(configuration: .ephemeral)
+        let session = HubSessions.session(configuration: .ephemeral, redirects: .follow)
         defer { session.finishTasksAndInvalidate() }
         guard let (_, response) = try? await session.data(for: request, delegate: AppFolders.build.isolated ? NoRedirects() : nil) else { return false }
         return (response as? HTTPURLResponse)?.statusCode == 200

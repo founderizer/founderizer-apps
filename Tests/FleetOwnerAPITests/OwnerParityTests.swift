@@ -104,6 +104,10 @@ struct OwnerParityTests {
                 try handle.close()
             } else if let bytes = content["base64"]?.string {      // a file that is no text: a picture
                 try LocalFile.write(try #require(Data(base64Encoded: bytes)), to: work.path + "/" + file)
+            } else if case .int(let mode)? = content["mode"], let words = content["text"]?.string {
+                // a file of text with a mode of its own, as `parity_fixture` makes it
+                try LocalFile.write(Data(words.utf8), to: work.path + "/" + file)
+                #expect(chmod(place.path, mode_t(mode)) == 0)
             } else {
                 // POSIX, as Python makes it: Foundation's file URL gives the name decomposed (NFD).
                 try LocalFile.write(Data(content.string!.utf8), to: work.path + "/" + file)
@@ -173,6 +177,9 @@ struct OwnerParityTests {
         let made = Self.requests(hub.seen, given: given)
         #expect(made.dumps() == one.requests.dumps(),
                 "\(name):\n\(made.dumps(indent: 1))\nis not\n\(one.requests.dumps(indent: 1))")
+        for (file, content) in setupFiles where content["mode"] != nil {     // each file can be read after the call
+            #expect(chmod(work.appendingPathComponent(file).path, 0o600) == 0)
+        }
         let after = Self.after(work: work, home: home, places: places)
         #expect(after.dumps() == one.after.dumps(), "\(name): \(after.dumps()) is not \(one.after.dumps())")
     }

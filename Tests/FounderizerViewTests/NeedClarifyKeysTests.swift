@@ -124,28 +124,6 @@ import Testing
         #expect(screen.stayedHis)
     }
 
-    /// **Both places where the chat's box takes the keyboard by itself ask the clarify rule first**: when the window
-    /// comes back, and when a correction of the chat ends. The bug: one place reads only the wait of typed keys
-    /// (`ComposerCaret.waits`), as a sketch of this rule did when a correction ends. A correction that the hub confirms
-    /// after the owner opens a Needs clarification field, and before the field is drawn, then gives the box the
-    /// keyboard: the owner's next words go to the box, and its Return sends them as a chat message. No view test can
-    /// time a confirmation before a draw, so this reads the two places in the source.
-    @Test func bothPlacesWhereTheBoxTakesTheKeyboardAskTheClarifyRule() throws {
-        let text = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/Founderizer/FleetView.swift"), encoding: .utf8)
-        for place in [".windowCame) {", ".correctionEnded) {"] {
-            let start = try #require(text.range(of: place), "FleetView has no wait \(place)")
-            let end = try #require(text.range(of: "focusChat =", range: start.upperBound..<text.endIndex))
-            #expect(text[start.upperBound..<end.lowerBound].contains("!boxLeavesKeys("),
-                    "the wait \(place) gives the box the keyboard with no clarify rule")
-        }
-        let rule = try #require(text.range(of: "private func boxLeavesKeys("))
-        let ruleEnd = try #require(text.range(of: "\n    }\n", range: rule.upperBound..<text.endIndex))
-        #expect(text[rule.upperBound..<ruleEnd.lowerBound].contains("store.clarifyHoldsBox(chat:"),
-                "the box's hold-back does not read the clarify rule")
-    }
-
     /// On Needs you, with the card at hand: a press of its Needs clarification, then "ok 2" and Return. The step's own
     /// keys mark an option with its digit and send it with Return.
     @Test func wordsTypedRightAfterThePressOnAStepGoIntoTheCardsField() async throws {

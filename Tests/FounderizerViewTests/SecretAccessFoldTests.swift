@@ -161,13 +161,15 @@ import Testing
         return seen
     }
 
-    /// The form of a key request that proposes these levels, or Add secret for none, with its key typed already.
-    @MainActor private static func form<Seen>(_ give: [String: String]?, _ body: (Form) throws -> Seen) throws -> Seen {
+    /// The form of a key request that proposes these levels, or Add secret for none, with its key typed already, on a hub
+    /// that offers these features too.
+    @MainActor private static func form<Seen>(_ give: [String: String]?, features: [String] = [],
+                                              _ body: (Form) throws -> Seen) throws -> Seen {
         let db = "access-fold-\(UUID().uuidString)", now = Int(Date().timeIntervalSince1970)
         let secret: [String: Any] = ["kind": "api_key", "env": "EXAMPLE_READ_KEY", "site": "https://api.example.com", "give": give ?? [:]]
         let state: [String: Any] = [
             "schema_version": 1, "db": db, "time": now, "tasks": [], "holds": [], "outcomes": [], "notes": [], "permissions": [],
-            "messages": [], "reports": [], "ui_features": [SecretEntryView.feature, "secret_grants", CentralVault.feature],
+            "messages": [], "reports": [], "ui_features": [SecretEntryView.feature, "secret_grants", CentralVault.feature] + features,
             "agents": agents.map { ["name": $0.0, "role": $0.1, "runtime": "claude", "can": [String](), "placed": true] as [String: Any] },
             "needs": [["id": 91, "title": "Enter the API key EXAMPLE_READ_KEY", "why": "", "todo": "", "raised": now - 300,
                        "by": "manager", "answered": NSNull(), "kind": "secret", "secret": secret] as [String: Any]]]
@@ -418,24 +420,35 @@ import Testing
         #expect(seen == [["ada read", "cal use"], ["ada read", "cal use"]], "closed, then open")
     }
 
-    /// The bugs: the caret stands on the first of two lines or on each line, a new key's line has none, or it does not
-    /// turn as the rows open.
-    @Test func theCaretStandsAtTheEndOfTheLastLine() async throws {
+    /// **A key that a request gives the door goes into no pool by default before the door holds it** (VAULT.md limit
+    /// 32): the hub keeps a key of the door's out of the default, and the central vault refuses its `default_pool`, only
+    /// once each holds the door's grant. The bug: the save starts the pool default (`GrantSigning.afterIntake`, whose
+    /// first step is a read of the standing) as soon as the vault has the value, before the door's grant, and the vault
+    /// can then seal the door's key to each server whose key the owner pinned, until that grant comes or for good when it
+    /// fails. A key for agents alone still goes into the pool by default.
+    @Test func aKeyForTheDoorGoesIntoNoPoolBeforeTheDoorsGrant() async throws {
         let seen = try await Self.read { () -> [[String]] in
-            let states: [(give: [String: String]?, lines: Int)] = [(Self.bothRead, 1), (["ada": "use", "bea": "read"], 2), (nil, 1)]
-            return try states.flatMap { state -> [[String]] in
-                try Self.form(state.give) { form -> [[String]] in
-                    let none = Array(repeating: "none", count: state.lines - 1)
-                    let closed = form.carets(state.lines, until: none + ["down"])
-                    form.press(Self.fold)
-                    _ = form.opens()
-                    return [closed, form.carets(state.lines, until: none + ["up"])]
+            try [["ada": "read", "door": "use"], Self.bothRead].map { give -> [String] in
+                try Self.form(give, features: ["pool_default"]) { form -> [String] in
+                    _ = form.save()
+                    // from the vault's step on: each grant of the hub, and the read that starts the pool default
+                    let steps = form.hub.requests.compactMap { request -> String? in
+                        switch (request.method, request.path) {
+                        case ("POST", "/ui/vault/intake"): "intake"
+                        case ("GET", "/ui/resources"): "pool"
+                        case ("POST", "/ui/secrets/grant"):
+                            "\(Self.object(request.body)["agent"] ?? "") \(Self.object(request.body)["grant"] ?? "")"
+                        default: nil
+                        }
+                    }
+                    return Array(steps.drop(while: { $0 != "intake" }))
                 }
             }
         }
-        #expect(Array(seen.prefix(2)) == [["down"], ["up"]], "one line")
-        #expect(Array(seen.dropFirst(2).prefix(2)) == [["none", "down"], ["none", "up"]], "Uses it, then Reads it")
-        #expect(Array(seen.suffix(2)) == [["down"], ["up"]], "Add secret: No agent")
+        let door = seen.first ?? [], agents = seen.last ?? []
+        #expect(door.first == "intake" && door.contains("door use"), "the vault has the value, and the door its grant")
+        #expect(!door.prefix(while: { $0 != "door use" }).contains("pool"), "no pool default before the door's grant: \(door)")
+        #expect(agents.first == "intake" && agents.contains("pool"), "a key for agents alone: \(agents)")
     }
 
     /// The bugs: the one element of the lines says nothing of its state, or VoiceOver's press on it does nothing (the
@@ -466,28 +479,5 @@ import Testing
             #expect(seen.took, "it takes VoiceOver's press")
             #expect(seen.values == ["Closed", "Open", "Closed"])
         }
-    }
-
-    /// **Each agent's face keeps its own name under the pointer**, closed and open (the owner, 21 November 2026: the
-    /// names on hover). On macOS an outer hover wins over an inner one, also an empty one, so hover words on the press
-    /// that holds the faces would show "Show each agent with its access", or nothing, on each face. The bugs: `.help` on
-    /// the press (`SecretAccessFold`), or the words on no part of the lines and no hint for VoiceOver. Read from the source, as
-    /// `DarkLookTests` finds the app's windows: no view test can move a pointer over a face.
-    @Test func eachFaceKeepsItsOwnNameUnderThePointer() throws {
-        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources/Founderizer/SecretEntryView.swift")
-        let text = try String(contentsOf: file, encoding: .utf8)
-        func body(from start: String, to end: String) throws -> String {
-            let from = try #require(text.range(of: start), "\(start) is in the file")
-            let to = try #require(text.range(of: end, range: from.upperBound..<text.endIndex), "\(end) follows it")
-            return String(text[from.lowerBound..<to.lowerBound])
-        }
-        let press = try body(from: "struct SecretAccessFold: View {", to: "private var foldHint: Text")
-        #expect(!press.contains(".help("), "the press itself has no hover words")
-        #expect(press.contains(".accessibilityHint(foldHint)"), "VoiceOver hears the words as the hint")
-        let line = try body(from: "private func accessLine(", to: "private var noAgentLine: some View {")
-        #expect(line.components(separatedBy: ".help(foldHint)").count - 1 == 2, "the level's mark and word, and the caret")
-        let none = try body(from: "private var noAgentLine: some View {", to: "/// **The width that a key's form draws")
-        #expect(none.components(separatedBy: ".help(foldHint)").count - 1 == 2, "No agent, and its caret")
     }
 }

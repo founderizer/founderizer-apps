@@ -416,6 +416,22 @@ public sealed class VaultVectorTests
         var statement = OwnerStatement.Replace(fields.Text("fleet")!, vector.Text("login_given")!, sha256, fields.GetProperty("at").GetInt64());
         Assert.AreEqual(vector.Text("statement"), statement);
         Assert.IsTrue(OwnerSignature.Verify(vector.Text("public_key")!, statement, vector.Text("signature")!));
+
+        var launchVec = Vectors.Read("owner-launch.json");
+        var launchFields = launchVec.GetProperty("fields");
+        var givenMachines = launchVec.GetProperty("machines_given").EnumerateArray().Select(e => e.GetString()!).ToList();
+        var launchStmt = OwnerStatement.Launch(launchFields.Text("fleet")!, givenMachines,
+                                               launchFields.GetProperty("at").GetInt64(),
+                                               launchVec.GetProperty("ttl").GetInt64());
+        Assert.AreEqual(launchVec.Text("statement"), launchStmt);
+        Assert.AreEqual(launchStmt, OwnerStatement.TryLaunch(launchFields.Text("fleet")!, givenMachines,
+                                                             launchFields.GetProperty("at").GetInt64(),
+                                                             launchVec.GetProperty("ttl").GetInt64()));
+        Assert.IsNull(OwnerStatement.TryLaunch("0123456789abcdef", Array.Empty<string>(), 1790000000, 3600));
+        Assert.IsNull(OwnerStatement.TryLaunch("0123456789abcdef", new[] { "door" }, 1790000000, 3600));
+        Assert.IsNull(OwnerStatement.TryLaunch("0123456789abcdef", new[] { "Bad_Name" }, 1790000000, 3600));
+        Assert.IsNull(OwnerStatement.TryLaunch("0123456789abcdef", new[] { "app-1" }, 1790000000, 3601));
+        Assert.IsTrue(OwnerSignature.Verify(launchVec.Text("public_key")!, launchStmt, launchVec.Text("signature")!));
     }
 
     /// <summary>**A request, its note and what it fits are the Mac's.** Bug: a request for a new value whose site would move

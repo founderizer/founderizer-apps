@@ -232,9 +232,9 @@ public struct DutyReceipt: Decodable, Sendable {
 }
 
 public final class DutiesClient: Sendable {
-    private let session: URLSession
-
-    public init() {
+    /// One session for every client of this kind: a hub session has a delegate, so it lives until it is invalidated
+    /// (`HubSessions`).
+    private static let shared: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -242,8 +242,11 @@ public final class DutiesClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 45
-        session = URLSession(configuration: configuration)
-    }
+        return HubSessions.session(configuration: configuration, redirects: .follow)
+    }()
+    private let session = DutiesClient.shared
+
+    public init() {}
 
     public func read(hub: URL, database: String) async throws -> DutyList {
         var parts = URLComponents(url: hub.appendingPathComponent("ui/responsibilities"),

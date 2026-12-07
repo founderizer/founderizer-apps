@@ -142,6 +142,9 @@ struct NeedRunTests {
         #expect(await job.run() == .ran(status: 4, output: "bye\n"))
     }
 
+    /// **Run on a Mac of the fleet goes over ssh only to an address that this Mac's Tailscale names as that Mac**
+    /// (the Door area's D17-MUST, fix 3, of bind-tools round 17), and a Mac that it does not reach sends nothing. Bug:
+    /// a hub's record that names another machine's address runs his command there and sends its output as his answer.
     @Test func aMacOfTheFleetRunsOverSSHAndAMacNotReachedSendsNothing() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("need-run-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -164,13 +167,23 @@ struct NeedRunTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
         }
         let place = NeedRun.Place.machine(name: "studio-1", address: "100.64.0.20", user: "owner-example", port: 2222)
-        let ran = NeedRunJob(command: "echo there", place: place, ssh: reaches.path)
+        let tailscale: @Sendable (String) async -> String? = { $0 == "100.64.0.20" ? "studio-1" : nil }
+        let ran = NeedRunJob(command: "echo there", place: place, ssh: reaches.path, device: tailscale)
         #expect(await ran.run() == .ran(status: 0, output: "there\n"))
-        let refused = NeedRunJob(command: "echo there", place: place, ssh: refuses.path)
+        // the hub's record names an address that this Mac's Tailscale gives another machine, or none: nothing runs,
+        // and that was the job's one run: a second call starts nothing, also when Tailscale then names that Mac
+        for other in ["studio-2", nil] as [String?] {
+            let answers = TailscaleAnswers([other, "studio-1"])
+            let elsewhere = NeedRunJob(command: "echo there", place: place, ssh: reaches.path,
+                                       device: { _ in answers.next() })
+            #expect(await elsewhere.run() == .notReached(""))
+            #expect(await elsewhere.run() == .notReached("This run started already."))
+        }
+        let refused = NeedRunJob(command: "echo there", place: place, ssh: refuses.path, device: tailscale)
         #expect(await refused.run() == .notReached("ssh: connect to host 100.64.0.20 port 2222: Connection refused"))
         // a process that the command leaves in the background there keeps ssh's session open: the end line ends it
         let started = ContinuousClock.now
-        let left = NeedRunJob(command: "sleep 5 & echo there", place: place, ssh: waits.path)
+        let left = NeedRunJob(command: "sleep 5 & echo there", place: place, ssh: waits.path, device: tailscale)
         #expect(await left.run() == .ran(status: 0, output: "there\n"))
         #expect(ContinuousClock.now - started < .seconds(3))
     }
@@ -187,7 +200,7 @@ struct NeedRunTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: splits.path)
         let place = NeedRun.Place.machine(name: "studio-1", address: "100.64.0.20", user: "owner-example", port: 22)
         let job = NeedRunJob(command: "echo out; echo 'not logged in to any hosts' >&2; false", place: place,
-                             ssh: splits.path)
+                             ssh: splits.path, device: { _ in "studio-1" })
         #expect(await job.run() == .ran(status: 1, output: "out\nnot logged in to any hosts\n"))
     }
 
@@ -240,5 +253,17 @@ struct NeedRunTests {
         // while the reading still has it open, the hub's words of a run are a press
         #expect(try Self.need().offers("Ran it on the owner's Mac"))
         #expect(!(try Self.need(command: nil, on: nil).offers("Ran it on the owner's Mac")))
+    }
+}
+
+/// The answers of this Mac's Tailscale for one job, one for each question, in order (the last one stays).
+private final class TailscaleAnswers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [String?]
+
+    init(_ answers: [String?]) { self.answers = answers }
+
+    func next() -> String? {
+        lock.withLock { answers.count > 1 ? answers.removeFirst() : answers.first ?? nil }
     }
 }

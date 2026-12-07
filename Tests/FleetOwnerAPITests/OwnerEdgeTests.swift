@@ -16,6 +16,12 @@ final class OwnerEdgeTests {
                 Issue.record("\(code) is not 'did not answer'"); continue
             }
         }
+        // A cloud hub's TLS that this program refused ended before any byte of the request went (C4-S1).
+        for code: URLError.Code in [.serverCertificateUntrusted, .clientCertificateRequired] {
+            guard case .unreachable = SessionTransport.failure(URLError(code)) else {
+                Issue.record("a refused TLS (\(code)) is not 'did not answer'"); continue
+            }
+        }
         for code: URLError.Code in [.timedOut, .networkConnectionLost, .badServerResponse, .cancelled, .unknown] {
             guard case .lost = SessionTransport.failure(URLError(code)) else {
                 Issue.record("\(code) is not 'lost'"); continue

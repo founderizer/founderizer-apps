@@ -115,15 +115,26 @@ enum OwnerCloud {
     /// `owner_mcp.py` KEY_LINE: a line of an SSH public key.
     static let keyLine = "(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\\.com|"
         + "sk-ecdsa-sha2-nistp256@openssh\\.com) ([A-Za-z0-9+/]+={0,2})(?: .*)?"
+    /// `owner_mcp.py` KEY_PROGRAM_TIME: the seconds of one run of ssh-add or ssh-keygen.
+    static let keyTime = 10.0
+    /// `owner_mcp.py` PRIVATE_HEAD: the first line of a private key file of OpenSSH or of PEM.
+    static let privateHead = "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\\r?"
+
+    /// `owner_mcp.py` `key_lines`: the keys of a text, one for each line that is a public key, as its type and its key.
+    static func keyLines(_ text: String) -> [String] {
+        lines(text).map(strip).compactMap { line in groups(keyLine, line).map { "\($0[1]) \($0[2])" } }
+    }
 
     /// The words that cloud_step gets in this program after the table's: its step check is the app's own here.
     static func programWords(_ recipes: JSONValue) -> String? { recipes["app"]?["tool"]?.string }
 
     /// **One call**, as text for the client and whether it is a refusal, as `owner_mcp.py`'s `call_tool` answers it.
-    /// `cancelled`: whether the client cancelled the call (`OwnerMCP`); each command asks it first.
+    /// `cancelled`: whether the client cancelled the call (`OwnerMCP`); each command asks it first. `home`: the home
+    /// folder whose `.ssh` holds this computer's private keys (`Tools.privateKeys`); with none, no folder is read.
     static func call(_ name: String, _ arguments: [String: JSONValue], recipes: JSONValue, programs: CloudPrograms,
+                     home: URL? = nil,
                      cancelled: @escaping @Sendable () -> Bool = { false }) -> (text: String, isError: Bool) {
-        let tools = Tools(recipes: recipes, programs: programs, cancelled: cancelled)
+        let tools = Tools(recipes: recipes, programs: programs, cancelled: cancelled, home: home)
         do {
             let result: JSONValue
             switch name {
@@ -222,6 +233,8 @@ extension OwnerCloud {
         let recipes: JSONValue
         let programs: CloudPrograms
         var cancelled: @Sendable () -> Bool = { false }
+        /// The home folder whose `.ssh` holds this computer's private keys (`privateKeys`), or nil for none.
+        var home: URL? = nil
         var app: JSONValue { recipes["app"] ?? .null }
 
         func appWords(_ key: String) -> String { app[key]?.string ?? "" }
@@ -250,7 +263,14 @@ extension OwnerCloud {
             (recipes["values"]?.object ?? [:]).merging(recipe["values"]?.object ?? [:]) { $1 }
         }
 
-        /// `public_key_line`: the one public key of `ssh_public_key_file`, as its type and its key.
+        /// `PUB_FROM_PRIVATE`: the step that writes the .pub of ~/.ssh/id_ed25519 when only the private key is there,
+        /// into a new file first, so that a .pub that is there stays whole when ssh-keygen fails.
+        static let pubFromPrivate = "`ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub.new && mv "
+            + "~/.ssh/id_ed25519.pub.new ~/.ssh/id_ed25519.pub`"
+
+        /// `public_key_line`: the one public key of `ssh_public_key_file`, as its type and its key, and only a key of
+        /// this computer (`ownKey`): the key goes into root's way into a new server in the owner's cloud account, so a
+        /// stranger's key there would give the stranger SSH into it (the Door area's finding of 28 November 2026, A15).
         func publicKey(_ given: JSONValue) throws -> String {
             guard case .string(let text) = given, !OwnerCloud.strip(text).isEmpty else {
                 throw OwnerRefusal("ssh_public_key_file must be the path on this computer of the SSH public key (.pub) "
@@ -260,26 +280,106 @@ extension OwnerCloud {
             var attributes: [FileAttributeKey: Any] = [:]
             let resolved = (path as NSString).resolvingSymlinksInPath
             attributes = (try? FileManager.default.attributesOfItem(atPath: resolved)) ?? [:]
+            // The same words for each path that gives no key of this computer: a path that is not there, no
+            // regular file, a large file, a read that fails, a private key, other bytes than one key line, and a key
+            // of another computer, so that they give an agent no fact of a path (as `public_key_line`). Only another
+            // computer's key of one line runs ssh-add -L and up to 32 runs of ssh-keygen first (`ownKey`), so that
+            // refusal comes later, and a cancel of the client during those runs throws its own words.
+            let noKey = OwnerRefusal("\(path) is not the public key of a key of this computer: give the .pub file of "
+                                     + "one line (as ssh-ed25519 AAAA...) of a key that the SSH agent of SSH_AUTH_SOCK "
+                                     + "holds (ssh-add -L) or that ssh-keygen -y gives for a private key in ~/.ssh. "
+                                     + "Only a key of this computer goes into a new server, so that no other person "
+                                     + "gets SSH into it, and a private key never leaves its computer. Give the owner "
+                                     + "these steps for Terminal on this Mac, which work when this program's "
+                                     + "SSH_AUTH_SOCK is macOS's own agent, not 1Password's or Secretive's: when "
+                                     + "neither ~/.ssh/id_ed25519 nor its .pub is there, make it with `ssh-keygen -t "
+                                     + "ed25519 -f ~/.ssh/id_ed25519`; when only ~/.ssh/id_ed25519 is there, first run "
+                                     + "\(Self.pubFromPrivate). A key with no passphrase needs nothing more; one with "
+                                     + "a passphrase goes into macOS's own agent with "
+                                     + "`SSH_AUTH_SOCK=\"$(launchctl getenv SSH_AUTH_SOCK)\" ssh-add "
+                                     + "~/.ssh/id_ed25519`. Then give ~/.ssh/id_ed25519.pub. Nothing ran.")
             guard attributes[.type] as? FileAttributeType == .typeRegular,
                   (attributes[.size] as? NSNumber)?.intValue ?? 0 <= 16 * 1024 else {
-                throw OwnerRefusal("\(path) is not a public key file of this computer (a .pub file of one line). "
-                                   + "Nothing ran.")
+                throw noKey
             }
             guard let data = FileManager.default.contents(atPath: resolved) else {
-                throw OwnerRefusal("this computer cannot read \(path). Nothing ran.")
+                throw noKey
             }
             let words = String(decoding: data, as: UTF8.self)
-            if words.contains("PRIVATE KEY") {
-                throw OwnerRefusal("\(path) holds a private key. Give the path of the public key (.pub) of the "
-                                   + "computer that runs the join: a private key never leaves its computer. Nothing "
-                                   + "ran.")
-            }
             let lines = OwnerCloud.lines(words).map(OwnerCloud.strip).filter { !$0.isEmpty }
-            guard lines.count == 1, let found = OwnerCloud.groups(OwnerCloud.keyLine, lines[0]) else {
-                throw OwnerRefusal("\(path) is not one line of an SSH public key (as ssh-ed25519 AAAA...). Give the "
-                                   + "path of the public key (.pub) of the computer that runs the join. Nothing ran.")
+            guard !words.contains("PRIVATE KEY"), lines.count == 1,
+                  let found = OwnerCloud.groups(OwnerCloud.keyLine, lines[0]) else {
+                throw noKey
             }
-            return "\(found[1]) \(found[2])"
+            let line = "\(found[1]) \(found[2])"
+            guard try ownKey(line) else {
+                throw noKey
+            }
+            return line
+        }
+
+        /// `own_key`: whether a key (its type and its key) is a key of this computer: a line of `ssh-add -L`, or the
+        /// public half of a private key file of `~/.ssh` (`privateKeys`), as `ssh-keygen -y -P ''` gives it. The agent
+        /// comes first, so that no private key file is read when the agent holds the key. The same commands in the
+        /// same order as `owner_mcp.py`'s, so the parity fixture holds them.
+        func ownKey(_ line: String) throws -> Bool {
+            if let said = try keyProgram(["ssh-add", "-L"]), said.exit == 0,
+               OwnerCloud.keyLines(said.out).contains(line) {
+                return true
+            }
+            for path in privateKeys() {
+                if let said = try keyProgram(["ssh-keygen", "-y", "-P", "", "-f", path]), said.exit == 0,
+                   OwnerCloud.keyLines(said.out).first == line {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /// `key_program`: one run of ssh-add or ssh-keygen, found by `programs` (absolute folders of the PATH only),
+        /// with no shell and `keyTime` seconds, only when the client did not cancel the call. Nil when the program is
+        /// not there, does not start or does not end in its time.
+        func keyProgram(_ argv: [String]) throws -> (exit: Int32, out: String)? {
+            guard let path = programs.find(argv[0]) else { return nil }
+            if cancelled() {
+                let shown = argv.prefix(4).joined(separator: " ")
+                throw OwnerRefusal("the client cancelled the call, so the command \(shown) did not start")
+            }
+            guard case .ended(let exit, let out, _) = programs.run(path, argv, OwnerCloud.keyTime) else { return nil }
+            return (exit, String(decoding: out, as: UTF8.self))
+        }
+
+        /// `private_keys`: the private key files of `home`'s `.ssh`, at most 32, by name (by code point, as Python's
+        /// `sorted`): each file that is not a link, whose name does not start with "." or end with ".pub", and whose
+        /// .pub is beside it or whose first line says that it is a private key. Of a file with no .pub, only its first
+        /// 40 bytes are read; the key itself is read only by ssh-keygen. No other folder is read.
+        func privateKeys() -> [String] {
+            guard let home else { return [] }
+            let folder = home.appendingPathComponent(".ssh").path
+            guard let listed = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return [] }
+            let names = listed.sorted { one, other in
+                one.unicodeScalars.map(\.value).lexicographicallyPrecedes(other.unicodeScalars.map(\.value))
+            }
+            var found: [String] = []
+            for name in names where !name.hasPrefix(".") && !name.hasSuffix(".pub") {
+                let path = folder + "/" + name
+                // attributesOfItem does not follow a link at the last part, as Python's lstat.
+                guard (try? FileManager.default.attributesOfItem(atPath: path))?[.type] as? FileAttributeType
+                        == .typeRegular else { continue }
+                if !names.contains(name + ".pub") {
+                    guard let handle = FileHandle(forReadingAtPath: path) else { continue }
+                    let head: Data = (try? handle.read(upToCount: 40)) ?? Data()
+                    try? handle.close()
+                    let first = head.split(separator: 0x0A, maxSplits: 1, omittingEmptySubsequences: false).first
+                        ?? Data()
+                    guard OwnerCloud.fullmatch(OwnerCloud.privateHead, String(decoding: first, as: UTF8.self)) else {
+                        continue
+                    }
+                }
+                found.append(path)
+                if found.count == 32 { break }
+            }
+            return found
         }
 
         /// `pathlib.Path(os.path.expanduser(text))` as text: "~" is the home, and "//", "/./" and a last "/" go.
@@ -295,11 +395,11 @@ extension OwnerCloud {
             return absolute ? "/" + joined : (joined.isEmpty ? "." : joined)
         }
 
-        /// `ssh_from_value`: one address or a range of at most 256 addresses, as "a.b.c.d/nn".
+        /// `ssh_from_value`: one address, as "a.b.c.d/32", never a range (the Door area's finding of 28 November 2026,
+        /// A15). The pattern of the recipe takes no range either, so each of the two refuses one alone.
         func sshFrom(_ text: String) throws -> String {
             let pieces = text.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            let notOne = OwnerRefusal("ssh_from \(text) is not one IPv4 address or the first address of a range (as "
-                                      + "203.0.113.0/24). Nothing ran.")
+            let notOne = OwnerRefusal("ssh_from \(text) is not one IPv4 address (as 203.0.113.9). Nothing ran.")
             guard let address = OwnerCloud.ipv4(pieces[0]) else { throw notOne }
             var prefix = 32
             if pieces.count == 2 {
@@ -311,7 +411,7 @@ extension OwnerCloud {
             let within = OwnerCloud.notFrom.contains { net, bits in
                 prefix >= bits && address & OwnerCloud.mask(bits) == net
             }
-            if prefix < 24 || within {
+            if prefix != 32 || within {
                 throw OwnerRefusal("ssh_from must be \(recipes["values"]?["ssh_from"]?["about"]?.pythonText ?? ""); "
                                    + "\(text) is not. Nothing ran.")
             }

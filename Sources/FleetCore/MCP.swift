@@ -1227,7 +1227,7 @@ public final class MCPClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 60        // the hub talks to the server and commits team.json
         configuration.timeoutIntervalForResource = 120
-        session = URLSession(configuration: configuration, delegate: NoMCPRedirect(), delegateQueue: nil)
+        session = HubSessions.session(configuration: configuration)
     }
 
     /// One server added or changed. The hub keeps it under `name`.
@@ -1363,11 +1363,4 @@ public struct MCPRefusal: LocalizedError, Equatable, Sendable {
     public init(status: Int, words: String, why: [String]) { self.status = status; self.words = words; self.why = why }
 
     public var errorDescription: String? { words }
-}
-
-private final class NoMCPRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
 }

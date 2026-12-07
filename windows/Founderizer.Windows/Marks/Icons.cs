@@ -1,3 +1,4 @@
+using Founderizer.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
@@ -10,7 +11,8 @@ namespace Founderizer.Windows.Marks;
 public sealed record Icon(double Side, string Data);
 
 /// <summary>The icons of the approved pictures that Segoe Fluent Icons does not have, as the pictures draw them (their
-/// source names each one). Back, Forward, Search and Settings come from Segoe Fluent Icons, which Windows has.
+/// source names each one). The chrome's icons (Needs you, Tasks and Settings in the pane; Back, Forward and Search in the
+/// title bar) are Soft Foundry's (<see cref="SoftFoundryGlyph"/>).
 ///
 /// The paths are from Fluent System Icons, @fluentui/svg-icons 1.1.340, with each move after a "z" written as an
 /// absolute "M": SVG starts a relative "m" after "z" from the figure's first point, XAML from the last point drawn.
@@ -21,10 +23,6 @@ public sealed record Icon(double Side, string Data);
 /// </summary>
 public static class Icons
 {
-    /// <summary>chat_warning_20_regular, a square of 20.</summary>
-    public static readonly Icon NeedsYou = new(20, "M10 2a8 8 0 1 1 -3.61 15.14l-0.12 -0.07l-3.65 0.92a0.5 0.5 0 0 1 -0.62 -0.45v-0.08l0.01 -0.08l0.92 -3.64l-0.07 -0.12a8 8 0 0 1 -0.83 -2.9l-0.02 -0.37L2 10a8 8 0 0 1 8 -8m0 1a7 7 0 0 0 -6.1 10.42a0.5 0.5 0 0 1 0.06 0.28l-0.02 0.1l-0.75 3.01l3.02 -0.75l0.19 -0.01l0.09 0.02l0.09 0.04A7 7 0 1 0 10 3m0 2.5c0.28 0 0.5 0.22 0.5 0.5v5.5a0.5 0.5 0 0 1 -1 0V6c0 -0.28 0.22 -0.5 0.5 -0.5m0 9a0.75 0.75 0 1 0 0 -1.5a0.75 0.75 0 0 0 0 1.5");
-    /// <summary>board_20_regular, a square of 20.</summary>
-    public static readonly Icon Tasks = new(20, "M3 6a3 3 0 0 1 3 -3h8a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3H6a3 3 0 0 1 -3 -3zM6 4a2 2 0 0 0 -2 2v1.06L9.5 7V4zM10.5 4v8H16V6a2 2 0 0 0 -2 -2zM16 13h-5.5v3H14a2 2 0 0 0 2 -2zM9.5 16V8L4 8.06V14c0 1.1 0.9 2 2 2z");
     /// <summary>add_20_regular, a square of 20.</summary>
     public static readonly Icon Add = new(20, "M10 2.5c0.28 0 0.5 0.22 0.5 0.5v6.5H17a0.5 0.5 0 0 1 0 1h-6.5V17a0.5 0.5 0 0 1 -1 0v-6.5H3a0.5 0.5 0 0 1 0 -1h6.5V3c0 -0.28 0.22 -0.5 0.5 -0.5");
     /// <summary>calendar_20_regular, a square of 20.</summary>
@@ -151,4 +149,9 @@ public static class Icons
     /// <summary>An icon in the text colour.</summary>
     public static FrameworkElement Of(Icon icon, double size = 16) =>
         Of(icon, (Brush)Application.Current.Resources["TextBrush"], size);
+
+    /// <summary>A chat app's own mark (the Mac's BrandMark, the library's <see cref="ChatBrands"/>): in the brand's colour,
+    /// as a card shows it, unless <paramref name="brush"/> gives another (white or grey in a small place).</summary>
+    public static FrameworkElement Of(ChatBrand brand, double size = 16, Brush? brush = null) =>
+        Of(new Icon(24, ChatBrands.Data(brand)), brush ?? new SolidColorBrush(AgentGlyph.ToColor(ChatBrands.Color(brand), 1)), size);
 }

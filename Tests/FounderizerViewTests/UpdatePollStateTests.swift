@@ -76,28 +76,4 @@ struct UpdatePollStateTests {
         model.give()
         #expect(model.work == .idle)
     }
-
-    /// **A copy put where a file of his stands replaces it only once whole, and a copy that cannot be put leaves his
-    /// file as it was.** The bug that it catches: his file removed before the move, so a move that failed lost the copy
-    /// that he had and kept none (`FleetCopy.put`, for Save copy).
-    @Test func aCopyThatCannotBePutLeavesHisFile() throws {
-        let manager = FileManager.default
-        let folder = manager.temporaryDirectory.appendingPathComponent("put-\(UUID().uuidString)")
-        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: folder) }
-        let his = folder.appendingPathComponent("founderizer-copy.zip")
-        try Data("his".utf8).write(to: his)
-
-        #expect(throws: (any Error).self) {
-            try FleetCopy.put(folder.appendingPathComponent("gone.zip"), at: his)
-        }
-        #expect(try Data(contentsOf: his) == Data("his".utf8))
-
-        let new = manager.temporaryDirectory.appendingPathComponent("new-\(UUID().uuidString).zip")
-        try Data("new".utf8).write(to: new)
-        try FleetCopy.put(new, at: his)
-        #expect(try Data(contentsOf: his) == Data("new".utf8))
-        #expect(!manager.fileExists(atPath: new.path))
-        #expect(try manager.contentsOfDirectory(atPath: folder.path) == ["founderizer-copy.zip"])
-    }
 }

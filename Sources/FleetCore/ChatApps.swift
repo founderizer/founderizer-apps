@@ -859,7 +859,7 @@ public final class ChatAppsClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 60        // an account write commits and pushes team.json first
         configuration.timeoutIntervalForResource = 90
-        return URLSession(configuration: configuration, delegate: ChatNoRedirect(), delegateQueue: nil)
+        return HubSessions.session(configuration: configuration)
     }()
 
     public init() {}
@@ -1045,11 +1045,4 @@ public final class ChatAppsClient: Sendable {
     }
 
     private struct TeamVersion: Decodable { let db: String; let sha256: String }
-}
-
-private final class ChatNoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
 }

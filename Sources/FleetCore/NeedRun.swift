@@ -152,6 +152,8 @@ public final class NeedRunJob: @unchecked Sendable {
     public let place: NeedRun.Place
     let shell: String
     let ssh: String
+    /// The device of this Mac's Tailscale that a host is (`MacNetwork.device(of:)`): a test gives its own.
+    let device: @Sendable (String) async -> String?
     private let lock = NSLock()
     /// **Where the one run of this job stands**, under `lock`: a job runs one time.
     private var phase: Phase = .ready
@@ -171,12 +173,15 @@ public final class NeedRunJob: @unchecked Sendable {
         case finished(stopped: Bool)
     }
 
-    /// `shell` and `ssh`: the programs that a test puts in the place of his login shell and of ssh.
-    public init(command: String, place: NeedRun.Place, shell: String? = nil, ssh: String = "/usr/bin/ssh") {
+    /// `shell` and `ssh`: the programs that a test puts in the place of his login shell and of ssh; `device`, the
+    /// answer of this Mac's Tailscale.
+    public init(command: String, place: NeedRun.Place, shell: String? = nil, ssh: String = "/usr/bin/ssh",
+                device: @escaping @Sendable (String) async -> String? = { await MacNetwork.device(of: $0) }) {
         self.command = command
         self.place = place
         self.shell = shell ?? NeedRunJob.loginShell()
         self.ssh = ssh
+        self.device = device
     }
 
     /// His login shell, as the user database names it, else zsh.
@@ -208,9 +213,29 @@ public final class NeedRunJob: @unchecked Sendable {
 
     /// **One run of the job.** A job runs one time: a second call starts nothing. The cancel of the task that awaits it
     /// is a Stop, so that no program runs on for a task that is gone.
+    ///
+    /// **A Mac of the fleet only at an address that this Mac's own Tailscale names as that Mac**
+    /// (`MacNetwork.device(of:)`), as the owner's access sweep and the vault's trust step: the address is the hub's
+    /// record, and a record that names another machine's address would run the owner's command there, and send its
+    /// output as the owner's answer (the Door area's D17-MUST, fix 3, of bind-tools round 17). Else the run does not
+    /// start: not reached, and the job's one run is over (a Stop that came while Tailscale answered makes it stopped).
     public func run() async -> NeedRun.Outcome {
         await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+            if case .machine(let name, let address, _, _) = place, await device(address) != name {
+                return lock.withLock { () -> NeedRun.Outcome in
+                    switch phase {
+                    case .ready:
+                        phase = .finished(stopped: false)
+                        return .notReached("")
+                    case .stoppedBeforeStart:
+                        phase = .finished(stopped: true)
+                        return .stopped
+                    case .running, .endLineCame, .stopping, .finished:
+                        return .notReached("This run started already.")
+                    }
+                }
+            }
+            return await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: self.blocking()) }
             }
         } onCancel: {

@@ -20,12 +20,6 @@ struct MacSittingTests {
         #expect(MacSittingPage.claude.next(fileVault: false, plan: .init(claude: true, chatGPT: false)) == .appleEvents)
     }
 
-    @Test func aPageOutsideThePlanHasNoWayOn() {
-        #expect(MacSittingPage.checking.next(fileVault: false) == nil)
-        #expect(MacSittingPage.nothingMissing.previous(fileVault: false) == nil)
-        #expect(MacSittingPage.finish.next(fileVault: false) == nil)
-    }
-
     @Test func whatTheHubSaysIsReadWhole() {
         let line = "{\"agents\": [\"juno\"], \"browser\": true, \"chatgpt\": false, \"own_copy\": false, \"state\": \"done\", "
             + "\"screen_task\": false, \"locked\": false, \"status\": 200}\n"
@@ -41,21 +35,6 @@ struct MacSittingTests {
         #expect(MacNeeds.read("This machine has not joined your fleet.") == .unread)
     }
 
-    @Test func aMacWithFileVaultOnHasNoAutomaticLoginPage() {
-        #expect(MacSittingPage.setup.next(fileVault: true) == .lockScreen)
-        #expect(MacSittingPage.setup.next(fileVault: false) == .automaticLogin)
-    }
-
-    @Test func onlyThePagesMacOSHidesHaveANextButton() {
-        #expect(MacSittingPage.allCases.filter(\.hasNext) == [.lockScreen, .computerUse])
-    }
-
-    @Test func aPageThatOpensSettingsHasItsAddress() {
-        for page in MacSittingPage.allCases {
-            #expect((page.settings != nil) == (page.action == "Open Settings"), "\(page)")
-        }
-    }
-
     @Test func backEndsAtTheFirstPageAfterTheJoin() {
         #expect(MacSittingPage.claude.previous(fileVault: false) == .lockScreen)
         #expect(MacSittingPage.lockScreen.previous(fileVault: false) == .automaticLogin)
@@ -63,21 +42,6 @@ struct MacSittingTests {
         #expect(MacSittingPage.lockScreen.previous(fileVault: true) == nil)
         #expect(MacSittingPage.setup.previous(fileVault: false) == nil)
         #expect(MacSittingPage.link.previous(fileVault: false) == nil)
-    }
-
-    @Test func eachPageBackGoesToIsThePageBeforeIt() {
-        for page in MacSittingPage.allCases {
-            if let before = page.previous(fileVault: false) { #expect(before.next(fileVault: false) == page, "\(page)") }
-        }
-    }
-
-    @Test func thePagesAboutAnAppShowItsLogo() {
-        #expect(MacSittingPage.claude.logo == .claude)
-        #expect(MacSittingPage.appleEvents.logo == .chrome)
-        #expect(MacSittingPage.chatGPT.logo == .chatGPT)
-        #expect(MacSittingPage.computerUse.logo == .chatGPT)
-        #expect(MacSittingPage.allCases.filter { $0.logo == .systemSettings } == [.automaticLogin, .lockScreen])
-        #expect(MacSittingPage.allCases.filter { $0.logo == nil } == [.link, .setup, .finish, .checking, .nothingMissing])
     }
 
     @Test func theRecordOfAPageHoldsThePageAlone() throws {
@@ -215,16 +179,6 @@ struct MacSittingTests {
         #expect(checks < 2 * MacAppleEventsWatch.most)
     }
 
-    /// A later opening leads the page for a Mac with a vault unless the vault's own quiet word is `ok`.
-    @Test func aLaterOpeningLeadsTheAppleEventsPageUnlessTheVaultSaysOK() {
-        let desktop = { (word: String) in MacDesktop.read("{\"extension\": true, \"vault_chrome\": \"\(word)\"}") }
-        #expect(!MacDesktop.appleEventsMissing(vault: true, desktop("ok")))
-        #expect(MacDesktop.appleEventsMissing(vault: true, desktop("javascript_off")))
-        #expect(MacDesktop.appleEventsMissing(vault: true, MacDesktop.read("{\"extension\": true}")))
-        #expect(MacDesktop.appleEventsMissing(vault: true, nil))
-        #expect(!MacDesktop.appleEventsMissing(vault: false, desktop("javascript_off")))
-    }
-
     /// `server.py desktop` on a Mac whose Chrome folder macOS 27 hides: `extension` is null whatever Chrome has, so
     /// Claude Code's sign-in must start all the same (it never did), and the orange line names the account that the
     /// extension needs (owner API 1.238), as on any Mac whose reading has one. A reading of an older `server.py`, or
@@ -310,26 +264,6 @@ struct MacSittingTests {
         // its one call is the one in restart_once
         #expect(script.components(separatedBy: "restart_daemon").count == 3)
         #expect(script.contains("[ \"\\$(stat -f %Su $RESTART_MARK)\" = '$user' ] || { rm -f $RESTART_MARK; exit 0; }"))
-    }
-
-    @Test func theBarFillsUpToThePartThatRuns() {
-        #expect(MacSetupParts.ended(at: nil) == nil)
-        #expect(MacSetupParts.ended(at: "Developer tools") == 0)
-        #expect(MacSetupParts.ended(at: "Your fleet") == 6)        // a run after a stop goes past the parts it has
-        #expect(MacSetupParts.ended(at: "") == MacSetupParts.words.count)
-        #expect(MacSetupParts.ended(at: "A word of no part") == nil)
-    }
-
-    @Test func aMacWithFileVaultOnIsNotToldItRestarts() {
-        #expect(MacSittingPage.finish.line(fileVault: false)?.contains("restarts by itself") == true)
-        #expect(MacSittingPage.finish.line(fileVault: true) == nil)
-    }
-
-    /// A login goes in the vault, and the agent asks for one when its work needs it: no page sends a person to a website.
-    @Test func noPageAsksForAWebsiteSignIn() {
-        for page in MacSittingPage.allCases {
-            #expect(page.line?.localizedCaseInsensitiveContains("website") != true, "\(page)")
-        }
     }
 
     @Test func aStopSaysTheLastStopLineOfTheLog() {

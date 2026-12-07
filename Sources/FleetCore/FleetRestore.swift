@@ -80,8 +80,45 @@ public struct FleetManifest: Decodable, Sendable, Equatable {
     public static let recordsMember = "fleet.sqlite3"
     public static let manifestMember = "fleet.json"
     public static let configMember = "config/"
-    /// Artifact files carried under `pages/PG-<id>/<file>` (artifacts stage 1, H4 release 1: accepted before backups write them).
+    /// An artifact's files, carried under `pages/PG-<id>/<path>` by the hub's one name rule (`isPageMember`).
     public static let pagesMember = "pages/"
+    /// The limits of that rule, as the hub has them (`page_names.py`: `PATH_MAX`, `DEPTH`, `PART`, `EXTENSIONS`) and
+    /// `app/vectors/page-box.json` states them.
+    static let pagePathLongest = 200
+    static let pageDepth = 6
+    static let pagePartLongest = 120
+    static let pageExtensions: Set<String> = ["css", "csv", "html", "jpg", "js", "json", "png", "svg", "txt", "webp",
+                                              "woff2"]
+    /// The names that no part of the path takes, as a file or a folder, in any case (`page_names.REFUSED_NAMES`,
+    /// page-box.json `names.refused`): the files from which a tool that a session runs in the artifact's folder takes
+    /// code or commands, an AI runtime's instructions and settings, which a later session there reads as its rules,
+    /// and a deploy's server code.
+    static let pageRefusedNames: Set<String> = [
+        // tools
+        "node_modules", "package.json", "package-lock.json", "composer.json", "deno.json", "tsconfig.json",
+        "jsconfig.json", "gulpfile.js", "gulpfile.babel.js", "gulpfile.esm.js", "gruntfile.js", "jakefile.js",
+        "webpackfile.js", "gatsby-config.js", "gatsby-node.js", "nodemon.json", "nx.json", "bs-config.js",
+        "bs-config.json", "firebase.json", "vercel.json", "now.json", "wrangler.json",
+        // instructions
+        "agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "gemini.md", ".claude", ".codex",
+        ".agents", ".gemini", ".cursor", ".cursorrules", ".windsurf", ".windsurfrules", ".clinerules", ".roo",
+        ".roorules", ".continue", ".aider.conf.yml", ".opencode", "opencode.json", "opencode.jsonc", ".kiro", ".junie",
+        ".grok", ".grok-plugin", ".github", ".husky", ".vscode", ".mcp.json", "crush.json",
+        // deploy
+        "_worker.js", "middleware.js",
+    ]
+    /// The endings that no part takes, in any case (`page_names.REFUSED_ENDINGS`, page-box.json
+    /// `names.refused_endings`): a build tool's or a test runner's config.
+    static let pageRefusedEndings = [".config.js", ".config.json", ".conf.js", ".conf.json"]
+    /// Windows' device names, which no part takes as its text before its first ".", in any case
+    /// (`page_names.DEVICES`, page-box.json `names.devices`).
+    static let pageDevices: Set<String> = Set(["con", "prn", "aux", "nul"] + ["com", "lpt"].flatMap { port in
+        (0...9).map { "\(port)\($0)" }
+    })
+    /// The top folders below which no file with `pageDeployExtension` is taken, in any case: a deploy takes it as its
+    /// server code (`page_names.DEPLOY_TOPS`, page-box.json `names.deploy_tops` and `names.deploy_extension`).
+    static let pageDeployTops: Set<String> = ["api", "functions", "netlify"]
+    static let pageDeployExtension = "js"
     /// The central vault's store and its key, both sealed, which only the owner's recovery code opens (the hub's
     /// `CENTRAL_MEMBER`). A copy carries it while the central vault answered with a recovery key when it was made.
     public static let centralMember = "vault/central.json"
@@ -99,18 +136,56 @@ public struct FleetManifest: Decodable, Sendable, Equatable {
               files.values.allSatisfy({ $0.bytes >= 0 && isDigest($0.sha256) }),
               files.keys.allSatisfy({
                   $0 == Self.recordsMember || $0 == Self.centralMember ||
-                  $0.hasPrefix(Self.configMember) || isPageMember($0)
+                  $0.hasPrefix(Self.configMember) || Self.isPageMember($0)
               })
         else { throw RestoreError.notACopy }
     }
 
-    private func isPageMember(_ name: String) -> Bool {
-        guard name.hasPrefix(Self.pagesMember) else { return false }
-        let parts = name.dropFirst(Self.pagesMember.count).split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count >= 2, parts[0].hasPrefix("PG-"),
-              parts[0].count > 3, parts[0].dropFirst(3).allSatisfy(\.isASCII), parts[0].dropFirst(3).allSatisfy(\.isNumber)
+    /// Whether a member of a copy is an artifact's file, by the hub's rule (`hub.page_backup_member`), whose cases are
+    /// the `names` of `app/vectors/page-box.json`: `pages/PG-<id>/<path>`, an id of 1 to 18 ASCII digits with no zero
+    /// in front, and a path of at most 200 bytes and 6 parts, each one `isPagePart`, the last part with one of the
+    /// extensions, and no file with `pageDeployExtension` below a first part of `pageDeployTops`. It reads bytes, so no
+    /// Unicode digit, case or normalization widens it. The hub also refuses the names of a copy's key there, which no
+    /// extension of the list gives. Before, the app took any part that was not empty and did not start with ".", so it
+    /// showed and sent copies that the hub's restore refused (C5).
+    static func isPageMember(_ name: String) -> Bool {
+        let bytes = Array(name.utf8), head = Array("pages/PG-".utf8)
+        guard bytes.starts(with: head) else { return false }
+        let rest = bytes[head.count...]
+        guard let slash = rest.firstIndex(of: UInt8(ascii: "/")) else { return false }
+        let id = rest[..<slash], path = rest[(slash + 1)...]
+        guard (1...18).contains(id.count), id.first != UInt8(ascii: "0"),
+              id.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+              (1...pagePathLongest).contains(path.count) else { return false }
+        let parts = path.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
+        guard parts.count <= pageDepth, parts.allSatisfy(isPagePart), let leaf = parts.last,
+              let dot = leaf.lastIndex(of: UInt8(ascii: ".")) else { return false }
+        let ext = String(decoding: leaf[(dot + 1)...], as: UTF8.self)
+        guard pageExtensions.contains(ext) else { return false }
+        let top = String(decoding: parts[0], as: UTF8.self).lowercased()
+        return !(parts.count > 1 && pageDeployTops.contains(top) && ext == pageDeployExtension)
+    }
+
+    /// One part of an artifact's path: 1 to 120 bytes of [A-Za-z0-9._-], no "." first or last (Windows drops a last
+    /// "."), no name of `pageDevices` before its first ".", and in any case none of `pageRefusedNames` and no end in
+    /// `pageRefusedEndings` (the bytes are ASCII by then, so `lowercased()` is the ASCII one).
+    private static func isPagePart(_ part: ArraySlice<UInt8>) -> Bool {
+        guard (1...pagePartLongest).contains(part.count), part.first != UInt8(ascii: "."),
+              part.last != UInt8(ascii: "."),
+              part.allSatisfy({ byte in
+                  switch byte {
+                  case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
+                       UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "_"), UInt8(ascii: "-"):
+                      return true
+                  default:
+                      return false
+                  }
+              })
         else { return false }
-        return parts.dropFirst().allSatisfy { !$0.isEmpty && !$0.hasPrefix(".") }
+        let low = String(decoding: part, as: UTF8.self).lowercased()
+        let device = String(low.prefix(while: { $0 != "." }))
+        return !pageRefusedNames.contains(low) && !pageRefusedEndings.contains(where: { low.hasSuffix($0) })
+            && !pageDevices.contains(device)
     }
 
     private func isDigest(_ text: String) -> Bool {
@@ -901,10 +976,10 @@ extension HubClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 600
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
-        let transfer = URLSession(configuration: configuration, delegate: AppFolders.build.isolated ? NoRedirects() : nil,
-                                  delegateQueue: nil)
+        let transfer = HubSessions.session(configuration: configuration,
+                                           redirects: AppFolders.build.isolated ? .refuse : .follow)
         defer { transfer.finishTasksAndInvalidate() }
-        let (data, response) = try await transfer.upload(for: OwnerMacKey.authorized(request), fromFile: plain ?? file)
+        let (data, response) = try await transfer.upload(for: OwnerMacKey.authorized(request, for: transfer), fromFile: plain ?? file)
         guard let http = response as? HTTPURLResponse else { throw HubError.invalidResponse }
         guard http.statusCode == 200 else {
             let refusal = HubRefusal.read(status: http.statusCode, body: data)

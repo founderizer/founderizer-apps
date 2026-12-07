@@ -1499,9 +1499,10 @@ public enum ServerGrantCommand {
 
 /// The hub's record of the holdings that the door's access file gives (`POST /ui/servers/grant`).
 public struct ServerGrantClient: Sendable {
-    private let session: URLSession
+    /// A hub session (N1): the owner's key goes to a cloud hub only over its pin and this Mac's certificate.
+    let session: URLSession
 
-    public init(session: URLSession = .shared) { self.session = session }
+    public init(session: URLSession = HubSessions.common) { self.session = session }
 
     public func grant(hub: URL, database: String, client: String, agent: String, server: String, level: String?) async throws {
         var request = URLRequest(url: hub.appendingPathComponent("ui/servers/grant"))
@@ -1521,9 +1522,10 @@ public struct ServerGrantClient: Sendable {
 /// at another address than the hub has. Nothing of it is on a page.
 public struct DoorSetupClient: Sendable {
     public static let feature = "door_setup"
-    private let session: URLSession
+    /// A hub session (N1): the owner's key goes to a cloud hub only over its pin and this Mac's certificate.
+    let session: URLSession
 
-    public init(session: URLSession = .shared) { self.session = session }
+    public init(session: URLSession = HubSessions.common) { self.session = session }
 
     /// `held`: the mark of the newest view whose plan the door's file holds (API 1.234), empty when the caller names
     /// none, as the GitHub App flow's read does.

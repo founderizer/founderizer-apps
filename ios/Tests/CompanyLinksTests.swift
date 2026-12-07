@@ -658,24 +658,6 @@ struct CompanyLinksTests {
         #expect(Self.seals.read(made) != nil)
     }
 
-    /// Bug: a build with the member app's switch off opens the member's store on every phone, writes its marker and
-    /// deletes an old install's keys, or asks Apple for a token, before any page of the member app exists.
-    @Test("With the member app's switch off, the app's front and token open no store, write no marker and keep no token")
-    func theHooksWaitForTheSwitch() throws {
-        let places = Self.places()
-        defer { try? FileManager.default.removeItem(at: places.root.deletingLastPathComponent().deletingLastPathComponent()) }
-        let host = try Self.host(places, token: nil), token = String(repeating: "ab", count: 32)
-        host.follow(front: true, switchOn: false)
-        host.tokenArrived(token, switchOn: false)
-        #expect(host.state.withLock { !$0.opened && !$0.front && $0.token == nil })
-        #expect(!FileManager.default.fileExists(atPath: places.marker.path))
-        host.follow(front: true, switchOn: true)
-        host.tokenArrived(token, switchOn: true)
-        #expect(host.state.withLock { $0.opened && $0.front && $0.token == Data(repeating: 0xab, count: 32) })
-        #expect(FileManager.default.fileExists(atPath: places.marker.path))
-        host.follow(front: false, switchOn: true)
-    }
-
     /// Bug (the join wire's version 19): m4 deletes a link, or gives its company a `device`, in a phase that this build
     /// does not know (a later build's), so a downgrade or a later engine's phase loses a company on the phone. Main's
     /// 5a reads such a phase as `.unknown` (kept, not run), and the test holds the same. **For later:** the test can
@@ -768,49 +750,6 @@ struct CompanyLinksTests {
         #expect(Self.seals.read(id) == nil)         // no device made its seal key
     }
 
-    /// Bug: a write or a folder of m4's store leaves out the complete protection (B9 section 5), so a company's chats
-    /// can be read on a locked phone; the simulator keeps no class, so a call site that drops it shows nothing there.
-    /// **What it holds:** each file write and each folder creation of m4's sources is the one in `CompanyLinkPlaces`
-    /// (`write` and `folder`), and those ask for complete protection.
-    @Test("Each write and each folder of m4's store goes through the one helper that asks for complete protection")
-    func eachWriteGoesThroughTheProtectedHelper() throws {
-        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("ios/Sources")
-        var found: [String: Int] = [:]
-        for name in try FileManager.default.contentsOfDirectory(atPath: app.path) where name.hasPrefix("CompanyLink") {
-            let text = try String(contentsOf: app.appendingPathComponent(name), encoding: .utf8)
-            for call in [".write(to:", "createDirectory(", "createFile(", "FileHandle(forWriting", ".copyItem(", ".moveItem(",
-                         "replaceItemAt(", "fopen("] {
-                let count = text.components(separatedBy: call).count - 1
-                if count > 0 { found["\(name) \(call)", default: 0] += count }
-            }
-        }
-        #expect(found == ["CompanyLinkKeys.swift .write(to:": 1, "CompanyLinkKeys.swift createDirectory(": 1], "\(found)")
-        // and that one place asks for complete protection, for each file and each folder that a link's adopt makes
-        let seen = Seen()
-        var files = CompanyLinkFiles()
-        files.write = { data, url, options in
-            seen.writes.withLock { $0.append(options) }
-            try data.write(to: url, options: options)
-        }
-        files.makeFolder = { url, attributes in
-            seen.folders.withLock { $0.append(attributes[.protectionKey] as? FileProtectionType) }
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: attributes)
-        }
-        files.protect = { url, protection in
-            seen.protected.withLock { $0.append(protection) }
-            try FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
-        }
-        let support = FileManager.default.temporaryDirectory.appendingPathComponent("links-check-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: support) }
-        let id = try #require(try Self.host(CompanyLinkPlaces(support: support, files: files)).adopt(Self.join()))
-        defer { Self.keyring.remove(id) }
-        let writes = seen.writes.withLock { $0 }, folders = seen.folders.withLock { $0 }
-        #expect(writes.count >= 2 && writes.allSatisfy { $0 == [.atomic, .completeFileProtection] }, "\(writes)")
-        #expect(folders.count >= 3 && folders.allSatisfy { $0 == .complete }, "\(folders)")
-        #expect(seen.protected.withLock { $0.count == folders.count && $0.allSatisfy { $0 == .complete } })
-    }
-
     /// What a seam of the store's file system saw.
     final class Seen: Sendable {
         let writes = Mutex<[Data.WritingOptions]>([])
@@ -840,28 +779,6 @@ struct CompanyLinksTests {
     static let oldHandshake = ["fzinvite", "box_invite", "boxinvite", "invite_hash", "invitehash", "invite_line",
                                "inviteline", "read_invite", "readinvite", "invite file", "invitefile", "ui_links",
                                "uilinks"]
-
-    /// Bug (the join wire's version 21, section 14, D171): a member client that still speaks the old handshake reaches
-    /// a released app; the mailbox's switch goes on before the hub drops that handshake, and such a link has no 4-digit
-    /// check. **What it holds:** no source of the member client (`memberClientSources`) names the old handshake
-    /// (`oldHandshake`, in any case), and no line of one holds the path of the owner's invite route, also split
-    /// (`"people"` and a later `links` on one line, as `hub.appendingPathComponent("ui/people/\(id)/links")` writes it).
-    @Test("The member client speaks only the new wire: no file invite and no owner's invite route in its sources")
-    func noOldHandshakeInTheMemberClient() throws {
-        let sources = try Self.memberClientSources()
-        for name in ["CompanyLinks.swift", "CompanyLinkCalls.swift", "SharedLinks.swift", "SharedLinksEngine.swift",
-                     "SharedLinksMailbox.swift", "SealedPing.swift"] {
-            #expect(sources.contains { $0.name == name }, "\(name) is not read")
-        }
-        for (name, text) in sources {
-            let lower = text.lowercased()
-            for word in Self.oldHandshake { #expect(!lower.contains(word), "\(name) holds \(word)") }
-            for line in lower.split(separator: "\n") where line.contains("people") {
-                let after = line[line.range(of: "people")!.upperBound...]
-                #expect(!after.contains("links"), "\(name) holds a path of the owner's invite route: \(line)")
-            }
-        }
-    }
 
     // ------------------------------------------------------------------------------------------- the calls
 

@@ -33,8 +33,9 @@
     <None Include="../../Sources/FleetCore/KeyInText.swift" Link="sources/KeyInText.swift" CopyToOutputDirectory="PreserveNewest" />
     <!-- FleetCore's NeedLater, whose words and times NeedLaterTests holds NeedLater.cs equal to. -->
     <None Include="../../Sources/FleetCore/HubModels.swift" Link="sources/HubModels.swift" CopyToOutputDirectory="PreserveNewest" />
-    <!-- The Swift views whose words the library gives the screens (SwiftWordsTests): their literals are the words. -->
-    <None Include="../../Sources/Founderizer/NeedsBoard.swift;../../Sources/Founderizer/NeedRequestCard.swift;../../Sources/Founderizer/AnswerBadge.swift;../../Sources/Founderizer/AttachmentViews.swift;../../Sources/Founderizer/FleetView.swift;../../Sources/Founderizer/AgentStatusPanel.swift;../../Sources/Founderizer/ThreadViews.swift;../../Sources/Founderizer/SecretRequestViews.swift;../../Sources/Founderizer/FleetShapeViews.swift" Link="sources/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The Swift views whose words the library gives the screens (SwiftWordsTests): their literals are the words; and
+         the chat apps' marks, which SoftFoundryIconsTests holds the library's equal to. -->
+    <None Include="../../Sources/Founderizer/NeedsBoard.swift;../../Sources/Founderizer/NeedRequestCard.swift;../../Sources/Founderizer/AnswerBadge.swift;../../Sources/Founderizer/AttachmentViews.swift;../../Sources/Founderizer/FleetView.swift;../../Sources/Founderizer/AgentStatusPanel.swift;../../Sources/Founderizer/ThreadViews.swift;../../Sources/Founderizer/SecretRequestViews.swift;../../Sources/Founderizer/FleetShapeViews.swift;../../Sources/Founderizer/ChatAppViews.swift" Link="sources/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../ios/Sources/AgentPage.swift;../../ios/Sources/ChatPage.swift" Link="sources/ios/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- The providers' logos that the window reads an AI session's glyph from (OwnerHandTests), and the Mac's string
          catalog that holds the Spanish of the mark's words. -->

@@ -29,6 +29,25 @@ internal static class Look
     public static readonly Color GreenColor = Rgb(0x30, 0xD1, 0x58);
     public static readonly Color Ink = Rgb(0x11, 0x12, 0x13);
 
+    // The Mac's form grammar (UI-PATTERNS.md; FleetStyle and FormMetrics), for the pages that take it.
+    /// <summary>A page's card on the Mac (FleetStyle.surface): #282828, fifteen levels over the canvas.</summary>
+    public static readonly Color CardFill = Rgb(0x28, 0x28, 0x28);
+    /// <summary>An outline capsule under the pointer (FleetStyle.lifted): six levels over the card.</summary>
+    public static readonly Color Lifted = Rgb(0x2E, 0x2E, 0x2E);
+    /// <summary>An outline capsule while it is pressed (FleetStyle.pressed): six levels over <see cref="Lifted"/>.</summary>
+    public static readonly Color Pressed = Rgb(0x34, 0x34, 0x34);
+    /// <summary>The words of a destructive action and of a menu's item that deletes (FleetDangerButtonStyle,
+    /// FleetMenu.danger: 0.93, 0.42, 0.38).</summary>
+    public static readonly Color DangerColor = Rgb(0xED, 0x6B, 0x61);
+    /// <summary>The red tint under a destructive action's words: 0.86, 0.25, 0.22 at 18 % (FleetDangerButtonStyle).</summary>
+    public static readonly Color DangerTint = Color.FromArgb(46, 0xDB, 0x40, 0x38);
+    /// <summary>The Mac's widths: a form page's header and cards (FormMetrics.formWidth, D-8), a conversation and a task
+    /// thread (FleetStyle.readingWidth), and every page's column (FleetStyle.pageWidth).</summary>
+    public const double FormWidth = 680, ReadingWidth = 780, PageWidth = 1100;
+
+    private static SolidColorBrush? danger;
+    public static SolidColorBrush Danger => danger ??= new(DangerColor);
+
     private static SolidColorBrush? text, muted, link, orange, green, line, cardEdge, surface, chrome, rail, canvas, own, select;
 
     public static SolidColorBrush Text => text ??= new(TextColor);
@@ -144,6 +163,26 @@ internal static class Look
 
     /// <summary>An agent's mark at a side, at rest unless its look moves.</summary>
     public static AgentGlyph Glyph(MarkLook? mark, double side) => new() { Side = side, Mark = mark };
+
+    /// <summary>The sides of a company's logo: the row Logo of Settings › General › Your profile (D88), the heading of the
+    /// company's group in a member's pane (D87), and the top of the join page (14-join.png: the large logo of 128 pixels,
+    /// D149, at 64).</summary>
+    public const double LogoSettingsSide = 28, LogoPaneSide = 18, LogoJoinSide = 64;
+
+    private static SolidColorBrush? plate;
+
+    /// <summary>**A company's logo on its tile** (the Mac's <c>LogoTile</c>, D88): the PNG on a white plate, its corners a
+    /// quarter of its side, with no edge; a logo that is not square keeps its form, centred. It stands only where the
+    /// company has a logo: no initials stand in for one (N1 of the logo's design, 25 November 2026), and a page with no
+    /// logo has no tile.</summary>
+    public static Border LogoTile(ImageSource logo, double side) => new()
+    {
+        Width = side,
+        Height = side,
+        CornerRadius = new CornerRadius(side / 4),
+        Background = plate ??= new(Colors.White),
+        Child = new Image { Source = logo, Stretch = Stretch.Uniform },
+    };
 
     /// <summary>The colour of a chat's Send: the middle of the agent's gradient, with white or the ink on it by white's
     /// contrast (the Mac's AgentTint, WCAG 2).</summary>

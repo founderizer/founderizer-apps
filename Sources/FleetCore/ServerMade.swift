@@ -222,7 +222,7 @@ extension HubClient {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 30
-        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        return HubSessions.session(configuration: configuration)
     }()
 
     /// `GET /ui/servers/made` (feature `server_made`): the records of this hub generation. Each is the hub's word

@@ -1418,7 +1418,12 @@ struct SecretEntryView: View {
             do {
                 _ = try await VaultClient().intake(hub: context.hub, database: context.db, client: installation, login: progress.login,
                                                    ciphertext: sealed, statement: progress.statement, signature: progress.signature)
-                await GrantSigning.afterIntake([progress.login], store: store, hub: context.hub, database: context.db)
+                // A key that this save gives the door goes into no pool by default (VAULT.md limit 32), but the hub
+                // keeps it out of the default, and the vault refuses its `default_pool`, only once each holds the
+                // door's grant, which the steps below send after this one (or Try again, after a grant that failed).
+                if !progress.grants.contains(where: { $0.agent == DoorAccess.holder && $0.grant != nil }) {
+                    await GrantSigning.afterIntake([progress.login], store: store, hub: context.hub, database: context.db)
+                }
                 progress.sealed = nil; progress.sealedProblem = nil
                 phase = .saved(progress)
             } catch {

@@ -179,7 +179,7 @@ public final class CompanyProfileClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 45
-        return URLSession(configuration: configuration)
+        return HubSessions.session(configuration: configuration, redirects: .follow)
     }()
 
     public init() {}

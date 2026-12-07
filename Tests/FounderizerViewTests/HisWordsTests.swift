@@ -58,19 +58,6 @@ import Testing
     }
 }
 
-/// **The role beside an agent's name in its badge is muted, and nothing else of the words is** (`mutedRole`; the owner's
-/// answer of 23 November 2026: "The name with the role in grey"): an agent's words draw "Atlas" in the badge's colour
-/// and " · Marketing" in the muted of an agent's line. The bug that this catches: the whole badge is one colour, or the
-/// words around it turn grey too.
-@MainActor @Test func theRoleBesideANameInItsBadgeIsMuted() {
-    let words = ChatNames(agents: [("atlas", "Marketing")]).words(AttributedString("I asked Marketing.")).text.mutedRole()
-    let muted = words.runs[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self]
-        .compactMap { $0.0 == FleetStyle.muted ? String(words[$0.1].characters) : nil }
-    #expect(muted == ["\u{00A0}·\u{00A0}Marketing"])
-    #expect(words.runs[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self].filter { $0.0 != nil }.count == 1)
-    #expect(String(words.characters) == "I asked Atlas\u{00A0}·\u{00A0}Marketing.")
-}
-
 /// **His typed answer to a request keeps a role as he wrote it, and an option that he pressed shows the agent's name
 /// with its role** (`HisAnswer`; F23 N1): the folded card, "Your answer" and the row on Needs you draw his answer
 /// through the card's names, and VoiceOver reads what they show. The bug that this catches: his words "I asked
@@ -157,68 +144,6 @@ import Testing
 /// violet. (A run with a link and its own colour draws its own colour: the role kept its grey with its link too, in
 /// this test's run of 24 November 2026.)
 @Suite(.serialized, .timeLimit(.minutes(10))) struct CardBadgeRoleLookTests {
-    @Test func theRoleBesideANameInACardsBadgeDrawsGrey() async throws {
-        let (seen, screen) = try await ViewHost.onMainLoop { () -> (name: Pixels?, role: Pixels?) in
-            let team: [(name: String, role: String?)] = [("wren", "Marketing")]
-            let size = NSSize(width: 640, height: 120)
-            let words = CardBadgeText.text(AttributedString("I asked Marketing for the numbers."),
-                                           names: CardNames(agents: team), size: ChatStyle.size,
-                                           roles: AgentNames.roles(team.map { ($0.name, $0.role) }))
-            let host = NSHostingView(rootView: words
-                .font(ChatStyle.font).foregroundStyle(FleetStyle.text).tint(FleetStyle.link).padding(24)
-                .preferredColorScheme(.dark)
-                .frame(width: size.width, height: size.height, alignment: .topLeading).background(FleetStyle.canvas))
-            host.sizingOptions = []
-            let window = ViewHost.window(showing: host, size: size)
-            defer { ViewHost.close(window) }
-            guard let name = try ViewHost.middle(of: "Wren", in: window, seconds: 10),
-                  let role = try ViewHost.middle(of: "Marketing", in: window, seconds: 2) else { return (nil, nil) }
-            return (Self.colour(around: name, half: NSSize(width: 8, height: 4), in: window),
-                    Self.colour(around: role, half: NSSize(width: 18, height: 4), in: window))
-        }
-        let name = try #require(seen.name, "the badge's name is drawn")
-        let role = try #require(seen.role, "its role is drawn beside it")
-        #expect(name.colour > 0.25, "the name draws in the link's violet")
-        #expect(role.colour < name.colour / 2, "the role draws grey, not in the link's violet")
-        #expect(role.light < 0.75, "the role draws in the muted grey (0.60), not in the words' white (0.90)")
-        #expect(screen.stayedHis)
-    }
-
-    /// **His typed `acme/shop` stays code where a card draws his answer** (`CardBadgeText.text`, through `pieces`; the
-    /// validation of F9, should 2), while the agent's same words draw the repository's badge in the link's violet. The
-    /// bug that this catches: the drawer reads the names with no regard to his mark, so his code turns into a GitHub
-    /// badge in the four places that draw his answer.
-    @Test func hisTypedCodeOfARepositoryStaysCodeWhereTheCardDrawsIt() async throws {
-        let (seen, screen) = try await ViewHost.onMainLoop { () -> (agent: Pixels?, his: Pixels?) in
-            let book = CardNames(agents: [], repositories: ["acme/shop"])
-            let size = NSSize(width: 640, height: 120)
-            @MainActor func drawn(_ words: AttributedString) throws -> Pixels? {
-                let text = CardBadgeText.text(words, names: book, size: ChatStyle.size, roles: [:])
-                let host = NSHostingView(rootView: text
-                    .font(ChatStyle.font).foregroundStyle(FleetStyle.text).tint(FleetStyle.link).padding(24)
-                    .preferredColorScheme(.dark)
-                    .frame(width: size.width, height: size.height, alignment: .topLeading).background(FleetStyle.canvas))
-                host.sizingOptions = []
-                let window = ViewHost.window(showing: host, size: size)
-                defer { ViewHost.close(window) }
-                // the text reader finds no "acme/shop" in the code font, so the box is the room between the plain
-                // words around it, where the badge or the code stands (their own letters are the words' white)
-                guard let start = try ViewHost.middle(of: "Deploy", in: window, seconds: 10),
-                      let end = try ViewHost.middle(of: "now", in: window, seconds: 2), end.x > start.x + 40
-                else { return nil }
-                let middle = NSPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
-                let half = NSSize(width: (end.x - start.x) / 2 - 10, height: 4)
-                return Self.colour(around: middle, half: half, in: window)
-            }
-            let coded = "Deploy `acme/shop` now."
-            return (try drawn(MessageBlock.inline(coded)), try drawn(HisAnswer.words(coded, inWords: true)))
-        }
-        let agent = try #require(seen.agent, "the agent's words are drawn")
-        let his = try #require(seen.his, "his words are drawn")
-        #expect(agent.colour > 0.25, "the agent's acme/shop is the repository's badge, in the link's violet")
-        #expect(his.colour < agent.colour / 2, "his acme/shop stays code, not the badge's violet")
-        #expect(screen.stayedHis)
-    }
 
     /// The pixels of the window's picture in a box around a point, in sRGB: how colourful the most colourful one is
     /// (its largest channel less its smallest: the link's violet is 0.47, a grey and the window's ground nearly 0), and

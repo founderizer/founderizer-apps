@@ -323,7 +323,7 @@ public final class IntegrationsClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 60        // the hub commits and pushes team.json before it answers
         configuration.timeoutIntervalForResource = 90
-        session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+        session = HubSessions.session(configuration: configuration)
     }
 
     public func read(hub: URL, database: String) async throws -> IntegrationsSnapshot {
@@ -434,11 +434,4 @@ public final class IntegrationsClient: Sendable {
         return data
     }
 
-}
-
-private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
 }

@@ -305,9 +305,9 @@ public struct VaultStatementReceipt: Decodable, Sendable {
 
 /// The five routes of the central vault.
 public final class VaultClient: Sendable {
-    private let session: URLSession
-
-    public init() {
+    /// One session for every client of this kind: a hub session has a delegate, so it lives until it is invalidated
+    /// (`HubSessions`).
+    private static let shared: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -315,8 +315,11 @@ public final class VaultClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 20      // the hub asks the vault, which answers within 10 seconds
         configuration.timeoutIntervalForResource = 30
-        session = URLSession(configuration: configuration)
-    }
+        return HubSessions.session(configuration: configuration, redirects: .follow)
+    }()
+    private let session = VaultClient.shared
+
+    public init() {}
 
     /// `GET /ui/vault`, or nil from a hub that does not serve it (404): that hub has no central vault, and the app
     /// shows nothing new.
@@ -499,7 +502,11 @@ public enum CentralVaultRemote {
 
     /// No forwarding of any kind: the trust step runs on a schedule, also into the account of a Mac's agents, and an
     /// SSH agent, an X display or a port of this Mac is nothing that a vault step needs there.
-    static let noForwarding = ["-a", "-x", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no"]
+    /// No forwarding, no local command and no master connection of the owner's configuration on a root step: with a
+    /// `ControlMaster auto` of his, a root step would reuse a master that his own `ssh` to that host opened (the
+    /// coordinator's decision (e) of bind-tools round 17).
+    static let noForwarding = ["-a", "-x", "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+                               "-o", "ControlMaster=no", "-o", "ControlPath=none"]
 
     /// The parts of one call (`SSHCall`): the installer's, with the host key checked strictly and no forwarding. At a
     /// port that the owner did not give for that host, the key is the one of the host's port 22

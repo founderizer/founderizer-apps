@@ -117,9 +117,164 @@ final class OwnerKeyTests {
         // A key that the app keeps for the hub by its name is the key of the number.
         try OwnerMacKey.keep(old, hub: nameURL, home: home, lookup: lookup)
         #expect(OwnerComputerKey.read(base: byNumber, home: home, lookup: lookup) == old)
-        // A key that waits for its hub's answer is the app's to try: this program reads a key only.
-        try OwnerMacKey.keepWaiting("k" + String(repeating: "f", count: 42), hub: URL(string: "http://100.64.0.20:8765")!, home: home)
-        #expect(OwnerComputerKey.read(base: "http://100.64.0.20:8765", home: home, lookup: lookup) == nil)
+        // With no key, the key that waits for its hub's answer goes, as the owner's MCP server sends it.
+        let waits = "k" + String(repeating: "f", count: 42)
+        try OwnerMacKey.keepWaiting(waits, hub: URL(string: "http://100.64.0.20:8765")!, home: home)
+        #expect(OwnerComputerKey.read(base: "http://100.64.0.20:8765", home: home, lookup: lookup) == waits)
+    }
+
+    /// **A key of before that the hub takes is the key again**, in this program as in the owner's MCP server
+    /// (`OwnerComputerKey.others`, `OwnerComputerKey.promote`; the Door area's read of bind-tools round 11, MUST 1):
+    /// a program at the hub's port made a second claim's key the key, and when the hub refuses that key the call goes
+    /// again with the keys of before, and the one that the hub takes is the key, by the rule of the app's tests'
+    /// `Fixtures/previous-keys.json`, whose read cases, cases and sequences this program follows too. Bug: this program
+    /// sends the other key for good, and the owner tools of the app are locked out of their own hub; or it reads or
+    /// writes `.previous` by another rule than the app, and a key or the mark of the proven key that one keeps the
+    /// other drops.
+    @Test func aKeyOfBeforeThatTheHubTakesIsTheKeyAgain() throws {
+        let hub = Self.hub(), fake = "k" + String(repeating: "e", count: 42)
+        let file = try #require(OwnerComputerKey.file(base: hub.base, number: hub.host, home: home))
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data((fake + "\n").utf8).write(to: file)
+        try Data((Self.key + "\n").utf8).write(to: Self.previous(file))
+        asking(hub, for: Self.key)
+        let tools = Fixture.tools(hub, home: home)
+        #expect(tools.refused("fleet_overview") == nil)
+        #expect(OwnerComputerKey.read(base: hub.base, home: home, lookup: { _ in nil }) == Self.key)
+        #expect(OwnerComputerKey.previous(file) == [fake])
+        #expect(Array(hub.seen.prefix(2).map { $0.header("Authorization") })
+                == ["Bearer " + fake, "Bearer " + Self.key])
+        #expect(hub.seen.dropFirst(2).allSatisfy { $0.header("Authorization") == "Bearer " + Self.key })
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("FleetCoreTests/Fixtures/previous-keys.json")
+        let all = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let reads = try #require(all["reads"] as? [[String: Any]])
+        #expect(reads.count > 10)
+        for one in reads {
+            let text = try #require(one["text"] as? String)
+            try Data(text.utf8).write(to: Self.previous(file))
+            #expect(OwnerComputerKey.previousLines(file) == one["lines"] as? [String], "\(one["name"] ?? "")")
+        }
+        let cases = try #require(all["cases"] as? [[String: Any]])
+        #expect(cases.count > 10)
+        for one in cases {
+            let earlier = try #require(one["earlier"] as? [String]), new = try #require(one["new"] as? String)
+            #expect(OwnerComputerKey.shifted(old: one["old"] as? String, new: new, earlier: earlier)
+                    == one["after"] as? [String], "\(one["name"] ?? "")")
+        }
+        let sequences = try #require(all["sequences"] as? [[String: Any]])
+        #expect(sequences.count > 5)
+        for sequence in sequences {
+            var key = try #require(sequence["key"] as? String)
+            var lines = try #require(sequence["earlier"] as? [String])
+            for step in try #require(sequence["steps"] as? [[String: Any]]) {
+                if let to = step["to"] as? String {
+                    lines = OwnerComputerKey.shifted(old: key, new: to, earlier: lines)
+                    key = to
+                } else {
+                    // the rule of the app's proof itself (`OwnerMacKey.provenLines`): this program proves no key
+                    let proven = try #require(step["proven"] as? String)
+                    lines = OwnerMacKey.provenLines(proven: proven, key: key, waits: nil, earlier: lines) ?? lines
+                }
+                #expect(key == step["key"] as? String, "\(sequence["name"] ?? "")")
+                #expect(lines == step["earlier"] as? [String], "\(sequence["name"] ?? "")")
+            }
+        }
+    }
+
+    /// The `.previous` file beside a key file.
+    private static func previous(_ file: URL) -> URL {
+        file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + ".previous")
+    }
+
+    /// The answers of a lookup, one after the other, and how many were asked.
+    private final class Answers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var left: [String]
+        private(set) var count = 0
+        init(_ answers: [String]) { left = answers }
+        func next(_ host: String) -> String? {
+            lock.withLock {
+                count += 1
+                return left.count > 1 ? left.removeFirst() : left.first
+            }
+        }
+    }
+
+    /// **A call keeps to the number of its first lookup** (the Door area's read of bind-tools round 13, A1): a hub that
+    /// is called by a name is looked up once, and the keys of before that the call goes again with, and the files
+    /// where the key that the hub took is kept, are those of that number, also when the name's answer changes during
+    /// the call. Bug: a second lookup names another number, and this program sends that number's keys of before to the
+    /// hub, or writes the key that the hub took into the files of a hub that never took it.
+    @Test func aCallKeepsToTheNumberOfItsFirstLookup() throws {
+        let numbered = Self.hub(), other = Self.hub(), home = home, fake = "k" + String(repeating: "e", count: 42)
+        let others = "k" + String(repeating: "g", count: 42), older = "k" + String(repeating: "h", count: 42)
+        let named = "http://hub-\(UUID().uuidString.lowercased().prefix(8)).tail1234.ts.net:8765"
+        let first = try #require(OwnerComputerKey.file(base: numbered.base, number: numbered.host, home: home))
+        let second = try #require(OwnerComputerKey.file(base: other.base, number: other.host, home: home))
+        try FileManager.default.createDirectory(at: first.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        for (file, key, before) in [(first, fake, Self.key), (second, others, older)] {
+            try Data((key + "\n").utf8).write(to: file)
+            try Data((before + "\n").utf8).write(to: Self.previous(file))
+        }
+        asking(numbered, for: Self.key)
+        asking(other, for: older)
+        let answers = Answers([numbered.host, other.host])
+        let client = OwnerHub(base: named, transport: Fixture.transport(), userAgent: "founderizer-cli/test",
+                              clientLabel: { "founderizer-cli/1/test" }, lockFile: nil,
+                              ownerKey: { OwnerComputerKey.find(base: $0, home: home, lookup: answers.next) },
+                              otherKeys: { OwnerComputerKey.others(base: $0, number: $1, home: home) },
+                              keepKey: { OwnerComputerKey.promote(base: $0, number: $1, key: $2, home: home) })
+        #expect(try client.call("GET", "/ui/state").status == 200)
+        #expect(answers.count == 1)
+        #expect(numbered.seen.map { $0.header("Authorization") } == ["Bearer " + fake, "Bearer " + Self.key])
+        #expect(other.seen.isEmpty)
+        #expect(OwnerComputerKey.read(base: numbered.base, home: home, lookup: { _ in nil }) == Self.key)
+        #expect(OwnerComputerKey.previous(first) == [fake])
+        #expect(OwnerComputerKey.read(base: other.base, home: home, lookup: { _ in nil }) == others)
+        #expect(OwnerComputerKey.previous(second) == [older])
+    }
+
+    /// **With no key, the key that waits goes, and the hub's yes makes it the key** (`OwnerComputerKey.find`, as
+    /// `owner_mcp.py` `owner_key_sent` and `call` do; the Door area's read of bind-tools rounds 12 and 13). Bug: a
+    /// claim whose answer was lost leaves this program with no key for its hub until the app runs.
+    @Test func aKeyThatWaitsGoesWhenThereIsNoKeyAndTheHubsYesMakesItTheKey() throws {
+        let hub = Self.hub(), waits = "k" + String(repeating: "w", count: 42)
+        try OwnerMacKey.keepWaiting(waits, hub: try #require(URL(string: hub.base)), home: home)
+        asking(hub, for: waits)
+        #expect(Fixture.tools(hub, home: home).refused("fleet_overview") == nil)
+        #expect(hub.seen.first?.header("Authorization") == "Bearer " + waits)
+        let file = try #require(OwnerComputerKey.file(base: hub.base, number: hub.host, home: home))
+        #expect(OwnerComputerKey.key(in: file) == waits)
+        #expect(!FileManager.default.fileExists(atPath: file.path + ".pending"))
+    }
+
+    /// **A promotion waits while another program holds the lock of the writers** (`OwnerComputerKey.promote`, the file
+    /// `owner-keys.write.lock`, as the app and `owner_mcp.py` take it; the Door area's read of bind-tools rounds 12
+    /// and 13, SHOULD 3). Bug: this program stops taking the lock, and its write of `.previous` meets another
+    /// program's at one time, so one of them drops a key of before.
+    @Test func aPromotionWaitsForTheLockOfTheWriters() throws {
+        let hub = Self.hub(), new = "k" + String(repeating: "n", count: 42), home = home
+        let file = try #require(OwnerComputerKey.file(base: hub.base, number: hub.host, home: home))
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data((Self.key + "\n").utf8).write(to: file)
+        let lock = open(home.appendingPathComponent(".founderizer/owner-keys.write.lock").path,
+                        O_WRONLY | O_CREAT, 0o600)
+        try #require(lock >= 0)
+        defer { close(lock) }
+        try #require(flock(lock, LOCK_EX) == 0)
+        let done = DispatchSemaphore(value: 0), base = hub.base, number = hub.host
+        DispatchQueue.global().async {
+            OwnerComputerKey.promote(base: base, number: number, key: new, home: home)
+            done.signal()
+        }
+        #expect(done.wait(timeout: .now() + 0.3) == .timedOut)          // it waits for the lock
+        #expect(OwnerComputerKey.key(in: file) == Self.key)
+        _ = flock(lock, LOCK_UN)
+        #expect(done.wait(timeout: .now() + 10) == .success)
+        #expect(OwnerComputerKey.key(in: file) == new)
+        #expect(OwnerComputerKey.previous(file) == [Self.key])
     }
 
     /// **The key goes to the number that named its file, and never to the name again**, as in the app
@@ -150,6 +305,49 @@ final class OwnerKeyTests {
         #expect(named.seen.map { $0.header("Authorization") } == [nil])
         #expect(OwnerComputerKey.numbered(URL(string: "http://hub.example:8765/ui/x?a=1")!, address: "fd7a:115c:a1e0::1")?.absoluteString
                 == "http://[fd7a:115c:a1e0::1]:8765/ui/x?a=1")
+    }
+
+    /// **A cloud hub's key is found by its name, and the call keeps that name** (C4-M3), as in the app
+    /// (`OwnerMacKey.cloudName`): the hub's TLS is pinned to its fleet's Hub CA under that name, so nothing is looked up
+    /// and no number takes its place. A name that ends in two dots has no key. **The call goes only on a transport that
+    /// pins the hub** (N1): on any other, neither the key nor a byte leaves this Mac; the program's own transport pins.
+    @Test func aCloudHubsKeyIsFoundByItsNameAndTheCallKeepsIt() throws {
+        let host = "0123456789abcdef.cloud.example.com", base = "https://\(host)"
+        let noLookup: (String) -> String? = { name in
+            Issue.record("a cloud hub's name was looked up: \(name)")
+            return "203.0.113.7"
+        }
+        try OwnerMacKey.keep(Self.key, hub: try #require(URL(string: base)), home: home, lookup: noLookup)
+        let found = try #require(OwnerComputerKey.find(base: base, home: home, lookup: noLookup))
+        #expect(found.key == Self.key && found.address == host)
+        let url = try #require(URL(string: base + "/ui/state?db=g1"))
+        #expect(OwnerComputerKey.numbered(url, address: found.address) == url)
+        #expect(OwnerComputerKey.find(base: "https://\(host)..", home: home, lookup: noLookup) == nil)
+        final class Seen: HubTransport, @unchecked Sendable {
+            let pinsCloudHubs: Bool
+            let lock = NSLock()
+            var requests: [URLRequest] = []
+            init(pins: Bool) { pinsCloudHubs = pins }
+            func send(_ request: URLRequest, transfer: Transfer) throws(TransportFailure)
+                -> (status: Int, headers: [String: String], body: Data) {
+                lock.withLock { requests.append(request) }
+                return (200, ["content-type": "application/json"], Data(#"{"db": "g1"}"#.utf8))
+            }
+        }
+        for pins in [false, true] {
+            let transport = Seen(pins: pins)
+            let owner = OwnerHub(base: base, transport: transport, userAgent: "test", clientLabel: { "test" }, lockFile: nil,
+                                 ownerKey: { [home] in OwnerComputerKey.find(base: $0, home: home, lookup: noLookup) })
+            if pins {
+                _ = try owner.call("GET", "/ui/state")
+                #expect(transport.requests.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer " + Self.key])
+                #expect(transport.requests.map { $0.url?.host } == [host])
+            } else {
+                #expect(throws: OwnerRefusal.self) { _ = try owner.call("GET", "/ui/state") }
+                #expect(transport.requests.isEmpty, "no key and no byte on a transport that does not pin a cloud hub")
+            }
+        }
+        #expect(SessionTransport().pinsCloudHubs)
     }
 
     /// As in the app (`OwnerMacKey.canonical`, `OwnerMacKey.chosen`): one spelling for an address, and one number for

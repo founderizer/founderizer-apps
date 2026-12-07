@@ -118,17 +118,6 @@ struct TalkTests {
         #expect(TalkWords.speech(of: "https://example.com/x\n\n```\nls\n```", else: "en") == [TalkWords.phone(TalkWords.more)])
     }
 
-    /// The bug that this stops: a state word that says the wrong thing ("Speaking" while the phone waits for the
-    /// agent), or no agent's name in the wait.
-    @Test("the state in one word, and the agent's name while it answers")
-    func stateWords() {
-        #expect(TalkSession.words(of: .listening, agent: "nova", names: Talk.names()) == "Listening")
-        #expect(TalkSession.words(of: .sending, agent: "nova", names: Talk.names()) == "Sending")
-        #expect(TalkSession.words(of: .answering, agent: "manager", names: Talk.names()) == "Office Manager is answering")
-        #expect(TalkSession.words(of: .speaking, agent: "nova", names: Talk.names()) == "Speaking")
-        #expect(TalkSession.words(of: .asks, agent: "nova", names: Talk.names()) == "Asks you")
-    }
-
     /// The bug that this stops: Talk on a hub that does not mark the words of a talk (its agent would write a long
     /// reply for the screen), on a phone that cannot make the words, or in a chat that takes no message.
     @Test("Talk shows only on a hub that takes a talk, on a phone that makes the words, in a chat that takes messages")

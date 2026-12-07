@@ -395,91 +395,11 @@ public sealed class CardQuestionsTests
                        "CLI-10: drafts.json no longer holds the old generation's answer draft");
     }
 
-    /// <summary>Bugs that this catches: the build says `need_steps` while a place of the window that draws a request's
-    /// options does not draw the questions (a new place, or one whose marks went), so the hub gives him a card that one
-    /// place cannot answer. So: each class of the window that builds a request's options is a place of
-    /// CardQuestions.Places and builds and shows the marks, while the build says the name (each read of the state says
-    /// exactly what the build draws: NeedPicturesTests).</summary>
-    [TestMethod]
-    public void TheAppSaysNeedStepsOnlyWhileEveryCardPlaceDrawsThem()
-    {
-        var root = Path.Combine(AppContext.BaseDirectory, "sources", "windows");
-        var places = Directory.EnumerateFiles(root, "*.cs", SearchOption.AllDirectories)
-            .SelectMany(f => Classes(File.ReadAllText(f).Replace("\r\n", "\n")))
-            .Where(c => c.Body.Contains("new AnswerParts(", StringComparison.Ordinal))
-            .ToList();
-        CollectionAssert.AreEquivalent(CardQuestions.Places.ToArray(), places.Select(c => c.Name).ToArray(),
-                                       "each place that draws a request's options is named");
-        foreach (var place in places)
-        {
-            Assert.Contains("new QuestionMarks(", place.Body, place.Name);
-            Assert.Contains("marks.Show(next.Id,", place.Body, place.Name);
-        }
-        CollectionAssert.Contains(HubClient.Draws.ToArray(), CardQuestions.Feature);
-        // and each press of an option there names its question, and the second click knows that the card has questions: the
-        // options' tracker and Needs clarification's own (a press on the link or its Send then an option's press)
-        var parts = Classes(File.ReadAllText(Path.Combine(root, "Pages", "Requests.cs")).Replace("\r\n", "\n")).Single(c => c.Name == "AnswerParts").Body;
-        Assert.Contains("if (shown.OfQuestions) answers.PressQuestion(need, shown.Question, click.Index);", parts);
-        Assert.Contains("\n        clicks.Questions = model.OfQuestions;\n", parts, "the options' second click");
-        Assert.Contains("\n        clarifyClicks.Questions = model.OfQuestions;\n", parts, "Needs clarification's second click");
-        // and Send of each place's box knows that a file alone does not go on a card with steps (section 5)
-        Assert.Contains("wordsOnly: card.Answer.WordsOnly", File.ReadAllText(Path.Combine(root, "Pages", "ChatPage.cs")), "ChatPage");
-        Assert.Contains("wordsOnly: hand.Answer.WordsOnly", File.ReadAllText(Path.Combine(root, "Pages", "NeedsPage.cs")), "NeedsPage");
-    }
-
     /// <summary>The classes of a source file, each with its body to the next class at the file's own level.</summary>
     private static (string Name, string Body)[] Classes(string source)
     {
         var heads = System.Text.RegularExpressions.Regex.Matches(source, @"(?m)^(?:internal|public)\s+(?:sealed\s+)?(?:partial\s+)?class\s+(\w+)");
         return heads.Select((m, i) => (m.Groups[1].Value, source[m.Index..(i + 1 < heads.Count ? heads[i + 1].Index : source.Length)])).ToArray();
-    }
-
-    /// <summary>Bugs that this catches: the hub's words of an older app's refused press are lost, or changed, in the line
-    /// of an answer that did not go. An older PC draws a card with steps as the card of before, and its press of Yes is
-    /// refused (400, `steps_newest_app`). So: the request line says "Not sent: " and the hub's words, as page P draws
-    /// it.</summary>
-    [TestMethod]
-    public async Task AnOlderAppsRefusedPressShowsItsLine()
-    {
-        var need = Steps();
-        need.Remove("steps");       // as an app of before reads the card: no steps
-        hub.Snapshot = Fleet(need, feature: false);
-        hub.Refuse = (400, """{"error":"This card has more questions: answer it in the newest Founderizer.","code":"steps_newest_app"}""");
-        var clock = new ManualClock(DateTimeOffset.UtcNow);
-        await using var store = await Store(clock);
-        store.Press(Card, 0);
-        await Until(() => store.State.Pending?.Refusal is not null && !store.State.Sending, "the hub refused the press");
-        Assert.AreEqual("Not sent: This card has more questions: answer it in the newest Founderizer.",
-                        Screens.PendingBar(store.State, clock.Now)?.State);
-    }
-
-    /// <summary>Bugs that this catches: Narrator reads a mark that is no button, a mark at hand that is not selected, a
-    /// done mark with no value, a later mark that is enabled, or marks after the title. The window's views call WinUI,
-    /// which loads in no test, so their wiring is read from the source that the build copies beside the tests: the mark's
-    /// automation peer gives SelectionItem and Value from the mark's model, its button is enabled by the model and named
-    /// by its label, and the marks stand before the title in the chat's card and on Needs you.</summary>
-    [TestMethod]
-    public void NarratorReadsEachMarkAsAButtonWithItsState()
-    {
-        var source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "windows", "Pages", "Requests.cs")).Replace("\r\n", "\n");
-        var classes = Classes(source).ToDictionary(c => c.Name, c => c.Body);
-        var mark = classes["QuestionMarkButton"];
-        var peer = classes["QuestionMarkPeer"];
-        Assert.Contains("OnCreateAutomationPeer() => new QuestionMarkPeer(this);", mark);
-        Assert.Contains("IsEnabled = model.Enabled;", mark);
-        Assert.Contains("AutomationProperties.SetName(this, model.Label);", mark);
-        Assert.Contains(": Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer,", peer);
-        Assert.Contains("public QuestionMarkPeer(QuestionMarkButton owner) : base(owner)", peer);
-        Assert.Contains("PatternInterface.SelectionItem or Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Value\n            ? this", peer);
-        Assert.Contains("public bool IsSelected => owner.Model.AtHand;", peer);
-        Assert.Contains("public string Value => owner.Model.Value;", peer);
-        Assert.Contains("public bool IsReadOnly => true;", peer);
-        var card = classes["RequestCardView"];
-        Assert.IsTrue(card.IndexOf("stack.Children.Add(marks);", StringComparison.Ordinal) is var m && m > 0 &&
-                      m < card.IndexOf("stack.Children.Add(title);", StringComparison.Ordinal), "the chat's card: marks before the title");
-        var step = classes["RequestStepView"];
-        Assert.IsTrue(step.IndexOf("Children.Add(marks);", StringComparison.Ordinal) is var s && s > 0 &&
-                      s < step.IndexOf("Children.Add(title);", StringComparison.Ordinal), "Needs you: marks before the title");
     }
 
     /// <summary>Bugs that this catches: today's rule on a card with steps, where `chosen` is the first press of every

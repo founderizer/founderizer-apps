@@ -5,7 +5,9 @@ import Foundation
 /// A hub is their own machine on their own private network, so every failure here has an everyday cause: the
 /// machine is asleep, this Mac is off the network, the address is wrong, or the hub serves somebody else's pages.
 /// None of that is said by `URLError`'s own words, and a line like "the resource could not be loaded because the
-/// App Transport Security policy requires the use of a secure connection" should never reach a person.
+/// App Transport Security policy requires the use of a secure connection" should never reach a person. A cloud hub is
+/// reached over https, with its pin and this device's certificate (`HubSessions`), and its TLS has two short lines of
+/// its own (the owner's yes of 6 December 2026).
 public struct HubReach: Equatable, Sendable {
     /// The one line that says what happened.
     public let says: String
@@ -44,6 +46,10 @@ public struct HubReach: Equatable, Sendable {
             }
         }
         let reason = error as? URLError
+        // A cloud hub's name over https (`CloudHubName.isCloudForm`), by the hub's address or the one that failed: a hub
+        // on the owner's own private network keeps its own lines, also when its address was typed with https.
+        let read = hub ?? reason?.failingURL
+        let cloud = read?.scheme?.lowercased() == "https" && CloudHubName.isCloudForm(read?.host)
         switch reason?.code {
         case .some(.appTransportSecurityRequiresSecureConnection):
             return HubReach(says: String(l10n: "This Mac refused to open a plain connection to your hub\(at)."),
@@ -58,9 +64,15 @@ public struct HubReach: Equatable, Sendable {
         case .some(.timedOut):
             return HubReach(says: String(l10n: "Your hub took too long to answer\(at)."),
                             next: String(l10n: "It may be busy or asleep. This app reads again by itself."))
-        case .some(.secureConnectionFailed), .some(.serverCertificateUntrusted):
+        case .some(.secureConnectionFailed), .some(.serverCertificateUntrusted), .some(.serverCertificateHasBadDate),
+             .some(.serverCertificateHasUnknownRoot), .some(.serverCertificateNotYetValid):
+            if cloud {
+                return HubReach(says: String(l10n: "Hub certificate mismatch."), next: String(l10n: "Try another network."))
+            }
             return HubReach(says: String(l10n: "The connection to your hub could not be secured\(at)."),
                             next: String(l10n: "Check the address: a hub on your own private network is plain http."))
+        case .some(.clientCertificateRejected), .some(.clientCertificateRequired):
+            return HubReach(says: String(l10n: "Device not recognized."), next: String(l10n: "Link this device again."))
         default:
             return HubReach(says: String(l10n: "This Mac could not read your hub\(at)."),
                             next: String(l10n: "Check that the server is on, and that this Mac is on the same private network."))
@@ -74,10 +86,18 @@ public struct HubReach: Equatable, Sendable {
     public static let pause: Duration = .seconds(2)
 
     /// True for a failure worth another try two seconds later: a connection refused, lost or not made, or a hub that is
-    /// starting (5xx). Not a time-out, a cancel, or an answer that says what it will say again.
+    /// starting (5xx). Not a time-out, a cancel, or an answer that says what it will say again: a server certificate
+    /// that is not trusted, out of its dates or of an unknown root, a client certificate that is missing or refused, and
+    /// every refusal of a cloud hub's TLS by this app (`HubSessions.refusalKey`: its pin, this device's certificate, a
+    /// store that cannot say, a session with no pin), which is refused again. A secure connection that failed on the
+    /// way, which this app did not refuse, is tried again.
     public static func worthAgain(_ error: Error) -> Bool {
         switch error {
-        case let reason as URLError: return reason.code != .timedOut && reason.code != .cancelled
+        case let reason as URLError:
+            guard reason.userInfo[HubSessions.refusalKey] == nil else { return false }
+            return ![.timedOut, .cancelled, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                     .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+                     .clientCertificateRequired].contains(reason.code)
         case HubError.refusal(let refused): return refused.status >= 500
         case HubError.unavailable: return true
         default: return false

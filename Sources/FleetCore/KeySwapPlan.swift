@@ -497,9 +497,9 @@ public struct KeySwapReadingReceipt: Decodable, Equatable, Sendable {
 /// **The two calls of the key swap's step to the hub**: the servers' rows, and one reading. As `VaultClient`, with a
 /// session of its own and the owner Mac's key on each request (`URLSession.hubData`).
 public final class KeySwapClient: Sendable {
-    private let session: URLSession
-
-    public init() {
+    /// One session for every client of this kind: a hub session has a delegate, so it lives until it is invalidated
+    /// (`HubSessions`).
+    private static let shared: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -507,8 +507,11 @@ public final class KeySwapClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 30
-        session = URLSession(configuration: configuration)
-    }
+        return HubSessions.session(configuration: configuration, redirects: .follow)
+    }()
+    private let session = KeySwapClient.shared
+
+    public init() {}
 
     /// `GET /ui/servers`, read for the plan only.
     public func rows(hub: URL, database: String) async throws -> [KeySwapServer] {

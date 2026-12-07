@@ -729,7 +729,7 @@ extension HubClient {
 /// a 200 is written, and the waiting caller is resumed exactly once. A cancel of the calling task ends the data task
 /// and throws `CancellationError` (a copy can take hours, and no clock ends it). A redirect is never followed: the
 /// request carries this Mac's key for its hub, as `HubClient`'s own `NoRedirects` has it.
-final class CopyDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class CopyDownload: NSObject, URLSessionDataDelegate, HubChallengeForwarding, @unchecked Sendable {
     typealias Answer = (response: HTTPURLResponse, words: Data)
     typealias Waiter = CheckedContinuation<Answer, Error>
 
@@ -755,24 +755,32 @@ final class CopyDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     init(file: URL) { self.file = file }
 
     /// The answer, with the words of a refusal; the copy is in `file` when it is a 200. The request goes with this
-    /// Mac's key for its hub (`OwnerMacKey.authorized`), signed at the send itself: a data task with a delegate of its
-    /// own cannot go through `hubData` (OwnerMacKeyTests names this file).
+    /// Mac's key for its hub (`OwnerMacKey.authorized`), signed for this session at the send itself: a data task with
+    /// a delegate of its own cannot go through `hubData` (OwnerMacKeyTests names this file). The delegate answers a
+    /// cloud hub's challenges (`HubChallengeForwarding`), so such a hub gets the key over its pin only.
     func run(_ request: URLRequest) async throws -> Answer {
         let configuration = URLSessionConfiguration.ephemeral
         // A wait for the next byte that covers the hub's making of the copy; no limit for the whole (the system's
         // own default of seven days), because no clock may end a transfer that moves. A cancel ends it.
         configuration.timeoutIntervalForRequest = 600
+        HubSessions.harden(configuration)
         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (waiter: Waiter) in
-                enum Start { case run, alreadyRan, cancelled }
+                enum Start { case run, alreadyRan, cancelled, refused(Error) }
                 let task: URLSessionDataTask?
                 let start: Start
                 (start, task) = lock.withLock {
                     guard case .idle = phase else { return (.alreadyRan, nil) }
                     if Task.isCancelled { phase = .done; return (.cancelled, nil) }
-                    let created = session.dataTask(with: OwnerMacKey.authorized(request))
+                    let created: URLSessionDataTask
+                    do {
+                        created = try session.dataTask(with: OwnerMacKey.authorized(request, for: session))
+                    } catch {
+                        phase = .done
+                        return (.refused(error), nil)
+                    }
                     phase = .asking(waiter)
                     self.task = created
                     return (.run, created)
@@ -780,6 +788,7 @@ final class CopyDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable 
                 switch start {
                 case .alreadyRan: return waiter.resume(throwing: HubError.invalidResponse)
                 case .cancelled: return waiter.resume(throwing: CancellationError())
+                case .refused(let error): return waiter.resume(throwing: error)
                 case .run:
                     task?.resume()
                     if Task.isCancelled { self.cancel() }
@@ -808,6 +817,13 @@ final class CopyDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    /// A cloud hub's two TLS challenges, as every hub session answers them (`HubSessions`).
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let (disposition, credential) = HubSessions.handleChallenge(challenge)
+        completionHandler(disposition, credential)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -861,7 +877,11 @@ final class CopyDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable 
         let ending: (Waiter, Result<Answer, Error>)? = lock.withLock {
             defer { phase = .done; self.task = nil }
             switch phase {
-            case .asking(let waiter): return (waiter, .failure(error ?? HubError.invalidResponse))
+            // A cloud hub's TLS that this app refused fails as that TLS failure, never as a cancel (C4-S1). A cancel of
+            // the caller's own task is `.failed` with `CancellationError` by then (`cancel`).
+            case .asking(let waiter):
+                return (waiter, .failure(error.map { HubSessions.surfaced($0, url: task.originalRequest?.url) }
+                                             ?? HubError.invalidResponse))
             case .copying(let waiter, let http, let handle):
                 try? handle.close()
                 return (waiter, error.map { .failure($0) } ?? .success((http, Data())))

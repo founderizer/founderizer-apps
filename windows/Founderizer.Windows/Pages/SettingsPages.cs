@@ -137,16 +137,19 @@ internal static class Form
 
 /// <summary>Add this PC, as pictures 5 and 8 draw it (the iPhone's EnrollPage, with "PC"): the title, "The code", the
 /// code's field in the middle at 26, the line under it, and under that in orange what the hub answered to a code that
-/// did not work. A whole code sends itself, once (EnrollForm): no button.</summary>
+/// did not work. A whole code sends itself, once (EnrollForm): no button. Under them, the quiet link "Join with a code"
+/// (the welcome page's link's look), for a person whose company gave a code, also on a build with no welcome page; never
+/// on a PC that is a fleet's own (Settings › Add this PC of an owner's PC), where no picture has it.</summary>
 internal sealed class AddThisPcPage : IPageView
 {
     private readonly IFleetSource source;
     private readonly Grid page;
     private readonly Field code;
     private readonly TextBlock problem = Look.Words("", 12, 16, Look.Orange);
+    private readonly Button join;
     private EnrollForm form = new();
 
-    public AddThisPcPage(IFleetSource source)
+    public AddThisPcPage(IFleetSource source, Action joinWithACode)
     {
         this.source = source;
         (page, var stack) = Form.Page(EnrollForm.Title);
@@ -162,11 +165,18 @@ internal sealed class AddThisPcPage : IPageView
         problem.Visibility = Visibility.Collapsed;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(problem, "CodeProblem");
         stack.Children.Add(problem);
+        join = FirstRun.StepControls.Link(Members.MemberWords.JoinWithACode, "add-this-pc-join-with-a-code");
+        join.HorizontalAlignment = HorizontalAlignment.Left;
+        join.Margin = new Thickness(-4, 18, 0, 0);
+        join.Click += (_, _) => joinWithACode();
+        stack.Children.Add(join);
+        Show(source.State, DateTimeOffset.UtcNow, reduceMotion: false);
     }
 
     public FrameworkElement View => page;
 
-    public void Show(StoreState state, DateTimeOffset now, bool reduceMotion) { }
+    public void Show(StoreState state, DateTimeOffset now, bool reduceMotion) =>
+        join.Visibility = MemberSources.IsEnrolledOwner(state) ? Visibility.Collapsed : Visibility.Visible;
 
     private async void Typed(string text)
     {

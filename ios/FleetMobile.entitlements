@@ -5,7 +5,8 @@
      which is why PushRegistration.environment follows the build configuration.
      The keychain group is the one the app shares with NeedSeal, the extension that opens a sealed ping (SealKey). It
      stays first: an item that names no group goes there. The second is the app's alone, for each member link's own
-     keys (CompanyLinkKeychain, B9 10.10); no extension lists it.
+     keys (CompanyLinkKeychain, B9 10.10) and the phone's Founderizer Cloud identity (CloudKeychainStore); no extension
+     lists it.
      The associated domain opens the Mac's code picture, https://platform.founderizer.com/enroll#…, in this app; on a
      phone without the app the platform sends it to the App Store (MobileStore.enrollItems; the owner's choice of
      13 November 2026). The platform's /.well-known/apple-app-site-association names this app for /enroll only.

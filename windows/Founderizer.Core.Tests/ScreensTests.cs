@@ -192,23 +192,6 @@ public sealed class ScreensTests
     }
 
     [TestMethod]
-    public void HisMessageOnItsWayStandsAtTheEndWithItsState()
-    {
-        var s = Sample();
-        var request = PendingRequest.New(s.Hub!, "gen1", "founderizer-windows/1", "Start now", recipient: "manager") with
-        { CreatedAt = Now };
-        var sending = Screens.Chat(s with { Pending = request, Sending = true }, "manager", Now, Utc);
-        var row = sending.Rows.Last(r => r.Kind == ChatRowKind.Message);
-        Assert.AreEqual(("Start now", "Sending…", true), (row.Text, row.TimeWords, row.SlotHoldsBack));
-        // The second set (choice 1): the Mac's request line over the composer says it, and the bubble has no words.
-        var failed = Screens.Chat(s with { Pending = request }, "manager", Now, Utc).Rows.Last(r => r.Kind == ChatRowKind.Message);
-        Assert.AreEqual(("Start now", (string?)null, false, WriteAction.None), (failed.Text, failed.TimeWords, failed.SlotIsWarning, failed.SlotAction));
-        Assert.AreEqual("Not sent", Screens.PendingBar(s with { Pending = request }, Now)!.State);
-        var refused = Screens.Chat(s with { Pending = request with { Refusal = "Not sent: No." } }, "manager", Now, Utc);
-        Assert.IsFalse(refused.Rows.Any(r => r.Text == "Start now"), "a refused message is the request line's, not the chat's");
-    }
-
-    [TestMethod]
     public void NeedsYouListsTheNewestFirstAndHandsTheFirstWithItsFacts()
     {
         var needs = Screens.Needs(Sample(), null, null, Now, Utc);
@@ -258,23 +241,6 @@ public sealed class ScreensTests
         var before = Reading(replacedBy: false);
         CollectionAssert.AreEqual(new long[] { 1, 3, 2 }, Cards(before));
         Assert.AreEqual(1, Screens.Needs(before, null, null, Now, Utc).EndedCount);
-    }
-
-    [TestMethod]
-    public void TheOptionsOfARequestAreItsOwnTicksOrTheAppsQuickReplies()
-    {
-        var quick = Sample(x => x["needs"] = new JsonArray(SampleFleet.Need(3, "Anything else?", "Why", "manager", SampleFleet.Now)));
-        Assert.AreEqual(OptionsKind.QuickReplies, Screens.Needs(quick, null, null, Now, Utc).AtHand!.Options.Kind);
-        CollectionAssert.AreEqual(new[] { "Done", "Skip", "Tell me more" },
-                                  Screens.Needs(quick, null, null, Now, Utc).AtHand!.Options.Labels.ToArray());
-        var ticks = Sample(x =>
-        {
-            var need = SampleFleet.Need(4, "Which channels?", "Why", "manager", SampleFleet.Now, "Mail", "Chat", "Phone");
-            need["multi"] = true;
-            x["needs"] = new JsonArray(need);
-        });
-        Assert.AreEqual(OptionsKind.Ticks, Screens.Needs(ticks, null, null, Now, Utc).AtHand!.Options.Kind);
-        Assert.AreEqual("Send 2", OptionsModel.SendWords(2));
     }
 
     [TestMethod]

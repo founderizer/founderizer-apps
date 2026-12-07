@@ -621,7 +621,7 @@ public final class GoogleClient: Sendable {
         // Founderizer's app it reads founderizer.com and exchanges once more, each call up to 30 seconds.
         configuration.timeoutIntervalForRequest = 160
         configuration.timeoutIntervalForResource = 180
-        session = URLSession(configuration: configuration, delegate: NoGoogleRedirect(), delegateQueue: nil)
+        session = HubSessions.session(configuration: configuration)
     }
 
     public func read(hub: URL, database: String) async throws -> GoogleSnapshot {
@@ -728,11 +728,4 @@ public final class GoogleClient: Sendable {
         return data
     }
 
-}
-
-private final class NoGoogleRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
 }

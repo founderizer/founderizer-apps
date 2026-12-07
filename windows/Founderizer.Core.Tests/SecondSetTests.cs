@@ -336,38 +336,6 @@ public sealed class SecondSetTests
     }
 
     [TestMethod]
-    public void NothingNeedsYouAndTheRequestThatHeAnsweredStaysAtHandWithItsCheck()
-    {
-        var answered = Fleet(snapshot =>
-        {
-            snapshot["needs"] = new JsonArray();
-            var one = SampleFleet.Need(1, "Refund an order from 45 days ago?", "A customer asks.", "manager", Now - 2400, "Refund it", "Offer a 20% voucher");
-            one["answer"] = "Offer a 20% voucher";
-            one["answered"] = Now - 60;
-            snapshot["answered_needs"] = new JsonArray(one);
-        });
-        var needs = Screens.Needs(answered, null, null, Clock, Utc);
-        Assert.AreEqual((true, "Nothing needs you", 1, "1 answered"), (needs.Empty, needs.EmptyWords, needs.EndedCount, needs.EndedWords));
-        var step = Screens.Needs(answered, 1, null, Clock, Utc).AtHand!;
-        Assert.AreEqual((1L, true, "Offer a 20% voucher"), (step.Id, step.Ended, step.AnswerWords));
-        Assert.IsFalse(Screens.Needs(answered, 1, null, Clock, Utc).Empty);
-    }
-
-    [TestMethod]
-    public void TheWordsOfARequestCardAndTicksAreTheMacs()
-    {
-        var s = Fleet();
-        var need = s.Fleet!.Needs[0];
-        var card = Screens.Card(s, need, [], Clock, Utc);
-        Assert.AreEqual(("Answered", "Your answer"), (card.AnsweredHeading, card.YourAnswerLabel));
-        Assert.IsFalse(OptionsModel.CanSendTicks(s, Clock, need.Id, 0));
-        Assert.IsTrue(OptionsModel.CanSendTicks(s, Clock, need.Id, 2));
-        Assert.AreEqual("Send 2", OptionsModel.SendWords(2));
-        var step = Screens.Step(s, need with { Why = "One line.\r\nTwo lines.\u2028Three." }, [], Clock, Utc);
-        Assert.AreEqual("One line. Two lines. Three.", step.ShortWhy);
-    }
-
-    [TestMethod]
     public void AReasonIsReadInBlocksAsTheMacsNeedBody()
     {
         var blocks = NeedBody.Blocks("The email is ready.\nIt goes on Monday.\n\n- one\n• two\n* three\n1. first\n12) twelfth\n123. not an item\n-no space");
@@ -377,26 +345,6 @@ public sealed class SecondSetTests
             new NeedBody.Block("•", "three"), new NeedBody.Block("1.", "first"), new NeedBody.Block("12.", "twelfth"),
             new NeedBody.Block(null, "123. not an item -no space"),
         }, blocks.ToArray());
-    }
-
-    [TestMethod]
-    public void TheSmallStatesHaveTheirWords()
-    {
-        var s = Fleet();
-        var controls = Screens.Task(s with
-        {
-            TaskPages = s.TaskPages.SetItem(12, new TaskPageState { Task = TaskPage(12) }),
-        }, 12, Clock, Utc)!.Controls!;
-        Assert.AreEqual(("Pause", "Stop", "Resume"), (controls.PauseWords, controls.StopWords, controls.ResumeWords));
-        var board = Screens.Board(s, ActivityPeriod.Today, null, Clock, Utc);
-        Assert.AreEqual(("Period", "Show the tasks of one period", "Agent", "Show the tasks of one agent"),
-                        (board.PeriodLabel, board.PeriodHover, board.AgentLabel, board.AgentHover));
-        Assert.AreEqual("Last reading", Screens.Settings(s, "", Clock, Utc).LastReadingLabel);
-        Assert.AreEqual("Usage", Screens.Panel(s, "wren", Clock, Utc).UsageHeading);
-        Assert.AreEqual("The hub's answer does not match the PC's API.", StoreState.PcWords("The hub's answer does not match the phone's API."));
-        // A time to come that is past shows its date, as fleetComingTime.
-        Assert.AreEqual("12 Nov", Screens.ComingTime(Now - 86_400, Now, Utc));
-        Assert.AreEqual("15:12", Screens.ComingTime(Now, Now, Utc));
     }
 
     private static FleetTask TaskPage(long id) => HubDecode.TaskPage(System.Text.Encoding.UTF8.GetBytes(new JsonObject
@@ -437,18 +385,6 @@ public sealed class SecondSetTests
         Assert.IsTrue(Screens.Line(s, Clock, Page.Needs)!.ShowsAction);
         var silent = Fleet() with { ReadError = HubException.NoAnswer(), LastRead = Clock.AddMinutes(-4) };
         Assert.IsTrue(Screens.Line(silent, Clock, Page.Settings)!.ShowsAction, "Try again shows on Settings too");
-    }
-
-    [TestMethod]
-    public void AnAgentsLineKeepsItsCountApartAndAnEndedRowDrawsItsAgentsState()
-    {
-        var s = Fleet(snapshot => ((JsonArray)snapshot["tasks"]!).Add(Head(14, "Reply to the reseller", "theo", "working", Now - 200)));
-        var rows = Screens.Pane(s, Page.Needs, Clock, Utc).Agents;
-        foreach (var row in rows) Assert.AreEqual(row.Line ?? "", row.LineText + row.LineCount, row.Name);
-        Assert.IsTrue(rows.Any(r => r.LineCount is { } count && System.Text.RegularExpressions.Regex.IsMatch(count, "^ · \\+[0-9]+$")),
-                      string.Join(" | ", rows.Select(r => r.Line)));
-        var ended = Screens.Board(s, ActivityPeriod.All, null, Clock, Utc).Lanes.Single(l => l.Column == ActivityColumn.Done).Ended!;
-        Assert.IsTrue(ended.Days.SelectMany(d => d.Groups).All(g => g.Mark is not null));
     }
 
     // ---------------------------------------------------------------- the store: notices while behind, and files

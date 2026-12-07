@@ -43,7 +43,7 @@ commit="$(git -C "$repo" rev-parse "$ref")" || proof_die "no commit $ref"
 sources=(app/windows/Directory.Build.props app/windows/global.json app/windows/nuget.config app/windows/Founderizer.Core
          app/windows/Founderizer.Install app/windows/Founderizer.Launcher app/windows/Founderizer.Owner
          app/windows/Founderizer.Remote app/windows/Founderizer.Setup app/windows/Founderizer.Windows
-         app/windows/release app/vectors/agent-marks.json)
+         app/windows/release app/vectors/agent-marks.json app/vectors/soft-foundry-icons.json)
 [ -z "$(git -C "$repo" status --porcelain -- "${sources[@]}")" ] ||
     proof_say "note: the sources have changes that are not committed; the build takes the commit $commit, not them"
 
@@ -73,7 +73,7 @@ git -C "$repo" archive --format=tar "$commit" -- "${sources[@]}" | tar -x -C "$w
 "$vm_sh" run 'if (Test-Path C:\fz\proof-a\src) { Remove-Item -Recurse -Force C:\fz\proof-a\src }; New-Item -ItemType Directory -Force -Path C:\fz\proof-a\src\windows, C:\fz\proof-a\src\vectors | Out-Null'
 ( cd "$work/app/windows" && "$vm_sh" copy Directory.Build.props global.json nuget.config Founderizer.Core Founderizer.Install \
     Founderizer.Launcher Founderizer.Owner Founderizer.Remote Founderizer.Setup Founderizer.Windows release vm:C:/fz/proof-a/src/windows/ )
-"$vm_sh" copy "$work/app/vectors/agent-marks.json" vm:C:/fz/proof-a/src/vectors/
+"$vm_sh" copy "$work/app/vectors/agent-marks.json" "$work/app/vectors/soft-foundry-icons.json" vm:C:/fz/proof-a/src/vectors/
 
 proof_say "the build in the build VM ($arch; 10 to 45 minutes)"
 said="$(run_ps build-in-vm.ps1 "version=$version" "build=$build" "arch=$arch")" || { printf '%s\n' "$said"; proof_die "the build failed"; }

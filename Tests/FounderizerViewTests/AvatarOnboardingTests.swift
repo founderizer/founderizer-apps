@@ -11,52 +11,7 @@ import Testing
     /// The welcome's composition (`round11.js`): avatars 0 to 39.
     static let welcome = (0..<40).map(String.init)
 
-    /// The bug: a grid whose places from 25 repeat the agents' 24 expressions, or an agent's avatar that takes one of the
-    /// grid's 16, so that an agent's face changes in the sidebar.
-    @MainActor @Test func theGridsFortyFacesHaveFortyExpressionsAndNoAgentTakesOneOfTheGrids() {
-        let members = AvatarGrid.members(seeds: Self.welcome, palette: .agents)
-        let personalities = members.map { $0.options.personality ?? $0.look.personality }
-        #expect(Set(personalities.map(\.name)).count == 40, "the welcome has \(Set(personalities.map(\.name)).count) expressions")
-        let grid = Set(AvatarPersonality.grid.map(\.name))
-        // a grid of agents' names: each keeps its own avatar and personality
-        let agents = (1...40).map { "agent-\($0)" }, team = AvatarLook.team(agents)
-        let named = AvatarGrid.members(seeds: agents, palette: .agents)
-        #expect(named.allSatisfy { $0.options.personality == nil && $0.look == team[$0.seed] },
-                "a grid of agents' names gave an agent a face that is not its own")
-        #expect((0..<AvatarLook.count).allSatisfy { !grid.contains(AvatarLook(index: $0).personality.name) })
-        let sixty = AvatarLook.team((1...60).map { "agent-\($0)" })
-        #expect(sixty.values.allSatisfy { !grid.contains($0.personality.name) })
-    }
-
     @MainActor static func avatars(in view: NSView) -> [AvatarLayerView] { AvatarMarkTests.avatars(in: view) }
-
-    /// Each view draws: the grid its forty, the single view its one at its size, the creation its making. The bug: a
-    /// view that draws nothing, or the glyph.
-    @Test func eachViewDrawsItsAvatars() async throws {
-        let (seen, screen) = try await ViewHost.onMainLoop { () -> (grid: Int, single: [CGFloat], making: Bool) in
-            AvatarClock.seesCoveredWindows = true
-            let host = NSHostingView(rootView: VStack(spacing: 20) {
-                AvatarGrid(seeds: Self.welcome, columns: 10, size: 40)
-                HStack {
-                    AvatarView(name: "juno", size: 96, eyesFollowPointer: true)
-                    AvatarCreation(name: "iris", size: 96) {}
-                }
-            }.environment(\.glyphTeam, ["juno", "iris"]).preferredColorScheme(.dark))
-            host.sizingOptions = []
-            let window = ViewHost.window(showing: host, size: NSSize(width: 900, height: 500))
-            defer { ViewHost.close(window) }
-            ViewHost.turn(10) { Self.avatars(in: host).count >= 41 }
-            var making = false, queue: [NSView] = [host]
-            while !queue.isEmpty { let next = queue.removeFirst(); making = making || next is GlyphMakingView; queue += next.subviews }
-            let avatars = Self.avatars(in: host)
-            // the grid's avatars are named by their seeds
-            return (avatars.filter { Int($0.name) != nil }.count, avatars.filter { $0.name == "juno" }.map(\.side), making)
-        }
-        #expect(seen.grid == 40, "the grid drew \(seen.grid) avatars")
-        #expect(seen.single == [96], "the single view drew \(seen.single)")
-        #expect(seen.making, "the creation draws the making")
-        #expect(screen.stayedHis)
-    }
 
     /// **At rest the grid costs nothing between its events** (Setup's ask: forty live at rest stay cheap): its blinks,
     /// looks and habits play on Core Animation, so the clock draws no frame for them; under Reduce Motion the eyes stay

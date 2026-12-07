@@ -57,12 +57,18 @@ public sealed class StoreSource : IFleetSource, IKeyForms
     {
         var box = new FileSecretBox(AppFolders.Keys, new UserKeyProtection(UserKeyProtection.SecretBox));
         var tailscale = PcTailscale.Create();
+        ITailscaleStatus search = tailscale;
+#if PROOFS
+        // The member's screens of the proofs search no hub: in the VM the search finds the hub on the owner's own tailnet,
+        // and Add this PC takes the welcome page's place. The first run keeps this PC's Tailscale.
+        if (Proofs.Variable("FOUNDERIZER_MEMBER_SCREEN") is { Length: > 0 }) search = NoTailscale.Instance;
+#endif
         return new(new OwnerStore(new StoreSettings
         {
             Folder = AppFolders.Store,
             Keys = new FileKeyStore(AppFolders.KeyFile, new UserKeyProtection()),
             ClientLabel = "founderizer-windows/1/" + AppFolders.InstallationId(),
-            Tailscale = tailscale,
+            Tailscale = search,
             Box = box,
             Can = Navigation.Routes.Can,
             Welcome = FirstRunSwitch.Welcome,
@@ -73,6 +79,17 @@ public sealed class StoreSource : IFleetSource, IKeyForms
 
     /// <summary>This PC's Tailscale as the first run reads it, or null for a store of the proofs with a hub.</summary>
     internal PcTailscale? Tailscale => tailscale;
+
+#if PROOFS
+    /// <summary>A Tailscale that does not run: the store's search ends at once with no network, so the window that has the
+    /// welcome page shows it (a store with no Tailscale at all would wait on the search's empty canvas).</summary>
+    private sealed class NoTailscale : ITailscaleStatus
+    {
+        public static readonly NoTailscale Instance = new();
+
+        public Task<string?> ReadAsync(System.Threading.CancellationToken cancel) => Task.FromResult<string?>(null);
+    }
+#endif
 
     /// <summary>**The first run's store** (the library's <see cref="SetupStore"/>, piece L4), made once, when the welcome
     /// page first shows; null for a store that can be no owner's computer (no secret box). It shares this store and its

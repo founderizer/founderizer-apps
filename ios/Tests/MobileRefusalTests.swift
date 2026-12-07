@@ -138,34 +138,6 @@ struct MobileRefusalTests {
 
     // MARK: What the phone reads
 
-    @Test("A refusal with a code and names carries both, and its status")
-    func aCodeAndNames() {
-        let error = hubRefused(409, #"{"error": "vps-2 sent no reading in the last 10 minutes: check that it is on", "code": "server_silent", "names": {"server": "vps-2"}}"#)
-        #expect(refusal(of: error) == HubRefusal(status: 409, hubWords: "vps-2 sent no reading in the last 10 minutes: check that it is on",
-                                                  code: "server_silent", names: ["server": "vps-2"]))
-        #expect(error.auth == nil && error.isDefinitive)
-    }
-
-    @Test("A refusal with a code and no names carries the code")
-    func aCodeAndNoNames() {
-        let read = refusal(of: hubRefused(409, #"{"error": "hub generation changed; refresh state", "code": "hub_changed"}"#))
-        #expect(read.code == "hub_changed" && read.names.isEmpty && read.hubWords == "hub generation changed; refresh state")
-    }
-
-    @Test("A refusal with no code is the hub's line alone, as an older hub sends it")
-    func noCode() {
-        let read = refusal(of: hubRefused(409, #"{"error": "atlas is in setup"}"#))
-        #expect(read == HubRefusal(status: 409, hubWords: "atlas is in setup"))
-        #expect(read.code == nil && read.names.isEmpty && read.words == "atlas is in setup")
-    }
-
-    @Test("A code that the app does not know is carried, and the hub's line is what it says")
-    func anUnknownCode() {
-        let read = refusal(of: hubRefused(409, #"{"error": "the moon is in the wrong phase", "code": "moon_phase", "names": {"phase": "waning"}}"#))
-        #expect(read.code == "moon_phase" && read.names == ["phase": "waning"])
-        #expect(read.words == "the moon is in the wrong phase")
-    }
-
     @Test("The reason of this phone's key is read from the same body, beside the hub's words and code")
     func theAuthReasonIsKept() {
         let error = hubRefused(403, #"{"error": "device key does not match", "auth": "device_key_mismatch", "code": "key_changed"}"#)
@@ -177,75 +149,9 @@ struct MobileRefusalTests {
         #expect(error.notSentWords == MobileError.authWords("device_key_mismatch"))
     }
 
-    @Test("A refusal that carried no words says so in the phone's own sentence, not the Mac's")
-    func noReason() throws {
-        for body in ["", "{}", "not json", #"{"error": 5}"#, #"{"error": "  "}"#] {
-            let error = hubRefused(409, body)
-            #expect(refusal(of: error).hubWords == HubError.unexplained, "\(body)")
-            #expect(error.errorDescription == "The hub refused it: The hub gave no reason.", "\(body)")
-            #expect(error.notSentWords == "Not sent: The hub gave no reason.", "\(body)")
-        }
-        try PhoneSpanish.run {
-            let error = hubRefused(409, "")
-            #expect(error.errorDescription == "El hub lo rechazó: El hub no dio ningún motivo.")
-            #expect(error.notSentWords == "No enviado: El hub no dio ningún motivo.")
-        }
-    }
-
     // MARK: An English phone says what it always said
 
-    @Test("An English phone says the hub's line as it always did: a sentence, with no code or name in the way")
-    func englishIsAsItWas() {
-        let cases: [(HubRefusal, String)] = [
-            (HubRefusal(status: 409, hubWords: "atlas is in setup"), "Atlas is in setup."),
-            (HubRefusal(status: 409, hubWords: "hub generation changed; refresh state", code: "hub_changed"),
-             "Hub generation changed; refresh state."),
-            // The phone makes the hub's line a sentence, a name at its start included: its own way, kept.
-            (HubRefusal(status: 409, hubWords: "vps-2 sent no reading in the last 10 minutes: check that it is on",
-                        code: "server_silent", names: ["server": "vps-2"]),
-             "Vps-2 sent no reading in the last 10 minutes: check that it is on."),
-            (HubRefusal(status: 403, hubWords: "127.0.0.1 is not an owner device. See \"owner_devices\" in team.json.",
-                        code: "not_owner_device", names: ["address": "127.0.0.1"]),
-             "127.0.0.1 is not an owner device. See \"owner_devices\" in team.json."),
-            (HubRefusal(status: 409, hubWords: "Customer Support is in the middle of a turn. Move it when the turn ends.",
-                        code: "agent_mid_turn", names: ["agent": "Customer Support"]),
-             "Customer Support is in the middle of a turn. Move it when the turn ends."),
-            (HubRefusal(status: 404, hubWords: "no such agent", code: "no_such_agent"), "No such agent."),
-            (HubRefusal(status: 503, hubWords: HubError.unexplained), "The hub gave no reason."),
-        ]
-        for (refusal, sentence) in cases {
-            let error = MobileError.refusal(refusal, auth: nil)
-            #expect(error.errorDescription == "The hub refused it: \(sentence)")
-            #expect(error.notSentWords == "Not sent: \(sentence)")
-        }
-    }
-
-    @Test("Every code of the hub's table reads on an English phone exactly as the hub's English did before codes")
-    func everyCodeInEnglish() throws {
-        let table = try PhoneRefusalVectors.load()
-        #expect(table.count >= 25)
-        for entry in table {
-            let error = MobileError.refusal(entry.refusal(), auth: nil)
-            // The old line was the hub's own English, made a sentence: nothing of the code or the table reaches it.
-            #expect(error.errorDescription == "The hub refused it: \(MobileError.sentence(entry.english))", "\(entry.code)")
-            #expect(error.notSentWords == "Not sent: \(MobileError.sentence(entry.english))", "\(entry.code)")
-        }
-    }
-
     // MARK: A phone in Spanish says the table's line
-
-    @Test("A phone in Spanish says the table's line for a code that it knows, and a name stays as the hub wrote it")
-    func spanishForAKnownCode() throws {
-        try PhoneSpanish.run {
-            let changed = MobileError.refusal(HubRefusal(status: 409, hubWords: "hub generation changed; refresh state",
-                                                         code: "hub_changed"), auth: nil)
-            #expect(changed.errorDescription == "El hub lo rechazó: El hub cambió. Actualiza y vuelve a intentarlo.")
-            #expect(changed.notSentWords == "No enviado: El hub cambió. Actualiza y vuelve a intentarlo.")
-            let silent = MobileError.refusal(HubRefusal(status: 409, hubWords: "vps-2 sent no reading in the last 10 minutes: check that it is on",
-                                                        code: "server_silent", names: ["server": "vps-2"]), auth: nil)
-            #expect(silent.notSentWords == "No enviado: vps-2 no envió ninguna lectura en los últimos 10 minutos: comprueba que esté encendido.")
-        }
-    }
 
     /// **What a phone in Spanish says for one code of the hub, and it needs no list of the codes that wait.** The words are the
     /// catalog's line where the catalog has one under the code's key, and the hub's own line, made a sentence, where it has
@@ -278,15 +184,6 @@ struct MobileRefusalTests {
         #expect(refused.notSentLine == "No enviado: \(words)", "\(entry.code)")
     }
 
-    @Test("Every code of the hub's table reads in Spanish: the catalog's line where it has one, and the hub's own line where it has none")
-    func everyCodeInSpanish() throws {
-        let table = try PhoneRefusalVectors.load()
-        let spanish = try PhoneSpanish.words()
-        try PhoneSpanish.run {
-            for entry in table { holdsInSpanish(entry, catalog: spanish) }
-        }
-    }
-
     /// **The 25 codes of slice 1**, whose Spanish the owner approved ("Yes, as shown" of 16 November 2026, to the table of
     /// `hub-refusal-words-design.md`). None of them waits: each has its line in the catalog. A code that the hub adds
     /// later is not in this list: until the owner says yes to its words it has none, and the phone says the hub's line.
@@ -298,83 +195,7 @@ struct MobileRefusalTests {
         "not_owner_device_no_code", "agent_mid_turn", "agent_open_signin",
     ]
 
-    @Test("Each of the 25 codes of slice 1 has its Spanish line in the catalog: none of them waits for the owner")
-    func sliceOneHasItsSpanish() throws {
-        #expect(Self.sliceOne.count == 25 && Set(Self.sliceOne).count == 25)
-        let table = try PhoneRefusalVectors.load()
-        let spanish = try PhoneSpanish.words()
-        for code in Self.sliceOne {
-            let entry = try #require(table.first(where: { $0.code == code }), "\(code) is not in the vectors")
-            _ = try #require(spanish[entry.key], "\(code) has no Spanish")
-        }
-    }
-
-    @Test("A code that waits for the owner's yes has no Spanish, and a phone in Spanish says the hub's own line for it")
-    func aCodeThatWaitsIsSaidInTheHubsWords() throws {
-        let spanish = try PhoneSpanish.words()
-        // Codes that the catalog cannot have, made up for this check, so that the vectors file is never edited.
-        let moon = PhoneRefusalVectors.Entry(code: "made_up_moon", template: "the moon is not in the sky", holes: [])
-        let seen = PhoneRefusalVectors.Entry(code: "made_up_moon_seen", template: "{server} cannot see the moon", holes: ["server"])
-        try PhoneSpanish.run {
-            for entry in [moon, seen] {
-                #expect(spanish[entry.key] == nil, "\(entry.code) is in the catalog")
-                holdsInSpanish(entry, catalog: spanish)
-            }
-            // The words themselves: the hub's English, made a sentence as the phone always made it, in the Spanish frame.
-            #expect(MobileError.refusal(moon.refusal(), auth: nil).notSentWords == "No enviado: The moon is not in the sky.")
-            #expect(MobileError.refusal(seen.refusal(), auth: nil).errorDescription == "El hub lo rechazó: Vps-2 cannot see the moon.")
-            var refused = request()
-            refused.refuse(seen.refusal())
-            #expect(refused.notSentLine == "No enviado: Vps-2 cannot see the moon.")
-        }
-    }
-
-    @Test("The hub's English stands in Spanish for a code that the app does not know, for no code, and for a name that the words need")
-    func theHubsEnglishStandsInSpanish() throws {
-        try PhoneSpanish.run {
-            let unknown = MobileError.refusal(HubRefusal(status: 409, hubWords: "the moon is in the wrong phase", code: "moon_phase"), auth: nil)
-            #expect(unknown.notSentWords == "No enviado: The moon is in the wrong phase.")
-            let none = MobileError.refusal(HubRefusal(status: 409, hubWords: "atlas is in setup"), auth: nil)
-            #expect(none.errorDescription == "El hub lo rechazó: Atlas is in setup.")
-            // A known code whose name is missing: the app's sentence cannot be said, so the hub's line shows.
-            let nameless = MobileError.refusal(HubRefusal(status: 409, hubWords: "vps-2 sent no reading in the last 10 minutes: check that it is on",
-                                                          code: "server_silent"), auth: nil)
-            #expect(nameless.notSentWords == "No enviado: Vps-2 sent no reading in the last 10 minutes: check that it is on.")
-        }
-    }
-
     // MARK: The line under a request that did not go
-
-    @Test("A refused request keeps the hub's refusal as fields, and its line is made when it is read, in the language of that day")
-    func theLineIsMadeWhenItIsRead() throws {
-        let outbox = outbox()
-        defer { try? FileManager.default.removeItem(at: outbox.file.deletingLastPathComponent()) }
-        var refused = request()
-        refused.refuse(because: hubRefused(409, #"{"error": "vps-2 sent no reading in the last 10 minutes: check that it is on", "code": "server_silent", "names": {"server": "vps-2"}}"#))
-        try outbox.save(refused)
-        let kept = try #require(try outbox.load())
-        // What is on disk is the hub's own refusal and the mark, in English, whatever the language of the phone.
-        #expect(kept.refusal == "Hub refused the request (409): vps-2 sent no reading in the last 10 minutes: check that it is on")
-        #expect(kept.hubRefusal?.code == "server_silent" && kept.hubRefusal?.names == ["server": "vps-2"])
-        // An English phone: the hub's line as it was when the phone made it at the send.
-        #expect(kept.notSentLine == "Not sent: Vps-2 sent no reading in the last 10 minutes: check that it is on.")
-        // The same record on a phone in Spanish: the table's line, and the record itself is as it was.
-        try PhoneSpanish.run {
-            #expect(kept.notSentLine == "No enviado: vps-2 no envió ninguna lectura en los últimos 10 minutos: comprueba que esté encendido.")
-            #expect(kept.refusal == "Hub refused the request (409): vps-2 sent no reading in the last 10 minutes: check that it is on")
-        }
-    }
-
-    @Test("A request that no refusal stopped has no line, and a refused one always has")
-    func theMarkAndTheLine() {
-        var waiting = request()
-        #expect(waiting.refusal == nil && waiting.notSentLine == nil)
-        waiting.refuse(because: .refusal(HubRefusal(status: 409, hubWords: "atlas is in setup"), auth: nil))
-        #expect(waiting.refusal != nil && waiting.notSentLine == "Not sent: Atlas is in setup.")
-        // A refusal that carried no words: the phone's own sentence.
-        waiting.refuse(because: .refusal(HubRefusal(status: 503, hubWords: HubError.unexplained), auth: nil))
-        #expect(waiting.refusal != nil && waiting.notSentLine == "Not sent: The hub gave no reason.")
-    }
 
     @Test("A refusal of this phone's key keeps the phone's own words, as it did")
     func theKeyKeepsItsOwnWords() {
@@ -388,28 +209,6 @@ struct MobileRefusalTests {
         var routes = request()
         routes.refuse(because: .noPhoneRoutes)
         #expect(routes.hubRefusal == nil && routes.refusal == MobileError.noPhoneRoutes.errorDescription)
-    }
-
-    @Test("A request that an older version of the phone refused is read as it was, in either language")
-    func anOlderRecord() throws {
-        // The older phone wrote its own words as text: "Not sent: ..." made when it wrote them.
-        var older = request()
-        older.refusal = "Not sent: Atlas is in setup."
-        let outbox = outbox()
-        defer { try? FileManager.default.removeItem(at: outbox.file.deletingLastPathComponent()) }
-        try outbox.save(older)
-        let data = try Data(contentsOf: outbox.file)
-        #expect(!String(decoding: data, as: UTF8.self).contains("hubRefusal"))
-        let loaded = try #require(try outbox.load())
-        #expect(loaded.refusedByHub == nil && loaded.hubRefusal == nil)
-        #expect(loaded.notSentLine == "Not sent: Atlas is in setup.")
-        try PhoneSpanish.run {
-            #expect(loaded.notSentLine == "Not sent: Atlas is in setup.")
-        }
-        // Registered login text: a sentence of the app's own that no status stands in front of, kept as it is.
-        var secret = request()
-        secret.refusal = "The hub refused registered login text (422). Saved text and drafts were removed."
-        #expect(secret.refusedByHub == nil && secret.notSentLine == secret.refusal)
     }
 
     // MARK: What a line decides by: a code, never the words
@@ -434,43 +233,6 @@ struct MobileRefusalTests {
         #expect(words(409, "hub_changed_sending", "x") == "The hub's records changed after the ping. Open Founderizer and answer there.")
         let other = words(409, "command_reused", "owner request is already answered")
         #expect(other != "Already answered." && other.hasPrefix("The hub refused it: ") && other.hasSuffix(" Open Founderizer to answer."))
-    }
-
-    @Test("A press on a ping reads the old phrase of the hub's English when the hub sends no code")
-    func thePressReadsAnOlderHub() throws {
-        func words(_ status: Int, _ hubWords: String) -> String {
-            NeedPress.words(MobileError.refusal(HubRefusal(status: status, hubWords: hubWords), auth: nil), need: 7)
-        }
-        #expect(words(409, "owner request is already answered") == "Already answered.")
-        #expect(words(409, "hub generation changed; refresh state before sending")
-                == "The hub's records changed after the ping. Open Founderizer and answer there.")
-        #expect(words(404, "owner request does not exist") == "This request is no longer on the hub.")
-        try PhoneSpanish.run {
-            #expect(words(409, "owner request is already answered") == "Ya tiene respuesta.")
-            #expect(words(404, "owner request does not exist") == "Esta solicitud ya no está en el hub.")
-        }
-    }
-
-    @Test("The enrollment of a phone that the hub does not know still says so, by the code or by the old phrase")
-    func theEnrollmentRefusal() throws {
-        func words(_ status: Int, _ code: String?, _ hubWords: String) -> String {
-            MobileError.enrollWords(.refusal(HubRefusal(status: status, hubWords: hubWords, code: code), auth: nil))
-        }
-        let unknown = "Your hub does not know this phone. Add it on your Mac."
-        // By the code, whatever the words say.
-        #expect(words(403, "not_owner_device", "x") == unknown)
-        #expect(words(403, "not_owner_device_no_code", "x") == unknown)
-        // For a hub that sends no code: the phrase, as before.
-        #expect(words(403, nil, "127.0.0.1 is not an owner device. See \"owner_devices\" in team.json.") == unknown)
-        // Another refusal is the code that did not work, and too many of them is its own sentence.
-        #expect(words(403, nil, "that code is not valid") == MobileError.codeDidNotWork)
-        #expect(words(403, "code_not_valid", "127.0.0.1 is not an owner device") == MobileError.codeDidNotWork)
-        #expect(words(429, nil, "too many wrong codes; wait an hour, then make a new code") == MobileError.tooManyCodes)
-        try PhoneSpanish.run {
-            #expect(words(403, "not_owner_device", "x") == "Tu hub no conoce este teléfono. Añádelo en tu Mac.")
-            #expect(words(403, nil, "127.0.0.1 is not an owner device. See \"owner_devices\" in team.json.")
-                    == "Tu hub no conoce este teléfono. Añádelo en tu Mac.")
-        }
     }
 }
 

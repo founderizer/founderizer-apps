@@ -8260,6 +8260,16 @@
         }
       }
     },
+    "Device not recognized." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dispositivo no reconocido."
+          }
+        }
+      }
+    },
     "Did not finish" : {
       "localizations" : {
         "es" : {
@@ -11220,6 +11230,16 @@
         }
       }
     },
+    "Hub certificate mismatch." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El certificado del hub no coincide."
+          }
+        }
+      }
+    },
     "Hub refused the request (%lld): %@" : {
       "localizations" : {
         "es" : {
@@ -12946,6 +12966,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Vincular este Mac"
+          }
+        }
+      }
+    },
+    "Link this device again." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vuelve a vincular este dispositivo."
           }
         }
       }
@@ -27846,6 +27876,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reintentar"
+          }
+        }
+      }
+    },
+    "Try another network." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prueba con otra red."
           }
         }
       }

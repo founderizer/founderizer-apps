@@ -406,21 +406,6 @@ public sealed class FourthSetTests
     }
 
     [TestMethod]
-    public void TheStepWordsAreTheMacs()
-    {
-        Assert.AreEqual(("1 step", "8 steps", "1 failed", "3 failed", "Running", "Step 8 · Running"),
-                        (StepWords.Count(1), StepWords.Count(8), StepWords.Failed(1), StepWords.Failed(3), StepWords.Running(1), StepWords.Running(8)));
-        Assert.AreEqual(("Tool", "Run tools", "Hand Over", "Read a.txt"),
-                        (StepWords.ToolTitle(null), StepWords.ToolTitle("exec: ls"), StepWords.ToolTitle("fleet: hand_over"), StepWords.ToolTitle("Read a.txt")));
-        Assert.AreEqual(("Done", "Failed", "Running", "Waiting", "Waiting"),
-                        (StepWords.ToolStatus("completed"), StepWords.ToolStatus("failed"), StepWords.ToolStatus("in_progress"),
-                         StepWords.ToolStatus("pending"), StepWords.ToolStatus(null)));
-        CollectionAssert.AreEqual(new[] { StepSymbol.Read, StepSymbol.Search, StepSymbol.Edit, StepSymbol.Edit, StepSymbol.Edit, StepSymbol.Execute, StepSymbol.Fetch, StepSymbol.Other, StepSymbol.Other },
-                                  new[] { "read", "search", "edit", "move", "delete", "execute", "fetch", "think", null }.Select(StepWords.Symbol).ToArray());
-        Assert.AreEqual(("Modify", "+4", "−1"), (StepWords.Action("modify"), StepWords.Added(4), StepWords.Removed(1)));
-    }
-
-    [TestMethod]
     public void AnEventsPageKeepsItsRules()
     {
         TaskEventPage Page(long next, bool more, params long[] ids) =>

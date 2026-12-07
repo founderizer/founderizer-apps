@@ -28,6 +28,8 @@ internal sealed class StepHost
     public required TailscaleSetup Tailscale { get; init; }
     /// <summary>W8: the window opens step 1's Add this PC page.</summary>
     public required Action AddThisPc { get; init; }
+    /// <summary>"Join with a code": the member's join, in place of the first run.</summary>
+    public required Action JoinWithACode { get; init; }
     public required Func<bool> ReduceMotion { get; init; }
     public required DispatcherQueue Queue { get; init; }
     /// <summary>The window, which Windows' own picker of the owner's key stands over (piece U2).</summary>

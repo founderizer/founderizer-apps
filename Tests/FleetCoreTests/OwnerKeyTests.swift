@@ -233,7 +233,9 @@ struct OwnerKeyTests {
         #expect(!FleetKeychainItem.hasDataProtectionEntitlement(["keychain-access-groups": [""]]))
         #expect(!FleetKeychainItem.hasDataProtectionEntitlement(["com.apple.security.app-sandbox": false]))
 
-        // Rule check: no file in Sources/FleetCore or Sources/Founderizer calls SecItem* past OwnerKey.swift.
+        // Rule check: no file in Sources/FleetCore or Sources/Founderizer calls SecItem* past OwnerKey.swift, and
+        // CloudKeychain.swift: a cloud fleet's device key and its certificates are a key and an identity of the Keychain,
+        // which a generic password of FleetKeychainItem cannot hold or give back (Wave C4).
         let appRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
         var scanned = 0, bypassed: [String] = []
@@ -241,7 +243,7 @@ struct OwnerKeyTests {
             let folder = appRoot.appendingPathComponent(place)
             let names = (FileManager.default.enumerator(atPath: folder.path)?.allObjects as? [String] ?? [])
                 .filter { $0.hasSuffix(".swift") }
-            for name in names.sorted() where !(place == "Sources/FleetCore" && name == "OwnerKey.swift") {
+            for name in names.sorted() where !(place == "Sources/FleetCore" && ["OwnerKey.swift", "CloudKeychain.swift"].contains(name)) {
                 scanned += 1
                 let text = try String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)
                 for (idx, line) in text.components(separatedBy: "\n").enumerated() {

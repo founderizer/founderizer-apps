@@ -107,7 +107,7 @@ app/windows/vm/vm.sh run 'New-Item -ItemType Directory -Force -Path C:\fz\src\wi
 app/windows/vm/vm.sh copy app/windows/Directory.Build.props app/windows/global.json app/windows/nuget.config \
     app/windows/Founderizer.Core app/windows/Founderizer.Install app/windows/Founderizer.Owner \
     app/windows/Founderizer.Remote app/windows/Founderizer.Setup app/windows/Founderizer.Windows vm:C:/fz/src/windows/
-app/windows/vm/vm.sh copy app/vectors/agent-marks.json vm:C:/fz/src/vectors/   # Founderizer.Core embeds ../../vectors/agent-marks.json
+app/windows/vm/vm.sh copy app/vectors/agent-marks.json app/vectors/soft-foundry-icons.json vm:C:/fz/src/vectors/   # Founderizer.Core embeds both
 app/windows/vm/vm.sh copy app/windows/vm/setup/build-window.ps1 vm:C:/fz/setup/
 app/windows/vm/vm.sh run 'powershell -NoProfile -ExecutionPolicy Bypass -File C:\fz\setup\build-window.ps1 -Source C:\fz\src\windows\Founderizer.Windows'
 app/windows/vm/vm.sh desktop 'Start-Process C:\fz\out\arm64\Founderizer.App.exe'

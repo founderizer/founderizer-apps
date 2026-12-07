@@ -64,11 +64,11 @@ build)
     git -C "$repo" archive --format=tar "$commit" -- app/windows/Directory.Build.props app/windows/global.json \
         app/windows/nuget.config app/windows/Founderizer.Core app/windows/Founderizer.Install app/windows/Founderizer.Owner \
         app/windows/Founderizer.Remote app/windows/Founderizer.Setup app/windows/Founderizer.Windows \
-        app/vectors/agent-marks.json | tar -x -C "$work"
+        app/vectors/agent-marks.json app/vectors/soft-foundry-icons.json | tar -x -C "$work"
     "$vm_sh" run 'if (Test-Path C:\fz\proof-a\vps) { Remove-Item -Recurse -Force C:\fz\proof-a\vps }; New-Item -ItemType Directory -Force -Path C:\fz\proof-a\vps\src\windows, C:\fz\proof-a\vps\src\vectors | Out-Null'
     ( cd "$work/app/windows" && "$vm_sh" copy Directory.Build.props global.json nuget.config Founderizer.Core Founderizer.Install \
         Founderizer.Owner Founderizer.Remote Founderizer.Setup Founderizer.Windows vm:C:/fz/proof-a/vps/src/windows/ )
-    "$vm_sh" copy "$work/app/vectors/agent-marks.json" vm:C:/fz/proof-a/vps/src/vectors/
+    "$vm_sh" copy "$work/app/vectors/agent-marks.json" "$work/app/vectors/soft-foundry-icons.json" vm:C:/fz/proof-a/vps/src/vectors/
     step "the proofs' build of $commit"
     said="$(run_ps vps-build.ps1 "want=$want")" || { printf '%s\n' "$said"; proof_die "the build failed"; }
     printf '%s\n' "$said"

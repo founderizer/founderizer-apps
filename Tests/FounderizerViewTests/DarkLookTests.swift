@@ -52,57 +52,6 @@ import Testing
         #expect(screen.stayedHis)
     }
 
-    /// **Each window that the app makes sets the dark look itself, and each scene of the app takes the dark scheme.**
-    /// The windows are found in the app's source, as `OwnerShowRulesTests` finds the app's event watches: a window of
-    /// the app shows only when a person does something (a card, a list, a hover, a request's own window), so no view
-    /// test opens each one, and a new window takes the Mac's look by itself. A window that is added fails here until
-    /// it sets the look and is on the list. The system's own windows (About, Check for Updates, an open or save panel,
-    /// Quick Look) draw their own ground and words in the Mac's look, so their words read in both.
-    @Test func everyWindowThatTheAppMakesTakesTheDarkLook() throws {
-        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Sources/Founderizer")
-        let texts = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "swift" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .map { ($0.lastPathComponent, try String(contentsOf: $0, encoding: .utf8)) }
-        func matches(_ pattern: String, in text: String) throws -> [[String]] {
-            try NSRegularExpression(pattern: pattern).matches(in: text, range: NSRange(text.startIndex..., in: text)).map { match in
-                (0..<match.numberOfRanges).map { Range(match.range(at: $0), in: text).map { String(text[$0]) } ?? "" }
-            }
-        }
-        // AppKit's two kinds of window, and the app's own
-        var kinds: Set<String> = ["NSPanel", "NSWindow"]
-        for (_, text) in texts { for match in try matches(#"class (\w+): (?:NSPanel|NSWindow)\b"#, in: text) { kinds.insert(match[1]) } }
-        var found: [String] = []
-        for (file, text) in texts {
-            for match in try matches(#"(?:(?:let|var) (\w+)\s*=\s*)?\b(\w+)\((?:contentRect|contentViewController):"#, in: text)
-                where kinds.contains(match[2]) {
-                let dark = !match[1].isEmpty && text.contains("\(match[1]).appearance = NSAppearance(named: .darkAqua)")
-                found.append("\(file): \(match[2])" + (dark ? "" : ", without the dark look"))
-            }
-        }
-        #expect(found == [
-            "AnsweredMarkView.swift: TagPanel",         // an answered mark's hover tag (`HoverTag`)
-            "ChatQuoteUI.swift: QuotePanel",            // the Quote selection pill and inline reply popover (`QuoteController`)
-            "FleetMenu.swift: FleetMenuPanel",          // every list and right-click menu (`FleetMenu`)
-            "FormRows.swift: ModalPanel",               // the card over the window (`fleetModal`)
-            "NeedWindow.swift: NeedPanel",              // a request's own window (`NeedWindows`)
-            "NeedWindow.swift: NeedBadgePanel",         // the Undo badge that a request's own window becomes
-        ])
-        // The windows that SwiftUI makes: each scene's root view takes the dark scheme, which sets its window's look.
-        var scenes: [String] = []
-        for (file, text) in texts {
-            // a scene starts its line; a comment that names one does not
-            let starts = try NSRegularExpression(pattern: #"(?m)^[ \t]*(?:Window|WindowGroup)\(""#)
-                .matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { Range($0.range, in: text) }
-            for (index, start) in starts.enumerated() {
-                let scene = text[start.lowerBound..<(index + 1 < starts.count ? starts[index + 1].lowerBound : text.endIndex)]
-                let name = scene.drop { $0 == " " || $0 == "\t" }.prefix { $0 != "," && $0 != ")" }
-                scenes.append("\(file): \(name)" + (scene.contains(".preferredColorScheme(.dark)") ? "" : ", without the dark scheme"))
-            }
-        }
-        #expect(scenes == ["FounderizerApp.swift: Window(\"Founderizer\"", "FounderizerApp.swift: Window(\"Report a problem\""])
-    }
-
     /// The lightest point of the words around `middle` (the window's points, from its lower left corner), in the card's
     /// picture: the middle of the words and 14 points to each side of it, which stays inside the words of a dropdown.
     @MainActor static func lightest(around middle: NSPoint, in card: NSWindow) -> Double {

@@ -44,8 +44,9 @@ public struct HubAnswer: Sendable {
 /// address and this key, both, so that a VM or a container on the Mac, which leaves through the Mac's address, is not
 /// the owner. One file for each hub address, `<address>_<port>` in `~/.founderizer/owner-keys` by the hub's numeric
 /// address, which the Founderizer app or a claim wrote and only this user reads (`OwnerMacKey` in FleetCore,
-/// `owner_key_place` in `owner_mcp.py`: the same name). This program only reads it, at each call, and gives it to
-/// no tool. A call that carries it goes to that number (`find`, `numbered`).
+/// `owner_key_place` in `owner_mcp.py`: the same name). This program reads it at each call and gives it to no tool; it
+/// writes it only when the hub took another key of this Mac (`promote`). A call that carries it goes to that number
+/// (`find`, `numbered`).
 public enum OwnerComputerKey {
     /// `<host>_<port>` of a hub's address, or nil for an address with no host.
     public static func name(base: String) -> String? {
@@ -69,10 +70,29 @@ public enum OwnerComputerKey {
     }
 
     static func key(in file: URL) -> String? {
-        guard let data = try? Data(contentsOf: file), data.count <= 256,
+        guard let data = bytes(of: file, atMost: 256, followsLinks: true),
               let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              text.range(of: "^[A-Za-z0-9_-]{32,128}$", options: .regularExpression) != nil else { return nil }
+              text.range(of: #"\A[A-Za-z0-9_-]{32,128}\z"#, options: .regularExpression) != nil else { return nil }
         return text
+    }
+
+    /// **The bytes of a regular file, at most `limit`**, or nil: a file that is larger, no regular file, or (with
+    /// `followsLinks` false) a link. The file is opened with no wait (`O_NONBLOCK`), so a named pipe gives nil and
+    /// nothing waits for a writer, as the app reads (`KeptFile`).
+    static func bytes(of file: URL, atMost limit: Int, followsLinks: Bool) -> Data? {
+        let handle = open(file.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followsLinks ? 0 : O_NOFOLLOW))
+        guard handle >= 0 else { return nil }
+        defer { close(handle) }
+        var info = stat()
+        guard fstat(handle, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+        var data = Data(), buffer = [UInt8](repeating: 0, count: 4097)
+        while data.count <= limit {
+            let count = Darwin.read(handle, &buffer, min(buffer.count, limit + 1 - data.count))
+            if count < 0 { return nil }             // a read that failed gives nothing, not the part before it
+            if count == 0 { break }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return data.count <= limit ? data : nil
     }
 
     /// The numeric address of a host name through the system's own lookup, or nil (`chosen`).
@@ -128,25 +148,176 @@ public enum OwnerComputerKey {
     /// and the number that a call with that key goes to. One hub address has one key file, named by its number. For
     /// a hub that is called by a name, the name is looked up once: the key is the one of that number's file, and a
     /// name that has no number now has no key. While the folder holds no file of that port nothing is looked up.
+    ///
+    /// **A cloud hub is the one exception** (`https` to `<fleet>.<domain>`, C4-M3), as in the app (`OwnerMacKey.cloudName`):
+    /// its key's file has its name, nothing is looked up, and the call goes to that name, whose TLS the fleet's pinned
+    /// Hub CA proves (`HubSessions.handleChallenge`).
     public static func find(base: String, home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
                             lookup: (String) -> String? = systemLookup) -> (key: String, address: String)? {
         guard let (host, port) = parts(base) else { return nil }
         let folder = FleetClientBuild.current.clientDirectory(in: home)
             .appendingPathComponent("owner-keys", isDirectory: true)
+        if let url = URL(string: base.contains("://") ? base : "http://" + base), OwnerMacKey.isCloud(url) {
+            guard let name = OwnerMacKey.cloudName(url) else { return nil }
+            return key(in: folder.appendingPathComponent(self.name(host: name, port: port))).map { ($0, host) }
+        }
         var address = canonical(host) ?? ""
         if address.isEmpty {
             let tail = "_\(port)"
             guard ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
-                .contains(where: { $0.hasSuffix(tail) && !$0.hasPrefix(".") }),
+                .contains(where: { ($0.hasSuffix(tail) || $0.hasSuffix(tail + ".pending")) && !$0.hasPrefix(".") }),
                   let found = lookup(host).flatMap(canonical) else { return nil }
             address = found
         }
-        return key(in: folder.appendingPathComponent(name(host: address, port: port))).map { ($0, address) }
+        // With no key, the key that waits for the hub's answer goes, as `owner_mcp.py` `owner_key_sent` sends it, and
+        // the hub's 2xx makes it the key (`OwnerHub.call`; the Door area's read of bind-tools rounds 12 and 13).
+        let file = folder.appendingPathComponent(name(host: address, port: port))
+        return (key(in: file) ?? key(in: file.deletingLastPathComponent()
+            .appendingPathComponent(file.lastPathComponent + ".pending"))).map { ($0, address) }
     }
 
     public static func read(base: String, home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true),
                             lookup: (String) -> String? = systemLookup) -> String? {
         find(base: base, home: home, lookup: lookup)?.key
+    }
+
+    // ------------------------------------------------------------ the key that waits and the keys of before
+
+    /// The most keys that are not proven that a key file's `.previous` holds, besides its proven line (`owner_mcp.py`
+    /// PREVIOUS_KEYS, `OwnerMacKey.previousKeys`).
+    public static let previousKeys = 4
+
+    /// The key file of the hub at `base` whose number is `number` (the number that `find` gave the call): no lookup
+    /// again, so a name whose answer changes since then names no other number's files.
+    static func file(base: String, number: String, home: URL) -> URL? {
+        guard let (_, port) = parts(base), let address = canonical(number) else { return nil }
+        return FleetClientBuild.current.clientDirectory(in: home)
+            .appendingPathComponent("owner-keys", isDirectory: true)
+            .appendingPathComponent(name(host: address, port: port))
+    }
+
+    /// The mark of the key that this Mac proved, at the start of its line of `.previous` (`owner_mcp.py` PROVEN, the
+    /// app's `OwnerMacKey.proven`). This program proves no key: it keeps the mark as the app wrote it.
+    static let proven = "proven"
+
+    /// **The lines of the key file's `.previous`**, the newest first, at most `previousKeys` that are not proven and
+    /// the proven one: each `<key>`, or `proven <key>` for the one key that this Mac proved, read as `owner_mcp.py`
+    /// `previous_lines` and the app read them (words split at spaces and tabs, lines at "\n" with a "\r" before it
+    /// gone; a file of more than 4,096 bytes, a link and anything that is no regular file hold none).
+    static func previousLines(_ file: URL) -> [String] {
+        let place = file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + ".previous")
+        guard let data = bytes(of: place, atMost: 4096, followsLinks: false) else { return [] }
+        var lines: [String] = [], seen: Set<String> = [], marked = false
+        for line in String(decoding: data, as: UTF8.self).unicodeScalars.split(separator: "\n",
+                                                                                omittingEmptySubsequences: false) {
+            var scalars = Array(line)
+            if scalars.last == "\r" { scalars.removeLast() }
+            let words = scalars.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map { String(String.UnicodeScalarView($0)) }
+            guard let last = words.last,
+                  last.range(of: #"\A[A-Za-z0-9_-]{32,128}\z"#, options: .regularExpression) != nil,
+                  words.count == 1 || (words.count == 2 && words[0] == proven), !seen.contains(last) else { continue }
+            seen.insert(last)
+            if words.count == 2, !marked {
+                lines.append("\(proven) \(last)")
+                marked = true
+            } else {
+                lines.append(last)
+            }
+        }
+        // At most `previousKeys` keys that are not proven, and the proven line besides.
+        let plain = Set(lines.filter { !$0.hasPrefix(proven + " ") }.prefix(previousKeys))
+        return lines.filter { $0.hasPrefix(proven + " ") || plain.contains($0) }
+    }
+
+    /// The keys that the key file at `file` held before, in the order of their lines, the proven one among them.
+    static func previous(_ file: URL) -> [String] {
+        previousLines(file).map { String($0.split(separator: " ").last ?? "") }
+    }
+
+    /// The lines of `.previous` after `new` takes the place of `old`: the rule of `owner_mcp.py`'s `previous_after` and
+    /// the app's `OwnerMacKey.shifted`, with the same cases (a key of before changes place with `old`, and the proven
+    /// key keeps its line; a new key puts `old` into a new slot at the front; past `previousKeys` slots that are not
+    /// proven, the oldest of them goes, and the proven line is one more).
+    static func shifted(old: String?, new: String, earlier: [String]) -> [String] {
+        guard let old, old != new else { return earlier }
+        let keys = earlier.map { String($0.split(separator: " ").last ?? "") }
+        var lines: [String]
+        if let at = keys.firstIndex(of: new) {
+            if earlier[at].hasPrefix(proven + " ") {
+                lines = keys.contains(old) ? earlier : [old] + earlier
+            } else if keys.contains(old) {
+                lines = earlier
+                lines.remove(at: at)
+            } else {
+                lines = earlier
+                lines[at] = old
+            }
+        } else {
+            lines = keys.contains(old) ? earlier : [old] + earlier
+        }
+        while lines.filter({ !$0.hasPrefix(proven + " ") }).count > previousKeys,
+              let at = lines.lastIndex(where: { !$0.hasPrefix(proven + " ") }) {
+            lines.remove(at: at)
+        }
+        return lines
+    }
+
+    /// **The keys that a call goes again with when the hub refuses this Mac's key as another one than it holds**:
+    /// the key that waits beside it, then the keys of before, none of them the key (`owner_mcp.py`'s `call`), of the
+    /// file of `number`.
+    public static func others(base: String, number: String,
+                              home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) -> [String] {
+        guard let file = file(base: base, number: number, home: home) else { return [] }
+        let held = key(in: file)
+        let waits = key(in: file.deletingLastPathComponent()
+            .appendingPathComponent(file.lastPathComponent + ".pending"))
+        var all: [String] = []
+        for one in [waits].compactMap({ $0 }) + previous(file) where one != held && !all.contains(one) {
+            all.append(one)
+        }
+        return all
+    }
+
+    /// **The hub took `key`: it is this Mac's key for the hub at `base` whose number is `number`**, and the key that it
+    /// replaces stays in `.previous` by the rule (`shifted`), as the app keeps it (`OwnerMacKey.promote`), under the
+    /// lock of the writers (`owner-keys.write.lock`, as `owner_mcp.py` `keys_lock` and the app take it). A file that
+    /// cannot be written, or a lock that cannot be taken, changes nothing.
+    public static func promote(base: String, number: String, key: String,
+                               home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) {
+        guard let file = file(base: base, number: number, home: home) else { return }
+        let lock = file.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("owner-keys.write.lock").path
+        let handle = open(lock, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard handle >= 0 else { return }       // no write without the lock of the writers
+        defer { close(handle) }
+        guard fchmod(handle, 0o600) == 0, flock(handle, LOCK_EX) == 0 else { return }
+        let old = self.key(in: file)
+        if old != key {
+            if old != nil {
+                let place = file.deletingLastPathComponent()
+                    .appendingPathComponent(file.lastPathComponent + ".previous")
+                guard write(shifted(old: old, new: key, earlier: previousLines(file)).joined(separator: "\n"),
+                            to: place) else { return }
+            }
+            guard write(key, to: file) else { return }
+        }
+        let waits = file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + ".pending")
+        if self.key(in: waits) == key { unlink(waits.path) }
+    }
+
+    /// One file holds `text` and a line end, in one step: a new file beside it, mode 600 from its creation, with
+    /// `O_EXCL` and no link followed, then moved to its place (as `OwnerMacKey` writes a key file).
+    private static func write(_ text: String, to file: URL) -> Bool {
+        let part = file.deletingLastPathComponent()
+            .appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString)")
+        let handle = open(part.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard handle >= 0 else { return false }
+        defer { unlink(part.path) }
+        let bytes = Array((text + "\n").utf8)
+        let written = bytes.withUnsafeBytes { Darwin.write(handle, $0.baseAddress, $0.count) }
+        guard close(handle) == 0, written == bytes.count else { return false }
+        return rename(part.path, file.path) == 0
     }
 
     /// `url` with `address`, a number, as its host: where a call that carries the key goes. **The key goes to the
@@ -180,7 +351,8 @@ public enum TransportFailure: Error, Sendable {
 public struct Transfer: Sendable, Equatable {
     public let limit: Int
     public let file: Bool
-    /// The seconds of a request that is no file when they are not the transport's own (a table tool's `wait`), or nil.
+    /// The seconds of a request that is no file when they are not the transport's own (a table tool's `wait`, or what
+    /// is left of a call that goes again with another key), or nil.
     public var wait: TimeInterval?
     /// The path of the file that the body of a success goes into as it arrives (`copy(into:)`), or nil: then the body
     /// is the answer's. A body that is no success is words, and the answer's, as for every request.
@@ -233,9 +405,14 @@ public struct Transfer: Sendable, Equatable {
 public protocol HubTransport: Sendable {
     func send(_ request: URLRequest, transfer: Transfer) throws(TransportFailure)
         -> (status: Int, headers: [String: String], body: Data)
+    /// Whether this transport answers a cloud hub's TLS with its fleet's pin and this Mac's certificate
+    /// (`HubSessions.handleChallenge`): `OwnerHub` calls a cloud hub on no other (N1).
+    var pinsCloudHubs: Bool { get }
 }
 
 extension HubTransport {
+    public var pinsCloudHubs: Bool { false }
+
     public func send(_ request: URLRequest) throws(TransportFailure) -> (status: Int, headers: [String: String], body: Data) {
         try send(request, transfer: .call)
     }
@@ -245,10 +422,14 @@ extension HubTransport {
 /// the fleet's own private network. No redirect is followed, no cookie is kept and nothing is cached.
 public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable {
     public static let readMax = Transfer.call.limit
+    /// Each session of this transport has a `Loader`, which answers a cloud hub's challenges.
+    public var pinsCloudHubs: Bool { true }
     /// **The sessions of a wait of their own that the transport keeps**, a count: a table tool's `wait` is one of a few
-    /// fixed numbers, so this is room for all of them. One more drops the session that was used last the longest ago,
-    /// and its tasks end as they were (`finishTasksAndInvalidate`). Before 3 December 2026 the map had no bound, and
-    /// each new number of seconds kept one more session for the life of the process.
+    /// fixed numbers, so this is room for all of them. A call that goes again with another key of this Mac has what is
+    /// left of its wait, in whole seconds (`OwnerHub.call`), so each such key can drop one kept session. One
+    /// more drops the session that was used last the longest ago, and its tasks end as they were
+    /// (`finishTasksAndInvalidate`). Before 3 December 2026 the map had no bound, and each new number of seconds kept
+    /// one more session for the life of the process.
     static let waitedMax = 4
     private let session: URLSession
     /// The session of the file tools: the same rules, with the times of a file (`Transfer`).
@@ -274,6 +455,7 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = wait
         configuration.timeoutIntervalForResource = total
+        HubSessions.harden(configuration)
         return URLSession(configuration: configuration, delegate: Loader(), delegateQueue: nil)
     }
 
@@ -491,6 +673,13 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
             completionHandler(nil)
         }
 
+        /// A cloud hub's two TLS challenges, as every hub session answers them (`HubSessions`).
+        func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            let (disposition, credential) = HubSessions.handleChallenge(challenge)
+            completionHandler(disposition, credential)
+        }
+
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
             completionHandler(state(dataTask)?.headers(response) ?? .cancel)
@@ -508,9 +697,12 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
     /// **Only an error that means no connection was made is "did not answer".** Every other error, a time-out
     /// included, can come after the request went out, so it is "lost": the request can have arrived, as
     /// `owner_mcp.py` says for an `OSError` after the send. A lost answer must never read as one that was not sent.
+    /// A cloud hub's TLS that this program refused (a server that is not its pin's, no certificate of this device)
+    /// ended before any byte of the request went.
     public static let noConnection: Set<URLError.Code> = [.cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
                                                           .notConnectedToInternet, .badURL, .unsupportedURL,
-                                                          .secureConnectionFailed]
+                                                          .secureConnectionFailed, .serverCertificateUntrusted,
+                                                          .clientCertificateRequired]
 
     static func failure(_ error: Error) -> TransportFailure {
         if let code = (error as? URLError)?.code, noConnection.contains(code) {
@@ -534,9 +726,13 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
         switch state.outcome {
         case .unwritten(let words): throw .lost("the file on this Mac could not be written: \(words)")
         case .tooLarge: throw .tooLarge
-        case .failed(let error): throw Self.failure(error)
+        // A cloud hub's TLS that this program refused is that TLS failure, never a cancel (C4-S1).
+        case .failed(let error): throw Self.failure(HubSessions.surfaced(error, url: request.url))
         case .noAnswer: throw .lost("no HTTP answer")
         case .answer(let http, let body):
+            // An answer of a cloud hub starts the look at its fleet's certificate, as in the app (`hubData`): a Mac that
+            // runs only this program renews too, one process at a time (`CloudCertRenewer`).
+            CloudCertRenewer.shared.renewIfDue(for: request.url)
             var headers: [String: String] = [:]
             for (key, value) in http.allHeaderFields {
                 if let key = key as? String { headers[key.lowercased()] = "\(value)" }
@@ -615,16 +811,25 @@ public final class OwnerHub: @unchecked Sendable {
     /// This Mac's key for the hub at a base and the number that a call with it goes to, read at each call
     /// (`OwnerComputerKey.find`). A test gives its own.
     let ownerKey: (String) -> (key: String, address: String)?
+    /// The keys that a call goes again with when the hub refuses the key as another one than it holds, and what keeps
+    /// the one that the hub took (`OwnerComputerKey.others`, `OwnerComputerKey.promote`): each by the base and the
+    /// number that `ownerKey` gave the call, never by a second lookup.
+    let otherKeys: (String, String) -> [String]
+    let keepKey: (String, String, String) -> Void
 
     public init(base: String, transport: HubTransport, userAgent: String, clientLabel: @escaping () -> String,
                 lockFile: URL?,
-                ownerKey: @escaping (String) -> (key: String, address: String)? = { OwnerComputerKey.find(base: $0) }) {
+                ownerKey: @escaping (String) -> (key: String, address: String)? = { OwnerComputerKey.find(base: $0) },
+                otherKeys: @escaping (String, String) -> [String] = { _, _ in [] },
+                keepKey: @escaping (String, String, String) -> Void = { _, _, _ in }) {
         known = Known(base: base)
         self.transport = transport
         self.userAgent = userAgent
         self.clientLabel = clientLabel
         self.lockFile = lockFile
         self.ownerKey = ownerKey
+        self.otherKeys = otherKeys
+        self.keepKey = keepKey
     }
 
     /// Another hub: what was read of the old one is forgotten, in the same step.
@@ -682,13 +887,30 @@ public final class OwnerHub: @unchecked Sendable {
             request.setValue(clientLabel(), forHTTPHeaderField: "X-Fleet-Client")
             if let session = SessionLabel.current() { request.setValue(session, forHTTPHeaderField: "X-Fleet-Session") }
         }
+        func refused(_ failure: TransportFailure) -> OwnerRefusal {
+            switch failure {
+            case .unreachable(let reason):
+                return OwnerRefusal("The hub at \(base) did not answer (\(reason)). Check that it runs and that this Mac "
+                                    + "is on the fleet's private network.")
+            case .lost(let reason):
+                return OwnerRefusal("The call to the hub at \(base) was lost: \(reason). The request can have arrived: "
+                                    + "read the fleet before you send it again.")
+            case .tooLarge:
+                return OwnerRefusal(["GET", "HEAD"].contains(method) ? Self.larger : Self.largerSent)
+            }
+        }
+        // A cloud hub is called only on a transport that pins it (N1): on any other, neither the key nor a byte goes.
+        guard !CloudHubName.isCloudForm(url.host) || transport.pinsCloudHubs else {
+            throw refused(.unreachable(URLError(.serverCertificateUntrusted).localizedDescription))
+        }
         // This Mac's key for this hub, when it has one. A hub from before the key, and a hub whose owner's Mac
         // registered none, refuses a bearer on an owner route before it does anything (403, `key_not_expected`): the
         // same call then goes again with none, as `owner_mcp.py`'s `call` sends it.
         // A call that carries the key goes to the hub's number, which named the key's file (`numbered`).
-        var key: String?
+        var key: String?, number: String?
         if let found = ownerKey(base), let numbered = OwnerComputerKey.numbered(url, address: found.address) {
             key = found.key
+            number = found.address
             request.url = numbered
             request.setValue("Bearer " + found.key, forHTTPHeaderField: "Authorization")
         }
@@ -700,18 +922,39 @@ public final class OwnerHub: @unchecked Sendable {
                 request.setValue(nil, forHTTPHeaderField: "Authorization")
                 request.url = url                       // with no key, the call goes as its address is written
                 sent = try transport.send(request, transfer: transfer)
+            } else if let key, let number, sent.status == 403,
+                      JSONValue.parse(sent.body)?["auth"]?.string == "owner_key_mismatch" {
+                // The hub holds another key than this one: it can hold the key that waits, or a key of before, which a
+                // program other than the hub put out of its place at the hub's number and port. The hub refused the
+                // call before it did anything, so it goes again with each, until the hub takes one, which is then the
+                // key (`owner_mcp.py`'s `call`), all within one deadline: the call's own wait.
+                let ruled = path.hasPrefix("/ui/") && !path.hasPrefix("/ui/owner/")
+                let ended = Date().addingTimeInterval(transfer.wait ?? (transfer.file ? 900 : 60))
+                for other in otherKeys(base, number) where other != key {
+                    let left = ended.timeIntervalSinceNow
+                    guard left > 0 else { break }
+                    var once = transfer
+                    // In whole seconds: the transport keeps one session for each number of seconds, so two keys in
+                    // one second share one (the Door area's read of rounds 12 and 13). It keeps `waitedMax` of them.
+                    if !once.file { once.wait = left.rounded(.up) }
+                    request.setValue("Bearer " + other, forHTTPHeaderField: "Authorization")
+                    let again = try transport.send(request, transfer: once)
+                    let auth = again.status == 403 ? JSONValue.parse(again.body)?["auth"]?.string : nil
+                    if let auth, ["owner_key_mismatch", "owner_key_required", "key_not_expected"].contains(auth) {
+                        continue
+                    }
+                    sent = again
+                    if ruled, (200..<300).contains(again.status) { keepKey(base, number, other) }
+                    break
+                }
+            } else if let key, let number, (200..<300).contains(sent.status), path.hasPrefix("/ui/"),
+                      !path.hasPrefix("/ui/owner/"), otherKeys(base, number).first == key {
+                // The key that waited went with no key in its place (`OwnerComputerKey.find`), and the hub took it:
+                // it is the key now, as `owner_mcp.py` `call` keeps it.
+                keepKey(base, number, key)
             }
         } catch {
-            switch error {
-            case .unreachable(let reason):
-                throw OwnerRefusal("The hub at \(base) did not answer (\(reason)). Check that it runs and that this Mac "
-                                   + "is on the fleet's private network.")
-            case .lost(let reason):
-                throw OwnerRefusal("The call to the hub at \(base) was lost: \(reason). The request can have arrived: "
-                                   + "read the fleet before you send it again.")
-            case .tooLarge:
-                throw OwnerRefusal(["GET", "HEAD"].contains(method) ? Self.larger : Self.largerSent)
-            }
+            throw refused(error)
         }
         let kind = (sent.headers["content-type"] ?? "").split(separator: ";").first
             .map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""

@@ -77,12 +77,32 @@ public struct InstallTarget: Equatable, Sendable {
     /// own `ssh` met the key under the hub record's form, a MagicDNS name for example). Every `ssh` to this target then
     /// reads the key under this name, strictly (`hostKeyOptions`), and keeps no new one. nil: the host itself.
     public var hostKeyName: String?
+    /// **A file of host keys of this target's own, in place of every other** (bind-tools round 16), the owner's own
+    /// files read strictly (`strict`), or nil for the owner's own files. Never kept (`InstallTargets` keeps no such
+    /// field).
+    public var ownHostKeys: OwnHostKeys?
+
+    /// The file of host keys of a target of its own (`ownHostKeys`, `hostKeyOptions`).
+    public enum OwnHostKeys: Equatable, Sendable {
+        /// The throwaway file of one closer look at a host that the hub's record gave and that this Mac has not met
+        /// (the coordinator's fix of the Door area's D15-MUST): its first key goes there alone, and the file goes with
+        /// the look, so no later step ever trusts that key.
+        case look(String)
+        /// The file of this Mac's own pins (`OwnerMacKeyRegistration.pins`), read strictly under `hostKeyName`, the
+        /// "<origin>@<number>" line of the server (the Vault area's SHOULD of round 15).
+        case pinned(String)
+        /// The owner's own files, read strictly, with no key that `ssh` keeps or updates and no master connection: a
+        /// closer look at a host of the hub's record that this Mac has met, which writes no file of his (the Door
+        /// area's D17-MUST, fix 1, of bind-tools round 17).
+        case strict
+    }
 
     public init(host: String, user: String = "root", port: Int = 22, identityFile: String? = nil,
-                becomeRoot: Bool = false, portGivenFor: String? = nil, macServer: Bool = false, hostKeyName: String? = nil) {
+                becomeRoot: Bool = false, portGivenFor: String? = nil, macServer: Bool = false,
+                hostKeyName: String? = nil, ownHostKeys: OwnHostKeys? = nil) {
         self.host = host; self.user = user; self.port = port
         self.identityFile = identityFile; self.becomeRoot = becomeRoot; self.portGivenFor = portGivenFor
-        self.macServer = macServer; self.hostKeyName = hostKeyName
+        self.macServer = macServer; self.hostKeyName = hostKeyName; self.ownHostKeys = ownHostKeys
     }
 
     /// **The port is no word of the hub's**: port 22, which on Linux only root's own `sshd` can hold (a port below
@@ -135,7 +155,34 @@ public struct InstallTarget: Equatable, Sendable {
     ///
     /// A target with a `hostKeyName` other than its host reads the key under that name, strictly, at any port: the line
     /// of that name alone, as the line of port 22 above.
+    ///
+    /// **A target with a file of its own** (`ownHostKeys`) reads that file and no other, with no `KnownHostsCommand`,
+    /// no key that `ssh` updates and no master connection of the owner's configuration (`ControlMaster=no`,
+    /// `ControlPath=none`): on the command line, which `ssh` reads before `~/.ssh/config`, so that his configuration
+    /// changes none of them (the Door area's conditions of bind-tools round 16). A look's throwaway file keeps the
+    /// first key there (`accept-new`); a pinned file is read strictly, under `hostKeyName`, and keeps none. `strict`
+    /// reads the owner's own files as a target with none does, but always with `StrictHostKeyChecking=yes`, and with
+    /// no key that `ssh` updates and no master connection: no file of his changes.
     public func hostKeyOptions(strict: Bool) -> [String] {
+        if let own = ownHostKeys {
+            let file: String, rule: [String]
+            switch own {
+            case .look(let path): file = path; rule = ["-o", "StrictHostKeyChecking=accept-new"]
+            case .pinned(let path):
+                file = path
+                rule = ["-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=\(hostKeyName ?? host)"]
+            case .strict:
+                var plain = self
+                plain.ownHostKeys = nil
+                return plain.hostKeyOptions(strict: true)
+                    + ["-o", "UpdateHostKeys=no", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+            }
+            // a path with a space in quotes, which `ssh` reads as one file (the Vault area's NIT 8 of round 17)
+            let named = file.contains(where: \.isWhitespace) ? "\"\(file)\"" : file
+            return ["-o", "UserKnownHostsFile=\(named)", "-o", "GlobalKnownHostsFile=/dev/null",
+                    "-o", "KnownHostsCommand=none"] + rule
+                + ["-o", "UpdateHostKeys=no", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+        }
         if let name = hostKeyName, name != host { return ["-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=\(name)"] }
         switch portAuthority {
         case .hubs: return ["-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=\(host)"]

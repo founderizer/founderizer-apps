@@ -60,6 +60,39 @@ public enum OwnerStatement {
                    "recipient": .text(recipient), "at": .number(at)])
     }
 
+    /// **One-hour owner-signed cloud launch authorization** (Founderizer Cloud B2a, `vault.py` `STATEMENTS["launch"]`):
+    /// authorizes the central vault to pin each listed brand-new machine once on first boot while the owner's Mac lid is
+    /// closed, strictly before `at + ttl` (`ttl` at most 3600 s). `machines` are deduplicated and sorted by Unicode
+    /// scalar order to match Python's `sorted(set(names))`.
+    public static func launch(fleet: String, machines: [String], at: Int = now(), ttl: Int = 3600) -> String {
+        let sorted = Array(Set(machines)).sorted { $0.unicodeScalars.lexicographicallyPrecedes($1.unicodeScalars) }
+        return canonical(["v": .number(1), "kind": .text("launch"), "fleet": .text(fleet),
+                          "machines": .text(sorted.joined(separator: ",")),
+                          "at": .number(at), "expires": .number(at + ttl)])
+    }
+
+    /// Validated launch statement builder matching `vault.launch_fields`: returns `nil` if `machines` is empty, exceeds
+    /// 32 unique names, includes `"door"`, contains an invalid machine name, or `ttl` is outside `1...3600` (so an
+    /// owner signature is never spent on a statement the vault will refuse).
+    public static func validatedLaunch(fleet: String, machines: [String], at: Int = now(), ttl: Int = 3600) -> String? {
+        guard ttl > 0, ttl <= 3600, at >= 0 else { return nil }
+        let unique = Array(Set(machines))
+        guard !unique.isEmpty, unique.count <= 32 else { return nil }
+        for name in unique {
+            guard name != "door", isValidLaunchMachine(name) else { return nil }
+        }
+        return launch(fleet: fleet, machines: unique, at: at, ttl: ttl)
+    }
+
+    private static func isValidLaunchMachine(_ name: String) -> Bool {
+        let scalars = Array(name.unicodeScalars)
+        guard let first = scalars.first, scalars.count <= 63,
+              first.value >= 0x61 && first.value <= 0x7A else { return false }
+        return scalars.dropFirst().allSatisfy { s in
+            (s.value >= 0x61 && s.value <= 0x7A) || (s.value >= 0x30 && s.value <= 0x39) || s.value == 0x2D
+        }
+    }
+
     /// The central vault may no longer seal anything for `machine`.
     public static func unpin(fleet: String, machine: String, at: Int = now()) -> String {
         canonical(["v": .number(1), "kind": .text("unpin"), "fleet": .text(fleet), "machine": .text(machine), "at": .number(at)])

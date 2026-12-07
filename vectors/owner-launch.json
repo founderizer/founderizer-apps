@@ -1,0 +1,21 @@
+{
+  "about": "The owner's signed 1-hour cloud launch authorization (vault.py STATEMENTS 'launch', OwnerStatement.launch): unsorted/duplicate machine names normalized to sorted unique CSV, at + ttl <= 3600, canonical JSON and ECDSA P-256 signature (RFC 6979).",
+  "made_by": "app/vectors/makers/vault_core.py",
+  "public_key": "BPPKvE7UEoCSaPCciMG/FVQYpHgSdcb4f0cd78oDMD/xThTDJYTuBvz3BdaUuA8h/82Q9DhSeWYvvA/ig492DSc=",
+  "machines_given": [
+    "app-2",
+    "app-1",
+    "app-2"
+  ],
+  "ttl": 3600,
+  "fields": {
+    "v": 1,
+    "kind": "launch",
+    "fleet": "0123456789abcdef",
+    "machines": "app-1,app-2",
+    "at": 1790000000,
+    "expires": 1790003600
+  },
+  "statement": "{\"at\":1790000000,\"expires\":1790003600,\"fleet\":\"0123456789abcdef\",\"kind\":\"launch\",\"machines\":\"app-1,app-2\",\"v\":1}",
+  "signature": "MEYCIQDoeahJZi/zb7vKXEzt8fTD/9zAnRhhuCG90agS0d3EFwIhAJzdSS5umsn1uGp7gIVjoITHP38uLK1h+iIR5C8vMprj"
+}

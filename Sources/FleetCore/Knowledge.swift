@@ -143,7 +143,7 @@ public final class KnowledgeClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 90
-        session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+        session = HubSessions.session(configuration: configuration)
     }
 
     public func file(hub: URL, database: String, path: String) async throws -> KnowledgeFile {
@@ -266,13 +266,6 @@ public final class KnowledgeClient: Sendable {
         return data
     }
 
-}
-
-private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
 }
 
 /// The "Knowledge files" section of a profile lists the files that the agent uses.

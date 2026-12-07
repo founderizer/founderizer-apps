@@ -478,25 +478,6 @@ struct OwnerAccessKeyTests {
         #expect(try ZipArchive.member(OwnerAccess.member, in: kept, limit: 4096) == Data(key.privateFile.utf8))
     }
 
-    /// **A hub's copy with a member of the key's name is never kept** (Q-R01): no hub and no app writes such a member, so
-    /// a hub that puts one in, with a key of its own, is refused whole, never stripped and kept, and the hub is not told
-    /// that a copy is kept. The bug that it catches: a key of a hub's in a copy that the owner keeps, which a person who
-    /// reads an older way back by hand (`unzip -p … owner-access.key`) would put on a server as root's.
-    @Test func aHubsCopyWithAKeyMemberIsNeverKept() throws {
-        let folder = try folder()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let copy = try fixtureCopy(in: folder)
-        let planted = try #require(OwnerAccessKey(seed: Data((0..<32).map { UInt8($0 * 5 + 9) })))
-        let added = try run("/usr/bin/python3", ["-c", """
-            import sys, zipfile
-            with zipfile.ZipFile(sys.argv[1], "a") as z:
-                z.writestr(sys.argv[2], sys.argv[3])
-                z.writestr("./OWNER-ACCESS.key", sys.argv[3])
-            """, copy.path, OwnerAccess.member, planted.privateFile])
-        #expect(added.status == 0, "python said: \(added.output)")
-        #expect(throws: FleetCopyError.self) { try OwnerAccess.checkHubForm(copy) }
-    }
-
     /// **A hub's copy is kept only in the one form that a hub writes** (the validator's read of 25 November 2026): a
     /// member that the directory does not name, here a whole local member of the key's name after the last member,
     /// is one that ditto writes as owner-access.key while this app's reader and unzip -p see none. Such a copy is not

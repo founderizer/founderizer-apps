@@ -45334,6 +45334,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "aws",
        "--version"
       ],
@@ -45900,6 +45910,16 @@
    },
    "cloud": {
     "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
      {
       "argv": [
        "aws",
@@ -49548,7 +49568,43 @@
    "name": "aws: a value with a space",
    "older_hub": 0,
    "outcome": {
-    "refusal": "ssh_from must be the public IPv4 address that the computer of the join reaches the internet from, or a range of at most 256 addresses, as a.b.c.0/24: ask the admin for it, never guess it, and never 0.0.0.0/0. Nothing ran."
+    "refusal": "ssh_from must be the one public IPv4 address that the computer of the join reaches the internet from, as 203.0.113.9 or 203.0.113.9/32, and never a range: ask the admin for it, and never guess it. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {
+     "id_ed25519.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+    },
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {
+     "<tmp>/id_ed25519.pub": "19f3761b1816e47157bca8479d7b16fc5580667a013f7111e72b9fbba2db89e4"
+    },
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "123456789012",
+    "cloud": "aws",
+    "name": "agents-1",
+    "place": "eu-central-1",
+    "ssh_from": "203.0.113.0/24",
+    "step": "open_ssh"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "aws: a range for ssh_from",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "ssh_from must be the one public IPv4 address that the computer of the join reaches the internet from, as 203.0.113.9 or 203.0.113.9/32, and never a range: ask the admin for it, and never guess it. Nothing ran."
    },
    "requests": [],
    "setup": {
@@ -51604,6 +51660,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "az",
        "version",
        "--output",
@@ -52167,6 +52233,16 @@
    },
    "cloud": {
     "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
      {
       "argv": [
        "az",
@@ -55003,7 +55079,43 @@
    "name": "azure: a value with a space",
    "older_hub": 0,
    "outcome": {
-    "refusal": "ssh_from must be the public IPv4 address that the computer of the join reaches the internet from, or a range of at most 256 addresses, as a.b.c.0/24: ask the admin for it, never guess it, and never 0.0.0.0/0. Nothing ran."
+    "refusal": "ssh_from must be the one public IPv4 address that the computer of the join reaches the internet from, as 203.0.113.9 or 203.0.113.9/32, and never a range: ask the admin for it, and never guess it. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {
+     "id_ed25519.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+    },
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {
+     "<tmp>/id_ed25519.pub": "19f3761b1816e47157bca8479d7b16fc5580667a013f7111e72b9fbba2db89e4"
+    },
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "00000000-1111-2222-3333-444444444444",
+    "cloud": "azure",
+    "name": "agents-1",
+    "place": "westeurope",
+    "ssh_from": "203.0.113.0/24",
+    "step": "open_ssh"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "azure: a range for ssh_from",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "ssh_from must be the one public IPv4 address that the computer of the join reaches the internet from, as 203.0.113.9 or 203.0.113.9/32, and never a range: ask the admin for it, and never guess it. Nothing ran."
    },
    "requests": [],
    "setup": {
@@ -56203,6 +56315,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "gcloud",
        "version",
        "--format=json"
@@ -56663,6 +56785,16 @@
    },
    "cloud": {
     "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
      {
       "argv": [
        "gcloud",
@@ -59848,7 +59980,43 @@
    "name": "google: a value with a space",
    "older_hub": 0,
    "outcome": {
-    "refusal": "ssh_from must be the public IPv4 address that the computer of the join reaches the internet from, or a range of at most 256 addresses, as a.b.c.0/24: ask the admin for it, never guess it, and never 0.0.0.0/0. Nothing ran."
+    "refusal": "ssh_from must be the one public IPv4 address that the computer of the join reaches the internet from, as 203.0.113.9 or 203.0.113.9/32, and never a range: ask the admin for it, and never guess it. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {
+     "id_ed25519.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+    },
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {
+     "<tmp>/id_ed25519.pub": "19f3761b1816e47157bca8479d7b16fc5580667a013f7111e72b9fbba2db89e4"
+    },
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "example-project-1",
+    "cloud": "google",
+    "name": "agents-1",
+    "place": "europe-west1-b",
+    "ssh_from": "203.0.113.0/24",
+    "step": "open_ssh"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "google: a range for ssh_from",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "ssh_from must be the one public IPv4 address that the computer of the join reaches the internet from, as 203.0.113.9 or 203.0.113.9/32, and never a range: ask the admin for it, and never guess it. Nothing ran."
    },
    "requests": [],
    "setup": {
@@ -60025,6 +60193,242 @@
    },
    "cloud": {
     "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFub3RoZXJLZXk other@example.invalid\n"
+     }
+    ],
+    "missing": false,
+    "proved": true
+   },
+   "name": "aws: a key that is not a key of this computer",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "<tmp>/id_ed25519.pub is not the public key of a key of this computer: give the .pub file of one line (as ssh-ed25519 AAAA...) of a key that the SSH agent of SSH_AUTH_SOCK holds (ssh-add -L) or that ssh-keygen -y gives for a private key in ~/.ssh. Only a key of this computer goes into a new server, so that no other person gets SSH into it, and a private key never leaves its computer. Give the owner these steps for Terminal on this Mac, which work when this program's SSH_AUTH_SOCK is macOS's own agent, not 1Password's or Secretive's: when neither ~/.ssh/id_ed25519 nor its .pub is there, make it with `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519`; when only ~/.ssh/id_ed25519 is there, first run `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub.new && mv ~/.ssh/id_ed25519.pub.new ~/.ssh/id_ed25519.pub`. A key with no passphrase needs nothing more; one with a passphrase goes into macOS's own agent with `SSH_AUTH_SOCK=\"$(launchctl getenv SSH_AUTH_SOCK)\" ssh-add ~/.ssh/id_ed25519`. Then give ~/.ssh/id_ed25519.pub. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {
+     "id_ed25519.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg\n"
+    },
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {},
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "123456789012",
+    "cloud": "aws",
+    "name": "agents-1",
+    "place": "eu-central-1",
+    "ssh_public_key_file": "<tmp>/id_ed25519.pub",
+    "step": "server"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "aws: a key file that is not there",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "<tmp>/id_ed25519.pub is not the public key of a key of this computer: give the .pub file of one line (as ssh-ed25519 AAAA...) of a key that the SSH agent of SSH_AUTH_SOCK holds (ssh-add -L) or that ssh-keygen -y gives for a private key in ~/.ssh. Only a key of this computer goes into a new server, so that no other person gets SSH into it, and a private key never leaves its computer. Give the owner these steps for Terminal on this Mac, which work when this program's SSH_AUTH_SOCK is macOS's own agent, not 1Password's or Secretive's: when neither ~/.ssh/id_ed25519 nor its .pub is there, make it with `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519`; when only ~/.ssh/id_ed25519 is there, first run `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub.new && mv ~/.ssh/id_ed25519.pub.new ~/.ssh/id_ed25519.pub`. A key with no passphrase needs nothing more; one with a passphrase goes into macOS's own agent with `SSH_AUTH_SOCK=\"$(launchctl getenv SSH_AUTH_SOCK)\" ssh-add ~/.ssh/id_ed25519`. Then give ~/.ssh/id_ed25519.pub. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {},
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {},
+    "folders": [
+     "<tmp>/keys"
+    ]
+   },
+   "answers": [],
+   "arguments": {
+    "account": "123456789012",
+    "cloud": "aws",
+    "name": "agents-1",
+    "place": "eu-central-1",
+    "ssh_public_key_file": "<tmp>/keys",
+    "step": "server"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "aws: a key file that is a folder",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "<tmp>/keys is not the public key of a key of this computer: give the .pub file of one line (as ssh-ed25519 AAAA...) of a key that the SSH agent of SSH_AUTH_SOCK holds (ssh-add -L) or that ssh-keygen -y gives for a private key in ~/.ssh. Only a key of this computer goes into a new server, so that no other person gets SSH into it, and a private key never leaves its computer. Give the owner these steps for Terminal on this Mac, which work when this program's SSH_AUTH_SOCK is macOS's own agent, not 1Password's or Secretive's: when neither ~/.ssh/id_ed25519 nor its .pub is there, make it with `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519`; when only ~/.ssh/id_ed25519 is there, first run `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub.new && mv ~/.ssh/id_ed25519.pub.new ~/.ssh/id_ed25519.pub`. A key with no passphrase needs nothing more; one with a passphrase goes into macOS's own agent with `SSH_AUTH_SOCK=\"$(launchctl getenv SSH_AUTH_SOCK)\" ssh-add ~/.ssh/id_ed25519`. Then give ~/.ssh/id_ed25519.pub. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {},
+    "folders": [
+     "keys"
+    ],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {
+     "<tmp>/two.pub": "6233e4f94e36c2702c646fe442b2550cc7394cdc55742bc7a1d316fd91374941"
+    },
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "123456789012",
+    "cloud": "aws",
+    "name": "agents-1",
+    "place": "eu-central-1",
+    "ssh_public_key_file": "<tmp>/two.pub",
+    "step": "server"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "aws: a key file of two lines",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "<tmp>/two.pub is not the public key of a key of this computer: give the .pub file of one line (as ssh-ed25519 AAAA...) of a key that the SSH agent of SSH_AUTH_SOCK holds (ssh-add -L) or that ssh-keygen -y gives for a private key in ~/.ssh. Only a key of this computer goes into a new server, so that no other person gets SSH into it, and a private key never leaves its computer. Give the owner these steps for Terminal on this Mac, which work when this program's SSH_AUTH_SOCK is macOS's own agent, not 1Password's or Secretive's: when neither ~/.ssh/id_ed25519 nor its .pub is there, make it with `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519`; when only ~/.ssh/id_ed25519 is there, first run `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub.new && mv ~/.ssh/id_ed25519.pub.new ~/.ssh/id_ed25519.pub`. A key with no passphrase needs nothing more; one with a passphrase goes into macOS's own agent with `SSH_AUTH_SOCK=\"$(launchctl getenv SSH_AUTH_SOCK)\" ssh-add ~/.ssh/id_ed25519`. Then give ~/.ssh/id_ed25519.pub. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {
+     "two.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg\n"
+    },
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {
+     "<tmp>/id_ed25519.pub": "fcf4b3e614ed71c59bd641fd4221d4fc08006a1e15863f7cc926afd0cb9f9ee7"
+    },
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "123456789012",
+    "cloud": "aws",
+    "name": "agents-1",
+    "place": "eu-central-1",
+    "ssh_public_key_file": "<tmp>/id_ed25519.pub",
+    "step": "server"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "aws: a key file that this computer cannot read",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "<tmp>/id_ed25519.pub is not the public key of a key of this computer: give the .pub file of one line (as ssh-ed25519 AAAA...) of a key that the SSH agent of SSH_AUTH_SOCK holds (ssh-add -L) or that ssh-keygen -y gives for a private key in ~/.ssh. Only a key of this computer goes into a new server, so that no other person gets SSH into it, and a private key never leaves its computer. Give the owner these steps for Terminal on this Mac, which work when this program's SSH_AUTH_SOCK is macOS's own agent, not 1Password's or Secretive's: when neither ~/.ssh/id_ed25519 nor its .pub is there, make it with `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519`; when only ~/.ssh/id_ed25519 is there, first run `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub.new && mv ~/.ssh/id_ed25519.pub.new ~/.ssh/id_ed25519.pub`. A key with no passphrase needs nothing more; one with a passphrase goes into macOS's own agent with `SSH_AUTH_SOCK=\"$(launchctl getenv SSH_AUTH_SOCK)\" ssh-add ~/.ssh/id_ed25519`. Then give ~/.ssh/id_ed25519.pub. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {
+     "id_ed25519.pub": {
+      "mode": 0,
+      "text": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg\n"
+     }
+    },
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {
+     "<tmp>/id_ed25519": "fc77dfae7297200eb0dd4d122a1860b750fe05a610d299ca954c96255b7e722f"
+    },
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "123456789012",
+    "cloud": "aws",
+    "name": "agents-1",
+    "place": "eu-central-1",
+    "ssh_public_key_file": "<tmp>/id_ed25519",
+    "step": "server"
+   },
+   "cloud": {
+    "commands": [],
+    "missing": false,
+    "proved": true
+   },
+   "name": "aws: a private key",
+   "older_hub": 0,
+   "outcome": {
+    "refusal": "<tmp>/id_ed25519 is not the public key of a key of this computer: give the .pub file of one line (as ssh-ed25519 AAAA...) of a key that the SSH agent of SSH_AUTH_SOCK holds (ssh-add -L) or that ssh-keygen -y gives for a private key in ~/.ssh. Only a key of this computer goes into a new server, so that no other person gets SSH into it, and a private key never leaves its computer. Give the owner these steps for Terminal on this Mac, which work when this program's SSH_AUTH_SOCK is macOS's own agent, not 1Password's or Secretive's: when neither ~/.ssh/id_ed25519 nor its .pub is there, make it with `ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519`; when only ~/.ssh/id_ed25519 is there, first run `ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub.new && mv ~/.ssh/id_ed25519.pub.new ~/.ssh/id_ed25519.pub`. A key with no passphrase needs nothing more; one with a passphrase goes into macOS's own agent with `SSH_AUTH_SOCK=\"$(launchctl getenv SSH_AUTH_SOCK)\" ssh-add ~/.ssh/id_ed25519`. Then give ~/.ssh/id_ed25519.pub. Nothing ran."
+   },
+   "requests": [],
+   "setup": {
+    "files": {
+     "id_ed25519": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaA==\n"
+    },
+    "folders": [],
+    "links": {}
+   },
+   "tool": "cloud_step"
+  },
+  {
+   "after": {
+    "files": {
+     "<tmp>/id_ed25519.pub": "fcf4b3e614ed71c59bd641fd4221d4fc08006a1e15863f7cc926afd0cb9f9ee7"
+    },
+    "folders": []
+   },
+   "answers": [],
+   "arguments": {
+    "account": "123456789012",
+    "cloud": "aws",
+    "name": "agents-1",
+    "place": "eu-central-1",
+    "ssh_public_key_file": "<tmp>/id_ed25519.pub",
+    "step": "server"
+   },
+   "cloud": {
+    "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
      {
       "argv": [
        "aws",
@@ -61786,6 +62190,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "aws",
        "--version"
       ],
@@ -62782,6 +63196,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "aws",
        "--version"
       ],
@@ -63400,6 +63824,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "aws",
        "--version"
       ],
@@ -63535,6 +63969,16 @@
    },
    "cloud": {
     "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
      {
       "argv": [
        "aws",
@@ -64361,6 +64805,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "aws",
        "--version"
       ],
@@ -64806,6 +65260,16 @@
     "commands": [
      {
       "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
+     {
+      "argv": [
        "az",
        "version",
        "--output",
@@ -64947,6 +65411,16 @@
    },
    "cloud": {
     "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
      {
       "argv": [
        "az",
@@ -66256,6 +66730,16 @@
    },
    "cloud": {
     "commands": [
+     {
+      "argv": [
+       "ssh-add",
+       "-L"
+      ],
+      "error": "",
+      "exit": 0,
+      "files": {},
+      "out": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg admin@example.invalid\n"
+     },
      {
       "argv": [
        "gcloud",

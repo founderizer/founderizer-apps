@@ -266,6 +266,42 @@ public static class OwnerStatement
     public static string Pin(string fleet, string machine, string recipient, long at) =>
         Make("pin", fleet, at, ("machine", machine), ("recipient", recipient));
 
+    /// <summary>**One-hour owner-signed cloud launch authorization** (Founderizer Cloud B2a; <c>vault.py</c>
+    /// <c>STATEMENTS["launch"]</c>, the Mac's <c>OwnerStatement.launch</c>): authorizes the central vault to pin each
+    /// named brand-new machine once on first boot before <paramref name="at"/> + <paramref name="ttl"/> (at most 3600 s).</summary>
+    public static string Launch(string fleet, IEnumerable<string> machines, long at, long ttl = 3600)
+    {
+        var sorted = new SortedSet<string>(machines, StringComparer.Ordinal);
+        return Make("launch", fleet, at, ("machines", string.Join(",", sorted)), ("expires", at + ttl));
+    }
+
+    /// <summary>Validated launch statement builder matching <c>vault.launch_fields</c>: returns <c>null</c> if
+    /// <paramref name="machines"/> is empty, exceeds 32 unique names, includes <c>"door"</c>, contains an invalid
+    /// machine name, or <paramref name="ttl"/> is outside <c>1..3600</c>.</summary>
+    public static string? TryLaunch(string fleet, IEnumerable<string> machines, long at, long ttl = 3600)
+    {
+        if (ttl <= 0 || ttl > 3600 || at < 0) return null;
+        var sorted = new SortedSet<string>(machines, StringComparer.Ordinal);
+        if (sorted.Count == 0 || sorted.Count > 32) return null;
+        foreach (var name in sorted)
+        {
+            if (name == "door" || !IsValidLaunchMachine(name)) return null;
+        }
+        return Make("launch", fleet, at, ("machines", string.Join(",", sorted)), ("expires", at + ttl));
+    }
+
+    private static bool IsValidLaunchMachine(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > 63) return false;
+        if (name[0] < 'a' || name[0] > 'z') return false;
+        for (var i = 1; i < name.Length; i++)
+        {
+            var c = name[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return false;
+        }
+        return true;
+    }
+
     public static string Unpin(string fleet, string machine, long at) => Make("unpin", fleet, at, ("machine", machine));
 
     public static string Recovery(string fleet, string recipient, long at) =>

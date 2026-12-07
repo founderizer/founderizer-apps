@@ -135,9 +135,24 @@ extension FleetStore {
     /// what went wrong otherwise. A tunnel that a take-over opened closes when its request is answered
     /// (`closeAnsweredTakeOvers`) or its card closes (`takeOverCard`); one that he opened before, from the machine's
     /// page, stays as he opened it.
-    func openTakeOverScreen(_ item: TakeOverItem) async -> Result<(port: Int, password: String?), TakeOverRefusal> {
+    ///
+    /// The way reaches only the machine that this Mac's own Tailscale names at its address (`ScreenSharingSession
+    /// .openTunnel`): a Linux agent's server, by the hub's list of servers; a Mac agent's machine, by its reading (the
+    /// Door area's D17-MUST, fix 3, and D18-MUST of bind-tools rounds 17 and 18). `screen`: a test gives its own.
+    func openTakeOverScreen(_ item: TakeOverItem, screen: ScreenSharingSession = .shared) async
+        -> Result<(port: Int, password: String?), TakeOverRefusal> {
         let way = item.way
-        let screen = ScreenSharingSession.shared
+        let machine: String?
+        if let agent = way.agent {
+            machine = takeOverServers?.first(where: { $0.agents.contains(agent) })?.name
+        } else {
+            machine = runMachines?.first(where: {
+                $0.agent == item.agent && $0.screenSharingConnection == way
+            })?.machine
+        }
+        guard let machine else {
+            return .failure(TakeOverRefusal(text: String(l10n: "The agent's screen cannot be reached.")))
+        }
         let ours = !screen.opened.contains(way) || takeOvers.values.contains(way)
         // A Linux agent's screen (S6): the hub has its server share it with a new one-time password at each press, for
         // this agent and this port only.
@@ -155,7 +170,7 @@ extension FleetStore {
                 return opened.password
             }
         }
-        guard let tunnel = await screen.openTunnel(way, secret: secret) else {
+        guard let tunnel = await screen.openTunnel(way, machine: machine, secret: secret) else {
             return .failure(TakeOverRefusal(text: screen.errors[way] ?? String(l10n: "The agent's screen cannot be reached.")))
         }
         if ours, screen.opened.contains(way) { takeOvers[item.id] = way }

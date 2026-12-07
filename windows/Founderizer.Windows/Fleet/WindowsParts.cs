@@ -13,8 +13,8 @@ namespace Founderizer.Windows.Fleet;
 
 /// <summary>Where this PC keeps what the app holds, in the user's own LocalAppData: the store's folder, the device key's
 /// file beside it (outside the folder, which holds no key), the secret box's folder (<c>keys</c>), the first run's own
-/// folder (<c>setup</c>: its records, the servers' host keys and the owner's kept answers, none of them a secret), and
-/// the folder of a download that waits for its check (<c>downloads</c>).</summary>
+/// folder (<c>setup</c>: its records, the servers' host keys and the owner's kept answers, none of them a secret), the
+/// member's companies (<c>members</c>), and the folder of a download that waits for its check (<c>downloads</c>).</summary>
 internal static class AppFolders
 {
     public static string Root => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Founderizer");
@@ -23,6 +23,9 @@ internal static class AppFolders
     /// <summary>The secret box (<see cref="FileSecretBox"/>): one protected file for each secret, never a plain one.</summary>
     public static string Keys => Path.Combine(Root, "keys");
     public static string Setup => Path.Combine(Root, "setup");
+    /// <summary>The member's companies (<see cref="Founderizer.Core.Members.SharedLinksStore"/>): each link's record, its
+    /// conversations and its logos, none of them a secret; their keys are in the secret box.</summary>
+    public static string Members => Path.Combine(Root, "members");
     public static string Downloads => Path.Combine(Root, "downloads");
 
     /// <summary>This installation's own id, made once: the client of each write is founderizer-windows/1/&lt;id&gt;.</summary>

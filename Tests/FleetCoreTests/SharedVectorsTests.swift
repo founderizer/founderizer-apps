@@ -102,6 +102,32 @@ struct SharedVectorsTests {
         #expect(providers.count == Set(providers).count)
     }
 
+    /// **One-hour owner-signed cloud launch authorization** (`owner-launch.json`, made with `vault.canonical` and
+    /// checked with `vault.owner_signed`): unsorted/duplicate machines normalize identically to Python and verify.
+    @Test func theOwnerLaunchStatementIsTheVaultsTextAndItsSignatureVerifies() throws {
+        let v = try vector("owner-launch.json")
+        let fields = try #require(v["fields"] as? [String: Any])
+        let given = try #require(v["machines_given"] as? [String])
+        let statement = try #require(v["statement"] as? String)
+        let at = try #require(fields["at"] as? NSNumber).intValue
+        let ttl = try #require(v["ttl"] as? NSNumber).intValue
+        #expect(OwnerStatement.launch(fleet: try #require(fields["fleet"] as? String),
+                                      machines: given, at: at, ttl: ttl) == statement)
+        #expect(OwnerStatement.validatedLaunch(fleet: try #require(fields["fleet"] as? String),
+                                               machines: given, at: at, ttl: ttl) == statement)
+        #expect(OwnerStatement.validatedLaunch(fleet: "0123456789abcdef", machines: [], at: at, ttl: ttl) == nil)
+        #expect(OwnerStatement.validatedLaunch(fleet: "0123456789abcdef", machines: ["door"], at: at, ttl: ttl) == nil)
+        #expect(OwnerStatement.validatedLaunch(fleet: "0123456789abcdef", machines: ["Bad_Name"], at: at, ttl: ttl) == nil)
+        #expect(OwnerStatement.validatedLaunch(fleet: "0123456789abcdef", machines: ["app-1"], at: at, ttl: 3601) == nil)
+        #expect(OwnerStatement.validatedLaunch(fleet: "0123456789abcdef", machines: ["app-1"], at: at, ttl: 0) == nil)
+        let publicKey = try #require(v["public_key"] as? String)
+        let point = try #require(Data(base64Encoded: publicKey))
+        let key = try P256.Signing.PublicKey(x963Representation: point)
+        let signature = try #require(v["signature"] as? String)
+        let der = try #require(Data(base64Encoded: signature))
+        #expect(key.isValidSignature(try P256.Signing.ECDSASignature(derRepresentation: der), for: Data(statement.utf8)))
+    }
+
     @Test func theDeviceBindingIsTheHMACOfTheKeyUnderTheQRsValue() throws {
         let v = try vector("device-binding.json")
         let bind = try #require(v["bind"] as? String)

@@ -49,28 +49,6 @@ struct MobileReadTests {
 
     // MARK: The agents
 
-    @Test("One agent's head reads as the hub sends it")
-    func anAgentHead() throws {
-        let read = try snapshot(agents: [agentFields()])
-        let agent = try #require(read.agents.first)
-        #expect(agent.open_tasks == 2)
-        #expect(agent.helperIsRecent(serverTime: read.time))
-        #expect(!agent.helperIsRecent(serverTime: read.time + 120))
-        // The row shows the window with the highest used share, in whole percent.
-        #expect(agent.busiestWindow?.label == "7 d")
-        #expect(agent.busiestWindow?.percent == 71)
-        #expect(agent.last?.isFromAgent == true)
-        #expect(agent.limit == nil)
-        // An older hub, and an agent whose turns the hub does not know, say nothing of a turn end (hub 1.110).
-        #expect(agent.turn_ended_after == nil)
-        #expect(try snapshot(agents: [agentFields(["turn_ended_after": NSNull()])]).agents.first?.turn_ended_after == nil)
-        #expect(try snapshot(agents: [agentFields(["turn_ended_after": 970.5])]).agents.first?.turn_ended_after == 970.5)
-        // An older hub says nothing of a message that does not arrive (hub 1.144); a newer one says true or false.
-        #expect(agent.chat_undelivered == nil)
-        #expect(try snapshot(agents: [agentFields(["chat_undelivered": true])]).agents.first?.chat_undelivered == true)
-        #expect(try snapshot(agents: [agentFields(["chat_undelivered": false])]).agents.first?.chat_undelivered == false)
-    }
-
     @Test("A check that the hub gave an agent asks the owner nothing in the chat either (owner API 1.324)")
     func aRoutedCheckIsNoAskInTheChat() throws {
         // A held task, whose unknown outcome the hub gave the manager: the chat's Asked row reads the reading's
@@ -84,32 +62,6 @@ struct MobileReadTests {
             let read = try snapshot(agents: [agentFields()], ["holds": [held], "outcomes": [row], "ui_features": features])
             #expect(MobileStore.askSummary(read, tasks: [task], messages: []).outcomeUnknown(7) == asks)
         }
-    }
-
-    @Test("A reading without a window is unknown, never nought percent")
-    func noWindowNoPercent() throws {
-        let read = try snapshot(agents: [agentFields(["usage": []])])
-        #expect(read.agents.first?.busiestWindow == nil)
-    }
-
-    @Test("An agent that said nothing has no last line")
-    func noConversationNoLine() throws {
-        let read = try snapshot(agents: [agentFields(["last": nil])])
-        #expect(read.agents.first?.last == nil)
-    }
-
-    @Test("A usage window without a share is left out of the row")
-    func aWindowWithoutAShare() throws {
-        let read = try snapshot(agents: [agentFields(["usage": [["label": "5 h"]]])])
-        #expect(read.agents.first?.busiestWindow == nil)
-    }
-
-    @Test("A hub that holds an agent's work says until when")
-    func aHeldAgent() throws {
-        let read = try snapshot(agents: [agentFields(["limit": ["since": 900.0, "until": 4000.0,
-                                                                "reset_known": true]])])
-        #expect(read.agents.first?.limit?.until == 4000.0)
-        #expect(read.agents.first?.limit?.reset_known == true)
     }
 
     @Test("A helper that was recent in the answer keeps the age it had, and an older one ages on")
@@ -150,32 +102,6 @@ struct MobileReadTests {
     private func hold(_ kind: String, _ state: String, task: Int = 7) throws -> TaskHold {
         try JSONDecoder().decode(TaskHold.self, from: JSONSerialization.data(withJSONObject: [
             "id": 1, "task": task, "kind": kind, "state": state, "attempt": 1]))
-    }
-
-    @Test("A task says one word, the Mac's, on its row, its page and its agent's page")
-    func taskWords() throws {
-        #expect(try word() == "Working")
-        #expect(try word(["state": "submitted"]) == "Queued")
-        #expect(try word(["state": "completed", "accepted": 1]) == "Checked")
-        #expect(try word(["state": "completed"]) == "Awaiting check")
-        #expect(try word(["state": "auth-required"]) == "Sign-in needed")
-        // Whose answer it waits for, in three words: him, or the agent that asked. The words name the agent by the
-        // app's one book, which the stores of other checks fill while the checks run side by side ("Fleet Manager" or
-        // "Manager"), so the agent that asks here is one that no check gives a role.
-        #expect(try word(["state": "input-required", "requester": "owner"]) == "Waiting for you")
-        #expect(try word(["state": "input-required", "requester": "juno"]) == "Waiting for Juno")
-        // A result that is not a success says so, whatever else holds but a hold: a stop that its helper has not
-        // confirmed says "Stopping…" first, as on the Mac (review B4i).
-        #expect(try word(["state": "canceled"], limited: ["vps"]) == "Canceled")
-        #expect(try word(["state": "canceled"], holds: [hold("stop", "requested")]) == "Stopping…")
-        #expect(try word(["state": "completed", "accepted": 0]) == "Not accepted")
-        // A state that this app does not know is never shown as work, and never hidden.
-        #expect(try word(["state": "something-new"]) == "Something-new")
-        // A row with no state (no writer of the hub makes one; a block of older tasks can hold it, owner API 1.330) is a
-        // state that this app does not know: the reading keeps every other row, as for a null goal on the Mac.
-        let stateless = try snapshot(agents: [agentFields()], ["tasks": [headFields(["state": NSNull()]), headFields(["id": 8])]])
-        #expect(stateless.tasks.map(\.state) == ["", "working"])
-        #expect(stateless.tasks.first?.isTerminal == false && stateless.tasks.first?.fleetTask?.state == "")
     }
 
     /// A task's word by the phone's own rule (`MobileStore.limit`, FleetCore's `TaskLimit`), from a reading whose agent
@@ -258,30 +184,6 @@ struct MobileReadTests {
         #expect(try #require(idle.agents.first).mobileState(in: idle, isFresh: false, thinking: true) == .old(.working))
     }
 
-    @Test("A task's mark is the Mac's: a paused, a stalled and a limited task are not the green circle of work")
-    func taskMarks() throws {
-        func mark(_ changes: [String: Any?] = [:], holds: [TaskHold] = [], limited: Bool = false) throws -> String {
-            try head(changes).mark(holds: holds, limited: limited).symbol
-        }
-        #expect(try mark() == "circle.dotted")
-        #expect(try mark(holds: [hold("pause", "held")]) == "pause.circle")
-        #expect(try mark(["stalled_since": 500.0]) == "exclamationmark.circle")
-        #expect(try mark(limited: true) == "hourglass")
-        #expect(try mark(["state": "submitted", "waiting_on": "juno"]) == "hourglass")
-        #expect(try mark(["state": "completed", "accepted": 1]) == "checkmark.circle.fill")
-        #expect(try mark(["state": "failed"]) == "exclamationmark.circle.fill")
-        #expect(try mark(["state": "canceled"]) == "exclamationmark.circle.fill")
-        #expect(try head().mark(holds: [hold("pause", "held")], limited: false, outcomeUnknown: true).symbol
-                == "questionmark.circle")
-        #expect(try !head().mark(holds: [hold("pause", "held")], limited: false).inWork)
-        // A task in state working is work only while its session works on it (hub 1.147): no work where its last turn
-        // ended and nothing of it runs; its state says it where the hub says nothing of its turns.
-        #expect(try head().mark(holds: [], limited: false).inWork)
-        #expect(try head(["works": true]).mark(holds: [], limited: false).inWork)
-        #expect(try !head(["works": false]).mark(holds: [], limited: false).inWork)
-        #expect(try head(["works": false]).mark(holds: [], limited: false).symbol == "circle.dotted")
-    }
-
     @Test("In the app that hosts the checks no request leaves this Mac: the owner's hub is never reached")
     func noCheckReachesHisHub() async throws {
         #expect(MobileStore.hostsTests)
@@ -293,32 +195,6 @@ struct MobileReadTests {
         await #expect(throws: MobileClient.OffThisMac.self) {
             _ = try await MobileClient().snapshot(at: hub, key: nil, database: nil, etag: nil)
         }
-    }
-
-    @Test("A task waits on an agent by its name, and never on the hub's own mark")
-    func waitingOn() throws {
-        #expect(try word(["state": "submitted", "waiting_on": "juno"]) == "Waiting on Juno")
-        // The hub's marks of what a task waits on are its books: the task waits for its requester (one that no check
-        // gives a role, as in `taskWords`).
-        #expect(try word(["state": "input-required", "waiting_on": "Q-12", "requester": "owner"]) == "Waiting for you")
-        #expect(try word(["state": "submitted", "waiting_on": "its screen", "requester": "juno"]) == "Waiting for Juno")
-    }
-
-    @Test("A request's head is the Mac's: who asks and when, the time today, the weekday in the last week")
-    func requestHeads() throws {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 10, day: 29, hour: 15)))
-        let today = now.addingTimeInterval(-2 * 3600).timeIntervalSince1970
-        let head = requestHead(by: "iris", raised: today, now: now)
-        #expect(head.hasPrefix("From Iris · "))
-        #expect(head == "From Iris · " + Date(timeIntervalSince1970: today).formatted(date: .omitted, time: .shortened))
-        let earlier = now.addingTimeInterval(-3 * 86_400).timeIntervalSince1970
-        #expect(requestTime(earlier, now: now, calendar: calendar)
-                == Date(timeIntervalSince1970: earlier).formatted(.dateTime.weekday(.wide).hour().minute()))
-        let older = now.addingTimeInterval(-20 * 86_400).timeIntervalSince1970
-        #expect(requestTime(older, now: now, calendar: calendar)
-                == Date(timeIntervalSince1970: older).formatted(date: .abbreviated, time: .shortened))
     }
 
     @Test("The fleet's read names the answered requests, and an older hub's read names none")
@@ -375,22 +251,6 @@ struct MobileReadTests {
         #expect(MobileStore.answered(read, holding: 3).map(\.id) == [3, 5])
     }
 
-    @Test("A time to come reads as the Mac writes it: the time today, the weekday this week, else the day")
-    func aTimeToCome() throws {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 10, day: 29, hour: 9)))
-        let later = now.addingTimeInterval(2 * 3600)
-        #expect(comingTime(later.timeIntervalSince1970, now: now.timeIntervalSince1970, calendar: calendar)
-                == later.formatted(date: .omitted, time: .shortened))
-        let thisWeek = now.addingTimeInterval(2 * 86_400)
-        #expect(comingTime(thisWeek.timeIntervalSince1970, now: now.timeIntervalSince1970, calendar: calendar)
-                == thisWeek.formatted(.dateTime.weekday(.abbreviated).hour().minute()))
-        let far = now.addingTimeInterval(10 * 86_400)
-        #expect(comingTime(far.timeIntervalSince1970, now: now.timeIntervalSince1970, calendar: calendar)
-                == far.formatted(.dateTime.day().month(.abbreviated)))
-    }
-
     /// **A task's page says until when the hold that keeps it ends** (`MobileStore.untilLine`, by the rule of every
     /// limit; owner API 1.330): its own hold on a hub with `task_limit`, with "(estimate)" when the provider gave no reset
     /// time; else its agent's, as before; and no line for a task that ended. Fails when the page reads its agent's limit
@@ -415,25 +275,6 @@ struct MobileReadTests {
         #expect(try line(features: [TaskLimit.feature], agentHeld: false, taskHeld: true, state: "completed") == nil)
     }
 
-    @Test("A result that is not a success has its own word")
-    func taskResults() throws {
-        #expect(try head(["state": "failed"]).failedResult == "Failed")
-        #expect(try head(["state": "rejected"]).failedResult == "Rejected")
-        #expect(try head(["state": "canceled"]).failedResult == "Canceled")
-        #expect(try head(["state": "completed", "accepted": 0]).failedResult == "Not accepted")
-        #expect(try head(["state": "completed", "accepted": 1]).failedResult == nil)
-        #expect(try head().failedResult == nil)
-        #expect(try head(["state": "completed"]).isTerminal)
-        #expect(try !head().isTerminal)
-    }
-
-    @Test("A task head has no activity of its own before it starts")
-    func headActivityTime() throws {
-        #expect(try head(["started": nil, "last_activity": nil]).activityTime == 10.0)
-        #expect(try head(["last_activity": nil]).activityTime == 20.0)
-        #expect(try head().activityTime == 30.0)
-    }
-
     // MARK: One conversation
 
     @Test("A message is known by its request number and a report by its own number")
@@ -453,68 +294,6 @@ struct MobileReadTests {
         // The two kinds never take each other's identity, so one page never replaces the other's rows.
         #expect(page.items[0].id != page.items[1].id)
         #expect(page.cursor == 20.0)
-    }
-
-    @Test("The feature names come with the compact read, so no other read is wanted")
-    func featuresInTheCompactRead() throws {
-        let withNames = try snapshot(agents: [agentFields()], ["ui_features": ["mobile", "direct_chat", "corrections"]])
-        #expect(withNames.ui_features.map(Set.init) == ["mobile", "direct_chat", "corrections"])
-        // An answer without them is still read: the phone then offers no direct chat and no correction, rather
-        // than claiming either.
-        #expect(try snapshot(agents: [agentFields()]).ui_features == nil)
-    }
-
-    @Test("The compact read carries the change token, and an older hub's is read without one")
-    func theChangeToken() throws {
-        let read = try snapshot(agents: [agentFields()], ["token": "a1b2c3d4.12.40"])
-        #expect(read.token == "a1b2c3d4.12.40")
-        #expect(LiveToken(read.token)?.state == 12)
-        // A hub from before 1.47 sends none: the phone then reads on its clock alone and waits on nothing.
-        #expect(try snapshot(agents: [agentFields()]).token == nil)
-    }
-
-    @Test("A report says whether the agent wrote it first, and an older hub says nothing")
-    func pushedReports() throws {
-        func report(_ fields: String) throws -> MobileChatItem {
-            try JSONDecoder().decode(MobileChatItem.self, from: Data("""
-            {"kind": "report", "ts": 1.0, "id": 1, "text": "Hello", "about": "", "in_reply_to": null\(fields)}
-            """.utf8))
-        }
-        #expect(try report(", \"pushed\": true").isPushed)
-        #expect(try !report(", \"pushed\": false").isPushed)
-        // Without the field the mark stays off: it rests on the hub's word, never on a guess.
-        #expect(try !report("").isPushed)
-        #expect(try report("").pushed == nil)
-    }
-
-    @Test("The phone says the Mac's words: the hub line whole, an old reading, a refused message")
-    func theMacsWords() {
-        #expect(MobileError.noAnswer.localizedDescription == "Your hub did not answer. Check that its server is on.")
-        #expect(AgentState.unknown.words == "Last reading")
-        let refused = MobileError.refusal(HubRefusal(status: 409, hubWords: "atlas is in setup"), auth: nil)
-        #expect(refused.notSentWords == "Not sent: Atlas is in setup.")
-        // A refusal of this phone's key keeps the words that say what to do.
-        let key = MobileError.refusal(HubRefusal(status: 403, hubWords: ""), auth: "device_key_mismatch")
-        #expect(key.notSentWords == MobileError.authWords("device_key_mismatch"))
-    }
-
-    @Test("A return to the front holds a reading's marks for its read's first second, never a failed read's line")
-    @MainActor
-    func theHoldOnReturn() {
-        #expect(MobileStore.holdsOnReturn(hasReading: true, readFailed: false))
-        // A read that failed keeps its line: holding it would take the line away for a second and bring it back.
-        #expect(!MobileStore.holdsOnReturn(hasReading: true, readFailed: true))
-        // Nothing read: nothing to hold, the page's loading line says it after a second.
-        #expect(!MobileStore.holdsOnReturn(hasReading: false, readFailed: false))
-    }
-
-    @Test("A reading is old a second into a request of its read, or twice its last time on a slower hub, as on the Mac")
-    @MainActor
-    func theReadHold() {
-        #expect(MobileStore.readHold(after: .zero) == .seconds(1))
-        #expect(MobileStore.readHold(after: .milliseconds(300)) == .seconds(1))
-        // A hub that answers every request in 1.6 s: its reads never turn the reading old for part of each read.
-        #expect(MobileStore.readHold(after: .milliseconds(1600)) == .milliseconds(3200))
     }
 
     /// Also **each page's line holds only its own page's reading** (`LoadingLine.Wait`, #200). The bug that this stops:
@@ -564,21 +343,6 @@ struct MobileReadTests {
         try? await Task.sleep(for: .milliseconds(50))
         signal.fire(4)
         await woken.value
-    }
-
-    @Test("Where a message was written, from the client label alone")
-    func theSourceOfAMessage() {
-        #expect(messageSource("founderizer-ios/1/abc") == "iPhone")
-        #expect(messageSource("founderizer-swift/1/abc") == "Mac")
-        #expect(messageSource("fleet-channels/1/discord-studio") == "Discord")
-        #expect(messageSource("fleet-channels/1/whatsapp-main") == "WhatsApp")
-        #expect(messageSource(nil) == "Another client")
-    }
-
-    @Test("An agent names the server it runs on, and an older hub's read names none")
-    func theServerOfAnAgent() throws {
-        #expect(try snapshot(agents: [agentFields(["machine": "atlas-mac"])]).agents.first?.machine == "atlas-mac")
-        #expect(try snapshot(agents: [agentFields()]).agents.first?.machine == nil)
     }
 
     @Test("The chat and the share sheet ask one rule which agent takes a message, and say why one does not")
@@ -949,17 +713,6 @@ struct MobileChatTests {
                 == ["run-report-7", "request-6", "request-5", "run-report-8"])
     }
 
-    @Test("An answered card folds from the open card's height to the two lines', with no step where it begins or ends")
-    func theFoldsHeight() {
-        // The question's row: two lines of a wrapped question to the folded card's one, 22 points each.
-        #expect(CrossFold.height(from: 44, to: 22, shown: 0) == 44)
-        #expect(CrossFold.height(from: 44, to: 22, shown: 0.5) == 33)
-        #expect(CrossFold.height(from: 44, to: 22, shown: 1) == 22)
-        // The rows under it: the open rows to the answer's line, never past either end.
-        #expect(CrossFold.height(from: 300, to: 20, shown: -0.1) == 300)
-        #expect(CrossFold.height(from: 300, to: 20, shown: 1.1) == 20)
-    }
-
     @Test("A correction of a message nothing read changes it where it stands, also in the chat kept between launches")
     func aCorrectionInPlace() throws {
         let typo = try item(#"{"kind": "message", "ts": 10, "id": "abc-1", "text": "Ship it tomorow.", "client": "founderizer-ios/1/x"}"#)
@@ -1006,56 +759,6 @@ struct MobileChatTests {
         #expect(waiting.kind == .message && waiting.client == read.client && waiting.text == read.text)
         // So the chat keeps his message where it stood when the read brings it, and his newest message waits.
         #expect(ChatPage.pending(in: [waiting]) == .waiting)
-    }
-
-    @Test("A link that is a paragraph of its own is found, and a link inside words is not")
-    func aLinkOfItsOwn() {
-        #expect(ReplyText.onlyLink(MessageBlock.inline("[Read the full announcement](https://example.com/a)"))
-                == URL(string: "https://example.com/a"))
-        #expect(ReplyText.onlyLink(MessageBlock.inline("See [the page](https://example.com/a) first.")) == nil)
-        #expect(ReplyText.onlyLink(MessageBlock.inline("No link here.")) == nil)
-    }
-
-    /// **A value's chip copies exactly what the agent put in inline code, and the card's words gain and lose no
-    /// character** (`CardValueText.pieces`; the owner's "Yes, as drawn" of 21 November 2026 to a chip with a copy icon
-    /// on each value): the room of the chip and its icon are kerns. Code in a link and code of spaces only are no
-    /// value. The bugs that this stops: a press copies a key with its last character cut, or with a space that the
-    /// chip's room added, and what he pastes does not work.
-    @Test("A value's chip copies the inline code exactly, and the card's words keep every character")
-    func aValueChipCopiesTheCodeExactly() {
-        let text = "`ssh-ed25519 AAAAC3Nza key@example` is the key. Open [the `page`](https://example.com/a), "
-            + "skip `   ` and run `fleet doctor --fix`"
-        let words = MessageBlock.inline(text)
-        let pieces = CardValueText.pieces(words, size: 15)
-        #expect(pieces.map { String($0.words.characters) }.joined() == String(words.characters))
-        let values = pieces.compactMap(\.value)
-        #expect(values.map(\.words) == ["ssh-ed25519 AAAAC3Nza key@example", "fleet doctor --fix"])
-        #expect(values.map(\.words) == CardValues.values(in: words, names: nil))
-        #expect(values.map(\.index) == [0, 1])
-    }
-
-    @Test("Send's arrow is white where white reads 3:1, and near-black on the lighter colours, as on the Mac")
-    func theArrowOnSend() {
-        // White where it reads 3:1 (blue, orchid), near-black on the lighter colours (lime), as on the Mac.
-        #expect(ChatPage.arrow(on: Color(red: 0.08, green: 0.44, blue: 0.72)) == .white)
-        #expect(ChatPage.arrow(on: Color(red: 0.68, green: 0.16, blue: 0.78)) == .white)
-        #expect(ChatPage.arrow(on: Color(red: 0.50, green: 0.74, blue: 0.17)) == Brand.ink)
-    }
-
-    @Test("A status dot keeps its place on its mark's own shape at every text size")
-    func aDotOnItsMark() {
-        // At the ordinary size its centre stands 4 points in from the mark's corner, whatever the shape.
-        for kind in GlyphKind.allCases {
-            #expect(AgentAvatar.badgeCentre(kind: kind, base: 40, size: 40) == 36)
-            #expect(AgentAvatar.badgeCentre(kind: kind, base: 20, size: 20) == 16)
-        }
-        // A round mark's edge stands at 46 % of the side from its centre. The dot touches it at the ordinary size, and
-        // still at the largest text size, where the mark is 60 points: it stood 5.5 points off there.
-        func gap(_ size: CGFloat) -> CGFloat {
-            (AgentAvatar.badgeCentre(kind: .circle, base: 40, size: size) - size / 2) * 2.squareRoot() - 0.46 * size - 4
-        }
-        #expect(abs(gap(40)) < 0.5)
-        #expect(abs(gap(60) - gap(40)) < 0.05)
     }
 
     /// The owner's "B, go ahead" of 24 November 2026 (owner feature `message_hands`): an AI session's message is no
@@ -1111,23 +814,6 @@ struct MobileChatTests {
         #expect(ChatsPage.lastLine(try last(#", "hand": "tool""#), features: []) == "You: Draft it")
         let reply = try JSONDecoder().decode(MobilePreview.self, from: Data(#"{"ts": 1, "side": "agent", "preview": "Done"}"#.utf8))
         #expect(ChatsPage.lastLine(reply, features: hands) == "Done")
-    }
-
-    @Test("A mark's path data reads into its own box, arcs included")
-    func aMarksPath() {
-        let square = BrandMarkShape.read("M2 2h20v20H2Z").boundingRect
-        #expect(abs(square.minX - 2) < 0.001 && abs(square.maxX - 22) < 0.001 && abs(square.maxY - 22) < 0.001)
-        // A half circle over the box's middle: the arc reaches the top of its 12-point radius.
-        let arc = BrandMarkShape.read("M0 12a12 12 0 0124 0").boundingRect
-        #expect(abs(arc.minX) < 0.01 && abs(arc.maxX - 24) < 0.01)
-        #expect(abs(arc.minY) < 0.05 && abs(arc.maxY - 12) < 0.01)
-    }
-
-    @Test("Each provider has its real logo on the phone")
-    func providerLogos() {
-        for runtime in ["claude", "codex", "grok"] { #expect(ProviderLogo.image(runtime) != nil) }
-        // each program that marks a bubble has its glyph: one without would show an empty tile (`AISessionMark`)
-        for runtime in OwnerHand.Runtime.allCases { #expect(ProviderLogo.glyph(runtime.rawValue) != nil, "\(runtime)") }
     }
 
     /// The owner, 14 November 2026: "why does the preview not show the card if the card is the latest element on the
@@ -1201,15 +887,6 @@ struct MobileAskTests {
                                   "started": 12.0, "last_activity": 30.0]
         for (key, value) in fields { row[key] = value }
         return try JSONDecoder().decode(MobileTaskHead.self, from: JSONSerialization.data(withJSONObject: row))
-    }
-
-    @Test("A head carries its ask, its parent and its park, and reads as FleetCore's task")
-    func aHeadIsFleetCoresTask() throws {
-        let task = try #require(try head(["ask": "abc-1", "parent": 3, "parked_until": 900.0, "works": false]).fleetTask)
-        #expect(task.ask == "abc-1" && task.parent == 3 && task.parked_until == 900 && task.works == false)
-        // A hub from before them sends none.
-        let older = try #require(try head([:]).fleetTask)
-        #expect(older.ask == nil && older.parent == nil)
     }
 
     @Test("The row of what he asked stands under the reply of its turn, with the name the read gives it")

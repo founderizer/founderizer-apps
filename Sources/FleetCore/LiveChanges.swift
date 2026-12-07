@@ -229,7 +229,7 @@ public final class LiveChangesClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 40
-        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        return HubSessions.session(configuration: configuration)
     }()
 
     public init() {}

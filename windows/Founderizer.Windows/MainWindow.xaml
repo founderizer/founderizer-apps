@@ -29,18 +29,15 @@
         </Grid.ColumnDefinitions>
 
         <!-- The title bar: Back and Forward, the product's mark and name (W1), Search over the pane's end. Windows draws
-             Minimize, Restore and Close (W2) at the tall height of 48. -->
+             Minimize, Restore and Close (W2) at the tall height of 48. The buttons' Soft Foundry icons are the window's
+             (MainWindow.Mark). -->
         <Canvas x:Name="TitleBar" Grid.ColumnSpan="2" Background="Transparent">
             <Button x:Name="BackButton" Canvas.Left="4" Canvas.Top="6" Width="40" Height="36"
                     Style="{StaticResource QuietButtonStyle}" IsEnabled="False" Click="Back_Click"
-                    ToolTipService.ToolTip="Back" AutomationProperties.Name="Back">
-                <FontIcon Glyph="&#xE72B;" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center" />
-            </Button>
+                    ToolTipService.ToolTip="Back" AutomationProperties.Name="Back" />
             <Button x:Name="ForwardButton" Canvas.Left="44" Canvas.Top="6" Width="40" Height="36"
                     Style="{StaticResource QuietButtonStyle}" IsEnabled="False" Click="Forward_Click"
-                    ToolTipService.ToolTip="Forward" AutomationProperties.Name="Forward">
-                <FontIcon Glyph="&#xE72A;" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center" />
-            </Button>
+                    ToolTipService.ToolTip="Forward" AutomationProperties.Name="Forward" />
             <marks:ProductMark x:Name="TitleMark" Canvas.Left="96" Canvas.Top="16" Width="16" Height="16" />
             <TextBlock x:Name="TitleWords" Canvas.Left="124" Canvas.Top="16" Text="Founderizer" FontSize="12" LineHeight="16"
                        LineStackingStrategy="BlockLineHeight" Foreground="{StaticResource TextBrush}" IsHitTestVisible="False" />
@@ -52,9 +49,7 @@
             </Grid>
             <Button x:Name="SearchButton" Canvas.Left="272" Canvas.Top="6" Width="40" Height="36"
                     Style="{StaticResource QuietButtonStyle}"
-                    Click="Search_Click">
-                <FontIcon Glyph="&#xE721;" FontSize="16" HorizontalAlignment="Center" VerticalAlignment="Center" />
-            </Button>
+                    Click="Search_Click" />
         </Canvas>
 
         <!-- The pane: Needs you with its count, only while something waits; Tasks; one row for each agent; the line;
@@ -72,7 +67,7 @@
                         <Border x:Name="NeedsFill" Background="{StaticResource SelectedFillBrush}" CornerRadius="4" Visibility="Collapsed" />
                         <Rectangle x:Name="NeedsBar" Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource BarBrush}"
                                    HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,10,0,0" Visibility="Collapsed" />
-                        <ContentControl x:Name="NeedsIcon" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,10,0,0" IsTabStop="False" />
+                        <ContentControl x:Name="NeedsIcon" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="11,9,0,0" IsTabStop="False" />
                         <TextBlock Text="Needs you" Margin="48,0,0,0" VerticalAlignment="Center" FontSize="14" Foreground="{StaticResource TextBrush}" />
                         <Border x:Name="NeedsPill" Background="{StaticResource BadgeBrush}" CornerRadius="8" MinWidth="18" Height="16" Padding="6,0"
                                 HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,10,12,0">
@@ -87,7 +82,7 @@
                         <Border x:Name="TasksFill" Background="{StaticResource SelectedFillBrush}" CornerRadius="4" Visibility="Collapsed" />
                         <Rectangle x:Name="TasksBar" Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource BarBrush}"
                                    HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,10,0,0" Visibility="Collapsed" />
-                        <ContentControl x:Name="TasksIcon" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,10,0,0" IsTabStop="False" />
+                        <ContentControl x:Name="TasksIcon" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="11,9,0,0" IsTabStop="False" />
                         <TextBlock Text="Tasks" Margin="48,0,0,0" VerticalAlignment="Center" FontSize="14" Foreground="{StaticResource TextBrush}" />
                     </Grid>
                 </Button>
@@ -155,12 +150,16 @@
                         <Border x:Name="SettingsFill" Background="{StaticResource SelectedFillBrush}" CornerRadius="4" Visibility="Collapsed" />
                         <Rectangle x:Name="SettingsBar" Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" Fill="{StaticResource BarBrush}"
                                    HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,10,0,0" Visibility="Collapsed" />
-                        <FontIcon Glyph="&#xE713;" FontSize="16" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,10,0,0" />
+                        <ContentControl x:Name="SettingsIcon" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="11,9,0,0" IsTabStop="False" />
                         <TextBlock Text="Settings" Margin="48,0,0,0" VerticalAlignment="Center" FontSize="14" Foreground="{StaticResource TextBrush}" />
                     </Grid>
                 </Button>
             </StackPanel>
         </Grid>
+
+        <!-- The pane of a member's companies (16-member-window.png), in the pane's place while the member's side shows. -->
+        <ContentControl x:Name="MemberPane" Grid.Row="1" IsTabStop="False" Visibility="Collapsed"
+                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
 
         <!-- The content area, where the page of the history opens; the pages of a later slice leave it empty, and only
              its name for assistive apps says which page is open. -->

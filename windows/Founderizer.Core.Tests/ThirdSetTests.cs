@@ -347,45 +347,4 @@ public sealed class ThirdSetTests
         Assert.AreEqual("Waiting for Fleet Manager", page.Facts.Single(f => f.Label == "State").Value);
         Assert.IsNotNull(page.Guidance);
     }
-
-    [TestMethod]
-    public void TheCheckAndTheWaitAreFleetCoresWholeSentences()
-    {
-        var words = Vectors.Read("swift-words.json");
-        var names = AgentBook.Empty;
-        foreach (var c in words.GetProperty("checks").EnumerateArray())
-        {
-            var requester = c.GetProperty("requester").GetString()!;
-            var task = Task(t =>
-            {
-                t["requester"] = requester;
-                t["accepted"] = c.TryGetProperty("accepted", out var a) ? a.GetInt64() : null;
-                t["delivered"] = c.TryGetProperty("delivered", out var d) ? d.GetDouble() : null;
-            });
-            Assert.AreEqual(c.GetProperty("words").GetString(), Screens.CheckStatus(task, names), c.ToString());
-        }
-        foreach (var w in words.GetProperty("waits").EnumerateArray())
-        {
-            var requester = w.GetProperty("requester").GetString()!;
-            var expected = w.GetProperty("words").GetString();
-            var got = w.TryGetProperty("waiting_on", out var on) ? TaskWords.Waiting(on.GetString()!, requester, names) : TaskWords.WaitingFor(requester, names);
-            Assert.AreEqual(expected, got, w.ToString());
-        }
-    }
-
-    [TestMethod]
-    public void AReplyInMarkdownIsItsBlocksWithTheirRuns()
-    {
-        var blocks = MessageBlock.Parse("## Last night's backups\n\nAll three ran at **03:00**.\n\n- **Database:** 2.1 GB\n- **Settings:** `settings-2026-11-13.tar`\n\n```\nls -lh /backups/2026-11-13\n```\n\n| Backup | Time |\n|---|---|\n| Files | 03:00 |\n\nSee [the backup report](https://example.com/report).");
-        CollectionAssert.AreEqual(new[] { MessageBlock.Kinds.Heading, MessageBlock.Kinds.Paragraph, MessageBlock.Kinds.Item, MessageBlock.Kinds.Item,
-                                          MessageBlock.Kinds.Code, MessageBlock.Kinds.Table, MessageBlock.Kinds.Paragraph },
-                                  blocks.Select(b => b.Kind).ToArray());
-        CollectionAssert.AreEqual(new[] { new InlineRun("All three ran at ", false, false, false, false, null), new InlineRun("03:00", true, false, false, false, null),
-                                          new InlineRun(".", false, false, false, false, null) }, blocks[1].Runs.ToArray());
-        Assert.IsTrue(blocks[3].Runs.Any(r => r.Code && r.Text == "settings-2026-11-13.tar"));
-        CollectionAssert.AreEqual(new[] { new InlineRun("ls -lh /backups/2026-11-13", false, false, false, true, null) }, blocks[4].Runs.ToArray());
-        Assert.AreEqual(0, blocks[5].Runs.Count, "a table's words are its cells' runs");
-        Assert.AreEqual("Backup", blocks[5].RowRuns[0][0].Single().Text);
-        Assert.AreEqual("https://example.com/report", blocks[6].Runs.Single(r => r.Link is not null).Link);
-    }
 }

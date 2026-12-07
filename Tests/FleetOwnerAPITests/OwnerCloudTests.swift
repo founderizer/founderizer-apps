@@ -78,8 +78,9 @@ struct OwnerCloudTests {
     }
 
     /// The same as B1's test 2: a value with a first "-", a space, a quote, "$", ";", "|", "&", a backslash or a new
-    /// line, a range of addresses wider than /24, a private range, a private key file, and a field that the tool does
-    /// not have, are refused before any program runs. Bug: a check that only the Python copy makes.
+    /// line, a range of addresses (also a /24: the Door area's finding of 28 November 2026, A15), a private range, a
+    /// private key file, and a field that the tool does not have, are refused before any program runs; one address,
+    /// bare or as /32, is taken. Bug: a check that only the Python copy makes.
     @Test func aValueCannotBecomeAnOptionOrASecondCommand() throws {
         let stand = StandIn(Self.aws())
         for (field, value) in [("name", JSONValue.string("-agents")), ("name", .string("agents 1")),
@@ -87,6 +88,7 @@ struct OwnerCloudTests {
                                ("place", .string("eu-central-1\n")), ("size", .string("--t3.small")),
                                ("subnet", .string("subnet-$x")), ("profile", .string("-p")),
                                ("ssh_from", .string("0.0.0.0/0")), ("ssh_from", .string("198.51.100.0/23")),
+                               ("ssh_from", .string("198.51.100.0/24")), ("ssh_from", .string("198.51.100.8/29")),
                                ("ssh_from", .string("203.0.113.9/24")), ("ssh_from", .string("100.64.0.7")),
                                ("ssh_from", .string("10.0.0.0/24")), ("ssh_from", .string("172.20.0.0/24")),
                                ("ssh_from", .string("192.168.1.5")), ("ssh_from", .string("01.2.3.4")),
@@ -99,12 +101,13 @@ struct OwnerCloudTests {
             let (text, isError) = Self.call(stand, "cloud_step", arguments)
             #expect(isError && text.contains("Nothing ran"), "\(field) \(value.dumps()): \(text)")
         }
-        // The range has two guards, the pattern of the data and the code: the code alone refuses a range wider than /24.
+        // A range has two guards, the pattern of the data and the code: the code alone refuses it too.
         let check = OwnerCloud.Tools(recipes: Fixture.table.cloudRecipes, programs: Fixture.noPrograms)
-        for wide in ["198.51.100.0/23", "0.0.0.0/0", "100.64.0.0/24"] {
+        for wide in ["198.51.100.0/23", "198.51.100.0/24", "198.51.100.8/31", "0.0.0.0/0", "100.64.0.0/24"] {
             #expect(throws: OwnerRefusal.self, "\(wide)") { try check.sshFrom(wide) }
         }
         #expect(try check.sshFrom("203.0.113.9") == "203.0.113.9/32")
+        #expect(try check.sshFrom("203.0.113.9/32") == "203.0.113.9/32")
         let folder = Fixture.home()
         defer { try? FileManager.default.removeItem(at: folder) }
         let privateKey = folder.appendingPathComponent("id_ed25519").path
@@ -113,15 +116,87 @@ struct OwnerCloudTests {
         let two = folder.appendingPathComponent("two.pub").path
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg"
         try Data("\(key)\n\(key)\n".utf8).write(to: URL(fileURLWithPath: two))
-        for (path, said) in [(privateKey, "holds a private key"), (two, "not one line"),
-                             (folder.appendingPathComponent("none.pub").path, "not a public key file")] {
+        // a private key, a file of two lines, a path that is not there, a folder and a file that this computer
+        // cannot read (root reads each file) get the same whole words, with their path (`public_key_line`)
+        let closed = folder.appendingPathComponent("closed.pub").path
+        try Data("\(key)\n".utf8).write(to: URL(fileURLWithPath: closed))
+        #expect(chmod(closed, 0) == 0)
+        defer { _ = chmod(closed, 0o600) }
+        var texts: Set<String> = []
+        let paths = [privateKey, two, folder.appendingPathComponent("none.pub").path, folder.path]
+            + (geteuid() != 0 ? [closed] : [])
+        for path in paths {
             var arguments = Self.base
             arguments["step"] = .string("server")
             arguments["ssh_public_key_file"] = .string(path)
             let (text, isError) = Self.call(stand, "cloud_step", arguments)
-            #expect(isError && text.contains(said), "\(path): \(text)")
+            #expect(isError && text.hasPrefix("\(path) is not the public key of a key of this computer: "),
+                    "\(path): \(text)")
+            texts.insert(text.replacingOccurrences(of: path, with: "<path>"))
         }
+        #expect(texts.count == 1, "\(texts)")
         #expect(stand.lines.isEmpty, "\(stand.lines)")
+    }
+
+    /// **The step server takes the .pub of a key of this computer only** (`ownKey`, as `owner_mcp.py`'s `own_key`; the
+    /// Door area's finding of 28 November 2026, A15): a key that the SSH agent holds (`ssh-add -L`, asked first), or
+    /// the public half of a private key file of the home's `.ssh` (`ssh-keygen -y`). Any other key is refused before
+    /// any program of the cloud runs, and ssh-keygen gets the private key files only (a .pub beside them, or a first
+    /// line of a private key): no other file and no link. Bug: a steered agent writes a stranger's key into a .pub,
+    /// and the stranger gets SSH as root into a new server in the owner's cloud account.
+    @Test func onlyAKeyOfThisComputerGoesIntoANewServer() throws {
+        let home = Fixture.home()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEhvc3RLZXlPZlRoZUh1Yg"
+        let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFN0cmFuZ2VyS2V5Tm90T2ZUaGlzQ29tcHV0ZXI"
+        let mine = home.appendingPathComponent("mine.pub").path
+        let stranger = home.appendingPathComponent("stranger.pub").path
+        try Data("\(key) admin@example.invalid\n".utf8).write(to: URL(fileURLWithPath: mine))
+        try Data("\(other) x@example.invalid\n".utf8).write(to: URL(fileURLWithPath: stranger))
+        let ssh = home.appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
+        for (name, text) in [("id_ed25519", "a synthetic private key file of this test\n"),
+                             ("id_ed25519.pub", "\(key) admin@example.invalid\n"),
+                             ("deploy", "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic, of this test\n"),
+                             ("config", "Host *\n  IdentitiesOnly yes\n"), ("known_hosts", "198.51.100.7 \(key)\n")] {
+            try Data(text.utf8).write(to: ssh.appendingPathComponent(name))
+        }
+        // a link to a private key file of another folder: a scan that follows it runs ssh-keygen on that file too
+        let otherPrivate = ssh.deletingLastPathComponent().appendingPathComponent("other-private")
+        try Data("-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic, elsewhere\n".utf8).write(to: otherPrivate)
+        try FileManager.default.createSymbolicLink(atPath: ssh.appendingPathComponent("elsewhere").path,
+                                                   withDestinationPath: otherPrivate.path)
+        let deploy = ssh.appendingPathComponent("deploy").path, own = ssh.appendingPathComponent("id_ed25519").path
+        let readsBoth = ["ssh-add -L", "ssh-keygen -y -P  -f \(deploy)", "ssh-keygen -y -P  -f \(own)"]
+        func call(_ stand: StandIn, _ file: String) -> (text: String, isError: Bool) {
+            var table = Fixture.table
+            table.cloudRecipes = OwnerParityTests.proved(table.cloudRecipes, true)
+            var arguments = Self.base
+            arguments["step"] = .string("server")
+            arguments["ssh_public_key_file"] = .string(file)
+            return Fixture.tools(nil, home: home, table: table, programs: stand.programs)
+                .call("cloud_step", .object(arguments))
+        }
+        // The agent holds the key of mine.pub, and not the stranger's.
+        let agent = [Rule(has: ["ssh-add -L"], out: "\(key) admin@example.invalid\n")]
+        let refused = StandIn(agent + Self.aws())
+        let said = call(refused, stranger)
+        // another computer's key gets the whole words of a path that is not there (`public_key_line`)
+        let none = home.appendingPathComponent("none.pub").path
+        let missing = call(StandIn(Self.aws()), none)
+        #expect(said.isError && missing.isError, "\(said.text)")
+        #expect(said.text.replacingOccurrences(of: stranger, with: "<path>")
+                == missing.text.replacingOccurrences(of: none, with: "<path>"), "\(said.text)")
+        #expect(refused.lines == readsBoth, "\(refused.lines)")
+        let taken = StandIn(agent + Self.aws())
+        #expect(!call(taken, mine).text.contains("is not the public key"))
+        #expect(Array(taken.lines.prefix(2)) == ["ssh-add -L", "aws --version"], "\(taken.lines)")
+        // The agent holds no key: the private key file whose .pub is beside it gives the key.
+        let files = StandIn([Rule(has: ["ssh-add -L"], exit: 1, out: "The agent has no identities.\n"),
+                             Rule(has: ["-f \(deploy)"], out: "\(other) deploy@example.invalid\n"),
+                             Rule(has: ["-f \(own)"], out: "\(key) admin@example.invalid\n")] + Self.aws())
+        #expect(!call(files, mine).text.contains("is not the public key"))
+        #expect(Array(files.lines.prefix(4)) == readsBoth + ["aws --version"], "\(files.lines)")
     }
 
     /// The same as B1's test 5: an instance with the name's tag and another client token, and a security group of the

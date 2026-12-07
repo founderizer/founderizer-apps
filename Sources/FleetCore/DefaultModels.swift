@@ -126,7 +126,7 @@ public final class DefaultModelsClient: Sendable {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 60        // the hub commits and pushes team.json before it answers
         configuration.timeoutIntervalForResource = 90
-        return URLSession(configuration: configuration)
+        return HubSessions.session(configuration: configuration, redirects: .follow)
     }()
     private var session: URLSession { Self.shared }
 

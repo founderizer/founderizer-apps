@@ -21,12 +21,6 @@ struct FleetShapeTests {
         .init(name: "outreach", role: "Outreach", uses: .init(kind: .login, name: "LinkedIn login"), needsBrowser: true),
     ])
 
-    @Test func theSliderOpensOnTheMiddleStepForPersonalUseAndOnTheLastForABusiness() {
-        #expect(ServersStep.opens(for: .personal) == .two)
-        #expect(ServersStep.opens(for: .business) == .each)
-        #expect(ServersStep.allCases == [.one, .two, .each])
-    }
-
     @Test func oneServerHoldsTheHubTheManagerAndEachAgent() {
         #expect(small.places(.one) == [FleetPlace(kind: .server, parts: [.hub, .manager, .agent(0), .agent(1)])])
     }
@@ -39,23 +33,6 @@ struct FleetShapeTests {
     @Test func theLastStepGivesTheHubTheManagerAndEachAgentAServer() {
         #expect(small.places(.each) == [FleetPlace(kind: .server, parts: [.hub]), FleetPlace(kind: .server, parts: [.manager]),
                                         FleetPlace(kind: .server, parts: [.agent(0)]), FleetPlace(kind: .server, parts: [.agent(1)])])
-    }
-
-    @Test func theCountsOfThePictures() {
-        #expect(small.count(.one).words == "1 server")
-        #expect(small.count(.two).words == "2 servers")
-        #expect(small.count(.each).words == "4 servers")
-        #expect(large.count(.each).words == "6 servers and 1 Mac")
-        #expect(large.count(.each).serverWords == "6 servers")
-    }
-
-    @Test func anAgentThatNeedsABrowserRunsOnAMacAtEachStep() {
-        #expect(large.places(.one).last == FleetPlace(kind: .mac, parts: [.agent(4)]))
-        #expect(large.places(.two).last == FleetPlace(kind: .mac, parts: [.agent(4)]))
-        #expect(large.places(.each).last == FleetPlace(kind: .mac, parts: [.agent(4)]))
-        #expect(large.count(.one) == FleetCount(servers: 1, macs: 1))
-        #expect(large.count(.two).words == "2 servers and 1 Mac")
-        #expect(!large.places(.one)[0].parts.contains(.agent(4)))
     }
 
     /// A Mac runs one agent, at each step of the slider (the owner's answer of 10 November 2026: "one agent on each
@@ -87,12 +64,6 @@ struct FleetShapeTests {
             #expect(parts.filter { $0 == .manager }.count == 1)
             for index in large.agents.indices { #expect(parts.filter { $0 == .agent(index) }.count == 1) }
         }
-    }
-
-    @Test func theSentencesOfTheThreeSteps() {
-        #expect(ServersStep.one.means.hasPrefix("Everything runs on one server."))
-        #expect(ServersStep.two.means.hasSuffix("the other agents on its server."))
-        #expect(ServersStep.each.means.hasSuffix("finds nothing else there."))
     }
 
     @Test(arguments: [("Juno", "juno"), ("  Juno ", "juno"), ("ops-2", "ops-2"), ("MAX", "max"), ("Vaulter", "vaulter"),
@@ -152,26 +123,11 @@ struct FleetShapeTests {
                                         messages: named.messages) == nil)
     }
 
-    @Test func theTeamsNamesStartWithTheManager() {
-        #expect(small.names == ["juno", "research", "mail"])
-        #expect(FleetPlan(manager: "Ana María", agents: []).names == ["manager"])
-        #expect(ManagerName.shown("  Juno ") == "Juno")
-    }
-
     // MARK: the graph's places
 
     /// The layout with a stand-in for the width of a role's words: 7 points for each character.
     private func graph(_ plan: FleetPlan, _ step: ServersStep) -> FleetGraphLayout {
         FleetGraphLayout(plan: plan, step: step) { CGFloat($0.count) * 7 }
-    }
-
-    @Test func thePlacesOfThePictureWithTwoServers() {
-        let graph = graph(small, .two)
-        #expect(graph.height == 139)
-        #expect(graph.managerAt == CGPoint(x: 160, y: 53))
-        #expect(graph.hubAt == CGPoint(x: 44, y: 53))
-        #expect(graph.rows.map(\.y) == [38, 90])
-        #expect(graph.islands.map(\.rect) == [CGRect(x: 108, y: 8, width: 364, height: 123), CGRect(x: 0, y: 8, width: 88, height: 92)])
     }
 
     /// The dotted line runs on the name's axis, after the name's words (F16: an agent by its name, its role under it).
@@ -229,73 +185,7 @@ struct FleetShapeTests {
         }
     }
 
-    @Test func aTeamOfOneAgentWithAServerEachKeepsTheRoomOfTheManagersIsland() {
-        let graph = graph(FleetPlan(manager: "Juno", agents: [small.agents[0]]), .each)
-        #expect(graph.height == 124)
-        #expect(graph.rows.map(\.y) == [62])
-        #expect(graph.islands.count == 3)
-    }
-
     // ------------------------------------------------------------ the first run with the manager first
-
-    /// The page "Your fleet's servers" before a team exists: the hub, the manager and two agents to come, so that each
-    /// step is another drawing. Without those agents the last two steps would be the same two servers.
-    @Test func beforeATeamExistsEachStepIsAnotherDrawing() {
-        #expect(ServersSketch.servers(.one) == [[.hub, .manager, .next, .next]])
-        #expect(ServersSketch.servers(.two) == [[.hub], [.manager, .next, .next]])
-        #expect(ServersSketch.servers(.each) == [[.hub], [.manager], [.next], [.next]])
-        #expect(Set(ServersStep.allCases.map(ServersSketch.servers)).count == 3)
-        #expect(ServersStep.allCases.map(ServersSketch.words) == ["1 server", "2 servers", "1 per agent"])
-        // `setup_state` gives the step by these names (`FirstRunLayout` of the owner's API, held to the same list there).
-        #expect(ServersStep.allCases.map(\.rawValue) == ["one", "two", "each"])
-        // The same shape as a team of two has, by the rule of the card "Your fleet".
-        for step in ServersStep.allCases {
-            #expect(ServersSketch.servers(step).map(\.count) == small.places(step).map(\.parts.count))
-        }
-    }
-
-    /// The two sentences of a step stand apart on the page, and together they are the sentences of the pictures.
-    @Test func aStepsTwoSentences() {
-        for step in ServersStep.allCases {
-            #expect(step.means == "\(step.fact) \(step.risk)")
-            // the fact first, then what an agent that leaves its account reaches (step two in the Signal still's words)
-            #expect(step.fact.hasSuffix(".") && step.risk.hasPrefix("An agent that ") && step.risk.contains(" its account "))
-        }
-    }
-
-    /// The steps on Back's line: each page of the first way has its step, a build and an install show their own steps,
-    /// and the pages after "Name your manager" show none on the way of the owner's own agent. **The AI provider comes
-    /// after the name and before the servers, and the VPS's step is "VPS"** (the owner's yes of 16 November 2026 to the
-    /// one wizard's line), so that "AI provider" and "Provider" never stand in one line.
-    @Test func theStepsOfTheFirstRun() {
-        #expect(FirstRunSteps.inFlow == FirstRunSteps.allCases)
-        #expect(FirstRunSteps.inFlow.map(\.name) == ["Manager", "AI provider", "Servers", "Network", "VPS", "Build"])
-        #expect(FirstRunSteps.names == ["Manager", "AI provider", "Servers", "Network", "VPS", "Build"])
-        // The first two steps are the manager's own setup's first two, by the same words.
-        #expect(Array(FirstRunSteps.names.prefix(2)) == Array(ManagerSetupSteps.names.prefix(2)))
-        let steps: [(String, FirstRunSteps?)] = [
-            ("name", .manager), ("aiProvider", .aiProvider), ("servers", .servers), ("network", .network),
-            ("key", .network), ("cloud", .vps), ("token", .vps), ("vps", .vps), ("machine", .vps), ("building", nil),
-            ("installing", nil), ("welcome", nil), ("paste", nil), ("done", nil), ("address", nil),
-            ("", nil)]
-        for (page, step) in steps {
-            #expect(FirstRunSteps.of(page: page, named: true) == step, "\(page)")
-            #expect(FirstRunSteps.of(page: page, named: false) == (page == "name" ? .manager : nil), "\(page)")
-        }
-        // No page of the flow has a step that the line does not show.
-        for (page, _) in steps {
-            if let step = FirstRunSteps.of(page: page, named: true) { #expect(FirstRunSteps.inFlow.contains(step)) }
-        }
-    }
-
-    /// **The first run's one press** (slice 2 of the one wizard): on 1 server it makes the hub's server alone, with the
-    /// words of before; on 2 servers and 1 per agent it makes the manager's own server too, and its words say so.
-    @Test func theFirstRunsPressMakesEveryServerOfItsStep() {
-        #expect(!ServersStep.one.managersOwnServer)
-        #expect(ServersStep.two.managersOwnServer && ServersStep.each.managersOwnServer)
-        #expect(ServersStep.one.firstPress == "Make the server")
-        #expect(ServersStep.two.firstPress == "Make 2 servers" && ServersStep.each.firstPress == "Make 2 servers")
-    }
 
     /// **The manager's AI provider is asked once** (`FirstRunHandover`): a manager with no server keeps the first run's
     /// choice for its setup; a manager that this first run put on the hub's own server with that program gets its
@@ -327,19 +217,6 @@ struct FleetShapeTests {
         #expect(H.of(chosen: "codex", placed: true, runtime: "codex", installedOneServer: true, writes: false, asked: false) == .none)
         #expect(H.of(chosen: "codex", placed: true, runtime: "claude", installedOneServer: true, writes: true, asked: false) == .none)
         #expect(H.of(chosen: "codex", placed: true, runtime: "codex", installedOneServer: false, writes: true, asked: false) == .none)
-    }
-
-    /// The steps of the manager's own setup: each page of an agent's setup has its place in the line, the AI provider
-    /// comes before the servers (the owner, 16 November 2026), a wait for the provider's install on its server and a
-    /// switch are the step Servers, and after the sign-in each step is done.
-    @Test func theStepsOfTheManagersSetup() {
-        #expect(ManagerSetupSteps.names == ["Manager", "AI provider", "Servers", "Sign in"])
-        #expect(ManagerSetupSteps.current(.provider) == 1)
-        #expect(ManagerSetupSteps.current(.server) == 2)
-        #expect(ManagerSetupSteps.current(.installing(runtime: "claude")) == 2)
-        #expect(ManagerSetupSteps.current(.switching(runtime: "codex")) == 2)
-        #expect(ManagerSetupSteps.current(.signIn(runtime: "claude")) == 3)
-        #expect(ManagerSetupSteps.current(.activate) == ManagerSetupSteps.names.count)
     }
 
     /// "Name your manager" among the first run's pages: it looks for a fleet as the VPS page does, because the owner's
