@@ -129,12 +129,23 @@ public struct SetupExecutor: Codable, Equatable, Sendable {
 }
 
 public struct SetupTimeline: Sendable {
+    /// **What the setup asks of the owner now, as one closed value**: nothing, a prompt that waits for his answer, or a
+    /// sign-in that he answered and that is shown while its step waits. A prompt and a sign-in at once cannot be written
+    /// down. The executor waits for the answer of each prompt before it sends anything else (`onboard.py`
+    /// `Events.prompt`), so any step, prompt or result after it ends what was asked.
+    public enum Ask: Equatable, Sendable {
+        case nothing
+        case prompt(SetupEvent)
+        case signIn(SetupEvent)
+    }
+
     public private(set) var run: String?
     public private(set) var sequence = 0
     public private(set) var steps: [SetupEvent] = []
-    public private(set) var prompt: SetupEvent?
-    public private(set) var signIn: SetupEvent?
+    public private(set) var ask = Ask.nothing
     public private(set) var result: SetupEvent?
+    public var prompt: SetupEvent? { if case .prompt(let event) = ask { return event }; return nil }
+    public var signIn: SetupEvent? { if case .signIn(let event) = ask { return event }; return nil }
     public init() {}
     public mutating func append(_ event: SetupEvent) throws {
         guard event.v == 1, !event.run.isEmpty, event.seq == sequence + 1, result == nil,
@@ -142,25 +153,25 @@ public struct SetupTimeline: Sendable {
         switch event.type {
         case "step":
             guard event.id != nil, ["running", "done", "skipped", "failed"].contains(event.status ?? "") else { throw SetupError.invalidEvent }
-            signIn = nil
+            ask = .nothing
             if let index = steps.firstIndex(where: { $0.id == event.id }) { steps[index] = event }
             else { steps.append(event) }
         case "prompt":
             guard event.id != nil, event.data != nil, ["open_url", "terminal"].contains(event.kind ?? "") else {
                 throw SetupError.invalidEvent
             }
-            prompt = event; signIn = nil
+            ask = .prompt(event)
         case "result":
             guard ["ok", "failed", "needs_owner"].contains(event.status ?? "") else { throw SetupError.invalidEvent }
-            result = event; prompt = nil; signIn = nil
+            result = event; ask = .nothing
         case "log": break
         default: throw SetupError.invalidEvent
         }
         run = event.run; sequence = event.seq
     }
     public mutating func answered(_ id: String) {
-        guard let prompt, prompt.id == id else { return }
-        if prompt.loginURL != nil || prompt.terminalCommand != nil { signIn = prompt }     // shown while the step waits
-        self.prompt = nil
+        guard case .prompt(let prompt) = ask, prompt.id == id else { return }
+        // shown while the step waits
+        ask = prompt.loginURL != nil || prompt.terminalCommand != nil ? .signIn(prompt) : .nothing
     }
 }

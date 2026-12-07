@@ -84,6 +84,11 @@ struct KeySaveTests {
         mark.take(.goes)
         mark.take(.saved)
         #expect(mark.look == .saved)
+        // a second rest() (e.g. from fleetModal's two builds or typing while resting) stays checked so a late read
+        // of the same Replace still draws no second check.
+        mark.rest()
+        mark.rest()
+        #expect(!mark.take(.saved) && mark.look == nil)
 
         // a step failed after the value went in: the rows say it, with no mark; Try again turns the ring again
         var failed = KeyValueMark()

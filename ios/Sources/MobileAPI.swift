@@ -18,12 +18,19 @@ extension MobileSnapshot {
     }
 }
 
+struct MobileCompany: Decodable, Sendable {
+    let name: String?
+}
+
 struct MobileSnapshot: Decodable, Sendable {
     let schema_version: Int
     var seq: Int64?
     let db: String
     /// The hub's own clock when it made this answer.
     let time: Double
+    /// Optional company or fleet name reported by the hub, used for friendly hub labels on iPhone.
+    let company: MobileCompany?
+    let fleet_name: String?
     let manager_warning: ManagerWarning?
     /// The hub's own feature names, the same list that `/ui/state` gives, so the phone never reads that snapshot.
     let ui_features: [String]?
@@ -54,6 +61,16 @@ struct MobileSnapshot: Decodable, Sendable {
     /// The hub's change token (`live_changes`, UI-API.md 1.47), which the wait on `GET /ui/wait` asks from. A hub that
     /// does not send it is read on the clock alone.
     let token: String?
+
+    /// Friendly company or fleet name reported by this snapshot, if non-empty.
+    var friendlyName: String? {
+        for candidate in [company?.name, fleet_name] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
 
     static func decode(_ data: Data) throws -> MobileSnapshot {
         guard data.count <= 2_000_000 else { throw MobileError.invalidResponse }

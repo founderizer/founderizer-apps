@@ -79,6 +79,14 @@ struct BuildRecordTests {
         left.callEnded(with: CloudError.leftBehind(.hetzner, reason: "cancelled", left: ["the server worker-2"]))
         left.end(cancelled: true, at: time(4))
         #expect(left.outcome == .cancelled && left.atProvider == .leftBehind && left.isUnjoined)
+        // The stop's two writes in the other order: what the call left is not lost to the end that came first.
+        var late = build()
+        late.end(at: time(4))
+        late.callEnded(with: CloudError.refused(.hetzner, "the name is in use"))
+        #expect(late.phase == .ended(.stopped, reached: .making) && late.atProvider == .nothing && !late.isUnjoined)
+        // A server that a later install proved joined was made, whatever stage its build had reached.
+        late.joined(at: time(90))
+        #expect(late.phase == .joined && late.stage == .joining && late.atProvider == .server)
     }
 
     /// A try whose call left nothing is no server at the provider; one that left something, or whose answer is not

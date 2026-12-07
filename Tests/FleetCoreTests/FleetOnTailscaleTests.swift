@@ -24,7 +24,16 @@ struct FleetOnTailscaleTests {
         #expect(devices.map(\.host) == ["", "", "worker-9"])
         #expect(FleetOnTailscale.ownName(in: Self.status) == "sams-macbook")
         #expect(FleetOnTailscale.devices(in: "not json").isEmpty)
+        // A warning that Tailscale gives on the same output, before its answer, is no answer of its own
+        // (`statusObject`): a client and a service of two versions say so at each command.
+        #expect(FleetOnTailscale.devices(in: Self.warning + Self.status) == devices)
+        #expect(FleetOnTailscale.statusObject(in: Self.warning + Self.status)?["BackendState"] as? String == "Running")
+        #expect(FleetOnTailscale.statusObject(in: "a warning {with braces}\n{\"BackendState\": \"Running\"}")?.count == 1)
+        #expect(FleetOnTailscale.statusObject(in: "no {json} here") == nil && FleetOnTailscale.statusObject(in: nil) == nil)
     }
+
+    /// The line that a `tailscale` whose version is not its service's prints before each answer.
+    static let warning = "Warning: client version \"1.90.1\" != tailscaled server version \"1.88.3\"\n"
 
     @Test func onlyAnAnswerThatSaysWhatTheNetworkIsNowGivesItsDevices() {
         func answer(state: String = "Running", online: String = "true") -> String {
@@ -50,6 +59,25 @@ struct FleetOnTailscaleTests {
         #expect(FleetOnTailscale.freeName(in: Self.status) == "worker-3")
         #expect(FleetOnTailscale.freeName(in: Self.status, also: ["worker-3"]) == "worker-4")
         #expect(FleetOnTailscale.freeName(in: "{}") == "worker-1")
+        // A device is called by the name that it gave Tailscale too: a second worker-3 is worker-3-1 in Tailscale, and
+        // still worker-3 itself, so a new server of that name would be a third.
+        let second = Self.status.replacingOccurrences(of: "\"HostName\": \"Worker-9\"", with: "\"HostName\": \"worker-3\"")
+        #expect(FleetOnTailscale.freeName(in: second) == "worker-4")
+        #expect(FleetOnTailscale.freeName(in: Self.warning + Self.status) == "worker-3")
+        // **Only a reading of the network now names a server** (`live`), also after a warning line: "not known" is never
+        // "free". No answer, an empty one, one that cannot be read and a Tailscale that is stopped name none.
+        let live = #"{"BackendState": "Running", "Self": {"DNSName": "sams-macbook.tail1234.ts.net.", "Online": true}, "#
+            + #""Peer": {"a": {"DNSName": "worker-1.tail1234.ts.net.", "TailscaleIPs": ["100.96.100.130"], "Online": false}}}"#
+        let named = FleetOnTailscale.freeName(live: "Warning: client version != tailscaled server version\n" + live)
+        #expect(named?.name == "worker-2" && named?.before == ["100.96.100.130"])
+        // A device that Tailscale calls worker-1-1 and that gave worker-1 keeps worker-1 taken: Contabo's new key for a
+        // late server takes a device of that host name as the server that joined, and the new one would never join.
+        let renamed = #"{"Peer": {"a": {"DNSName": "worker-1-1.tail1234.ts.net.", "HostName": "Worker-1", "#
+            + #""TailscaleIPs": ["100.96.100.131"], "Online": true}}}"#
+        #expect(FleetOnTailscale.freeName(in: renamed) == "worker-2")
+        for none: String? in [nil, "", "{}", live.replacingOccurrences(of: "Running", with: "Stopped")] {
+            #expect(FleetOnTailscale.freeName(live: none) == nil, "\(String(describing: none))")
+        }
     }
 
     @Test func onlineDevicesAreAskedFirst() {

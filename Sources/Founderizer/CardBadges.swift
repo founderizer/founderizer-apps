@@ -55,8 +55,10 @@ enum CardBadgeText {
     /// its name, the hub's newest reading's by default.
     static func text(_ text: AttributedString, names: CardNames?, size: CGFloat, values: Bool = false,
                      oneLine: Bool = false, roles: [String: String] = AgentNames.shared.roles) -> Text {
-        let pieces = Self.pieces(text, names: names, oneLine: oneLine, roles: roles)
-        let text = oneLine ? Self.spaced(text) : text
+        // a link that would open an app at a place that the words chose is plain words (`CardNames.linksThatOpen`)
+        let safe = CardNames.linksThatOpen(text)
+        let pieces = Self.pieces(safe, names: names, oneLine: oneLine, roles: roles)
+        let text = oneLine ? Self.spaced(safe) : safe
         let chips = values && (names == nil ? [text] : pieces.filter { $0.badge == nil }.map(\.words))
             .contains { !CardValues.runs(in: $0).isEmpty }
         guard chips || pieces.contains(where: { $0.badge != nil }) || LinkRun.has(text) else { return Text(text) }

@@ -76,6 +76,8 @@ struct ActivityBoard: View {
     @State private var openJobs: Set<String> = []
     /// The cards of Done that he has opened, one job's id on each line: their names are lighter (`markRead`).
     @AppStorage("activityReadJobs", store: AppDefaults.store) private var readJobs = ""
+    /// The board of this reading, its period and its agent, made once for each (`ActivityBoardCache`).
+    @State private var boardCache = ActivityBoardCache()
     /// The narrowest lane: a card keeps its agent's name on one line. A window too narrow for three shows as many whole
     /// lanes as fit, and the board scrolls sideways one lane at a time.
     private static let laneWidth: CGFloat = 150
@@ -91,22 +93,24 @@ struct ActivityBoard: View {
         // His list, on the main page of a hub that keeps it; "Asked by me" shows it in place of the lanes.
         let list = scope == nil ? store.askedByMe : nil
         let mine = list != nil && askedByMe
-        let cache = mine ? nil : store.clientStateDB
-        // the store's board for this period, agent and page, once for each reading (`FleetStore.boardSlice`, R24)
-        let slice = mine ? nil : store.boardSlice(period: period, agent: agent.isEmpty ? nil : agent,
-                                                  includeFolded: showsRest, limits: limits)
-        let boardState = slice?.state ?? state
-        let folded = slice?.folded ?? 0
-        let board = mine ? [:] : items(boardState)
+        let key = ActivityBoardCache.Key(reading: store.readingCount, period: period, agent: agent, showsRest: showsRest,
+                                         limits: limits, mine: mine, chosen: chosen)
+        let made = boardCache.board(key, store: store) { cache in makeBoard(state, cache: cache, mine: mine) }
+        let boardState = made.state
+        let folded = made.folded
+        let board = made.columns
         FleetPage(scope == nil ? String(l10n: "Tasks") : AgentTab.tasks.heading,
                   back: back.flatMap { agent in
                       state?.agents.contains { $0.name == agent } == true
                           ? FleetBack(agent.agentLabel) { store.destination = .agent(agent) } : nil
                   },
                   fills: true, wide: true) {
-            filters(mine ? [] : filterAgents(state, cache: cache), switches: list != nil, mine: mine)
+            filters(made.agents, switches: list != nil, mine: mine)
             if mine, let list, let state { AskedList(store: store, list: list, state: state) }
-            else if let state = boardState, !board.isEmpty || folded > 0 { lanes(board, state: state, folded: folded, deferred: slice?.deferred ?? [:]) }
+            else if let state = boardState, !board.isEmpty || folded > 0 {
+                lanes(board, state: state, folded: folded, deferred: made.deferred, limited: made.limited,
+                      subtasks: made.subtasks)
+            }
             else {
                 empty(hasTasks: state?.hasTask(owner: agent.isEmpty ? nil : agent) == true
                                 || store.asks.contains { $0.isIn(chatOf: agent) })
@@ -114,6 +118,20 @@ struct ActivityBoard: View {
             }
         } actions: { EmptyView() }
         .onChange(of: listed) { limits = [.inProgress: 48, .waiting: 48] }
+    }
+
+    /// **The board of this reading, its period and its agent** (`ActivityBoardCache`): the slice that this Mac's cache
+    /// reads for it, its cards in their lanes, the agents of its filter, and what its lanes read of each task.
+    private func makeBoard(_ state: HubState?, cache: ClientStateDB?, mine: Bool) -> ActivityBoardCache.Board {
+        // the store's board for this period, agent and page, once for each reading (`FleetStore.boardSlice`, R24)
+        let slice = mine ? nil : store.boardSlice(period: period, agent: agent.isEmpty ? nil : agent,
+                                                  includeFolded: showsRest, limits: limits)
+        let boardState = slice?.state ?? state
+        return ActivityBoardCache.Board(state: boardState, folded: slice?.folded ?? 0, deferred: slice?.deferred ?? [:],
+                                        columns: mine ? [:] : items(boardState),
+                                        agents: mine ? [] : filterAgents(state, cache: cache), readsCache: slice != nil,
+                                        limited: mine ? [] : boardState?.limitedTasks ?? [],
+                                        subtasks: mine ? [:] : boardState?.subtaskWaits ?? [:])
     }
 
     private func filterAgents(_ state: HubState?, cache: ClientStateDB?) -> [String] {
@@ -149,16 +167,26 @@ struct ActivityBoard: View {
                     options: ActivityPeriod.allCases.map { FleetOption($0, $0.title, mark: .symbol("calendar")) })
             .help("Show the tasks of one period").accessibilityIdentifier("activity-period")
         if scope == nil {
+            let state = store.state, fresh = store.isFresh
             FleetSelect("Agent", selection: $chosen, options: [FleetOption("", "All agents", mark: .symbol("person.2"))] + agents.map {
-                FleetOption($0, $0.agentLabel, mark: .agent($0, state: store.state, isFresh: store.isFresh))
+                FleetOption($0, $0.agentLabel, mark: agentMark($0, state: state, isFresh: fresh))
             }).help("Show the tasks of one agent").accessibilityIdentifier("activity-agent")
         }
     }
 
-    private func lanes(_ board: [ActivityColumn: [Job]], state: HubState, folded: Int, deferred: [ActivityColumn: Int]) -> some View {
+    /// An agent's mark in the filter, with its presence, as `FleetSelectMark.agent(_:state:isFresh:)` makes it, from the
+    /// store's open tasks of each agent of this reading (`openTasksByAgent`): that one filters every task of the window
+    /// for each agent, at each draw of the board.
+    private func agentMark(_ name: String, state: HubState?, isFresh: Bool) -> FleetSelectMark {
+        guard let state, let agent = state.agents.first(where: { $0.name == name }) else { return .agent(name, nil) }
+        let open = store.openTasksByAgent[name] ?? []
+        return .agent(name, agent.presence(isFresh: isFresh, serverTime: state.time, openTasks: open, holds: state.holds ?? [],
+                                           waits: state.ownerWaits(of: open), request: state.ownKeyRequest(of: name)))
+    }
+
+    private func lanes(_ board: [ActivityColumn: [Job]], state: HubState, folded: Int, deferred: [ActivityColumn: Int],
+                       limited: Set<Int>, subtasks: [Int: [String]]) -> some View {
         let holds = (state.holds ?? []).filter { $0.state != "released" }
-        let limited = state.limitedTasks
-        let subtasks = state.subtaskWaits
         let ended = EndedTasks(items: board[.done] ?? [])
         let waiting = WaitingTasks(items: board[.waiting] ?? [])
         let allWorking = board[.inProgress] ?? []
@@ -270,7 +298,7 @@ struct ActivityBoard: View {
     /// list never grows past them.
     private func markRead(_ job: Job, state: HubState) {
         guard job.showsResult else { return }
-        let shown = Set(state.jobs.filter(\.showsResult).map(\.id))
+        let shown = boardCache.shownResults(in: state)
         var read = Set(readJobs.split(separator: "\n").map(String.init)).intersection(shown)
         read.insert(job.id)
         readJobs = read.sorted().joined(separator: "\n")
@@ -417,6 +445,61 @@ struct ActivityBoard: View {
                 FormEmpty("No tasks yet", symbol: "tray")
             }
         }
+    }
+}
+
+/// **The board of one reading, period and agent, made once** (`ActivityBoard.makeBoard`), in a box that SwiftUI does not
+/// observe: a card that he opens, the tasks of a card, "later", a hover and a change of the window's width draw the board
+/// again, and each draw read the board's slice from this Mac's cache, worked out every job of it (`jobs(of:)`), read the
+/// agents of the filter, and walked its tasks for their usage limits and subtasks. A board of a reading that this Mac's
+/// cache did not have yet asks again at each draw whether it has it now (`readsCache`), as each draw did.
+@MainActor private final class ActivityBoardCache {
+    struct Key: Equatable {
+        let reading: Int
+        let period: ActivityPeriod
+        let agent: String
+        let showsRest: Bool
+        let limits: [ActivityColumn: Int]
+        let mine: Bool
+        let chosen: String
+    }
+    struct Board {
+        /// The board's reading: the slice of this Mac's cache, else the store's reading.
+        let state: HubState?
+        let folded: Int
+        let deferred: [ActivityColumn: Int]
+        let columns: [ActivityColumn: [Job]]
+        /// The agents of the board's filter.
+        let agents: [String]
+        let readsCache: Bool
+        let limited: Set<Int>
+        let subtasks: [Int: [String]]
+    }
+    private var kept: (key: Key, board: Board)?
+    /// The jobs of the kept board that show a result (`ActivityBoard.markRead`), once that board is opened.
+    private var results: (key: Key, ids: Set<String>)?
+
+    func board(_ key: Key, store: FleetStore, make: (ClientStateDB?) -> Board) -> Board {
+        if let kept, kept.key == key {
+            if kept.board.readsCache || key.mine { return kept.board }
+            guard let cache = store.clientStateDB else { return kept.board }
+            return keep(make(cache), for: key)
+        }
+        return keep(make(key.mine ? nil : store.clientStateDB), for: key)
+    }
+
+    private func keep(_ board: Board, for key: Key) -> Board {
+        kept = (key, board)
+        results = nil
+        return board
+    }
+
+    /// The ids of the jobs of `state`, the kept board's reading, that show a result.
+    func shownResults(in state: HubState) -> Set<String> {
+        if let results, let kept, results.key == kept.key { return results.ids }
+        let ids = Set(state.jobs.filter(\.showsResult).map(\.id))
+        if let kept { results = (kept.key, ids) }
+        return ids
     }
 }
 

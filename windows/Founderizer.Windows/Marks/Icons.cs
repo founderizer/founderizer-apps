@@ -108,6 +108,9 @@ public static class Icons
     /// <summary>A step of a plan to come (the Mac's circle): Fluent's circle_20_regular.</summary>
     public static readonly Icon Circle = new(20, "M10 3a7 7 0 1 0 0 14a7 7 0 0 0 0 -14m-8 7a8 8 0 1 1 16 0a8 8 0 0 1 -16 0");
 
+    /// <summary>Later on a request, and the badge of a card set aside (the Mac's clock): Fluent's clock_20_regular.</summary>
+    public static readonly Icon Clock = new(20, "M10 2a8 8 0 1 1 0 16a8 8 0 0 1 0 -16m0 1a7 7 0 1 0 0 14a7 7 0 0 0 0 -14M9.5 5a0.5 0.5 0 0 1 0.5 0.41V10h2.5a0.5 0.5 0 0 1 0.09 1H9.5a0.5 0.5 0 0 1 -0.5 -0.41V5.5c0 -0.28 0.22 -0.5 0.5 -0.5");
+
     /// <summary>An error of a task's record (the Mac's exclamationmark.circle): Fluent's error_circle_20_regular.</summary>
     public static readonly Icon ErrorCircle = new(20, "M10 2a8 8 0 1 1 0 16a8 8 0 0 1 0 -16m0 1a7 7 0 1 0 0 14a7 7 0 0 0 0 -14m0 9.5a0.75 0.75 0 1 1 0 1.5a0.75 0.75 0 0 1 0 -1.5M10 6a0.5 0.5 0 0 1 0.5 0.41V11a0.5 0.5 0 0 1 -1 0.09V6.5c0 -0.28 0.22 -0.5 0.5 -0.5");
 

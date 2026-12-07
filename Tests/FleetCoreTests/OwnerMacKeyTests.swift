@@ -709,6 +709,30 @@ struct OwnerMacKeyTests {
         #expect(OwnerMacKey.refused(hub: hub) == nil)
     }
 
+    /// **What a hub said by its name counts by its number, and no lookup runs without a key file**: one hub, one key
+    /// file, so a refusal that came to a call by its name stands for a call by its number (the owner's MCP server and
+    /// the claim write the number), while an answer with `home == nil` (iPhone) or an empty key folder never asks a
+    /// resolver.
+    @Test func aRefusalByTheHubsNameCountsByItsNumber() throws {
+        let name = "hub-\(UUID().uuidString.lowercased().prefix(8)).tail1234.ts.net", number = host
+        let byName = URL(string: "http://\(name):8765")!
+        let url = byName.appendingPathComponent("ui/state")
+        let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        var lookups = 0
+        OwnerMacKey.took(URLRequest(url: url), ours: false, answer: ok, Data(), home: nil, lookup: { _ in lookups += 1; return number })
+        OwnerMacKey.took(URLRequest(url: url), ours: false, answer: ok, Data(), home: home, lookup: { _ in lookups += 1; return number })
+        #expect(lookups == 0, "took asked a resolver with no home or no key file for that port")
+        try OwnerMacKey.keep(Self.key, hub: hub, home: home, lookup: Self.noLookup)
+        var sent = URLRequest(url: url)
+        sent.setValue("Bearer " + Self.key, forHTTPHeaderField: "Authorization")
+        OwnerMacKey.took(sent, ours: true, answer: HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!,
+                         Data(#"{"auth": "owner_key_mismatch"}"#.utf8), home: home, lookup: { _ in number })
+        #expect(OwnerMacKey.refused(hub: byName) == .mismatch)
+        #expect(OwnerMacKey.refused(hub: hub) == .mismatch, "the refusal by the name did not count by the number")
+        OwnerMacKey.forget(hub: byName)
+        #expect(OwnerMacKey.refused(hub: hub) == nil && OwnerMacKey.refused(hub: byName) == nil)
+    }
+
     /// **One registration has one place.** A hub that is called by a name is looked up once, before anything is
     /// sent: the key that waits and the key that is kept go to the file of that one number, whatever a later lookup
     /// says. A name that has no number now registers nothing, and nothing is sent.
@@ -1401,7 +1425,7 @@ struct OwnerMacKeyTests {
     /// The calls of `hubData`, of `hubBytes` and of `OwnerMacKey.authorized` in a text that have a `home:` or a `lookup:` among
     /// their own arguments (not inside an argument's own brackets).
     static func keyOverrides(in text: String) -> Int {
-        let calls = try! NSRegularExpression(pattern: #"(\.hubData|\.hubBytes|OwnerMacKey\.authorized)\s*\("#)
+        let calls = try! NSRegularExpression(pattern: #"(\.hubData|\.hubBytes|\.hubRead|OwnerMacKey\.authorized)\s*\("#)
         let label = try! NSRegularExpression(pattern: #"(^|,)\s*(home|lookup)\s*:"#)
         var count = 0
         for match in calls.matches(in: text, range: NSRange(text.startIndex..., in: text)) {

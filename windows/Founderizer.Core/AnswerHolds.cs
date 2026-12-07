@@ -8,9 +8,10 @@ using System.Threading.Tasks;
 namespace Founderizer.Core;
 
 /// <summary>An answer that a request's card sends (the presses that the Mac's AnswerHolds holds): an option, the ticked
-/// options, one of the app's quick replies, his words in the answer box with its files, or the last press of a card with
-/// steps, an option of its last question (<see cref="CardAnswer.Pressed"/>).</summary>
-public enum CardAnswerKind { Option, Ticks, Reply, Words, Questions }
+/// options, one of the app's quick replies, his words in the answer box with its files, the last press of a card with
+/// steps, an option of its last question (<see cref="CardAnswer.Pressed"/>), or a time that sets the card aside
+/// (<see cref="CardAnswer.Until"/>, owner feature `need_later`), which is no answer to the hub and leaves the card open.</summary>
+public enum CardAnswerKind { Option, Ticks, Reply, Words, Questions, Later }
 
 /// <summary>One answer that a card sends (<see cref="OwnerStore.Hold"/>). <see cref="Words"/> of a typed answer
 /// (<see cref="Typed"/>) are the box's draft at the press, which the store reads itself.</summary>
@@ -27,6 +28,8 @@ public sealed record CardAnswer
     /// question for its last press (<see cref="CardAnswerKind.Questions"/>), or of the questions before his words
     /// (<see cref="CardAnswerKind.Words"/>, as the store read them at his Send); else none.</summary>
     public ValueList<int> Pressed { get; init; } = ValueList<int>.Empty;
+    /// <summary>The time until which the card goes aside (<see cref="CardAnswerKind.Later"/>), as a Unix time; else 0.</summary>
+    public double Until { get; private init; }
 
     public static CardAnswer Option(int choice) => new() { Kind = CardAnswerKind.Option, Choice = choice };
     public static CardAnswer Ticked(IEnumerable<int> choices) =>
@@ -36,6 +39,8 @@ public sealed record CardAnswer
     public static readonly CardAnswer Typed = new() { Kind = CardAnswerKind.Words };
     /// <summary>The last press of a card with steps: an option of its last question, after his presses of the others.</summary>
     public static CardAnswer Questions(IEnumerable<int> pressed) => new() { Kind = CardAnswerKind.Questions, Pressed = ValueList.Of(pressed) };
+    /// <summary>The card goes aside until <paramref name="until"/> (owner feature `need_later`).</summary>
+    public static CardAnswer Later(double until) => new() { Kind = CardAnswerKind.Later, Until = until };
 }
 
 /// <summary>**His answer on a card, which waits 5 seconds with Undo before it goes** (<see cref="OwnerStore.Hold"/>):
@@ -141,7 +146,9 @@ public sealed partial class OwnerStore
         lock (gate) { scrub = draftScrubs; s = state; }
         if (s.Hub is not { } hub || s.Fleet is not { } fleet || fleet.Needs.FirstOrDefault(n => n.Id == need && n.IsOpen) is not { } item)
             return null;
-        if (s.HeldOn(need) is { Leaving: true }) return null;
+        // an answer of his that leaves now holds the card; a Later on its way does not (the Mac's pendingNeedIDs leaves the
+        // Laters out): his answer takes its place, and goes after it in the card's line of the outbox
+        if (s.AnswerHeldOn(need) is { Leaving: true }) return null;
         // **a key request takes no answer by its route** (PC piece U5d; the hub's SECRET_NO_WORDS): its secure form answers
         // it, so nothing of it waits and nothing goes, also before the store's last wall (OwnerStore.Request)
         if (item.AsksForSecret) return null;
@@ -181,9 +188,43 @@ public sealed partial class OwnerStore
             return answer.Kind == CardAnswerKind.Reply ? answer.Words : null;
         }
         if (Shown(s, hub, fleet.Db, item, answer) is not { } shown) return null;
+        Keep(need, answer, hub, fleet.Db, shown, place, scrub);
+        return null;
+    }
+
+    /// <summary>**He sets a card aside for later, and it waits 5 seconds with Undo as an answer does** (owner feature
+    /// `need_later`; the Mac's AnswerHolds.holdLater): the card leaves the lane at once into the row "N later" with its
+    /// time, and the badge under the next request says "Back at 18:00" with Undo (<see cref="NeedLater.BackLabel"/>,
+    /// <see cref="StoreState.LaterOnTheirWay"/>). Undo brings it back and sends nothing; after the 5 seconds the time goes
+    /// to the hub through the outbox (<see cref="LaterAsync"/>). It is one held answer of the app as an answer is: an answer
+    /// on another card sends it at once, and his answer on this card takes its place. Only on a hub that names the
+    /// feature, for an open card with no answer of his on its way and no request of it that waits unsent, and for a time
+    /// after the hub's clock. True where the card left the lane.</summary>
+    public bool HoldLater(long need, double until, Page? place = null, ScreenContext? context = null)
+    {
+        StoreState s;
+        long scrub;
+        lock (gate) { scrub = draftScrubs; s = state; }
+        var now = s.HubNow(clock.Now);
+        if (s.Hub is not { } hub || s.Fleet is not { } fleet || !s.Offers(NeedLater.Feature) || until <= now ||
+            !fleet.Needs.Any(n => n.Id == need && n.IsOpen) || s.AnswerHeldOn(need) is { Leaving: true } ||
+            s.AnswersOnTheirWay().Contains(need) || s.WaitsUnsent(need))
+            return false;
+        // the badge's words, and the request line's if the hub does not take it (NeedLater.RequestName)
+        var words = NeedLater.BackLabel(until, now, context ?? ScreenContext.Local);
+        var shown = PendingRequest.New(hub, fleet.Db, settings.ClientLabel, words, needId: need);
+        Keep(need, CardAnswer.Later(until) with { Words = words }, hub, fleet.Db, shown, place, scrub);
+        return true;
+    }
+
+    /// <summary>The answer waits on its card from now (<see cref="Hold"/>, <see cref="HoldLater"/>): the answer that
+    /// waits on another card goes at once, a press or a reply of this card that waits for the store goes nowhere, and the
+    /// 5 seconds start.</summary>
+    private void Keep(long need, CardAnswer answer, Uri hub, string database, PendingRequest shown, Page? place, long scrub)
+    {
         SendOthers(need);
         var number = Interlocked.Increment(ref holdNumbers);
-        var held = new HeldAnswer(need, hub, fleet.Db, answer, shown, number) { Place = place, DraftScrub = scrub };
+        var held = new HeldAnswer(need, hub, database, answer, shown, number) { Place = place, DraftScrub = scrub };
         var wait = new CancellationTokenSource();
         var token = wait.Token;
         var inserted = false;
@@ -205,7 +246,6 @@ public sealed partial class OwnerStore
         Stop(before);
         if (inserted) _ = WaitAsync(need, number, wait, token);
         else wait.Dispose();
-        return null;
     }
 
     /// <summary>**His answer on one card sends the answer that waits on any other card now** (the Mac's AnswerHolds.hold:
@@ -253,7 +293,8 @@ public sealed partial class OwnerStore
                 // words with a key that come back stay out of the drafts' file, as typed ones do (StoreState.KeyDrafts):
                 // a refusal of registered login text can have emptied the box, and its mark, while they waited
                 KeyDrafts = givesBack && KeyInText.Contains(words) ? x.KeyDrafts.Add(KeyHold.Answer(need)) : x.KeyDrafts,
-                Undone = x.Undone.SetItem(need, new UndoneAnswer(number, held.Answer.Ticks)),
+                // a card set aside gives nothing back to its box
+                Undone = held.Answer.Kind == CardAnswerKind.Later ? x.Undone : x.Undone.SetItem(need, new UndoneAnswer(number, held.Answer.Ticks)),
             };
         });
         if (taken is null) return false;
@@ -388,7 +429,7 @@ public sealed partial class OwnerStore
             {
                 if (!x.HeldAnswers.TryGetValue(held.Need, out var now) || now.Number != held.Number) return x;
                 x = x with { HeldAnswers = x.HeldAnswers.Remove(held.Need) };
-                var stays = !disposed && held.Answer.Kind is not (CardAnswerKind.Option or CardAnswerKind.Questions) && x.Hub == held.Hub &&
+                var stays = !disposed && held.Answer.Kind is not (CardAnswerKind.Option or CardAnswerKind.Questions or CardAnswerKind.Later) && x.Hub == held.Hub &&
                             x.Fleet is { } fleet && fleet.Db == held.Database && fleet.Needs.Any(n => n.Id == held.Need && n.IsOpen) &&
                             !x.HasPendingAnswer(held.Need) && !x.AnswersTaken.ContainsKey(held.Need);
                 return stays ? x with { Undone = x.Undone.SetItem(held.Need, new UndoneAnswer(number, held.Answer.Ticks)) } : x;
@@ -445,9 +486,25 @@ public sealed partial class OwnerStore
         CardAnswerKind.Ticks => WritableAsync(need, hub, database, () => TickAsync(need, answer.Ticks)),
         CardAnswerKind.Reply => ReplyGoes(need, answer.Words),
         CardAnswerKind.Questions => WritableAsync(need, hub, database, () => SendQuestionsAsync(need, answer.Pressed)),
+        CardAnswerKind.Later => WritableAsync(need, hub, database, () => LaterAsync(need, answer.Until, answer.Words)),
         _ => WritableAsync(need, hub, database, () => Answer(need, answer.Words, still: null, pressed: answer.Pressed, scrub: scrub),
                            scrub),
     };
+
+    /// <summary>**The card goes aside on the hub** once its 5 seconds ended (POST /ui/needs/&lt;id&gt;/later, owner API
+    /// 1.431; the Mac's FleetStore.setNeedLater): through the outbox, as an owner command (<see cref="OwnerCommand.Later"/>),
+    /// to the hub and generation of the press while the card is open there, once the store can write
+    /// (<see cref="WritableAsync"/>). The outbox saves it before it goes, so the app's end does not lose it, and a Try
+    /// again sends the same request; a refusal or a send with no receipt stands in the request line with the badge's
+    /// words (<paramref name="words"/>) and the card's title, as each write of his that did not go (the brief's B6). The
+    /// reading after the receipt has the card's `later_until`.</summary>
+    private async Task<string?> LaterAsync(long need, double until, string words)
+    {
+        var failure = await WriteAsync(words, command: OwnerCommand.Later(need, until), feature: NeedLater.Feature);
+        // one that the outbox keeps (refused, or with no receipt) stands in the request line, and is no reason to write it
+        // again: the hold ends, and the card shows as that request says
+        return failure is not null && State.OutboxRequests.Any(r => r.LaterNeed == need) ? null : failure;
+    }
 
     /// <summary>**Held ticks and typed words wait until the store can write, as an option's press does** (PressAsync; the
     /// reviewer's round 1, as the Mac's round 1, FleetStore.writable): when their wait ends the store can be unable to

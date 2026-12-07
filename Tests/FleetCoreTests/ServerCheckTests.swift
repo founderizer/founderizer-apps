@@ -532,6 +532,66 @@ struct ServerCheckTests {
         }
     }
 
+    /// **A cancel cuts only the refusal note, never the verdict.** Bug (T06 round 3): a check that a cancel reached
+    /// said what a refused key says, also when its session got in and read the server, and the page of the next
+    /// address took "could not reach" for a server that answered.
+    @Test func aCheckThatACancelReachedKeepsWhatTheServerSaid() async throws {
+        let target = InstallTarget(host: "203.0.113.9")
+        let answer: ShellRunner = { _, _, _, _ in
+            LocalShell.Answer(status: 0, output: Self.ready.joined(separator: "\n"))
+        }
+        let plain = await ServerCheck.run(target, job: .join, keys: Self.noKeys, tries: ServerCheck.KeyTries(),
+                                          ssh: "/usr/bin/ssh", run: answer)
+        let cut = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await ServerCheck.run(target, job: .join, keys: Self.noKeys, tries: ServerCheck.KeyTries(),
+                                         ssh: "/usr/bin/ssh", run: answer)
+        }.value
+        #expect(cut.reading != nil)
+        #expect(cut.verdict == plain.verdict)
+    }
+
+    /// **A cancel before the key files were tried records no refusal**, so the next check tries them all. Bug: a
+    /// round that the app ended right after the first refusal marked the target as refused, and the owner's other
+    /// keys were not tried for it again while the app ran.
+    @Test func aCancelBeforeTheKeyFilesRecordsNoRefusal() async throws {
+        let folder = try Self.keyFolder(["id_ed25519", "founderizer_ed25519"])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let tries = ServerCheck.KeyTries(), target = InstallTarget(host: "203.0.113.9"), calls = Calls()
+        let denied: ShellRunner = { executable, arguments, stdin, _ in
+            calls.add(executable, arguments, stdin)
+            return arguments.first == "-G"
+                ? LocalShell.Answer(status: 0, output: "hostname 203.0.113.9\nuser root\nport 22\n")
+                : LocalShell.Answer(status: 255, output: "root@203.0.113.9: Permission denied (publickey).")
+        }
+        func sessions() -> Int { calls.all.filter { $0.arguments.first != "-G" }.count }
+        _ = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await ServerCheck.run(target, job: .join, keys: folder, tries: tries, ssh: "/usr/bin/ssh",
+                                         run: denied)
+        }.value
+        #expect(sessions() == 1)
+        _ = await ServerCheck.run(target, job: .join, keys: folder, tries: tries, ssh: "/usr/bin/ssh", run: denied)
+        #expect(sessions() == 1 + 3)
+        // The last key's session, which its runner stopped for the cancel (Door's read of this piece), did not try
+        // that key either. Bug: `try?` read it as a key that did not get in, and the refusal was noted.
+        let one = try Self.keyFolder(["id_ed25519"])
+        defer { try? FileManager.default.removeItem(at: one) }
+        let stops = ServerCheck.KeyTries(), stopped = Calls()
+        let stopping: ShellRunner = { executable, arguments, stdin, timeout in
+            stopped.add(executable, arguments, stdin)
+            if arguments.first != "-G", Self.key(arguments) != nil {
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw CancellationError()
+            }
+            return try await denied(executable, arguments, stdin, timeout)
+        }
+        _ = await Task {
+            await ServerCheck.run(target, job: .join, keys: one, tries: stops, ssh: "/usr/bin/ssh", run: stopping)
+        }.value
+        #expect(!stops.refused(target), "a key's session that the cancel stopped was noted as a refusal")
+    }
+
     // MARK: an address, through `ssh -G`
 
     private static let home = "/Users/me"

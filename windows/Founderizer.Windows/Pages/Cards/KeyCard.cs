@@ -451,7 +451,7 @@ internal sealed class KeyFormView : StackPanel
             message.FontSize = StepLook.Text;
             message.LineHeight = StepLook.TextLine;
         }
-        clarifyBox = new Field(step ? 44 : 40, step ? 15 : 14, 16) { Visibility = Visibility.Collapsed };
+        clarifyBox = new Field(step ? 44 : 40, step ? 15 : 14, 16, most: 8) { Visibility = Visibility.Collapsed };
         clarifyBox.Typed += ClarifyTyped;
         clarifyBox.Sent += () => _ = ClarifyAsync();
         clarifyBox.Hovers(null, KeyCardWords.SendThisMessage);

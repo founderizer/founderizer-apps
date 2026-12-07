@@ -4,8 +4,129 @@ import SwiftUI
 /// What one dropdown of the detail offers: who may give this resource.
 private enum StandingChoice: Hashable { case owner, manager }
 
-/// The resource whose detail shows over the page, by its id.
-private struct ShownResource: Identifiable { let id: String }
+/// **The one write that Access's cards and rows make now** (`AccessSettings`), by what it writes: it was one string in
+/// seven shapes ("<resource>", "<resource> <agent>", "<resource> all", "<folder key> <agent>", "<folder key> all",
+/// "<resource> Disconnect", "<resource> folder").
+enum AccessWork: Equatable {
+    /// Who may give the resource.
+    case standing(resource: String)
+    /// One agent's level of an item: a resource by its id, or a folder by its key (`FleetResource.folderKey`). The
+    /// card's select, or the − of an agent's row.
+    case level(item: String, agent: String)
+    /// Every agent of an item at once: the card's All agents.
+    case all(item: String)
+    /// Disconnect of a Google account's card.
+    case disconnect(resource: String)
+    /// Add folder of a Drive account's card.
+    case findFolder(resource: String)
+    /// Disconnect or Remove of a custom MCP server's card.
+    case mcpAction(resource: String)
+}
+
+/// **One write of the page at a time** (`AccessWork`), each with its ticket: only its own end ends it, and a new hub's
+/// page (`reset`) is not held by the last one's write. All agents held the page's one string only for the first agent:
+/// each agent's write in its loop ended the string, so every control was live again while the loop still wrote.
+struct AccessWorkLock: Equatable {
+    enum State: Equatable {
+        case idle
+        case working(AccessWork, ticket: Int)
+    }
+
+    private(set) var state = State.idle
+    private var tickets = 0
+
+    var idle: Bool { state == .idle }
+
+    /// `work` goes on now: its spinner stands where it writes.
+    func shows(_ work: AccessWork) -> Bool {
+        if case .working(let current, _) = state { current == work } else { false }
+    }
+
+    /// `work` begins: its ticket, or nil while another write goes on.
+    mutating func claim(_ work: AccessWork) -> Int? {
+        guard state == .idle else { return nil }
+        tickets += 1
+        state = .working(work, ticket: tickets)
+        return tickets
+    }
+
+    /// The end of the write of `ticket`, and of no later one.
+    mutating func release(_ ticket: Int) {
+        if case .working(_, ticket) = state { state = .idle }
+    }
+
+    /// Another hub or generation: the write that goes on is no longer this page's.
+    mutating func reset() { state = .idle }
+}
+
+/// Where the line of a write stands in a card: under the agents of a resource, at the end of its card (under Who may
+/// give it), or under the agents of a folder.
+enum AccessNoteSlot: Equatable {
+    case agents(String)
+    case card(String)
+    case folder(String)
+    case mcp(String)
+}
+
+/// **The card over the page** (`AccessSettings`): one resource's card, with its Disconnect question and its Add folder
+/// field, or one folder's card, with the folder that Add folder found when no agent holds it yet. What a card asks is
+/// in its case, so it goes when the card goes: a dismiss left the Disconnect question, the Add folder field and the
+/// found folder of the card before for the next one.
+enum AccessCard: Identifiable, Equatable {
+    case resource(id: String, asksDisconnect: Bool = false, asksRemoveMCP: Bool = false, folderLink: String? = nil)
+    case folder(key: String, added: DriveFolder? = nil)
+
+    var id: String {
+        switch self {
+        case .resource(let id, _, _, _): id
+        case .folder(let key, _): key
+        }
+    }
+
+    /// The card of `resource` asks its Disconnect line now.
+    func asksDisconnect(_ resource: String) -> Bool {
+        if case .resource(resource, true, _, _) = self { true } else { false }
+    }
+
+    /// The card of `resource` asks its MCP Remove line now.
+    func asksRemoveMCP(_ resource: String) -> Bool {
+        if case .resource(resource, _, true, _) = self { true } else { false }
+    }
+
+    /// The Add folder field of the card of `resource`, open, with its link; nil while closed.
+    func folderLink(of resource: String) -> String? {
+        if case .resource(resource, _, _, let link) = self { link } else { nil }
+    }
+
+    /// The folder that Add folder found, on its own card.
+    func added(_ key: String) -> DriveFolder? {
+        if case .folder(key, let added) = self { added } else { nil }
+    }
+
+    mutating func askDisconnect(_ resource: String, _ asks: Bool) {
+        guard case .resource(resource, _, let removeMCP, let link) = self else { return }
+        self = .resource(id: resource, asksDisconnect: asks, asksRemoveMCP: removeMCP, folderLink: link)
+    }
+
+    mutating func askRemoveMCP(_ resource: String, _ asks: Bool) {
+        guard case .resource(resource, let disconnect, _, let link) = self else { return }
+        self = .resource(id: resource, asksDisconnect: disconnect, asksRemoveMCP: asks, folderLink: link)
+    }
+
+    /// Opens the Add folder field of the card of `resource`, empty, or writes its link.
+    mutating func setFolderLink(_ link: String, of resource: String) {
+        guard case .resource(resource, let asks, let removeMCP, _) = self else { return }
+        self = .resource(id: resource, asksDisconnect: asks, asksRemoveMCP: removeMCP, folderLink: link)
+    }
+
+    /// Add folder of the card of `resource` found the folder `key`: its card in this one's place, while that card is still
+    /// open. False when the owner closed it or opened another meanwhile.
+    @discardableResult mutating func found(_ key: String, folder: DriveFolder?, from resource: String) -> Bool {
+        guard case .resource(resource, _, _, _) = self else { return false }
+        self = .folder(key: key, added: folder)
+        return true
+    }
+}
 
 /// The list of what the fleet holds of one kind — repositories, MCP servers, secrets and deploy routes, Drive and
 /// mail accounts — and, for each one, **which agents may use it**. Settings › Apps shows it for the fleet, and an
@@ -44,6 +165,8 @@ struct AccessSettings: View {
     /// over the row as the − does, so its click is its own, in the room that the row keeps for it. nil draws every row
     /// as before.
     var accessory: ((FleetResource) -> AnyView?)? = nil
+    /// Whether one OAuth MCP server currently holds a saved connection at the hub, for showing Disconnect on its card.
+    var mcpConnected: ((String) -> Bool)? = nil
     /// The fleet's list. Each page shows the resources that match its agent and kind.
     private var reading: ResourceList? {
         store.reading(Self.readingName)
@@ -56,28 +179,22 @@ struct AccessSettings: View {
         get { store.reading(Self.name(agent) + ".failedSince") }
         nonmutating set { store.keep(newValue, as: Self.name(agent) + ".failedSince") }
     }
-    @State private var shown: ShownResource?
-    /// The resource whose standing the hub works on now, or "<resource> <agent>" while a hold ends.
-    @State private var working: String?
-    /// The result or the problem of the last change, in its resource's detail.
-    @State private var note: (resource: String, text: String, warning: Bool)?
+    /// The card over the page, with what it asks (`AccessCard`).
+    @State private var card: AccessCard?
+    /// The one write that goes on (`AccessWorkLock`).
+    @State private var lock = AccessWorkLock()
+    /// The result or the problem of the last change, in its card (`AccessNoteSlot`).
+    @State private var note: (slot: AccessNoteSlot, text: String, warning: Bool)?
     /// The rows of an agent's repositories that he opened, each "<agent> <owner>/<level>" (`repositoryRows`): closed again
     /// when the page opens again.
     @State private var opened: Set<String> = []
-    /// The Google account whose Disconnect asks its one line now (`disconnectRow`), by its resource id.
-    @State private var disconnecting: String?
-    /// **Add folder** (owner API 1.255; the owner's "Yes, as drawn" of 20 November 2026 to its three pictures): the
-    /// account card whose field shows now, by its resource id, and the link in the field.
-    @State private var addingFolder: String?
-    @State private var folderLink = ""
-    /// The folder that Add folder found, which no agent holds yet, by its key (`FleetResource.folderKey`): its card
-    /// stands on it until an agent gets it. Nothing of it is kept when the owner closes the card first.
-    @State private var addedFolder: (key: String, folder: DriveFolder)?
 
     private var offered: Bool { store.state?.ui_features?.contains(ResourceList.feature) == true }
     /// A hub that takes a folder of a Drive account (owner API 1.255).
     private var foldersOffered: Bool { store.state?.ui_features?.contains("drive_folders") == true }
-    private var canChange: Bool { offered && store.writesNow && working == nil }
+    private var canChange: Bool { offered && store.writesNow && lock.idle }
+    /// The page still shows the hub and generation that a write began on: its line and its reading belong here.
+    private func live(_ hub: URL, _ database: String) -> Bool { store.hub == hub && store.state?.db == database }
 
     /// The same resource list supplies MCPs, Apps and Secrets for every agent.
     nonisolated static let readingName = "resources.fleet"
@@ -125,7 +242,7 @@ struct AccessSettings: View {
         // A section of a page, never a page: the page around it brings the title, the column and the scroll.
         VStack(alignment: .leading, spacing: FleetSpace.block) { items }
             .padding(.top, drawsNothing ? 0 : lead)
-            .fleetModal(item: $shown) { detail($0.id) }
+            .fleetModal(item: $card) { detail($0.id) }
             .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(offered)") { await poll() }
     }
 
@@ -311,7 +428,7 @@ struct AccessSettings: View {
         let standing = StandingRows.words(resource.standing, reading: reading, kind: resource.kind)
         let unreached = reading.unreachedPage(resource) != nil
         let extra = accessory?(resource)
-        return Button { note = nil; disconnecting = nil; forgetDisconnect(resource); shown = ShownResource(id: resource.id) } label: {
+        return Button { note = nil; forgetDisconnect(resource); card = .resource(id: resource.id) } label: {
             HStack(spacing: 12) {
                 IconTile(symbol: Self.symbol(resource.kind))
                 VStack(alignment: .leading, spacing: 3) {
@@ -377,16 +494,18 @@ struct AccessSettings: View {
     /// agent alone, with the write its card's No access makes. It stands over the row, never inside its button, so its
     /// click is its own; while its write goes on, a spinner stands in its place.
     @ViewBuilder private func take(_ resource: FleetResource, from agent: String) -> some View {
-        if working == "\(resource.id) \(agent)" {
+        if lock.shows(.level(item: resource.id, agent: agent)) {
             ProgressView().controlSize(.small).frame(width: IconMetrics.side, height: IconMetrics.side)
         } else {
             IconButton(symbol: "minus", words: String(l10n: "Take \(resource.title) back from \(agent.agentLabel)")) {
                 Task {
-                    guard let reading, let database = store.state?.db else { return }
-                    working = "\(resource.id) \(agent)"
-                    defer { working = nil }
+                    guard let reading, let database = store.state?.db,
+                          let ticket = lock.claim(.level(item: resource.id, agent: agent)) else { return }
+                    defer { lock.release(ticket) }
+                    let hub = store.hub
                     let said = await Self.write(resource, to: agent, level: nil, sha256: reading.sha256, store: store,
                                                 database: database)
+                    guard live(hub, database) else { return }
                     store.keep(said, as: Self.saidName(agent, kind: resource.kind))
                     await read()
                 }
@@ -403,7 +522,7 @@ struct AccessSettings: View {
     private func folderRow(_ folder: DriveFolder, of resource: FleetResource) -> some View {
         let key = resource.folderKey(folder.id)
         let unseen = String(l10n: "\(resource.what) cannot open this folder now")
-        return Button { note = nil; addingFolder = nil; shown = ShownResource(id: key) } label: {
+        return Button { note = nil; card = .folder(key: key) } label: {
             HStack(spacing: 12) {
                 IconTile(symbol: Self.symbol("drive"))
                 VStack(alignment: .leading, spacing: 3) {
@@ -442,16 +561,18 @@ struct AccessSettings: View {
     /// The − of a folder's row on an agent's Can use: it takes the folder back from this agent alone.
     @ViewBuilder private func takeFolder(_ folder: DriveFolder, of resource: FleetResource, from agent: String) -> some View {
         let key = resource.folderKey(folder.id)
-        if working == "\(key) \(agent)" {
+        if lock.shows(.level(item: key, agent: agent)) {
             ProgressView().controlSize(.small).frame(width: IconMetrics.side, height: IconMetrics.side)
         } else {
             IconButton(symbol: "minus", words: String(l10n: "Take \(folder.title) back from \(agent.agentLabel)")) {
                 Task {
-                    guard let reading, let database = store.state?.db else { return }
-                    working = "\(key) \(agent)"
-                    defer { working = nil }
+                    guard let reading, let database = store.state?.db,
+                          let ticket = lock.claim(.level(item: key, agent: agent)) else { return }
+                    defer { lock.release(ticket) }
+                    let hub = store.hub
                     let said = await Self.writeFolder(resource, folder: folder.id, access: folder.access(giving: agent, level: nil),
                                                       sha256: reading.sha256, store: store, database: database)
+                    guard live(hub, database) else { return }
                     store.keep(said.refused, as: Self.saidName(agent, kind: resource.kind))
                     await read()
                 }
@@ -483,9 +604,6 @@ struct AccessSettings: View {
         (store.state?.agents ?? []).filter { ["worker", "lead"].contains($0.role) }.map(\.name)
     }
 
-    /// The key of `note` for a write of the card's agents, which stands under them, apart from Who may give it.
-    private static func agentsNote(_ id: String) -> String { "agents \(id)" }
-
     // MARK: detail
 
     /// The card of one resource, or of one folder of a Drive account (its key, `FleetResource.folderKey`).
@@ -510,7 +628,7 @@ struct AccessSettings: View {
                           : FormMetrics.title)
                     .lineLimit(1).truncationMode(.middle).textSelection(.enabled).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 12)
-                Button("Done") { shown = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
+                Button("Done") { card = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("resource-done")
             }
             if let resource, let reading, let kind = reading.kind(of: resource) {
@@ -527,6 +645,7 @@ struct AccessSettings: View {
                     }
                 }
                 if disconnects(resource.id, connected: resource.connected) { disconnectRow(resource.id) }
+                if isCustomMCP(resource) { mcpActionsRow(resource) }
             } else {
                 Text("This resource is no longer in the list.").font(FormMetrics.text).foregroundStyle(FleetStyle.muted)
                 // A Disconnect whose last write was refused after this card's own service had left the list.
@@ -555,7 +674,7 @@ struct AccessSettings: View {
             if let level = kind.levels.last, !agents.isEmpty {
                 // "All agents" is one click and the highest level of the kind; each agent's control then shows it.
                 FormRow("All agents", symbol: "person.3") {
-                    if working == "\(resource.id) all" { ProgressView().controlSize(.small) }
+                    if lock.shows(.all(item: resource.id)) { ProgressView().controlSize(.small) }
                     else {
                         Toggle("All agents", isOn: Binding(
                             get: { !agents.isEmpty && Set(resource.holders.map(\.agent)) == Set(agents) },
@@ -568,7 +687,7 @@ struct AccessSettings: View {
             if agents.isEmpty { FormEmpty("Add an agent first. The fleet manager cannot use it.", symbol: "person.slash") }
             ForEach(agents, id: \.self) { agent in
                 let level = resource.holders.first { $0.agent == agent }?.level
-                let busy = working == "\(resource.id) \(agent)"
+                let busy = lock.shows(.level(item: resource.id, agent: agent))
                 // **The agent's glyph, with its dot, before its name** (the owner, 30 October 2026: "Marks on every agent
                 // row"; margins row 15), as a secret's card has it: one agent row in every card, its name at the edge
                 // of "All agents".
@@ -585,7 +704,7 @@ struct AccessSettings: View {
                 }
             }
             // A refused or done write of an agent's level stands at the agents, not under Who may give it.
-            if let note, note.resource == Self.agentsNote(resource.id) {
+            if let note, note.slot == .agents(resource.id) {
                 FormRow(note.text, symbol: note.warning ? "exclamationmark.triangle" : "checkmark.circle") { EmptyView() }
             }
         }
@@ -617,11 +736,22 @@ struct AccessSettings: View {
     /// Gives every agent this item at one level, or takes it from all of them: the one control for "everyone".
     /// There is no wildcard in the fleet, so this is every agent that exists now — and the row says so by reading
     /// "All agents" only while that is true.
+    ///
+    /// **One write of the page from its first agent to its last** (`AccessWork.all`): no other control writes in
+    /// between. A refusal stops it, and its words stay: the next agent's line took their place.
     private func giveAll(_ resource: FleetResource, agents: [String], level: String?) async {
-        working = "\(resource.id) all"
-        defer { working = nil }
-        for agent in agents where (resource.holders.first { $0.agent == agent }?.level != nil) != (level != nil) {
-            await give(resource, to: agent, level: level)
+        guard let reading, let database = store.state?.db else { return }
+        let held = Set(resource.holders.map(\.agent))
+        let targets = agents.filter { held.contains($0) != (level != nil) }
+        guard !targets.isEmpty, let ticket = lock.claim(.all(item: resource.id)) else { return }
+        defer { lock.release(ticket) }
+        let hub = store.hub
+        note = nil
+        let refused = await Self.writeAll(resource, to: targets, level: level, sha256: reading.sha256,
+                                          store: store, database: database)
+        guard live(hub, database) else { return }
+        if let refused {
+            note = (.agents(resource.id), refused, true)
         }
         await read()
     }
@@ -630,18 +760,28 @@ struct AccessSettings: View {
     /// the agent's own list uses: a repository and an MCP server are written for the whole item at once, which is
     /// how the hub takes them, and a secret's grant is written for that one agent.
     private func give(_ resource: FleetResource, to agent: String, level: String?) async {
-        guard let reading, let database = store.state?.db else { return }
-        working = "\(resource.id) \(agent)"
+        guard let ticket = lock.claim(.level(item: resource.id, agent: agent)) else { return }
+        defer { lock.release(ticket) }
+        _ = await apply(resource, to: agent, level: level)
+    }
+
+    /// One agent's level of one item, against the newest reading, with its line under the card's agents and a reading
+    /// after it: false when the hub refused it, or the page went to another hub or generation meanwhile.
+    private func apply(_ resource: FleetResource, to agent: String, level: String?) async -> Bool {
+        guard let reading, let database = store.state?.db else { return false }
+        let hub = store.hub
         note = nil
-        defer { working = nil }
-        if let refused = await Self.write(resource, to: agent, level: level, sha256: reading.sha256, store: store, database: database) {
-            note = (Self.agentsNote(resource.id), refused, true)
-            return
+        let refused = await Self.write(resource, to: agent, level: level, sha256: reading.sha256, store: store, database: database)
+        guard live(hub, database) else { return false }
+        if let refused {
+            note = (.agents(resource.id), refused, true)
+            return false
         }
-        note = (Self.agentsNote(resource.id), level.map {
+        note = (.agents(resource.id), level.map {
             String(l10n: "\(agent.agentLabel) has \(resource.title) at \(Self.levelName($0, kind: resource.kind)).")
         } ?? String(l10n: "\(agent.agentLabel) no longer has \(resource.title)."), false)
         await read()
+        return true
     }
 
     /// **The one write of one agent's hold on one item**, for the card's control, the − of an agent's row and the + of
@@ -649,38 +789,50 @@ struct AccessSettings: View {
     /// a repository, an MCP server and an account are written whole, against the version `sha256` of the reading.
     static func write(_ resource: FleetResource, to agent: String, level: String?, sha256: String, store: FleetStore,
                       database: String) async -> String? {
+        await writeAll(resource, to: [agent], level: level, sha256: sha256, store: store, database: database)
+    }
+
+    /// **One write of several agents' holds on one item** (`giveAll`): a repository, an MCP server and an account are
+    /// written whole in one hub command so later agents never overwrite earlier ones against a stale `resource`; an MCP
+    /// server's key grants follow for each changed agent, and a secret is signed and written per agent.
+    static func writeAll(_ resource: FleetResource, to agents: [String], level: String?, sha256: String,
+                         store: FleetStore, database: String) async -> String? {
         let client = store.installation, hub = store.hub
         do {
             switch resource.kind {
             case "repo":
-                let access = resource.repositoryAccess(giving: agent, level: level)
+                let access = resource.repositoryAccess(giving: agents, level: level)
                     .compactMapValues(RepositoryAccess.init(rawValue:))
                 _ = try await IntegrationsClient().saveRepository(hub: hub, database: database, client: client,
                                                                   sha256: sha256, repo: resource.what, access: access)
             case "tool":
                 _ = try await IntegrationsClient().saveTool(hub: hub, database: database, client: client,
                                                             sha256: sha256, tool: resource.what,
-                                                            agents: resource.toolAgents(giving: agent, level: level))
+                                                            agents: resource.toolAgents(giving: agents, level: level))
                 // The owner, 15 November 2026 ("Yes, give the keys too"): the server's keys go with it (MCPKeyGrants).
-                try await MCPKeyGrants.follow(resource.what, agent: agent, giving: level != nil, store: store,
-                                              hub: hub, database: database)
+                for agent in agents {
+                    try await MCPKeyGrants.follow(resource.what, agent: agent, giving: level != nil, store: store,
+                                                  hub: hub, database: database)
+                }
             case "secret":
                 // Signed for the central vault before the hub's grant, and its end after it (`GrantSigning`).
                 let grant = level.flatMap(SecretGrant.init(rawValue:))
-                if grant != nil {
-                    try await GrantSigning.grant(grant, login: resource.what, agent: agent, store: store, hub: hub, database: database)
-                }
-                _ = try await SecretsClient().grant(hub: hub, database: database, client: client,
-                                                    login: resource.what, agent: agent, grant: grant)
-                if grant == nil {
-                    try await GrantSigning.grant(nil, login: resource.what, agent: agent, store: store, hub: hub, database: database)
+                for agent in agents {
+                    if grant != nil {
+                        try await GrantSigning.grant(grant, login: resource.what, agent: agent, store: store, hub: hub, database: database)
+                    }
+                    _ = try await SecretsClient().grant(hub: hub, database: database, client: client,
+                                                        login: resource.what, agent: agent, grant: grant)
+                    if grant == nil {
+                        try await GrantSigning.grant(nil, login: resource.what, agent: agent, store: store, hub: hub, database: database)
+                    }
                 }
             case "drive", "gmail":
                 // The account is the unit: it belongs to the fleet, and this writes which agents may use it.
                 try await GoogleClient().saveAccess(hub: hub, database: database, client: client,
                                                     sha256: sha256, account: resource.what,
                                                     service: resource.kind == "drive" ? .drive : .gmail,
-                                                    access: resource.googleAccess(giving: agent, level: level))
+                                                    access: resource.googleAccess(giving: agents, level: level))
             default:
                 return String(l10n: "Founderizer cannot give this kind yet.")
             }
@@ -725,17 +877,18 @@ struct AccessSettings: View {
     private func disconnects(_ id: String, connected: Bool) -> Bool {
         guard agent == nil, let account = Self.googleAccount(id),
               store.state?.ui_features?.contains(Google.feature) == true else { return false }
-        return connected || working == "\(id) Disconnect"
+        return connected || lock.shows(.disconnect(resource: id))
             || left(account) != nil && !(reading?.cleanup(account: account).isEmpty ?? true)
     }
 
     /// The Disconnect of this account's card in its step (`GoogleDisconnectRow`).
     private func disconnectRow(_ id: String) -> some View {
         let account = Self.googleAccount(id) ?? ""
-        return GoogleDisconnectRow(step: working == "\(id) Disconnect" ? .working : disconnecting == id ? .asking : .button,
+        return GoogleDisconnectRow(step: lock.shows(.disconnect(resource: id)) ? .working
+                                    : card?.asksDisconnect(id) == true ? .asking : .button,
                                    refused: left(account)?.refused, enabled: canChange,
-                                   press: { disconnecting = id },
-                                   cancel: { disconnecting = nil },
+                                   press: { card?.askDisconnect(id, true) },
+                                   cancel: { card?.askDisconnect(id, false) },
                                    confirm: { Task { await disconnect(id: id, account: account) } })
     }
 
@@ -745,12 +898,12 @@ struct AccessSettings: View {
     /// that does not end well is kept under the account (`GoogleDisconnectLeft`), for the hub and generation that it
     /// ran on: while the page shows another, its line goes.
     private func disconnect(id: String, account: String) async {
-        guard canChange, !account.isEmpty, let database = store.state?.db else { return }
+        guard canChange, !account.isEmpty, let database = store.state?.db,
+              let ticket = lock.claim(.disconnect(resource: id)) else { return }
+        defer { lock.release(ticket) }
         let hub = store.hub, client = store.installation
         let name = GoogleDisconnectLeft.name(account, hub: hub, database: database)
-        working = "\(id) Disconnect"
         note = nil
-        defer { working = nil }
         var refused: String?
         do {
             _ = try await GoogleClient().disconnect(hub: hub, database: database, client: client, account: account)
@@ -775,10 +928,114 @@ struct AccessSettings: View {
         } catch {
             refused = String(l10n: "The hub did not take this change. Try again.")
         }
-        disconnecting = nil
-        if store.hub == hub, store.state?.db == database {
-            store.keep(refused.map(GoogleDisconnectLeft.init(refused:)), as: name)
-            if refused == nil, let open = shown?.id, Self.googleAccount(open) == account { shown = nil }
+        guard live(hub, database) else { return }
+        card?.askDisconnect(id, false)
+        store.keep(refused.map(GoogleDisconnectLeft.init(refused:)), as: name)
+        if refused == nil, let open = card?.id, Self.googleAccount(open) == account { card = nil }
+        await read()
+    }
+
+    // MARK: MCP server actions
+
+    /// True on the fleet's page for a custom MCP server (never Fleet's own built-in tools).
+    private func isCustomMCP(_ resource: FleetResource) -> Bool {
+        agent == nil && resource.kind == "tool" && resource.credential != "fleet"
+            && store.state?.ui_features?.contains(MCP.feature) == true
+    }
+
+    /// **Disconnect and Remove on a custom MCP server's card**, matching `GoogleDisconnectRow`: Disconnect drops the
+    /// hub's saved OAuth connection while keeping the server and grants; Remove asks one inline confirmation line and
+    /// deletes the server from the fleet and every agent.
+    private func mcpActionsRow(_ resource: FleetResource) -> some View {
+        let busy = lock.shows(.mcpAction(resource: resource.id))
+        let asking = card?.asksRemoveMCP(resource.id) == true
+        let showDisconnect = resource.credential == "oauth" && (mcpConnected?(resource.what) ?? true)
+        return VStack(alignment: .trailing, spacing: 8) {
+            if busy {
+                ProgressView().controlSize(.small).frame(minHeight: FormMetrics.control)
+            } else if asking {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle").font(IconMetrics.symbol(13)).foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text("This removes the MCP server from every agent and drops its saved sign-in.")
+                        .font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
+                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Cancel") { card?.askRemoveMCP(resource.id, false) }.buttonStyle(FleetOutlineButtonStyle())
+                        .accessibilityIdentifier("mcp-remove-cancel")
+                    Button("Remove") { Task { await removeMCP(resource) } }.buttonStyle(FleetDangerButtonStyle())
+                        .disabled(!canChange).accessibilityIdentifier("mcp-remove-confirm")
+                }
+            } else {
+                HStack(spacing: 8) {
+                    if showDisconnect {
+                        Button("Disconnect") { Task { await disconnectMCP(resource) } }
+                            .buttonStyle(FleetOutlineButtonStyle()).disabled(!canChange)
+                            .accessibilityIdentifier("mcp-disconnect")
+                    }
+                    Button("Remove") { note = nil; card?.askRemoveMCP(resource.id, true) }
+                        .buttonStyle(FleetDangerButtonStyle()).disabled(!canChange)
+                        .accessibilityIdentifier("mcp-remove")
+                }
+            }
+            if !asking && !busy, let note, note.slot == .mcp(resource.id) {
+                Text(note.text).font(FormMetrics.detail).foregroundStyle(.orange).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("mcp-action-refused")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    /// Drops the hub's saved OAuth tokens for one MCP server (`POST /ui/mcp/disconnect`); the server and agent holds stay.
+    private func disconnectMCP(_ resource: FleetResource) async {
+        guard canChange, let database = store.state?.db,
+              let ticket = lock.claim(.mcpAction(resource: resource.id)) else { return }
+        defer { lock.release(ticket) }
+        let hub = store.hub, client = store.installation
+        note = nil
+        var refused: String?
+        do {
+            try await MCPClient().disconnect(hub: hub, database: database, client: client, name: resource.what)
+        } catch let HubError.refusal(refusal) {
+            refused = refusal.words
+        } catch {
+            refused = String(l10n: "The hub did not take this change. Try again.")
+        }
+        guard live(hub, database) else { return }
+        if let refused { note = (.mcp(resource.id), refused, true) }
+        await read()
+    }
+
+    /// Removes one custom MCP server from the fleet and every agent (`POST /ui/team/mcp` with `delete: true`),
+    /// retrying once on a stale `team.json` revision (409).
+    private func removeMCP(_ resource: FleetResource) async {
+        guard canChange, var current = reading, let database = store.state?.db,
+              let ticket = lock.claim(.mcpAction(resource: resource.id)) else { return }
+        defer { lock.release(ticket) }
+        let hub = store.hub, client = store.installation
+        note = nil
+        var refused: String?
+        do {
+            for attempt in 1...2 {
+                do {
+                    try await MCPClient().delete(hub: hub, database: database, client: client,
+                                                 sha256: current.sha256, name: resource.what)
+                    break
+                } catch let error as HubError where error.conflict && attempt == 1 {
+                    current = try await ResourcesClient().read(hub: hub, database: database)
+                }
+            }
+        } catch let HubError.refusal(refusal) {
+            refused = refusal.words
+        } catch {
+            refused = String(l10n: "The hub did not take this change. Try again.")
+        }
+        guard live(hub, database) else { return }
+        card?.askRemoveMCP(resource.id, false)
+        if let refused {
+            note = (.mcp(resource.id), refused, true)
+        } else if card?.id == resource.id {
+            card = nil
         }
         await read()
     }
@@ -790,22 +1047,24 @@ struct AccessSettings: View {
     /// there is no account choice. The hub reads the folder with the account (`saveFolder` with no agent), and its card
     /// opens in this one's place, to give it to agents.
     @ViewBuilder private func addFolder(_ resource: FleetResource) -> some View {
-        if addingFolder == resource.id {
+        if let link = card?.folderLink(of: resource.id) {
             HStack(spacing: 8) {
-                TextField(text: $folderLink, prompt: Text(verbatim: "")) { Text("Paste the link of a Drive folder") }
-                    .fieldPlaceholder(String(l10n: "Paste the link of a Drive folder"), shows: folderLink.isEmpty).fleetField()
+                TextField(text: Binding(get: { card?.folderLink(of: resource.id) ?? "" },
+                                        set: { card?.setFolderLink($0, of: resource.id) }),
+                          prompt: Text(verbatim: "")) { Text("Paste the link of a Drive folder") }
+                    .fieldPlaceholder(String(l10n: "Paste the link of a Drive folder"), shows: link.isEmpty).fleetField()
                     .onSubmit { Task { await findFolder(resource) } }
                     .accessibilityIdentifier("drive-folder-link")
-                if working == "\(resource.id) folder" {
+                if lock.shows(.findFolder(resource: resource.id)) {
                     ProgressView().controlSize(.small)
                 } else {
                     Button("Add") { Task { await findFolder(resource) } }.buttonStyle(FleetPrimaryButtonStyle())
-                        .disabled(!canChange || folderLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!canChange || link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("drive-folder-add")
                 }
             }
         } else {
-            Button { folderLink = ""; note = nil; addingFolder = resource.id } label: {
+            Button { note = nil; card?.setFolderLink("", of: resource.id) } label: {
                 Text("Add folder").padding(.vertical, IconMetrics.reach).contentShape(Rectangle())
             }
             .buttonStyle(.plain).padding(.vertical, -IconMetrics.reach).font(FormMetrics.detail)
@@ -815,32 +1074,29 @@ struct AccessSettings: View {
 
     /// The hub reads the folder of the field's link with the card's account, and its card opens.
     private func findFolder(_ resource: FleetResource) async {
-        guard let reading, let database = store.state?.db else { return }
-        let link = folderLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !link.isEmpty, working == nil else { return }
+        guard let reading, let database = store.state?.db,
+              let link = card?.folderLink(of: resource.id)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !link.isEmpty, lock.idle else { return }
         // A folder that agents hold already opens its card: a write with no agent would take it from all of them.
         if let id = DriveFolder.id(in: link), let held = resource.folders?.first(where: { $0.id == id }) {
-            addingFolder = nil
-            folderLink = ""
-            shown = ShownResource(id: resource.folderKey(held.id))
+            card?.found(resource.folderKey(held.id), folder: nil, from: resource.id)
             return
         }
-        working = "\(resource.id) folder"
+        guard let ticket = lock.claim(.findFolder(resource: resource.id)) else { return }
+        defer { lock.release(ticket) }
+        let hub = store.hub
         note = nil
-        defer { working = nil }
         do {
-            let saved = try await GoogleClient().saveFolder(hub: store.hub, database: database, client: store.installation,
+            let saved = try await GoogleClient().saveFolder(hub: hub, database: database, client: store.installation,
                                                             sha256: reading.sha256, account: resource.what, folder: link,
                                                             access: [:])
-            let key = resource.folderKey(saved.folder.id)
-            addingFolder = nil
-            folderLink = ""
-            addedFolder = (key, saved.folder)
-            shown = ShownResource(id: key)
+            guard live(hub, database) else { return }
+            // Its card in this one's place, while this one is still open: a card that he closed meanwhile stays closed.
+            card?.found(resource.folderKey(saved.folder.id), folder: saved.folder, from: resource.id)
         } catch let HubError.refusal(refused) {
-            note = (resource.id, refused.words, true)
+            if live(hub, database) { note = (.card(resource.id), refused.words, true) }
         } catch {
-            note = (resource.id, String(l10n: "The hub did not take this change. Try again."), true)
+            if live(hub, database) { note = (.card(resource.id), String(l10n: "The hub did not take this change. Try again."), true) }
         }
     }
 
@@ -849,7 +1105,7 @@ struct AccessSettings: View {
     /// levels that add something to its whole Drive (`FleetResource.folderLevels`). No standing and no Remove: a folder
     /// goes when its last agent goes to No access.
     private func folderDetail(_ key: String, resource: FleetResource?, folderID: String) -> some View {
-        let folder = resource?.folders?.first(where: { $0.id == folderID }) ?? (addedFolder?.key == key ? addedFolder?.folder : nil)
+        let folder = resource?.folders?.first(where: { $0.id == folderID }) ?? card?.added(key)
         return VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 12) {
                 IconTile(symbol: Self.symbol("drive"))
@@ -859,7 +1115,7 @@ struct AccessSettings: View {
                     Text(resource?.what ?? "").font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
                 }
                 Spacer(minLength: 12)
-                Button("Done") { shown = nil; addedFolder = nil }.buttonStyle(FleetOutlineButtonStyle())
+                Button("Done") { card = nil }.buttonStyle(FleetOutlineButtonStyle())
                     .keyboardShortcut(.cancelAction).accessibilityIdentifier("resource-done")
             }
             if let resource, let folder, let kind = reading?.kind(of: resource) {
@@ -890,7 +1146,7 @@ struct AccessSettings: View {
         FormSection("Which agents may use it") {
             if let top = GoogleService.drive.levels.filter({ shared ? $0 != .write : true }).last, !agents.isEmpty {
                 FormRow("All agents", symbol: "person.3") {
-                    if working == "\(key) all" { ProgressView().controlSize(.small) }
+                    if lock.shows(.all(item: key)) { ProgressView().controlSize(.small) }
                     else {
                         Toggle("All agents", isOn: Binding(
                             get: { !agents.isEmpty && Set(folder.holders.map(\.agent)) == Set(agents) },
@@ -906,7 +1162,7 @@ struct AccessSettings: View {
                 let level = folder.holders.first { $0.agent == agent }?.level
                 let options = resource.folderLevels(for: agent, shared: shared)
                 FormRow(agent.agentLabel, mark: AgentGlyph(name: agent, size: GlyphSize.inline)) {
-                    if working == "\(key) \(agent)" { ProgressView().controlSize(.small) } else {
+                    if lock.shows(.level(item: key, agent: agent)) { ProgressView().controlSize(.small) } else {
                         FleetSelect("What \(agent.agentLabel) may do with \(folder.title)",
                                     options: [FleetOption("", "No access")]
                                         + options.map { FleetOption($0.rawValue, Self.levelName($0.rawValue, kind: resource.kind)) },
@@ -919,7 +1175,7 @@ struct AccessSettings: View {
                     }
                 }
             }
-            if let note, note.resource == key {
+            if let note, note.slot == .folder(key) {
                 FormRow(note.text, symbol: note.warning ? "exclamationmark.triangle" : "checkmark.circle") { EmptyView() }
             }
         }
@@ -928,25 +1184,27 @@ struct AccessSettings: View {
     /// One agent's level of one folder, or none.
     private func giveFolder(_ resource: FleetResource, folder: DriveFolder, key: String, to agent: String,
                             level: GoogleLevel?) async {
-        guard let reading, let database = store.state?.db else { return }
-        working = "\(key) \(agent)"
+        guard let reading, let database = store.state?.db,
+              let ticket = lock.claim(.level(item: key, agent: agent)) else { return }
+        defer { lock.release(ticket) }
+        let hub = store.hub
         note = nil
-        defer { working = nil }
         let said = await Self.writeFolder(resource, folder: folder.id, access: folder.access(giving: agent, level: level),
                                           sha256: reading.sha256, store: store, database: database)
+        guard live(hub, database) else { return }
         let done = level.map { String(l10n: "\(agent.agentLabel) has \(folder.title) at \($0.title).") }
             ?? String(l10n: "\(agent.agentLabel) no longer has \(folder.title).")
-        note = (key, said.refused ?? said.tookPlaceOf ?? done, said.refused != nil)
+        note = (.folder(key), said.refused ?? said.tookPlaceOf ?? done, said.refused != nil)
         await read()
     }
 
     /// Every agent that can hold the folder at this level gets it, in one write; or none of them keeps it.
     private func giveFolderAll(_ resource: FleetResource, folder: DriveFolder, key: String, agents: [String],
                                level: GoogleLevel?) async {
-        guard let reading, let database = store.state?.db else { return }
-        working = "\(key) all"
+        guard let reading, let database = store.state?.db, let ticket = lock.claim(.all(item: key)) else { return }
+        defer { lock.release(ticket) }
+        let hub = store.hub
         note = nil
-        defer { working = nil }
         var access: [String: GoogleLevel] = [:]
         if let level {
             for agent in agents where resource.folderLevels(for: agent, shared: folder.shared != false).contains(level) {
@@ -955,7 +1213,8 @@ struct AccessSettings: View {
         }
         let said = await Self.writeFolder(resource, folder: folder.id, access: access, sha256: reading.sha256, store: store,
                                           database: database)
-        if let words = said.refused ?? said.tookPlaceOf { note = (key, words, said.refused != nil) }
+        guard live(hub, database) else { return }
+        if let words = said.refused ?? said.tookPlaceOf { note = (.folder(key), words, said.refused != nil) }
         await read()
     }
 
@@ -983,10 +1242,10 @@ struct AccessSettings: View {
         // One "Who may give it" on the card (D-2): the row's, and no heading of the same words over it.
         FormSection(footer: StandingRows.words(resource.standing, reading: reading, kind: resource.kind).footer) {
             StandingRows(title: resource.title, kind: resource.kind, standing: resource.standing, levels: kind.levels, reading: reading,
-                         busy: working == resource.id, canChange: canChange) { next in
+                         busy: lock.shows(.standing(resource: resource.id)), canChange: canChange) { next in
                 Task { await save(next, for: resource) }
             }
-            if let note, note.resource == resource.id {
+            if let note, note.slot == .card(resource.id) {
                 FormRow(note.text, symbol: note.warning ? "exclamationmark.triangle" : "checkmark.circle") { EmptyView() }
             }
         }
@@ -1021,10 +1280,11 @@ struct AccessSettings: View {
     /// a standing that it would refuse in team.json, with its reason, and an old version (409), after which the new
     /// reading shows what is there now.
     private func save(_ standing: ResourceStanding, for resource: FleetResource) async {
-        guard canChange, let database = store.state?.db, let sha256 = reading?.sha256 else { return }
+        guard canChange, let database = store.state?.db, let sha256 = reading?.sha256,
+              let ticket = lock.claim(.standing(resource: resource.id)) else { return }
+        defer { lock.release(ticket) }
         let hub = store.hub, client = store.installation
-        working = resource.id; note = nil
-        defer { working = nil }
+        note = nil
         do {
             // A secret's place in the pool is signed for the central vault before the manager may give it, and its end
             // after (`GrantSigning`).
@@ -1037,23 +1297,27 @@ struct AccessSettings: View {
             if secret && standing == .ownerOnly {
                 try await GrantSigning.pool(false, login: resource.what, store: store, hub: hub, database: database)
             }
+            guard live(hub, database) else { return }
             await read()
-            if receipt.changed, case .grantable(let max, let to) = standing, let reading {
-                note = (resource.id, String(l10n: "The fleet manager may give \(resource.title) to \(reading.audienceWords(to)), at most \(AccessSettings.levelName(max, kind: resource.kind))."), false)
+            if receipt.changed, case .grantable(let max, let to) = standing, let reading, live(hub, database) {
+                note = (.card(resource.id), String(l10n: "The fleet manager may give \(resource.title) to \(reading.audienceWords(to)), at most \(AccessSettings.levelName(max, kind: resource.kind))."), false)
             }
         } catch {
+            guard live(hub, database) else { return }
             await read()
-            note = (resource.id, String(l10n: "Founderizer could not change this. \(Self.text(error))"), true)
+            if live(hub, database) { note = (.card(resource.id), String(l10n: "Founderizer could not change this. \(Self.text(error))"), true) }
         }
     }
 
     // MARK: reading
 
     /// Reads the resources every 15 seconds while the page shows, and again after 3 seconds when a read failed.
+    /// **A new hub or generation starts the page anew**: no card, no line and no write of the last one (its card's
+    /// Disconnect question, Add folder field and found folder went with the card; the write that goes on ends there).
     private func poll() async {
-        failedSince = nil; note = nil
+        failedSince = nil; note = nil; lock.reset(); opened = []
         // `-openResource <id>` opens one item's detail, so that card can be looked at without clicking to it.
-        shown = AppDefaults.store.string(forKey: "openResource").map(ShownResource.init)
+        card = AppDefaults.store.string(forKey: "openResource").map { AccessCard.resource(id: $0) }
         let start = ContinuousClock.now
         while !Task.isCancelled {
             let current = await read(since: start)

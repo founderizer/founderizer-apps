@@ -363,17 +363,22 @@ public sealed record NeedsLane
     public int EndedCount { get; }
 
     /// <summary><paramref name="sent"/>: requests whose answer is on its way, which leave the lane; <paramref name="held"/>:
-    /// requests that stay in it whatever else is true (one he answered a moment ago, while the answer settles).</summary>
+    /// requests that stay in it whatever else is true (one he answered a moment ago, while the answer settles);
+    /// <paramref name="later"/>: open requests that he set aside a moment ago, with their time (the Mac's laterPending),
+    /// which are in <see cref="Later"/> by that time before the hub's reading has it.</summary>
     public NeedsLane(IEnumerable<OwnerNeed> needs, double now, ScreenContext context, IReadOnlySet<long>? sent = null,
-                     IReadOnlySet<long>? held = null)
+                     IReadOnlySet<long>? held = null, IReadOnlyDictionary<long, double>? later = null)
     {
         sent ??= new HashSet<long>();
         held ??= new HashSet<long>();
+        later ??= new Dictionary<long, double>();
         var all = needs.ToList();
-        bool Snoozed(OwnerNeed n) => !held.Contains(n.Id) && !sent.Contains(n.Id) && n.IsLater(now);
-        bool Waits(OwnerNeed n) => held.Contains(n.Id) || (n.IsActiveOpen(now) && !sent.Contains(n.Id));
+        bool Asleep(OwnerNeed n) => n.IsLater(now) || n.IsOpen && later.ContainsKey(n.Id);
+        bool Snoozed(OwnerNeed n) => !held.Contains(n.Id) && !sent.Contains(n.Id) && Asleep(n);
+        bool Waits(OwnerNeed n) => held.Contains(n.Id) || (n.IsOpen && !Asleep(n) && !sent.Contains(n.Id));
         Open = all.Where(Waits).OrderByDescending(n => n.Id).ToList();
-        Later = all.Where(Snoozed).OrderBy(n => n.LaterUntil ?? 0).ThenByDescending(n => n.Id).ToList();
+        Later = all.Where(Snoozed).OrderBy(n => later.TryGetValue(n.Id, out var until) ? until : n.LaterUntil ?? 0)
+            .ThenByDescending(n => n.Id).ToList();
         // Owner API 1.274: a request that a new item replaced is no row of the ones that ended, and no count of them
         // (Activity.Drawn), unless his answer to it is on its way.
         var done = all.Where(n => !Waits(n) && !Snoozed(n) && (n.ReplacedBy is null || sent.Contains(n.Id)))

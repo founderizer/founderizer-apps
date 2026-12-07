@@ -26,8 +26,25 @@ public struct ChatWaiting: Equatable, Sendable {
     /// three), and a time to read is there for the owner who asks for it.
     public let detail: String?
 
-    public init(says: String, moving: Bool, detail: String? = nil) {
+    /// **Why the chat waits, as one closed value**: the mark (`symbol`) reads it, never the line's words, which are in
+    /// the language of the device (a Spanish "Límite de uso" was compared with the English words and got the clock).
+    public enum Reason: Equatable, Sendable {
+        /// The agent's own work: the line moves.
+        case working
+        /// The agent's usage limit: nothing of its runs until it resets.
+        case limited
+        /// The agent's server does not answer, or his message does not arrive.
+        case notAnswering
+    }
+
+    /// Why it waits.
+    public let reason: Reason
+
+    /// `reason`: nil takes the agent's work for a line that moves, and a server that does not answer for one that does
+    /// not.
+    public init(says: String, moving: Bool, detail: String? = nil, reason: Reason? = nil) {
         self.says = says; self.moving = moving; self.detail = detail
+        self.reason = reason ?? (moving ? .working : .notAnswering)
     }
 
     /// The one word for every part of this that is the agent's own work.
@@ -37,7 +54,12 @@ public struct ChatWaiting: Equatable, Sendable {
 
     /// The mark of a blocked wait: the one its state has on every screen (fix round 3, one mark per state), so a
     /// usage limit has the board's hourglass, and the other waits the clock.
-    public var symbol: String { says == Self.limited ? "hourglass" : "clock" }
+    public var symbol: String {
+        switch reason {
+        case .limited: "hourglass"
+        case .working, .notAnswering: "clock"
+        }
+    }
 
     /// What the hub knows about the owner's newest message to this agent.
     public enum Pending: Sendable, Equatable {
@@ -120,14 +142,15 @@ public struct ChatWaiting: Equatable, Sendable {
         if let limit {
             return ChatWaiting(says: limited, moving: false,
                                detail: limit.reset_known ? String(l10n: "\(who) is at its usage limit until \(until(limit.until)).")
-                               : String(l10n: "\(who) is at its usage limit."))
+                               : String(l10n: "\(who) is at its usage limit."), reason: .limited)
         }
         // Not the agent's work either: the hub is not hearing from its server, so the message sits where it is.
         if offline {
             return ChatWaiting(says: String(l10n: "Not answering"), moving: false,
-                               detail: String(l10n: "\(who) is not answering. Your message is kept and reaches it when it is back."))
+                               detail: String(l10n: "\(who) is not answering. Your message is kept and reaches it when it is back."),
+                               reason: .notAnswering)
         }
-        return ChatWaiting(says: working, moving: true)
+        return ChatWaiting(says: working, moving: true, reason: .working)
     }
 }
 

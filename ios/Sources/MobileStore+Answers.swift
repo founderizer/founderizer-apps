@@ -119,40 +119,76 @@ extension MobileStore {
         // behind this item's own answer that waits unsent a press changes nothing, as a press on an option does: only
         // his Try again moves that answer, and the words in the field are his to send with it
         guard canWrite(in: .need(needID)) || !waitsUnsent(for: needID) else {
-            waitingPresses[needID] = nil
+            dropWaitingPress(needID)
             return
         }
         setAnswerDraft(words, for: needID)
         guard !filesAreWaiting(for: Self.stageKey(need: needID)) else {
             // the newest press wins: an older press of this item that still waits goes with it
-            waitingPresses[needID] = nil
+            dropWaitingPress(needID)
             return
         }
         press(needID: needID, .words(words, files: readyFiles(for: Self.stageKey(need: needID))))
     }
 
     func press(needID: Int, _ press: WaitingPress) {
+        ticksBack[needID] = nil
         guard canWrite(in: .need(needID)) else {
             guard !waitsUnsent(for: needID) else {
                 // the newest press wins: an older press of this item that still waits goes with it
-                waitingPresses[needID] = nil
+                dropWaitingPress(needID)
                 return
             }
             wait(needID: needID, press)
             return
         }
-        waitingPresses[needID] = nil
+        dropWaitingPress(needID)
         Task { await send(needID: needID, press) }
     }
 
+    /// **Where one item's answer stands before it reaches the Outbox** (`answerStages`): it waits its 5 seconds with
+    /// Undo (`held`), with the timer that lets it go; or it waits until the hub can take it (`waiting`), with the
+    /// field's words of before that its Undo gives back and the watch that sends it. Each stage owns its task, and
+    /// every end of a stage ends its task: an Undo, a new answer, a refusal of login text, the change of hub or
+    /// generation. A watch of an answer that he took back never sends or drops the answer that he gave after it.
+    enum AnswerStage {
+        case held(HeldAnswer, timer: Task<Void, Never>)
+        case waiting(WaitingPress, draft: String?, watch: Task<Void, Never>)
+
+        var held: HeldAnswer? { if case .held(let held, _) = self { held } else { nil } }
+        var waitingPress: WaitingPress? { if case .waiting(let press, _, _) = self { press } else { nil } }
+        var task: Task<Void, Never> {
+            switch self { case .held(_, let task), .waiting(_, _, let task): task }
+        }
+    }
+
+    /// The item's stage ends, with its timer or its watch.
+    func endAnswerStage(_ need: Int) {
+        answerStages.removeValue(forKey: need)?.task.cancel()
+        ownTasks.forget(.answer(need))
+    }
+    /// A press of the item that waits for the hub goes; an answer that waits with Undo stays.
+    func dropWaitingPress(_ need: Int) { if answerStages[need]?.waitingPress != nil { endAnswerStage(need) } }
+    /// Every item's stage ends (`forgetGeneration`).
+    func endAllAnswerStages() {
+        for stage in answerStages.values { stage.task.cancel() }
+        answerStages = [:]
+        ownTasks.cancelAll { if case .answer = $0 { true } else { false } }
+    }
+
     /// **The press waits until the store can write in its scope, and goes then**, while its item is open on the hub and
-    /// generation of the press and it still means what he pressed.
-    func wait(needID: Int, _ press: WaitingPress) {
-        waitingPresses[needID] = press
-        waitingDrafts[needID] = nil
-        guard pressWaits[needID] == nil else { return }
+    /// generation of the press and it still means what he pressed. A press while one waits takes its place, and the
+    /// watch that runs sends it; an answer that waited with Undo gives its place up. `draft`: the field's words before
+    /// the agent's words of the press (`HeldAnswer.draft`), which its Undo gives back.
+    func wait(needID: Int, _ press: WaitingPress, draft: String? = nil) {
+        if case .waiting(_, _, let watch)? = answerStages[needID] {
+            answerStages[needID] = .waiting(press, draft: draft, watch: watch)
+            return
+        }
+        endAnswerStage(needID)
         let hub = hub, database = snapshot?.db
-        pressWaits[needID] = Task { [weak self] in
+        let watch = Task { [weak self] in
+            // (a cancelled watch is an ended stage: whoever ended it owns the item's stage now)
             while let store = self, !Task.isCancelled {
                 guard store.hub == hub, store.snapshot?.db == database, store.storageError == nil,
                       !store.waitsUnsent(for: needID),
@@ -160,18 +196,19 @@ extension MobileStore {
                       store.stillMeant(press, for: needID)
                 else { break }
                 if store.canWrite(in: .need(needID)) {
-                    store.waitingPresses[needID] = nil
-                    store.waitingDrafts[needID] = nil
-                    store.pressWaits[needID] = nil
+                    store.answerStages[needID] = nil
+                    store.ownTasks.forget(.answer(needID))
                     await store.send(needID: needID, press)
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(250))
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             }
-            self?.waitingPresses[needID] = nil
-            self?.waitingDrafts[needID] = nil
-            self?.pressWaits[needID] = nil
+            guard !Task.isCancelled else { return }
+            self?.answerStages[needID] = nil
+            self?.ownTasks.forget(.answer(needID))
         }
+        ownTasks.replace(.answer(needID), with: watch)
+        answerStages[needID] = .waiting(press, draft: draft, watch: watch)
     }
 
     // MARK: His answer waits 5 seconds, with Undo
@@ -221,7 +258,7 @@ extension MobileStore {
         let before = answerDraft(for: needID)
         setAnswerDraft(words, for: needID)
         let composer = Self.stageKey(need: needID)
-        guard !filesAreWaiting(for: composer) else { waitingPresses[needID] = nil; return }
+        guard !filesAreWaiting(for: composer) else { dropWaitingPress(needID); return }
         hold(needID, .words(words, files: readyFiles(for: composer)), draft: before)
     }
 
@@ -279,16 +316,20 @@ extension MobileStore {
     /// stands folded meanwhile, so none can come from it.
     func hold(_ needID: Int, _ press: WaitingPress, draft: String? = nil) {
         guard let database = snapshot?.db, openNeeds.contains(where: { $0.id == needID }) else { return }
-        guard !waitsUnsent(for: needID) else { waitingPresses[needID] = nil; return }
-        holdWaits[needID]?.cancel()
+        guard !waitsUnsent(for: needID) else { dropWaitingPress(needID); return }
+        // (his new answer takes the place of the one that waits, with Undo or for the hub, and of the ticks of an Undo)
+        endAnswerStage(needID)
+        ticksBack[needID] = nil
         let mark = UUID()
-        heldAnswers[needID] = HeldAnswer(hub: hub, database: database, press: press, draft: draft, mark: mark)
+        let held = HeldAnswer(hub: hub, database: database, press: press, draft: draft, mark: mark)
         let wait = answerWait
-        holdWaits[needID] = Task { [weak self] in
+        let timer = Task { [weak self] in
             do { try await Task.sleep(for: wait) } catch { return }
             guard let self, self.heldAnswers[needID]?.mark == mark else { return }
             self.releaseHeld(needID)
         }
+        ownTasks.replace(.answer(needID), with: timer)
+        answerStages[needID] = .held(held, timer: timer)
     }
 
     /// The answer that waits with Undo on `need`, on the hub and generation that the store reads and while the request
@@ -306,21 +347,32 @@ extension MobileStore {
     /// field. **While nothing left the phone**: during its wait with Undo, and while it waits for the hub or for this
     /// phone's key after that (`waitingPresses`), whose wait ends at its next look. Once its request is saved it does
     /// nothing: the answer went.
+    /// **Its timer or its watch ends with it** (#183): the watch of a press that he took back went on, and an answer that
+    /// he gave in the next quarter second met it.
     func undo(needID: Int) {
-        guard let held = heldAnswer(to: needID) else {
-            guard let press = waitingPresses.removeValue(forKey: needID) else { return }
-            if let draft = waitingDrafts.removeValue(forKey: needID) { setAnswerDraft(draft, for: needID) }
-            if case .ticked(let indexes) = press { ticksBack[needID] = indexes }
+        let taken: (draft: String?, press: WaitingPress)
+        if let held = heldAnswer(to: needID) {
+            taken = (held.draft, held.press)
+        } else if case .waiting(let waiting, let words, _)? = answerStages[needID] {
+            taken = (words, waiting)
+        } else {
             return
         }
-        holdWaits.removeValue(forKey: needID)?.cancel()
-        heldAnswers[needID] = nil
-        if let draft = held.draft { setAnswerDraft(draft, for: needID) }
-        if case .ticked(let indexes) = held.press { ticksBack[needID] = indexes }
+        endAnswerStage(needID)
+        if let draft = taken.draft { setAnswerDraft(draft, for: needID) }
+        if case .ticked(let indexes) = taken.press { ticksBack[needID] = (indexes, []) }
     }
 
-    /// The options that a card ticks again as it comes, once: those of an answer that he took back.
-    func restoredTicks(of need: Int) -> [Int] { ticksBack.removeValue(forKey: need) ?? [] }
+    /// The options that a card ticks again as it comes: those of an answer that he took back. **The copy of each tab
+    /// takes them once** (#183), by the tab on screen as it comes: the chat's copy on Chats and Needs you's on Needs you,
+    /// each when he opens its tab. The first copy took them away from the other, and a copy that comes again on the
+    /// same tab (a list that draws its row again at a scroll) takes none, so it never ticks again what he changed since.
+    func restoredTicks(of need: Int) -> [Int] {
+        guard var back = ticksBack[need] else { return [] }
+        guard back.takenOn.insert(tab).inserted else { return [] }
+        ticksBack[need] = back
+        return back.indexes
+    }
 
     /// **The answer that waits on this request goes now**, once: on the hub and generation of his press, while the
     /// request is open there, what he pressed still means it (`stillMeant`), and the request's own answer does not wait
@@ -330,17 +382,18 @@ extension MobileStore {
     /// of its own saw the store free for each of them, and the second one found the first in the Outbox and ended with
     /// nothing sent and no sign (the review of 21 November 2026).
     func releaseHeld(_ needID: Int) {
-        holdWaits.removeValue(forKey: needID)?.cancel()
-        guard let held = heldAnswers.removeValue(forKey: needID), current(held, needID) != nil,
-              stillMeant(held.press, for: needID), !waitsUnsent(for: needID) else { return }
-        wait(needID: needID, held.press)
-        // the field's words of before, which Undo gives back while the press waits
-        if waitingPresses[needID] == held.press, let draft = held.draft { waitingDrafts[needID] = draft }
+        guard case .held(let held, let timer)? = answerStages[needID] else { return }
+        timer.cancel()
+        answerStages[needID] = nil
+        ownTasks.forget(.answer(needID))
+        guard current(held, needID) != nil, stillMeant(held.press, for: needID), !waitsUnsent(for: needID) else { return }
+        // (with the field's words of before, which Undo gives back while the press waits)
+        wait(needID: needID, held.press, draft: held.draft)
     }
 
     /// Every answer that waits goes now: when the app leaves the front, and before it can end there.
     func releaseHeldAnswers() {
-        for need in Array(heldAnswers.keys).sorted() { releaseHeld(need) }
+        for need in heldAnswers.keys.sorted() { releaseHeld(need) }
     }
 
     /// A press on the agent's words still means them while the field holds those words and the answer has the files
@@ -356,6 +409,9 @@ extension MobileStore {
         if case .words(let words, _) = press {
             let composer = Self.stageKey(need: needID)
             guard await freshFiles(for: composer) != nil else { return }
+            // **a newer answer that he gave while the files went up again wins** (S1): this press is older, and it
+            // neither goes nor takes the place of a newer answer that waits with Undo or for the hub
+            guard answerStages[needID] == nil else { return }
             // another write began while a file went up again: the press waits for it, with the files of now (`wait`)
             guard canWrite(in: .need(needID)) else { return wait(needID: needID, .words(words, files: readyFiles(for: composer))) }
         }
@@ -406,15 +462,70 @@ extension MobileStore {
 
     func canCorrect(_ item: MobileChatItem, in name: String) -> Bool { correctable(in: name)?.key == item.key }
 
+    /// **A Correct opens the one correction of the phone, and keeps the owner's words of the one that was open**: its
+    /// changed words go into its own chat's draft (`keepChangedWords`), as when a newer message ends it, so that a
+    /// Correct in another chat drops nothing that the owner typed (a reader of T11). A second Correct of the message
+    /// that the owner corrects keeps that correction as it is, with its words. **The correction holds the hub's own
+    /// item of the message, and its field starts from the words that the bubble shows**: with `edit_in_place` the
+    /// bubble shows the words of a correction that waits (`ChatPage.lines`), and they are the owner's words, not the
+    /// message's (readers of T11: taken as the message's, they went with the next end of the correction).
     func beginCorrection(_ item: MobileChatItem, in name: String) {
         guard canCorrect(item, in: name) else { return }
-        correcting = item
-        correctionText = item.text
+        if let open = correction {
+            if (open.agent ?? name) == name, open.item.key == item.key { return }
+            keepChangedWords(of: open)
+        }
+        let own = items(for: name).first { $0.key == item.key } ?? item
+        correction = ChatCorrection(agent: name, item: own, text: item.text)
     }
 
     func cancelCorrection() {
-        correcting = nil
-        correctionText = ""
+        correction = nil
+    }
+
+    /// **A correction whose message is no longer the one that the phone corrects ends, and keeps the owner's words**
+    /// (a reader of T11, MUST): a newer message of this phone in this chat took its place (one that waited on a
+    /// slow link, a link shared from the Share sheet), and the phone offers only its last message to correct. Words
+    /// that the owner changed go into the chat's draft, after the words that it holds, so that nothing typed is lost;
+    /// words that did not change are the message itself, and end with the correction. While the chat has no message
+    /// to correct (corrections off, a chat that takes no message), the correction stays as it was.
+    func correctionMoved(in name: String) {
+        guard let open = correction, open.agent == name, let now = correctable(in: name), now.key != open.item.key
+        else { return }
+        correction = nil
+        keepChangedWords(of: open)
+    }
+
+    /// The words of a correction that ends unsent, when the owner changed them, go into its chat's draft: words that
+    /// did not change are the message itself; the words of a correction of that message that the Outbox still holds
+    /// go with that request (its receipt, or its Discard: `giveBack`), so they never stand twice; and `sent` are the
+    /// words that its receipt says went. An old correction with no chat (`correcting`) has no draft for them.
+    func keepChangedWords(of open: ChatCorrection, besides sent: String? = nil) {
+        guard let name = open.agent else { return }
+        let words = open.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, words != open.item.text.trimmingCharacters(in: .whitespacesAndNewlines),
+              words != sent?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !outboxQueue.allRequests.contains(where: {
+                  $0.replacesRequestID == open.item.key
+                      && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == words
+              }) else { return }
+        keepInDraft(open.text, for: name)
+    }
+
+    /// **Words of the owner that leave a correction go into the chat's draft**: into an empty draft, or after the
+    /// draft's own words and a blank line, so that nothing that the owner typed is lost.
+    func keepInDraft(_ words: String, for name: String) {
+        let draft = draft(for: name)
+        setDraft(draft.isEmpty ? words : draft + "\n\n" + words, for: name)
+    }
+
+    /// The words that `keepInDraft` or a Discard (`giveBack`) put into a chat's draft that held `before`: all of a
+    /// draft that was empty, else what follows its words and a blank line.
+    nonisolated static func wordsGivenBack(to before: String, now: String) -> String {
+        guard now != before else { return "" }
+        if before.isEmpty { return now }
+        guard let kept = now.range(of: before + "\n\n", options: .anchored) else { return "" }
+        return String(now[kept.upperBound...])
     }
 
     /// Sends the correction of the message that the owner opened. The original message and the work that followed it
@@ -422,8 +533,10 @@ extension MobileStore {
     /// (`send(to:keeping:)`): decided once, on the words that it would send. A correction has its own hold: the Keep
     /// it of a message, or of another correction, sends nothing here.
     @discardableResult func sendCorrection(in name: String, keeping kept: ChatKeyHold? = nil) async -> ChatKeyHold? {
-        guard let item = correcting, canCorrect(item, in: name) else { return nil }
-        let hold = ChatKeyHold(agent: name, replaces: item.key, words: correctionText)
+        // (the correction of this chat: one that he opened in another chat is not this composer's, #188)
+        guard let open = correction(in: name) else { return nil }
+        let item = open.item
+        let hold = ChatKeyHold(agent: name, replaces: item.key, words: open.text)
         return await sendChat(hold, kept: kept) { save(hold.words, recipient: name, replaces: item.key) }
     }
 }

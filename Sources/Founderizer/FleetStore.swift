@@ -21,13 +21,19 @@ final class FleetStore {
     let updates = AppAutoUpdate()
     /// What each page read last, so a page that opens again draws it at once (`PageReadings.swift`).
     let readings: PageReadings
+    /// **Where this launch is, in one value** (`LaunchPhase`): `launched` and `firstReadEnded` read it, so no state can
+    /// say that the first read ended while the window still draws its background only. It only moves forward
+    /// (`launchQuietPassed`, `firstReadHasEnded`), and each step is written once, not at each read.
+    var launchPhase = LaunchPhase.starting { didSet { syncFreshness() } }
+    /// The second that the window waits for the first read before it draws (`start`), until that read ends.
+    @ObservationIgnored var launchQuiet: Task<Void, Never>?
     /// **The first read of this launch has answered, or a second has gone by.** Until then the window draws its
     /// background only: the first-run wizard showed for the 75–86 ms of that read at every launch of an app that
     /// has a fleet (`FleetView.firstRun`).
-    var launched = false
+    var launched: Bool { launchPhase >= .drawn }
     /// **The launch's first read of the fleet's state has ended**, with an answer or without one. Until then the
     /// reading that this Mac kept from its last launch is current (`isFresh`, `StateReading`).
-    var firstReadEnded = false
+    var firstReadEnded: Bool { launchPhase == .firstReadEnded }
     /// **This hub address has answered this Mac before**, at this launch or an earlier one. A Mac that has read its
     /// hub never shows the first-run wizard while it waits for it (`FleetView.firstRun`): "Set up your fleet" filled
     /// the window at 8 of 8 launches until the first read answered.
@@ -72,14 +78,34 @@ final class FleetStore {
         // Each agent's role, for every line of the app that names an agent (`AgentNames`): its name, and its role
         // beside it where the agent is an entry of its own (the owner's answers of 22 November 2026).
         didSet {
-            if oldValue?.db != state?.db { copies.show(hub: hub, database: state?.db) }
+            // One more first: every piece of this reading that the lines below work out is kept for this reading.
+            readingCount += 1
+            // **The work that the read did away from the main thread** (`ReadingPrep`): only the prep of this very state.
+            let prep = pendingPrep.flatMap { $0.made(state) ? $0 : nil }
+            pendingPrep = nil
+            if oldValue?.db != state?.db {
+                copies.show(hub: hub, database: state?.db)
+                // the words of a fleet that he left, or of its database before, leave memory (`MessageText.clearCache`),
+                // and the next reading's are of no mark yet (`settleWords`)
+                if oldValue != nil { MessageText.clearCache() }
+                appliedMask = nil
+            }
             AgentNames.shared.read((state?.agents ?? []).map { ($0.name, $0.title) })
             AvatarTeams.read(state?.agents ?? [])     // the avatar that the hub keeps for each agent (UI-API 1.426)
             askedByMeCache = nil
-            askCache = nil; subtaskWaitsCache = nil; waitingCache = [:]; workCards = [:]
-            boardCache = nil; boardSlices = [:]
-            openTasksByAgent = Dictionary(grouping: (state?.windowTasks ?? []).lazy.filter { !$0.isTerminal }, by: \.owner)
-            if let state, let cache = clientStateDB,
+            // what the read worked out away from the main thread for this reading, else made at the first draw that asks
+            askCache = prep?.asks; subtaskWaitsCache = nil; waitingCache = [:]; workCards = prep?.workCards ?? [:]
+            waitingReadings = prep?.waitingReadings ?? [:]
+            boardSlices = [:]
+            baseBoardCache = nil
+            extraBoardsCache = (readingCount, [:])
+            clientStateKept = nil; needsBook = nil; presenceKept = nil; usageBarsKept = nil
+            if let board = prep?.board { baseBoardCache = (readingCount, board, prep?.boardIDs ?? []) }
+            openTasksByAgent = prep?.openTasksByAgent
+                ?? Dictionary(grouping: (state?.windowTasks ?? []).lazy.filter { !$0.isTerminal }, by: \.owner)
+            if let latest = prep?.latestReports {
+                newestReplies = latest
+            } else if let state, let cache = clientStateDB,
                let latest = try? cache.latestReports(agents: state.agents.map(\.name)) {
                 newestReplies = latest
             } else {
@@ -91,12 +117,12 @@ final class FleetStore {
             closeAnsweredTakeOvers()        // owner feature need_takeover: the way in closes at his answer
             forgetFilesOfAnotherFleet()     // a new hub or database numbers its files from 1 again
             dropUnsendableGuidanceFiles()   // a task's box that can send no more keeps no file
-            JobColumns.shared.note(boardState ?? state)
+            JobColumns.shared.note(boardState)      // the board that the prep made, or one read now and kept (R24)
             blocksDrawn = blocksTaken       // the blocks that this state was joined with (`showOlder`)
+            syncFreshness()
             // **The card over the window shows only what this reading lists** (`DetailCard.kept`): a task or a job that
             // the hub lists no more, another hub or generation, or a moment with no reading closes it, and nothing opens
             // it again. `-openPage task.<id>` opens it at the first reading (`askedCard`).
-            readingCount += 1
             if let asked = askedCard, state != nil {
                 askedCard = nil
                 keepDetail(DetailCard(asked).kept(in: state, board: state.flatMap { levelsBoard($0) }, before: nil))
@@ -108,11 +134,27 @@ final class FleetStore {
     /// One more at each reading of the hub: the job levels of the card are worked out once for each (`detailLevels`).
     @ObservationIgnored var readingCount = 0
     @ObservationIgnored var levelsCache: (card: DetailCard, reading: Int, levels: DetailLevels)?
+    /// **The board's reading of this reading, worked out once for it** (`baseBoard(of:)`): the jobs, the asks, his list
+    /// "Asked by me", the subtasks' waits and the job columns all read the same board, and each worked it out alone on
+    /// the main thread (77 % of its time in a profile of a large fleet). `ids`: the tasks that it holds.
+    @ObservationIgnored var baseBoardCache: (reading: Int, state: HubState, ids: Set<Int>)?
+    /// The board's readings of this reading with more tasks than the board holds (`including:`), by those tasks.
+    @ObservationIgnored var extraBoardsCache: (reading: Int, byExtra: [Set<Int>: HubState]) = (-1, [:])
+    /// The work of a read away from the main thread, for the state that it sets next (`ReadingPrep`, `state`).
+    @ObservationIgnored var pendingPrep: ReadingPrep?
+    /// `clientStateDB` as it was found for this reading, these heads of the blocks and this open cache.
+    @ObservationIgnored var clientStateKept: (reading: Int, heads: Int, store: ObjectIdentifier?, cache: ClientStateDB?)?
+    /// One more at each change of `indexedHeads` (`clientStateKept`).
+    @ObservationIgnored var indexedHeadsVersion = 0
+    /// The Needs-you items of this reading, sorted out once for it (`openNeeds`, `needs(by:)`, `openNeeds(by:)`).
+    @ObservationIgnored var needsBook: NeedsBook?
+    /// Each agent's presence and thinking for this reading and each value of what else they read (`presenceBook()`).
+    @ObservationIgnored var presenceKept: PresenceBook?
+    /// Each agent's usage bar for this reading and its freshness (`usageBars()`).
+    @ObservationIgnored var usageBarsKept: (reading: Int, isFresh: Bool, bars: [String: UsageBar])?
     /// The card that this start was asked to open on (`FleetStore.askedDetail`), until the first reading.
     @ObservationIgnored var askedCard = FleetStore.askedDetail
     @ObservationIgnored var askCache: [Ask]?
-    /// The board's reading of this state (`boardState`), once it was made.
-    @ObservationIgnored var boardCache: HubState?
     /// The Tasks page's boards of this state, by period, agent and page (`boardSlice`).
     @ObservationIgnored var boardSlices: [BoardSliceKey: (state: HubState, folded: Int, deferred: [ActivityColumn: Int])] = [:]
     @ObservationIgnored var answeredCache: (reading: Int, tasks: [Int: FleetTask?],
@@ -128,6 +170,8 @@ final class FleetStore {
     /// (`chatWaiting(for:onItsWay:answers:)`): the chat's line, the rows of his asks and each agent's row of the sidebar
     /// (`thinks`) read it at each draw, and each read filters every message and reply of the fleet.
     @ObservationIgnored var waitingCache: [WaitingKey: ChatWaiting?] = [:]
+    /// Each agent's narrow reading of its chat's wait, read with this reading away from the main thread (`ReadingPrep`).
+    @ObservationIgnored var waitingReadings: [ReadingPrep.Waiting: HubState] = [:]
     @ObservationIgnored var workCards: [String: WorkCard] = [:]
     @ObservationIgnored var workedOut = WorkedOut()
     /// How many times the window's body ran (`FleetView`): a key of his draws the composer alone (`ComposerScope`), and a
@@ -137,6 +181,13 @@ final class FleetStore {
     /// draw of a long chat to its newest rows (`ManagerView.firstRows`) and the later draws to all of them.
     @ObservationIgnored var chatDraws: [String: (first: Int, last: Int)] = [:]
     var chatTimeline = ChatTimeline()
+    /// What the timeline of the cache was made for (`updateTimeline`): a change that touches no chat keeps it, with the
+    /// pages and counts that it read.
+    @ObservationIgnored var timelineMark: TimelineMark?
+    /// **The database and the logins' mark whose words the cache of blocks holds** (`MessageText`, `settleWords`), or
+    /// nil after another fleet or database, before the first reading: for every timeline, of the cache or of a reading's
+    /// own rows, made at a launch, ahead or at a draw. A mark of nil is no mask, or none known.
+    @ObservationIgnored var appliedMask: (db: String, mask: String?)?
     /// The first-run wizard holds the window, after the hub it installed has answered. It is set and cleared by
     /// the wizard itself, and never kept: a later start of the app begins with no hold.
     var firstRunHolds = false
@@ -144,6 +195,9 @@ final class FleetStore {
     /// page by a fixed name, its title, whether its work runs. The window's wizard keeps it current; `.none` when no
     /// first run shows. Typed values only, never a value of a field.
     var setupSnapshot = SetupFirstRun.none
+    /// The mark of the wizard's view that wrote `setupSnapshot` last: a view that goes clears it only while it is its
+    /// own, never after the next view of the wizard wrote its page.
+    @ObservationIgnored var setupSnapshotMark: UUID?
     /// **The first run's build at a provider, and Add server's** (`setup_diagnosis`), kept by their writer, because both
     /// can be in work at one time: nil while that model told nothing (`SetupChannel.reports`).
     var firstRunBuild: ReachFacts.BuildFacts?
@@ -159,10 +213,14 @@ final class FleetStore {
     /// sets it, as it sets `notifications.showWindow`.
     var reportAsk: ReportAsk?
     @ObservationIgnored var openReportWindow: (() -> Void)?
+    /// **The welcome page in front of an unfinished setup, in one value** (`WelcomeGate`): `.none` when this start
+    /// opened on no hub that had answered this Mac before, `.stands` until it is passed, and `.passed` for the rest of
+    /// the start. Only `.stands` moves to `.passed` (`passWelcome`), and only Start again (`forgetFleet`) ends it.
+    var welcomeGate = WelcomeGate.none
     /// **The hub's address had answered this Mac in an earlier start of the app.** Only then can a setup be one that
     /// an earlier start left unfinished (`welcomeCovers`): a first run of this start went through the welcome page
     /// already.
-    @ObservationIgnored var startedWithFleet = false
+    var startedWithFleet: Bool { welcomeGate != .none }
     /// A program for the welcome page's second way is on this Mac (`AgentPrograms`), read one time, when the page
     /// could first show: without one that page has only the way that leads to the page behind it.
     @ObservationIgnored lazy var offersAgent = !AgentPrograms.found().isEmpty
@@ -171,7 +229,7 @@ final class FleetStore {
     /// build of a server ran (`watchWork`), when the manager got its server, or by another hub's address. It is only
     /// ever set, so the page never comes back in the same start,
     /// whatever comes after (a second sign of `founderizer-cli guide` too).
-    var welcomePassed = false
+    var welcomePassed: Bool { welcomeGate == .passed }
     /// The first option of a Needs-you item for his phone (API 1.95) asked for the Add device picture: the Devices
     /// group of Settings › Servers makes its code at once, as its own Add device does, and clears this.
     var addDeviceAsked = false
@@ -193,7 +251,7 @@ final class FleetStore {
             let same = takeOverCard.map { $0.id == old.id && $0.hub == old.hub && $0.database == old.database } ?? false
             guard !same else { return }
             takeOverCardClosed(old)
-            if detail == nil { markRepliesSeen() }          // the chat that the card covered shows again
+            markRepliesSeen()           // the chat that the card covered shows again, unless another card covers it
         }
     }
     /// What the open take-over card does (`TakeOverScreen`): made and started with the card, stopped at its close.
@@ -215,12 +273,12 @@ final class FleetStore {
         didSet {
             // The first page the app chose for itself is no step he can go back to; a step of Back or Forward is not
             // one he opened.
-            if homeChosen, !stepping { history.went(from: oldValue, to: destination) }
+            if homeChosen, pageCause != .stepped { history.went(from: oldValue, to: destination) }
             // The owner left the manager's page: the welcome page in front of its setup is passed for this start
             // (`WelcomeRules.leaves`; before `homeChosen` is set, so the app's own first page passes nothing).
-            if startedWithFleet, !welcomePassed,
+            if welcomeGate == .stands,
                WelcomeRules.leaves(chosen: homeChosen, fromManager: oldValue == managerPage,
-                                   changed: destination != oldValue) { welcomePassed = true }
+                                   changed: destination != oldValue) { passWelcome() }
             homeChosen = true
             // The page he left opens at the next start (`keptPage`); every other page leaves none.
             let kept = Self.keptName(destination, detail: detail)
@@ -230,14 +288,17 @@ final class FleetStore {
             // of the card that leads out of it (the agent's chat, the server's page, "Sign in again", a name or "Open"
             // in a request's words) opens its page, and the card would stand over it. Every writer of the page is a
             // press of the owner's, but these, which keep it: a page that only takes another name or shows as another
-            // page (`stepping`: Back, Forward, a server's new name, `standIn`; `keepsDetail`: the manager's new name).
-            if !stepping, !keepsDetail, detail != nil { detail = nil }
+            // page (`PageCause.stepped`: Back, Forward, a server's or an agent's new name, `standIn`; `.renamed`: the
+            // manager's new name).
+            if pageCause == .opened, detail != nil { detail = nil }
             // A secret's card over the page goes with the page that it stood over (`secretCard`).
             if destination != oldValue, secretCard != nil { secretCard = nil }
             // The agent task-cost drilldown modal goes with the page that opened it (`agentTasks`).
             if destination != oldValue, agentTasks != nil { agentTasks = nil }
             // A chat that `setup_show` just opened keeps its mark; every other change of page ends it (`ShownPage`).
             if shown.chat != nil { shown.went(to: destination.agentTab == .chat ? destination.agentName : nil) }
+            // The words that he typed on the page that he left are on the disk now, not half a second later (`noteDraft`).
+            flushDrafts()
             markRepliesSeen()
             // The launch's first read reads the pages; a page chosen before it needs no read of its own.
             if launched {
@@ -277,8 +338,6 @@ final class FleetStore {
     /// **The forms of key requests in the job level of the card**, outside its two builds (`keptKeyForm`): memory only,
     /// and they go with the card and with each change of its level.
     @ObservationIgnored var detailKeyForms: [Int: SecretValueKept] = [:]
-    /// A page that takes another name while the card shows: it keeps the card (`destination`).
-    @ObservationIgnored var keepsDetail = false
 
     /// The card's check of a result has its form open (`TaskDetail`, `OutcomeFormOpen`).
     @ObservationIgnored var detailHoldsEscape = false
@@ -291,8 +350,9 @@ final class FleetStore {
     /// **The pages he opened, for Back and Forward** (the owner, 3 November 2026: "2 buttons to go back and forth between
     /// pages while navigating the app, like in codex"), as a browser keeps them (`PageHistory`).
     var history = PageHistory<Destination>()
-    /// A step of Back or Forward is under way: it is not a page he opened himself.
-    @ObservationIgnored var stepping = false
+    /// **Why the page changes now** (`PageCause`, `go(to:as:)`): a page he opened, a step that is not one (Back,
+    /// Forward, a stand-in, a server's or an agent's new name), or the manager's new name. `.opened` outside a change.
+    @ObservationIgnored var pageCause = PageCause.opened
     /// **The agents that Add agent added on this Mac, until their chat opens** (hub address, generation and name, as
     /// `unplaced`): their setup, then their "Setting up", fill the window, also after × and after the app starts again.
     /// A fresh reading ends them (`noteAdded`); a deactivated or signed-out agent that ran before is never on it.
@@ -321,19 +381,41 @@ final class FleetStore {
     /// where", and his words went to the chat's box): a key that the chat would send to its box goes to that field
     /// (`FleetView.typeIntoBox`), and `clarifyKeys` tells the field to take the keyboard. Memory only.
     var clarifying: (need: Int, words: String)?
+    /// **The open Needs clarification field of a chat (`clarifying`) has not had the cursor yet**: the id of its need,
+    /// set when the owner opens the field (`NeedAnswerBox.openClarify`), and cleared when the field first takes the
+    /// cursor or its card closes the route (`leaveClarify`). Another end of the route (a 422, another fleet) can leave
+    /// it set: the rule compares it with the route's need, so it then holds nothing. Memory only.
+    var clarifyAwaitsCursor: Int?
     /// A count that the open Needs clarification field of a chat watches: at each change it takes the keyboard.
     var clarifyKeys = 0
+
+    /// **A chat's box leaves the keyboard to a card's Needs clarification field only while that field waits for its
+    /// first cursor** (`FleetView.boxLeavesKeys`, when the window comes back and when a correction ends): the owner's
+    /// case of 21 November 2026 ("I clicked on discuss and typed"), where the keys came before the field was drawn. A
+    /// field that had the cursor and lost it (the owner clicked or selected elsewhere) holds nothing there: the box
+    /// takes the keyboard, as the owner's rule of 16 November says, so that words typed after ⌘Tab do not go to a card
+    /// that can be out of view, whose Return sends them as a clarification. At other times, a key typed with no cursor
+    /// still goes to the open field (`FleetView.typeIntoBox`). A card of another chat holds nothing
+    /// (`NeedClarify.field`).
+    func clarifyHoldsBox(chat name: String) -> Bool {
+        guard let open = clarifying, clarifyAwaitsCursor == open.need else { return false }
+        return NeedClarify.field(open: open.need, chat: name, needs: state?.needs ?? []) != nil
+    }
     /// A message of one agent's chat that the chat scrolls to as it shows, then forgets: a match of the search card
     /// (`SearchPalette`, "In messages").
     var chatFocus: ChatFocus?
     var secretRefusals = 0
     /// Add secret over the window, from a chat's key button or from the guard of a pasted key: memory only, because a
     /// pasted key is in it until the form takes it.
-    var secretForm: SecretPreset?
+    var secretForm: SecretPreset? {
+        didSet { if oldValue != nil, secretForm == nil { markRepliesSeen() } }     // it covered the chat (`chatCover`)
+    }
     /// **A secret's own card over the page where he is** (`showSecret(named:)`, `SecretsPage(card:)`): the key badge of
     /// a request's card opens it. Memory only. A change of page closes it (`destination`), and nothing else moves: Done,
     /// Esc and a click outside leave him on the page that he was on.
-    var secretCard: SecretCard?
+    var secretCard: SecretCard? {
+        didSet { if oldValue != nil, secretCard == nil { markRepliesSeen() } }     // it covered the chat (`chatCover`)
+    }
     /// The question of the guard of a pasted or typed key, for one composer.
     var heldKey: HeldKey?
     var editingMessage: OwnerMessage?
@@ -342,12 +424,16 @@ final class FleetStore {
     /// alone (`correctionKey`), and a press that waits goes only while it is still open (`sendEdit`). A new correction
     /// of the same message is another one.
     var editID = UUID()
-    /// Rename… or Deactivate from an agent's row (`AgentMenu`): its Runs on takes it when it opens, and clears it.
+    /// Deactivate from an agent's row (`AgentMenu`): its Runs on takes it when it opens, and clears it.
     var agentAction: AgentActionRequest?
     /// Delete… from an agent's menu: its confirmation stands over the window until he answers it (`AgentDeleteCard`).
-    var deleting: AgentDeleteRequest?
+    var deleting: AgentDeleteRequest? {
+        didSet { if oldValue != nil, deleting == nil { markRepliesSeen() } }       // it covered the chat (`chatCover`)
+    }
     /// **Shared agent task-cost drilldown modal** (`AgentTasksModal`): opened from `Agents` and `Settings › Stats`.
-    var agentTasks: AgentTasksCard?
+    var agentTasks: AgentTasksCard? {
+        didSet { if oldValue != nil, agentTasks == nil { markRepliesSeen() } }     // it covered the chat (`chatCover`)
+    }
     /// Opens the shared agent task-cost drilldown modal for `agent` without navigating away.
     func showAgentTasks(_ agent: String, period: Int = 30) {
         agentTasks = AgentTasksCard(agent: agent, initialPeriod: period)
@@ -357,7 +443,7 @@ final class FleetStore {
     /// clears it.
     var knowledgeRead: String?
     var agentDrafts: [String: String] {
-        didSet { AppDefaults.store.set(agentDrafts, forKey: "agentDrafts") }
+        didSet { noteDraft("agentDrafts") }
     }
     /// **The words of each task's guidance box** (`TaskSteering`), by its key (`stageKey(task:database:)`): the store's,
     /// as a chat's draft is, so a guidance that a later read confirms also empties its box (`finish`), and a second
@@ -389,16 +475,45 @@ final class FleetStore {
 
     var addressText: String
     var hub: URL {
-        didSet { if oldValue != hub { copies.show(hub: hub, database: state?.db) } }
+        // another hub, also "Start again" (`forgetFleet`): no words of the hub before stay in memory, and no read of it
+        // that is on its way comes in (`hubGeneration`)
+        didSet {
+            guard oldValue != hub else { return }
+            copies.show(hub: hub, database: state?.db)
+            hubGeneration &+= 1
+            MessageText.clearCache(); appliedMask = nil
+        }
     }
+    /// **One more at each other hub, at each connect and at each "Start again"** (`connect`, `forgetFleet`): a read that
+    /// began before one of them comes in no more (`readState`), also when the store is at the same hub's address again.
+    @ObservationIgnored var hubGeneration: UInt64 = 0
+    /// **The next cursor read takes a whole snapshot** (`connect`, `forgetFleet`): an abandoned read that moved the
+    /// cache's cursor or mask before `hubGeneration` moved cannot leave the window behind on an empty delta.
+    @ObservationIgnored var forceWholeRead = false
     var outboxQueue = OutboxQueue()
-    var refreshing = false
-    var connectionError: String?
+    var refreshing = false { didSet { syncFreshness() } }
+    var connectionError: String? { didSet { syncFreshness() } }
+    /// **What the marks of freshness read, worked out at each change of what they are made of** (`syncFreshness`):
+    /// `isFresh`, `marksMove`, `answersWrites`, `writesNow` and `connectionLabel` read this alone, so a read of the hub
+    /// that changes none of them draws no view again. Every view that read them drew again every three seconds.
+    var freshness = FreshnessState(isFresh: false, marksMove: false, answersWrites: false, writesNow: false,
+                                   hasAnswered: false, connecting: false)
+    /// The task that ends the 12 seconds of writes after the hub's last answer at that moment (`watchWrites`).
+    @ObservationIgnored var writesEnd: Task<Void, Never>?
+    /// One more at each change of the kind of the last read's failure (`lastReadError`), which the link watches
+    /// (`SetupChannel.watch`).
+    var readErrorToken = 0
+    @ObservationIgnored var lastErrorKind = ReachFacts.ReadKind.none
     /// The reads of `/ui/state` that failed in a row; the connection error waits for enough of them (`HubReach.tells`).
     @ObservationIgnored var failedReads = 0
     /// Why the last read of `/ui/state` failed, or nil after one that answered: the first run tries again only a hub
     /// that refused at once (`HubReach.worthAgain`).
-    @ObservationIgnored var lastReadError: Error?
+    @ObservationIgnored var lastReadError: Error? {
+        didSet {
+            let kind = ReachFacts.readKind(lastReadError)
+            if kind != lastErrorKind { lastErrorKind = kind; readErrorToken &+= 1 }
+        }
+    }
     /// **The last read of `/ui/state` failed**: the reading is old because the hub refused or did not answer, which is
     /// the connection's notice and never "This reading of your fleet is old" (one cause, one notice).
     var readsFail = false
@@ -448,7 +563,7 @@ final class FleetStore {
     /// 17). It outlives the read that failed: the notice never goes before an answer. Only the launch's first read
     /// makes the reading old with it: while the app runs, a slow read is part of one break of the hub
     /// (`StateReading.limit`), and the end of the break says it (`watchBreak`).
-    var readHeld = false
+    var readHeld = false { didSet { syncFreshness() } }
     /// The reads of `/ui/state` so far, to tell the one on its way from the next.
     @ObservationIgnored var readCount = 0
     /// How long this hub's last answered read took. **A read is held after eight seconds, or after twice that time on
@@ -468,8 +583,11 @@ final class FleetStore {
     /// **The system's own words behind a line of this Mac's** (T-35), for its hover and for a problem report: the line
     /// says what failed in a few plain words. Kept with the line it explains, so a later line never shows them.
     var storageCauses: (words: String, cause: String)?
-    var lastSuccess: Date?
-    var clock = Date()
+    /// When the hub last answered. Observed for Settings › System status's "last refresh" alone (`HealthView`): the
+    /// marks of freshness read `freshness`, which changes only when one of them changes.
+    var lastSuccess: Date? { didSet { syncFreshness() } }
+    /// The end of the last read, and of a break (`watchBreak`): the marks of freshness are worked out again then.
+    @ObservationIgnored var clock = Date() { didSet { syncFreshness() } }
     var lastReceipt: SendReceipt?
     @ObservationIgnored var sendReceiptsByScope: [OutboxScope: SendReceipt] = [:]
     /// **What came of a request whose caller waits for it** (R23), by the request's first number (`awaited`): the hub's
@@ -484,17 +602,22 @@ final class FleetStore {
     @ObservationIgnored var rebasedIDs: [UUID: UUID] = [:]
     /// The callers that wait for their request's outcome in a lane (`LaneWaiters`).
     @ObservationIgnored var laneWaiters = LaneWaiters()
-    /// The writers that wait for their turn in a lane (`writable(in:)`), in the order in which they came.
-    @ObservationIgnored var admission: [OutboxScope: [UUID]] = [:]
+    /// The writers that wait for their turn in a lane (`writable(in:)`), in the order in which they came. Observed: a
+    /// writer that waits wakes when the one before it leaves the line (`turn(in:)`, `nextChange(of:)`).
+    var admission: [OutboxScope: [UUID]] = [:]
     /// **The words that a request took out of its box when it was saved** (`takeWords`), by its number: they go back
     /// to the box when the hub refuses the request and the box is still empty (`giveBackWords`).
     @ObservationIgnored var takenWords: [UUID: TakenWords] = [:]
     var draft: String {
-        didSet { AppDefaults.store.set(draft, forKey: "managerDraft") }
+        didSet { noteDraft("managerDraft") }
     }
     var answers: [String: String] {
-        didSet { AppDefaults.store.set(answers, forKey: "answerDrafts") }
+        didSet { noteDraft("answerDrafts") }
     }
+    /// **The drafts go to the disk half a second after his last key, not at each key** (`noteDraft`, `flushDrafts`): the
+    /// keys that wait, and the write that waits for them.
+    @ObservationIgnored var dirtyDrafts: Set<String> = []
+    @ObservationIgnored var draftSave: Task<Void, Never>?
     /// Owner feature `attachments`: the files that the owner picked for each composer, by its key. They are kept
     /// across a restart, as the drafts are; the bytes of a file that is not on the hub yet wait beside the Outbox,
     /// so nothing is lost and nothing is sent twice. The phone keeps them the same way (`MobileStore`).
@@ -518,8 +641,14 @@ final class FleetStore {
     /// The bytes of the files that the chat shows, by attachment number, oldest first.
     @ObservationIgnored var picturePreviews = PicturePreviews()
     /// The bytes of the 16 files that the chat read last, each checked against its size and SHA-256 (`AttachmentCache`).
-    var fileBytes = AttachmentCache(limit: 16)
+    /// Not observed: a picture watches its own file's signal (`heldBytes`), so the bytes of one file draw no other.
+    @ObservationIgnored var fileBytes = AttachmentCache(limit: 16)
+    /// One signal for each file that a view drew, by attachment number: a change of that file's bytes moves it.
+    @ObservationIgnored var fileSignals: [Int: FileLoadSignal] = [:]
     var fileReads: Set<Int> = []
+    /// The read of each file on its way, which every caller of `load` awaits: the one way a file is read, so a second
+    /// caller never starts a second read and never looks again on a clock (`bytes(of:)`).
+    @ObservationIgnored var fileLoads: [Int: Task<Void, Never>] = [:]
     /// The hub and the database whose files this store holds, and one more at each change of them: a picture reads
     /// its file again at a change (`PictureTile`), also when the new database has the same file under the same number.
     @ObservationIgnored var filesFleet: String?
@@ -528,7 +657,7 @@ final class FleetStore {
     let client = HubClient()
     /// The cursor's cache of the hub that this Mac reads (`CursorCache`), in the folder of its kept readings.
     @ObservationIgnored lazy var cursorCache = CursorCache(folder: readingsFolder, view: .desktop)
-    var indexedHeads: [String: String] = [:]
+    var indexedHeads: [String: String] = [:] { didSet { indexedHeadsVersion &+= 1 } }
     let knowledge = KnowledgeClient()
     let outbox: Outbox
     /// Where the bytes of a file that is not on the hub yet wait, beside the Outbox.
@@ -569,10 +698,9 @@ final class FleetStore {
     @ObservationIgnored var lastWholeRead: TimeInterval?
     @ObservationIgnored var changesFailedAt: TimeInterval?
     @ObservationIgnored var cacheFailedAt: TimeInterval?
-    /// The one read of the blocks that runs now, with its number: a read that `forgetOlder` ended takes no block
-    /// and clears no handle of a later read. And when a block that a read took last came to the pages.
-    @ObservationIgnored var olderRead: Task<Void, Never>?
-    @ObservationIgnored var olderReads = 0
+    /// The one read of the blocks that runs now, with its number (`BlockFlight`): a read that `forgetOlder` ended takes
+    /// no block and clears no handle of a later read. And when a block that a read took last came to the pages.
+    @ObservationIgnored var olderFlight = BlockFlight()
     @ObservationIgnored var olderShown = ContinuousClock.now
     /// One more at each block that a read takes, of older tasks or of older rows; and its value at the last state that
     /// the pages drew (`state`). Equal, the blocks are the ones that the state was joined with (`showOlder`).
@@ -589,8 +717,7 @@ final class FleetStore {
     /// joins after the blocks of older tasks (`joined`), so the pages draw every row, as they did. Their read runs as
     /// the tasks' does, and their files go after the same writes (`afterOlderWrites`).
     @ObservationIgnored var olderRows = OlderRows()
-    @ObservationIgnored var olderRowsRead: Task<Void, Never>?
-    @ObservationIgnored var olderRowsReads = 0
+    @ObservationIgnored var olderRowsFlight = BlockFlight()
     /// The hub generation whose read of the lists of older rows failed (not one block's answer): a new generation's
     /// marks of seen replies then wait no longer for every report (`markRepliesSeen`).
     @ObservationIgnored var rowsReadFailed: String?
@@ -625,7 +752,7 @@ final class FleetStore {
     /// **When the Mac last woke from sleep**, and its observer: a page's reads that failed before it count from then
     /// (`pageReadingIsOld`), as the break of the hub does (`sinceAnswer`), so a Mac that wakes starts no break; and
     /// an agent's work moves again only by an answer after it (`marksMove`).
-    var wokeAt: ContinuousClock.Instant?
+    var wokeAt: ContinuousClock.Instant? { didSet { syncFreshness() } }
     @ObservationIgnored var waking: NSObjectProtocol?
 
     /// The complete disk cache for this launch, ready before the first live window can need a later block.
@@ -666,7 +793,7 @@ final class FleetStore {
         stagedDirectory = folder.appendingPathComponent("staged")
         readingsFolder = folder
         hubAnsweredBefore = Self.answeredHubs.contains(hub.absoluteString)
-        startedWithFleet = hubAnsweredBefore
+        welcomeGate = hubAnsweredBefore ? .stands : .none
         if let kept = AppDefaults.store.data(forKey: "stagedFiles"),
            let files = try? JSONDecoder().decode([String: [StagedFile]].self, from: kept) {
             staged = files
@@ -705,6 +832,7 @@ final class FleetStore {
                     lastWindow = live
                     published = live.withHistory(snapshot, previous: nil, changed: nil)
                     chatTimeline = ChatTimeline(database: model)
+                    timelineMark = TimelineMark(live, cache: model)
                 } else { published = nil }
             } else { published = nil }
             if let published { state = published }
@@ -728,6 +856,8 @@ final class FleetStore {
                 // The joined reading's lines: the window's and those of the blocks of older rows that this Mac kept.
                 if timeline.update(messages: shown.messages, reports: shown.reports) { chatTimeline = timeline }
             }
+            // the mark of its words, of its cache or none known (`settleWords`)
+            if let db = state?.db { settleWords(db: db, whole: false) }
             keptHealth = KeptReading(KeptFile.bytes(of: keptFile("health"), atMost: KeptFile.largestReading)
                 .flatMap { FleetHealth.kept($0, database: kept.db) })
             keptReleases = KeptReading(KeptFile.bytes(of: keptFile("releases"), atMost: KeptFile.largestReading)
@@ -747,28 +877,37 @@ final class FleetStore {
         SetupChannel.shared.attach(self)
         // Work that runs in this start passes the welcome page of an unfinished setup (`welcomeCovers`).
         watchWork()
+        syncFreshness()
     }
 
     /// The Mac's uptime at the hub's last answer of this launch (`sinceAnswer`).
-    @ObservationIgnored var answeredUptime: TimeInterval?
+    @ObservationIgnored var answeredUptime: TimeInterval? { didSet { syncFreshness() } }
     /// When the read that brought the hub's last answer of this launch began, on the clock that counts the Mac's sleep
     /// (`marksMove`): an answer to a read sent before the sleep is from before the wake.
-    @ObservationIgnored var lastAnswer: ContinuousClock.Instant?
+    @ObservationIgnored var lastAnswer: ContinuousClock.Instant? { didSet { syncFreshness() } }
+    /// **When the hub's last answer of this launch came, on the clock that counts the Mac's sleep and never goes back**
+    /// (`answersWrites`, `writesNow`): a write never goes on a reading from before the Mac slept, and a wall clock that
+    /// is set back does not let one go on an old reading. `lastSuccess` stays the wall clock's time for the pages.
+    /// Not observed: the marks read it through `freshness` (`syncFreshness`, and `watchWrites` at the end of its 12
+    /// seconds), which a writer that waits for an answer observes (`nextChange(of:)`).
+    @ObservationIgnored var answeredAt: ContinuousClock.Instant? { didSet { syncFreshness(); watchWrites() } }
     /// The task that says the hub at the end of a break with no answer (`watchBreak`).
     @ObservationIgnored var breakEnds: Task<Void, Never>?
-    /// How long after the hub's last answer the app still writes (`answersWrites`, `writesNow`), on the wall clock.
+    /// How long after the hub's last answer the app still writes (`answersWrites`, `writesNow`), on the continuous clock (`answeredAt`).
     static let writesWithin: TimeInterval = 12
     func start() {
         guard polling == nil else { return }
-        Task { [weak self] in
-            try? await Task.sleep(for: LoadingLine.quiet)
-            self?.launched = true
+        launchQuiet = Task { [weak self] in
+            do { try await Task.sleep(for: LoadingLine.quiet) } catch { return }
+            self?.launchQuietPassed()
         }
-        // The app owns polling; closing its window must not stop owner notifications.
+        // The app owns polling; closing its window must not stop owner notifications. A store that went ends it: its
+        // loop read nothing more and slept on for ever.
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 var wait = LiveChanges.poll
-                if let self {
+                do {
+                    guard let self else { return }
                     // The readings that a page judges against the hub's clock, every 15 seconds, beside the state's
                     // own read and on every page (`keepLive`).
                     self.keepLive(PagePrefetch.live)
@@ -789,6 +928,19 @@ final class FleetStore {
                 do { try await Task.sleep(for: .seconds(max(wait, 0.1))) } catch { return }
             }
         }
+    }
+
+    /// The launch's quiet second went by with no answer: the window draws (`launched`).
+    func launchQuietPassed() {
+        if launchPhase < .drawn { launchPhase = .drawn }
+    }
+
+    /// The launch's first read ended, with an answer or without one: the window draws, and the kept reading is current
+    /// no more (`firstReadEnded`). Written once.
+    func firstReadHasEnded() {
+        guard launchPhase != .firstReadEnded else { return }
+        launchPhase = .firstReadEnded
+        launchQuiet?.cancel(); launchQuiet = nil
     }
 
     /// When the fleet's release was last read for the Update row.

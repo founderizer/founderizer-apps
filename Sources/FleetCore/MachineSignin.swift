@@ -43,6 +43,35 @@ public struct MachineLogin: Decodable, Equatable, Sendable {
 
     public static func canSignIn(_ runtime: String) -> Bool { runtimes.contains(runtime) }
 
+    /// **The sign-in's state, as one closed value**, read once from the hub's word (`state`). A word that this app does
+    /// not know is `other`: no page reads it as open, and none as a failure to act on.
+    public enum Phase: Equatable, Sendable {
+        case signingOut, starting, needsOwner, signingIn, done, failed
+        case other(String)
+
+        public init(_ word: String) {
+            switch word {
+            case "signing_out": self = .signingOut
+            case "starting": self = .starting
+            case "needs_owner": self = .needsOwner
+            case "signing_in": self = .signingIn
+            case "done": self = .done
+            case "failed": self = .failed
+            default: self = .other(word)
+            }
+        }
+
+        /// The sign-in is still going on.
+        public var isOpen: Bool {
+            switch self {
+            case .signingOut, .starting, .needsOwner, .signingIn: true
+            case .done, .failed, .other: false
+            }
+        }
+    }
+
+    public var phase: Phase { Phase(state) }
+
     /// The code as it may be sent, which is what the machine that types it allows (`fleet.LOGIN_CODE`): letters,
     /// digits, and the dot, underscore, hash and dash. Anything else is refused before it is sent, because it
     /// would be typed into a terminal on that machine.
@@ -57,7 +86,7 @@ public struct MachineLogin: Decodable, Equatable, Sendable {
 
     /// The link to open, only when it is this provider's own address. nil for anything else.
     public var signInURL: URL? {
-        guard state == "needs_owner", let url, let link = URL(string: url), link.scheme == "https",
+        guard phase == .needsOwner, let url, let link = URL(string: url), link.scheme == "https",
               let host = link.host?.lowercased(), MachineLogin.hosts[runtime]?.contains(host) == true,
               link.user == nil, link.password == nil, link.port == nil else { return nil }
         return link
@@ -66,7 +95,7 @@ public struct MachineLogin: Decodable, Equatable, Sendable {
     /// **It failed, and he hears of it.** One that only waited too long for him did not (`timed_out`): the owner, 6
     /// November 2026, of "No code came back in 14 minutes." under his provider cards: "that orange message does not
     /// make sense for the user! what is that?!". The way on is to sign in again, which every page of it offers.
-    public var isFailure: Bool { state == "failed" && timed_out != true }
+    public var isFailure: Bool { phase == .failed && timed_out != true }
 
     /// **Why it did not finish, without the step the button already is.** The hub's words end in "Start it again"
     /// because they are read where there is nothing to press; on a row that carries Try again, that sentence is
@@ -88,29 +117,36 @@ public struct MachineLogin: Decodable, Equatable, Sendable {
 
     /// This sign-in is still going on. `signing_out` is the first half of a change of account: no provider starts
     /// a second sign-in while one is live, so the runtime signs out first, in the same job.
-    public var isOpen: Bool { ["signing_out", "starting", "needs_owner", "signing_in"].contains(state) }
+    public var isOpen: Bool { phase.isOpen }
     /// **The code he sent is still on its way**: this sign-in has not moved since it went (`sentFrom`, its
     /// `updated_at` at the send). One that waits for a code again since then lost that code on the way: the hub puts a
     /// sign-in back when it restarted before the machine took the code (owner API 1.92), and the page asks again.
-    public func codeOnItsWay(sentFrom: Double?) -> Bool { state == "needs_owner" && updated_at == sentFrom }
+    /// "Not moved" is no time after the send's, never one exact number: a time that the hub wrote again in another
+    /// form of the same instant still says that the sign-in did not move.
+    public func codeOnItsWay(sentFrom: Double?) -> Bool {
+        guard phase == .needsOwner, let sentFrom else { return false }
+        return abs(updated_at - sentFrom) <= Self.sameInstant
+    }
+    /// Two times of the hub closer than this are one instant (a millisecond).
+    static let sameInstant = 0.001
     /// It is signing the old account out, so the agent is already stopped and nothing of the new one is there yet.
-    public var isSigningOut: Bool { state == "signing_out" }
+    public var isSigningOut: Bool { phase == .signingOut }
     /// It is waiting for the owner to open the link.
-    public var waitsForOwner: Bool { state == "needs_owner" && signInURL != nil }
+    public var waitsForOwner: Bool { phase == .needsOwner && signInURL != nil }
     /// It is waiting for the code the provider gave the owner.
     public var waitsForCode: Bool { waitsForOwner && wants_code }
 
     /// One line for the machine's row, in the owner's own words.
     public var summary: String {
-        switch state {
-        case "signing_out": return String(l10n: "Signing out of the account it used…")
-        case "starting": return String(l10n: "Starting the sign-in on that server…")
-        case "needs_owner":
+        switch phase {
+        case .signingOut: return String(l10n: "Signing out of the account it used…")
+        case .starting: return String(l10n: "Starting the sign-in on that server…")
+        case .needsOwner:
             if wants_code { return String(l10n: "Open the link, then paste the code it gives you.") }
             return deviceCode.map { String(l10n: "Open the link and enter \($0) there.") } ?? String(l10n: "Open the link to finish the sign-in.")
-        case "signing_in": return String(l10n: "The code went to the server…")
-        case "done": return detail ?? String(l10n: "Signed in.")
-        default: return detail ?? String(l10n: "The sign-in did not finish.")
+        case .signingIn: return String(l10n: "The code went to the server…")
+        case .done: return detail ?? String(l10n: "Signed in.")
+        case .failed, .other: return detail ?? String(l10n: "The sign-in did not finish.")
         }
     }
 }

@@ -41,21 +41,23 @@ struct AskDetail: View {
 
     var body: some View {
         let row = self.row
+        // The card's lines, and its work's tasks with the ones that wait for him, once for each draw (`workTasks`).
+        let lines = card?.lines() ?? []
+        let work = workTasks(in: lines)
         VStack(alignment: .leading, spacing: 0) {
             head(row)
             if let need = row?.request.flatMap({ request in store.openNeeds.first { $0.id == request } }) { needBar(need) }
             // **The field follows the last line, and the lines scroll when they are more than the card holds**, so the
-            // field stays at the card's foot then.
-            ViewThatFits(in: .vertical) {
-                VStack(alignment: .leading, spacing: 0) {
-                    conversation.quotableMessages(composer: FleetStore.stageKey(ask: id), store: store, enabled: store.canChat(with: agent))
-                    composer
-                }
-                VStack(alignment: .leading, spacing: 0) {
-                    ScrollView { conversation }.defaultScrollAnchor(.bottom)
-                        .quotableMessages(composer: FleetStore.stageKey(ask: id), store: store, enabled: store.canChat(with: agent))
-                    composer
-                }
+            // field stays at the card's foot then. **The lines are built once** (`AskColumnFit`): their scroll is as
+            // high as they are where the card has the room. They were built twice, as they are and in a scroll, for the
+            // one that fits, and each update laid both out.
+            AskColumnFit {
+                ScrollView { conversation(lines, work: work) }
+                    .defaultScrollAnchor(.bottom)
+                    .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .quotableMessages(composer: FleetStore.stageKey(ask: id), store: store, enabled: store.canChat(with: agent))
+                composer
             }
             .frame(maxHeight: .infinity, alignment: .top)
         }
@@ -121,11 +123,23 @@ struct AskDetail: View {
         .help("Open this request on Needs you").accessibilityIdentifier("ask-request-\(need.id)")
     }
 
+    /// The tasks of the card's work that this reading holds, by number, and those of them that wait for him: each task's
+    /// row read its task and worked out what waits for him from every request, outcome and hold of the reading.
+    private func workTasks(in lines: [AskCard.Line]) -> (tasks: [Int: FleetTask], waits: Set<Int>) {
+        var tasks: [Int: FleetTask] = [:]
+        for case .work(_, let heads) in lines {
+            for head in heads where tasks[head.id] == nil {
+                if let task = state.task(id: head.id) { tasks[head.id] = task }
+            }
+        }
+        return (tasks, Set(state.ownerWaits(of: Array(tasks.values)).keys))
+    }
+
     /// His messages, the answers and the work, by day (`AskCard.lines`), and his message on its way at the end.
-    private var conversation: some View {
+    private func conversation(_ lines: [AskCard.Line], work: (tasks: [Int: FleetTask], waits: Set<Int>)) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let card {
-                ForEach(card.lines()) { line in self.line(line) }
+            if card != nil {
+                ForEach(lines) { line in self.line(line, work: work) }
             } else if let failure {
                 Text(failure).font(FormMetrics.detail).foregroundStyle(FleetStyle.muted)
             }
@@ -138,7 +152,7 @@ struct AskDetail: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func line(_ line: AskCard.Line) -> some View {
+    @ViewBuilder private func line(_ line: AskCard.Line, work: (tasks: [Int: FleetTask], waits: Set<Int>)) -> some View {
         switch line {
         case .day(let time):
             Text(Self.day(time)).font(ChatStyle.detail).foregroundStyle(FleetStyle.muted)
@@ -164,7 +178,7 @@ struct AskDetail: View {
             answer(from: head.owner, at: head.time, text: head.plainWords ?? "")
         case .work(_, let heads):
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(heads) { head in taskRow(head) }
+                ForEach(heads) { head in taskRow(head, task: work.tasks[head.id], waits: work.waits.contains(head.id)) }
             }
             .padding(.leading, 12)
             .overlay(alignment: .leading) { Rectangle().fill(FleetStyle.hairline(0.10)).frame(width: 1) }
@@ -194,9 +208,7 @@ struct AskDetail: View {
     /// **One task of the work, as a task's row of a job card** (`JobCard`): its mark, its title, and its agent with the
     /// time it came into its state; one that waits for him has the orange hand, its title in orange and "Waits for
     /// you". It opens the task level in this card, over the ask, while the reading has the task.
-    private func taskRow(_ head: AskCard.TaskHead) -> some View {
-        let task = state.task(id: head.id)
-        let waits = task.flatMap { state.ownerWaits(of: [$0])[$0.id] } != nil
+    private func taskRow(_ head: AskCard.TaskHead, task: FleetTask?, waits: Bool) -> some View {
         let ended = task?.isTerminal ?? head.isTerminal
         let when = Self.short(task?.stateSince ?? head.time, now: state.time)
         let open = { store.show(.task(head.id), inCard: true) }
@@ -328,6 +340,29 @@ struct AskDetail: View {
     }
 }
 
+/// **An ask's lines and its field in one build** (`AskDetail`): the scroll of the lines first, then the field under it,
+/// with nothing between them. The scroll is as high as the lines where the card has the room, so the field follows the
+/// last line, and as high as the room less the field where it has less, so the field stays at the card's foot.
+private struct AskColumnFit: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let lines = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let field = subviews[1].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let whole = lines.height + field.height
+        return CGSize(width: proposal.width ?? max(lines.width, field.width), height: min(whole, proposal.height ?? whole))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let lines = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+        let field = subviews[1].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+        let shown = max(0, min(lines.height, bounds.height - field.height))
+        subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(width: bounds.width, height: shown))
+        subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + shown), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: bounds.width, height: field.height))
+    }
+}
+
 /// **The chat field of an ask's card** (`AskDetail`): the chat's own capsule (`ComposerCapsule`), "Message <agent>" in
 /// the field, and Send in the agent's colour only while it can send, as in the agent's chat. **Words only**: the
 /// picture r3 that he said yes to has no "+" for files and a skill, so neither a paste nor a drop of files stages one
@@ -376,8 +411,8 @@ struct AskComposer: View {
                 .focused($focused)
                 .accessibilityIdentifier("ask-message")
                 // The same keys as the chat composer: Return sends, Shift+Return makes a new line.
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    if press.modifiers.contains(.shift) { return .ignored }
+                .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                    if let kept = ComposerReturn.keeps(press) { return kept }
                     guard canSend else { return .handled }
                     send()
                     return .handled

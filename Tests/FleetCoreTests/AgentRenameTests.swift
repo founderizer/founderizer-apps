@@ -27,7 +27,7 @@ struct AgentRenameTests {
         #expect(AgentRename.problem("mia", agent: "scout", existing: team) == "An agent with this name exists.")
         for name in ["Max", "m", "max ", "1max", "owner", "hub", ""] {
             #expect(AgentRename.problem(name, agent: "scout", existing: team) ==
-                        "Use a name of 2 to 31 characters: a-z, 0-9 and -, starting with a letter.", "\(name)")
+                        "Use 2 to 31 characters: a-z, 0-9 and -, a letter first.", "\(name)")
         }
     }
 

@@ -2,6 +2,38 @@ import AppKit
 import FleetCore
 import SwiftUI
 
+/// **The GitHub App card's one write at a time** (`GitHubAppSection`): nothing, or a save or a removal, each on the hub
+/// and generation that it began on. It was a `busy` flag that neither Save nor Remove read, so a Return or a second
+/// press sent a second write, and a write that ended after the page had gone to another hub put its line there.
+enum GitHubAppWrite: Equatable {
+    case idle
+    case saving(hub: URL, database: String, id: UUID = UUID())
+    case removing(hub: URL, database: String, id: UUID = UUID())
+
+    var busy: Bool { self != .idle }
+
+    /// The hub and generation of the write that goes on, or nil.
+    var context: (hub: URL, database: String)? {
+        switch self {
+        case .idle: nil
+        case .saving(let hub, let database, _), .removing(let hub, let database, _): (hub, database)
+        }
+    }
+
+    /// The step to `next` (a save or a removal), only from `idle`: false while another write goes on.
+    mutating func begin(_ next: GitHubAppWrite) -> Bool {
+        guard self == .idle, next != .idle else { return false }
+        self = next
+        return true
+    }
+
+    /// The end of `write`, and of no other one.
+    mutating func end(_ write: GitHubAppWrite) { if self == write { self = .idle } }
+
+    /// Another hub or generation: any in-flight write belongs to the previous context and no longer holds this one.
+    mutating func reset() { self = .idle }
+}
+
 /// The owner's own GitHub App, on their own hub (`POST /ui/github-app`, owner feature `github_app`).
 ///
 /// It is the last step that used to need a console: the App's `.pem` file had to be copied onto the hub machine by
@@ -19,12 +51,19 @@ struct GitHubAppSection: View {
 
     @State private var appID = ""
     @State private var keyPath: String?
-    @State private var busy = false
+    @State private var write = GitHubAppWrite.idle
     @State private var steps = false
     @State private var note: (text: String, warning: Bool)?
 
     private var offered: Bool { store.state?.ui_features?.contains(GitHubAppForm.feature) == true }
+    private var busy: Bool { write.busy }
     private var canChange: Bool { offered && store.writesNow && !busy }
+    /// The hub and generation that the page shows, for a write's start and its end.
+    private var context: String { "\(store.hub.absoluteString)\n\(store.state?.db ?? "")" }
+    /// The write that ends is still of the hub and generation that the page shows: its line and its reading belong here.
+    private func shows(_ write: GitHubAppWrite) -> Bool {
+        write.context.map { store.hub == $0.hub && store.state?.db == $0.database } ?? false
+    }
     private var has: Bool { app?.app == true }
     /// Whether to ask for an App at all. With one in place this card is its head row, and while Founderizer has
     /// not read the hub yet it asks for nothing, so no credential form flashes up and is taken away again.
@@ -97,6 +136,8 @@ struct GitHubAppSection: View {
                     }
                 }
             }
+            // Another hub or generation: the last one's line, file, App ID and write are not this one's.
+            .onChange(of: context) { write.reset(); note = nil; keyPath = nil; appID = "" }
         }
     }
 
@@ -154,10 +195,11 @@ struct GitHubAppSection: View {
 
     /// Reads the chosen file, sends it, and keeps nothing: the key lives for the length of this one call.
     private func save() async {
-        guard let keyPath, let database = store.state?.db else { return }
-        busy = true
+        guard canChange, let keyPath, let database = store.state?.db else { return }
+        let mine = GitHubAppWrite.saving(hub: store.hub, database: database)
+        guard write.begin(mine) else { return }
         note = nil
-        defer { busy = false }
+        defer { write.end(mine) }
         guard let key = try? String(contentsOfFile: keyPath, encoding: .utf8) else {
             note = (String(l10n: "This Mac could not read that file."), true)
             return
@@ -171,14 +213,21 @@ struct GitHubAppSection: View {
         if await DoorKeys.hasDoor(store) {
             do {
                 let app = try await GitHubAppKey.app(appID: GitHubAppForm.appID(appID) ?? appID, pem: key)
+                // The door of another hub is not this key's: nothing goes there.
+                guard shows(mine) else { return }
                 let reference = try await DoorKeys.putGitHubApp(key, owner: app.owner.login, store: store)
-                if let problem = await DoorSyncModel.forActions(in: store).addGitHubApp(owner: app.owner.login, login: reference, appID: String(app.id)) {
+                let problem = await DoorSyncModel.forActions(in: store).addGitHubApp(owner: app.owner.login, login: reference, appID: String(app.id))
+                guard shows(mine) else { return }
+                if let problem {
                     note = (problem, true)
                     return
                 }
                 self.keyPath = nil
                 note = (String(l10n: "The door has your GitHub App. Delete the .pem file you downloaded."), false)
+                // The hub's reading of the App changes with it, as after a save to the hub.
+                await refresh()
             } catch {
+                guard shows(mine) else { return }
                 note = (HubError.said(error) ?? (error as? LocalizedError)?.errorDescription ?? String(l10n: "The door did not get the App. Try again."), true)
             }
             return
@@ -187,31 +236,34 @@ struct GitHubAppSection: View {
             let receipt = try await IntegrationsClient().saveGitHubApp(hub: store.hub, database: database,
                                                                       client: store.installation, appID: appID,
                                                                       key: key)
+            guard shows(mine) else { return }
             self.keyPath = nil
             note = (receipt.replaced == true ? String(l10n: "Your hub uses this App now. Delete the .pem file you downloaded.")
                     : String(l10n: "Your hub has your GitHub App. Delete the .pem file you downloaded."), false)
             await refresh()
         } catch let HubError.refusal(refused) {
-            note = (refused.words, true)
+            if shows(mine) { note = (refused.words, true) }
         } catch {
-            note = (String(l10n: "The hub did not take the App. Try again."), true)
+            if shows(mine) { note = (String(l10n: "The hub did not take the App. Try again."), true) }
         }
     }
 
     private func remove() async {
-        guard let database = store.state?.db else { return }
-        busy = true
+        guard canChange, let database = store.state?.db else { return }
+        let mine = GitHubAppWrite.removing(hub: store.hub, database: database)
+        guard write.begin(mine) else { return }
         note = nil
-        defer { busy = false }
+        defer { write.end(mine) }
         do {
             _ = try await IntegrationsClient().removeGitHubApp(hub: store.hub, database: database,
                                                                client: store.installation)
+            guard shows(mine) else { return }
             note = (String(l10n: "The App file is gone. Your agents get no token until you save another."), false)
             await refresh()
         } catch let HubError.refusal(refused) {
-            note = (refused.words, true)
+            if shows(mine) { note = (refused.words, true) }
         } catch {
-            note = (String(l10n: "The hub did not take that. Try again."), true)
+            if shows(mine) { note = (String(l10n: "The hub did not take that. Try again."), true) }
         }
     }
 }

@@ -140,6 +140,8 @@ struct KeySwapPlanTests {
         #expect(six.tries?.givenUp == true)
         #expect(six.tries?.isDue(at: Self.now + 1200) == false)                         // then each hour, for ever
         #expect(six.tries?.isDue(at: Self.now + 3600) == true)
+        // A clock set back a day stops no tries for a day: a try that lies further ahead than its wait is due.
+        #expect(failed.tries?.isDue(at: Self.now - 86_400) == true && failed.tries?.isDue(at: Self.now - 400) == false)
     }
 
     @Test func theLockCountsNoTryAndSendsTheServerAfterTheOthers() {
@@ -184,6 +186,17 @@ struct KeySwapPlanTests {
         state.tryAgain(server: "spare-1", fleet: Self.fleet)
         #expect(state.records(fleet: Self.fleet)["spare-1"]?.hold == nil)
         #expect(state.records(fleet: Self.fleet)["spare-1"]?.tries == nil)
+        // A put-back on a server where no step printed the program's checksum holds the switches all the same, until
+        // an answer names a program. Bug: no hold, and the next server was switched on.
+        let blind = KeySwapPlan.record(KeySwapAnswer(program: nil, outcome: putBack.outcome, serverWords: nil), after: nil,
+                                       wish: nil, keys: [Self.keyA], fleet: Self.fleet, at: Self.now)
+        #expect(KeySwapPlan.holds(rows[0], blind))
+        let stillBlind = KeySwapPlan.record(KeySwapAnswer(program: nil, outcome: .unread, serverWords: "x"), after: blind,
+                                            wish: nil, keys: [], fleet: nil, at: Self.now)
+        #expect(stillBlind.hold != nil)
+        let named = KeySwapPlan.record(KeySwapAnswer(program: Self.programA, outcome: .unread, serverWords: "x"), after: blind,
+                                       wish: nil, keys: [], fleet: nil, at: Self.now)
+        #expect(named.hold == nil)
     }
 
     /// This Mac's records, or the record of the removed servers, that are not known (`RecordKeeper.known`): a put-back's

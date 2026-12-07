@@ -54,15 +54,15 @@ public sealed partial class ClientStateDB
     private void IndexHistory(EndedReading? history)
     {
         if (historyLoaded && ReferenceEquals(indexedHistory, history)) return;
+        var clearBoard = indexedHistory is null || history is null;
+        var committed = false;
+        HashSet<long>? changed = null;
         Exec("BEGIN IMMEDIATE");
+        BeginTxCache(track: !clearBoard);
         try
         {
             var old = indexedHistory?.Tasks.ToDictionary(t => t.Id) ?? [];
-            if (indexedHistory is null || history is null)
-            {
-                Exec("DELETE FROM history");
-                boardReady = false;
-            }
+            if (clearBoard) Exec("DELETE FROM history");
             foreach (var task in history?.Tasks ?? [])
             {
                 if (old.Remove(task.Id, out var prior) && prior == task) continue;
@@ -72,27 +72,49 @@ public sealed partial class ClientStateDB
             if (history is not null)
                 foreach (long id in old.Keys)
                 {
-                    if (boardReady) changedHeads.Add(id);
+                    MarkHeadChanged(id);
                     var s = Prepare("DELETE FROM history WHERE id=?");
                     Check(sqlite3_bind_int64(s, 1, id));
                     Finish(s);
                 }
             Exec("COMMIT");
+            committed = true;
+            changed = txChangedHeads;
+        }
+        catch
+        {
+            try { Exec("ROLLBACK"); } catch (System.IO.IOException) { }
+            throw;
+        }
+        finally { EndTxCache(); }
+        if (committed)
+        {
+            if (clearBoard)
+            {
+                boardReady = false;
+                changedHeads.Clear();
+            }
+            else if (changed is not null && changed.Count > 0)
+            {
+                changedHeads.UnionWith(changed);
+            }
             indexedHistory = history;
             historyLoaded = true;
             ForgetSlices();
         }
-        catch { Exec("ROLLBACK"); throw; }
     }
 
     internal sealed record NeedWindow(IReadOnlyList<long> Order, IReadOnlyList<OwnerNeed> Rows);
     private IReadOnlyList<long>? openIds;
 
-    internal NeedWindow? VisibleNeeds(StoreState state, IReadOnlySet<long> sent, long? chosen,
+    /// <summary>The lane's order and the rows that the page draws. <paramref name="asleep"/>: the open requests that he
+    /// set aside for later (owner feature `need_later`), which are not in the lane's order, and whose rows "N later"
+    /// lists.</summary>
+    internal NeedWindow? VisibleNeeds(StoreState state, IReadOnlySet<long> sent, IReadOnlySet<long> asleep, long? chosen,
                                       IReadOnlyList<long>? oldOrder, int limit) =>
-        Drawn(() => ReadNeeds(state, sent, chosen, oldOrder, limit));
+        Drawn(() => ReadNeeds(state, sent, asleep, chosen, oldOrder, limit));
 
-    private NeedWindow? ReadNeeds(StoreState state, IReadOnlySet<long> sent, long? chosen,
+    private NeedWindow? ReadNeeds(StoreState state, IReadOnlySet<long> sent, IReadOnlySet<long> asleep, long? chosen,
                                   IReadOnlyList<long>? oldOrder, int limit)
     {
         lock (gate)
@@ -108,11 +130,14 @@ public sealed partial class ClientStateDB
                 if (r != Done) Check(r);
                 openIds = list;
             }
-            var order = sent.Count == 0 ? openIds : openIds.Where(id => !sent.Contains(id)).ToList();
+            var order = sent.Count == 0 && asleep.Count == 0 ? openIds
+                : openIds.Where(id => !sent.Contains(id) && !asleep.Contains(id)).ToList();
             var page = order.Take(limit).ToHashSet();
-            // The chosen card can be beyond the window. An answer on its way still belongs in the ended section.
+            // The chosen card can be beyond the window. An answer on its way still belongs in the ended section, and a
+            // card set aside in the row "N later".
             if (NeedsLane.AtHand(chosen, oldOrder ?? order, order) is { } hand) page.Add(hand);
             page.UnionWith(sent);
+            page.UnionWith(asleep);
             var rows = new List<OwnerNeed>();
             foreach (long id in page)
             {

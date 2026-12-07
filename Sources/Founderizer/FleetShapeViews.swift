@@ -5,7 +5,8 @@ import SwiftUI
 
 // The first run's new pages, as the owner approved their ten pictures on 14 November 2026 ("Yes, as shown"; then
 // "build it!"): the page "Name your manager", the page "Your fleet's servers" with its slider, and the card "Your
-// fleet" with its graph. Their rules are `FleetShape.swift` and `FleetGraphLayout.swift` in FleetCore. **No page of
+// fleet" with its graph. Since the Signal look of 29 November 2026 the first run draws its own pages of the name and
+// the servers (`SignalSetup.swift`); the manager's own setup keeps these. Their rules are `FleetShape.swift` and `FleetGraphLayout.swift` in FleetCore. **No page of
 // the app shows them yet**: the conversation that leads to them is not built, so the first run is today's first run.
 
 /// The measures of the three views. The graph's places are `FleetGraphLayout`'s.
@@ -68,7 +69,7 @@ enum ShapeMetrics {
 /// **It asks for no AI provider** (the owner, 15 November 2026, of the two provider cards of picture 01: "the
 /// codex/claude etc will be on a future step because we're adding so many AI providers and options , right??? like
 /// grok google etc.. and during onboarding we don't even have a server yet!"): the page after it does
-/// (`ManagerAIPage`), since his word of 16 November 2026 ("agent onboarding should ask first for the name and AI
+/// (`SignalProviderList` in the first run), since his word of 16 November 2026 ("agent onboarding should ask first for the name and AI
 /// provider before the server page").
 struct NameManagerPage: View {
     @Binding var name: String
@@ -102,41 +103,6 @@ struct NameManagerPage: View {
     }
 }
 
-// MARK: - The manager's AI provider
-
-/// **The page "<Name>'s AI provider" of the first run**, after "Name your manager" (the owner, 16 November 2026: "agent
-/// onboarding should ask first for the name and AI provider before the server page", and his yes of the same day to
-/// the one wizard's line of steps): the manager's own page of its AI provider (`AgentSetupWizard`), with its title, its
-/// one line and its two cards, under the manager's mark of "Name your manager". A press on a card is the way on. The
-/// card that the owner chose the last time on this Mac carries the check mark, as the name and the slider keep theirs;
-/// before the first choice on this Mac, none does.
-struct ManagerAIPage: View {
-    /// The manager's name, as the owner typed it on "Name your manager".
-    let name: String
-    /// The card with the check mark (`claude` or `codex`), or none.
-    let marked: String?
-    let choose: (String) -> Void
-
-    private var agentName: String { ManagerName.agentName(name) ?? ManagerName.fallback }
-    private var shown: String { ManagerName.shown(name) }
-
-    var body: some View {
-        SetupStep(title: String(l10n: "\(shown)'s AI provider"),
-                  detail: String(l10n: "The AI that \(shown) works with. You sign in with your own account.")) {
-            AgentGlyph(name: agentName, size: SetupMetrics.mark, dot: false)
-                .environment(\.glyphTeam, [agentName])
-        } content: {
-            HStack(alignment: .top, spacing: 14) {
-                ForEach(FirstRunModel.aiChoices, id: \.self) { provider in
-                    ProviderCard(provider: provider, marked: provider == marked, id: "first-run-ai-\(provider)") {
-                        choose(provider)
-                    }
-                }
-            }
-        }
-    }
-}
-
 // MARK: - Your fleet's servers
 
 /// **The page "Your fleet's servers"** (pictures 04 to 06, and the owner's words of 15 November 2026: "expand more
@@ -164,7 +130,7 @@ struct FleetServersPage: View {
     }
 
     var body: some View {
-        SetupStep(title: String(l10n: "Your fleet's servers"), width: ShapeMetrics.serversWidth,
+        SetupStep(title: String(l10n: "Your team’s servers"), width: ShapeMetrics.serversWidth,
                   detail: String(l10n: "Fewer servers cost less. More servers keep your agents apart.")) {
             IconTile(symbol: "server.rack", size: SetupMetrics.mark).accessibilityHidden(true)
         } content: {

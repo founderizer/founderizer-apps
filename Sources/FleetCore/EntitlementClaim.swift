@@ -136,36 +136,60 @@ public final class ClaimGiving {
     /// While no key waits, the place is looked at once a minute and not at each reading of the fleet.
     public static let idle: TimeInterval = 60
 
+    /// **What the turn does now**, as one closed value: it waits for a time, or one give runs for the key of a
+    /// round. A second give while one runs, or a wait and a give at once, cannot be written down.
+    enum Phase {
+        /// No give runs; the next look gives no earlier than `next`.
+        case waiting(next: Date)
+        /// One give runs, for the key of `round` (`fresh` starts a new round).
+        case giving(round: Int, task: Task<Void, Never>)
+    }
+
     private let place: Place
     private let hubClient: HubClient
-    /// The gives of the waiting key that did not go.
+    /// The gives of the waiting key that did not go. It starts again at each key: a new one (`fresh`), and after a key
+    /// went (taken, or after its last try).
     public private(set) var tried = 0
-    private var next = Date.distantPast, running = false
+    private(set) var phase = Phase.waiting(next: .distantPast)
+    /// The key's round: `fresh` moves it, so a give that was on its way for the round before changes no count of the
+    /// new key's.
+    private var round = 0
 
     public init(place: Place, hubClient: HubClient = HubClient()) {
         self.place = place
         self.hubClient = hubClient
     }
 
-    /// A new key came with a link: its count starts again, and the next look gives it.
+    /// A new key came with a link: its count starts again, and the next look gives it, also when a give of the key
+    /// before is still on its way (it ends with no count of this key's).
     public func fresh() {
+        round += 1
         tried = 0
-        next = .distantPast
+        if case .waiting = phase { phase = .waiting(next: .distantPast) }
+    }
+
+    /// Ends a give that is on its way; the next look may give again at once.
+    public func cancel() {
+        guard case .giving(_, let task) = phase else { return }
+        round += 1
+        phase = .waiting(next: .distantPast)
+        task.cancel()
     }
 
     /// One look after a reading of the fleet: `state` is that reading, of the hub at `hub`, and `canWrite` says that
-    /// the app writes to that hub now. The give runs in the task that this returns; nil when no key went.
+    /// the app writes to that hub now. The give runs in the task that this returns; nil when no key went. A wait that
+    /// lies further ahead than one spacing (this Mac's clock went back) holds nothing back.
     @discardableResult
     public func look(state: HubState?, hub: URL, client: String, canWrite: Bool) -> Task<Void, Never>? {
-        guard !running, canWrite, let state, ClaimKey.goesTo(state), Date() >= next else { return nil }
+        let now = Date()
+        guard case .waiting(let next) = phase, canWrite, let state, ClaimKey.goesTo(state),
+              now >= next || next.timeIntervalSince(now) > Self.spacing else { return nil }
         guard place.isHeld(), let key = place.read() else {
-            next = Date().addingTimeInterval(Self.idle)
+            phase = .waiting(next: now.addingTimeInterval(Self.idle))
             return nil
         }
-        running = true
-        let database = state.db
-        return Task { [self] in
-            defer { running = false }
+        let database = state.db, round = self.round, hubClient = self.hubClient
+        let task = Task { [weak self] in
             var took = false, refused = false
             do {
                 _ = try await hubClient.claimTeams(key: key, hub: hub, database: database, client: client)
@@ -173,16 +197,45 @@ public final class ClaimGiving {
             } catch let refusal as TeamsClaimRefused {
                 refused = refusal.keyCode != nil
             } catch {}
-            // A new link while this key was on its way: the new key waits, with a count of its own (`fresh`).
-            guard place.read() == key else { return }
-            if took {
-                place.remove()
-                return
-            }
-            next = Date().addingTimeInterval(Self.spacing)
-            guard refused else { return }
-            tried += 1
-            if tried >= Self.tries { place.remove() }
+            self?.ended(round: round, key: key, took: took, refused: refused)
+        }
+        phase = .giving(round: round, task: task)
+        return task
+    }
+
+    /// The one transition out of `giving`.
+    private func ended(round: Int, key: String, took: Bool, refused: Bool) {
+        // A give that `cancel` ended, or that a newer give replaced: the phase is no longer its own.
+        guard case .giving(let giving, _) = phase, giving == round else {
+            if took, place.read() == key { place.remove() }
+            return
+        }
+        // A new key came with a link while this one was on its way (`fresh`): the give counts nothing of the new key's,
+        // and the next look gives it at once. A key that the hub took goes, when it is the one that waits (the same
+        // link opened twice).
+        guard round == self.round else {
+            phase = .waiting(next: .distantPast)
+            if took, place.read() == key { place.remove() }
+            return
+        }
+        // A new link while this key was on its way, with the same round (a keychain written by another way): the new
+        // key waits, and the next look gives it.
+        guard place.read() == key else {
+            phase = .waiting(next: .distantPast)
+            return
+        }
+        if took {
+            place.remove()
+            tried = 0
+            phase = .waiting(next: .distantPast)
+            return
+        }
+        phase = .waiting(next: Date().addingTimeInterval(Self.spacing))
+        guard refused else { return }
+        tried += 1
+        if tried >= Self.tries {
+            place.remove()
+            tried = 0
         }
     }
 }

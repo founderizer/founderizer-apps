@@ -122,6 +122,10 @@ struct NeedTalkTests {
         #expect(appCard.phoneRows == [.unavailable(0), .option(1)] && appCard.firstOptionStartsOnTheMac)
         let scanCard = try need(["add_device": 1, "options": ["Scan it again", "Not now"]])
         #expect(scanCard.phoneRows == [.unavailable(0), .option(1)] && scanCard.firstOptionStartsOnTheMac)
+        // A Full access in the second place does not hide that the first option starts on the Mac: its row takes no press.
+        let doorApp = try need(["door_call": hash, "door_host": "web-1", "github_app": "acme",
+                                "options": ["Run it once", "Full access on web-1", "No"]])
+        #expect(doorApp.phoneRows == [.unavailable(0), .onTheComputer(1), .option(2)] && doorApp.firstOptionStartsOnTheMac)
         #expect(try need(["github_app": "", "add_device": 0]).phoneRows == all)   // no account, no picture
         let oneOption = try need(["team": true, "options": ["Yes: remove scout"]])       // one option is no choice
         #expect(oneOption.phoneRows.isEmpty && oneOption.onlyOnAComputer == nil)

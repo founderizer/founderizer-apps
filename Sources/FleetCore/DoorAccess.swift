@@ -15,9 +15,10 @@ import Foundation
 ///
 /// The file holds more than this: the hub, the agents' other rights, the provider accounts, the pools, the windows and
 /// the never list. A Mac session writes those once, when the owner says so, and this keeps every one of them. What this
-/// writes is `hosts` (the servers whose second sshd answered), each Operator's address and `servers`, and no `servers`
-/// for any other agent, and the owner key of this Mac with the fleet's id (`owner_keys`, `fleet`), which the door
-/// checks the owner's signed yes to a door call against. The door checks the whole file again (`door.validate_access`).
+/// writes is `hosts` (the servers whose second sshd answered), each Operator's address, the OS user that its box
+/// answered (`user`) and `servers`, and no `servers` for any other agent, and the owner key of this Mac with the
+/// fleet's id (`owner_keys`, `fleet`), which the door checks the owner's signed yes to a door call against. The door
+/// checks the whole file again (`door.validate_access`).
 public enum DoorAccess {
     /// The tag of the door's own device in the tailnet policy.
     public static let doorTag = "tag:door"
@@ -40,7 +41,7 @@ public enum DoorAccess {
     /// round reads the file again. The door's root command `door-access` passes no option, so this is its own line
     /// (`/usr/local/sbin/door-access`, `door.sh`). nil for text that is no SHA-256.
     public static func writeProgram(was sha256: String) -> String? {
-        guard sha256.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+        guard sha256.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else { return nil }
         return "/usr/bin/python3 -I /opt/fleet-door/current/door.py access --was \(sha256)"
     }
     /// The write of a file made from the read whose output was `read`, by each writer of this Mac (the round, the Save of
@@ -178,7 +179,7 @@ public enum DoorAccess {
     /// timer, and from then on the door takes each release by itself. A door with the timer only says so. nil when the
     /// hub's address is not one that the door's file can hold.
     public static func followProgram(hub: String, port: Int) -> String? {
-        guard hub.range(of: "^[0-9a-f.:]{2,45}$", options: .regularExpression) != nil, (1...65535).contains(port) else { return nil }
+        guard hub.range(of: "^[0-9a-f.:]{2,45}\\z", options: .regularExpression) != nil, (1...65535).contains(port) else { return nil }
         let host = hub.contains(":") ? "[\(hub)]" : hub
         return "if [ \"$(systemctl is-enabled fleet-door-follow.timer 2>/dev/null)\" = enabled ]; then echo follow=enabled; "
             + "else curl -fsS --max-time 30 'http://\(host):\(port)/door/release' | /usr/local/sbin/door-update; fi"
@@ -206,8 +207,7 @@ public enum DoorAccess {
 
     /// Every device of `tailscale status --json`: this Mac and its peers. A device with no name is left out.
     public static func devices(status json: String) -> [Device] {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        guard let object = FleetOnTailscale.statusObject(in: json) else { return [] }
         let peers = (object["Peer"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
         let nodes = [object["Self"] as? [String: Any]].compactMap { $0 } + peers
         return nodes.compactMap { node -> Device? in
@@ -240,7 +240,7 @@ public enum DoorAccess {
     public static func operatorAgent(users: [String]) -> String? {
         guard users.count == 1, users[0].hasPrefix("fleet-") else { return nil }
         let agent = String(users[0].dropFirst("fleet-".count))
-        return agent.range(of: "^[a-z][a-z0-9-]{1,30}$", options: .regularExpression) != nil ? agent : nil
+        return agent.range(of: "^[a-z][a-z0-9-]{1,30}\\z", options: .regularExpression) != nil ? agent : nil
     }
 
     // MARK: the file
@@ -263,7 +263,7 @@ public enum DoorAccess {
             guard let key = lines.first(where: { $0.hasPrefix("ssh-ed25519 ") }) else { return nil }
             let words = key.split(separator: " ")
             let pinned = words.count >= 2 ? "ssh-ed25519 \(words[1])" : ""
-            guard pinned.range(of: "^ssh-ed25519 [A-Za-z0-9+/=]{60,100}$", options: .regularExpression) != nil else { return nil }
+            guard pinned.range(of: "^ssh-ed25519 [A-Za-z0-9+/=]{60,100}\\z", options: .regularExpression) != nil else { return nil }
             let mode = lines.first { $0.hasPrefix("mode=") }.map { String($0.dropFirst(5)) }
             self.init(hostKey: pinned, mode: mode == "fix" ? "fix" : "rule-only", fleet: lines.contains("fleet=yes"))
         }
@@ -279,8 +279,25 @@ public enum DoorAccess {
     public struct Operator: Equatable, Sendable {
         public let agent: String
         public let address: String
+        /// The agent's OS user as its box answered it (`boxProgram`). It stays when `agent` gets the name of the door's
+        /// file: an agent renamed since its install keeps the OS user of its first name. nil when no box read gave it.
+        public let user: String?
 
-        public init(agent: String, address: String) { self.agent = agent; self.address = address }
+        public init(agent: String, address: String, user: String? = nil) {
+            self.agent = agent; self.address = address; self.user = user
+        }
+
+        /// The one agent that the box at `address` answered (`boxRead`), with its OS user.
+        public init(box agent: String, address: String) {
+            self.init(agent: agent, address: address, user: "fleet-" + agent)
+        }
+    }
+
+    /// An agent's OS user as the door's file takes it on the agent's entry (door.AGENT_OS_USER), or nil: the door
+    /// refuses the whole file with a user of another shape.
+    static func osUser(_ text: String?) -> String? {
+        guard let text else { return nil }
+        return text.range(of: "^fleet-[a-z][a-z0-9-]{1,25}\\z", options: .regularExpression) == nil ? nil : text
     }
 
     /// What this Mac read for one round.
@@ -315,6 +332,9 @@ public enum DoorAccess {
             /// names. A read that the manager gave, or the owner's Give at read, is none, because the door commits with
             /// its own token. nil from a hub before it: each hold, as before.
             public var targets: [String]? = nil
+            /// Which agent this is: the same through each rename and move, and never a later agent's with its name.
+            /// The part before its `-` is the same for each id that the hub's records made. nil from a hub before it.
+            public var id: String? = nil
         }
         /// The hub's own GitHub App key, which the app moves to the door (plan 13, item 4): its id, and the path of its
         /// file on the hub machine, which only root and the hub's user read.
@@ -393,9 +413,21 @@ public enum DoorAccess {
         /// The hub's name of an Operator that its box named by its OS user: the one agent whose machine has the box's
         /// address and whose own helper reports that OS user. nil when the hub shows none, or two: the box's own name
         /// then stays, so the hub gives a name only to the agent that the box itself shows.
-        public func name(of found: Operator) -> String? {
-            let names = agents.filter { $0.value.address == found.address && $0.value.user == "fleet-" + found.agent }.map(\.key)
+        public func name(of found: Operator) -> String? { name(at: found.address, user: "fleet-" + found.agent) }
+
+        /// The hub's name of the one agent at this address with this OS user, or nil.
+        func name(at address: String?, user: String) -> String? {
+            let names = agents.filter { $0.value.address == address && $0.value.user == user }.map(\.key)
             return names.count == 1 && DoorAccess.isName(names[0]) ? names[0] : nil
+        }
+
+        /// {id: the agent's name now}, for the ids that the door's file takes.
+        var ids: [String: String] {
+            Dictionary(agents.sorted { $0.key < $1.key }.compactMap { name, agent -> (String, String)? in
+                guard let id = agent.id, DoorAccess.isName(name),
+                      id.range(of: "^[a-z0-9-]{1,64}\\z", options: .regularExpression) != nil else { return nil }
+                return (id, name)
+            }, uniquingKeysWith: { first, _ in first })
         }
 
         /// What decides, with the devices, whether a round must write the file again.
@@ -405,7 +437,8 @@ public enum DoorAccess {
             }
             for (name, agent) in agents.sorted(by: { $0.key < $1.key }) {
                 let repos = (agent.repos ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-                lines.append("\(name) \(agent.address) \(agent.user ?? "-") " + repos.joined(separator: ","))
+                lines.append("\(name) \(agent.id ?? "-") \(agent.address) \(agent.user ?? "-") "
+                             + repos.joined(separator: ","))
             }
             lines.append("app \(github_app?.app_id ?? "-") linked \(linked == true)")
             let rolled: String = rollout.map { String($0) } ?? "-"
@@ -429,16 +462,26 @@ public enum DoorAccess {
         }
     }
 
+    /// The kinds of provider account that a key card can ask for the door: `hub.DOOR_PROVIDERS` (test_door holds them).
+    static let cardProviders = ["backblaze:", "cloudflare:", "hetzner:", "azure:", "tailscale:"]
+
     /// A credential of a provider account that a key card asks for the door (`request_secret` with `door`): the hub's
     /// view lists all of them. `aws:` (the door's own bot) and `github:` (the app's GitHub App rows) are not of them.
     /// `app:<app>:<NAME>` is the key of one setting of one app on a host (new-projects plan N4, UI-API 1.97), which the
     /// door's env-new puts in that app's settings: a name of any other shape is left out, because the door refuses a
     /// whole access file that has a name it does not know.
-    static let cardProviders = ["backblaze:", "cloudflare:", "hetzner:", "azure:", "tailscale:"]
+    /// A round writes a provider's account only in the hub's own form (`hub.DOOR_CREDENTIAL`).
     static func cardCredential(_ name: String) -> Bool {
-        cardProviders.contains { name.hasPrefix($0) }
-            || name.range(of: "^app:[a-z][a-z0-9-]{0,23}:[A-Z][A-Z0-9_]{0,63}$", options: .regularExpression) != nil
+        name.range(of: "^(backblaze|cloudflare|hetzner|azure|tailscale):[a-z0-9][a-z0-9-]{0,39}\\z",
+                   options: .regularExpression) != nil
+            || name.range(of: "^app:[a-z][a-z0-9-]{0,23}:[A-Z][A-Z0-9_]{0,63}\\z", options: .regularExpression) != nil
     }
+
+    /// A name that the rounds manage: a provider's prefix or `app:`. A round removes each one that the hub's view does
+    /// not list in the hub's own form, so a name of another form never stays and its grant goes with it (Door's
+    /// reader A, 3 December 2026). The door refuses a whole file with an `app:` name of another form, so its removal
+    /// only repairs a file.
+    static func cardManaged(_ name: String) -> Bool { (cardProviders + ["app:"]).contains { name.hasPrefix($0) } }
 
     public struct Facts: Sendable {
         public var devices: [Device]
@@ -508,7 +551,8 @@ public enum DoorAccess {
         }
         var found: [Operator] = []
         for checked in operators.sorted(by: { $0.key < $1.key }).compactMap(\.value) {
-            let named = Operator(agent: hub.name(of: checked) ?? checked.agent, address: checked.address)
+            let named = Operator(agent: hub.name(of: checked) ?? checked.agent, address: checked.address,
+                                 user: checked.user)
             if !found.contains(named) { found.append(named) }
         }
         func other(_ agent: String?) -> FleetCandidate {
@@ -566,6 +610,83 @@ public enum DoorAccess {
         return found
     }
 
+    /// **The file's agents, each under the name that the hub gives it now**, all at once, so a swap or a chain of
+    /// renames between two rounds mixes none.
+    ///
+    /// An entry is the one of the agent whose id it holds (`HubDoor.Agent.id`), and no later agent with that name gets
+    /// it. One with no id is the agent's that the hub shows at its address with its OS user, else the one that has its
+    /// name. One that no round pinned has the name of its agent's install, or the hub's: the box that answers that name
+    /// at its address says who it is. An entry keeps its address and its OS user, so the hub's word moves a name and
+    /// never a right.
+    static func followed(_ agents: [String: Any], boxes: [Operator], hub: HubDoor?) -> [String: Any] {
+        guard let hub else { return agents }
+        let ids = hub.ids
+        // the first part of an id: the same for all that one hub's records made
+        func first(_ id: String) -> Substring { id.prefix { $0 != "-" } }
+        let made = Set(ids.keys.map(first))
+        var owner: [String: String] = [:], known: Set<String> = []      // an entry's name: its agent's name now
+        for name in agents.keys {
+            let id = text("id", of: name, in: agents)
+            if let id, let now = ids[id] {
+                owner[name] = now
+                known.insert(name)
+            } else if let id, made.contains(first(id)) {
+                continue                                                // its agent is gone
+            } else if let user = pinned(agents, name) {
+                owner[name] = hub.name(at: text("address", of: name, in: agents), user: user) ?? name
+            } else {
+                let address = text("address", of: name, in: agents)
+                let now = Set(boxes.filter { $0.agent == name && ($0.address == address || hub.agents[name] == nil) }
+                    .compactMap(hub.name(of:)))
+                owner[name] = now.count == 1 ? now.first : name
+            }
+        }
+        var after = agents.filter { owner[$0.key] == nil && hub.agents[$0.key] == nil }
+        // of two entries for one name, the one with the agent's id stays, else the one that has the name already
+        func rank(_ name: String) -> Int { (known.contains(name) ? 2 : 0) + (owner[name] == name ? 1 : 0) }
+        for name in owner.keys.sorted(by: { (rank($0), $0) < (rank($1), $1) }) {
+            if let to = owner[name] { after[to] = agents[name] }
+        }
+        return after
+    }
+
+    private static func text(_ key: String, of name: String, in agents: [String: Any]) -> String? {
+        (agents[name] as? [String: Any])?[key] as? String
+    }
+
+    /// The OS user that a round pinned on the file's entry of this name, or nil.
+    private static func pinned(_ agents: [String: Any], _ name: String) -> String? {
+        osUser(text("user", of: name, in: agents))
+    }
+
+    /// The name in the file (`followed`) of the one agent that a box answered, or nil when the box gets no entry in
+    /// this round. `new`: the entry starts again, with nothing of what the file has under that name.
+    ///
+    /// The hub's name of the agent counts for an entry that is the box's by its OS user, its address or the name that
+    /// it answered (`free`), so a wrong word of the hub gives a box no entry of another box. Where the entry is another
+    /// box's, the box keeps its own one. With none, the agent got a new OS user (it was on a Mac in between), and it
+    /// starts again: a wrong word of the hub can take an entry's rights away, and never gives them to another agent.
+    static func entryName(of box: Operator, in agents: [String: Any], hub: HubDoor?) -> (name: String, new: Bool)? {
+        let user = osUser(box.user), named = hub?.name(of: box)
+        // one that no round pinned needs a word that is not the hub's: its address, or the name that the box answered
+        func free(_ name: String) -> Bool {
+            if let pin = pinned(agents, name) { return pin == user }
+            return agents[name] == nil || box.user == nil || name == box.agent
+                || text("address", of: name, in: agents) == box.address
+        }
+        if let named, free(named) { return (named, false) }
+        let own = agents.keys.filter { name in
+            let address = hub == nil ? text("address", of: name, in: agents) : hub?.agents[name]?.address
+            return user != nil && pinned(agents, name) == user && address == box.address
+        }
+        if own.count == 1 { return (own[0], false) }
+        if let named { return (named, true) }
+        // the hub names no agent on the box: the name of its install, when no other agent has it or had it
+        guard free(box.agent) else { return nil }
+        guard let hub, hub.agents[box.agent]?.address != box.address else { return (box.agent, false) }
+        return hub.agents[box.agent] == nil && text("id", of: box.agent, in: agents) == nil ? (box.agent, false) : nil
+    }
+
     /// The new file from the one on the door and what this Mac read.
     ///
     /// - A server of one business gets the mode that its own ops-root has. A server of two businesses is `rule-only`,
@@ -576,22 +697,30 @@ public enum DoorAccess {
     /// - Each business's servers go to its Operator at Fix, with the address of its operator box; no other agent holds a
     ///   server, and an agent that operates two businesses holds none. Another agent's entry with the Operator's address
     ///   loses it, because the box holds that one agent alone.
+    /// - An entry that gets its address from this round's read of a box gets the OS user that the box answered
+    ///   (`user`): the door takes that user alone as the agent's own (`door.peer_access`), also for an agent renamed
+    ///   since its install. An entry that loses its address keeps its user, so no other box's agent gets it
+    ///   (`entryName`).
     ///
     /// With the hub's view (`Facts.hub`, plan 13, item 3):
     /// - An Operator takes the hub's name when the hub shows the box's own OS user at the box's address
     ///   (`HubDoor.name`), so the door's entries carry the names by which the hub asks the door for GitHub tokens and
-    ///   records holdings. The box still decides who operates. Its entry under the OS user's name moves, with every field.
+    ///   records holdings. The box still decides who operates. The entry of an agent that was renamed moves to its new
+    ///   name, with every field (`followed`).
     /// - Each credential that a key card asked for the door is written with its secret (its other fields stay), one that
     ///   the hub no longer lists goes, and each agent's `providers` hold those that the hub gives it, beside its others.
     public static func plan(current: [String: Any], facts: Facts) -> Plan {
         var file = current
-        var operators = facts.operators, renamed: [String: String] = [:]     // OS user's name: the hub's name
-        if let hub = facts.hub {
-            for (business, checked) in facts.operators {
-                guard let found = checked, let name = hub.name(of: found), name != found.agent else { continue }
-                renamed[found.agent] = name
-                operators.updateValue(Operator(agent: name, address: found.address), forKey: business)
-            }
+        let boxes = facts.operators.values.compactMap { $0 }
+        var oldAgents = followed(current["agents"] as? [String: Any] ?? [:], boxes: boxes, hub: facts.hub)
+        var operators = facts.operators             // by the names of the file
+        let named = boxes.map { box in (box, entryName(of: box, in: oldAgents, hub: facts.hub)) }
+        for (business, checked) in facts.operators {
+            guard let box = checked else { continue }
+            let entry = named.first { $0.0 == box }?.1
+            if let entry, entry.new { oldAgents[entry.name] = nil }
+            operators.updateValue(entry.map { Operator(agent: $0.name, address: box.address, user: box.user) },
+                                  forKey: business)
         }
         let oldHosts = current["hosts"] as? [String: Any] ?? [:]
         let byName = Dictionary(facts.devices.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
@@ -638,11 +767,6 @@ public enum DoorAccess {
         }
         file["hosts"] = hosts
 
-        var oldAgents = current["agents"] as? [String: Any] ?? [:]
-        for (osName, name) in renamed.sorted(by: { $0.key < $1.key }) {
-            if oldAgents[name] == nil, let entry = oldAgents[osName] { oldAgents[name] = entry }
-            oldAgents[osName] = nil
-        }
         var holder: [String: String] = [:]          // business: its Operator
         for business in Set(owners.values.flatMap { $0 }).union(operators.keys).sorted() {
             if let checked = operators[business] {
@@ -670,7 +794,7 @@ public enum DoorAccess {
         var fleetHolder: Operator? = nil
         var fleetKept = false
         switch facts.fleetHolder {
-        case .agent(let found): fleetHolder = found
+        case .agent(let found): fleetHolder = nowOperators.first { $0.address == found.address } ?? found
         case .nobody: break
         case .keep:
             // The round could not say: the agent that the file shows stays, at the address that this round gives it
@@ -689,17 +813,20 @@ public enum DoorAccess {
         // more than the fleet's servers: a business's servers at Fix, a database, a commit target, an account that
         // a Mac session wrote. Only the operator box of its business gives such an entry its address. Were the
         // proposed address taken for it, a fault of the hub would give the agent at that address all of that. So
-        // where the holder's entry would get another address than the lines above give it, the entry may hold only
-        // what this part and the hub give: the fleet's own hosts, its GitHub grants and the keys of key cards. Such
-        // an entry gives the agent at the new address the fixed forms on the fleet's servers and no more, so a
-        // holder that moved to another server still holds them. A holder that only stays (`.keep`) gets no address.
+        // where the holder's entry would get another address than the lines above give it, or another OS user than a
+        // round pinned on it, the entry may hold only what this part and the hub give: the fleet's own hosts, its
+        // GitHub grants and the keys of key cards. Such an entry gives the agent at the new address the fixed forms on
+        // the fleet's servers and no more, so a holder that moved to another server still holds them. A holder that
+        // only stays (`.keep`) gets no address.
         if let found = fleetHolder, !fleetKept, let was = oldAgents[found.agent] as? [String: Any] {
             let operated = holder.first { $0.value == found.agent }.flatMap { operators[$0.key] ?? nil }?.address
-            if (operated ?? was["address"] as? String) != found.address {
-                let fleetOnly = Set(was.keys).isSubset(of: ["address", "business", "servers", "github", "providers"])
+            let pin = pinned(oldAgents, found.agent)
+            if (operated ?? was["address"] as? String) != found.address || (pin != nil && pin != found.user) {
+                let given: Set<String> = ["id", "address", "user", "business", "servers", "github", "providers"]
+                let fleetOnly = Set(was.keys).isSubset(of: given)
                     && (was["business"] == nil || was["business"] as? String == fleetBusiness)
                     && ((was["servers"] as? [String: Any]) ?? [:]).keys.allSatisfy { were.contains($0) }
-                    && ((was["providers"] as? [String]) ?? []).allSatisfy(cardCredential)
+                    && ((was["providers"] as? [String]) ?? []).allSatisfy(cardManaged)
                 if !fleetOnly { fleetHolder = nil }
             }
         }
@@ -718,6 +845,7 @@ public enum DoorAccess {
             entry["servers"] = held[agent] ?? [:]
             if let found = operators[business] ?? nil {
                 entry["address"] = found.address
+                entry["user"] = osUser(found.user)
                 for (other, value) in agents where other != agent {
                     guard var taken = value as? [String: Any], taken["address"] as? String == found.address else { continue }
                     taken["address"] = nil
@@ -734,6 +862,7 @@ public enum DoorAccess {
             // that only stays from the file (`.keep`) keeps what the lines above gave it, and takes no address away.
             if !fleetKept {
                 entry["address"] = found.address
+                entry["user"] = osUser(found.user)
                 for (other, value) in agents where other != found.agent {
                     guard var taken = value as? [String: Any], taken["address"] as? String == found.address else { continue }
                     taken["address"] = nil
@@ -745,7 +874,8 @@ public enum DoorAccess {
         var leftOut: [String] = []
         if let hub = facts.hub {
             var credentials = file["credentials"] as? [String: Any] ?? [:]
-            for name in Array(credentials.keys) where cardCredential(name) && hub.credentials[name] == nil {
+            for name in Array(credentials.keys)
+            where cardManaged(name) && !(cardCredential(name) && hub.credentials[name] != nil) {
                 credentials[name] = nil
             }
             for (name, credential) in hub.credentials where cardCredential(name) {
@@ -756,7 +886,7 @@ public enum DoorAccess {
             if credentials.isEmpty { file["credentials"] = nil } else { file["credentials"] = credentials }
             for (agent, value) in agents {
                 guard var entry = value as? [String: Any] else { continue }
-                let kept = ((entry["providers"] as? [String]) ?? []).filter { !cardCredential($0) }
+                let kept = ((entry["providers"] as? [String]) ?? []).filter { !cardManaged($0) }
                 let given = hub.credentials.filter { cardCredential($0.key) && $0.value.agents.contains(agent) }.map(\.key)
                 let providers = Array(Set(kept + given)).sorted()
                 if providers.isEmpty { entry["providers"] = nil } else { entry["providers"] = providers }
@@ -775,6 +905,14 @@ public enum DoorAccess {
                 var entry = agents[name] as? [String: Any] ?? [:]
                 if grants.isEmpty { entry["github"] = nil } else { entry["github"] = grants }
                 if entry.isEmpty { agents[name] = nil } else { agents[name] = entry }
+            }
+            // which agent an entry is (`followed`), once a round pinned it to that agent's OS user. An id stays for
+            // good, so no later word of the hub makes the entry another agent's.
+            for (id, name) in hub.ids {
+                guard var entry = agents[name] as? [String: Any], entry["id"] == nil,
+                      let user = hub.agents[name]?.user, pinned(agents, name) == user else { continue }
+                entry["id"] = id
+                agents[name] = entry
             }
             agents = operatorGitHub(agents, operators: Set(holder.values), hub: hub, apps: gitHubApps(file))
             agents = gitOpsTargets(agents, hub: hub)
@@ -878,7 +1016,7 @@ public enum DoorAccess {
 
     /// A workflow's file name, as a dispatch names it (door_targets.WORKFLOW_FILE).
     static func workflowFile(_ text: String) -> Bool {
-        text.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\.ya?ml$", options: .regularExpression) != nil
+        text.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\.ya?ml\\z", options: .regularExpression) != nil
     }
 
     /// The file as the door reads it: one JSON object, keys sorted.
@@ -928,15 +1066,15 @@ public enum DoorAccess {
 
     static func names(_ tags: [String], after prefix: String) -> [String] {
         tags.filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
-            .filter { $0.range(of: "^[a-z][a-z0-9-]{1,30}$", options: .regularExpression) != nil && $0 != fleetBusiness }
+            .filter { $0.range(of: "^[a-z][a-z0-9-]{1,30}\\z", options: .regularExpression) != nil && $0 != fleetBusiness }
             .sorted()
     }
 
-    static func isName(_ text: String) -> Bool { text.range(of: "^[a-z0-9][a-z0-9-]{0,62}$", options: .regularExpression) != nil }
+    static func isName(_ text: String) -> Bool { text.range(of: "^[a-z0-9][a-z0-9-]{0,62}\\z", options: .regularExpression) != nil }
 
     /// A repository name that the door's file takes (door_targets.REPO): owner/name.
     static func repoName(_ text: String) -> Bool {
-        text.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$", options: .regularExpression) != nil
+        text.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?![.]{1,2}\\z)[A-Za-z0-9._-]{1,100}\\z", options: .regularExpression) != nil
     }
 
     /// What tells whether the door's code takes an entry for an agent that only gets its GitHub tokens (plan 13,
@@ -973,14 +1111,14 @@ public enum DoorAccess {
     public static func recipient(_ output: String) -> String? {
         let lines = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        guard lines.count == 1, lines[0].range(of: "^age1[0-9a-z]{58}$", options: .regularExpression) != nil else {
+        guard lines.count == 1, lines[0].range(of: "^age1[0-9a-z]{58}\\z", options: .regularExpression) != nil else {
             return nil
         }
         return lines[0]
     }
 
     public static func heldProgram(login: String) -> String? {
-        guard login.range(of: "^bws://[0-9a-f-]{36}$", options: .regularExpression) != nil else { return nil }
+        guard login.range(of: "^bws://[0-9a-f-]{36}\\z", options: .regularExpression) != nil else { return nil }
         return "test -s /var/lib/fleet-door/secrets/\(sha256Hex(login)) && echo held=yes; true"
     }
 
@@ -994,7 +1132,7 @@ public enum DoorAccess {
     /// owner for `"file"`), importing only Python's isolated standard library (`-I`).
     public static func gitHubAppProgram(path: String,
                                         vaultKey: String = "/var/lib/fleet-vault-central/hub-google.key") -> String? {
-        let safe = "^/[A-Za-z0-9._/-]{1,200}$"
+        let safe = "^/[A-Za-z0-9._/-]{1,200}\\z"
         guard path.range(of: safe, options: .regularExpression) != nil,
               vaultKey.range(of: safe, options: .regularExpression) != nil else { return nil }
         let py = "import json, os, pwd, stat, sys; "
@@ -1017,12 +1155,12 @@ public enum DoorAccess {
     /// The PEM private key from `gitHubAppProgram`'s output when it matches `appID` — opening either an `atrest`
     /// ChaCha20-Poly1305 envelope under AAD `"github-app.pem"` or a legacy `app_id=<id>\n<PEM>` file — else nil.
     public static func gitHubAppKey(output: String, appID: String) -> String? {
-        guard appID.range(of: "^[1-9][0-9]{0,11}$", options: .regularExpression) != nil else { return nil }
+        guard appID.range(of: "^[1-9][0-9]{0,11}\\z", options: .regularExpression) != nil else { return nil }
         if output.drop(while: \.isWhitespace).first == "{" {
             guard let outer = (try? JSONSerialization.jsonObject(with: Data(output.utf8))) as? [String: Any],
                   let envelope = outer["envelope"] as? [String: Any],
                   let keyHex = outer["key"] as? String,
-                  keyHex.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil else { return nil }
+                  keyHex.range(of: "^[0-9a-f]{64}\\z", options: .regularExpression) != nil else { return nil }
             var keyData = Data(capacity: 32)
             var idx = keyHex.startIndex
             while idx < keyHex.endIndex {
@@ -1238,22 +1376,32 @@ public enum DoorAccess {
     /// root: one of its kept root connections' key files (`candidates`). One a try, so that a try offers at most five
     /// keys with the four files of `Host *`, fewer than an sshd's MaxAuthTries of 6. The first one, and after a
     /// refusal the next one: the refusal's hour (`Refusals`) still comes first. A key that let this Mac in stays.
+    ///
+    /// Its record is by the device's name and address (`loginLine`), never its tags: a change of tags changes no key
+    /// that the machine takes. Each device has one entry at most: a refusal under a new address takes the place of the
+    /// entry of its old one, and an entry of an older build (by the whole line, with the tags) is read and then
+    /// replaced the same way, so the record does not grow with each change of a device.
     public struct LoginKeys: Equatable, Sendable {
-        /// The key file that each device, by its line, refused last.
+        /// The key file that each device, by its name and address, refused last.
         public var refused: [String: String] = [:]
 
         public init() {}
 
         public func key(for device: Device, candidates: [String]) -> String? {
             guard !candidates.isEmpty else { return nil }
-            guard let last = refused[DoorAccess.line(device)], let i = candidates.firstIndex(of: last) else {
+            guard let last = refused[DoorAccess.loginLine(device)] ?? refused[DoorAccess.line(device)],
+                  let i = candidates.firstIndex(of: last) else {
                 return candidates[0]
             }
             return candidates[(i + 1) % candidates.count]
         }
 
-        /// A refusal of the device with this key: its next try offers the next one.
-        public mutating func refused(_ device: Device, key: String) { refused[DoorAccess.line(device)] = key }
+        /// A refusal of the device with this key: its next try offers the next one. The entries of the same device
+        /// under another address or line go.
+        public mutating func refused(_ device: Device, key: String) {
+            refused = refused.filter { !DoorAccess.isLine($0.key, of: device) }
+            refused[DoorAccess.loginLine(device)] = key
+        }
 
         /// The key files that a try can offer a device, in their order: the key that this Mac's SSH configuration
         /// gives root on that device (`Configured.key`) first, then the kept root connections' key files. It is
@@ -1281,6 +1429,13 @@ public enum DoorAccess {
         "\(device.name) \(device.address ?? "-") \(device.tags.joined(separator: ","))"
     }
 
+    /// A device as the record of its login keys holds it: its name and its address (`LoginKeys`).
+    static func loginLine(_ device: Device) -> String { "\(device.name) \(device.address ?? "-")" }
+
+    /// Whether a record's key (`line` or `loginLine`) is one of this device's, under any address or tags. A name in
+    /// Tailscale holds no space, so the name is the key's first word.
+    static func isLine(_ key: String, of device: Device) -> Bool { key.hasPrefix(device.name + " ") }
+
     /// Whether `ssh` says that the device did not let this Mac in: it took none of the keys that this Mac offered, or
     /// its host key is not one that this Mac knows. 255 is `ssh`'s own status, where a program that ran ends with its
     /// own. A device that `ssh` did not reach is not one: nothing there counted a try.
@@ -1306,9 +1461,10 @@ public enum DoorAccess {
             at[DoorAccess.line(device)].map { (0..<Self.wait).contains(now.timeIntervalSince($0)) } ?? false
         }
 
-        /// One answer of `ssh` from the device: a refusal starts its hour, and any other answer ends it.
+        /// One answer of `ssh` from the device: a refusal starts its hour, and any other answer ends it. The hours that
+        /// are over go, and so do the device's own entries under an older line (another address or tags).
         public mutating func note(_ device: Device, refused: Bool, now: Date) {
-            at = at.filter { (0..<Self.wait).contains(now.timeIntervalSince($0.value)) }
+            at = at.filter { (0..<Self.wait).contains(now.timeIntervalSince($0.value)) && !DoorAccess.isLine($0.key, of: device) }
             at[DoorAccess.line(device)] = refused ? now : nil
         }
 

@@ -43,6 +43,10 @@ public struct InstallTarget: Equatable, Sendable {
             : home.appendingPathComponent(".ssh", isDirectory: true)
     }
 
+    /// The address. **A plain change of it is the hub's re-point** (`MachineReach.reaching`, the door's round): the
+    /// owner's word for the port (`portGivenFor`) still names the address that he gave it for, so the port becomes the
+    /// hub's word at the new address (`PortAuthority.hubs`) and the host key rule only gets stricter. A move that
+    /// carries his word with it is `moved(to:keepingOwnersPort:)`.
     public var host: String
     public var user: String
     public var port: Int
@@ -86,7 +90,32 @@ public struct InstallTarget: Equatable, Sendable {
     /// `macServer`: a Mac's port 22 proves nothing, and `hostKeyOptions` keeps no new host key of a Mac at any port. A
     /// kept connection (`InstallTargets.target`) never carries `macServer`, so the page that reads this for a kept
     /// connection (`MachineChecksModel`) never sees a Mac.
-    public var portIsOwners: Bool { port == 22 || portGivenFor == host }
+    public var portIsOwners: Bool { portAuthority != .hubs }
+
+    /// **Whose word the port is, as one closed state**, which every host key rule of the app reads: the plain port 22,
+    /// a port that the owner gave on this Mac for this very address, or a port that is only the hub's word (or a kept
+    /// one with no word of where it came from).
+    public enum PortAuthority: Equatable, Sendable {
+        case plain
+        case owners
+        case hubs
+    }
+
+    public var portAuthority: PortAuthority {
+        if port == 22 { return .plain }
+        return portGivenFor == host ? .owners : .hubs
+    }
+
+    /// **The same server at another address.** `keepingOwnersPort`: the owner's word for the port goes with the
+    /// address (the machine's own private address, which it printed over this very connection,
+    /// `MachineInstaller.moved`); else the move is the hub's word, as a plain change of `host` is, and a port that he gave
+    /// stays his for the old address only.
+    public func moved(to address: String, keepingOwnersPort: Bool) -> InstallTarget {
+        var moved = self
+        if keepingOwnersPort, portAuthority == .owners { moved.portGivenFor = address }
+        moved.host = address
+        return moved
+    }
 
     /// **The host key rule of one `ssh` to this target** (the hole of 22 November 2026, `mac-server-pin-validation.md`
     /// (B)(b)): a hub that is broken into names a high port of a server in its record, where an agent's own small SSH
@@ -108,8 +137,10 @@ public struct InstallTarget: Equatable, Sendable {
     /// of that name alone, as the line of port 22 above.
     public func hostKeyOptions(strict: Bool) -> [String] {
         if let name = hostKeyName, name != host { return ["-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=\(name)"] }
-        guard portIsOwners else { return ["-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=\(host)"] }
-        return ["-o", "StrictHostKeyChecking=\(strict || macServer ? "yes" : "accept-new")"]
+        switch portAuthority {
+        case .hubs: return ["-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=\(host)"]
+        case .plain, .owners: return ["-o", "StrictHostKeyChecking=\(strict || macServer ? "yes" : "accept-new")"]
+        }
     }
 
     /// **The owner's step for a host key that `ssh` refused at this target**, read from `ssh`'s own lines, or nil when
@@ -148,7 +179,7 @@ public struct InstallTarget: Equatable, Sendable {
 
     /// A refused key here is one whose way out is the port that he types (`refusedHostKey`): a port other than 22 that
     /// he did not give.
-    public var asksForItsPort: Bool { !portIsOwners && port != 22 }
+    public var asksForItsPort: Bool { portAuthority == .hubs }
 
     /// The words of that way out, for the server that `server` names.
     public static func typeItsPort(_ server: String) -> String {

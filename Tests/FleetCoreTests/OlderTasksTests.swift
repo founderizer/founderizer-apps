@@ -259,6 +259,16 @@ struct OlderTasksTests {
         older.take(try olderBlock(rows, from: 4, mark: "4"))
         older.finish(later)
         #expect(older.current == "8.6" && older.rested == nil)
+        // A block that changed and cannot be read ends the current mark: the blocks are not the hub's own at 8.6 any
+        // more, so a state whose mark comes back to it reads them again (they were current at one mark and rested at
+        // another).
+        let broken = try list("8.7", [0: "2", 4: "5"])
+        for _ in 1...OlderTasks.tries {
+            for entry in older.wanted(broken) { older.fail(entry) }
+            older.finish(broken)
+        }
+        #expect(older.rested == "8.7" && older.current == nil)
+        #expect(try older.isBehind(window(rows, mark: "8.6")))
     }
 
     /// The bug that this catches: a hub that does not answer for some seconds makes the Mac give its blocks up, or

@@ -621,19 +621,71 @@ struct TailscaleFleetKeyTests {
             try await TailscaleFleetKey(exchange: unused.exchange, shelf: MemoryShelf()).mintAuthKey(hostname: "hub-1")
         }
         #expect(unused.calls.isEmpty)
-        // OAuth's own two answers for a client that is no more; a Tailscale that is down is not one of them.
+        // OAuth's own two answers for a client that is no more; a Tailscale that is down is not one of them. The mint
+        // only says so (the vectors' rule); the join key of an install takes the ended key away, so that it stands in
+        // the way of nothing (`isHeld`).
         for status in [400, 401] {
-            let ended = ProviderStandIn()
+            let ended = ProviderStandIn(), shelf = MemoryShelf(Self.held.stored)
             ended.answer("POST", Self.oauth, status, "{\"error\":\"invalid_client\"}")
-            await #expect(throws: FleetKeyError.fleetKeyEnded) {
-                try await TailscaleFleetKey(exchange: ended.exchange, shelf: MemoryShelf(Self.held.stored)).mintAuthKey(hostname: "x")
-            }
+            let fleetKey = TailscaleFleetKey(exchange: ended.exchange, shelf: shelf)
+            await #expect(throws: FleetKeyError.fleetKeyEnded) { try await fleetKey.mintAuthKey(hostname: "x") }
+            #expect(shelf.held == Self.held.stored, "\(status)")
+            await #expect(throws: FleetKeyError.fleetKeyEnded) { try await fleetKey.joinKey(for: "x") }
+            #expect(shelf.held == nil && !fleetKey.isHeld, "\(status)")
+            // The owner's change of the credential takes it away too (`forgetIfEnded`).
+            let again = MemoryShelf(Self.held.stored)
+            #expect(await TailscaleFleetKey(exchange: ended.exchange, shelf: again).forgetIfEnded(), "\(status)")
+            #expect(again.held == nil, "\(status)")
         }
-        let down = ProviderStandIn()
+        let down = ProviderStandIn(), kept = MemoryShelf(Self.held.stored)
         down.answer("POST", Self.oauth, 503, "{\"message\":\"try later\"}")
         await #expect(throws: FleetKeyError.refused("try later")) {
-            try await TailscaleFleetKey(exchange: down.exchange, shelf: MemoryShelf(Self.held.stored)).mintAuthKey(hostname: "x")
+            try await TailscaleFleetKey(exchange: down.exchange, shelf: kept).mintAuthKey(hostname: "x")
         }
+        await #expect(throws: FleetKeyError.refused("try later")) {
+            try await TailscaleFleetKey(exchange: down.exchange, shelf: kept).joinKey(for: "x")
+        }
+        let offline = ProviderStandIn(), still = MemoryShelf(Self.held.stored)
+        offline.offline = true
+        await #expect(throws: (any Error).self) {
+            try await TailscaleFleetKey(exchange: offline.exchange, shelf: still).joinKey(for: "x")
+        }
+        #expect(await TailscaleFleetKey(exchange: down.exchange, shelf: kept).forgetIfEnded() == false)
+        #expect(await TailscaleFleetKey(exchange: offline.exchange, shelf: still).forgetIfEnded() == false)
+        #expect(kept.held == Self.held.stored && still.held == Self.held.stored)
+        // A key that a connect kept while Tailscale answered for the ended one stays.
+        let raced = ProviderStandIn(), racing = MemoryShelf(Self.held.stored)
+        let newer = try #require(FleetClient(id: "kNEWER1234CNTRL", secret: "tskey-client-kNEWER1234CNTRL-notarealsecret"))
+        raced.answer("POST", Self.oauth, 401, "{\"error\":\"invalid_client\"}")
+        let meanwhile: ProviderExchange = { request in
+            try racing.keep(newer.stored)
+            return try await raced.exchange(request)
+        }
+        await #expect(throws: FleetKeyError.fleetKeyEnded) {
+            try await TailscaleFleetKey(exchange: meanwhile, shelf: racing).joinKey(for: "x")
+        }
+        #expect(racing.held == newer.stored)
+        try racing.keep(Self.held.stored)
+        #expect(await TailscaleFleetKey(exchange: meanwhile, shelf: racing).forgetIfEnded() == false)
+        #expect(racing.held == newer.stored)
+        // Once the ended key is gone, a machine's key comes from the credential of before again.
+        let credential = NetworkCredential(clientID: "kAbCd1234CNTRL", secret: "tskey-client-kAbCd1234CNTRL-secretpart")
+        let older = Self.minting(), gone = ProviderStandIn(), shelf = MemoryShelf(Self.held.stored)
+        gone.answer("POST", Self.oauth, 401, "{\"error\":\"invalid_client\"}")
+        let fleetKey = TailscaleFleetKey(exchange: gone.exchange, shelf: shelf)
+        await #expect(throws: FleetKeyError.fleetKeyEnded) {
+            _ = try await PrivateNetwork.joinKey(for: "studio", fleetKey: fleetKey, credential: credential,
+                                                 client: NetworkClient(exchange: older.exchange))
+        }
+        #expect(try await PrivateNetwork.joinKey(for: "studio", fleetKey: fleetKey, credential: credential,
+                                                 client: NetworkClient(exchange: older.exchange)) == "tskey-auth-kAUTH1234CNTRL-notarealkey")
+        // A cloud server's join key takes it away too.
+        let cloud = ProviderStandIn(), cloudShelf = MemoryShelf(Self.held.stored)
+        cloud.answer("POST", Self.oauth, 400, "{\"error\":\"invalid_client\"}")
+        await #expect(throws: FleetKeyError.fleetKeyEnded) {
+            try await CloudServers.joinKey(for: "worker-3", from: TailscaleFleetKey(exchange: cloud.exchange, shelf: cloudShelf))
+        }
+        #expect(cloudShelf.held == nil)
         // An answer that is not an auth key is not passed on.
         let odd = Self.minting()
         odd.clear("POST", Self.keys)
@@ -727,6 +779,7 @@ struct TailscaleFleetKeyTests {
         // This Mac's Tailscale runs in the server's tailnet and shows other devices, and not the server.
         #expect(FleetReach.keeps(server, from: Self.status(peers: hub)))
         #expect(FleetReach.keeps(server, from: Self.status()))
+        #expect(FleetReach.keeps(server, from: FleetOnTailscaleTests.warning + Self.status(peers: hub)))
         // It shows the server: by its address, also offline and under another name, or by its name.
         let offline = "\"k2\":{\"DNSName\":\"worker-5-1.example.ts.net.\",\"TailscaleIPs\":[\"100.64.0.9\"],\"Online\":false}"
         #expect(!FleetReach.keeps(server, from: Self.status(peers: hub + "," + offline)))

@@ -38,10 +38,8 @@ struct StateMark: View {
     var whoActs: String?
     var size: CGFloat = 14
 
-    @State private var hovering = false
-    @State private var shown = false
-    /// A click keeps it open; the pointer leaving does not take it away again.
-    @State private var kept = false
+    /// How the mark's card stands (`MarkCard`): closed, waiting under the pointer, open, or kept open by a click.
+    @State private var card = MarkCard()
     @FocusState private var focused: Bool
 
     private var said: String { words ?? state.words }
@@ -50,8 +48,7 @@ struct StateMark: View {
 
     var body: some View {
         Button {
-            kept.toggle()
-            shown = kept
+            card.pressed()
         } label: {
             Image(systemName: state.symbol).font(IconMetrics.symbol(size)).foregroundStyle(tint)
                 .frame(width: IconMetrics.small, height: IconMetrics.small)
@@ -59,19 +56,18 @@ struct StateMark: View {
         .buttonStyle(FleetIconButtonStyle(side: IconMetrics.small))
         .focused($focused)
         // The pointer, with the same wait the provider card takes, so a mark does not flash while he moves past.
-        .onHover { inside in
-            hovering = inside
-            if inside {
-                Task { try? await Task.sleep(for: .milliseconds(350)); if hovering { shown = true } }
-            } else if !kept {
-                shown = false
-            }
+        .onHover { card.pointer(inside: $0) }
+        // The wait of the pointer that rests on the mark now: it ends with the pointer's exit, with a click and with
+        // the mark itself, so a wait of an earlier visit opens nothing.
+        .task(id: card.wait) {
+            guard let wait = card.wait else { return }
+            do { try await Task.sleep(for: MarkCard.rest) } catch { return }
+            card.rested(wait)
         }
-        .onChange(of: focused) { _, now in
-            if now { shown = true } else if !kept { shown = false }
+        .onChange(of: focused) { _, now in card.focus(now) }
+        .popover(isPresented: Binding(get: { card.shown }, set: { if !$0 { card.dismissed() } }), arrowEdge: .bottom) {
+            detailCard
         }
-        .popover(isPresented: $shown, arrowEdge: .bottom) { card }
-        .onChange(of: shown) { _, now in if !now { kept = false } }
         // What a reader hears without opening anything: the word, then the detail, then what to do about it.
         .accessibilityLabel(said)
         .accessibilityValue(spoken)
@@ -92,7 +88,7 @@ struct StateMark: View {
     }
 
     /// What the mark holds: the word, the sentence, and the one thing to do about it.
-    private var card: some View {
+    private var detailCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 7) {
                 Image(systemName: state.symbol).font(IconMetrics.symbol(12)).foregroundStyle(tint)
@@ -103,7 +99,7 @@ struct StateMark: View {
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             if let act {
-                Button(act.words) { shown = false; kept = false; act.run() }
+                Button(act.words) { card.dismissed(); act.run() }
                     .buttonStyle(FleetPrimaryButtonStyle()).accessibilityIdentifier("mark-act")
             } else if let whoActs {
                 Text(whoActs).font(FormMetrics.detail).foregroundStyle(.orange)
@@ -116,6 +112,67 @@ struct StateMark: View {
         // has always said `width:` and has always been right, so this says the same number.
         .padding(14).frame(width: 300, alignment: .leading)
     }
+}
+
+/// **How a mark's card stands, in one value** (`StateMark`): closed, the pointer resting on the mark until its wait
+/// ends, open while the pointer or the keyboard is on it, or kept open by a click. It was four values (the pointer is
+/// on it, the card shows, a click keeps it, the keyboard is on it) and a sleep that nothing ended, so a card that he
+/// closed with a click came back when the sleep of the pointer's visit ended, and the sleep of a first visit opened
+/// the card of a second one early. Each wait has a number, and only the wait that runs now opens the card.
+struct MarkCard: Equatable {
+    /// How long the pointer rests on a mark before its card opens: the provider card's wait.
+    static let rest = Duration.milliseconds(350)
+
+    enum Phase: Equatable {
+        case closed
+        /// The pointer rests on the mark: the card opens when this wait ends.
+        case resting(Int)
+        /// Open while the pointer or the keyboard is on the mark.
+        case open
+        /// A click keeps it open; the pointer leaving does not take it away again.
+        case kept
+    }
+
+    private(set) var phase = Phase.closed
+    /// The waits that began, so that each one has a number of its own.
+    private var waits = 0
+
+    /// The card shows.
+    var shown: Bool { phase == .open || phase == .kept }
+    /// The wait that runs now, or nil: the view sleeps for it, and tells its end (`rested`).
+    var wait: Int? { if case .resting(let wait) = phase { wait } else { nil } }
+
+    /// The pointer came onto the mark or left it. A card that a click keeps stays; a card that he closed with a click
+    /// opens again only for a new visit of the pointer.
+    mutating func pointer(inside: Bool) {
+        switch (phase, inside) {
+        case (.closed, true):
+            waits += 1
+            phase = .resting(waits)
+        case (.resting, false), (.open, false): phase = .closed
+        default: break
+        }
+    }
+
+    /// The wait `wait` ended: the card opens only when the pointer still rests on the mark for that wait.
+    mutating func rested(_ wait: Int) {
+        if phase == .resting(wait) { phase = .open }
+    }
+
+    /// The keyboard came to the mark or left it.
+    mutating func focus(_ now: Bool) {
+        switch (phase, now) {
+        case (.closed, true), (.resting, true): phase = .open
+        case (.open, false): phase = .closed
+        default: break
+        }
+    }
+
+    /// A click: it keeps the card open, and a click on a kept card closes it. The pointer's wait ends with it.
+    mutating func pressed() { phase = phase == .kept ? .closed : .kept }
+
+    /// The card went by itself (Esc, a click beside it), or its own button was pressed.
+    mutating func dismissed() { phase = .closed }
 }
 
 extension MarkState {

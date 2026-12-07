@@ -555,4 +555,36 @@ struct OwnerKeyTests {
         #expect(iosItem.read(fleet: Self.fleet) == payload)
         #expect(iosSpy.snapshotCalls().filter { $0.kind == .delete }.isEmpty)
     }
+
+    /// CLI-04 (Z3 INV-17B): GrantClock.next must never trap on Int.max / signed subtraction overflow and must serialize concurrent callers.
+    @Test func grantClockNeverOverflowsAndSerializesConcurrentCallers() async {
+        let defaults = TestDefaults("grant-clock-cli04-\(UUID().uuidString)")
+        let fleet = "0123456789abcdef"
+        defaults.set([fleet: Int.max], forKey: GrantClock.key)
+        #expect(GrantClock.next(fleet: fleet, now: Int.max, in: defaults) == Int.max)
+        defaults.set([fleet: Int.max - 1], forKey: GrantClock.key)
+        #expect(GrantClock.next(fleet: fleet, now: -10, in: defaults) == -10)
+        defaults.set([fleet: Int.max], forKey: GrantClock.key)
+        #expect(GrantClock.next(fleet: fleet, now: Int.max - 10, in: defaults) == Int.max - 10)
+        defaults.set([fleet: Int.min], forKey: GrantClock.key)
+        #expect(GrantClock.next(fleet: fleet, now: Int.min, in: defaults) == Int.min + 1)
+        defaults.set([fleet: 10], forKey: GrantClock.key)
+        #expect(GrantClock.next(fleet: fleet, now: -10, in: defaults) == 11)
+
+        // Concurrent calls on the same fleet produce strictly unique timestamps (no Mutex race).
+        struct DefaultsBox: @unchecked Sendable { let raw: TestDefaults }
+        let box = DefaultsBox(raw: defaults)
+        let concurrentFleet = "fedcba9876543210"
+        let base = 1_800_000_000
+        let stamps = await withTaskGroup(of: Int.self) { group in
+            for _ in 0..<24 {
+                group.addTask { GrantClock.next(fleet: concurrentFleet, now: base, in: box.raw) }
+            }
+            var seen: [Int] = []
+            for await v in group { seen.append(v) }
+            return seen
+        }
+        #expect(Set(stamps).count == 24)
+        #expect(stamps.min() == base && stamps.max() == base + 23)
+    }
 }

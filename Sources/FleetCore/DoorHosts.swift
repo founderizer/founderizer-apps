@@ -51,16 +51,16 @@ public enum DoorHosts {
                 found[String(line[..<equals])] = String(line[line.index(after: equals)...])
             }
             guard let key = found["door-key"], DoorHosts.isDoorKey(key),
-                  let revision = found["revision"], revision.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
+                  let revision = found["revision"], isRevision(revision),
                   let tar = found["bundle"], !tar.isEmpty, tar.count <= 8_000_000,
-                  tar.range(of: "^[A-Za-z0-9+/]+=*$", options: .regularExpression) != nil else { return nil }
+                  tar.range(of: "^[A-Za-z0-9+/]+=*\\z", options: .regularExpression) != nil else { return nil }
             doorKey = key; self.revision = revision; self.tar = tar
         }
     }
 
     /// The door's public key, as `install.sh --door-key` takes it.
     public static func isDoorKey(_ text: String) -> Bool {
-        text.range(of: "^ssh-ed25519 [A-Za-z0-9+/=]{60,100}( [A-Za-z0-9@._-]{1,64})?$", options: .regularExpression) != nil
+        text.range(of: "^ssh-ed25519 [A-Za-z0-9+/=]{60,100}( [A-Za-z0-9@._-]{1,64})?\\z", options: .regularExpression) != nil
     }
 
     /// The install on one server, as root, with the bundle on its standard input: a folder that only root reaches,
@@ -156,8 +156,11 @@ public enum DoorHosts {
 
     /// The form of the door's causes: lower-case words, digits and a few signs, as `door.FIRST_LINES` writes them
     /// (`test_door` holds each of them to this pattern). A second guard only: the door writes its causes itself, from a
-    /// fixed list, and a lower-case sentence of another kind would pass this pattern.
-    static let causeWords = try! NSRegularExpression(pattern: "^[a-z0-9][a-z0-9 ,.'-]{0,118}$")
+    /// fixed list, and a lower-case sentence of another kind would pass this pattern. Each whole-string pattern of the
+    /// door's here and in DoorAccess ends in `\z`: ICU's `$` also matches before one final line end (3 December 2026).
+    /// The stop lines above keep `$`: they meet only the last line of an output split at every line end, and Python
+    /// reads the install's table too (`test_host_parts`).
+    static let causeWords = try! NSRegularExpression(pattern: "^[a-z0-9][a-z0-9 ,.'-]{0,118}\\z")
 
     /// The `Check` of `probeProgram`'s JSON line, or nil when it printed none.
     public static func probe(_ output: String, host: String) -> Check? {
@@ -214,13 +217,16 @@ public enum DoorHosts {
     /// One more round in which `host`, the first installed server of the order, made no step, for `cause` (fixed
     /// words). Gives the cause to report as `unchecked`: from the third round in a row, each cause once until the server
     /// makes a step, so that a cause that comes and goes gives the manager one line each, not one each round. The
-    /// caller marks it with `reported` once the hub took it.
+    /// caller marks it with `reported` once the hub took it. The server stays `"installed"` until its check makes a
+    /// step or a `door_hold` removes it, so an offline or slow canary is never dropped from checks or replaced by a
+    /// second server without `door_rollout`.
     public static func noStep(host: String, cause: String, state: inout State) -> String? {
         var waiting = state.waiting?.host == host ? state.waiting! : State.Waiting(host: host, rounds: 0, cause: cause)
         waiting.rounds += 1
         waiting.cause = cause
+        let word = waiting.rounds > quietRounds && !waiting.told.contains(cause) ? cause : nil
         state.waiting = waiting
-        return waiting.rounds > quietRounds && !waiting.told.contains(cause) ? cause : nil
+        return word
     }
 
     /// The hub took `cause` as `host`'s `unchecked` word.
@@ -313,6 +319,9 @@ public enum DoorHosts {
             guard let stop else { return }
             hosts[stop.host] = holds.contains(stop.host) ? "installed" : nil
             self.stop = nil
+            // A new start for that server's rounds: the causes that the hub took before the stop are said again when
+            // they come again, so the manager hears why the retry makes no step.
+            waiting = nil
         }
 
         static func key(hub: URL, database: String) -> String { "doorHosts|\(hub.absoluteString)|\(database)" }
@@ -341,6 +350,8 @@ public enum DoorHosts {
     /// `skipped`: the servers that did not answer this Mac's SSH, or run a release that the install does not cover.
     public static func next(order: [String], state: State, inFile: Set<String>, answered: Set<String>, rollout: Bool,
                             skipped: Set<String>) -> Step {
+        // A stop holds every server until it ends (`State.stopEnds`, `clearStop`).
+        guard state.stop == nil else { return .wait }
         if let host = order.first(where: { state.hosts[$0] == "installed" }) {
             return inFile.contains(host) ? .probe(host) : .wait
         }

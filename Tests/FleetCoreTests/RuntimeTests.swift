@@ -37,6 +37,11 @@ private func decode<T: Decodable>(_ type: T.Type, _ value: Any) throws -> T {
     #expect(timeline.rows.map(\.id) == [1, 3])
     #expect(timeline.rows.map(\.status) == ["completed", "failed"])
     #expect(timeline.rows.map(\.output) == ["Output 2", "Output 4"])
+    // **A page that comes again changes nothing**: a read that overlapped the one before gave a second row of the same
+    // call, and its update went back over a newer one.
+    timeline.append([try event(3, "tool_call", 2, "in_progress"), try event(2, "tool_call_update", 1, "in_progress")])
+    #expect(timeline.rows.map(\.id) == [1, 3])
+    #expect(timeline.rows.map(\.status) == ["completed", "failed"])
 }
 
 /// A hold row as the hub sends it, for a Stop that the task's requester asked for: `by` is not the owner.

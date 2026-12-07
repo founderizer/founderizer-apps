@@ -11,22 +11,42 @@ import Foundation
 /// frames of 30 to 45 ms. So only two rows have them: the row under the pointer, where a press starts a selection, and
 /// the row whose words he pressed last, which keeps its selection when the pointer leaves it, for ⌘C and its menu.
 /// While the chat scrolls, nothing changes: the row under the pointer gets its fields when the chat comes to rest.
+///
+/// **While the chat scrolls, the rows that can be selected are frozen** as they were when it began to move (`Motion`):
+/// a chat at rest always has the rows of `hovered` and `pressed`, and only a chat that scrolls has others.
 public struct ChatWordsSelection: Equatable, Sendable {
     /// The row under the pointer.
     public private(set) var hovered: String?
     /// The row whose words he pressed last.
     public private(set) var pressed: String?
-    /// The chat's scroll moves now.
-    public private(set) var scrolling = false
-    /// The rows whose words can be selected now.
-    public private(set) var selectable: Set<String> = []
+
+    private enum Motion: Equatable, Sendable {
+        case resting
+        /// The chat's scroll moves, and these rows keep their fields until it rests.
+        case scrolling(frozen: Set<String>)
+    }
+
+    private var motion = Motion.resting
 
     public init() {}
+
+    /// The chat's scroll moves now.
+    public var scrolling: Bool {
+        if case .scrolling = motion { return true }
+        return false
+    }
+
+    /// The rows whose words can be selected now.
+    public var selectable: Set<String> {
+        switch motion {
+        case .resting: Set([hovered, pressed].compactMap { $0 })
+        case .scrolling(let frozen): frozen
+        }
+    }
 
     /// The pointer came into `row`, or left it.
     public mutating func hover(_ row: String, inside: Bool) {
         if inside { hovered = row } else if hovered == row { hovered = nil }
-        settle()
     }
 
     /// He pressed a button of the mouse. A press on words (`onWords`, a text that he can select or write in) gives the
@@ -35,17 +55,14 @@ public struct ChatWordsSelection: Equatable, Sendable {
     /// when he presses a button.
     public mutating func press(onWords: Bool) {
         if onWords, let hovered { pressed = hovered }
-        settle()
     }
 
     /// The chat's scroll began to move, or came to rest.
     public mutating func scroll(moving: Bool) {
-        scrolling = moving
-        settle()
-    }
-
-    private mutating func settle() {
-        guard !scrolling else { return }
-        selectable = Set([hovered, pressed].compactMap { $0 })
+        switch (motion, moving) {
+        case (.resting, true): motion = .scrolling(frozen: selectable)
+        case (.scrolling, false): motion = .resting
+        case (.resting, false), (.scrolling, true): break
+        }
     }
 }

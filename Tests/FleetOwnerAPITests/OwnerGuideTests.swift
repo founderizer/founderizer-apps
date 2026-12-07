@@ -16,7 +16,7 @@ final class OwnerGuideTests {
         var announced = 0
     }
 
-    private func run(_ arguments: [String], asked: Asked) -> (Int32, [String], [String]) {
+    private func run(_ arguments: [String], asked: Asked, sandboxed: Bool = false) -> (Int32, [String], [String]) {
         let out = Lines()
         var errors: [String] = []
         // A folder with no table of the tools in it.
@@ -24,8 +24,94 @@ final class OwnerGuideTests {
         let status = OwnerCLI.run(arguments: arguments, executable: executable,
                                   context: { asked.contexts += 1; return Fixture.tools(nil, home: home).context }(),
                                   version: "0.1.0", input: { nil }, output: { out.add($0) },
-                                  errors: { errors.append($0) }, announce: { asked.announced += 1 })
+                                  errors: { errors.append($0) }, announce: { asked.announced += 1 },
+                                  sandboxed: { sandboxed })
         return (status, out.all, errors)
+    }
+
+    /// **In a sandbox of the agent's client that blocks the network, the program says so.** There the check of its
+    /// Developer ID signature fails, and it read the development copy's setting and folder: in Codex's sandbox `call`
+    /// said that a Mac with a fleet had no fleet yet, so the guide's first step would have led the owner into a new
+    /// setup, and `connect` named the bundle's path; the install's curl said "Could not resolve host", which an agent
+    /// told the owner was their DNS (3 December 2026). Now `call`, `write`, `guide` and `connect` refuse with words that
+    /// send the agent out of the sandbox, before they read the context or tell the app anything; a wrong use is still
+    /// a wrong use, and `tools`, `help` and the MCP form are not refused.
+    @Test func aSandboxStopsCallWriteGuideAndConnectWithWordsThatSendTheAgentOutOfIt() {
+        let asked = Asked()
+        for arguments in [["guide"], ["call", "fleet_overview"], ["write", "send_message", "{}"], ["connect"]] {
+            let (status, out, errors) = run(arguments, asked: asked, sandboxed: true)
+            #expect(status == OwnerCLI.refused, "\(arguments)")
+            #expect(out.isEmpty, "\(arguments)")
+            #expect(errors == [OwnerCLI.inSandbox], "\(arguments)")
+        }
+        #expect(asked.announced == 0)
+        #expect(asked.contexts == 0)
+        #expect(OwnerCLI.inSandbox.contains("outside the sandbox"))
+        #expect(OwnerCLI.inSandbox.contains("Could not resolve host"))
+        // A wrong use gets its own words and status first: the agent learns nothing false from it.
+        for arguments in [["call"], ["write", "send_message", "[]"], ["guide", "now"]] {
+            let (status, _, errors) = run(arguments, asked: asked, sandboxed: true)
+            #expect(status == OwnerCLI.wrongUse, "\(arguments)")
+            #expect(!errors.contains(OwnerCLI.inSandbox), "\(arguments)")
+        }
+        // These read only the bundle (here a folder with no table: they fail for that), or print the usage.
+        for arguments in [["tools"], ["mcp", "--set", "owner"], ["help"]] {
+            let (_, _, errors) = run(arguments, asked: asked, sandboxed: true)
+            #expect(!errors.contains(OwnerCLI.inSandbox), "\(arguments)")
+        }
+        #expect(asked.announced == 0)
+        // Outside a sandbox, the guide and connect are as before.
+        let (status, out, _) = run(["guide"], asked: asked, sandboxed: false)
+        #expect(status == 0)
+        #expect(out == [OwnerGuide.text])
+        let (connected, lines, _) = run(["connect"], asked: asked, sandboxed: false)
+        #expect(connected == 0)
+        #expect(lines.first == "Claude Code:")
+    }
+
+    /// **The check finds a sandbox that blocks the network, and not one that allows it.** A child that `sandbox-exec`
+    /// starts with the network denied is found from outside; a child that allows everything, and this test's own
+    /// process, are not. A wrong name of the operation makes `sandbox_check` answer -1, so the program would never
+    /// refuse, and only this test would see it.
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec")))
+    func theSandboxCheckFindsABlockedNetworkAndNotAnOpenOne() throws {
+        func child(_ profile: String) throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+            process.arguments = ["-p", profile, "/bin/sleep", "60"]
+            try process.run()
+            return process
+        }
+        let blocked = try child("(version 1)(allow default)(deny network*)")
+        defer {
+            blocked.terminate()
+            blocked.waitUntilExit()
+        }
+        let open = try child("(version 1)(allow default)")
+        defer {
+            open.terminate()
+            open.waitUntilExit()
+        }
+        // sandbox-exec takes its profile before it starts sleep: read each child until it is in its sandbox (the
+        // check with no operation gives 1), at most 2000 times, so that the open child is read inside its sandbox.
+        typealias Check = @convention(c) (pid_t, UnsafePointer<CChar>?, Int32) -> Int32
+        let check = try #require(dlsym(dlopen(nil, RTLD_NOW), "sandbox_check").map { unsafeBitCast($0, to: Check.self) })
+        for process in [blocked, open] {
+            var inside = false
+            for _ in 0..<2000 {
+                if check(process.processIdentifier, nil, 0) == 1 {
+                    inside = true
+                    break
+                }
+                usleep(1000)
+            }
+            try #require(inside)
+            // A process number that is gone also gives 1: the child must still run.
+            try #require(process.isRunning)
+        }
+        #expect(ProgramPlace.sandboxBlocksNetwork(pid: blocked.processIdentifier))
+        #expect(!ProgramPlace.sandboxBlocksNetwork(pid: open.processIdentifier))
+        #expect(!ProgramPlace.sandboxBlocksNetwork())
     }
 
     @Test func guidePrintsTheGuideAndTellsTheAppOnceWithNoHubAndNoTable() {
@@ -680,7 +766,7 @@ final class OwnerGuideTests {
         #expect(keys.count > 1000)
         // The guide's lines break where they are long: a title counts with any white space between its words.
         let guide = OwnerGuide.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let titles = ["Name your manager", "Your fleet's servers", "Continue", "A VPS for your fleet", "Connect Tailscale", "Waiting for Tailscale", "Your Tailscale key",
+        let titles = ["Name your manager", "Your team’s servers", "Continue", "A VPS for your fleet", "Connect your Mac", "Connect Tailscale", "Waiting for Tailscale", "Your Tailscale key",
                       "Building your fleet", "Your VPS", "Connecting to your hub", "Your hub is installed", "Make the server",
                       "Your fleet", "Make 2 servers", "Another provider", "Install", "Try again", "Other VPS", "Add server", "Add agent", "Servers", "Settings",
                       "Your own team of AI agents", "Set it up yourself", "Back", "Best price", "Simple to use",
@@ -689,8 +775,8 @@ final class OwnerGuideTests {
             #expect(guide.contains("\"\(title)\"") || guide.contains(title), "the guide lost the title \(title)")
             #expect(keys.contains(title), "the app has no title \(title) any more")
         }
-        #expect(keys.contains("%@'s AI provider") && guide.contains("\"Manager's AI provider\""))
-        #expect(keys.contains("Paste this in %@") && guide.contains("\"Paste this in ...\""))
+        #expect(keys.contains("%@’s AI provider") && guide.contains("\"Manager’s AI provider\""))
+        #expect(keys.contains("Your setup prompt") && guide.contains("\"Your setup prompt\""))
         #expect(keys.contains("%@'s server") && guide.contains("\"Manager's server\""))
         #expect(keys.contains("Use this server") && guide.contains("\"Use this server\""))
         // The row's own words for a server that Founderizer made and that this fleet does not hold (`CloudChoice.swift`).
@@ -716,8 +802,8 @@ final class OwnerGuideTests {
         let name = try #require(guide.range(of: "**\"Name your manager\"**"))
         #expect(reports.upperBound < name.lowerBound)
         #expect(guide.contains("so you press nothing on this page and do not choose for them. Say what the page's line"))
-        let ai = try #require(guide.range(of: "**\"Manager's AI provider\"**"))
-        let servers = try #require(guide.range(of: "**\"Your fleet's servers\"**"))
+        let ai = try #require(guide.range(of: "**\"Manager’s AI provider\"**"))
+        let servers = try #require(guide.range(of: "**\"Your team’s servers\"**"))
         #expect(name.upperBound < ai.lowerBound && ai.upperBound < servers.lowerBound)
         #expect(guide.contains("`ai_provider` in `first_run`: `claude` or `codex`"))
         #expect(guide.contains("you press nothing on this page"))

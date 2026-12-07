@@ -47,8 +47,19 @@ struct PeoplePage: View {
         nonmutating set { if let routeBinding { routeBinding.wrappedValue = newValue } else { ownRoute = newValue } }
     }
     @State private var problem: String?
-    /// The + of an agent's People writes.
-    @State private var giving = false
+    /// **The list's one action on its way**: none, Add person's wait for the roles before its wizard opens, or the +
+    /// of an agent's People, which gives one person this agent. A second press while one is on its way does nothing
+    /// (a double click opened the wizard twice), and one that ends after the page moved to another hub, or after a
+    /// newer one began, changes nothing.
+    private enum Work: Equatable {
+        case idle
+        case opening(Int)
+        case giving(Int)
+    }
+    @State private var work = Work.idle
+    /// The number of the last action, so that an older one knows that it is no longer the page's.
+    @State private var works = 0
+    private var giving: Bool { if case .giving = work { true } else { false } }
     /// When this visit began: a line about a kept reading waits a second for the read that is on its way (`Held`).
     @State private var opened = ContinuousClock.now
     private let client = PeopleClient()
@@ -106,24 +117,26 @@ struct PeoplePage: View {
                                   return one
                               },
                               agent: agent,
-                              back: { route.removeLast() },
+                              back: { if !route.isEmpty { route.removeLast() } },
                               added: { person in route = [.person(person)]; Task { await read() } })
             case .person(let id):
-                PersonPage(store: store, id: id, snapshot: reading.value, back: { route.removeLast() },
+                PersonPage(store: store, id: id, snapshot: reading.value, back: { if !route.isEmpty { route.removeLast() } },
                            changed: { await read() },
                            removed: { route = []; Task { await read() } },
                            open: { route.append(.conversation($0)) },
                            openAccess: { route.append(.access(person: id, agent: $0)) })
             case .access(let id, let agent):
-                PersonAccessPage(store: store, id: id, agent: agent, snapshot: reading.value, back: { route.removeLast() },
+                PersonAccessPage(store: store, id: id, agent: agent, snapshot: reading.value, back: { if !route.isEmpty { route.removeLast() } },
                                  changed: { await read() })
             case .conversation(let id):
-                ConversationPage(store: store, id: id, backTitle: backTitle, back: { route.removeLast() })
+                ConversationPage(store: store, id: id, backTitle: backTitle, back: { if !route.isEmpty { route.removeLast() } })
             case .role(let name):
                 // A hub that stopped listing the roles (the switch went off) shows the list in place of the role.
                 if offersRoles {
-                    RolePage(store: store, name: name, roles: roleReading.value, back: { route.removeLast() },
+                    RolePage(store: store, name: name, roles: roleReading.value, back: { if !route.isEmpty { route.removeLast() } },
                              changed: { await read() },
+                             // Only while a role page is the one that shows: a late rename never moves another page,
+                             // and two quick renames follow through to the newest name (`RoleHome.shown`).
                              renamed: { new in if case .role? = route.last { route[route.count - 1] = .role(new) } })
                 } else {
                     list
@@ -136,7 +149,9 @@ struct PeoplePage: View {
         .task(id: "\(store.hub)/\(store.state?.db ?? "")") {
             // The part's person stays open: this view is made again as it opens and closes.
             if routeBinding == nil { ownRoute = [] }
-            problem = nil
+            problem = nil; work = .idle
+            // A new visit for this hub: a line about a kept reading waits its second again (`Held`).
+            opened = .now
             // Reads that failed in an earlier visit say nothing to this one before its own break (`PageReading.visited`).
             peopleFailure = nil
             if roleReading.failedSince != nil { roleReading = roleReading.visited() }
@@ -228,17 +243,19 @@ struct PeoplePage: View {
 
     /// One more agent on a person's list: this one.
     private func give(_ person: PeopleSnapshot.Person, _ agent: String) async {
-        guard canWrite, let db = store.state?.db else { return }
-        giving = true; problem = nil
-        defer { giving = false }
+        guard canWrite, work == .idle, let here = PageHub(store) else { return }
+        works += 1
+        let mine = Work.giving(works)
+        work = mine; problem = nil
+        defer { if work == mine { work = .idle } }
         var input = PersonInput(person)
         input.agents = (person.agentNames + [agent]).sorted()
         do {
-            _ = try await client.change(hub: store.hub, database: db, client: store.installation, person: person, to: input)
+            _ = try await client.change(hub: here.hub, database: here.db, client: store.installation, person: person, to: input)
         } catch {
-            problem = People.reason(error)
+            if work == mine, here.isCurrent(in: store) { problem = People.reason(error) }
         }
-        await read()
+        if here.isCurrent(in: store) { await read() }
     }
 
     private var page: some View {
@@ -280,9 +297,16 @@ struct PeoplePage: View {
         }
     }
 
+    /// Add person: its wizard, once the roles are read. One press opens one wizard.
     private func add() async {
+        guard work == .idle, let here = PageHub(store) else { return }
+        works += 1
+        let mine = Work.opening(works)
+        work = mine
+        defer { if work == mine { work = .idle } }
         if roles.isEmpty { await read() }
-        guard !roles.isEmpty else { return }
+        guard work == mine, here.isCurrent(in: store), !roles.isEmpty else { return }
+        if case .add? = route.last { return }
         route.append(.add(app: nil, handle: nil, name: nil))
     }
 

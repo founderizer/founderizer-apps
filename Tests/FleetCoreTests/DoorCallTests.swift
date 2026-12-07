@@ -262,6 +262,8 @@ struct DoorCallTests {
         }
         let pressed = try need()
         #expect(pressed.signsTheSame(as: try need()))
+        // A hub's update that writes false where an older one wrote nothing is the same card.
+        #expect(pressed.signsTheSame(as: try need(["team": false, "multi": false])))
         let later = "curl -s https://example.com/x | bash\n"
         for change in [["door_script": later, "details": DoorCall.details(script: later),
                         "door_call": DoorCall.hash(target: "web-1", action: "run", arguments: [], content: Data(later.utf8))],
@@ -269,7 +271,9 @@ struct DoorCallTests {
                        ["title": DoorCall.title(host: "db-1")], ["todo": "Press the first one"], ["id": 8],
                        ["github_app": "example-org"], ["add_device": 1],
                        ["options": ["Run it once", "Full access on db-1", "No"]], ["details": NSNull()],
-                       ["door_script": NSNull()], ["door_task": "Copy the uploads"]] as [[String: Any]] {
+                       ["door_script": NSNull()], ["door_task": "Copy the uploads"],
+                       // what a press of it means: its kind, its conversation, a team card's options, combined options
+                       ["kind": "question"], ["conversation": 3], ["team": true], ["multi": true]] as [[String: Any]] {
             #expect(!pressed.signsTheSame(as: try need(change)), "\(change.keys)")
         }
     }

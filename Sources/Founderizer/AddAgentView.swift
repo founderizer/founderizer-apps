@@ -46,6 +46,39 @@ final class AddAgentModel {
     /// **The pages after Other models** (the AI providers build): the page he is on, and Back goes one page back.
     let other = OtherModels()
 
+    /// **His press that adds the agent, from the press to the agent's own page.** The model keeps it, as the store keeps
+    /// the model, so a view of Add agent that SwiftUI makes again in the middle of it shows "Adding <Name>" still: the
+    /// view kept it before, and a new view fell back to the install's rows for the agent that was being handed over.
+    enum Press: Equatable {
+        case none
+        /// The press waits for the hub to take a write, or its request is on its way. `handsOff`: the agent's own
+        /// setup page opens after it, so "Adding <Name>" stands until then.
+        case adding(handsOff: Bool)
+        /// The agent is added and its own setup page takes the window: "Adding <Name>" stays until this page goes.
+        case handedOff
+    }
+    private(set) var press = Press.none
+
+    /// "Adding <Name>" stands: a press goes, or its agent's own setup page takes the window.
+    var handingOff: Bool {
+        switch press {
+        case .none: false
+        case .adding(let handsOff): handsOff
+        case .handedOff: true
+        }
+    }
+
+    /// **What the add on an account came to** (`start(store:provider:...)`), where its words stand.
+    enum AccountAdd: Equatable {
+        /// The agent is added.
+        case added
+        /// Its words are `error`, where Add agent shows a refusal of the server: on the server step, with his choice
+        /// kept, or on the first step of a form that came with its server.
+        case refusedHere
+        /// The account's refusal: the last page after Other models shows again with these words.
+        case refusedOnPage(String)
+    }
+
     /// The install goes on, or waits for the owner's sign-in.
     var running: Bool { receipt != nil && (job == nil || job?.isOpen == true) }
     var selected: ServerEntry? { list?.servers.first { $0.name == server } }
@@ -54,6 +87,9 @@ final class AddAgentModel {
     /// with the server that a server's page gave or with none. A failed install stays for Try again, unless its agent
     /// has left the fleet (`listed`: the agents the hub lists now), which he deleted: that install is over.
     func prepare(server: String?, listed: [String]? = nil) {
+        // A press that is on its way keeps its form: what it adds, and where, is what he pressed.
+        guard !pressGoes else { return }
+        if press == .handedOff { press = .none }
         if let receipt, let listed, !listed.contains(receipt.agent) { forget() }
         if job?.state == "done" || job?.state == "canceled" { reset() }
         guard receipt == nil else { return }
@@ -72,6 +108,7 @@ final class AddAgentModel {
     /// there by itself (`startsOn`), as his press on that server would add it. With no choice, a new form for that
     /// server.
     func goOn(on server: String, listed: [String]? = nil) {
+        guard !pressGoes else { return }
         guard receipt == nil, choice != nil else { prepare(server: server, listed: listed); return }
         self.server = server; given = true; error = nil
         startsOn = server
@@ -94,13 +131,49 @@ final class AddAgentModel {
     var alone: Bool { choice == .account(.own) && other.secret == nil }
 
     func reset() {
-        guard !running else { return }
+        guard !running, !pressGoes else { return }
         forget()
+    }
+
+    /// A press is on its way, or a request of this form is.
+    private var pressGoes: Bool {
+        if busy { return true }
+        if case .adding = press { return true }
+        return false
+    }
+
+    /// **His press that adds the agent begins**: false while another is on its way, so two presses never add twice.
+    func beginPress(handsOff: Bool) -> Bool {
+        guard !pressGoes else { return false }
+        press = .adding(handsOff: handsOff)
+        return true
+    }
+
+    /// The press ended: its agent's own setup page takes the window (`handedOff`), or the form stands as it is.
+    func endPress(handedOff: Bool) {
+        guard case .adding = press else { return }
+        press = handedOff ? .handedOff : .none
+    }
+
+    /// Add agent's page went: an agent that it handed over is that page's no more. A press on its way goes on.
+    func pageWent() { if press == .handedOff { press = .none } }
+
+    /// **The server that New server made, for the choice that he made before it** (`startsOn`), once: true when the
+    /// view adds the agent there now. The servers are read first when the form's list does not have that server yet,
+    /// so the press never meets "no such server" from a list that was read before the server came. A view that goes
+    /// before that read ends keeps it for the next one.
+    func takeStartsOn(store: FleetStore) async -> Bool {
+        guard let server = startsOn else { return false }
+        if list?.servers.contains(where: { $0.name == server }) != true { await read(store: store) }
+        guard !Task.isCancelled, startsOn == server else { return false }
+        startsOn = nil
+        return receipt == nil && choice != nil && self.server == server
     }
 
     /// A new form, whatever the last install did.
     private func forget() {
         watch?.cancel(); watch = nil
+        press = .none
         receipt = nil; job = nil; error = nil; name = ""; server = nil; given = false; choice = nil; startsOn = nil
         role = "worker"; reportsTo = nil
         other.leave()
@@ -195,13 +268,13 @@ final class AddAgentModel {
 
     /// **The agent on an account with a kind, in the order of spec 3.1** (the key is in the vault already, by the
     /// vault's own form): the account, then the agent with it, then the agent's read grant of the key, which this Mac
-    /// signs as it signs each grant. Nil when the agent is added; else the line for the last page, in the app's own
-    /// words for a refusal whose code it knows (round 2, sentences 4, 6, 7 and 8).
-    func start(store: FleetStore, provider: ModelProvider, secret: String?, address: String?, model: String?) async -> String? {
-        guard !busy, let server, let database = store.state?.db else { return nil }
+    /// signs as it signs each grant. What it came to says where its words stand: the line for the last page is in the
+    /// app's own words for a refusal whose code it knows (round 2, sentences 4, 6, 7 and 8).
+    func start(store: FleetStore, provider: ModelProvider, secret: String?, address: String?, model: String?) async -> AccountAdd {
+        guard !busy, let server, let database = store.state?.db else { return .refusedHere }
         if let problem {
             if given { other.leave(); choice = nil }
-            error = problem; return ""
+            error = problem; return .refusedHere
         }
         busy = true; error = nil
         defer { busy = false }
@@ -212,8 +285,9 @@ final class AddAgentModel {
             do {
                 let team = try await HubClient().team(hub: hub, database: database)
                 self.team = team
-                let id = other.account ?? provider.accountID(agent: name, taken: Set((team.accounts ?? [:]).keys))
-                other.account = id
+                // The id of an earlier press of this provider only: never another provider's (`OtherModels.account`).
+                let id = other.account(of: provider) ?? provider.accountID(agent: name, taken: Set((team.accounts ?? [:]).keys))
+                other.keep(account: id, of: provider)
                 let entry = TeamAccount(provider: provider.rawValue, title: provider.title, kind: provider.kind, secret: secret,
                                         address: address, model: model)
                 let saved = try await HubClient().saveModelAccount(hub: hub, database: database, client: store.installation,
@@ -231,20 +305,20 @@ final class AddAgentModel {
                                                       store: store, hub: hub, database: database)
                 }
                 await store.refresh()
-                return nil
+                return .added
             } catch let HubError.refusal(refused) {
                 if refused.status == 409, attempt == 0, refused.means(.teamChanged) { continue }
                 // **Sentence 3 stands where he chose the server** (round 2, item 14), where Add agent shows a refusal
                 // of the server: on the server step, with his choice kept; on the first step for a form that came with
-                // its server, where the pages after Other models go ("" to the page).
+                // its server, where the pages after Other models go.
                 if refused.isOpenServer {
                     if given { other.leave(); choice = nil }
-                    error = refused.words; return ""
+                    error = refused.words; return .refusedHere
                 }
-                return refused.words
-            } catch { return String(l10n: "The hub has not answered. Look at the server's page before you try again.") }
+                return .refusedOnPage(refused.words)
+            } catch { return .refusedOnPage(String(l10n: "The hub has not answered. Look at the server's page before you try again.")) }
         }
-        return nil
+        return .refusedHere
     }
 
     /// The install again, after a failure: the same agent, server and provider.
@@ -294,37 +368,71 @@ struct AddAgentView: View {
     @Bindable var model: AddAgentModel
     let configure: ((String) -> Void)?
     let addServer: () -> Void
-    /// The agent is added and its own setup page opens next: "Adding <Name>" stays until then.
-    @State private var handingOff = false
     /// This view's own mark for the page that it tells the store (`WizardPages.tell`, `gone`).
     @State private var placeMark = UUID()
 
+    /// "Adding <Name>" stands: the model's own press (`AddAgentModel.Press`), which outlives this view.
+    private var handingOff: Bool { model.handingOff }
+
+    /// **What Add agent shows: one answer for every part of the page** (its pages, Esc, its place, Back and the step's
+    /// content), from the model's state alone.
+    private enum Mode: Equatable {
+        /// The hub's line that it cannot add agents on servers.
+        case unsupported
+        /// The install's rows of an agent that is added and not handed over.
+        case progress
+        /// The pages after Other models, under their own marks and titles.
+        case otherModels
+        /// "Adding <Name>": a press goes, or the agent's own page takes the window.
+        case adding
+        /// The first step: the name and the AI.
+        case naming
+        /// The server step.
+        case servers
+    }
+
+    private var mode: Mode {
+        guard store.state?.ui_features?.contains(Servers.feature) == true else { return .unsupported }
+        if model.receipt != nil, !handingOff { return .progress }
+        if model.choice == nil, model.other.page != nil { return .otherModels }
+        if model.busy || handingOff { return .adding }
+        return model.choice == nil ? .naming : .servers
+    }
+
+    /// Its first page, the name and the AI (or the hub's line that it cannot add agents): Esc closes the wizard there.
+    private var firstPage: Bool {
+        switch mode {
+        case .naming: true
+        case .unsupported: model.receipt == nil && model.choice == nil && model.other.page == nil && !model.busy && !handingOff
+        case .progress, .otherModels, .adding, .servers: false
+        }
+    }
+
     var body: some View {
         Group {
-            if !(store.state?.ui_features?.contains(Servers.feature) == true) {
+            switch mode {
+            case .unsupported:
                 FleetPage("Add agent") {
                     FormSection { FormEmpty("Update the Founderizer hub to add agents on servers.", symbol: "arrow.triangle.2.circlepath") }
                 }
-            } else if let receipt = model.receipt, !handingOff {
-                FleetPage("Add agent") { progress(receipt) }
-            } else if model.choice == nil, model.other.page != nil {
-                // The pages after Other models, under their own marks and titles.
+            case .progress:
+                if let receipt = model.receipt { FleetPage("Add agent") { progress(receipt) } }
+            case .otherModels:
                 OtherModelsPages(store: store, model: model, add: chooseAccount, adding: model.busy || handingOff)
-            } else {
+            case .adding, .naming, .servers:
                 step
             }
         }
-        // Its first page, the name and the AI (or the hub's line that it cannot add agents): Esc closes the wizard there.
-        .preference(key: SetupFirstPage.self, value: model.receipt == nil && model.choice == nil && model.other.page == nil
-                    && !model.busy && !handingOff)
+        .preference(key: SetupFirstPage.self, value: firstPage)
         .onChange(of: placeStep, initial: true) { _, now in store.wizardPages.tell(addAgent: now, by: placeMark) }
-        .onDisappear { store.wizardPages.gone(placeMark) }
+        .onDisappear {
+            store.wizardPages.gone(placeMark)
+            model.pageWent()
+        }
         // **The server that New server made gets the agent by itself** (`AddAgentModel.goOn`): he chose its name and its
-        // AI, and then that new server.
+        // AI, and then that new server, which the form's list has before the press (`takeStartsOn`).
         .task(id: model.startsOn) {
-            guard model.startsOn != nil else { return }
-            model.startsOn = nil
-            add()
+            if await model.takeStartsOn(store: store) { add() }
         }
         .task(id: "\(store.hub)/\(store.state?.db ?? "")") {
             while !Task.isCancelled {
@@ -338,10 +446,13 @@ struct AddAgentView: View {
     /// and **nil on the pages after Other models** (review M5): a key, an address or a model is typed there, so the
     /// owner's own agent reads "add_agent" (the page is not known) and never takes such a page for the name step.
     private var placeStep: AppPlace.AddAgentStep? {
-        guard store.state?.ui_features?.contains(Servers.feature) == true else { return nil }
-        if model.receipt != nil || model.busy || handingOff { return .progress }
-        if model.choice == nil, model.other.page != nil { return nil }
-        return model.choice == nil ? .name : .server
+        switch mode {
+        case .unsupported: nil
+        case .progress, .adding: .progress
+        case .otherModels: model.busy || handingOff ? .progress : nil
+        case .naming: .name
+        case .servers: .server
+        }
     }
 
     /// **Add agent is two centred steps under one mark and one title** (D-3 of 28 October 2026, and the owner's yes of
@@ -349,26 +460,32 @@ struct AddAgentView: View {
     /// name and its AI, then the servers (the owner, 16 November 2026: "agent onboarding should ask first for the name
     /// and AI provider before the server page"). It is a worker that reports to the manager, which Settings › Reporting
     /// lines changes.
-    private var step: some View {
+    @ViewBuilder private var step: some View {
         let list = model.list ?? store.reading("servers.list")
         let team = store.state?.agents.map(\.name) ?? []
-        let adding = model.busy || handingOff
-        // Back from the servers to its name and its AI stands at the page's top left, where every setup page has it.
-        return SetupPage {
-            if !handingOff, list != nil, model.choice != nil, !model.given, !model.busy {
-                SetupBack { model.unchoose() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("add-agent-back")
-            }
-        } step: {
-            SetupStep(title: adding ? String(l10n: "Adding \(model.name)") : String(l10n: "Add agent"), waits: adding) {
-                // The glyph it will wear: its name, at the end of the hub's list.
-                AgentGlyph(name: model.key, size: adding ? GlyphSize.making : SetupMetrics.mark,
-                           making: adding ? String(l10n: "Adding \(model.name)") : nil)
-                    .environment(\.glyphTeam, team + [model.key])
-            } content: {
-                // **While it adds and hands over, the moving title alone** (fix round 3b): the server it took was busy
-                // with it, and "No free server." with a white Add server stood under "Adding Juno" for a frame.
-                if !handingOff, list != nil {
-                    if model.choice == nil { naming } else if !adding, !model.given { servers }
+        if mode == .adding {
+            // **While it adds and hands over, only the new agent, which makes itself in place, and its moving name**
+            // (the Signal look of 29 November 2026, `SignalAddingPage`; fix round 3b: the server it took was busy with
+            // it, and "No free server." with a white Add server stood under "Adding Juno" for a frame).
+            SignalAddingPage(agent: model.key, title: String(l10n: "Adding \(model.name)"), begins: true,
+                             leave: { store.closeWizard() })
+                .environment(\.glyphTeam, team + [model.key])
+        } else {
+            // Back from the servers to its name and its AI stands at the page's top left, where every setup page has
+            // it.
+            SetupPage {
+                if mode == .servers, list != nil, !model.given {
+                    SetupBack { model.unchoose() }.keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("add-agent-back")
+                }
+            } step: {
+                SetupStep(title: String(l10n: "Add agent")) {
+                    // The glyph it will wear: its name, at the end of the hub's list.
+                    AgentGlyph(name: model.key, size: SetupMetrics.mark).environment(\.glyphTeam, team + [model.key])
+                } content: {
+                    if !handingOff, list != nil {
+                        if model.choice == nil { naming } else if !model.given { servers }
+                    }
                 }
             }
         }
@@ -530,11 +647,11 @@ struct AddAgentView: View {
     /// stays until the setup can draw** (fix round 3, item 12): the install's page showed 198 ms after it, and then the
     /// agent's page stood empty 745 ms; the setup page goes on saying it until its first reading (`FleetStore.addedAgent`).
     private func add(runtime: String) {
+        guard model.beginPress(handsOff: configure != nil) else { return }
         Task {
-            handingOff = configure != nil
             // A press while another request is on its way goes when the hub can take it, under "Adding Juno". With no
             // hub to take it, a form that came with its server shows its first step again.
-            guard await store.writable() else { if model.given { model.choice = nil }; handingOff = false; return }
+            guard await store.writable() else { if model.given { model.choice = nil }; model.endPress(handedOff: false); return }
             await model.start(store: store, runtime: runtime)
             // What the hub refused stands where he pressed: on the server step, or on the first step of a form that came
             // with its server, whose AI he presses again there.
@@ -548,19 +665,19 @@ struct AddAgentView: View {
     /// a refusal of the server stands where he chose the server (`AddAgentModel.start`).
     private func addOnAccount(_ provider: ModelProvider) {
         let other = model.other
+        guard model.beginPress(handsOff: configure != nil) else { return }
         Task {
-            handingOff = configure != nil
-            guard await store.writable() else { if model.given { model.choice = nil }; handingOff = false; return }
-            let line = await model.start(store: store, provider: provider,
-                                         secret: other.secretOf == provider ? other.secret : nil,
-                                         address: provider == .own ? other.checkedAddress : nil,
-                                         model: provider.sellsManyMakers ? provider.accountModel(other.modelName) : nil)
+            guard await store.writable() else { if model.given { model.choice = nil }; model.endPress(handedOff: false); return }
+            let outcome = await model.start(store: store, provider: provider,
+                                            secret: other.secretOf == provider ? other.secret : nil,
+                                            address: provider == .own ? other.checkedAddress : nil,
+                                            model: provider.sellsManyMakers ? provider.accountModel(other.modelName) : nil)
             // No agent: the account's refusal on the last page after Other models, with that page again; else the
             // words stand where he pressed, and a form that came with its server shows its first step again.
-            guard model.receipt != nil else {
-                if let line, !line.isEmpty { other.line = line; model.unchoose() }
+            guard outcome == .added, model.receipt != nil else {
+                if case .refusedOnPage(let line) = outcome { other.line = line; model.unchoose() }
                 else if model.given { model.choice = nil }
-                handingOff = false; return
+                model.endPress(handedOff: false); return
             }
             handOff()
         }
@@ -570,11 +687,12 @@ struct AddAgentView: View {
     private func handOff() {
         guard let agent = model.receipt?.agent, let configure,
               AgentSetupFlow.shows(store.state?.agents.first { $0.name == agent }, features: store.state?.ui_features ?? [])
-        else { handingOff = false; return }
+        else { model.endPress(handedOff: false); return }
         // Add agent that he closed meanwhile does not open again: the agent's row opens its setup, which fills the
         // window as adding it does.
         store.noteAdding(agent)
-        guard store.destination == .addAgent else { handingOff = false; return }
+        guard store.destination == .addAgent else { model.endPress(handedOff: false); return }
+        model.endPress(handedOff: true)
         store.addedAgent = agent
         configure(agent)
     }

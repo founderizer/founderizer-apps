@@ -20,12 +20,33 @@ import SwiftUI
 @MainActor @Observable
 final class UpdatesModel {
     private(set) var state: ReleaseState?
-    private(set) var failed = false
-    /// When the first of the reads that failed in a row failed: one break of them says nothing
+    /// The reads of the releases in a row (`PageReadStreak`): one break of failed reads says nothing
     /// (`FleetStore.pageReadingIsOld`).
-    private(set) var failedSince: ContinuousClock.Instant?
+    private(set) var reads = PageReadStreak.reaching
+    var failed: Bool { reads.isFailing }
+    /// When the first of the reads that failed in a row failed.
+    var failedSince: ContinuousClock.Instant? { reads.failedSince }
     private(set) var busy = false
     private(set) var error: String?
+    /// **His press of the fleet's Update** (`Press`).
+    private(set) var press = Press.idle
+
+    /// **His press of the fleet's Update, from the window that the sidebar's Update opens to the end of its run.**
+    /// `queued`: a release waits for running work, and the press goes the moment no turn runs (`update`). `taken`: the
+    /// hub took it at that moment, and the run has not ended; a reading only ends it when its read began after that
+    /// moment, because a read on its way as the hub took the press says the run that had not begun (`read`). One value:
+    /// a second press never runs beside the first one's wait.
+    enum Press: Equatable {
+        case idle
+        case queued
+        case taken(at: ContinuousClock.Instant)
+
+        /// What a reading whose read began at `begun` and says `running` leaves of the press.
+        func after(running: Bool, begun: ContinuousClock.Instant) -> Press {
+            guard case .taken(let at) = self, !running, begun >= at else { return self }
+            return .idle
+        }
+    }
 
     /// A model that begins with the reading the store kept, so what draws it has it in its first frame.
     init(state: ReleaseState? = nil) { self.state = state }
@@ -37,64 +58,72 @@ final class UpdatesModel {
     }
 
     /// What one visit of General said goes with it: a refusal's words. The reading stays.
-    func left() { if !pressed && !queued { error = nil } }
+    func left() { if press == .idle { error = nil } }
     /// **A new visit counts its own break** (`failedSince`): reads that failed in an earlier visit say nothing to it at
     /// its first failed read.
-    func visited() { if failedSince != nil { failedSince = .now } }
+    func visited() { reads.revisit() }
 
     func read(store: FleetStore) async {
         guard let database = store.state?.db else { return }
-        let hub = store.hub
+        let hub = store.hub, begun = ContinuousClock.now
         let read = try? await HubClient().releases(hub: hub, database: database)
         guard store.hub == hub, store.state?.db == database else { return }
         // The store's reading too, which the sidebar's Update draws: an update taken here takes it away.
-        if let read { state = read; failed = false; failedSince = nil; store.keep(read, as: "releases") }
-        else { failed = true; failedSince = failedSince ?? .now }
-        if read?.running == false { pressed = false }       // the run he started has ended, however it ended
+        if let read { state = read; reads.reach(); store.keep(read, as: "releases") }
+        else { reads.fail() }
+        // the run he started has ended, however it ended
+        if let read { press = press.after(running: read.running, begun: begun) }
     }
 
     /// `POST /ui/releases/update`, from the window that the sidebar's Update opens. It answers as soon as the run
-    /// started; the run takes a minute or more, and the sidebar's Update says Updating… until it ends.
-    func update(store: FleetStore) async {
+    /// started; the run takes a minute or more, and the sidebar's Update says Updating… until it ends. Whether the hub
+    /// took the press: not when it refused it, when a press of his goes on already, or when the app left the hub or its
+    /// records while the press waited.
+    @discardableResult
+    func update(store: FleetStore) async -> Bool {
+        guard press == .idle, !busy else { return false }
         // **A press while running work holds the release waits for that work** (fix round 3, item 20): the hub refuses
         // an update while a turn runs, so the press is kept here, the sidebar's Update says what it waits for, and the
         // update goes the moment the fleet's reading says no turn runs. A new hub or generation drops it.
         let hub = store.hub, database = store.state?.db
         if state?.stand.waiting == true {
-            queued = true
-            defer { queued = false }
+            press = .queued
+            defer { if press == .queued { press = .idle } }
             while state?.stand.waiting == true, state?.stand.take != nil {
-                do { try await store.nap(3) } catch { return }
-                guard store.hub == hub, store.state?.db == database else { return }
+                do { try await store.nap(3) } catch { return false }
+                guard store.hub == hub, store.state?.db == database else { return false }
                 await read(store: store)
             }
-            guard state?.stand.take != nil else { return }
+            guard state?.stand.take != nil, store.hub == hub, store.state?.db == database else { return false }
         }
-        await press(store) { client, hub, database in
+        var taken = false
+        await send(store) { client, hub, database in
             _ = try await client.updateRelease(hub: hub, database: database, client: store.installation)
-            pressed = true
+            press = .taken(at: .now)
+            taken = true
         }
+        return taken
     }
     /// He pressed Update while a release waited for running work: it goes when no turn runs (`update`).
-    private(set) var queued = false
+    var queued: Bool { press == .queued }
     /// The hub took his press of Update, and its run has not ended: the fleet's row says Updating from the press on
     /// (`ReleaseState.stand(pressed:)`), and not only once the run has written its own row.
-    private(set) var pressed = false
+    var pressed: Bool { if case .taken = press { true } else { false } }
 
     /// **The sidebar's Update while his press of the fleet's goes on**, or nil: what a press that waits for running work
     /// waits for ("Waits for a task"), then Updating… until the run ends.
     var working: String? {
         if queued, let stand = state?.stand, stand.waiting, !stand.value.isEmpty { return stand.value }
-        return pressed || queued ? String(l10n: "Updating…") : nil
+        return press != .idle ? String(l10n: "Updating…") : nil
     }
 
     /// `POST /ui/releases/auto`: automatic updates on or off.
-    func automatic(_ on: Bool, store: FleetStore) async { await press(store) { client, hub, database in
+    func automatic(_ on: Bool, store: FleetStore) async { await send(store) { client, hub, database in
         _ = try await client.automaticReleases(on, hub: hub, database: database, client: store.installation)
     } }
 
-    private func press(_ store: FleetStore,
-                       _ call: (HubClient, URL, String) async throws -> Void) async {
+    private func send(_ store: FleetStore,
+                      _ call: (HubClient, URL, String) async throws -> Void) async {
         guard !busy, let database = store.state?.db else { return }
         busy = true; error = nil
         defer { busy = false }

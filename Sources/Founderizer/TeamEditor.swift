@@ -1,6 +1,52 @@
 import FleetCore
 import SwiftUI
 
+/// **The reporting lines page's one piece of work at a time** (`TeamEditor`): nothing, a read (with its tries again), or
+/// a save and the read after it. Each read or save has its ticket, and only its own end ends it: the four ways that
+/// start a read (the page's first frame, the refresh button, Discard refused request and a refused login text) each
+/// started a loop of its own, and the first that ended took the page's `loading` away while the others still read.
+/// A save had no step at all: Save stayed while it went, and a second press sent the same lines twice.
+struct TeamEditorWork: Equatable {
+    enum Step: Equatable {
+        case idle
+        case reading(ticket: Int)
+        case saving(ticket: Int)
+    }
+
+    private(set) var step = Step.idle
+    /// The hub took a save: the next reading is the form's new base, whatever the form holds then. It was a form with no
+    /// base (`original = nil`) between the save and that reading, so a read that failed left no form at all.
+    private(set) var adoptsNext = false
+    private var tickets = 0
+
+    var busy: Bool { step != .idle }
+    var saving: Bool { if case .saving = step { true } else { false } }
+
+    /// A read begins, in the place of the read before it, whose end then changes nothing. During a save the step stays
+    /// the save's, so Save does not come back before the save's own read has ended.
+    mutating func beginRead() -> Int {
+        tickets += 1
+        if !saving { step = .reading(ticket: tickets) }
+        return tickets
+    }
+
+    /// A save begins, unless one goes on.
+    mutating func beginSave() -> Int? {
+        guard !saving else { return nil }
+        tickets += 1
+        step = .saving(ticket: tickets)
+        return tickets
+    }
+
+    mutating func saved() { adoptsNext = true }
+    mutating func adopted() { adoptsNext = false }
+
+    /// The end of the read or the save of `ticket`, and of no later one.
+    mutating func end(_ ticket: Int) {
+        if step == .reading(ticket: ticket) || step == .saving(ticket: ticket) { step = .idle }
+    }
+}
+
 struct TeamEditor: View {
     @Bindable var store: FleetStore
     @State private var original: TeamSnapshot?
@@ -10,11 +56,14 @@ struct TeamEditor: View {
         get { store.reading("team.snapshot") } nonmutating set { store.keep(newValue, as: "team.snapshot") }
     }
     @State private var input = TeamLinesInput(lines: [])
-    @State private var loading = false
+    @State private var work = TeamEditorWork()
+    /// The one read that goes on (`read`): a new one cancels it.
+    @State private var reader: Task<Void, Never>?
     @State private var error: String?
     private let hub: URL
     private let database: String?
     private var contextMatches: Bool { store.hub == hub && store.state?.db == database }
+    private var loading: Bool { work.busy }
     private var conflict: Bool { latest != nil && latest?.sha256 != original?.sha256 }
     /// The refused save of the reporting lines that the Outbox keeps, wherever another request waits (R23).
     private var refusedLines: PendingRequest? {
@@ -101,6 +150,7 @@ struct TeamEditor: View {
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text).background(FleetStyle.canvas)
             .task { await read(since: .now) }
+            .onDisappear { reader?.cancel(); reader = nil }
             .onChange(of: store.secretRefusals) { _, _ in
                 input = TeamLinesInput(lines: [])
                 original = nil; Task { await read() }
@@ -116,9 +166,20 @@ struct TeamEditor: View {
     /// stood half a second (`FleetStore.settle`). **One break of the hub says nothing** (17 November 2026): a read that
     /// fails is made again every 3 seconds, and the page says that it could not read only once its own reads have
     /// failed one whole break (`FleetStore.pageReadsFailedABreak`).
+    ///
+    /// **One read at a time**: a read takes the place of the one that goes on, which it cancels, and the caller's
+    /// cancellation (the page's own task) cancels it.
     private func read(since start: ContinuousClock.Instant? = nil) async {
-        guard contextMatches, let database else { return }
-        loading = true; defer { loading = false }
+        reader?.cancel()
+        let task = Task { await readLoop(since: start) }
+        reader = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private func readLoop(since start: ContinuousClock.Instant?) async {
+        guard contextMatches, let database, !Task.isCancelled else { return }
+        let ticket = work.beginRead()
+        defer { work.end(ticket) }
         var failedSince: ContinuousClock.Instant?
         while !Task.isCancelled, contextMatches {
             guard let words = await readOnce(database: database, since: start) else { return }
@@ -137,9 +198,10 @@ struct TeamEditor: View {
             guard !Task.isCancelled, contextMatches else { return nil }
             latest = result
             // A form with no change takes the newest reading as its base: the one kept from an earlier visit, that it
-            // opened on, is no conflict.
-            if original == nil || input.lines == original?.lines { original = result; input = TeamLinesInput(lines: result.lines) }
-            else if original?.sha256 == result.sha256 { original = result }
+            // opened on, is no conflict. So does the form of a save that the hub took.
+            if work.adoptsNext || original == nil || input.lines == original?.lines {
+                original = result; input = TeamLinesInput(lines: result.lines); work.adopted()
+            } else if original?.sha256 == result.sha256 { original = result }
             error = nil
             return nil
         } catch {
@@ -149,11 +211,16 @@ struct TeamEditor: View {
     }
     private func save() async {
         guard let original, problem == nil, contextMatches else { return }
-        do {
-            if await store.command(.teamLines(sha256: original.sha256), note: try input.payload()) {
-                // The saved lines become the new base of the form.
-                self.original = nil; await read()
-            } else { await read() }
-        } catch { self.error = String(l10n: "Check the reporting lines before saving.") }
+        let payload: String
+        do { payload = try input.payload() } catch {
+            self.error = String(l10n: "Check the reporting lines before saving.")
+            return
+        }
+        guard let ticket = work.beginSave() else { return }
+        defer { work.end(ticket) }
+        // The saved lines become the new base of the form, at the reading after the save.
+        if await store.command(.teamLines(sha256: original.sha256), note: payload) { work.saved() }
+        guard contextMatches else { return }
+        await read()
     }
 }

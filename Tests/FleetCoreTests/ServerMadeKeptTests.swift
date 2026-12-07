@@ -478,6 +478,34 @@ struct ServerMadeKeptTests {
         #expect(swept.isEmpty && mac.unsweptIDs() == ["9005"])
     }
 
+    /// **A server of this run is signed and kept at once, with no hub** (`keepFresh`): once the hub said `swept` for
+    /// this key no round reads this Mac's files again, so a server that waited in memory for a round that never came (a
+    /// hub that did not answer until the app quit) reached the hub never. Only with the key of the one fleet pinned at
+    /// the hub's address; a clock that is off, a chip that refuses and two pins leave it to a round. A bug here: the
+    /// server's record is lost at a quit, or a key that the hub's word would choose signs it.
+    @Test func aServerOfThisRunIsKeptAtOnceWithNoHub() async throws {
+        let mine = hub(31), mac = Mac(mine, fleet: fleet), fake = FakeHub(fleet: fleet), key = mac.key
+        defer { ServerMade.Fresh.drop(hub: mine) }
+        ServerMade.Fresh.add(try fields("worker-9", "3109"), hub: mine)
+        func keep(clock: String? = nil, _ key: (String) -> (any OwnerKey)?) -> Int {
+            ServerMade.keepFresh(hub: mine, clock: clock, key: key, statements: mac.statements, defaults: mac.defaults)
+        }
+        #expect(keep(clock: "the clock is off") { _ in key } == 0)
+        #expect(keep { _ in RefusingKey() } == 0)
+        #expect(ServerMade.Fresh.holds(hub: mine) && mac.kept().isEmpty)
+        var asked: [String] = []
+        let signed = keep { asked.append($0); return key }
+        #expect(signed == 1 && asked == [fleet])
+        #expect(!ServerMade.Fresh.holds(hub: mine) && mac.kept() == ["3109"])
+        // The next round sends it, also a round that reads no file.
+        #expect(await mac.sweep(fake, reading: .closed) == ServerMade.Outcome(sent: 1, done: true))
+        #expect(await fake.servers(by: key.publicKey) == ["hetzner|3109"])
+        // Two pins at the address: only the hub's word could choose the key, so nothing is signed here.
+        CentralVaultPins.pin("age1example", hub: mine, fleet: otherFleet, in: mac.defaults)
+        ServerMade.Fresh.add(try fields("worker-10", "3110"), hub: mine)
+        #expect(keep { _ in key } == 0 && ServerMade.Fresh.holds(hub: mine))
+    }
+
     /// **A round that did not read the files tells the hub no `swept`**: after `VaultTries.most` rounds that waited in
     /// one start, a round for a server of this run signs and sends that server alone, the files stay given up, and the
     /// next start reads them and signs the old records. A bug here: that round says `swept`, or closes the files, and
@@ -559,6 +587,31 @@ struct ServerMadeKeptTests {
             pace.ended("db2|a", done: false, files: .read, freshLeft: false, at: at(2000 + Double(round) * 600))
         }
         #expect(!pace.runs("db2|a", fresh: false) && pace.files("db2|a") == .givenUp && pace.runs("db2|a", fresh: true))
+        // A clock that went back holds nothing. Bug: a look "in the future" held the sweep until the clock came back.
+        var back = ServerMade.Pace()
+        back.look(at: at(5000))
+        back.ended("db3|a", done: false, files: .read, freshLeft: true, at: at(5000))
+        #expect(back.due(at(1000), fresh: false))
+    }
+
+    /// **What a round took and could not sign goes back once**, also from a round that the app cancelled, but never
+    /// after "Start again" forgot that hub's fleet. Bugs: a cancel in the middle of the signing lost this run's servers
+    /// for good; a put-back held a server twice, or brought back a server of a forgotten fleet.
+    @Test func whatARoundCouldNotSignGoesBackOnceAndNotAfterAForget() throws {
+        let mine = hub(23), other = hub(24)
+        let first = try fields("worker-1", "2301"), second = try fields("worker-2", "2302")
+        ServerMade.Fresh.add(first, hub: mine)
+        ServerMade.Fresh.add(second, hub: mine)
+        let taken = ServerMade.Fresh.taken(hub: mine)
+        ServerMade.Fresh.add(second, hub: other)            // a newer build put it at another hub meanwhile
+        ServerMade.Fresh.putBack(taken)
+        #expect(ServerMade.Fresh.take(hub: mine).map(\.server) == [first.server])
+        #expect(ServerMade.Fresh.take(hub: other).map(\.server) == [second.server])
+        ServerMade.Fresh.add(first, hub: mine)
+        let before = ServerMade.Fresh.taken(hub: mine)
+        ServerMade.Fresh.drop(hub: mine)
+        ServerMade.Fresh.putBack(before)
+        #expect(!ServerMade.Fresh.holds(hub: mine))
     }
 }
 #endif

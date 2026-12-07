@@ -873,16 +873,38 @@ public struct AppHealth: Encodable, Equatable, Sendable {
             return Update(state: "failed", cause: failing.cause, tries: 0, newest: newest)
         }
         guard let reading = facts.reached else { return Update(state: "none", cause: "none", tries: 0, newest: nil) }
-        let state: (String, String)
-        if reading.refused { state = ("refused", "http") }
-        else if manifest?.hold == true { state = ("held", "none") }
-        else if reading.current { state = ("current", "none") }
-        else if reading.offered { state = ("waiting", "none") }
-        else if let manifest, let running, manifest.build > running.build { state = ("waiting", "none") }
-        else if reading.status == 200 { state = manifest == nil ? ("failed", "manifest") : ("other", "none") }
-        else if reading.status == 0 { state = ("failed", "other") }
-        else { state = ("failed", "http") }
-        return Update(state: state.0, cause: state.1, tries: 0, newest: newest)
+        let standing = Reached(reading, manifest: manifest, running: running)
+        return Update(state: standing.words.state, cause: standing.words.cause, tries: 0, newest: newest)
+    }
+
+    /// **What the last read that reached our channel says**, first match of the ladder of `update`: one closed case,
+    /// and each case has one pair of the contract's words.
+    enum Reached: Equatable {
+        case refused, held, current, waiting, noManifest, other, noAnswer, status
+
+        init(_ reading: AppUpdateReading, manifest: AppManifest?, running: AppVersion?) {
+            if reading.refused { self = .refused }
+            else if manifest?.hold == true { self = .held }
+            else if reading.current { self = .current }
+            else if reading.offered { self = .waiting }
+            else if let manifest, let running, manifest.build > running.build { self = .waiting }
+            else if reading.status == 200 { self = manifest == nil ? .noManifest : .other }
+            else if reading.status == 0 { self = .noAnswer }
+            else { self = .status }
+        }
+
+        var words: (state: String, cause: String) {
+            switch self {
+            case .refused: ("refused", "http")
+            case .held: ("held", "none")
+            case .current: ("current", "none")
+            case .waiting: ("waiting", "none")
+            case .noManifest: ("failed", "manifest")
+            case .other: ("other", "none")
+            case .noAnswer: ("failed", "other")
+            case .status: ("failed", "http")
+            }
+        }
     }
 
     /// Why a read of our channel did not reach it: a status of the channel (a 5xx) is "http", no answer the network's
@@ -1501,29 +1523,71 @@ public enum ErrorReportsDay {
                                in defaults: UserDefaults = AppDefaults.store,
                                isolation: isolated (any Actor)? = #isolation, stillOn: () -> Bool = { true },
                                send: (ErrorReport) async throws -> Void) async -> Error? {
-        var report = report
-        var failure: Error?
         let at = stamp.timeIntervalSince1970
         let carried = report.app.flatMap { $0.installs.isEmpty ? nil : $0.installs }
+        switch await sendDown(report, at: at, carried: carried, in: defaults, stillOn: stillOn, send: send) {
+        case .funnelAloneRefused(let failure):
+            // The 400 was to the first page alone, which `FunnelPage.hold` holds already: nothing of the day was in the
+            // report, so the day, its early reports and its installs wait for none of it.
+            return failure
+        case .switchedOff(let report, let failure):
+            // The switch went off while the report was on its way: only what our site took is written (a 200 is a fact
+            // of our site), and no wait of a failure starts after the owner's "off".
+            guard failure == nil else { return failure }
+            settle(report, failure: nil, carried: carried, day: isDay, early: early, stamp: stamp, in: defaults)
+            return nil
+        case .answered(let report, let failure):
+            settle(report, failure: failure, carried: carried, day: isDay, early: early, stamp: stamp, in: defaults)
+            return failure
+        }
+    }
+
+    /// **How the sends of one `deliver` ended**: one closed answer, so that each end writes the day's state one way.
+    enum Delivery {
+        /// The last send of `report` got this answer (nil: a 200).
+        case answered(ErrorReport, Error?)
+        /// Our site refused (400) a report that held the funnel's first page and nothing else.
+        case funnelAloneRefused(Error)
+        /// The switch went off (`stillOn`) after the send of `report`, which got this answer.
+        case switchedOff(ErrorReport, Error?)
+    }
+
+    /// The sends of one report, newest block out first at each 400: the funnel's first page, then the day.
+    private static func sendDown(_ report: ErrorReport, at: Double, carried: [AppHealth.Install]?,
+                                 in defaults: UserDefaults, isolation: isolated (any Actor)? = #isolation,
+                                 stillOn: () -> Bool, send: (ErrorReport) async throws -> Void) async -> Delivery {
+        var report = report
         while true {
+            let failure: Error?
             do { try await send(report); failure = nil } catch { failure = error }
-            if report.funnel != nil, case .refused(400)? = failure as? ErrorReportError {
+            let refused400: Bool = if case .refused(400)? = failure as? ErrorReportError { true } else { false }
+            if report.funnel != nil, refused400, let failure {
                 FunnelPage.hold(at: at, in: defaults)
-                guard stillOn() else { return failure }
-                guard let rest = report.withoutFunnel else { break }
+                guard let rest = report.withoutFunnel else { return .funnelAloneRefused(failure) }
+                guard stillOn() else { return .switchedOff(report, failure) }
                 report = rest
                 continue
             }
             if failure == nil, report.funnel != nil { FunnelPage.taken(in: defaults) }
-            guard report.app != nil, case .refused(400)? = failure as? ErrorReportError else { break }
-            var state = state(in: defaults)
-            state.hold = at + day
-            if let carried { state.installs = InstallsSent(carried, at: at, outcome: .refused) }
-            save(state, in: defaults)
-            guard stillOn() else { return failure }
-            guard !report.crashes.isEmpty else { break }
-            report = report.withoutApp
+            if report.app != nil, refused400 {
+                // The day's block is refused: it waits a day, and the crashes go again at once without it.
+                var state = state(in: defaults)
+                state.hold = at + day
+                if let carried { state.installs = InstallsSent(carried, at: at, outcome: .refused) }
+                save(state, in: defaults)
+                guard stillOn() else { return .switchedOff(report, failure) }
+                guard !report.crashes.isEmpty else { return .answered(report, failure) }
+                report = report.withoutApp
+                continue
+            }
+            return stillOn() ? .answered(report, failure) : .switchedOff(report, failure)
         }
+    }
+
+    /// What the last send of a report leaves for the day.
+    private static func settle(_ report: ErrorReport, failure: Error?, carried: [AppHealth.Install]?, day isDay: Bool,
+                               early: Bool, stamp: Date, in defaults: UserDefaults) {
+        let at = stamp.timeIntervalSince1970
         var state = state(in: defaults)
         if failure == nil, report.app != nil { state.taken = at }
         if let carried, report.app != nil {
@@ -1549,7 +1613,6 @@ public enum ErrorReportsDay {
             }
         }
         save(state, in: defaults)
-        return failure
     }
 
     /// **What came of the report of the install that stopped so** (the page of an install that stopped reads it, with
@@ -1697,18 +1760,40 @@ public enum InstallReportState: Equatable, Sendable {
     private let now: @MainActor () -> Date
     private let uptime: @MainActor () -> TimeInterval
     private let remember: @MainActor () -> Void
+    /// **Where the sender stands between two ticks**: one closed state, so that an attempt that runs and a rest after
+    /// a switch that did not answer are never both, and the end of an attempt sets the rest that it asked for.
+    enum Phase: Equatable {
+        case idle
+        /// An attempt runs; it compares the count of switch-offs (`offs`) with its own at each step.
+        case working
+        /// The switch did not answer: no attempt before this moment.
+        case resting(until: Date)
+    }
+
+    /// **What this sender knows of the kept file**: not read yet in this start, or read, with the last try of its
+    /// crashes (what failed goes again with the next report, or `ErrorReportsDay.retry` after that try).
+    enum Disk: Equatable {
+        case unread
+        case read([ErrorReport.Crash], triedAt: Date?)
+
+        var crashes: [ErrorReport.Crash] {
+            if case .read(let crashes, _) = self { crashes } else { [] }
+        }
+
+        var triedAt: Date? {
+            if case .read(_, let at) = self { at } else { nil }
+        }
+
+        /// The same try, with what the file holds now.
+        func holding(_ crashes: [ErrorReport.Crash]) -> Disk { .read(crashes, triedAt: triedAt) }
+    }
+
     /// The crashes of this run that wait for the hub's answer: in memory only.
     private var fresh: [ErrorReport.Crash] = []
-    /// What the file holds, read at the first tick of this start.
-    private var onDisk: [ErrorReport.Crash]?
-    /// The last try of the file in this start: what failed goes again with the next report, or `ErrorReportsDay.retry`
-    /// after this.
-    private var diskTriedAt: Date?
-    private var working = false
+    private var disk: Disk = .unread
+    private var phase: Phase = .idle
     /// Each time the switch was found off: an attempt on its way then keeps nothing.
     private var offs = 0
-    /// No attempt before this moment, after a hub that did not answer the switch's read.
-    private var notBefore: Date?
     /// The last time the switch was read for a kept file alone (nothing else waiting).
     private var lastLook: Date?
     /// The last time the switch was read, in this start: at most once in `ErrorReportsDay.look` for the look alone.
@@ -1757,7 +1842,7 @@ public enum InstallReportState: Equatable, Sendable {
     public func off() {
         offs += 1
         fresh = []
-        onDisk = []
+        disk = .read([], triedAt: disk.triedAt)
         ErrorReport.forget(file)
         ErrorReportsDay.take(.off, now: now(), in: defaults)
     }
@@ -1770,25 +1855,31 @@ public enum InstallReportState: Equatable, Sendable {
         silentSince = tick.database != nil ? nil : silentSince ?? uptime()
         let firstRun = FirstRunReports.waiting(in: defaults)
         yesSince = firstRun == true ? yesSince ?? now : nil
-        if onDisk == nil {
-            onDisk = ErrorReport.kept(file)
-            if onDisk?.isEmpty == true { ErrorReport.forget(file) }   // a file that holds no crash is no file
+        if case .unread = self.disk {
+            let kept = ErrorReport.kept(file)
+            self.disk = .read(kept, triedAt: nil)
+            if kept.isEmpty { ErrorReport.forget(file) }   // a file that holds no crash is no file
         }
+        let onDisk = self.disk.crashes, diskTriedAt = self.disk.triedAt
         // The day: due, or an install that stopped asks for it early; and no "no" of the owner's first run waits for a hub.
         let due = firstRun == false ? nil : ErrorReportsDay.next(stops: { calls.sources().stops }, now: now, in: defaults)
         let day = due != nil
         // The kept file goes with the next report (new crashes, the day), or an hour after its last try.
         let retryDisk = diskTriedAt.map { now.timeIntervalSince($0) >= ErrorReportsDay.retry || now < $0 } ?? true
-        let disk = retryDisk || !fresh.isEmpty || day ? onDisk ?? [] : []
+        let carry = retryDisk || !fresh.isEmpty || day ? onDisk : []
         // A file kept after a failed send: the switch is read again each minute, so that a switch-off deletes it.
-        let look = diskTriedAt != nil && fresh.isEmpty && onDisk?.isEmpty == false
+        let look = diskTriedAt != nil && fresh.isEmpty && !onDisk.isEmpty
             && lastLook.map { now.timeIntervalSince($0) >= 60 } ?? true
         // The switch's last answer stays new while the hub answers, so that it is the owner's when the hub goes.
         let switchLook = ErrorReportsDay.shouldLook(now: now, in: defaults)
             && lastSwitchLook.map { now.timeIntervalSince($0) >= ErrorReportsDay.look } ?? true
         // A switch that read off asks the hub again only at that look, not for the day at each tick.
         let switchOff = ErrorReportsDay.lastAnswer(in: defaults)?.send == false
-        guard !working, notBefore.map({ now >= $0 }) ?? true else { return nil }
+        switch phase {
+        case .working: return nil
+        case .resting(let until) where now < until: return nil
+        case .idle, .resting: break
+        }
         guard tick.database != nil else {
             // No hub answered this Mac yet, and the owner's "Send" of this first run waits for one: only the report of
             // an install that stopped after that "Send" goes, with no fleet's id (piece 4), and the funnel's first page
@@ -1802,53 +1893,56 @@ public enum InstallReportState: Equatable, Sendable {
                           ?? (pageWaits && ErrorReportsDay.mayGoEarly(now: now, in: defaults)
                               ? ErrorReportsDay.Due.early : nil)
                 else { return nil }
-                return run { await self.withNoHub(since: yes, early: due == .early, calls: calls) }
+                return run { await self.withNoHub(since: yes, early: due == .early, calls: calls); return nil }
             }
             // The hub does not answer: only the day goes, on the switch's last answer of this hub (Q5).
             guard let due, let answer = ErrorReportsDay.lastAnswer(hub: tick.hub, silentFor: silentSince.map { uptime() - $0 },
                                                                    now: now, early: due == .early, in: defaults)
             else { return nil }
-            return run { await self.dayOnLastAnswer(answer, reach: tick.reach, early: due == .early, calls: calls) }
+            return run { await self.dayOnLastAnswer(answer, reach: tick.reach, early: due == .early, calls: calls); return nil }
         }
-        guard !fresh.isEmpty || !disk.isEmpty || look || switchLook || (day && !switchOff) else { return nil }
+        guard !fresh.isEmpty || !carry.isEmpty || look || switchLook || (day && !switchOff) else { return nil }
         let batch = fresh
-        if disk.isEmpty && batch.isEmpty { lastLook = now }
+        if carry.isEmpty && batch.isEmpty { lastLook = now }
         lastSwitchLook = now
         fresh = []
-        return run { await self.attempt(batch, disk: disk, hub: tick.hub, offered: tick.offered, day: due, calls: calls) }
+        return run { await self.attempt(batch, disk: carry, hub: tick.hub, offered: tick.offered, day: due, calls: calls) }
     }
 
-    private func run(_ body: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
-        working = true
+    /// Starts an attempt. Its body gives the rest that it asks for (a switch that did not answer), or nil; the phase
+    /// turns from `working` only here, at the body's end.
+    private func run(_ body: @escaping @MainActor () async -> Date?) -> Task<Void, Never> {
+        phase = .working
         return Task { @MainActor in
-            await body()
-            self.working = false
+            let rest = await body()
+            self.phase = rest.map { .resting(until: $0) } ?? .idle
         }
     }
 
-    /// The hub answers: the switch is read now, and only its answer lets anything go.
+    /// The hub answers: the switch is read now, and only its answer lets anything go. It gives the moment before which
+    /// no attempt starts (a switch that did not answer), or nil.
     private func attempt(_ batch: [ErrorReport.Crash], disk: [ErrorReport.Crash], hub: String, offered: Bool,
-                         day due: ErrorReportsDay.Due?, calls: Calls) async {
+                         day due: ErrorReportsDay.Due?, calls: Calls) async -> Date? {
         let offsAtStart = offs
         var day = due != nil
         let early = due == .early
-        guard offered else { return off() }         // a hub with no switch: it is off
+        guard offered else { off(); return nil }         // a hub with no switch: it is off
         let on: Bool
         do { on = try await calls.readSwitch() } catch {
             // The switch did not answer: the crashes wait in memory, and the next try is a minute away; the day's, an
-            // hour away, and never on the kept answer while the hub answers.
+            // hour away, and never on the kept answer while the hub answers. A switch-off meanwhile drops them.
+            guard offs == offsAtStart else { return nil }
             fresh = ErrorReport.merged(batch + fresh)
-            notBefore = now().addingTimeInterval(60)
             if day { ErrorReportsDay.tryAgain(at: now(), in: defaults) }
-            return
+            return now().addingTimeInterval(60)
         }
-        guard offs == offsAtStart else { return }
-        guard on else { return off() }
+        guard offs == offsAtStart else { return nil }
+        guard on else { off(); return nil }
         remember()
         var crashes = !(batch.isEmpty && disk.isEmpty)
         var read: ReleaseState?
         if crashes || day { read = await calls.readReleases() }
-        guard offs == offsAtStart else { return }
+        guard offs == offsAtStart else { return nil }
         // While the owner's "no" of a first run waits for this hub, also one that he gave during these reads, the hub's
         // "on" is kept as no answer, and nothing goes on it (the validator's finding 1 of pieces 1 and 5): no day, and
         // no crash. With no run, no crash goes and the kept file goes, as at `off()` (main's crash floor): the crashes
@@ -1858,9 +1952,9 @@ public enum InstallReportState: Equatable, Sendable {
         // hub be read: the crashes in memory each minute of the wait, the kept file at each pass of the loop (R5-M1)
         // and then at its minute's look. With nothing in memory and no file, no pass reads the hub for them.
         if FirstRunReports.waiting(in: defaults) == false {
-            onDisk = []
+            self.disk = self.disk.holding([])
             ErrorReport.forget(file)
-            return
+            return nil
         }
         // The kept answer has the fleet's id and channel of the hub's releases: its own read, or the store's reading.
         let known = read ?? calls.storeReleases()
@@ -1892,16 +1986,20 @@ public enum InstallReportState: Equatable, Sendable {
         let start = ErrorReportsDay.runStart(now: now(), in: defaults)
         let inRun = start.map { start in batch.filter { Double($0.first) >= start } } ?? []
         let keptInRun = start.map { start in disk.filter { Double($0.first) >= start } } ?? []
-        if keptInRun.count != disk.count {
+        // The cut is of the whole file, also when this attempt does not carry it (a look at the switch alone, or the
+        // hour of its retry not come): a crash of an earlier run never waits on the disk for a later send.
+        let held = self.disk.crashes
+        let stays = start.map { start in held.filter { Double($0.first) >= start } } ?? []
+        if stays.count != held.count {
             // The cut took an entry: the file keeps only what stays.
-            if keptInRun.isEmpty { ErrorReport.forget(file) } else { try? ErrorReport.keep(keptInRun, in: file) }
-            onDisk = ErrorReport.kept(file)
+            if stays.isEmpty { ErrorReport.forget(file) } else { try? ErrorReport.keep(stays, in: file) }
+            self.disk = self.disk.holding(ErrorReport.kept(file))
         }
         crashes = !(inRun.isEmpty && keptInRun.isEmpty)
         // An early report goes only for a stop that this run of answers "on" lets go (`installsSince`): a stop of while
         // the switch was off asked for it before the read, and asks for none now.
         if early, !ErrorReportsDay.asks(calls.sources().stops, now: now(), in: defaults) { day = false }
-        guard crashes || day else { return }   // only a look at the switch: the file was tried at this start
+        guard crashes || day else { return nil }   // only a look at the switch: the file was tried at this start
         let stamp = now()
         // The hub answered the switch now: its reach is "none" in this day, whatever an earlier read gave.
         let app = day ? health(releases: known.map(AppHealth.HubReleases.init), reach: .none, at: stamp, calls: calls) : nil
@@ -1929,10 +2027,11 @@ public enum InstallReportState: Equatable, Sendable {
                 ErrorReportsDay.tryAgain(at: stamp, in: defaults)   // no report could be made: in an hour
             }
         }
-        guard offs == offsAtStart, crashes else { return }   // the switch went off while it was sent
-        diskTriedAt = now()
+        guard offs == offsAtStart, crashes else { return nil }   // the switch went off while it was sent
         // A 200 takes out what went; 429, 5xx or no answer keep them for the next start; any other answer drops them.
-        onDisk = ErrorReport.settle(inRun, carriedKept: !keptInRun.isEmpty, after: failure, in: file)
+        self.disk = .read(ErrorReport.settle(inRun, carriedKept: !keptInRun.isEmpty, after: failure, in: file),
+                          triedAt: now())
+        return nil
     }
 
     /// **The day while the hub does not answer** (Q5): on `answer`, to its channel, with the reach of the hub's last

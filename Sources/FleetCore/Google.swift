@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 
 // Gmail and Drive for the agents (owner feature `google`; UI-API.md "Google Drive and Gmail"). In an agent's
 // Integrations section, the owner connects an account for one service: the app opens a listener on 127.0.0.1, the hub
@@ -377,18 +378,29 @@ public struct GoogleAnswer: Equatable, Sendable {
 
 /// The listener of one Connect, on 127.0.0.1 only, on a port that the system chooses. It answers each request with one
 /// short page and closes the connection. Google's answer ends it; another request gets 404, and it waits on.
+///
+/// Its `Phase` is `open` until `stop` (Google's answer, the time limit, a cancel, or `deinit`) makes it `stopped`,
+/// once: the listener and the stream of requests end together, and a `code` after that ends at once.
 public final class GoogleLoopback: Sendable {
+    enum Phase: Equatable, Sendable { case open, stopped }
+
     public let port: UInt16
     public var redirectURI: String { Google.redirectURI(port: port) }
     private let listener: NWListener
     private let requests: AsyncStream<(String, NWConnection)>
     private let feed: AsyncStream<(String, NWConnection)>.Continuation
+    private let phase = Mutex(Phase.open)
 
     private init(listener: NWListener, port: UInt16, requests: AsyncStream<(String, NWConnection)>,
                  feed: AsyncStream<(String, NWConnection)>.Continuation) {
         self.listener = listener; self.port = port; self.requests = requests; self.feed = feed
     }
 
+    deinit { stop() }
+
+    /// Opens the listener and waits until it is ready. A listener that fails, waits or is cancelled, and a cancel of
+    /// the calling task, end the wait with an error: the continuation is resumed exactly once, and the listener is
+    /// cancelled on each way out but the ready one.
     public static func open() async throws -> GoogleLoopback {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -397,24 +409,47 @@ public final class GoogleLoopback: Sendable {
         let (requests, feed) = AsyncStream.makeStream(of: (String, NWConnection).self)
         listener.newConnectionHandler = { connection in
             connection.start(queue: queue)
-            requestLine(connection, Data()) { line in
-                if let line { feed.yield((line, connection)) } else { connection.cancel() }
+            Loopback.requestLine(connection, limit: 8192) { line in
+                guard let line, case .enqueued = feed.yield((line, connection)) else { return connection.cancel() }
             }
         }
-        let port: UInt16 = try await withCheckedThrowingContinuation { ready in
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    listener.stateUpdateHandler = nil
-                    ready.resume(returning: listener.port?.rawValue ?? 0)
-                case .failed(let error), .waiting(let error):
-                    listener.stateUpdateHandler = nil
-                    listener.cancel()
-                    ready.resume(throwing: error)
-                default: break
+        let ready = Loopback.Ready()
+        let port: UInt16
+        do {
+            port = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    ready.arm(continuation)
+                    listener.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready, .failed, .waiting, .cancelled: listener.stateUpdateHandler = nil
+                        default: break
+                        }
+                        switch state {
+                        case .ready:
+                            if let port = listener.port?.rawValue, port != 0 {
+                                ready.settle(.success(port))
+                            } else {
+                                ready.settle(.failure(NWError.posix(.EADDRNOTAVAIL)))
+                            }
+                        case .failed(let error), .waiting(let error): ready.settle(.failure(error))
+                        case .cancelled: ready.settle(.failure(CancellationError()))
+                        default: break
+                        }
+                    }
+                    if Task.isCancelled {
+                        listener.stateUpdateHandler = nil
+                        ready.settle(.failure(CancellationError()))
+                    } else {
+                        listener.start(queue: queue)
+                    }
                 }
+            } onCancel: {
+                ready.settle(.failure(CancellationError()))
             }
-            listener.start(queue: queue)
+        } catch {
+            listener.cancel()
+            feed.finish()
+            throw error
         }
         return GoogleLoopback(listener: listener, port: port, requests: requests, feed: feed)
     }
@@ -441,25 +476,72 @@ public final class GoogleLoopback: Sendable {
         }
     }
 
+    /// Ends the listener and the stream of requests, once; a second call does nothing.
     public func stop() {
+        let was = phase.withLock { phase in
+            defer { phase = .stopped }
+            return phase
+        }
+        guard was == .open else { return }
         listener.cancel()
         feed.finish()
     }
+}
 
-    /// The first line of the request, without its line end; nil after 8 KiB or a closed connection.
-    private static func requestLine(_ connection: NWConnection, _ buffer: Data, _ done: @escaping @Sendable (String?) -> Void) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, complete, error in
+/// What the two loopback listeners of this Mac (Google's Connect and the GitHub manifest flow) share.
+enum Loopback {
+    /// The first line of the request, without its line end; nil after `limit` bytes, an error or a closed connection.
+    /// It reads on until the line ends, so a request that comes in pieces is read whole.
+    static func requestLine(_ connection: NWConnection, limit: Int, _ buffer: Data = Data(),
+                            _ done: @escaping @Sendable (String?) -> Void) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: limit) { data, _, complete, error in
             var buffer = buffer
             if let data { buffer.append(data) }
-            if let end = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+            if let end = buffer.firstIndex(of: UInt8(ascii: "\n")), end < limit {
                 var line = String(decoding: buffer[..<end], as: UTF8.self)
                 if line.hasSuffix("\r") { line.removeLast() }
                 done(line)
-            } else if error != nil || complete || buffer.count >= 8192 {
+            } else if error != nil || complete || buffer.count >= limit {
                 done(nil)
             } else {
-                requestLine(connection, buffer, done)
+                requestLine(connection, limit: limit, buffer, done)
             }
+        }
+    }
+
+    /// A continuation that is resumed exactly once, whichever of the listener's state, a cancel or a timer comes first.
+    /// A settle before `arm` is kept, and `arm` resumes with it.
+    final class Ready: @unchecked Sendable {
+        private enum State {
+            case waiting
+            case armed(CheckedContinuation<UInt16, Error>)
+            case settledEarly(Result<UInt16, Error>)
+            case done
+        }
+
+        private let lock = NSLock()
+        private var state = State.waiting
+
+        func arm(_ continuation: CheckedContinuation<UInt16, Error>) {
+            let early: Result<UInt16, Error>? = lock.withLock {
+                switch state {
+                case .waiting: state = .armed(continuation); return nil
+                case .settledEarly(let result): state = .done; return result
+                case .armed, .done: return nil
+                }
+            }
+            if let early { continuation.resume(with: early) }
+        }
+
+        func settle(_ result: Result<UInt16, Error>) {
+            let continuation: CheckedContinuation<UInt16, Error>? = lock.withLock {
+                switch state {
+                case .waiting: state = .settledEarly(result); return nil
+                case .armed(let continuation): state = .done; return continuation
+                case .settledEarly, .done: return nil
+                }
+            }
+            continuation?.resume(with: result)
         }
     }
 }

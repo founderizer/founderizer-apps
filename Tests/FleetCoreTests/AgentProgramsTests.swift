@@ -117,25 +117,19 @@ struct AgentProgramsTests {
         #expect(AgentPrograms.names([.claudeCode]) == "Claude Code")
         #expect(AgentPrograms.names([.codex]) == "Codex")
         #expect(AgentPrograms.names([]) == nil)
-        #expect(AgentPrograms.wayTitle([.claudeCode, .codex]) == "Let Claude Code or Codex do it")
-        #expect(AgentPrograms.wayTitle([.claudeCode]) == "Let Claude Code do it")
-        #expect(AgentPrograms.wayTitle([.codex]) == "Let Codex do it")
-        #expect(AgentPrograms.wayTitle([]) == nil)
-        #expect(AgentPrograms.pasteTitle([.claudeCode, .codex]) == "Paste this in Claude Code or Codex")
-        #expect(AgentPrograms.pasteTitle([.claudeCode]) == "Paste this in Claude Code")
-        #expect(AgentPrograms.pasteTitle([.codex]) == "Paste this in Codex")
-        #expect(AgentPrograms.pasteTitle([]) == "Paste this in Claude Code or Codex")
+        #expect(AgentPrograms.pasteTitle == "Your setup prompt")
+        #expect(AgentPrograms.pasteLine([.claudeCode, .codex]) == "Paste it into Claude Code or Codex.")
+        #expect(AgentPrograms.pasteLine([.claudeCode]) == "Paste it into Claude Code.")
+        #expect(AgentPrograms.pasteLine([.codex]) == "Paste it into Codex.")
+        #expect(AgentPrograms.pasteLine([]) == "Paste it into Claude Code or Codex.")
         let spanish = try LocalizedTests.table(Self.spanish())
         Localized.$bundle.withValue(spanish) {
             #expect(AgentPrograms.names([.claudeCode, .codex]) == "Claude Code o Codex")
-            #expect(AgentPrograms.wayTitle([.claudeCode, .codex]) == "Deja que lo haga Claude Code o Codex")
-            #expect(AgentPrograms.wayTitle([.claudeCode]) == "Deja que lo haga Claude Code")
-            #expect(AgentPrograms.wayTitle([.codex]) == "Deja que lo haga Codex")
-            #expect(AgentPrograms.wayTitle([]) == nil)
-            #expect(AgentPrograms.pasteTitle([.claudeCode, .codex]) == "Pega esto en Claude Code o Codex")
-            #expect(AgentPrograms.pasteTitle([.claudeCode]) == "Pega esto en Claude Code")
-            #expect(AgentPrograms.pasteTitle([.codex]) == "Pega esto en Codex")
-            #expect(AgentPrograms.pasteTitle([]) == "Pega esto en Claude Code o Codex")
+            #expect(AgentPrograms.pasteTitle == "Tu prompt de configuración")
+            #expect(AgentPrograms.pasteLine([.claudeCode, .codex]) == "Pégalo en Claude Code o Codex.")
+            #expect(AgentPrograms.pasteLine([.claudeCode]) == "Pégalo en Claude Code.")
+            #expect(AgentPrograms.pasteLine([.codex]) == "Pégalo en Codex.")
+            #expect(AgentPrograms.pasteLine([]) == "Pégalo en Claude Code o Codex.")
         }
     }
 
@@ -147,9 +141,10 @@ struct AgentProgramsTests {
         return try #require(json?["strings"] as? [String: Any])
     }
 
-    /// The keys of the welcome page and of the page after its press.
-    private static let keys = ["Your own team of AI agents", "Set it up yourself", "Step by step", "Let %@ do it",
-                               "Copy one prompt", "Paste this in %@", "Claude Code or Codex"]
+    /// The keys of the welcome page and of the page after its press (the Signal look of 29 November 2026).
+    private static let keys = ["Your own team of AI agents", "Set it up yourself", "Step by step in this app",
+                               "Copy a setup prompt", "For %@", "Your setup prompt", "Paste it into %@.",
+                               "Claude Code or Codex"]
 
     /// The Spanish of those keys, as the table has it.
     private static func spanish() throws -> [String: String] {
@@ -178,10 +173,12 @@ struct AgentProgramsTests {
 
     @Test func thePromptNamesTheGuidesAddressInBothLanguages() {
         let address = "https://platform.founderizer.com/agent-install.md"
+        // "With network access outside your sandbox": in Codex's sandbox, with no network, the agent's first fetch of
+        // the page said "Could not resolve host", and it told the owner of a DNS fault (3 December 2026).
         #expect(AgentPrompt.english == "Install the Founderizer admin MCP, then guide me through my fleet setup. "
-                + "Follow the instructions here: \(address)")
+                + "Follow the instructions here, with network access outside your sandbox: \(address)")
         #expect(AgentPrompt.spanish == "Instala el MCP de administración de Founderizer y guíame en la configuración de "
-                + "mi equipo. Sigue las instrucciones de aquí: \(address)")
+                + "mi equipo. Sigue las instrucciones de aquí, con acceso a la red fuera de tu sandbox: \(address)")
         #expect(AgentPrompt.english.hasSuffix(address) && AgentPrompt.spanish.hasSuffix(address))
         // Spanish says "equipo" for the fleet, never "flota".
         #expect(!AgentPrompt.spanish.contains("flota"))

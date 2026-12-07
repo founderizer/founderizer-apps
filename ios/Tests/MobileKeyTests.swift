@@ -916,10 +916,10 @@ struct MultiHubAndClaimTests {
             .appendingPathComponent("FleetMobile")
         let files = ["snapshot.json", "chats.json"].map { support.appendingPathComponent($0) }
         let keptFiles = files.map { try? Data(contentsOf: $0) }
-        let keys = ["hubAddress", MobileStore.savedHubsKey, MobileStore.legacyKeyHubKey,
+        let keys = ["hubAddress", MobileStore.savedHubsKey, MobileStore.savedHubNamesKey, MobileStore.legacyKeyHubKey,
                     "composersPlace", "answerDraftsPlace", "mobileRepliesSeen"]
         let saved = keys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
-        for k in ["hubAddress", MobileStore.savedHubsKey, MobileStore.legacyKeyHubKey] {
+        for k in ["hubAddress", MobileStore.savedHubsKey, MobileStore.savedHubNamesKey, MobileStore.legacyKeyHubKey] {
             UserDefaults.standard.removeObject(forKey: k)
         }
         defer {
@@ -1121,15 +1121,144 @@ struct MultiHubAndClaimTests {
             #expect(ClaimMockProtocol.lastAuth(forPort: 18765) == "Bearer \(storedKey)")
         }
     }
+
+    @Test("Live code formatter uppercases, inserts hyphens, caps length, and strips invalid characters")
+    func liveCodeFormatter() {
+        #expect(MobileClient.formatCodeInput("ab2c 3d4e", length: 8) == "AB2C-3D4E")
+        #expect(MobileClient.formatCodeInput("f2d2rqpqqdre", length: 12) == "F2D2-RQPQ-QDRE")
+        // Strips 0, 1, I, O, whitespace, and punctuation while preserving valid LINK_ALPHABET letters and capping length.
+        #expect(MobileClient.formatCodeInput("0a1b i2o3!@#c4d5e6f", length: 8) == "AB23-C4D5")
+        #expect(MobileClient.formatCodeInput("01io f2d2-rqpq-qdre-zzzz", length: 12) == "F2D2-RQPQ-QDRE")
+        #expect(MobileClient.formatCodeInput("abcd", length: 8) == "ABCD")
+        #expect(MobileClient.formatCodeInput("abcd-", length: 8) == "ABCD")
+        #expect(MobileClient.formatCodeInput("abcde", length: 8) == "ABCD-E")
+        #expect(MobileClient.formatCodeInput("01ioIO---   ", length: 12) == "")
+    }
+
+    @Test("One-step link parsing and manual address normalization handle invite links, codes, and scheme-less hosts")
+    func linkParsingAndManualAddressNormalization() throws {
+        // Manual addresses auto-prepend http:// when scheme is omitted.
+        #expect(try MobileClient.normalizedAddress("100.84.1.2:8765").absoluteString == "http://100.84.1.2:8765/")
+        #expect(try MobileClient.normalizedAddress("hub.example").absoluteString == "http://hub.example/")
+        #expect(try MobileClient.normalizedAddress("https://hub.example:8443").absoluteString == "https://hub.example:8443/")
+        #expect(throws: MobileError.invalidAddress) { _ = try MobileClient.normalizedAddress("ftp://hub.example") }
+        #expect(throws: MobileError.invalidAddress) { _ = try MobileClient.normalizedAddress("   ") }
+
+        // Invite/claim links with optional claim or enroll codes.
+        let claimLink = try #require(HubInviteLink.parse("founderizer://claim?hub=100.84.1.2:8765&code=f2d2rqpqqdre"))
+        #expect(claimLink.hub.absoluteString == "http://100.84.1.2:8765/")
+        #expect(claimLink.code == "F2D2-RQPQ-QDRE")
+        #expect(claimLink.codeKind == .claim)
+
+        let enrollLink = try #require(HubInviteLink.parse("fleet://enroll?hub=http://100.84.1.2:8765&code=ab2c3d4e&bind=b1nd"))
+        #expect(enrollLink.hub.absoluteString == "http://100.84.1.2:8765/")
+        #expect(enrollLink.code == "AB2C-3D4E")
+        #expect(enrollLink.codeKind == .enroll)
+        #expect(enrollLink.bind == "b1nd")
+
+        let httpClaim = try #require(HubInviteLink.parse("http://100.84.1.2:8765/claim?claim=f2d2-rqpq-qdre"))
+        #expect(httpClaim.hub.absoluteString == "http://100.84.1.2:8765/")
+        #expect(httpClaim.code == "F2D2-RQPQ-QDRE")
+        #expect(httpClaim.codeKind == .claim)
+
+        let bareHost = try #require(HubInviteLink.parse("hub.example:8765"))
+        #expect(bareHost.hub.absoluteString == "http://hub.example:8765/")
+        #expect(bareHost.code == nil && bareHost.codeKind == nil)
+
+        #expect(HubInviteLink.parse("founderizer://claim?key=FZ-7KMQ-2PRJ-4TVW") == nil)
+        #expect(HubInviteLink.parse("https://example.com/other/page") == nil)
+    }
+
+    @MainActor @Test("Friendly hub display names update from snapshot and never expose raw IP URLs as primary labels")
+    func friendlyHubDisplayNames() async throws {
+        try await Self.withCleanDefaults {
+            ClaimMockProtocol.reset()
+            ClaimMockProtocol.setMode(forPort: 18765, .claimed(db: "gen-named", companyName: "Acme Studio"))
+            ClaimMockProtocol.setMode(forPort: 18766, .claimed(db: "gen-unnamed", companyName: nil))
+            let prefix = "device-key-friendly-names"
+            let base = DeviceKey(account: prefix)
+            defer {
+                try? base.remove(); try? base.forHub(Self.hubA).remove(); try? base.forHub(Self.hubB).remove()
+                ClaimMockProtocol.reset()
+            }
+
+            let client = MobileClient(answering: ClaimMockProtocol.host, with: ClaimMockProtocol.self)
+            let store = MobileStore(deviceKey: base, client: client)
+
+            // Before loading, raw IP URLs never appear as the display label; readable hostnames drop scheme/port.
+            #expect(store.hubDisplayName(for: "http://100.84.1.2:8765/") == "New hub")
+            #expect(!store.hubDisplayName(for: "http://100.84.1.2:8765/").contains("100.84.1.2"))
+            #expect(store.hubDisplayName(for: "https://office.example:8765/") == "office.example")
+
+            // Snapshot with company name saves and displays that friendly name.
+            store.addressText = Self.hubA.absoluteString
+            await store.connect()
+            #expect(store.hubDisplayName(for: Self.hubA.absoluteString) == "Acme Studio")
+            #expect(store.savedHubNames[DeviceKey.normalizedHubKey(Self.hubA)] == "Acme Studio")
+
+            // Snapshot without company name falls back to "My fleet" (never raw http://127.0.0.1:18766/).
+            store.addressText = Self.hubB.absoluteString
+            await store.connect()
+            let labelB = store.hubDisplayName(for: Self.hubB.absoluteString)
+            #expect(labelB == "My fleet")
+            #expect(!labelB.contains("127.0.0.1") && !labelB.contains("http://"))
+
+            // Reloading the store preserves persisted friendly names from UserDefaults.
+            let reloaded = MobileStore(deviceKey: base, client: client)
+            #expect(reloaded.hubDisplayName(for: Self.hubA.absoluteString) == "Acme Studio")
+            #expect(reloaded.hubDisplayName(for: Self.hubB.absoluteString) == "My fleet")
+        }
+    }
+
+    @MainActor @Test("Post-claim boot wait polls until /ui/mobile answers 200 without emitting a disconnect warning")
+    func postClaimBootWaitSuppressesDisconnectWarning() async throws {
+        try await Self.withCleanDefaults {
+            ClaimMockProtocol.reset()
+            let prefix = "device-key-boot-wait"
+            let base = DeviceKey(account: prefix)
+            let keyA = base.forHub(Self.hubA)
+            defer {
+                try? base.remove(); try? keyA.remove()
+                ClaimMockProtocol.reset()
+            }
+            try? base.remove(); try? keyA.remove()
+
+            ClaimMockProtocol.setMode(forPort: 18765, .unclaimed(postStatus: 200, keptHeader: true))
+            let client = MobileClient(answering: ClaimMockProtocol.host, with: ClaimMockProtocol.self)
+            let store = MobileStore(deviceKey: base, client: client)
+            store.claimBootPollInterval = .milliseconds(15)
+            store.claimBootTimeout = .seconds(2)
+            store.firstReadWaits = false
+
+            store.addressText = Self.hubA.absoluteString
+            await store.connect()
+            #expect(store.hubUnclaimed)
+            #expect(await store.claim(code: "F2D2-RQPQ-QDRE", read: false) == nil)
+
+            // Hub now restarts: first 2 /ui/mobile polls fail as offline, third answers 200.
+            ClaimMockProtocol.setMode(forPort: 18765, .booting(remainingFailures: 2, thenDB: "gen-booted", companyName: "Fresh Fleet"))
+            let waiting = Task { await store.waitForClaimedHub(at: Self.hubA) }
+            // Wait a tick so hubStarting is active and verify no disconnect warning is surfaced during boot.
+            try await Task.sleep(for: .milliseconds(5))
+            #expect(store.unavailableWords == nil)
+            let ready = await waiting.value
+            #expect(ready)
+            #expect(!store.hubStarting)
+            #expect(store.readError == nil && store.unavailableWords == nil)
+            #expect(store.snapshot?.db == "gen-booted")
+            #expect(store.hubDisplayName(for: Self.hubA.absoluteString) == "Fresh Fleet")
+        }
+    }
 }
 
-/// In-process URLProtocol simulating claimed and unclaimed (`hubsetup.py` `ClaimServer`) hubs on `127.0.0.1`.
+/// In-process URLProtocol simulating claimed, unclaimed (`hubsetup.py` `ClaimServer`), and booting hubs on `127.0.0.1`.
 private final class ClaimMockProtocol: URLProtocol {
     static let host = "127.0.0.1"
 
     enum Mode: Sendable {
-        case claimed(db: String)
+        case claimed(db: String, companyName: String? = nil)
         case unclaimed(postStatus: Int, keptHeader: Bool)
+        case booting(remainingFailures: Int, thenDB: String, companyName: String? = nil)
     }
 
     struct ClaimPost: Sendable {
@@ -1163,9 +1292,25 @@ private final class ClaimMockProtocol: URLProtocol {
         }
         let path = url.path
         let method = request.httpMethod ?? "GET"
-        let mode = Self.state.withLock { $0.modes[port] }
+        let mode = Self.state.withLock { state -> Mode? in
+            guard let current = state.modes[port] else { return nil }
+            if case .booting(let remaining, let db, let company) = current, method == "GET", path == "/ui/mobile" {
+                if remaining > 0 {
+                    state.modes[port] = .booting(remainingFailures: remaining - 1, thenDB: db, companyName: company)
+                    return .booting(remainingFailures: remaining, thenDB: db, companyName: company)
+                }
+                let ready = Mode.claimed(db: db, companyName: company)
+                state.modes[port] = ready
+                return ready
+            }
+            return current
+        }
         if let auth = request.value(forHTTPHeaderField: "Authorization") {
             Self.state.withLock { $0.lastAuth[port] = auth }
+        }
+        if case .booting(let remaining, _, _)? = mode, remaining > 0 {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
         }
 
         let (status, headers, body): (Int, [String: String], Data)
@@ -1189,11 +1334,12 @@ private final class ClaimMockProtocol: URLProtocol {
             status = 404
             headers = ["Content-Type": "text/plain; charset=utf-8"]
             body = Data("Founderizer: this is the hub installer, and it serves only the claim.\n".utf8)
-        case (.claimed(let db), "GET", "/ui/mobile"):
+        case (.claimed(let db, let companyName), "GET", "/ui/mobile"):
             status = 200
             headers = ["Content-Type": "application/json"]
+            let companyJSON = companyName.map { #","company":{"name":"\#($0)"}"# } ?? ""
             body = Data("""
-                {"schema_version":1,"time":1800000000,"db":"\(db)","agents":[],"needs":[],"tasks":[],"recent":[],"holds":[],"outcomes":[],"ui_features":["mobile"]}
+                {"schema_version":1,"time":1800000000,"db":"\(db)"\(companyJSON),"agents":[],"needs":[],"tasks":[],"recent":[],"holds":[],"outcomes":[],"ui_features":["mobile"]}
                 """.utf8)
         default:
             status = 404

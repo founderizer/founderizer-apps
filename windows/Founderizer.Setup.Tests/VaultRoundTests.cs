@@ -545,6 +545,29 @@ public sealed class VaultRoundTests
         await round.RunAsync(Context(waits, Servers(waits)), CancellationToken.None);
         Assert.AreEqual(VaultStep.TakeOver, round.Plan.Step);
         Assert.AreEqual(0, waits.Posts.Count, "no statement while the vault waits for the owner's Set up");
+
+        // CLI-01: VaultPlan.Of returns VaultStep.Nothing when central is null (with no hub route) or central.ok is
+        // false; PoolsAsync must still refuse to sign even when VaultKey is pinned on disk.
+        new CentralVaultPinsFile(Path.Combine(folder, VaultRound.PinsFile)).Pin(VaultKey, HubUri, Fleet, setUp: true);
+        var noCentral = new FakeHub
+        {
+            Raw = $$"""{"db":"{{Db}}","fleet":"{{Fleet}}","read_at":{{Start}},"machines":[],"standing":{"due":[{"login":"{{login}}","in":true}]} }""",
+        };
+        noCentral.Servers.Clear();
+        var rNoCentral = NewStart(new Keys());
+        await rNoCentral.RunAsync(Context(noCentral, Servers(noCentral)), CancellationToken.None);
+        Assert.AreEqual(1, noCentral.VaultReads, "no install attempt when hub route is absent");
+        Assert.AreEqual(VaultStep.Nothing, rNoCentral.Plan.Step);
+        Assert.AreEqual(0, noCentral.Posts.Count, "no pool statements when central is null");
+
+        var notOk = new FakeHub
+        {
+            Raw = $$"""{"db":"{{Db}}","fleet":"{{Fleet}}","read_at":{{Start}},"machines":[],"central":{"ok":false,"recipient":"{{VaultKey}}"},"standing":{"due":[{"login":"{{login}}","in":true}]} }""",
+        };
+        var rNotOk = NewStart(new Keys());
+        await rNotOk.RunAsync(Context(notOk, Servers(notOk)), CancellationToken.None);
+        Assert.AreEqual(VaultStep.Nothing, rNotOk.Plan.Step);
+        Assert.AreEqual(0, notOk.Posts.Count, "no pool statements when central.ok is false even with matching pin");
     }
 
     /// <summary>**The update, when the vault runs another program than the hub's release, is done only once the hub reads

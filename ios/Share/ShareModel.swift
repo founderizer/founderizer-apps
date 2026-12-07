@@ -26,38 +26,121 @@ final class ShareModel {
 
     /// The agent the owner chose, as the navigation stack holds it.
     var path: [String] = []
+
+    // MARK: Its state (#189)
+    //
+    // Each part of the sheet is one value: the agents (`Roster`), the reading of what was shared (`Intake`), the send
+    // (`Stage`), a message that the hub did not confirm with its agent (`Unconfirmed`), the sheet's end (`Ending`) and
+    // this phone's key (`PhoneKey`). They were sixteen fields that could disagree: a refusal for good ended the message
+    // and kept its agent's name; two reads of the key at once asked for Face ID twice; a file read after his Close
+    // stayed on the phone; and the line about too many files went by its English words.
+
+    /// **What the sheet has of the hub's agents.**
+    enum Roster: Equatable {
+        /// The app left no agents for this hub, and the sheet has not read the hub yet.
+        case unread
+        /// The app left no agents for this hub and the sheet reads the hub itself.
+        case reading
+        /// Every agent of the read, in the hub's order (`team`: the marks take their looks from it, `MarkTeam`), and
+        /// the ones that take a message, by name, in that order (`takers`).
+        case listed(team: [String], takers: [String])
+        /// The sheet's own read failed, with why, in the app's own words.
+        case failed(String)
+    }
+    private(set) var roster = Roster.unread
+
     /// The agents that take a message, by name, in the hub's order.
-    private(set) var agents: [String] = []
+    var agents: [String] { if case .listed(_, let takers) = roster { takers } else { [] } }
     /// Every agent of the read, in the hub's order: the marks take their looks from it (`MarkTeam`).
-    private(set) var team: [String] = []
+    var team: [String] { if case .listed(let team, _) = roster { team } else { [] } }
     /// The app left no agents for this hub and the sheet reads the hub itself.
-    private(set) var readingHub = false
+    var readingHub: Bool { roster == .reading }
     /// Why the sheet has no agents to offer, in the app's own words.
-    private(set) var listProblem: String?
+    var listProblem: String? {
+        switch roster {
+        case .unread, .reading: nil
+        case .listed(_, let takers): takers.isEmpty ? String(l10n: "No agents yet") : nil
+        case .failed(let words): words
+        }
+    }
 
     /// The words of the message: what was shared as words, and the owner's own line under it.
     var text = ""
     /// The files that go with the message, at most four, in the order they were shared.
     private(set) var files: [ShareFile] = []
-    /// The shared items are still being read.
-    private(set) var taking = true
 
-    private(set) var sending = false
-    /// The send that runs now (`send(to:keeping:)`): Close and Cancel stop it while its files go up (`cancel`).
-    @ObservationIgnored private var sendTask: Task<Void, Never>?
-    /// The message's own request is on its way (`transmit`), 15 s at most: Close then waits for its answer
-    /// (`closesAtAnswer`), and the sheet holds a swipe (`ShareViewController` observes it).
-    private(set) var messageGoes = false
-    /// He closed the sheet while the message went: the sheet ends with the hub's confirmation.
-    @ObservationIgnored private var closesAtAnswer = false
-    /// The sheet's request ended, once: by the hub's answer (`finish`) or by his Close (`leave`).
-    @ObservationIgnored private var ended = false
-    /// The time to send of the last send (`SendTime`), which it gives back when it ends.
-    @ObservationIgnored private var sendTime: SendTime?
+    /// **The reading of what was shared.**
+    enum Intake: Equatable {
+        /// The shared items are still being read.
+        case reading
+        /// They are read; `note`: a file that stayed out of what was shared.
+        case taken(TakeNote?)
+
+        var note: TakeNote? { if case .taken(let note) = self { note } else { nil } }
+    }
+
+    /// **Why a shared file stayed out.**
+    enum TakeNote: Equatable {
+        /// More files than a message carries: the rest stayed out. The line goes when he takes a file out (`remove`).
+        case tooMany
+        /// A file did not open, with why.
+        case unread(String)
+
+        var words: String {
+            switch self {
+            case .tooMany: String(l10n: "A message carries at most \(MessageAttachment.perMessage) files.")
+            case .unread(let words): words
+            }
+        }
+    }
+    private(set) var intake = Intake.reading
+    /// The shared items are still being read.
+    var taking: Bool { intake == .reading }
+
+    /// **One send of the sheet** (`send(to:keeping:)`): its number, its work, which Close and Cancel stop while its
+    /// files go up (`cancel`), the time to send that it holds (`SendTime`), and where it stands.
+    struct Run {
+        let number: Int
+        let agent: String
+        let work: Task<String?, Never>
+        let time: SendTime
+        var step = Step.files
+
+        enum Step: Equatable {
+            /// The hub's generation is read and the files go up: a Close stops it.
+            case files
+            /// The message's own request is on its way (`transmit`), 15 s at most: Close then waits for its answer,
+            /// and the sheet holds a swipe (`ShareViewController` observes it). `closesAtAnswer`: he closed the sheet
+            /// meanwhile, and the sheet ends with the hub's confirmation.
+            case message(closesAtAnswer: Bool)
+        }
+    }
+
+    /// **Where the message stands.**
+    enum Stage {
+        /// He composes. `keyHold`: the hold that the composer's line and its Keep it stand for; any edit of the field
+        /// ends it (`edited`). `note`: what the last send came to, a refusal or a send that the hub did not confirm.
+        case composing(keyHold: KeyHold?, note: String?)
+        /// A send runs.
+        case sending(Run)
+    }
+    private(set) var stage = Stage.composing(keyHold: nil, note: nil)
+    /// The number of the last send.
+    @ObservationIgnored private var sends = 0
+
+    var sending: Bool { if case .sending = stage { true } else { false } }
+    /// The message's own request is on its way (`Run.Step.message`).
+    var messageGoes: Bool {
+        if case .sending(let run) = stage, case .message = run.step { true } else { false }
+    }
     /// The extension holds time to send now, for a check.
-    var holdsSendTime: Bool { sendTime?.holds == true }
+    var holdsSendTime: Bool { if case .sending(let run) = stage { run.time.holds } else { false } }
+
+    /// **How the sheet's request ended**, once: by the hub's answer (`finish`) or by his Close (`leave`).
+    enum Ending: Equatable { case open, confirmed, closed }
+    private(set) var ending = Ending.open
     /// The hub confirmed the message and the sheet closes: nothing more goes from it.
-    private(set) var finished = false
+    var finished: Bool { ending == .confirmed }
 
     /// **Shared words that look like a key, which wait for his choice** (`KeyInText`; the owner, 22 November 2026: "Keep
     /// it, as on the Mac"), as in the app's chat (`MobileStore.ChatKeyHold`): a key in a shared text would go into the
@@ -68,17 +151,23 @@ final class ShareModel {
         let words: String
     }
     /// The hold that the composer's line and its Keep it stand for, or nil. Any edit of the field ends it (`edited`).
-    private(set) var keyHold: KeyHold?
+    var keyHold: KeyHold? { if case .composing(let hold, _) = stage { hold } else { nil } }
     /// What the composer's one line says, or nil: a refusal or a send that the hub did not confirm, else a file that
     /// stayed out of what was shared.
-    var note: (words: String, isWarning: Bool)? { sendNote ?? takeNote }
-    private var sendNote: (words: String, isWarning: Bool)?
-    private var takeNote: (words: String, isWarning: Bool)?
+    var note: (words: String, isWarning: Bool)? {
+        if case .composing(_, let note?) = stage { return (note, true) }
+        return intake.note.map { ($0.words, true) }
+    }
 
-    /// The message that went to `pendingAgent` and that the hub has not confirmed: Send sends it again, with its own
-    /// number. Its words and its files stand still meanwhile.
-    private(set) var pending: PendingRequest?
-    @ObservationIgnored private var pendingAgent: String?
+    /// **The message that went to an agent and that the hub has not confirmed**, with that agent: Send sends it again,
+    /// with its own number. Its words and its files stand still meanwhile. One value: the message and its agent end
+    /// together.
+    struct Unconfirmed: Equatable {
+        let request: PendingRequest
+        let agent: String
+    }
+    private(set) var unconfirmed: Unconfirmed?
+    var pending: PendingRequest? { unconfirmed?.request }
     /// The hub generation that the files' numbers belong to.
     @ObservationIgnored private var filesDatabase: String?
 
@@ -88,9 +177,15 @@ final class ShareModel {
     /// ran gets one of its own.
     let installation: String
     private let client = MobileClient()
-    /// This phone's key, once Face ID gave it for this sheet; dropped with the sheet.
-    @ObservationIgnored private var key: String?
-    @ObservationIgnored private var keyTaken = false
+    /// **This phone's key for this sheet**: not asked for yet, being asked for behind Face ID, or in hand (nil on a
+    /// phone that holds none); dropped with the sheet. One ask at a time: the sheet's read of the agents and his Send
+    /// each asked, and two Face ID prompts stood one over the other.
+    private enum PhoneKey {
+        case untaken
+        case asking(Task<String?, Error>)
+        case taken(String?)
+    }
+    @ObservationIgnored private var phoneKeyState = PhoneKey.untaken
     @ObservationIgnored private let finish: @MainActor () -> Void
     @ObservationIgnored private let leave: @MainActor () -> Void
 
@@ -117,21 +212,24 @@ final class ShareModel {
     /// stays, with its line "did not confirm", and his next Close ends it. A swipe is a Close
     /// (`ShareViewController`), and the sheet holds a swipe while the message goes, so it never goes with no line.
     func cancel() {
-        if messageGoes {
-            closesAtAnswer = true
-            return
+        if case .sending(var run) = stage {
+            if case .message = run.step {
+                run.step = .message(closesAtAnswer: true)
+                stage = .sending(run)
+                return
+            }
+            run.work.cancel()
         }
-        sendTask?.cancel()
         for file in files { file.forget() }     // its copies in tmp/share: nothing else removes them
-        end(finishing: false)
+        end(.closed)
     }
 
     /// The sheet's request ends **once**: with the hub's answer (`finish`), or with his Close (`leave`). A Close after
     /// the hub's answer, or an answer after his Close, ends nothing more.
-    private func end(finishing: Bool) {
-        guard !ended else { return }
-        ended = true
-        if finishing { finish() } else { leave() }
+    private func end(_ how: Ending) {
+        guard ending == .open, how != .open else { return }
+        ending = how
+        if how == .confirmed { finish() } else { leave() }
     }
 
     // MARK: The agents
@@ -140,17 +238,18 @@ final class ShareModel {
     private func show(_ members: [(name: String, title: String?, takesMessage: Bool)]) {
         // Each agent's role, for every line that names an agent, as the app reads it.
         AgentNames.shared.read(members.map { ($0.name, $0.title) })
-        team = members.map(\.name)
-        agents = members.filter(\.takesMessage).map(\.name)
-        listProblem = agents.isEmpty ? String(l10n: "No agents yet") : nil
+        roster = .listed(team: members.map(\.name), takers: members.filter(\.takesMessage).map(\.name))
     }
 
     /// The app left no agents (it has not read its hub since this build): the sheet reads the hub itself, with this
     /// phone's key when it holds one.
     func readAgentsIfNeeded() async {
-        guard team.isEmpty, !readingHub else { return }
-        readingHub = true
-        defer { readingHub = false }
+        switch roster {
+        case .reading: return
+        case .listed(let team, _) where !team.isEmpty: return
+        case .unread, .failed, .listed: break
+        }
+        roster = .reading
         do {
             let key = try await phoneKey()
             guard let read = try await client.snapshot(at: hub, key: key, database: nil, etag: nil) else {
@@ -159,7 +258,7 @@ final class ShareModel {
             let snapshot = read.snapshot, features = Set(snapshot.ui_features ?? [])
             show(snapshot.agents.map { ($0.name, $0.title, snapshot.canChat(with: $0.name, features: features)) })
         } catch {
-            listProblem = Self.words(error)
+            roster = .failed(Self.words(error))
         }
     }
 
@@ -172,16 +271,16 @@ final class ShareModel {
     /// The composer of one agent opened. A message that went to another agent and that the hub never confirmed stays
     /// that agent's: this agent gets a new message, with numbers of its own.
     func open(_ agent: String) {
-        guard pendingAgent != agent else { return }
-        pending = nil
-        pendingAgent = nil
-        sendNote = nil
-        keyHold = nil
+        guard unconfirmed?.agent != agent else { return }
+        unconfirmed = nil
+        if case .composing = stage { stage = .composing(keyHold: nil, note: nil) }
     }
 
     /// The field's words changed: the line about a key and its Keep it go, and the next Send asks again.
     func edited(_ words: String) {
-        if let keyHold, keyHold.words != words { self.keyHold = nil }
+        if case .composing(let hold?, let note) = stage, hold.words != words {
+            stage = .composing(keyHold: nil, note: note)
+        }
     }
 
     // MARK: What was shared
@@ -190,9 +289,9 @@ final class ShareModel {
     /// composer's row. The share sheet offers Founderizer only for what the hub takes (the activation rule in
     /// `Info.plist`), so a refusal here is a file that did not open or one more than a message carries.
     func take(_ items: [NSExtensionItem]) async {
-        defer { taking = false }
         var words: [String] = []
-        var refusal: String?
+        var refusal: TakeNote?
+        defer { intake = .taken(refusal ?? intake.note) }
         for item in items {
             if let content = item.attributedContentText?.string.trimmingCharacters(in: .whitespacesAndNewlines),
                !content.isEmpty {
@@ -200,19 +299,26 @@ final class ShareModel {
             }
             for provider in item.attachments ?? [] {
                 do {
-                    switch try await SharedItem.read(provider) {
+                    let read = try await SharedItem.read(provider)
+                    // **He closed the sheet while this item was read**: its copy goes as the others went (`cancel`), and
+                    // nothing more is read. Its copy stayed in tmp/share, which nothing else empties.
+                    guard ending == .open else {
+                        if case .file(let file) = read { file.forget() }
+                        return
+                    }
+                    switch read {
                     case .words(let shared): words.append(shared)
                     case .file(let file):
                         guard files.count < MessageAttachment.perMessage else {
                             file.forget()
-                            refusal = "A message carries at most \(MessageAttachment.perMessage) files."
+                            refusal = .tooMany
                             continue
                         }
                         files.append(file)
                     case nil: break
                     }
                 } catch {
-                    refusal = refusal ?? ((error as? LocalizedError)?.errorDescription ?? String(l10n: "A file did not open."))
+                    refusal = refusal ?? .unread((error as? LocalizedError)?.errorDescription ?? String(l10n: "A file did not open."))
                 }
             }
         }
@@ -220,14 +326,13 @@ final class ShareModel {
         // The owner writes his own line under what he shared, so the field ends with a new line for it; words that he
         // typed while the items were read stay under it.
         if !shared.isEmpty { text = shared + "\n" + text }
-        if let refusal { takeNote = (refusal, true) }
     }
 
     func remove(_ file: ShareFile) {
-        guard pending == nil, !sending else { return }
+        guard unconfirmed == nil, !sending else { return }
         file.forget()
         files.removeAll { $0.id == file.id }
-        if takeNote?.words.hasPrefix("A message carries") == true { takeNote = nil }
+        if intake == .taken(.tooMany) { intake = .taken(nil) }
     }
 
     // MARK: Sending
@@ -237,11 +342,38 @@ final class ShareModel {
 
     /// A message carries words, or files, or both, and at most the hub's limit of words.
     var canSend: Bool {
-        !taking && !sending && !finished && (!trimmed.isEmpty || !files.isEmpty) && trimmed.count <= Self.textLimit
+        !taking && !sending && ending == .open && (!trimmed.isEmpty || !files.isEmpty) && trimmed.count <= Self.textLimit
     }
 
     /// The hub takes 1 to 16,000 characters in a message, as the app's composer counts them.
     static let textLimit = 16_000
+
+    /// **What the composer's one line says** for `agent`, or nil: "Sending…" while the message goes, then that the
+    /// words look like a key (the app's own line, with Keep it), then what went wrong, then how near the hub's limit
+    /// the words are.
+    enum Line: Equatable {
+        case sending
+        case key(KeyHold)
+        case note(String)
+        case overLimit
+        case nearLimit(Int)
+    }
+
+    func line(for agent: String) -> Line? {
+        if sending { return .sending }
+        if let hold = keyLine(for: agent) { return .key(hold) }
+        if let note { return .note(note.words) }
+        let count = trimmed.count
+        if count > Self.textLimit { return .overLimit }
+        if count > Self.textLimit - 500 { return .nearLimit(count) }
+        return nil
+    }
+
+    /// The hold that the line about a key stands for: of this agent and of the field's words now.
+    func keyLine(for agent: String) -> KeyHold? {
+        guard let hold = keyHold, hold.agent == agent, hold.words == text else { return nil }
+        return hold
+    }
 
     /// Sends the message to one agent and closes the sheet when the hub confirms it.
     ///
@@ -254,32 +386,34 @@ final class ShareModel {
         guard canSend else { return }
         open(agent)
         let words = text
-        if pending == nil {
+        if unconfirmed == nil {
             let hold = KeyHold(agent: agent, words: words)
             let looksLikeKey = KeyInText.contains(words)
-            if let kept, kept != hold { keyHold = looksLikeKey ? hold : nil; return }
-            if kept == nil, looksLikeKey { keyHold = hold; return }
+            if let kept, kept != hold { stage = .composing(keyHold: looksLikeKey ? hold : nil, note: nil); return }
+            if kept == nil, looksLikeKey { stage = .composing(keyHold: hold, note: nil); return }
         }
-        keyHold = nil
-        sending = true
-        sendNote = nil
+        sends += 1
+        let number = sends
         let time = SendTime(reason: "Founderizer sends a message")
-        sendTime = time
-        defer {
-            sending = false
-            sendTask = nil
-            time.end()
-        }
-        let work = Task { await transmit(to: agent, words: words) }
-        sendTask = work
-        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
-        // He closed the sheet while the message went, and the hub did not confirm it: the sheet stays with its line
-        // "did not confirm", and his next Close ends it.
-        if closesAtAnswer, !finished { closesAtAnswer = false }
+        defer { time.end() }
+        let work = Task { await transmit(to: agent, words: words, run: number) }
+        stage = .sending(Run(number: number, agent: agent, work: work, time: time))
+        let note = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        // The send ended: he composes again, with what it came to. He closed the sheet while the message went, and the
+        // hub did not confirm it: the sheet stays with its line "did not confirm", and his next Close ends it.
+        if case .sending(let run) = stage, run.number == number { stage = .composing(keyHold: nil, note: note) }
     }
 
-    /// The send itself (`send(to:keeping:)`): the hub's generation, each file up, then the message.
-    private func transmit(to agent: String, words: String) async {
+    /// The message's own request of send `number` goes now.
+    private func messageGoes(in number: Int) {
+        guard case .sending(var run) = stage, run.number == number else { return }
+        run.step = .message(closesAtAnswer: false)
+        stage = .sending(run)
+    }
+
+    /// The send itself (`send(to:keeping:)`): the hub's generation, each file up, then the message. It gives the line
+    /// that it leaves under the field, or nil.
+    private func transmit(to agent: String, words: String, run number: Int) async -> String? {
         var messageWent = false
         do {
             let key = try await phoneKey()
@@ -287,13 +421,9 @@ final class ShareModel {
                 throw MobileError.invalidResponse
             }
             let snapshot = read.snapshot, features = Set(snapshot.ui_features ?? [])
-            if let words = snapshot.chatUnavailableWords(agent, features: features) {
-                sendNote = (words, true)
-                return
-            }
+            if let words = snapshot.chatUnavailableWords(agent, features: features) { return words }
             if !files.isEmpty, !features.contains("attachments") {
-                sendNote = (String(l10n: "This hub needs an update before it takes files."), true)
-                return
+                return String(l10n: "This hub needs an update before it takes files.")
             }
             // A hub installed again since the files went up numbers everything from the start: nothing of the old
             // generation goes with a message of the new one.
@@ -301,60 +431,75 @@ final class ShareModel {
                 for index in files.indices { files[index].attachmentID = nil }
                 filesDatabase = snapshot.db
             }
-            if pending?.database != snapshot.db { pending = nil }
-            if pending == nil {
-                for index in files.indices where files[index].attachmentID == nil {
-                    let file = files[index]
+            if unconfirmed?.request.database != snapshot.db { unconfirmed = nil }
+            if unconfirmed == nil {
+                for file in files where file.attachmentID == nil {
                     let sent = try await client.upload(try file.bytes(), name: file.name, mime: file.mime,
                                                        requestID: file.id, client: installation, hub: hub, key: key,
                                                        database: snapshot.db)
-                    files[index].attachmentID = sent.id
+                    // (by the file's own number, not by its place in the row as it stood before the upload)
+                    if let index = files.firstIndex(where: { $0.id == file.id }) { files[index].attachmentID = sent.id }
                 }
-                pending = PendingRequest(hub: hub, database: snapshot.db, client: installation,
-                                         recipient: features.contains("direct_chat") ? agent : nil,
-                                         attachments: files.compactMap(\.attachmentID),
-                                         text: words.trimmingCharacters(in: .whitespacesAndNewlines))
-                pendingAgent = agent
+                let request = PendingRequest(hub: hub, database: snapshot.db, client: installation,
+                                             recipient: features.contains("direct_chat") ? agent : nil,
+                                             attachments: files.compactMap(\.attachmentID),
+                                             text: words.trimmingCharacters(in: .whitespacesAndNewlines))
+                unconfirmed = Unconfirmed(request: request, agent: agent)
             }
-            guard let request = pending else { return }
+            guard let request = unconfirmed?.request else { return nil }
             // a Close that came while the last file went up stops the send here: the message never goes
             try Task.checkCancellation()
             messageWent = true
-            messageGoes = true
-            defer { messageGoes = false }
+            messageGoes(in: number)
             _ = try await client.send(request, key: key)
-            pending = nil
-            pendingAgent = nil
+            unconfirmed = nil
             for file in files { file.forget() }
-            finished = true
-            end(finishing: true)
+            end(.confirmed)
+            return nil
         } catch {
             if case MobileError.refusal(let refusal, _) = error, refusal.status == 422 {
                 // The hub does not say which words are a login: the words go from this phone, as the app's do.
-                pending = nil
+                unconfirmed = nil
                 text = ""
-                sendNote = (String(l10n: "The hub refused registered login text. The text is gone from this phone."), true)
+                return String(l10n: "The hub refused registered login text. The text is gone from this phone.")
             } else if let error = error as? MobileError, error.isDefinitive {
-                pending = nil
-                sendNote = (error.notSentWords, true)
+                unconfirmed = nil
+                return error.notSentWords
             } else if messageWent {
                 // One failure, one way on: Send again keeps the number, so it never sends twice.
-                sendNote = (String(l10n: "Your hub did not confirm it. Sending it again does not send it twice."), true)
+                return String(l10n: "Your hub did not confirm it. Sending it again does not send it twice.")
             } else {
-                sendNote = (Self.words(error), true)
+                return Self.words(error)
             }
         }
     }
 
     /// This phone's key, behind Face ID, once for this sheet; nil on a phone that holds none (the owner's own Mac
-    /// address, as the simulator reads it, needs none).
+    /// address, as the simulator reads it, needs none). **One ask at a time** (`PhoneKey`): a call while Face ID is up
+    /// waits for that ask's answer, and an ask that failed is asked again at the next call.
     private func phoneKey() async throws -> String? {
-        if keyTaken { return key }
-        let perHub = deviceKey.hubKey == nil ? deviceKey.forHub(hub) : deviceKey
-        let holder = perHub.has ? perHub : deviceKey
-        if holder.has { key = try await holder.key(reason: String(l10n: "Founderizer uses this phone's own key to reach the hub.")) }
-        keyTaken = true
-        return key
+        switch phoneKeyState {
+        case .taken(let key): return key
+        case .asking(let ask): return try await ask.value
+        case .untaken:
+            let ask = Task { [weak self, deviceKey, hub] () throws -> String? in
+                do {
+                    let perHub = deviceKey.hubKey == nil ? deviceKey.forHub(hub) : deviceKey
+                    let holder = perHub.has ? perHub : deviceKey
+                    var key: String?
+                    if holder.has {
+                        key = try await holder.key(reason: String(l10n: "Founderizer uses this phone's own key to reach the hub."))
+                    }
+                    self?.phoneKeyState = .taken(key)
+                    return key
+                } catch {
+                    self?.phoneKeyState = .untaken
+                    throw error
+                }
+            }
+            phoneKeyState = .asking(ask)
+            return try await ask.value
+        }
     }
 
     /// An error in the app's own words.

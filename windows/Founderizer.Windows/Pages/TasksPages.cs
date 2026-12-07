@@ -194,6 +194,8 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     private TaskControl resumeAction = TaskControl.Resume;
     private readonly Grid controls;
     private readonly Field guidance;
+    /// <summary>The task has its guidance box now, and its controls (<see cref="Lift"/>).</summary>
+    private bool guided, controlled;
     private readonly TextBlock heading = Look.Words("", semibold: true);
     // The facts' words sit 1 pixel higher in WinUI's line than in the pictures: 19 above in place of 18.
     private readonly StackPanel facts = new() { Spacing = 15, Padding = new Thickness(16, 19, 16, 17) };
@@ -247,7 +249,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
             },
         };
 
-        guidance = new Field(40, 14, 16)
+        guidance = new Field(40, 14, 16, most: 5)
         {
             MaxWidth = 692,
             Margin = new Thickness(23.5, 0, 23.5, 12),
@@ -258,6 +260,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
             Give(text);
             guidance.Show(guidance.Box.PlaceholderText, false, GuidanceModel.CanSend(state, DateTimeOffset.UtcNow, id, text));
         };
+        guidance.SizeChanged += (_, _) => Lift();
         guidance.Sent += () => _ = GuideAsync();
         quotes = new QuoteOverlay(
             quote => source.AddQuote("task:" + id, quote),
@@ -323,6 +326,17 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
 
     public FrameworkElement View => this;
 
+    /// <summary>The controls, the thread's end and "Latest" stand over the guidance box while it grows over its one line
+    /// (his lines, his quotes), as a chat's over its composer (ChatPage's Lift). A task that is over has neither (pictures
+    /// 1 and 2 of the third set): its thread goes down to the foot.</summary>
+    private void Lift()
+    {
+        var over = guided ? Math.Max(0, guidance.ActualHeight - guidance.LineHeight) : 0;
+        controls.Margin = new Thickness(23.5, 0, 23.5, guided ? 64 + over : 12);
+        thread.Scroll.Margin = new Thickness(0, 0, 0, guided ? 104 + over : controlled ? 52 : 0);
+        latest.Margin = new Thickness(0, 0, 12, thread.Scroll.Margin.Bottom + 24);
+    }
+
     public LineBand Band => band;
 
     public PendingBarView Bar => bar;
@@ -337,7 +351,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     {
         try
         {
-            Give(guidance.Box.Text);
+            Give(guidance.Text);
             await source.GuideAsync(id);
         }
         finally
@@ -352,7 +366,7 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
     /// The box emptied at his press before, and the quotes went with it, so such a guidance lost both with no line.</summary>
     private void Sync(StoreState s)
     {
-        if (boxDraft.Take(guidance.Box.Text, s.GuidanceDrafts.GetValueOrDefault(id, ""), s.Version) is not { } shown) return;
+        if (boxDraft.Take(guidance.Text, s.GuidanceDrafts.GetValueOrDefault(id, ""), s.Version) is not { } shown) return;
         if (shown.Length == 0) guidance.Clear();
         else guidance.Load(shown);
     }
@@ -396,18 +410,17 @@ internal sealed class TaskPage : Grid, IPageView, IThreadContext
 
         // While a hold stands there is no guidance box (TaskSteering.shows): the controls take its place at the foot.
         guidance.Visibility = model.Guidance is null ? Visibility.Collapsed : Visibility.Visible;
-        controls.Margin = new Thickness(23.5, 0, 23.5, model.Guidance is null ? 12 : 64);
-        // A task that is over has neither (pictures 1 and 2 of the third set): its thread goes down to the foot.
-        thread.Scroll.Margin = new Thickness(0, 0, 0, model.Guidance is not null ? 104 : model.Controls is not null ? 52 : 0);
-        latest.Margin = new Thickness(0, 0, 12, thread.Scroll.Margin.Bottom + 24);
+        guided = model.Guidance is not null;
+        controlled = model.Controls is not null;
+        Lift();
         if (model.Guidance is { } g)
         {
             var composerKey = "task:" + id;
-            guidance.ShowQuoteChips(next.QuotesFor(composerKey).Select(q => (UIElement)new QuoteChipView(
+            guidance.ShowQuoteChips(composerKey, next.QuotesFor(composerKey), q => new QuoteChipView(
                 q,
                 (qid, reply) => source.UpdateQuote(composerKey, qid, reply),
-                qid => source.RemoveQuote(composerKey, qid)).View).ToList());
-            guidance.Show(g.Placeholder, false, GuidanceModel.CanSend(next, at, id, guidance.Box.Text));
+                qid => source.RemoveQuote(composerKey, qid)).View);
+            guidance.Show(g.Placeholder, false, GuidanceModel.CanSend(next, at, id, guidance.Text));
         }
         // the words that he typed in this box before (the store keeps them until his guidance went), and the box follows
         // the store's draft once the store changed it (it took the words of his guidance)

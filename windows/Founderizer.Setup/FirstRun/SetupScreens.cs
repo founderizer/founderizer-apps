@@ -57,8 +57,13 @@ public static class SetupScreens
 {
     // ---------------------------------------------------------------- the words of the pages
 
+    /// <summary>The welcome's title, drawn with a full stop as the Mac's Signal page draws it (the key has none).</summary>
     public const string WelcomeTitle = "Your own team of AI agents";
-    public const string SetItUp = "Set it up yourself", StepByStep = "Step by step";
+    /// <summary>**The Signal first run's words** (the owner's "yes great! we need to implement this" of 29 November 2026 to
+    /// the Mac's Signal stills, and his rule "Match the Mac" for the PC): the welcome's sentence under its title, and the
+    /// line of its way.</summary>
+    public const string WelcomeLine = "Start with a manager. Add agents to draft emails and prepare quotes.";
+    public const string SetItUp = "Set it up yourself", StepByStep = "Step by step in this app";
     /// <summary>W8, the link from the welcome page to Add this PC (the owner's yes of 20 November 2026 to set 8).</summary>
     public const string AddThisPc = "Add this PC";
     public const string ReportsTitle = "Help improve Founderizer";
@@ -66,12 +71,19 @@ public static class SetupScreens
     public const string SendReports = "Send anonymous usage data", DontSend = "Don't send";
     public const string ReportsLater = "You can change this later in Settings › Help.", Privacy = "Privacy";
     public static readonly Uri PrivacyPage = new("https://platform.founderizer.com/privacy#error-reports");
+    /// <summary>"Name your manager": the manager's own setup keeps its line (<c>NameDetail</c>, the Mac's
+    /// <c>FleetShapeViews</c>); the first run's Signal page has its own line and the label over its field.</summary>
     public const string NameTitle = "Name your manager", NameDetail = "It leads your team and is your main assistant.", NamePlaceholder = "Name";
+    public const string FirstRunNameDetail = "Your manager leads the team and is your main assistant.", NameLabel = "Manager name";
     public const string Continue = "Continue";
-    public const string ServersTitle = "Your fleet's servers", ServersDetail = "Fewer servers cost less. More servers keep your agents apart.";
+    public const string ServersTitle = "Your team’s servers", ServersDetail = "Fewer servers cost less. More servers keep your agents apart.";
     public const string LowerCost = "Lower cost", MoreSecure = "More secure";
-    public const string ConnectTailscale = "Connect Tailscale", WaitingForTailscale = "Waiting for Tailscale", Connect = "Connect",
-                        OpenTailscaleAgain = "Open Tailscale again";
+    /// <summary>**Tailscale on this PC** (the Mac's Signal page "Connect your Mac", with "PC"): the title, the line of what
+    /// Tailscale does, its button "Connect Tailscale" with the note under it before the press, and after the press the
+    /// title that waits and "Open Tailscale again".</summary>
+    public const string NetworkTitle = "Connect your PC", NetworkDetail = "Tailscale gives this PC a private connection to your server.";
+    public const string ConnectTailscale = "Connect Tailscale", WaitingForTailscale = "Waiting for Tailscale",
+                        OpenTailscaleAgain = "Open Tailscale again", SignInToContinue = "Sign in to Tailscale to continue.";
     public const string KeyTitle = "Your Tailscale key", KeyBusy = "Connecting your network", PasteHere = "Paste it here";
     public const string CloudTitle = "A VPS for your fleet", OtherVps = "Other VPS", AnyServer = "Any server by SSH";
     public const string BuildingTitle = "Building your fleet", FleetTitle = "Your fleet", YourHub = "Your hub";
@@ -132,8 +144,12 @@ public static class SetupScreens
         _ => "Formerly Linode",
     };
 
-    public static string AiTitle(string name) => $"{name}'s AI provider";
+    public static string AiTitle(string name) => $"{name}’s AI provider";
+    /// <summary>The line of the manager's own setup page of its AI provider (the Mac's <c>AgentSetupWizard</c>).</summary>
     public static string AiDetail(string name) => $"The AI that {name} works with. You sign in with your own account.";
+    /// <summary>The line of the first run's Signal page of the manager's AI provider, and each card's line.</summary>
+    public static string FirstRunAiDetail(string name) => $"Choose the account {name} will use.";
+    public static string AiCardLine(string provider) => provider == "codex" ? "Use your ChatGPT account" : "Use your Claude account";
     public static string TokenTitle(CloudProvider provider) => $"Your {provider.Name()} token";
     public static string HubServerAt(CloudProvider provider) => $"Your hub's server at {provider.Name()}";
     public static string Checking(string host) => $"Checking {host}";
@@ -169,9 +185,9 @@ public static class SetupScreens
         _ => new SetupScreen("done", CheckingFleet, true, null, [], null, true, null),
     };
 
-    /// <summary>The welcome page: the team, its title, its one way, and W8.</summary>
+    /// <summary>The welcome page: the team, its title, its sentence, its one way, and W8.</summary>
     public static SetupScreen Welcome() =>
-        new("welcome", WelcomeTitle, false, null,
+        new("welcome", WelcomeTitle, false, WelcomeLine,
             [new(SetupControlKind.Card, SetItUp, "first-run-set-up", StepByStep), new(SetupControlKind.Link, AddThisPc, "first-run-add-this-pc")],
             null, false, null);
 
@@ -185,16 +201,18 @@ public static class SetupScreens
     /// <summary>Continue shows only for a name that the hub's installer takes; the field's edge is orange for another.</summary>
     public static SetupScreen Name(SetupState s)
     {
-        var controls = new List<SetupControl> { new(SetupControlKind.Field, NamePlaceholder, "first-run-name", Marked: s.ManagerName.Length > 0 && Founderizer.Setup.Install.ManagerName.AgentName(s.ManagerName) is null) };
+        // the field's label over it is its line (the Mac's Signal "Manager name")
+        var controls = new List<SetupControl> { new(SetupControlKind.Field, NamePlaceholder, "first-run-name", NameLabel, Marked: s.ManagerName.Length > 0 && Founderizer.Setup.Install.ManagerName.AgentName(s.ManagerName) is null) };
         if (Founderizer.Setup.Install.ManagerName.AgentName(s.ManagerName) is not null) controls.Add(new(SetupControlKind.Button, Continue, "first-run-name-continue"));
-        return new SetupScreen("name", NameTitle, false, NameDetail, controls, null, true, s.Progress);
+        return new SetupScreen("name", NameTitle, false, FirstRunNameDetail, controls, null, true, s.Progress);
     }
 
     public static SetupScreen Ai(SetupState s)
     {
         var shown = Founderizer.Setup.Install.ManagerName.Shown(s.ManagerName);
-        return new SetupScreen("aiProvider", AiTitle(shown), false, AiDetail(shown),
-            SetupStore.AiChoices.Select(p => new SetupControl(SetupControlKind.Card, Agents.SignIn.ProviderName(p), "first-run-ai-" + p, Marked: s.AiProvider == p)).ToList(),
+        return new SetupScreen("aiProvider", AiTitle(shown), false, FirstRunAiDetail(shown),
+            SetupStore.AiChoices.Select(p => new SetupControl(SetupControlKind.Card, Agents.SignIn.ProviderName(p), "first-run-ai-" + p, AiCardLine(p),
+                                                              Marked: s.AiProvider == p)).ToList(),
             null, true, s.Progress);
     }
 
@@ -210,10 +228,11 @@ public static class SetupScreens
 
     public static SetupScreen Network(SetupState s)
     {
-        List<SetupControl> controls =
-            [s.Network.Pressed ? new(SetupControlKind.Link, OpenTailscaleAgain, "first-run-network-again")
-                               : new(SetupControlKind.Button, Connect, "first-run-network-connect")];
-        return new SetupScreen("network", s.Network.Pressed ? WaitingForTailscale : ConnectTailscale, s.Network.Pressed, null, controls,
+        List<SetupControl> controls = s.Network.Pressed
+            ? [new(SetupControlKind.Link, OpenTailscaleAgain, "first-run-network-again")]
+            : [new(SetupControlKind.Button, ConnectTailscale, "first-run-network-connect"),
+               new(SetupControlKind.Muted, SignInToContinue, "first-run-network-sign-in")];
+        return new SetupScreen("network", s.Network.Pressed ? WaitingForTailscale : NetworkTitle, s.Network.Pressed, NetworkDetail, controls,
                                s.Network.Failure, true, s.Progress);
     }
 

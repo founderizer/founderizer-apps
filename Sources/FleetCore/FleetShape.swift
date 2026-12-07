@@ -31,7 +31,7 @@ public enum ServersStep: String, Codable, Sendable, CaseIterable {
     public var risk: String {
         switch self {
         case .one: String(l10n: "An agent that breaks out of its account can reach every key of your fleet.")
-        case .two: String(l10n: "An agent that breaks out of its account can reach the other agents, but not those keys.")
+        case .two: String(l10n: "An agent that gets outside its account can reach the other agents on its server.")
         case .each: String(l10n: "An agent that breaks out of its account finds nothing else there.")
         }
     }

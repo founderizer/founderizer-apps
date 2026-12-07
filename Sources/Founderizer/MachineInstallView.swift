@@ -80,6 +80,83 @@ struct NetworkKeyRefused: LocalizedError, Equatable, Sendable {
     var errorDescription: String? { says }
 }
 
+/// **Why an install stopped**, as one value: the owner's words and the machine's, the fixed kind, the installer's own
+/// cause, and the one question that a stop can leave (the private network). None of it stands without the others, and
+/// none of it stands while an install runs (`InstallPhase`).
+struct InstallStopped: Equatable {
+    /// A few plain words of this app (`InstallError.plain`), or the error's own.
+    var failure: String
+    /// The words the install stopped with, as the machine or `ssh` said them, for the stop line's hover.
+    var detail: String?
+    var stop: InstallRecord.Stop
+    var cause: InstallCause?
+    /// The install stopped only because the machine could not get onto the owner's private network by itself and no
+    /// Tailscale key was given: the key is the one question left.
+    var needsNetworkKey = false
+    /// What Tailscale said when this Mac tried to mint the key from the credential that it holds.
+    var networkFailure: String?
+    /// A Mac's installer is still read after this stop: a Try again at that Mac goes on from it, and the page with it
+    /// (`MachineInstallModel.linkMac`). Only such a stop runs again by itself (`InstallPhase.resume`).
+    var watched = false
+}
+
+/// **Where one install stands, as one value** (`MachineInstallModel.phase`): nothing yet, running, stopped with its
+/// stop, ended, or ended by the owner. Its transitions are the only writes of it, so a stop never stands beside a run,
+/// a wait for the network never outlives its stop, and an install that ended never reads as one that runs.
+enum InstallPhase: Equatable {
+    /// No install since the model was made, or since `again`.
+    case idle
+    /// A press and its retries, or a Mac's link, also one that goes on after its stop.
+    case running
+    case stopped(InstallStopped)
+    /// It ran to its end: its checklist came, or a Mac's installer said done (which may send no checklist).
+    case ended
+    /// The owner ended it while it ran (`MachineInstallModel.cancel`).
+    case cancelled
+
+    var runs: Bool { self == .running }
+    /// The stop, while it stands.
+    var whyStopped: InstallStopped? {
+        if case .stopped(let stop) = self { return stop }
+        return nil
+    }
+
+    /// A new install begins: nothing of the one before stands for it.
+    mutating func begin() { self = .running }
+
+    /// It stops. Also an install that never began: a Mac's link that cannot start.
+    mutating func stop(_ stop: InstallStopped) { self = .stopped(stop) }
+
+    /// It ran to its end: also one that the owner ended while its last step still ran, because the machine is
+    /// installed all the same. A stop or a model with no install takes no end.
+    mutating func end() {
+        if self == .running || self == .cancelled { self = .ended }
+    }
+
+    /// The owner ends it: one that runs ends, a stop stays on the screen and is no longer read, an end stays.
+    mutating func cancel() {
+        switch self {
+        case .running: self = .cancelled
+        case .stopped(var stop): stop.watched = false; self = .stopped(stop)
+        case .idle, .ended, .cancelled: break
+        }
+    }
+
+    /// The watch of a stopped Mac's installer ended: its stop stays, and runs again by itself no more.
+    mutating func unwatch() {
+        if case .stopped(var stop) = self, stop.watched { stop.watched = false; self = .stopped(stop) }
+    }
+
+    /// A Try again at that Mac went on from its stop: only a stop that is still read runs again. True when it did.
+    mutating func resume() -> Bool {
+        guard whyStopped?.watched == true else { return false }
+        self = .running
+        return true
+    }
+
+    mutating func reset() { self = .idle }
+}
+
 /// One install of one machine, from the form to the checklist (PRODUCT.md P3).
 ///
 /// It lives in the store while other pages show, as a provider setup does, so an install that takes ten minutes is
@@ -150,23 +227,30 @@ final class MachineInstallModel {
     var networkSignIn: NetworkSignIn? {
         steps.last(where: { $0.state == .running }).flatMap { NetworkSignIn.found(in: $0.lines) }
     }
-    private(set) var running = false
+    /// **Where the install stands** (`InstallPhase`): the one stored value of its run, its stop and its end. Each line
+    /// below that reads it is a view of it for the pages that read the model.
+    private(set) var phase = InstallPhase.idle
+    var running: Bool { phase.runs }
     private(set) var checklist: VerifyChecklist?
-    private(set) var failure: String?
+    /// **The install reached its end** (`InstallPhase.ended`): a plan that ran to its last step, or a Mac's link whose
+    /// installer said done, which may send no checklist. The page's way on stands then too (`MachineInstallRun`,
+    /// `AddServerView`): a link that ended with no checklist left a page with nothing on it.
+    var finished: Bool { phase == .ended }
+    var failure: String? { phase.whyStopped?.failure }
     /// The words the install stopped with, as the machine or `ssh` said them: the stop's line keeps them on its hover,
     /// and says `failure`, a few plain words of this app (`InstallError.plain`).
-    private(set) var failureDetail: String?
+    var failureDetail: String? { phase.whyStopped?.detail }
     /// The install stopped only because this machine could not get onto the owner's private network by itself and
     /// no Tailscale key was given. Then the key is the one question left, and the screen asks it in the owner's own
     /// words.
-    private(set) var needsNetworkKey = false
+    var needsNetworkKey: Bool { phase.whyStopped?.needsNetworkKey ?? false }
     /// **The install's plain facts for `setup_diagnosis`** (`SetupChannel`, which reads it inside its observation): no
     /// write. Why it stopped goes as the fixed kind (`stop`), and never as the stop's words (`failure`,
     /// `failureDetail`), which stay with this model. It ended
     /// with its checklist, or with its task over and no stop: a Mac's installer that said done may send no checklist.
     var linkFacts: ReachFacts.InstallLink {
-        ReachFacts.InstallLink(way: way.rawValue, running: running, failed: failure != nil,
-                               ended: checklist != nil || (!running && failure == nil && work != nil),
+        ReachFacts.InstallLink(way: way.rawValue, running: running, failed: phase.whyStopped != nil,
+                               ended: checklist != nil || phase == .ended,
                                job: job?.rawValue, steps: steps, planned: planned,
                                runningStep: steps.contains { $0.step == runningStep && $0.state == .running }
                                    ? runningStep : nil,
@@ -176,20 +260,24 @@ final class MachineInstallModel {
     /// What Tailscale said when this Mac tried to mint the key from the credential it holds. A credential that was
     /// ended or that expired leads to the same one question, and this is the line that says why it is being asked
     /// of a fleet that already answered it once.
-    private(set) var networkFailure: String?
+    var networkFailure: String? { phase.whyStopped?.networkFailure }
     /// The address this Mac claimed, after a hub install: the app connects to it by itself.
     private(set) var hubAddress: String?
     /// **Why the install stopped, as a fixed kind** (`InstallRecord.Stop`), beside `failure`, whose words are for the
     /// owner's eyes: nil exactly when `failure` is nil.
-    private(set) var stop: InstallRecord.Stop?
+    var stop: InstallRecord.Stop? { phase.whyStopped?.stop }
     /// **Why the installer stopped itself, as a fixed name** (`InstallCause`): read from its own stop sentence at the
     /// stop, and from a Mac's sealed state only. nil with no stop, and for a stop that the installer did not give.
-    private(set) var cause: InstallCause?
+    var cause: InstallCause? { phase.whyStopped?.cause }
     /// **The kept record of this install** (`InstallRecord`), written at each change of a step's state and at the end,
     /// so that what happened can be read after this page is gone, after a restart and after an update of the app. It
     /// stays with the model after the end for a step's report that comes late, until the next install or `again`.
     private var log: InstallLog?
     private var work: Task<Void, Never>?
+    /// **The number of the install that the model follows**: each start and each `again` makes a new one, and work of
+    /// an earlier install that still ends (its task was cancelled, and its last step had not seen it) writes nothing of
+    /// a later one.
+    private var starts = 0
     /// **Which run the page follows**: each try of a press (`tries`) and each `again` makes a new one, and a step's
     /// report of an earlier run that comes late (a report goes to the main actor in a task of its own) is dropped, so
     /// that the steps of a retry never hold a step of the try before.
@@ -270,12 +358,8 @@ final class MachineInstallModel {
     /// end proves this Mac's own address to that hub, and the app then connects to it.
     func installHub(store: FleetStore) {
         guard !running else { return }
-        work?.cancel()      // the reading of a Mac's order before this one
-        running = true; failure = nil; failureDetail = nil; needsNetworkKey = false; networkFailure = nil; steps = []; planned = []; hold = InstallHold(); checklist = nil
-        job = .hub
-        joinHub = nil
         // A new hub has no address yet: its record gets one at its claim step.
-        begin(.hub, hub: nil, host: target.host)
+        beginRun(.hub, job: .hub, joinHub: nil, server: nil, hub: nil, host: target.host)
         work = Task { [weak self] in
             guard let self else { return }
             await tries(job: .hub, store: store) { [weak self] _ in
@@ -304,20 +388,18 @@ final class MachineInstallModel {
 
     /// Joins a machine to the hub this app is connected to: the hub gives the one-time line, and this Mac runs it
     /// over the owner's own connection. `hub`: another hub, with its database (`JoinHub`); the store's own when nil.
-    func installMachine(store: FleetStore, at hub: JoinHub? = nil) {
+    /// True when this call started the install: a start that the model refused (one runs, or there is no hub to ask
+    /// for a line) keeps the earlier install's end, and its agent with it (`forAgent`).
+    @discardableResult
+    func installMachine(store: FleetStore, at hub: JoinHub? = nil) -> Bool {
         guard !running, let to = hub ?? store.state.map({
             JoinHub(url: store.hub, database: $0.db, asksName: Servers.asksName($0.ui_features))
-        }) else { return }
+        }) else { return false }
         let database = to.database
         // A hub with `server_names` names the server by its name in Tailscale at its join, so it is sent no name.
         let machine = to.asksName ? name : nil
-        work?.cancel()      // the reading of a Mac's order before this one
-        running = true; failure = nil; failureDetail = nil; needsNetworkKey = false; networkFailure = nil; steps = []; planned = []; hold = InstallHold(); checklist = nil
-        job = .join
         // Only another hub is kept: a join to the store's own reads the store's hub and database as before.
-        joinHub = hub
-        server = machine; made = nil
-        begin(.join, hub: to.url.absoluteString, host: target.host, server: machine)
+        beginRun(.join, job: .join, joinHub: hub, server: machine, hub: to.url.absoluteString, host: target.host)
         work = Task { [weak self] in
             guard let self else { return }
             // **A retry runs the same line** (`InstallRetry.freshCode`): the hub takes the same server's repeat of a
@@ -353,6 +435,7 @@ final class MachineInstallModel {
                 try await run(plan: plan, store: store, machine: machine)
             }
         }
+        return true
     }
 
     /// **One press, up to three tries** (`InstallRetry`; the owner's "Yes, build it" of 16 November 2026 to the plan
@@ -404,18 +487,20 @@ final class MachineInstallModel {
     /// false: the order names no first agent, because the Mac is the server of an agent that the fleet has already (the
     /// manager of a new fleet, which the hub refuses as a Mac's new agent). `named`: the name that he gave that agent on
     /// Add agent, whose New server opened this install; else the name that Add agent would suggest.
-    func linkMac(store: FleetStore, withAgent: Bool = true, named: String? = nil) {
-        guard !running, let database = store.state?.db else { return }
+    /// True when this call started the link (`installMachine`).
+    @discardableResult
+    func linkMac(store: FleetStore, withAgent: Bool = true, named: String? = nil) -> Bool {
+        guard !running, let database = store.state?.db else { return false }
         guard let installer = MacInstallerClient.address(macHost), let code = ClaimCode.read(linkCode) else {
             cannotLink(MacLinkError.notAnAddress.errorDescription)
-            return
+            return false
         }
         guard Servers.setsUpMacs(store.state?.ui_features) else {
             // The sidebar's Update takes a release of the fleet (`UpdateBanner`): Settings › Updates is gone since
             // 15 November 2026. Add server fills the window, which has no sidebar, so the page is closed first (the
             // owner's choice of 19 November 2026 of these words, "Close this page first").
             cannotLink(String(l10n: "Your hub needs the newest Founderizer first. Close this page, then press Update in the sidebar."))
-            return
+            return false
         }
         // A hub with `server_names` names this Mac by its name in Tailscale at its join, so its code is made with no
         // name. The installer is still sent a name the hub allows: its older copies refuse an order without one.
@@ -423,19 +508,17 @@ final class MachineInstallModel {
         let machine = asks || Servers.nameProblem(name, taken: []) == nil ? name : Servers.suggestedName(taken: [])
         // The first agent of this Mac: the name he gave it on Add agent, or the name Add agent would suggest. The hub adds
         // it once this Mac has joined.
-        firstAgent = withAgent ? named ?? AddAgentModel.freeName(taken: Set(store.state?.agents.map(\.name) ?? [])) : nil
-        work?.cancel()      // the reading of the order before this one
+        let firstAgent = withAgent ? named ?? AddAgentModel.freeName(taken: Set(store.state?.agents.map(\.name) ?? [])) : nil
         // No wait for the network of an install before this one, as the two other installs begin: with it still
         // set, this link was drawn as the network's question while it ran and after its good end (`MachineInstallRun`).
-        running = true; failure = nil; failureDetail = nil; needsNetworkKey = false; networkFailure = nil; steps = []; planned = []; hold = InstallHold(); checklist = nil
-        job = .join
-        joinHub = nil
-        server = asks ? machine : nil; made = nil
-        begin(.mac, hub: store.hub.absoluteString, host: installer.host ?? "", server: asks ? machine : nil)
+        let mine = beginRun(.mac, job: .join, joinHub: nil, server: asks ? machine : nil, hub: store.hub.absoluteString,
+                            host: installer.host ?? "", firstAgent: firstAgent)
         // The link code seals the order: it is in no kept word.
         log?.hide([code])
         work = Task { [weak self] in
             guard let self else { return }
+            // The watch of that Mac's installer ends with this task: a stop that it leaves runs again by itself no more.
+            defer { if starts == mine { phase.unwatch() } }
             do {
                 // An installer from before the choice would wait for a sign-in that this Mac does not have.
                 if let ai, ai != .both, try await MacInstallerClient().state(code: code, from: installer).choice != true {
@@ -471,17 +554,14 @@ final class MachineInstallModel {
                     record(state)
                     // A stop is not the end: a Try again at that Mac goes on from it, and this screen goes with it.
                     if state.failed {
-                        if failure == nil { finish(error: MacLinkError.refused(state.says), sealed: state.says) }
+                        if failure == nil { finish(error: MacLinkError.refused(state.says), sealed: state.says, watched: true) }
                         continue
                     }
-                    if failure != nil {
-                        running = true; failure = nil; failureDetail = nil; needsNetworkKey = false; networkFailure = nil
-                        stop = nil; cause = nil
-                        // The record runs again, and holds the link code again for a line that it may keep.
-                        if log?.goOn() == true { log?.hide([code]); keepRecord() }
-                    }
+                    // The record runs again, and holds the link code again for a line that it may keep.
+                    if phase.resume(), log?.goOn() == true { log?.hide([code]); keepRecord() }
                     if state.isDone {
                         let named = asks ? machine : await joinedName(store: store)
+                        try Task.checkCancellation()
                         server = named
                         // Add server for that machine on this Mac: a removal mark of it goes (package 4 of the vault's gates).
                         if let named {
@@ -489,7 +569,7 @@ final class MachineInstallModel {
                             Task { await vault.installedServer(named, store: store) }
                         }
                         checklist = state.checklist
-                        running = false
+                        phase.end()
                         log?.place(server: named)
                         log?.done()
                         keepRecord()
@@ -500,9 +580,10 @@ final class MachineInstallModel {
                     }
                 }
             } catch {
-                if !Task.isCancelled { finish(error: error) }
+                if !Task.isCancelled, starts == mine { finish(error: error) }
             }
         }
+        return true
     }
 
     /// The installer's own steps, in the same rows as an install this Mac drives itself.
@@ -525,7 +606,7 @@ final class MachineInstallModel {
         let installer = MachineInstaller(plan: plan, authKey: authKey, sudoPassword: sudoPassword)
         defer { sudoPassword = nil }
         let answer: VerifyChecklist
-        let thisRun = runCount, failed = InstallRetry.FailedStep()
+        let thisRun = runCount, mine = starts, failed = InstallRetry.FailedStep()
         do {
             answer = try await installer.run { progress in
                 failed.note(progress)
@@ -537,17 +618,22 @@ final class MachineInstallModel {
         } catch {
             failedStep = failed.value
             // Once on the private network the machine lets SSH in there only: a Try again goes to that address.
-            host = await installer.reached.host
+            let reached = await installer.reached.host
+            if starts == mine { host = reached }
             throw error
         }
+        // A run that a later install replaced (its task was cancelled, and the installer still ended) writes nothing
+        // of that install's: its form, its checklist and its end are the later one's.
+        guard starts == mine else { return }
         authKey = ""
         let reached = await installer.reached
         host = reached.host
         var machine = machine
         if machine == nil { machine = await joinedName(store: store) }
+        guard starts == mine else { return }
         server = machine
         checklist = answer
-        running = false
+        phase.end()
         log?.place(hub: plan.job == .hub ? claimedHub() : nil, host: reached.host, server: machine)
         log?.done()
         keepRecord()
@@ -652,21 +738,42 @@ final class MachineInstallModel {
     /// for the network beside `cannot_start` (seen by a review of the lane "Agent install", 15 November 2026). The
     /// steps, the checklist and the record of the install before it stay as they are, as before. Add server's Back
     /// from the install page starts the model again after a stop (`AddMachineView`, its `back`): this line shows on
-    /// the Mac's form, where Back starts nothing again.
+    /// the Mac's form, where Back starts nothing again. The watch of a Mac's stop before it ends: that Mac's later
+    /// state is not this press's, and would put its own run over this line.
     private func cannotLink(_ words: String?) {
-        failure = words; failureDetail = nil
-        needsNetworkKey = false; networkFailure = nil
-        stop = .cannotStart; cause = nil     // no cause of a stop before this one stands for this one
+        work?.cancel(); work = nil
+        starts += 1
+        // No cause and no wait for the network of a stop before this one stand for this one.
+        phase.stop(InstallStopped(failure: words ?? "", stop: .cannotStart))
     }
 
-    /// A new install begins: no stop, and a new record. `server`: the name that the owner gave it, on a hub that asks
-    /// for one; else the hub names it at its join.
-    private func begin(_ kind: InstallRecord.Kind, hub: String?, host: String, server: String? = nil) {
-        stop = nil; cause = nil
+    /// **The one start of an install** (`installHub`, `installMachine`, `linkMac`): the reading of the order before it
+    /// ends, and nothing of the install before stands for this one: no stop, no wait for the network, no steps, no
+    /// checklist, no claimed address, no first agent of another Mac; and a new record. `server`: the name that the
+    /// owner gave it, on a hub that asks for one; else the hub names it at its join. `forAgent` and `provenServer`
+    /// are the page's, which sets them around the start. Returns the start's number (`starts`).
+    @discardableResult
+    private func beginRun(_ kind: InstallRecord.Kind, job: InstallJob, joinHub: JoinHub?, server: String?, hub: String?,
+                          host: String, firstAgent: String? = nil) -> Int {
+        clearRun()
+        phase.begin()
+        self.job = job; self.joinHub = joinHub
+        self.server = server; self.firstAgent = firstAgent
         var log = InstallLog(kind: kind, hub: hub, host: host)
         log.place(server: server)
         self.log = log
         keepRecord()
+        return starts
+    }
+
+    /// What every start and `again` take away: the work of the install before (also a Mac's order that is still
+    /// read), and each of its readings.
+    private func clearRun() {
+        work?.cancel(); work = nil
+        starts += 1
+        steps = []; planned = []; hold = InstallHold(); checklist = nil; hubAddress = nil
+        runningStep = nil; runningSince = Date()
+        job = nil; joinHub = nil; server = nil; made = nil; firstAgent = nil
     }
 
     /// Writes the record as it stands now (`InstallRecords`): one small file, and nothing when it did not change.
@@ -683,30 +790,26 @@ final class MachineInstallModel {
 
     /// `sealed`: the stop sentence of a Mac's sealed state, the one sentence of another Mac that a cause is read from
     /// (a refusal that came in the clear may be a stranger's).
-    private func finish(error: Error, sealed: String? = nil) {
+    /// `watched`: a Mac's installer is still read after this stop (`InstallStopped.watched`).
+    private func finish(error: Error, sealed: String? = nil, watched: Bool = false) {
         let says = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        failure = (error as? InstallError)?.plain(host: target.host) ?? says
-        failureDetail = says
-        if let refused = error as? NetworkKeyRefused {
-            needsNetworkKey = true
-            networkFailure = refused.says
-        } else {
-            needsNetworkKey = InstallPlan.needsNetworkKey(says) && authKey.isEmpty
-            networkFailure = nil
-        }
-        running = false
-        authKey = ""
+        let refused = error as? NetworkKeyRefused
+        // Read before the key goes: a stop that asks for the network is one with no key given.
+        let needsNetworkKey = refused != nil || (InstallPlan.needsNetworkKey(says) && authKey.isEmpty)
         // The fixed kind of the stop, and the record's end. The page's own line is kept only where its words are this
         // app's own (`InstallRecord.words`): never the installer's own reason, a hub's, Tailscale's or a Mac's words.
-        let kind: InstallRecord.Stop = error is NetworkKeyRefused ? .networkKeyRefused : .of(error)
-        stop = kind
+        let kind: InstallRecord.Stop = refused != nil ? .networkKeyRefused : .of(error)
+        let cause = InstallCause.of(error, sealed: sealed)
+        phase.stop(InstallStopped(failure: (error as? InstallError)?.plain(host: target.host) ?? says, detail: says,
+                               stop: kind, cause: cause, needsNetworkKey: needsNetworkKey,
+                               networkFailure: refused?.says, watched: watched))
+        authKey = ""
         // A server's address is the one that the install reached; a Mac's record keeps its installer's address.
         // **The record's kind is read before the call**: a call through `log?.` holds `log` for its whole length,
         // also while its arguments are read, so a read of `log` in them stopped the app (SIGABRT, Swift's check of
         // exclusive access) at each install that stopped, from 0.1.243 on (a user's report of 16 November 2026).
         let recorded = log?.record.kind
         log?.place(hub: recorded == .hub ? claimedHub() : nil, host: recorded == .mac ? nil : target.host)
-        cause = InstallCause.of(error, sealed: sealed)
         log?.stop(kind, says: InstallRecord.words(of: error, host: target.host), cause: cause,
                   waitsForNetwork: needsNetworkKey)
         keepRecord()
@@ -714,7 +817,7 @@ final class MachineInstallModel {
 
     func cancel() {
         work?.cancel(); work = nil
-        running = false
+        phase.cancel()
         authKey = ""
         if log?.cancel() == true { keepRecord() }
     }
@@ -728,13 +831,12 @@ final class MachineInstallModel {
 
     func again() {
         guard !running else { return }
-        work?.cancel(); work = nil
+        clearRun()
         runCount += 1
-        steps = []; planned = []; hold = InstallHold(); checklist = nil; failure = nil; failureDetail = nil; hubAddress = nil; needsNetworkKey = false; networkFailure = nil
-        job = nil; joinHub = nil
-        server = nil; made = nil; provenServer = nil; forAgent = nil
+        phase.reset()
+        provenServer = nil; forAgent = nil
         // The record of the install that ended stays in its file; this model writes it no more.
-        stop = nil; cause = nil; log = nil
+        log = nil
     }
 }
 
@@ -1011,6 +1113,9 @@ struct MachineInstallRun: View {
                                         footer: String(l10n: "Each failed check carries its own fix. Put it right, then check this server again from its page."))
                 }
                 // After a list of failed checks, the way on stays in view (`SetupAction`).
+                SetupAction { next }
+            } else if model.finished {
+                // A Mac's link whose installer said done with no checklist: the way on, with nothing over it.
                 SetupAction { next }
             }
         }

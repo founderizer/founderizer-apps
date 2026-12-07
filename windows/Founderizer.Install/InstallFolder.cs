@@ -24,8 +24,10 @@ public sealed class InstallFolder(string root)
 {
     public const string LauncherName = "Founderizer.exe";
     public const string AppName = "Founderizer.App.exe";
-    /// <summary>The launcher holds it while it chooses and starts a build, and while it waits for a new build's first
-    /// good start; the app takes it before it replaces the launcher's file.</summary>
+    /// <summary>The launcher (or the setup, which runs the launcher's start for its own build) holds it while it chooses
+    /// and starts a build, and while it waits for a new build's first good start; the setup holds it while it installs (a
+    /// setup that passes a launcher which waits for a new build writes nothing); the app takes it before it replaces the
+    /// launcher's file. It is always taken before <see cref="PointersGate"/>, never under it.</summary>
     public const string LauncherGate = @"Local\Founderizer.Launcher";
 
     /// <summary>The name of the event that a build sets at its first good start, which the launcher waits for.</summary>
@@ -56,23 +58,22 @@ public sealed class InstallFolder(string root)
     public string AppOf(long build) => Path.Combine(BuildFolder(build), AppName);
 
     /// <summary>The build that had its first good start last: the launcher starts it.</summary>
-    public long? Current => ReadNumber("current");
+    public long? Current => UnderPointersGate(() => ReadNumber("current"));
     /// <summary>The build that was current before it.</summary>
-    public long? Previous => ReadNumber("previous");
+    public long? Previous => UnderPointersGate(() => ReadNumber("previous"));
     /// <summary>A checked build that waits for its first start.</summary>
-    public long? Next => ReadNumber("next");
+    public long? Next => UnderPointersGate(() => ReadNumber("next"));
 
     /// <summary>The builds that ended before their first good start on this PC.</summary>
-    public IReadOnlySet<long> Failed
+    public IReadOnlySet<long> Failed => UnderPointersGate(ReadFailed);
+
+    private SortedSet<long> ReadFailed()
     {
-        get
-        {
-            var failed = new SortedSet<long>();
-            foreach (var line in ReadText("failed")?.Split('\n') ?? [])
-                if (long.TryParse(line.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var build) && build > 0)
-                    failed.Add(build);
-            return failed;
-        }
+        var failed = new SortedSet<long>();
+        foreach (var line in ReadText("failed")?.Split('\n') ?? [])
+            if (long.TryParse(line.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var build) && build > 0)
+                failed.Add(build);
+        return failed;
     }
 
     /// <summary>**The folder's three pointers as one state**: "current", "previous" and "next". Each move is a pure step
@@ -85,7 +86,7 @@ public sealed class InstallFolder(string root)
         public Pointers Promoted(long build) => new(
             build,
             Current is { } was && was != build ? was : Previous,
-            Next == build ? null : Next);
+            Next <= build ? null : Next);
 
         /// <summary>A checked <paramref name="build"/> waits for its first start.</summary>
         public Pointers Waiting(long build) => this with { Next = build };
@@ -94,8 +95,18 @@ public sealed class InstallFolder(string root)
         public Pointers Failed(long build) => Next == build ? this with { Next = null } : this;
     }
 
-    /// <summary>The pointers as the files say now.</summary>
-    public Pointers Read() => new(Current, Previous, Next);
+    /// <summary>The pointers and failed-build set read together in one hold of <see cref="PointersGate"/> (CLI-07).</summary>
+    public readonly record struct PointerState(Pointers Pointers, IReadOnlySet<long> Failed);
+
+    /// <summary>The pointers as the files say now, the three in one hold of <see cref="PointersGate"/>.</summary>
+    public Pointers Read() => UnderPointersGate(ReadPointers);
+
+    /// <summary>The pointers and failed builds in one hold of <see cref="PointersGate"/> so launch decisions observe one
+    /// consistent snapshot without TOCTOU between separate pointer reads.</summary>
+    public PointerState ReadState() => UnderPointersGate(() => new PointerState(ReadPointers(), ReadFailed()));
+
+    /// <summary>The pointers, read by a caller that holds <see cref="PointersGate"/>.</summary>
+    private Pointers ReadPointers() => new(ReadNumber("current"), ReadNumber("previous"), ReadNumber("next"));
 
     /// <summary>This build had its first good start: it is current, and the build before it is previous.</summary>
     public void SetCurrent(long build) => Move(p => p.Promoted(build));
@@ -107,7 +118,8 @@ public sealed class InstallFolder(string root)
     public void MarkFailed(long build) => Move(p => p.Failed(build), () =>
     {
         // "failed" first: a "next" that stays after a crash names a failed build, which no start takes.
-        var failed = new SortedSet<long>(Failed) { build };
+        var failed = ReadFailed();
+        failed.Add(build);
         WriteText("failed", string.Concat(failed.Select(b => Number(b) + "\n")));
     });
 
@@ -116,14 +128,15 @@ public sealed class InstallFolder(string root)
     /// <see cref="LauncherGate"/> and waits for it, so the launcher's gate cannot be this one). The gate is held only for
     /// the files' own writes, never across a wait. Each file is written whole (<see cref="WriteBytes"/>), and they change
     /// in one order, "previous", "current", "next": a crash between two leaves a state that every reader takes (a
-    /// "previous" that is "current" too, or a "next" that is "current", which no start tries again).</summary>
+    /// "previous" that is "current" too, or a "next" that is "current", which no start tries again). Its own reads are
+    /// the held ones (<see cref="ReadPointers"/>, <see cref="ReadFailed"/>), so it takes the gate once.</summary>
     private void Move(Func<Pointers, Pointers> step, Action? first = null)
     {
         using var gate = TakePointersGate();
         try
         {
             first?.Invoke();
-            var was = Read();
+            var was = ReadPointers();
             var now = step(was);
             if (now.Previous != was.Previous) Point("previous", now.Previous);
             if (now.Current != was.Current) Point("current", now.Current);
@@ -146,6 +159,25 @@ public sealed class InstallFolder(string root)
     /// one, and both wrote at once.</summary>
     public const string PointersGate = @"Local\Founderizer.Pointers";
 
+    /// <summary>**One read of the pointers' files, under <see cref="PointersGate"/>**, as every write is: Windows refuses to
+    /// move a new file over one that a reader holds open, also a reader that shares it for a delete (measured on Windows
+    /// Server 2025: File.Move with overwrite threw UnauthorizedAccessException, "Access to the path is denied."), so a
+    /// write while the launcher read "current" failed. The gate is held only for the files' own reads: a section under it
+    /// takes no other gate and waits for nothing else, and <see cref="LauncherGate"/> is always taken before it, never
+    /// after it.</summary>
+    private static T UnderPointersGate<T>(Func<T> read)
+    {
+        using var gate = TakePointersGate();
+        try
+        {
+            return read();
+        }
+        finally
+        {
+            gate.ReleaseMutex();
+        }
+    }
+
     /// <summary>Holds <see cref="PointersGate"/> (one whose holder died is taken as it is: a writer that died in its step left
     /// a state that every reader takes, by the order of <see cref="Move"/>); the caller releases and disposes it.</summary>
     private static Mutex TakePointersGate()
@@ -159,6 +191,40 @@ public sealed class InstallFolder(string root)
         {
         }
         return gate;
+    }
+
+    /// <summary>**A build's first good start** (the app's Updater, when its window drew and the store read its folder): the
+    /// build becomes current, and the launcher that waits for it hears of it (<see cref="GoodStartSignal"/>) also when
+    /// "current" could not be written, since that launcher waits for this signal or the build's end, and the build runs on
+    /// (its next good start writes "current" again). True when "current" names the build.</summary>
+    public bool FirstGoodStart(BuildInfo running, string who)
+    {
+        var written = false;
+        try
+        {
+            var was = Current;
+            if (was != running.Build)
+            {
+                SetCurrent(running.Build);
+                Log(who, $"build {running.Line} had its first good start (its window drew, and the store read its folder): it " +
+                         "is current" + (was is { } before ? $", and build {before} is previous" : ""));
+            }
+            written = true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log(who, $"build {running.Build} could not write that it is current: {e.Message}");
+        }
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(GoodStartSignal(running.Build), out var signal))
+                using (signal) signal.Set();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log(who, $"build {running.Build} could not tell the launcher of its first good start: {e.Message}");
+        }
+        return written;
     }
 
     /// <summary>**The half-written files at the top of the folder go** (a write's ".new" that a crash left, a launcher that a
@@ -237,8 +303,8 @@ public sealed class InstallFolder(string root)
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
-    /// <summary>Keeps the log's newest half when it grew past a megabyte. Only the launcher calls it, while it holds
-    /// <see cref="LauncherGate"/>.</summary>
+    /// <summary>Keeps the log's newest half when it grew past a megabyte. Only the launcher's start calls it (in the
+    /// launcher, or in the setup for its own build), while it holds <see cref="LauncherGate"/>.</summary>
     public void TrimLog()
     {
         try
@@ -280,18 +346,19 @@ public sealed class InstallFolder(string root)
 
     private void Remove(string name) => File.Delete(Path.Combine(Root, name));
 
+    /// <summary>A file of the pointers, read by a caller that holds <see cref="PointersGate"/>; null when it is not there,
+    /// or when its delete waits for a handle of another program (Windows then refuses every open with
+    /// UnauthorizedAccessException): that pointer goes.</summary>
     private string? ReadText(string name)
     {
         try
         {
-            // a read shares the file with a write and a delete: a pointer that another process moves into place while it is
-            // read replaces it (a read with FileShare.Read made that move fail)
             using var stream = new FileStream(Path.Combine(Root, name), FileMode.Open, FileAccess.Read,
                                               FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(stream, Encoding.ASCII);
             return reader.ReadToEnd();
         }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException)
         {
             return null;
         }

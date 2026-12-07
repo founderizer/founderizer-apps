@@ -126,7 +126,6 @@ extension FleetStore {
     /// that reply as new when the block comes (a restore, a first connect). Until then no chat shows a new reply. A read
     /// of the lists of older rows that failed ends the wait: then the marks take the reading as it is.
     func markRepliesSeen() {
-        guard takeOverCard == nil else { return }       // the take-over card covers the chat: not read yet
         guard let state else { return }
         let context = "\(hub.absoluteString)\n\(state.db)"
         if seenContext != context, let window = lastWindow, window.db == state.db, rowsReadFailed != state.db {
@@ -136,11 +135,25 @@ extension FleetStore {
         }
         var seen = seenContext == context ? seenReplies : [:]
         if seenContext != context { for agent in state.agents { seen[agent.name] = newestReply(agent.name) } }
-        // **Not while the card over the window covers the chat** (`detail`): its replies are read when it closes.
-        if detail == nil, case .agent(let name) = destination, name != keptUnread, shown.countsAsRead(name) {
+        // **Not while a card over the window covers the chat** (`chatCover`): its replies are read when it closes. A new
+        // generation's marks above come whatever covers it: they say what was there, not what he read.
+        if chatCover == nil, case .agent(let name) = destination, name != keptUnread, shown.countsAsRead(name) {
             seen[name] = newestReply(name)
         }
         keep(seen, context: context)
+    }
+
+    /// **What covers the open chat now, or nil** (`ChatCover`), in the order in which they stand over each other: the
+    /// take-over card, the card over the window, a secret's card, Add secret, Delete…'s confirmation, and the task-cost
+    /// drilldown. Each one's close reads the chat again (`markRepliesSeen`), so the gate has one place.
+    var chatCover: ChatCover? {
+        if takeOverCard != nil { return .takeOver }
+        if detail != nil { return .detail }
+        if secretCard != nil { return .secretCard }
+        if secretForm != nil { return .secretForm }
+        if deleting != nil { return .deleting }
+        if agentTasks != nil { return .agentTasks }
+        return nil
     }
 
     func keep(_ seen: [String: Int], context: String) {

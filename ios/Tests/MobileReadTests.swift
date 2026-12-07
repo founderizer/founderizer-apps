@@ -517,12 +517,16 @@ struct MobileReadTests {
         #expect(MobileStore.readHold(after: .milliseconds(1600)) == .milliseconds(3200))
     }
 
-    @Test("A first reading that comes just after the loading line showed waits until the line stood half a second")
+    /// Also **each page's line holds only its own page's reading** (`LoadingLine.Wait`, #200). The bug that this stops:
+    /// one moment for every line, so the fleet's line that drew on Chats held a chat's first reading for its half second.
+    @Test("A first reading that comes just after its page's loading line showed waits until that line stood half a second")
     @MainActor
     func theLoadingLineStands() async {
-        func waits(after age: Duration) async -> Duration {
+        LoadingLine.shownAt = [:]
+        defer { LoadingLine.shownAt = [:] }
+        func waits(after age: Duration, line: LoadingLine.Wait = .chat) async -> Duration {
             let started = ContinuousClock.now
-            await MobileStore.settle(since: started - age)
+            await MobileStore.settle(since: started - age, line: line)
             return ContinuousClock.now - started
         }
         // Inside the quiet second nothing showed, so nothing waits; long after it, the line stood long enough.
@@ -531,6 +535,35 @@ struct MobileReadTests {
         // Shown at one second: a reading at 1.2 s waits for 1.5 s.
         let held = await waits(after: .milliseconds(1200))
         #expect(held > .milliseconds(200) && held < .milliseconds(600))
+        // The fleet's line draws now: the fleet's reading waits half a second for it, and a chat's reading does not.
+        LoadingLine.shownAt[LoadingLine.Wait.fleet.words] = ContinuousClock.now
+        #expect(await waits(after: .seconds(3)) < .milliseconds(100), "another page's line held a chat's reading")
+        #expect(await waits(after: .seconds(3), line: .fleet) > .milliseconds(300))
+    }
+
+    /// **A wait from a mark never misses an event that came after the mark** (`WaitSignal`; MUST 1). The bug that this
+    /// stops: the store looked at its condition on the main actor, and the wait hopped off it before it kept its
+    /// continuation; an event in between found no waiter, and the upload, the file's press or the send again waited for
+    /// ever. A cancelled wait ends, and an event wakes a wait that began before it.
+    @Test("A wait from a mark returns at once after an event since the mark, ends when cancelled, and wakes at an event",
+          .timeLimit(.minutes(1)))
+    @MainActor
+    func aWaitSignalLosesNoWake() async {
+        let signal = WaitSignal<Int>()
+        let mark = signal.mark()
+        signal.fire(1)
+        await signal.wait(for: 1, since: mark)              // (an event in the gap: it never hangs here)
+        let all = signal.mark()
+        signal.fireAll()
+        await signal.wait(for: 2, since: all)
+        let cancelled = Task { await signal.wait(for: 3, since: signal.mark()) }
+        cancelled.cancel()
+        await cancelled.value
+        let waiting = signal.mark()
+        let woken = Task { await signal.wait(for: 4, since: waiting) }
+        try? await Task.sleep(for: .milliseconds(50))
+        signal.fire(4)
+        await woken.value
     }
 
     @Test("Where a message was written, from the client label alone")
@@ -1220,5 +1253,234 @@ struct MobileAskTests {
         let rows = ChatPage.rows(lines, needs: [], places: ChatRequestPlaces(),
                                  asks: ChatPage.asks(in: entries, places: ChatRequestPlaces(), agent: "manager", reading: reading))
         #expect(rows.map(\.id) == ["run-message-abc-1", "run-report-4", "ask-abc-1"])
+    }
+
+    // MARK: The pages' own states (the implicit state machines, #185 to #201)
+
+    /// **A whole code that he types while another one is on its way goes when that one's answer comes, and a second
+    /// press of Try again sends nothing** (`EnrollFlow`, #197). The bugs that this stops: the field's change came while
+    /// a code went and nothing looked at the field again, so the new code never went and had no Try again; two presses
+    /// each started a send; and a code that a link brought with the hub's refusal went again by itself.
+    @Test func aCodeTypedWhileAnotherGoesIsSentAfterIt() {
+        var flow = EnrollFlow()
+        let first = flow.typed("ABCD2345")
+        let beside = flow.typed("EFGH6789")
+        #expect(first == .send && beside == .nothing && flow.working)
+        let offline = MobileError.CodeFailure(words: "Your hub did not answer.", spent: false)
+        let next = flow.failed(offline, field: "EFGH6789")
+        #expect(next == .send && flow.phase == .sending("EFGH6789"), "the code that he typed meanwhile never went")
+        let stays = flow.failed(offline, field: "EFGH6789")
+        #expect(stays == .nothing && flow.canRetry("EFGH6789") && flow.problem == offline.words)
+        let again = flow.retried("EFGH6789")
+        let twice = flow.retried("EFGH6789")
+        #expect(again == .send && twice == .nothing, "two presses of Try again sent the code twice")
+        let refused = MobileError.codeFailure(MobileError.codeDidNotWork)
+        let spent = flow.failed(refused, field: "EFGH6789")
+        #expect(spent == .nothing && refused.spent && !flow.canRetry("EFGH6789"), "a refused code can go again")
+        var linked = EnrollFlow()
+        linked.linked("ABCD2345", problem: MobileError.noAnswer.localizedDescription, otherHub: false)
+        let shown = linked.typed("ABCD2345")
+        #expect(shown == .nothing && linked.canRetry("ABCD2345"), "a link's code went again by itself")
+        linked.linked("ABCD2345", problem: "This code is for another hub.", otherHub: true)
+        #expect(!linked.canRetry("ABCD2345") && linked.problem == "This code is for another hub.")
+    }
+
+    /// **A task whose read is on its way is being read, and only the hub's own word makes it missing** (`TaskPage.mode`,
+    /// `TaskRead`, #199). The bug that this stops: an older task with no head in the list, opened from a chat, drew "This
+    /// task is not here" until its read answered.
+    @Test func aTaskWhoseReadIsOnItsWayIsNotMissing() {
+        #expect(TaskPage.mode(hasPage: false, read: .awaited(since: .now), readCanCome: true) == .reading)
+        #expect(TaskPage.mode(hasPage: false, read: nil, readCanCome: true) == .reading)
+        #expect(TaskPage.mode(hasPage: false, read: .missing, readCanCome: true) == .missing)
+        #expect(TaskPage.mode(hasPage: false, read: .missing, readCanCome: false) == .unread)
+        #expect(TaskPage.mode(hasPage: true, read: .missing, readCanCome: false) == .page)
+    }
+
+    /// **His own message keeps the chat at its end, whatever a drag before it left** (`ChatPin`, #187). The bugs that
+    /// this stops: the 600 ms wait of a drag that began at the end with the keyboard up ended after his message and took
+    /// the chat off its end, with the place of before the message; a touch that began while the chat moved by itself
+    /// kept the return to the end of the drag before it, and its release took the chat to its end.
+    @Test func hisMessageEndsTheWaitOfADragBeforeIt() throws {
+        var pin = ChatPin()
+        pin.touched(fromIdle: true, keyboardUp: true)
+        pin.rested(atEnd: false)
+        let wait = try #require(pin.settleWait)
+        #expect(!pin.follows)
+        pin.follow()
+        pin.settled(wait)
+        #expect(pin.follows && pin.settleWait == nil, "the wait's end took the chat off its end after his message")
+        // the same drag, with the keyboard put away: back at its end, also while his finger moves on
+        pin.touched(fromIdle: true, keyboardUp: true)
+        let back = pin.keyboardWent()
+        pin.touched(fromIdle: false, keyboardUp: false)
+        let stops = pin.flung()
+        #expect(back && stops && pin.follows, "the drag's own end undid the return to the end")
+        // his next touch, begun while the chat still moves: the chat is his, and its release takes it nowhere
+        pin.touched(fromIdle: false, keyboardUp: false)
+        let yanks = pin.flung()
+        pin.rested(atEnd: false)
+        #expect(!yanks && pin.phase == .reading, "a new drag kept the return to the end of the drag before it")
+        // no keyboard at the drag's start: the keyboard's leave moves nothing
+        pin.touched(fromIdle: true, keyboardUp: false)
+        let moved = pin.keyboardWent()
+        #expect(!moved && !pin.follows)
+    }
+
+    /// **The line about a key belongs to the box's words and mode at the end of its send** (`ChatKeyPrompt`, #188). The
+    /// bugs that this stops: a hold that came back after he had edited the box was kept, and showed as the line when he
+    /// typed those words again, with no Send; the end of an earlier send took away the line of a later one.
+    @Test func aKeyLineBelongsToTheBoxAtTheSendsEnd() {
+        let key = MobileStore.ChatKeyHold(agent: "manager", replaces: nil, words: "a key")
+        let edited = MobileStore.ChatKeyHold(agent: "manager", replaces: nil, words: "a key, and more")
+        var prompt = ChatKeyPrompt()
+        let press = prompt.pressed()
+        prompt.ended(press, held: key, box: edited)
+        #expect(prompt.hold == nil && prompt.line(box: key) == nil, "a hold of words that the box left is the line")
+        let earlier = prompt.pressed(), later = prompt.pressed()
+        prompt.ended(later, held: key, box: key)
+        prompt.ended(earlier, held: nil, box: key)
+        #expect(prompt.line(box: key) == key, "the end of the earlier send took the later one's line away")
+        #expect(prompt.line(box: MobileStore.ChatKeyHold(agent: "manager", replaces: "abc-1", words: "a key")) == nil)
+        prompt.modeChanged()
+        #expect(prompt.hold == nil)
+        // one line, with its own detail: a file's detail never stands behind another line's words
+        #expect(ComposerLine.voice("No words heard.").detail == nil)
+        #expect(ComposerLine.file("That file did not open.", detail: "no such file").detail == "no such file")
+        #expect(ComposerMode.correction(of: "abc-1").replaces == "abc-1" && ComposerMode.draft.replaces == nil)
+    }
+
+    /// **A reply takes the waiting line that showed before it, and keeps it for its cross-fade only**
+    /// (`WaitingHandoff`, `ArrivalFade.left`, #196). The bugs that this stops: the run that took a line kept it for
+    /// good, and a line whose end no call followed went to the next reply.
+    @Test func aReplyKeepsTheLineForItsFadeOnly() throws {
+        let thinking = try #require(ChatWaiting.of(agent: "vps", pending: .waiting, sending: false, limit: nil,
+                                                   offline: false, until: { _ in "" }))
+        var handoff = WaitingHandoff()
+        handoff.follow(from: nil, to: thinking, takenBy: nil)
+        #expect(handoff.line(for: "run-report-5") == thinking && handoff.lapses(shown: true) == nil)
+        handoff.follow(from: thinking, to: nil, takenBy: "run-report-5")
+        #expect(handoff.line(for: "run-report-5") == thinking && handoff.line(for: "run-report-6") == nil)
+        let kept = try #require(handoff.lapses(shown: false))
+        handoff.lapsed(kept)
+        #expect(handoff.phase == .none && handoff.line(for: "run-report-5") == nil, "the run kept the line for good")
+        // a line whose end no call followed lapses too, and a line that shows again is not ended by an older wait
+        handoff.follow(from: nil, to: thinking, takenBy: nil)
+        let stale = try #require(handoff.lapses(shown: false))
+        handoff.follow(from: nil, to: thinking, takenBy: nil)
+        handoff.follow(from: thinking, to: nil, takenBy: "run-report-7")
+        handoff.lapsed(stale)
+        #expect(handoff.line(for: "run-report-7") == thinking, "an older wait ended a newer hand-over")
+        let came = Date(timeIntervalSince1970: 1000)
+        #expect(ArrivalFade<EmptyView>.left(since: came, at: came.addingTimeInterval(0.1)) > 0.1)
+        #expect(ArrivalFade<EmptyView>.left(since: came, at: came.addingTimeInterval(5)) == 0)
+    }
+
+    /// **Each fold of Needs you folds only the items that left the hub's list with it, and the page starts again in
+    /// another fleet** (`NeedsList`, #185). The bugs that this stops: a second change of the list took the items of the
+    /// fold before it into its own fold, so one that came back meanwhile folded again while it was open; and the page
+    /// kept his answers by the item's number across another hub or generation.
+    @Test func eachFoldOfNeedsYouFoldsItsOwnItems() throws {
+        func card(_ id: Int) throws -> OwnerNeed {
+            try JSONDecoder().decode(OwnerNeed.self, from: Data(#"{"id": \#(id), "by": "manager", "title": "Refund it?", "why": "", "todo": "", "raised": \#(id), "answer": null, "answered": null}"#.utf8))
+        }
+        let seven = try card(7), eight = try card(8), nine = try card(9)
+        let start = ContinuousClock.now
+        var list = NeedsList()
+        list.appear(open: [nine, eight, seven])
+        let none = list.follow(open: [nine, eight, seven], going: [8: .option(1)], taken: [], now: start, holds: true)
+        #expect(none == nil && list.answers[8]?.given == .option(1) && list.taps == 0)
+        // the hub took his answer to 8, and its read no longer lists it: its check stands 0.78 s, with one tap
+        let leaves = list.follow(open: [nine, seven], going: [8: .option(1)], taken: [8], now: start, holds: true)
+        let first = try #require(leaves)
+        #expect(first.hold == NeedsList.checkStands && list.taps == 1 && list.foldedByAnswer)
+        #expect(list.stage(of: 8) == .leaving(wave: first.number))
+        // 9 leaves while 8 still stands, and 8 comes back (the hub refused his answer): the second fold is 9's alone
+        let after = list.follow(open: [eight, seven], going: [:], taken: [], now: start + .milliseconds(300), holds: true)
+        let second = try #require(after)
+        #expect(second.hold == .zero && list.stage(of: 9) == .leaving(wave: second.number))
+        #expect(list.stage(of: 8) == .open && list.answers[8] == nil, "an item that came back stayed in a fold")
+        list.fold(first.number)
+        #expect(!list.folds(8) && !list.folds(9), "the first fold took an item that was not its own")
+        list.fold(second.number)
+        list.end(second.number, open: [7, 8])
+        #expect(list.needs?.map(\.id) == [8, 7])
+        // a look that the page opens with has no tap, and another fleet keeps none of his answers
+        var opened = NeedsList()
+        _ = opened.follow(open: [eight], going: [8: .option(0)], taken: [8], now: start, holds: true, quiet: true)
+        #expect(opened.taps == 0 && opened.answers[8]?.takenAt == start)
+        opened.restart(open: [seven])
+        #expect(opened.answers.isEmpty && opened.needs?.map(\.id) == [7] && opened.taps == 0)
+    }
+
+    /// **The end of a fold changes the card only while it is still the fold that runs** (`CardFold`, #186). The bugs that
+    /// this stops: the end of the fold to the answered card took his answer's fold from a card that the hub had opened
+    /// again meanwhile; and the end of a fold that a later one replaced made the card look again.
+    @Test func theEndOfAFoldThatALaterOneReplacedChangesNothing() throws {
+        let tide = NeedCard.Going(answer: .option(1), waits: true, mark: .none)
+        var fold = CardFold()
+        fold.appear(isOpen: true, going: nil)
+        let pressed = fold.follow(isOpen: true, going: tide, rests: true)
+        let folds = try #require(pressed)
+        fold.turn(folds)
+        #expect(fold.answerShare == 1 && fold.fromRest == true && fold.line == tide)
+        // Undo before the fold's end: the way back is the last move, and only its end looks again
+        let undone = fold.follow(isOpen: true, going: nil, rests: false)
+        let back = try #require(undone)
+        fold.turn(back)
+        fold.ended(folds, answered: false)
+        #expect(fold.looks == 0 && fold.fromRest == false, "the end of a replaced fold changed the card")
+        fold.ended(back, answered: false)
+        let settled = fold.follow(isOpen: true, going: nil, rests: false)
+        #expect(fold.looks == 1 && fold.fromRest == nil && fold.answerShare == 0 && fold.line == tide && settled == nil)
+        // the hub closes the card and opens it again inside the fold's 250 ms, with his next answer on it
+        let closing = fold.nextClosing
+        fold.closes(closing)
+        #expect(fold.hubShare == 1 && fold.wasOpen)
+        fold.opened(going: tide)
+        fold.closed(closing)
+        #expect(fold.hub == .open && fold.answerShare == 1, "the end of the close took the fold of his new answer")
+        // and a close that runs to its end leaves the answered card
+        let next = fold.nextClosing
+        fold.closes(next)
+        fold.closed(next)
+        #expect(fold.hub == .closed && !fold.wasOpen && fold.answerShare == 0)
+    }
+
+    /// **The line under a card is one decision** (`NeedFooter.line`, #195), **and the field of Needs clarification stays
+    /// only from his tap or his own words** (`ClarifyField`, #194). The bugs that this stops: a line under the card
+    /// beside the card's own ring or Undo; and a field that showed for words that waited for Try again stood for good
+    /// after he discarded them.
+    @Test func theLineUnderACardIsOneDecision() {
+        let request = PendingRequest(hub: URL(string: "http://127.0.0.1:1")!, database: "gen-1", client: "check",
+                                     needID: 8, text: "Use the blue one")
+        var signs = NeedFooter.Signs()
+        signs.request = request
+        #expect(NeedFooter.line(signs) == .stopped(request))
+        signs.held = true
+        #expect(NeedFooter.line(signs) == .none, "a line stands under an answer that waits with Undo")
+        signs.held = false
+        signs.answerSends = true
+        signs.sends = true
+        #expect(NeedFooter.line(signs) == .none, "a line stands beside the ring of an answer on its way")
+        signs.asksForSecret = true
+        #expect(NeedFooter.line(signs) == .sending(comes: true))
+        signs.taken = true
+        #expect(NeedFooter.line(signs) == .sending(comes: false))
+        signs.supportsClarify = false
+        #expect(NeedFooter.line(signs) == .none)
+        var other = NeedFooter.Signs()
+        other.slotHolder = request
+        #expect(NeedFooter.line(other) == .slotsTaken(byMessage: false))
+
+        var field = ClarifyField.link
+        field.stood(ownWords: false)
+        #expect(field == .link, "a field that showed for words that went stands for good")
+        field.tapped()
+        #expect(field == .field(takesCursor: true))
+        field.stood(ownWords: false)
+        #expect(field == .field(takesCursor: false))
+        field.sent()
+        field.stood(ownWords: true)
+        #expect(field == .field(takesCursor: false))
     }
 }

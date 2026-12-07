@@ -294,6 +294,154 @@ internal sealed class EndedView : StackPanel
     private List<EndedItem> Items() => EndedRows.Items(days, opened);
 }
 
+/// <summary>**The row "N later" under the lane of Needs you** (owner feature `need_later`; picture 2-after-later.png and
+/// the brief's M2 and M3): closed at first, the muted clock, its muted words and the chevron, as the row of the answered
+/// ones; open, a list of the cards that he set aside, the soonest first, behind a thin rule at the left (<see cref="LaterItemView"/>).
+/// A press on a card puts it at hand. For Narrator the row is a button with its words and its state, Open or Closed,
+/// and each card is a button with its two lines.</summary>
+internal sealed class LaterView : StackPanel
+{
+    private readonly KeyedItems<LaterRowModel> rows = new(row => row.Key);
+    private readonly ItemsRepeater list;
+    private readonly Border rule;
+    private readonly Button more;
+    private readonly TextBlock moreWords = Look.Words("", wrap: false, brush: Look.Muted);
+    private readonly ContentControl chevron = new() { IsTabStop = false, VerticalAlignment = VerticalAlignment.Center };
+    private IReadOnlyList<LaterRowModel> shown = [];
+
+    /// <summary><paramref name="openRow"/>: a press on a card, by its id. <paramref name="closed"/>: the row closed (the
+    /// Mac's laterAtHand goes with it).</summary>
+    public LaterView(Action<long> openRow, Action closed)
+    {
+        moreWords.VerticalAlignment = VerticalAlignment.Center;
+        var clock = Icons.Of(Icons.Clock, Look.Muted, 14);
+        clock.VerticalAlignment = VerticalAlignment.Center;
+        more = new Button
+        {
+            Style = (Style)Application.Current.Resources["QuietButtonStyle"],
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                MinHeight = 32,
+                Padding = new Thickness(10, 0, 0, 0),
+                Children = { clock, moreWords, chevron },
+            },
+        };
+        more.Click += (_, _) =>
+        {
+            IsOpen = !IsOpen;
+            Draw();
+            if (!IsOpen) closed();
+        };
+        Children.Add(more);
+        list = new ItemsRepeater
+        {
+            Layout = new StackLayout { Spacing = 0 },
+            ItemTemplate = new ViewFactory<LaterRowModel, LaterItemView>(() => new LaterItemView(row => openRow(row.Id))),
+            ItemsSource = rows.Items,
+        };
+        // the mock's list: its rule of 1 in the cards' edge colour 2 before the clock of the row, and 10 from the rule to
+        // the words (4 here and the card's 6)
+        rule = new Border
+        {
+            Margin = new Thickness(8, 2, 0, 6),
+            BorderBrush = Look.CardEdge,
+            BorderThickness = new Thickness(1, 0, 0, 0),
+            Padding = new Thickness(4, 0, 0, 0),
+            Child = list,
+        };
+        Children.Add(rule);
+        Visibility = Visibility.Collapsed;
+        Draw();
+    }
+
+    public bool IsOpen { get; private set; }
+
+    /// <summary><paramref name="words"/>: "2 later", or null while no card is set aside (no row then).</summary>
+    public void Show(string? words, IReadOnlyList<LaterRowModel> next)
+    {
+        moreWords.Text = words ?? "";
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, words ?? "");
+        Visibility = words is null ? Visibility.Collapsed : Visibility.Visible;
+        shown = next;
+        if (IsOpen) rows.Show(shown);
+    }
+
+    private void Draw()
+    {
+        chevron.Content = Icons.Of(IsOpen ? Icons.ChevronDown : Icons.ChevronRight, Look.Muted, 12);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(more, FoldWords.State(IsOpen));
+        if (IsOpen)
+        {
+            rows.Show(shown);
+            rule.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            rule.Visibility = Visibility.Collapsed;
+            rows.Items.Clear();
+        }
+    }
+}
+
+/// <summary>**One card of the list of "N later"** (picture 2-after-later.png; the brief's M3): no agent's mark; line 1 its
+/// title, which wraps to two lines at most and is underlined under the pointer; line 2 its agent and time, muted ("Fleet
+/// Manager · back at 18:00"), with the orange hourglass at its end while an agent's work waits on it; the light fill
+/// of the Mac's laterAtHand while it is the request at hand. Narrator reads its two lines.</summary>
+internal sealed class LaterItemView : HeldView<LaterRowModel>
+{
+    private readonly TextBlock title = Look.Words("");
+    private readonly TextBlock line = Look.Words("", 12, 16, Look.Muted, wrap: false);
+    private readonly FrameworkElement hourglass = Icons.Of(Icons.Hourglass, Look.Orange, 12);
+    private readonly Grid face;
+    private readonly Button button;
+    private LaterRowModel? row;
+
+    public LaterItemView(Action<LaterRowModel> press)
+    {
+        title.MaxLines = 2;
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        hourglass.VerticalAlignment = VerticalAlignment.Center;
+        hourglass.IsHitTestVisible = true;
+        var second = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { line, hourglass } };
+        face = new Grid { Padding = new Thickness(6, 5, 6, 5), CornerRadius = new CornerRadius(4) };
+        face.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        face.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        face.Children.Add(title);
+        Grid.SetRow(second, 1);
+        face.Children.Add(second);
+        button = new Button
+        {
+            Style = (Style)Application.Current.Resources["QuietButtonStyle"],
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Content = face,
+        };
+        // the pointer underlines the title, as the mock's link of a card
+        button.PointerEntered += (_, _) => title.TextDecorations = global::Windows.UI.Text.TextDecorations.Underline;
+        button.PointerExited += (_, _) => title.TextDecorations = global::Windows.UI.Text.TextDecorations.None;
+        button.Click += (_, _) =>
+        {
+            if (row is not null) press(row);
+        };
+        Children.Add(button);
+    }
+
+    protected override void Draw(LaterRowModel item)
+    {
+        row = item;
+        title.Text = item.Title;
+        line.Text = item.Line;
+        hourglass.Visibility = item.WaitWords is null ? Visibility.Collapsed : Visibility.Visible;
+        ToolTipService.SetToolTip(hourglass, item.WaitWords);
+        // the Mac's laterAtHand: a light rounded fill (white at 6 %)
+        face.Background = item.InView ? Look.Brush(Look.White(0.06)) : null;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, item.Spoken);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(button, "needs-later-" + item.Id);
+    }
+}
+
 /// <summary>The face of one ended row, made once and drawn again with each model of its row (the Mac's EndedRow): the
 /// red word on its capsule, or the muted note at the row's end, in the same place; a run without its mark, its muted
 /// title where the row's title begins.</summary>

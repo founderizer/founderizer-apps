@@ -237,6 +237,32 @@ struct GuideRuntimeTests {
         #expect(runtime.turnStart?.version == StandIn.version)
     }
 
+    /// A message that the app sent before the start was dropped when `run` set the queue, and a second `run` started a
+    /// second process on the same session; a quit before the start left a later start's input open for ever.
+    @Test func oneRuntimeStartsOnceAndKeepsWhatWasSentBeforeItsStart() async throws {
+        let standIn = try StandIn()
+        try standIn.prints(Self.turn("One."), at: "turn-1")
+        try standIn.prints(Self.turn("Two."), at: "turn-2")
+        let runtime = GuideRuntime(standIn.start(), checker: standIn.checker)
+        runtime.send("sent before the start")
+        try runtime.run(first: "first")
+        #expect(throws: GuideRuntime.Misuse.alreadyStarted) { try runtime.run(first: "again") }
+        var events: [GuideEvent] = []
+        for await event in runtime.events {
+            events.append(event)
+            if events.count(where: { $0 == .turnEnded(.done) }) == 2 { await runtime.quit() }
+        }
+        #expect(events.last == .ended)
+        #expect(standIn.messages == ["first", "sent before the start"])
+
+        let quitFirst = try StandIn()
+        let never = GuideRuntime(quitFirst.start(), checker: quitFirst.checker)
+        await never.quit()
+        #expect(throws: GuideRuntime.Misuse.alreadyStarted) { try never.run(first: "first") }
+        #expect(await Self.all(never) == [.ended])
+        #expect(quitFirst.kept("arguments").isEmpty)
+    }
+
     @Test func aToolCallALimitAndAnInterrupt() async throws {
         let standIn = try StandIn()
         let limit = #"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1900000000}}"#

@@ -128,38 +128,86 @@ public enum GuideCommand {
 /// - Each start of a turn passes `GuideCheck`, or the program is stopped at once.
 /// - One message is with the program at a time, and each turn answers a message that the app wrote. A turn that the
 ///   app did not ask for stops the program: a message that another process put into the session gets no answer drawn.
+///
+/// Its whole state is one closed `Life` under one lock, and each turn is one closed `Turn`: no two flags can disagree.
 public final class GuideRuntime: @unchecked Sendable {
     /// The session's events, in order. The stream ends after `.stopped` or `.ended`.
     public let events: AsyncStream<GuideEvent>
+
+    /// A second `run(first:)` of one runtime (also one while the first one runs), or a `run` after `quit`: one runtime
+    /// starts one process, once.
+    public enum Misuse: Error, Equatable, Sendable { case alreadyStarted }
+
+    /// Where one message of the app stands with the program.
+    enum Turn: Equatable {
+        /// No message went yet.
+        case notAsked
+        /// A message is with the program, and the start of its turn has not come. `first`: the app's first message.
+        case asked(first: Bool)
+        /// The turn of that message began with a start that passed the check. `spoke`: the model spoke or called a tool.
+        case begun(first: Bool, spoke: Bool)
+        /// No message is with the program. `passed`: the first turn began with a start that passed the check.
+        case idle(passed: Bool)
+
+        /// A message is with the program, and its turn has not ended.
+        var inFlight: Bool {
+            switch self { case .asked, .begun: true; case .notAsked, .idle: false }
+        }
+
+        /// The first turn began with a start that passed the check: later messages may go.
+        var passed: Bool {
+            switch self {
+            case .notAsked, .asked(first: true): false
+            case .asked(first: false), .begun: true
+            case .idle(let passed): passed
+            }
+        }
+
+        /// The turn after a turn's end.
+        var ended: Turn { .idle(passed: passed) }
+    }
+
+    /// One running process and what this reader knows of it.
+    struct Session {
+        let process: Process
+        /// The program's input; nil once it is closed (a quit or a stop).
+        var input: FileHandle?
+        let check: GuideCheck
+        /// The messages that wait for the turn before them to end.
+        var waiting: [Data]
+        var turn: Turn = .notAsked
+        /// A limit or a missing sign-in was said in this turn already.
+        var said: Set<String> = []
+        /// The program printed a line that this reader knows.
+        var printed = false
+        /// The app quits: no message goes, and the end is `.ended`.
+        var quitting = false
+
+        mutating func closeInput() {
+            try? input?.close()
+            input = nil
+        }
+    }
+
+    /// The runtime's one state. Each change goes through the lock.
+    enum Life {
+        /// Before `run(first:)`: messages that the app sent already wait behind the first one.
+        case new(waiting: [Data])
+        /// `run(first:)` checks the file and writes the configuration; no process yet. A second `run` throws, a `send`
+        /// waits, and a `quit` ends the stream: no process starts after it.
+        case starting(waiting: [Data])
+        case running(Session)
+        /// The last event went out (or none will: a start that failed).
+        case over
+    }
 
     private let start: GuideStart
     private let checker: GuideProgram.Checker
     private let yield: AsyncStream<GuideEvent>.Continuation
     private let lock = NSLock()
-    private var process: Process?
-    private var input: FileHandle?
-    private var check: GuideCheck?
-    /// The messages that wait for the turn before them to end.
-    private var waiting: [Data] = []
-    /// How many messages the app wrote to the program.
-    private var asked = 0
-    /// A message is with the program, and its turn has not ended.
-    private var inFlight = false
-    /// The turn of that message began, with a start that passed the check.
-    private var begun = false
-    /// The first turn began with a start that passed the check.
-    private var firstPassed = false
-    /// The model spoke or called a tool in this turn.
-    private var spoke = false
-    /// A limit or a missing sign-in was said in this turn already.
-    private var said: Set<String> = []
-    /// The last start of a turn that the program printed, as the check read it.
+    private var life: Life = .new(waiting: [])
+    /// The last start of a turn that the program printed, as the check read it. It stays after the end.
     private var lastStart: GuideTurnStart?
-    /// The program printed a line that this reader knows.
-    private var printed = false
-    /// The last event went out.
-    private var over = false
-    private var quitting = false
 
     public init(_ start: GuideStart, checker: GuideProgram.Checker = .mac) {
         self.start = start
@@ -168,12 +216,26 @@ public final class GuideRuntime: @unchecked Sendable {
     }
 
     /// **Starts the program and writes the app's first message** (the event `start`, or `resumed` after a quit). It
-    /// throws `GuideProgram.Refusal` when the file fails a check: such a file is never started.
+    /// throws `GuideProgram.Refusal` when the file fails a check: such a file is never started, and the runtime stays
+    /// as it was. A second call, also one while this one runs, throws `Misuse.alreadyStarted` and touches nothing.
     @discardableResult
     public func run(first: String) throws -> GuideProgram.File {
-        let file = try GuideProgram.check(start.program, appsOwn: start.appsOwn, with: checker).get()
-        try start.places.make()
-        try start.places.write(GuideCommand.configuration(start), to: start.places.configuration)
+        let claimed: Bool = lock.withLock {
+            guard case .new(let sent) = life else { return false }
+            life = .starting(waiting: sent)
+            return true
+        }
+        guard claimed else { throw Misuse.alreadyStarted }
+        let file: GuideProgram.File
+        do {
+            file = try GuideProgram.check(start.program, appsOwn: start.appsOwn, with: checker).get()
+            try start.places.make()
+            try start.places.write(GuideCommand.configuration(start), to: start.places.configuration)
+        } catch {
+            // Nothing started: the runtime is new again, unless a quit came meanwhile and ended it.
+            lock.withLock { if case .starting(let sent) = life { life = .new(waiting: sent) } }
+            throw error
+        }
 
         let process = Process(), input = Pipe(), output = Pipe()
         process.executableURL = file.url
@@ -186,17 +248,30 @@ public final class GuideRuntime: @unchecked Sendable {
         // A program that ended closes the pipe: a write then fails, and raises no signal that would end the app.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
-        lock.lock()
-        check = GuideCheck(tools: start.tools, version: file.version)
-        self.process = process
-        self.input = input.fileHandleForWriting
-        waiting = [GuideCommand.message(first)]
-        lock.unlock()
-        do { try process.run() } catch {
-            lock.withLock { over = true }
+        // The process starts under the lock, with the turn to `running`: a quit that came before finds `over` and no
+        // process starts; one after finds the process launched, closes its input and ends it.
+        enum Began { case running, quit, failed }
+        let began: Began = lock.withLock {
+            guard case .starting(let sent) = life else { return .quit }
+            do { try process.run() } catch {
+                life = .over
+                return .failed
+            }
+            // The first message is the app's own and goes first; what the app sent before the start waits behind it.
+            life = .running(Session(process: process, input: input.fileHandleForWriting,
+                                    check: GuideCheck(tools: start.tools, version: file.version),
+                                    waiting: [GuideCommand.message(first)] + sent))
+            return .running
+        }
+        switch began {
+        case .running: break
+        case .quit: throw Misuse.alreadyStarted
+        case .failed:
             yield.finish()
             throw GuideProgram.Refusal.missing
         }
+        // The reader starts first, so that the program never waits on a full output pipe while the app writes. A start
+        // line that it takes before the first message went is the program's own (`Turn.notAsked`); one after is the turn's.
         let reader = output.fileHandleForReading
         Thread.detachNewThread { [self] in read(reader, of: process) }
         lock.withLock { writeNext() }
@@ -212,10 +287,21 @@ public final class GuideRuntime: @unchecked Sendable {
 
     /// For the live test alone: a text with no change, as an owner types it.
     func send(_ text: String, asItIs: Bool) {
+        let message = GuideCommand.message(text, asItIs: asItIs)
         lock.withLock {
-            guard !over, !quitting else { return }
-            waiting.append(GuideCommand.message(text, asItIs: asItIs))
-            writeNext()
+            switch life {
+            case .new(let waiting):
+                life = .new(waiting: waiting + [message])
+            case .starting(let waiting):
+                life = .starting(waiting: waiting + [message])
+            case .running(var session):
+                guard !session.quitting else { return }
+                session.waiting.append(message)
+                life = .running(session)
+                writeNext()
+            case .over:
+                return
+            }
         }
     }
 
@@ -223,36 +309,59 @@ public final class GuideRuntime: @unchecked Sendable {
     /// call that was cut, so the app takes down the card or the page of that call itself.
     public func interrupt() {
         lock.withLock {
-            guard inFlight, !over, let input else { return }
+            guard case .running(let session) = life, session.turn.inFlight, !session.quitting, let input = session.input
+            else { return }
             try? input.write(contentsOf: GuideCommand.interrupt(id: "guide-\(UUID().uuidString.lowercased())"))
         }
     }
 
     /// **A quit of the app**: the program's input ends, and after two seconds the program gets SIGTERM. A turn that was
-    /// cut stays cut, and nothing that was said before it is lost: the program keeps the conversation itself.
+    /// cut stays cut, and nothing that was said before it is lost: the program keeps the conversation itself. A quit
+    /// before the start ends the stream with `.ended`, and no process starts after it.
     public func quit() async {
-        let process: Process? = lock.withLock {
-            quitting = true
-            try? input?.close()
-            input = nil
-            return self.process
+        enum Next { case nothing, finish, wait(Process) }
+        let next: Next = lock.withLock {
+            switch life {
+            case .new, .starting:
+                life = .over
+                return .finish
+            case .running(var session):
+                session.quitting = true
+                session.closeInput()
+                life = .running(session)
+                return .wait(session.process)
+            case .over:
+                return .nothing
+            }
         }
-        guard let process else { return }
-        for _ in 0..<40 where process.isRunning { try? await Task.sleep(nanoseconds: 50_000_000) }
-        if process.isRunning { process.terminate() }
+        switch next {
+        case .nothing: return
+        case .finish:
+            yield.yield(.ended)
+            yield.finish()
+        case .wait(let process):
+            for _ in 0..<40 where process.isRunning { try? await Task.sleep(nanoseconds: 50_000_000) }
+            if process.isRunning { process.terminate() }
+        }
     }
 
     // MARK: - Inside
 
     /// Writes the next message when no turn runs. Under the lock.
     private func writeNext() {
-        guard !inFlight, !over, !quitting, let input, !waiting.isEmpty, asked == 0 || firstPassed else { return }
-        let message = waiting.removeFirst()
-        asked += 1
-        inFlight = true
-        begun = false
-        spoke = false
-        said = []
+        guard case .running(var session) = life, !session.quitting, let input = session.input,
+              !session.waiting.isEmpty else { return }
+        let first: Bool
+        switch session.turn {
+        case .notAsked: first = true
+        case .idle(passed: true): first = false
+        // A turn runs, or the first turn ended with no start that passed the check: nothing more goes.
+        case .asked, .begun, .idle(passed: false): return
+        }
+        let message = session.waiting.removeFirst()
+        session.turn = .asked(first: first)
+        session.said = []
+        life = .running(session)
         try? input.write(contentsOf: message)
     }
 
@@ -274,15 +383,15 @@ public final class GuideRuntime: @unchecked Sendable {
             }
         }
         if !rest.isEmpty { take(String(decoding: rest, as: UTF8.self)) }
+        try? reader.close()
         process.waitUntilExit()
         let last: GuideEvent? = lock.withLock {
-            guard !over else { return nil }
-            over = true
-            try? input?.close()
-            input = nil
-            if quitting { return .ended }
+            guard case .running(var session) = life else { return nil }
+            session.closeInput()
+            life = .over
+            if session.quitting { return .ended }
             // A resume that ended with nothing printed was refused too.
-            if start.resume, !printed { return .stopped(.resumeRefused) }
+            if start.resume, !session.printed { return .stopped(.resumeRefused) }
             return .stopped(.exited(process.terminationStatus))
         }
         if let last { yield.yield(last) }
@@ -294,46 +403,53 @@ public final class GuideRuntime: @unchecked Sendable {
         var out: [GuideEvent] = []
         var stopped: GuideStop?
         lock.lock()
-        guard !over, let check else { lock.unlock(); return }
+        guard case .running(var session) = life else { lock.unlock(); return }
         let read = GuideStream.read(line)
-        if read != .events([]) { printed = true }
+        if read != .events([]) { session.printed = true }
         switch read {
         case .start(let turn):
             lastStart = turn
-            if let stop = check.stop(for: turn) {
+            if let stop = session.check.stop(for: turn) {
                 stopped = stop
-            } else if inFlight, !begun {
-                begun = true
-                firstPassed = true
-                out.append(.turnStarted)
-            } else if inFlight, asked == 1, !spoke {
-                // The program's line at its own start and the line of the first turn: the first message goes at once,
-                // so the two can come one after the other. Both passed the check, and they are one turn.
-            } else if asked > 0 {
-                // No message of the app waits for a turn: another process wrote into the session.
-                stopped = .unasked
+            } else {
+                switch session.turn {
+                case .asked(let first):
+                    session.turn = .begun(first: first, spoke: false)
+                    out.append(.turnStarted)
+                case .begun(first: true, spoke: false):
+                    // The program's line at its own start and the line of the first turn: the first message goes at
+                    // once, so the two can come one after the other. Both passed the check, and they are one turn.
+                    break
+                case .notAsked:
+                    // The program's line at its own start, before the first message: checked, and no turn.
+                    break
+                case .begun, .idle:
+                    // No message of the app waits for a turn: another process wrote into the session.
+                    stopped = .unasked
+                }
             }
-            // Else it is the program's line at its own start, before the first message: checked, and no turn.
         case .events(let events):
             loop: for event in events {
                 switch event {
                 case .words, .toolCall, .ownAnswer:
-                    guard inFlight else { stopped = .unasked; break loop }
-                    guard begun else { stopped = .unchecked; break loop }
-                    spoke = true
-                    out.append(event)
+                    switch session.turn {
+                    case .notAsked, .idle: stopped = .unasked; break loop
+                    case .asked: stopped = .unchecked; break loop
+                    case .begun(let first, _):
+                        session.turn = .begun(first: first, spoke: true)
+                        out.append(event)
+                    }
                 case .limit, .notSignedIn:
                     let key = event == .notSignedIn ? "sign-in" : "limit"
-                    if said.insert(key).inserted { out.append(event) }
+                    if session.said.insert(key).inserted { out.append(event) }
                 case .turnEnded:
-                    guard inFlight else { continue }
-                    inFlight = false
-                    begun = false
+                    guard session.turn.inFlight else { continue }
+                    session.turn = session.turn.ended
                     out.append(event)
                 case .stopped(let stop):
                     // A resume that fails before its first turn began was refused. 2.1.312 prints one `result` line
                     // with an error for a session that it does not have, and ends (run on 15 November 2026).
-                    if start.resume, !firstPassed, case .failed = stop { stopped = .resumeRefused } else { stopped = stop }
+                    if start.resume, !session.turn.passed, case .failed = stop { stopped = .resumeRefused } else { stopped = stop }
                     break loop
                 case .interruptTaken:
                     out.append(event)
@@ -342,18 +458,18 @@ public final class GuideRuntime: @unchecked Sendable {
                 }
             }
         }
+        let process = session.process
         if let stopped {
-            over = true
+            session.closeInput()
+            life = .over
             out.append(.stopped(stopped))
-            try? input?.close()
-            input = nil
         } else {
+            life = .running(session)
             writeNext()
         }
-        let process = self.process
         lock.unlock()
         // Stopped at once: the model gets no more of this turn, and a tool call of it gets no more time.
-        if stopped != nil, let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        if stopped != nil, process.isRunning { kill(process.processIdentifier, SIGKILL) }
         for event in out { yield.yield(event) }
     }
 }

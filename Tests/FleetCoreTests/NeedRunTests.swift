@@ -199,6 +199,15 @@ struct NeedRunTests {
         job.stop()
         #expect(await outcome == .stopped)
         #expect(ContinuousClock.now - started < .seconds(10))
+        // A job runs one time: a second run starts no program.
+        #expect(await job.run() == .notReached("This run started already."))
+        // The cancel of the task that waits for a run stops it: no command runs on for a task that is gone.
+        let cancelled = NeedRunJob(command: "sleep 30; echo late", place: .thisMac, shell: "/bin/sh")
+        let waits = Task { await cancelled.run() }
+        try await Task.sleep(for: .milliseconds(400))
+        waits.cancel()
+        #expect(await waits.value == .stopped)
+        #expect(ContinuousClock.now - started < .seconds(20))
     }
 
     @Test func thePressOfRunIsAnAnswerThatTheHubWrites() throws {

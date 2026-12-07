@@ -253,9 +253,7 @@ struct VoicePlayLine: View {
         // the read that ran before the press, if one did: it ends with the bytes or with its failure, as a file's open
         // waits for it (`AttachmentGallery.place`)
         await store.load(file)
-        while store.heldBytes(of: file) == nil, store.reads(file), !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(100))
-        }
+        if store.heldBytes(of: file) == nil { await store.untilReadEnds(file) }
         guard let data = store.heldBytes(of: file) else { return }
         seconds = VoicePlayer.seconds(of: data)
         player.play(data, key: key)

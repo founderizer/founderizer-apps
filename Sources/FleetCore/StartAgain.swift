@@ -214,8 +214,7 @@ public enum StartAgain {
     /// there is no reading**: no answer, an empty one, words that are not its JSON, or a Tailscale that does not run
     /// (it sees no device online). No reading says nothing of a device: it is not known, never "offline".
     public static func onlineAddresses(in json: String?) -> Set<String>? {
-        guard let data = json?.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        guard let object = FleetOnTailscale.statusObject(in: json) else { return nil }
         // A status with no BackendState, or with one that is not a string, says no more than none (App shell's read)
         guard object["BackendState"] as? String == "Running" else { return nil }
         guard let peers = object["Peer"] as? [String: Any] else { return [] }
@@ -229,9 +228,7 @@ public enum StartAgain {
     /// This Mac's own addresses on the private network, out of its `tailscale status --json`; empty when the answer
     /// does not say.
     public static func ownAddresses(in json: String?) -> Set<String> {
-        guard let data = json?.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let own = object["Self"] as? [String: Any] else { return [] }
+        guard let own = FleetOnTailscale.statusObject(in: json)?["Self"] as? [String: Any] else { return [] }
         return Set((own["TailscaleIPs"] as? [String]) ?? [])
     }
 
@@ -453,22 +450,51 @@ public enum StartAgain {
 
         public enum State: String, Sendable, CaseIterable { case waiting, now, done, failed }
 
+        /// **The step's one state, with what each state alone can carry**: the orange line and the page's title only
+        /// on a failed step, and the deletion that the provider took only on a done one. A step that runs again starts
+        /// from `waiting`, with nothing of its last try but `taken`.
+        public enum Progress: Equatable, Sendable {
+            /// `taken`: as for `failed`, kept from the try before, for the next try of the run.
+            case waiting(taken: Bool = false)
+            case now
+            /// `deleted`, for a server's step: **the provider took this run's deletion of the server.** A server that
+            /// the provider did not have (404) is done too, and this run did not delete it: its firewalls, the app's
+            /// key and this Mac's key for its hub are not this run's to take.
+            case done(deleted: Bool)
+            /// `says`: the orange line. `title`: the page's title while this step is the one that failed ("worker-2 is
+            /// not deleted"). `taken`: the provider took this step's deletion before the try ended (a wait that the
+            /// page's close cut off): a 404 at the next try is this run's own deletion.
+            case failed(title: String?, says: String?, taken: Bool)
+        }
+
         public let id: Int
         public let kind: Kind
-        public var state: State = .waiting
+        public internal(set) var progress: Progress
+
+        public var state: State {
+            switch progress {
+            case .waiting: .waiting
+            case .now: .now
+            case .done: .done
+            case .failed: .failed
+            }
+        }
         /// The orange line of a step that failed.
-        public var says: String?
+        public var says: String? { if case .failed(_, let says, _) = progress { return says }; return nil }
         /// The page's title while this step is the one that failed: "worker-2 is not deleted".
-        public var failedTitle: String?
-        /// For a server's step: **the provider took this run's deletion of the server.** A server that the provider
-        /// did not have (404) is done too, and this run did not delete it: its firewalls, the app's key and this
-        /// Mac's key for its hub are not this run's to take.
-        public var deleted = false
+        public var failedTitle: String? { if case .failed(let title, _, _) = progress { return title }; return nil }
+        /// For a server's step that is done: the provider took this run's deletion of the server (`Progress.done`).
+        public var deleted: Bool { if case .done(true) = progress { return true }; return false }
 
         public init(id: Int, kind: Kind, state: State = .waiting, says: String? = nil, failedTitle: String? = nil,
                     deleted: Bool = false) {
-            self.id = id; self.kind = kind; self.state = state; self.says = says; self.failedTitle = failedTitle
-            self.deleted = deleted
+            self.id = id; self.kind = kind
+            switch state {
+            case .waiting: progress = .waiting()
+            case .now: progress = .now
+            case .done: progress = .done(deleted: deleted)
+            case .failed: progress = .failed(title: failedTitle, says: says, taken: false)
+            }
         }
 
         public var title: String { Words.title(of: kind) }
@@ -545,6 +571,7 @@ public enum StartAgain {
         private let lock = NSLock()
         private var set = false
         func mark() { lock.withLock { set = true } }
+        func clear() { lock.withLock { set = false } }
         var isSet: Bool { lock.withLock { set } }
     }
 
@@ -579,34 +606,50 @@ public enum StartAgain {
     public static func run(_ steps: [Step], builds: [BuildRecord], rivals: [BuildRecord] = [], work: Work,
                            tell: @escaping @Sendable ([Step]) async -> Void = { _ in }) async -> [Step] {
         var steps = steps
+        // A server's step whose deletion the provider took in a try of this run that was cut off: its 404 now is this
+        // run's own deletion, so its firewalls, the app's key and this Mac's key for its hub still go.
+        var takenBefore = Set<Int>()
         for index in steps.indices where steps[index].state != .done {
-            steps[index].state = .waiting; steps[index].says = nil; steps[index].failedTitle = nil
+            switch steps[index].progress {
+            case .failed(_, _, true), .waiting(true): takenBefore.insert(index)
+            case .waiting, .now, .done, .failed: break
+            }
+            steps[index].progress = .waiting(taken: takenBefore.contains(index))
         }
         for index in steps.indices where steps[index].state != .done {
             guard !Task.isCancelled, steps[..<index].allSatisfy({ $0.state == .done }) else { break }
-            steps[index].state = .now
+            steps[index].progress = .now
             await tell(steps)
             // The page closed while the step was said: nothing of it is asked for.
             guard !Task.isCancelled else {
-                steps[index].state = .waiting
+                steps[index].progress = .waiting(taken: takenBefore.contains(index))
                 break
             }
+            // The deletion is noted at the moment the provider takes it: a wait for its end that the page's close cuts
+            // off leaves a server that is being deleted. Keep `wasTaken` (from an earlier try) apart from `takenNow`
+            // (this try's acceptance) so a provider error before acceptance on Try again never forgets the earlier note.
+            let wasTaken = takenBefore.contains(index)
+            let takenNow = Taken()
+            var deleted = false
             do {
                 switch steps[index].kind {
                 case .server(let server):
-                    // The deletion is noted at the moment the provider takes it: a wait for its end that the page's
-                    // close cuts off leaves a server that is being deleted.
-                    let taken = Taken()
                     do {
                         let outcome = try await work.deleteServer(server) {
-                            taken.mark()
+                            takenNow.mark()
                             work.noteDeleted(server.provider, server.serverID)
                         }
                         switch outcome {
                         case .deleted:
-                            steps[index].deleted = true
+                            deleted = true
                             work.noteDeleted(server.provider, server.serverID)
                         case .notThere(let said):
+                            // A deletion that the provider took in a try of this run before, and that it still holds
+                            // as this app's (`deletedBefore`): the server is gone by this run's own deletion.
+                            if wasTaken, work.deletedBefore(server.provider, server.serverID) {
+                                deleted = true
+                                break
+                            }
                             // The provider has no such server for this token. A machine that still runs says that the
                             // server is there all the same: in another project or account than the token's. (A
                             // server that this app deleted a moment ago shows its machine connected a while longer.)
@@ -618,11 +661,15 @@ public enum StartAgain {
                                        thisMacName: own.name, rivals: rivals) { throw said }
                         }
                     } catch {
-                        // **The provider took the deletion and then said that it did not go** (Hetzner's action ended
-                        // with an error): the server is there, and it is no server that this app deleted. Without
+                        // **The provider took this try's deletion and then said that it did not go** (Hetzner's action
+                        // ended with an error): the server is there, and it is no server that this app deleted. Without
                         // this a later 404 for it, from a token of another project, would read as its deletion. A
-                        // call that got no answer, or that the page's close ended, says nothing: its note stays.
-                        if taken.isSet, isProvidersOwn(error) { work.forgetDeleted(server.provider, server.serverID) }
+                        // refusal before this try was accepted (such as 423 locked while an earlier deletion finishes)
+                        // keeps the earlier try's note.
+                        if takenNow.isSet, isProvidersOwn(error) {
+                            work.forgetDeleted(server.provider, server.serverID)
+                            takenNow.clear()
+                        }
                         throw Stop(title: String(l10n: "\(server.name) is not deleted"),
                                    says: Words.sentence(Words.says(error, at: server.provider)) + " " + Words.stillCosts)
                     }
@@ -694,12 +741,11 @@ public enum StartAgain {
                     }
                     await work.clearApp(hubServerDeleted)
                 }
-                steps[index].state = .done
+                steps[index].progress = .done(deleted: deleted)
             } catch {
                 let stop = error as? Stop
-                steps[index].state = .failed
-                steps[index].says = stop?.says ?? Words.says(error)
-                steps[index].failedTitle = stop?.title
+                steps[index].progress = .failed(title: stop?.title, says: stop?.says ?? Words.says(error),
+                                                taken: wasTaken || takenNow.isSet)
                 await tell(steps)
                 return steps
             }
@@ -789,9 +835,7 @@ public enum StartAgain {
         /// Each device's whole name in the private network by its address ("worker-1.example.ts.net"), out of this
         /// Mac's `tailscale status --json`.
         public static func dnsNames(in json: String?) -> [String: String] {
-            guard let data = json?.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let peers = object["Peer"] as? [String: Any] else { return [:] }
+            guard let peers = FleetOnTailscale.statusObject(in: json)?["Peer"] as? [String: Any] else { return [:] }
             var names: [String: String] = [:]
             for case let peer as [String: Any] in peers.values {
                 let name = ((peer["DNSName"] as? String) ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -819,15 +863,17 @@ public enum StartAgain {
     /// it and its ended installs, the agents that wait for a server and the servers that they joined, the pinned
     /// agents, the kept checks and install targets of its machines, the chat's kept marks, the marks of the owner's
     /// access, of the hardening, of the memory limit, of the system packages and of the restart on its servers
-    /// (`ServerHardening`, `ServerMemory`, `ServerLibraries`, `ServerRestart`), the mark of its TCP step, the page that
-    /// the app left on it, the times, sizes, failures and generations of its copies (`CopyKept`), a turn
-    /// of connected apps that a quit cut off, and what the door's sync keeps of it (the keys that a server refused, the
-    /// refusals, the hosts and the holdings that the hub recorded).
+    /// (`ServerHardening`, `ServerMemory`, `ServerLibraries`, `ServerRestart`), the mark of its TCP step and of its
+    /// ports' run (`HubPorts`), the provider that each of its agents chose and the server of its first run, the record
+    /// of a server's browser, the page that the app left on it, the times, sizes, failures and generations of its
+    /// copies (`CopyKept`), a turn of connected apps that a quit cut off, and what the door's sync keeps of it (the keys
+    /// that a server refused, the refusals, the hosts and the holdings that the hub recorded).
     ///
-    /// **Only when the run deleted the hub's own server** (`hubServerDeleted`): the vault's pins of its servers, the
-    /// kept target of this Mac's key on its server, the fleet id that this Mac made for it, and the references of App
-    /// keys on their way to its door. A hub that stays alive keeps them: this Mac's key still opens it, and a later
-    /// connect goes on with the same id and the same references.
+    /// **Only when the run deleted the hub's own server** (`hubServerDeleted`): the vault's pins of its servers (the
+    /// central vault's, and each Mac server's, `MacVaultPins`), the kept target of this Mac's key on its server, the
+    /// fleet id that this Mac made for it, and the references of App keys on their way to its door. A hub that stays
+    /// alive keeps them: this Mac's key still opens it, and a later connect goes on with the same id and the same
+    /// references.
     ///
     /// **Never**: a provider's token, the key of the private network, a key in the keychain, the backup's settings,
     /// the installation id, the app's own settings and what the first run keeps (the manager's name, the servers'
@@ -851,8 +897,12 @@ public enum StartAgain {
         }
         var tables: [(key: String, prefix: String)] = [
             ("serversJoinedFor", bar), ("hubTCPDone", bar), ("ownerAccessInPlace", space), ("serverHardening", space),
-            ("serverMemoryLimit", space), (ServerLibraries.keptKey, space), (ServerRestart.keptKey, space)]
-        if hubServerDeleted { tables.append(("centralVaultPins", bar)) }
+            ("serverMemoryLimit", space), (ServerLibraries.keptKey, space), (ServerRestart.keptKey, space),
+            // an agent's chosen provider and its first run's server, by "<hub>|<db>|<agent>" (`FleetStore.placingKey`)
+            ("providersChosenFor", bar), ("firstRunServerFor", bar),
+            // a server's browser, by "<hub> <server> <address>" (`OwnerAccessSweep`), and the hub's ports run
+            ("serverBrowser", space), (HubPorts.doneKey, bar)]
+        if hubServerDeleted { tables += [("centralVaultPins", bar), (MacVaultPins.key, bar)] }
         for table in tables {
             guard let all = defaults.dictionary(forKey: table.key),
                   all.keys.contains(where: { $0.hasPrefix(table.prefix) }) else { continue }

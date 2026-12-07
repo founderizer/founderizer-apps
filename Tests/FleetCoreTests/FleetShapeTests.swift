@@ -91,7 +91,7 @@ struct FleetShapeTests {
 
     @Test func theSentencesOfTheThreeSteps() {
         #expect(ServersStep.one.means.hasPrefix("Everything runs on one server."))
-        #expect(ServersStep.two.means.hasSuffix("but not those keys."))
+        #expect(ServersStep.two.means.hasSuffix("the other agents on its server."))
         #expect(ServersStep.each.means.hasSuffix("finds nothing else there."))
     }
 
@@ -258,7 +258,8 @@ struct FleetShapeTests {
     @Test func aStepsTwoSentences() {
         for step in ServersStep.allCases {
             #expect(step.means == "\(step.fact) \(step.risk)")
-            #expect(step.fact.hasSuffix(".") && step.risk.hasPrefix("An agent that breaks out of its account"))
+            // the fact first, then what an agent that leaves its account reaches (step two in the Signal still's words)
+            #expect(step.fact.hasSuffix(".") && step.risk.hasPrefix("An agent that ") && step.risk.contains(" its account "))
         }
     }
 

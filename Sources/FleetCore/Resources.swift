@@ -208,27 +208,45 @@ public struct FleetResource: Decodable, Identifiable, Equatable, Sendable {
     /// (`POST /ui/team/repos`), so an agent that is missing from the map loses the repository: the others are
     /// carried over here, and a change for one agent can never take it from another.
     public func repositoryAccess(giving agent: String, level: String?) -> [String: String] {
+        repositoryAccess(giving: [agent], level: level)
+    }
+
+    /// Every agent's access of this repository after changing `agents` together (`giveAll`), in one whole write.
+    public func repositoryAccess(giving agents: [String], level: String?) -> [String: String] {
         var access = Dictionary(holders.map { ($0.agent, $0.level) }, uniquingKeysWith: { _, new in new })
-        access[agent] = level
+        for agent in agents { access[agent] = level }
         return access.filter { levels.contains($0.value) }
     }
 
     /// The agents of this MCP server after one change, for the same reason: `POST /ui/team/tools` takes the whole
     /// list, and an agent that is not in it loses the server.
     public func toolAgents(giving agent: String, level: String?) -> [String] {
-        var agents = holders.map(\.agent).filter { $0 != agent }
-        if level != nil { agents.append(agent) }
-        return agents.sorted()
+        toolAgents(giving: [agent], level: level)
+    }
+
+    /// The agents of this MCP server after changing `agents` together (`giveAll`), in one whole write.
+    public func toolAgents(giving agents: [String], level: String?) -> [String] {
+        let changed = Set(agents)
+        var kept = holders.map(\.agent).filter { !changed.contains($0) }
+        if level != nil { kept.append(contentsOf: agents) }
+        return Array(Set(kept)).sorted()
     }
 
     /// The access map of a Drive or Gmail account after one agent's change, for `saveAccess`, which takes the whole
     /// map: every other agent keeps what it holds. The account is the unit here, as it is on the hub — one account
     /// of the fleet's, held by as many agents as the owner gives it to.
     public func googleAccess(giving agent: String, level: String?) -> [String: GoogleLevel] {
+        googleAccess(giving: [agent], level: level)
+    }
+
+    /// The access map of a Drive or Gmail account after changing `agents` together (`giveAll`), in one whole write.
+    public func googleAccess(giving agents: [String], level: String?) -> [String: GoogleLevel] {
+        let changed = Set(agents)
         var access = Dictionary(uniqueKeysWithValues: holders.compactMap { holder in
-            holder.agent == agent ? nil : GoogleLevel(rawValue: holder.level ?? "").map { (holder.agent, $0) }
+            changed.contains(holder.agent) ? nil : GoogleLevel(rawValue: holder.level ?? "").map { (holder.agent, $0) }
         })
-        access[agent] = level.flatMap(GoogleLevel.init(rawValue:))
+        let parsed = level.flatMap(GoogleLevel.init(rawValue:))
+        for agent in agents { access[agent] = parsed }
         return access
     }
 

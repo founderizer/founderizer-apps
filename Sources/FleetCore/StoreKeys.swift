@@ -22,7 +22,7 @@ enum StoreForm {
     }
 
     /// `door_targets.REPO`: owner/name.
-    static func repo(_ text: String) -> Bool { whole(text, "[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}") }
+    static func repo(_ text: String) -> Bool { whole(text, "[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?![.]{1,2}$)[A-Za-z0-9._-]{1,100}") }
 
     /// The file of a store's manifest: parts of `[A-Za-z0-9._-]` with `/` between them, no `..`, the ending `.yaml`,
     /// `.yml` or `.json`, at most 200 characters.

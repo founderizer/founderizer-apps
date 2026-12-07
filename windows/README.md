@@ -948,7 +948,12 @@ FleetCore's own code writes (`Tests/FleetCoreTests/SetupWordsVectorsTests.swift`
   (`AgentSetupFlow.Stopped` with the provider), and Try again runs it again with the Mac's second body
   (`OwnerReads.AddAgentOnAccountAsync`: the account, the base, the role, `reports_to` null, held to HubClient.swift by a
   test). A check that found no key gives the key's signed read grant again first (`ManagerSetupSettings.GrantKey`, the
-  window's `IKeyForms.GrantReadAsync`: the library's `ModelKeyGrant.GiveAsync`, a signed Read grant before the hub's, with the TPM owner key and the grant clock), then the
+  window's `IKeyForms.GrantReadAsync`: the library's `ModelKeyGrant.GiveAsync`: a signed `model_grant` of owner API 1.430 before the hub's Read grant, with the TPM owner key
+  and the grant clock; its `site` is the provider's key site from the app's own table, `ModelProvider.KeySite`, held to
+  the Mac's `keySite` by a test, never text from the hub; the login in lower case; a provider with no key site (the
+  owner's own model server) signs nothing; a refusal of the kind (400 from a hub before 1.430, 409 from a vault before
+  it) sends no plain `grant` in its place, and the check says its words of before; the shared vectors
+  `app/vectors/owner-model-grant.json` hold the bytes), then the
   check. Try again is one press at a time (the Mac's `guard !busy`): its write, then a read under the same press, only
   on this visit's read, from a current reading taken in front, while the store can send a write, of this setup's hub and
   generation; a key's reference counts only in the vault's one spelling (`VaultIds.IsReference`); the key's reference comes

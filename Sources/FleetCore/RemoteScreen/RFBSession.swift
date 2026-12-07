@@ -38,31 +38,97 @@ public struct RFBScreen: Sendable, Equatable {
 ///
 /// It asks every server for one pixel format (4 bytes, blue first) and for ZRLE, Hextile, CopyRect and Raw; it reads a
 /// new screen size; it reads the server's clipboard and drops it, and it never sends his.
+///
+/// **Its whole state is one closed `Phase`**: one `start` and then one `run`, each once and never side by side (an actor
+/// lets a second call in at each wait, and two readers of one byte stream would tear it), and the end of either one,
+/// by an error too, leaves no reader and lets the card's calls go.
 public actor RFBSession {
+    /// Where the screen of an update stands for the card.
+    enum Update: Equatable {
+        /// The card has the newest screen.
+        case clean
+        /// An update came while the card had not taken the screen before it: `catchUp` gives it.
+        case dirty
+        /// An update is being read: its screen is half drawn, and goes to the card only at its end.
+        case reading
+    }
+
+    /// What `run` holds while it reads: the screen, and the card's two calls (the whole screen, and whether it wants
+    /// one now).
+    struct Running {
+        let framebuffer: RFBFramebuffer
+        let deliver: @Sendable (RFBFrame) -> Void
+        let wanted: @Sendable () -> Bool
+        var update: Update = .clean
+    }
+
+    enum Phase {
+        /// Before `start`.
+        case fresh
+        /// `start` reads the version and the sign-in.
+        case starting
+        /// Signed in, with the screen's first facts; before `run`.
+        case ready(RFBFramebuffer)
+        /// `run` reads the server's messages.
+        case running(Running)
+        /// `run` ended (an error, or the far side's close): nothing more is read, and the card's calls are let go. His
+        /// input still goes to the screen until `stop`.
+        case ended(RFBFramebuffer)
+        /// `stop` came, or `start` failed: the next read ends at once.
+        case stopped
+    }
+
     private let transport: RFBTransport
     /// The bytes received and not read yet: `buffer[at...]`.
     private var buffer: [UInt8] = []
     private var at = 0
-    private var framebuffer: RFBFramebuffer?
     private var minor = 8
-    /// The card's two calls (`run`): the whole screen, and whether it wants one now.
-    private var deliver: (@Sendable (RFBFrame) -> Void)?
-    private var wanted: (@Sendable () -> Bool)?
-    /// An update came while the card had not taken the screen before it: `catchUp` gives it.
-    private var dirty = false
-    /// An update is being read: its screen is half drawn, and goes to the card only at its end.
-    private var updating = false
-    /// `stop` came: the next read ends the session.
-    private var stopped = false
+    private var phase: Phase = .fresh
 
     public init(transport: RFBTransport) {
         self.transport = transport
     }
 
+    /// The screen while the session is signed in.
+    private var framebuffer: RFBFramebuffer? {
+        switch phase {
+        case .ready(let framebuffer), .ended(let framebuffer): framebuffer
+        case .running(let running): running.framebuffer
+        case .fresh, .starting, .stopped: nil
+        }
+    }
+
+    /// No read goes any more: `stop` came, or the reader ended.
+    private var stopped: Bool {
+        switch phase {
+        case .stopped, .ended: true
+        case .fresh, .starting, .ready, .running: false
+        }
+    }
+
+    /// The state of the update that `run` reads; nothing outside `run`.
+    private func set(_ update: Update) {
+        guard case .running(var running) = phase else { return }
+        running.update = update
+        phase = .running(running)
+    }
+
     // MARK: handshake
 
-    /// Version, sign-in and the screen's first facts. Throws `RFBError`.
+    /// Version, sign-in and the screen's first facts. Throws `RFBError`; a second `start` throws `closed` and reads
+    /// nothing. A start that fails leaves the session stopped: the stream stands in the middle of a message.
     public func start(credentials: RFBCredentials) async throws -> RFBScreen {
+        guard case .fresh = phase else { throw RFBError.closed }
+        phase = .starting
+        do {
+            return try await handshake(credentials: credentials)
+        } catch {
+            phase = .stopped
+            throw error
+        }
+    }
+
+    private func handshake(credentials: RFBCredentials) async throws -> RFBScreen {
         let greeting = try await read(12)
         guard let text = String(bytes: greeting, encoding: .ascii), text.hasPrefix("RFB 003."), text.hasSuffix("\n"),
               let serverMinor = Int(text.dropFirst(8).prefix(3)) else { throw RFBError.notAScreen }
@@ -92,14 +158,18 @@ public actor RFBSession {
         let nameLength = Int(try await u32())
         guard nameLength <= 1 << 16 else { throw RFBError.unreadable("name") }
         let name = String(decoding: try await read(nameLength), as: UTF8.self)
-        framebuffer = RFBFramebuffer(width: width, height: height)
+        let framebuffer = RFBFramebuffer(width: width, height: height)
         try await send(Self.pixelFormat)
         let encodings: [Int32] = [RFBEncoding.zrle, RFBEncoding.hextile, RFBEncoding.copyRect, RFBEncoding.raw,
                                   RFBEncoding.desktopSize]
         var message: [UInt8] = [2, 0] + be16(encodings.count)
         for encoding in encodings { message += be32(UInt32(bitPattern: encoding)) }
         try await send(message)
-        try await requestUpdate(incremental: false)
+        try await requestUpdate(incremental: false, of: framebuffer)
+        // The session is ready only after the handshake's last send: a `run` before it finds no screen, and a send
+        // that fails leaves no reader. A stop during the handshake ends it here.
+        guard case .starting = phase else { throw RFBError.closed }
+        phase = .ready(framebuffer)
         return RFBScreen(width: width, height: height, name: name)
     }
 
@@ -151,12 +221,14 @@ public actor RFBSession {
 
     /// Reads the server's messages until the connection ends, and gives the whole screen after each update while
     /// `wanted` says yes; an update that comes while it says no is given by `catchUp`. A copy of a 5K screen is 59 MB,
-    /// so no screen is copied that the card would not show. Throws `RFBError` (`closed` when the far side ends it).
+    /// so no screen is copied that the card would not show. Throws `RFBError` (`closed` when the far side ends it). It
+    /// runs once, after `start`: a second `run` throws `closed` and reads nothing. Its end, whatever ends it, ends the
+    /// reads and lets the card's calls go, so that no half-drawn update holds them.
     public func run(frames: @escaping @Sendable (RFBFrame) -> Void,
                     wanted: @escaping @Sendable () -> Bool = { true }) async throws {
-        guard let framebuffer else { throw RFBError.closed }
-        deliver = frames
-        self.wanted = wanted
+        guard case .ready(let framebuffer) = phase else { throw RFBError.closed }
+        phase = .running(Running(framebuffer: framebuffer, deliver: frames, wanted: wanted))
+        defer { if case .running = phase { phase = .ended(framebuffer) } }
         while true {
             let type = try await read(1)[0]
             switch type {
@@ -167,14 +239,13 @@ public actor RFBSession {
                 // the rectangles of one update may cover the screen a few times, not thousands of times: each costs
                 // work in proportion to its area
                 var area = 0
-                updating = true
+                set(.reading)
                 for _ in 0..<count {
                     resized = try await rectangle(into: framebuffer, area: &area) || resized
                     await Task.yield()                              // a stop can come between two rectangles
                     if stopped { throw RFBError.closed }
                 }
-                updating = false
-                dirty = true
+                set(.dirty)
                 offer()
                 // a new size of the screen asks for all of it again: a server may send only what changed
                 try await requestUpdate(incremental: !resized)
@@ -197,9 +268,9 @@ public actor RFBSession {
 
     /// The whole screen to the card, if it wants one and an update came since the last.
     private func offer() {
-        guard dirty, !updating, let deliver, let framebuffer, wanted?() ?? true else { return }
-        dirty = false
-        deliver(framebuffer.frame)
+        guard case .running(let running) = phase, running.update == .dirty, running.wanted() else { return }
+        set(.clean)
+        running.deliver(running.framebuffer.frame)
     }
 
     /// The card took the screen it had: the newest one, if an update came meanwhile.
@@ -274,8 +345,8 @@ public actor RFBSession {
         }
     }
 
-    private func requestUpdate(incremental: Bool) async throws {
-        guard let framebuffer else { return }
+    private func requestUpdate(incremental: Bool, of screen: RFBFramebuffer? = nil) async throws {
+        guard let framebuffer = screen ?? framebuffer else { return }
         try await send([3, incremental ? 1 : 0, 0, 0, 0, 0] + be16(framebuffer.width) + be16(framebuffer.height))
     }
 
@@ -296,7 +367,7 @@ public actor RFBSession {
     }
 
     public func stop() {
-        stopped = true
+        phase = .stopped
         transport.close()
     }
 
@@ -351,6 +422,9 @@ public final class RFBLocalConnection: RFBTransport, @unchecked Sendable {
 
     private init(connection: NWConnection) { self.connection = connection }
 
+    /// A connection that nobody holds any more ends with it.
+    deinit { connection.cancel() }
+
     /// Connects, or throws `RFBError.closed` after `seconds` or at a refusal.
     public static func open(port: Int, seconds: Double = 10) async throws -> RFBLocalConnection {
         guard (1...65535).contains(port), let endpointPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
@@ -359,53 +433,118 @@ public final class RFBLocalConnection: RFBTransport, @unchecked Sendable {
         let connection = NWConnection(host: "127.0.0.1", port: endpointPort, using: .tcp)
         let local = RFBLocalConnection(connection: connection)
         let once = Once()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready: if once.take() { continuation.resume() }
-                case .failed, .cancelled, .waiting:
-                    if once.take() { connection.cancel(); continuation.resume(throwing: RFBError.closed) }
-                default: break
+        // The handler goes on each way out (ready, failed, timed out, cancelled), so no closure keeps the connection.
+        defer { local.queue.async { connection.stateUpdateHandler = nil } }
+        // Each handler of the connection is set and cleared on its own queue. Whichever comes first ends the wait: the
+        // connection's readiness, its failure, the time limit, or the caller's cancellation, which ends the connection.
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                local.queue.async {
+                    guard once.arm(continuation) else { return }
+                    connection.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready:
+                            if once.resume(with: .success(())) { connection.stateUpdateHandler = nil }
+                        case .failed, .cancelled, .waiting:
+                            if once.resume(with: .failure(RFBError.closed)) {
+                                connection.stateUpdateHandler = nil
+                                connection.cancel()
+                            }
+                        default: break
+                        }
+                    }
+                    connection.start(queue: local.queue)
+                    local.queue.asyncAfter(deadline: .now() + seconds) {
+                        if once.resume(with: .failure(RFBError.closed)) { connection.cancel() }
+                    }
                 }
             }
-            connection.start(queue: local.queue)
-            local.queue.asyncAfter(deadline: .now() + seconds) {
-                if once.take() { connection.cancel(); continuation.resume(throwing: RFBError.closed) }
+        } onCancel: {
+            local.queue.async {
+                if once.cancel() { connection.cancel() }
             }
         }
-        connection.stateUpdateHandler = nil
         return local
     }
 
+    /// The next bytes; a cancelled caller ends the connection, whose pending receive then ends with an error.
     public func receive() async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) { data, _, complete, error in
-                if let error { continuation.resume(throwing: error); return }
-                if let data, !data.isEmpty { continuation.resume(returning: data); return }
-                continuation.resume(returning: complete ? Data() : Data())
+        try Task.checkCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 18) { data, _, _, error in
+                    if let error { continuation.resume(throwing: error); return }
+                    // No bytes and no error: the far side closed.
+                    continuation.resume(returning: data ?? Data())
+                }
             }
+        } onCancel: { [connection] in
+            connection.cancel()
         }
     }
 
+    /// All of `data`; a cancelled caller ends the connection, whose pending send then ends with an error.
     public func send(_ data: Data) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-            })
+        try Task.checkCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                connection.send(content: data, completion: .contentProcessed { error in
+                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                })
+            }
+        } onCancel: { [connection] in
+            connection.cancel()
         }
     }
 
     public func close() { connection.cancel() }
 
-    /// One resume of a continuation, from whichever handler comes first.
+    /// **The wait of `open`**: not armed yet, armed with its continuation, or over. One resume, from whichever comes
+    /// first; a cancellation before the arm ends the wait at the arm.
     private final class Once: @unchecked Sendable {
+        private enum State {
+            case idle
+            case cancelledEarly
+            case armed(CheckedContinuation<Void, Error>)
+            case over
+        }
         private let lock = NSLock()
-        private var taken = false
-        func take() -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            if taken { return false }
-            taken = true
-            return true
+        private var state = State.idle
+
+        /// Arms the wait; false when a cancellation came first, which resumed it with `CancellationError`.
+        func arm(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+            let early: Bool = lock.withLock {
+                guard case .idle = state else { state = .over; return true }
+                state = .armed(continuation)
+                return false
+            }
+            if early { continuation.resume(throwing: CancellationError()) }
+            return !early
+        }
+
+        /// The wait's end; true when this call ended it.
+        @discardableResult
+        func resume(with result: Result<Void, Error>) -> Bool {
+            let armed: CheckedContinuation<Void, Error>? = lock.withLock {
+                guard case .armed(let continuation) = state else { return nil }
+                state = .over
+                return continuation
+            }
+            armed?.resume(with: result)
+            return armed != nil
+        }
+
+        /// The caller is cancelled; true when the wait was not over, so its connection must end.
+        func cancel() -> Bool {
+            let (ended, armed): (Bool, CheckedContinuation<Void, Error>?) = lock.withLock {
+                switch state {
+                case .idle: state = .cancelledEarly; return (true, nil)
+                case .armed(let continuation): state = .over; return (true, continuation)
+                case .cancelledEarly, .over: return (false, nil)
+                }
+            }
+            armed?.resume(throwing: CancellationError())
+            return ended
         }
     }
 }

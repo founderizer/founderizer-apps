@@ -88,6 +88,7 @@ public static class HubWireCatalog
         "prepare_problem_report",
         "prepare_runtime",
         "read_attachment",
+        "release_control_hold",
         "reload_team",
         "remove_agent",
         "remove_machine",
@@ -95,6 +96,7 @@ public static class HubWireCatalog
         "remove_skill",
         "rename_agent",
         "restore_notes",
+        "reviewer_mark",
         "save_account",
         "save_bot_token",
         "save_chat_account",
@@ -228,6 +230,7 @@ public static class HubWireRoutes
     public const string PrepareRuntime = "ui/servers/{server}/prepare";
     public const string Profile = "ui/profiles/{agent}";
     public const string RegisterSecret = "ui/secrets/add";
+    public const string ReleaseControlHold = "ui/releases/control-hold";
     public const string ReloadTeam = "ui/team/reload";
     public const string RemoveAgent = "ui/team/agents/{agent}/remove";
     public const string RemoveMachine = "ui/servers/{server}/remove";
@@ -236,6 +239,7 @@ public static class HubWireRoutes
     public const string RenameAgent = "ui/team/agents/{agent}/rename";
     public const string Repo = "ui/team/repos";
     public const string RestoreNotes = "ui/notes/{agent}/restore";
+    public const string ReviewerMark = "ui/team/agents/{agent}";
     public const string SaveAccount = "ui/team/accounts";
     public const string SaveChatAccount = "ui/team/chat-apps";
     public const string SaveKnowledge = "ui/knowledge";
@@ -2093,6 +2097,16 @@ public sealed record HubWireRegisterSecretBody
     public required string Title { get; init; }
 }
 
+public sealed record HubWireReleaseControlHoldBody
+{
+    [JsonPropertyName("db")]
+    public required string Db { get; init; }
+    [JsonPropertyName("held")]
+    public required bool Held { get; init; }
+    [JsonPropertyName("request_id")]
+    public required string RequestId { get; init; }
+}
+
 public sealed record HubWireReleases
 {
     [JsonPropertyName("automatic")]
@@ -2255,6 +2269,18 @@ public sealed record HubWireRestoreNotesBody
     public required string RequestId { get; init; }
     [JsonPropertyName("revision")]
     public required long Revision { get; init; }
+}
+
+public sealed record HubWireReviewerMarkBody
+{
+    [JsonPropertyName("base_sha256")]
+    public required string BaseSha256 { get; init; }
+    [JsonPropertyName("db")]
+    public required string Db { get; init; }
+    [JsonPropertyName("request_id")]
+    public required string RequestId { get; init; }
+    [JsonPropertyName("reviewer")]
+    public required bool Reviewer { get; init; }
 }
 
 public sealed record HubWireRoles
@@ -3070,6 +3096,7 @@ internal sealed class HubWireModelAccountOptionalConverter : JsonConverter<HubWi
 [JsonSerializable(typeof(HubWireReceipt))]
 [JsonSerializable(typeof(HubWireRefusal))]
 [JsonSerializable(typeof(HubWireRegisterSecretBody))]
+[JsonSerializable(typeof(HubWireReleaseControlHoldBody))]
 [JsonSerializable(typeof(HubWireReleases))]
 [JsonSerializable(typeof(HubWireReloadTeamBody))]
 [JsonSerializable(typeof(HubWireRemoveAgentBody))]
@@ -3082,6 +3109,7 @@ internal sealed class HubWireModelAccountOptionalConverter : JsonConverter<HubWi
 [JsonSerializable(typeof(HubWireResponsibilities))]
 [JsonSerializable(typeof(HubWireResponsibility))]
 [JsonSerializable(typeof(HubWireRestoreNotesBody))]
+[JsonSerializable(typeof(HubWireReviewerMarkBody))]
 [JsonSerializable(typeof(HubWireRoles))]
 [JsonSerializable(typeof(HubWireSaveAccountBody))]
 [JsonSerializable(typeof(HubWireSaveChatAccountBody))]

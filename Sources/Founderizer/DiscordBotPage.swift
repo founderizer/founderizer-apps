@@ -38,22 +38,18 @@ struct DiscordBotPage: View {
     let refresh: () async -> Void
     let close: () -> Void
     @State private var token = ""
-    @State private var sending = false
-    @State private var problem: String?
-    /// The hub time of the token's send: only a bridge report after it is about the new token.
-    @State private var sentAt: Double?
-    @State private var invited = false
-    /// On a bot that is connected, he asked to change its token.
-    @State private var changing = false
-    /// The steps that both apps share showed: they stay, whatever the bridge says of the bot while it connects again.
-    @State private var following = false
+    /// What this visit did with a token (`BotTokenStep`): its send, the bridge's answer, Change token and Invite.
+    @State private var step = BotTokenStep.idle(changing: false)
     @FocusState private var focused: Bool
     private let client = ChatAppsClient()
     private static let portal = URL(string: "https://discord.com/developers/applications")!
 
-    private enum Page { case token, connecting, invite, done }
+    private typealias Page = BotTokenStep.Page
 
     private var name: String { ChatAppWords.agent(agent) }
+    private var sentAt: Double? { step.sentAt }
+    private var invited: Bool { step.invited }
+    private var problem: String? { step.problem }
     private var progress: DiscordProgress { DiscordProgress(bot: bot, sentAt: sentAt) }
     /// The bot's own name on Discord, once the bridge has said it.
     private var botName: String {
@@ -63,21 +59,12 @@ struct DiscordBotPage: View {
     private var canInvite: Bool { bot?.isConnected == true && bot?.inviteURL != nil }
 
     private var page: Page {
-        if sending { return .connecting }
-        switch progress {
-        case .connecting: return .connecting
-        // A token changed on a bot that is on a server already needs no invite.
-        case .connected: return invited || !canInvite || !adding ? .done : .invite
-        case .refused: return .token
-        case .paste:
-            if !adding, bot?.isConnected == true, !changing { return .done }
-            return .token
-        }
+        step.page(progress, adding: adding, connected: bot?.isConnected == true, invites: canInvite)
     }
 
     var body: some View {
         Group {
-            if following || (adding && follows && page == .done) {
+            if step == .following || (adding && follows && page == .done) {
                 // A new bot that is connected and on his server: who can write to the agent, You first, and the end.
                 ChannelFollowSteps(store: store, app: "discord", agent: agent, flow: true, refresh: refresh, close: close)
             } else {
@@ -99,7 +86,7 @@ struct DiscordBotPage: View {
                 .foregroundStyle(FleetStyle.text)
             }
         }
-        .onChange(of: adding && follows && page == .done, initial: true) { _, now in if now { following = true } }
+        .onChange(of: adding && follows && page == .done, initial: true) { _, now in if now { step = .following } }
         // The token never outlives the page.
         .onDisappear { token = "" }
     }
@@ -189,7 +176,7 @@ struct DiscordBotPage: View {
                 .buttonStyle(FleetPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("discord-done")
             if sentAt == nil {
-                SetupLink(String(l10n: "Change token")) { changing = true }.accessibilityIdentifier("discord-change-token")
+                SetupLink(String(l10n: "Change token")) { step = step.changeToken() }.accessibilityIdentifier("discord-change-token")
                 if canInvite { SetupLink(String(l10n: "Invite to server")) { invite() }.accessibilityIdentifier("discord-invite-again") }
             }
         }
@@ -205,30 +192,89 @@ struct DiscordBotPage: View {
     private func invite() {
         guard let url = bot?.inviteURL else { return }
         NSWorkspace.shared.open(url)
-        invited = true
+        step = step.afterInvite()
     }
 
     /// The token, once: the field is empty before a request goes. Without a bot, Save adds it first. A send that
     /// failed, or whose answer did not come, asks for the token again.
     private func save() async {
-        guard store.writesNow, !sending, let db = store.state?.db else { return }
+        guard store.writesNow, step != .sending, let here = PageHub(store) else { return }
         let pasted = BotToken(pasted: token)
         token = ""
-        guard let pasted else { problem = String(l10n: "Not a bot token · Copy it again"); return }
-        sending = true; problem = nil
-        defer { sending = false }
+        guard let pasted else { step = .failed(String(l10n: "Not a bot token · Copy it again")); return }
+        step = .sending
         do {
             let id = try await addBot()
             // The hub's time now: its last state's time and the time since that reading.
             let at = (store.state?.time ?? 0) + Date().timeIntervalSince(store.lastSuccess ?? Date())
             // owner API 1.395: the owner's own Save on this page, which alone confirms the bot's token
-            _ = try await client.saveToken(hub: store.hub, database: db, client: store.installation, account: id, token: pasted,
-                                           fromCard: true)
-            sentAt = at
+            _ = try await client.saveToken(hub: here.hub, database: here.db, client: store.installation, account: id,
+                                           token: pasted, fromCard: true)
+            guard step == .sending else { return }
+            guard here.isCurrent(in: store) else { step = .idle(changing: false); return }
+            step = .sent(at: at, invited: false)
             await refresh()
         } catch {
-            problem = error is URLError ? String(l10n: "No answer from the hub · Paste it again if the bot does not connect")
-                : String(l10n: "\(ChatAppWords.reason(error)) Paste it again.")
+            guard step == .sending else { return }
+            step = here.isCurrent(in: store) ? .failed(BotTokenStep.reason(error)) : .idle(changing: false)
         }
+    }
+}
+
+/// **The one state of a bot page's token** (Discord and Telegram, `DiscordBotPage`, `TelegramBotPage`): what this visit
+/// did with a token. It replaced `sending`, `sentAt`, `problem`, `changing`, `invited` and `following`, whose mixes
+/// went wrong: a second Save that failed kept the first one's time, so the page followed the bridge's report of the
+/// old token and hid the refusal; and Change token stayed on for the rest of the visit.
+enum BotTokenStep: Equatable {
+    /// No token sent from this visit. `changing`: on a connected bot, he asked to change its token.
+    case idle(changing: Bool)
+    /// The token is on its way to the hub.
+    case sending
+    /// The hub took this visit's token at this hub time: only a bridge report after it is about the new token.
+    /// `invited`: Invite to server opened Discord's page (Discord only).
+    case sent(at: Double, invited: Bool)
+    /// The token did not go, or was not a bot token: why, and the field asks for it again.
+    case failed(String)
+    /// The steps that the apps share show, and stay, whatever the bridge says of the bot while it connects again.
+    case following
+
+    /// The page of a bot page.
+    enum Page: Equatable { case token, connecting, invite, done }
+
+    var sentAt: Double? { if case .sent(let at, _) = self { at } else { nil } }
+    var invited: Bool { if case .sent(_, let invited) = self { invited } else { false } }
+    var problem: String? { if case .failed(let why) = self { why } else { nil } }
+
+    /// Change token, on a connected bot: the field shows.
+    func changeToken() -> BotTokenStep { self == .sending || self == .following ? self : .idle(changing: true) }
+    /// Invite to server: the end of this visit's steps says it.
+    func afterInvite() -> BotTokenStep {
+        if case .sent(let at, _) = self { return .sent(at: at, invited: true) }
+        return self
+    }
+
+    /// **The page that shows**: the token's field, the bridge's moving words while it connects the new token, the
+    /// invite of a new Discord bot (`invites`: it can be invited), and the end. A send that failed always shows the
+    /// field with its line, also on a connected bot.
+    func page(_ progress: DiscordProgress, adding: Bool, connected: Bool, invites: Bool = false) -> Page {
+        switch self {
+        case .sending: return .connecting
+        case .failed: return .token
+        case .following: return .done
+        case .idle(let changing): return !adding && connected && !changing ? .done : .token
+        case .sent(_, let invited):
+            switch progress {
+            case .connecting, .paste: return .connecting
+            // A token changed on a bot that is on a server already needs no invite.
+            case .connected: return invited || !invites || !adding ? .done : .invite
+            case .refused: return .token
+            }
+        }
+    }
+
+    /// Why a send failed, in the page's words: no answer can still arrive.
+    static func reason(_ error: Error) -> String {
+        error is URLError ? String(l10n: "No answer from the hub · Paste it again if the bot does not connect")
+            : String(l10n: "\(ChatAppWords.reason(error)) Paste it again.")
     }
 }

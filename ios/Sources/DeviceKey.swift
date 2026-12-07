@@ -659,7 +659,21 @@ struct RecoveryCodeCopy: Sendable {
 
     func remove() {
         SecItemDelete(base as CFDictionary)
+        owe(nil)
     }
+
+    /// **The hub and device that have not heard yet that this phone keeps the copy** (`MobileStore.takeRecoveryCopy`),
+    /// beside the copy in the app's settings: written before the copy, so a lost answer, or an end of the app before
+    /// it, is told again at the next read, and the hub deletes its box then. nil when nothing is owed.
+    var owed: String? { UserDefaults.standard.string(forKey: owedKey) }
+    func owe(_ place: String?) {
+        if let place { UserDefaults.standard.set(place, forKey: owedKey) }
+        else { UserDefaults.standard.removeObject(forKey: owedKey) }
+    }
+    /// The place of a hold: the hub, as each hub's key is kept (`DeviceKey.normalizedHubKey`), and the device.
+    static func place(hub: URL, device: String) -> String { "\(DeviceKey.normalizedHubKey(hub))|\(device)" }
+
+    private var owedKey: String { "recoveryHeldOwed." + account }
 
     private var base: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,

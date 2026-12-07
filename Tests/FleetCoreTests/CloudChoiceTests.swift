@@ -147,8 +147,9 @@ struct CloudChoiceTests {
     /// What the fleet can do again with a server, with nothing kept on this Mac unless the test names it.
     private func again(_ server: CloudExisting, _ servers: [ServerEntry]?, devices: [FleetOnTailscale.Device] = [],
                        finished: Set<String> = [], made: Set<String> = [], placing: Bool = true,
-                       job: InstallJob = .join) -> CloudReuse? {
-        server.reuse(for: job, servers: servers, devices: devices, finished: finished, made: made, placing: placing)
+                       job: InstallJob = .join, madeIDs: Set<String>? = nil) -> CloudReuse? {
+        server.reuse(for: job, servers: servers, devices: devices, finished: finished, made: made, placing: placing,
+                     madeIDs: madeIDs)
     }
 
     @Test func aFleetServerWhoseInstallStoppedAfterTheJoinIsInstalledAgain() throws {
@@ -163,6 +164,9 @@ struct CloudChoiceTests {
         #expect(again(server("worker-2"), [noAddress], devices: [device("worker-2", online: false)])
                 == .install(address: "100.64.0.7"))
         #expect(again(server("worker-2"), [noAddress]) == nil)
+        // Tailscale called it worker-2-1, beside another worker-2: the device that gave itself its name has it.
+        #expect(again(server("worker-2"), [noAddress], devices: [device("worker-2-1", host: "worker-2")])
+                == .install(address: "100.64.0.7"))
     }
 
     @Test func aFreeFleetServerIsInstalledAgainUnlessThisMacSawItsInstallEnd() throws {
@@ -212,6 +216,18 @@ struct CloudChoiceTests {
         // A server that is off.
         #expect(again(server("worker-3", running: false, madeFor: "agent"), [hub], devices: [device("worker-3")],
                       made: ["worker-3"]) == nil)
+        // **By the provider's id where it is kept**: a provider that lets two servers have one name has a namesake of
+        // another fleet or project, with another id, and that one is not this fleet's (`orphan` has the id "1").
+        #expect(again(orphan, [hub], devices: [device("worker-3")], made: ["worker-3"], madeIDs: ["2"]) == nil)
+        #expect(again(orphan, [hub], devices: [device("worker-3")], madeIDs: ["1"]) == .install(address: "100.64.0.7"))
+        #expect(again(orphan, [hub], devices: [device("worker-3")], made: ["worker-3"], madeIDs: []) == nil)
+        // Tailscale called it worker-3-1 because a worker-3 was there before: it is the device that gave itself the
+        // name, and a device whose name in Tailscale is the server's own comes first.
+        #expect(again(orphan, [hub], devices: [device("worker-3-1", host: "worker-3")], made: ["worker-3"])
+                == .install(address: "100.64.0.7"))
+        #expect(again(orphan, [hub], devices: [device("worker-3-1", address: "100.64.0.6", host: "worker-3"), device("worker-3")],
+                      made: ["worker-3"]) == .install(address: "100.64.0.7"))
+        #expect(again(orphan, [hub], devices: [device("worker-3-1", online: false, host: "worker-3")], made: ["worker-3"]) == nil)
     }
 
     @Test func nothingIsTakenAgainWithoutTheHubsOwnListOrForTheFleetsOwnVPS() throws {
@@ -230,6 +246,18 @@ struct CloudChoiceTests {
         #expect(MadeServers.kept(hub: one, in: defaults) == ["worker-2": ""])
         MadeServers.note("worker-2", id: "1", hub: one, in: defaults)
         MadeServers.note("worker-5", id: "77", hub: other, in: defaults)
+        #expect(MadeServers.kept(hub: one, in: defaults) == ["worker-2": "1"])
+        #expect(MadeServers.kept(hub: other, in: defaults) == ["worker-5": "77"])
+        // **A name with no id never takes the place of a kept id**: an entry with no id holds every server of that name,
+        // another fleet's too. The next server of that name gets its own entry once its provider gives its id.
+        MadeServers.note("worker-2", hub: one, in: defaults)
+        #expect(MadeServers.kept(hub: one, in: defaults) == ["worker-2": "1"])
+        // A provider's call that made nothing takes its entry with no id away, and never an entry with an id.
+        MadeServers.note("worker-6", hub: one, in: defaults)
+        #expect(MadeServers.kept(hub: one, in: defaults) == ["worker-2": "1", "worker-6": ""])
+        MadeServers.forget("Worker-6", hub: one, in: defaults)
+        MadeServers.forget("worker-2", hub: one, in: defaults)
+        MadeServers.forget("worker-5", hub: one, in: defaults)
         #expect(MadeServers.kept(hub: one, in: defaults) == ["worker-2": "1"])
         #expect(MadeServers.kept(hub: other, in: defaults) == ["worker-5": "77"])
         // `server` has the id "1" at its provider.
@@ -265,6 +293,11 @@ struct CloudChoiceTests {
         #expect(MadeServers.kept(hub: one, in: defaults) == ["worker-2": "7", "worker-3": "2"])
         #expect(MadeServers.unswept(hub: one, in: defaults) == ["worker-2": "7", "worker-3": "2"])
         MadeServers.sweep(["worker-2": "7"], hub: one, in: defaults)
+        // One name of one hub, with its id and its mark, and nothing of the other hub.
+        MadeServers.forget("worker-2", emptyOnly: false, hub: one, in: defaults)
+        #expect(MadeServers.kept(hub: one, in: defaults) == ["worker-3": "2"] && MadeServers.unswept(hub: one, in: defaults) == ["worker-3": "2"])
+        #expect(!(defaults.stringArray(forKey: "serversMadeFor.swept") ?? []).contains { $0.hasPrefix("\(one.absoluteString)|worker-2") })
+        #expect(MadeServers.kept(hub: other, in: defaults) == ["worker-2": "1"])
         MadeServers.forget(hub: one, in: defaults)
         #expect(MadeServers.kept(hub: one, in: defaults).isEmpty && MadeServers.kept(hub: other, in: defaults) == ["worker-2": "1"])
     }
@@ -478,19 +511,24 @@ struct CloudChoiceTests {
         let reads = try #require(task.range(of: "let live = await readNetwork()", range: atOnce.upperBound..<task.endIndex))
         let chooses = try #require(task.range(of: "cloud.chosen = first.id", range: reads.upperBound..<task.endIndex))
         let chosen = try #require(task.range(of: "if cloud.chosen != nil {", range: chooses.upperBound..<task.endIndex))
-        let refuses = try #require(task.range(of: "guard live else { return cloud.stop(Self.offNetwork) }",
+        let refuses = try #require(task.range(of: "guard live else { return say(.offNetwork) }",
                                               range: chosen.upperBound..<task.endIndex))
         #expect(task[chosen.upperBound..<refuses.lowerBound].hasSuffix("return } "))
         // A server of an earlier try that cannot be taken: the press asks the rule (`EarlierServerLines`) with the
         // line that it found over itself, read before the press takes its own lines away, and says the rule's line in
         // place of the server. The page gives the rule each such server with whether its row can be taken, and the
         // owner's next choice and a reading take away only what the rule says.
-        let says = try #require(task.range(of: "if let line = earlierLines.says(over: said) { return cloud.stop(line) }",
+        let says = try #require(task.range(of: "if let line = earlierLines.says(over: said?.earlier) { return say(.earlier(line)) }",
                                            range: refuses.upperBound..<task.endIndex))
         #expect(task.range(of: "cloud.makeNew { work.hubBuilt = true; startInstall($0) }",
                            range: says.upperBound..<task.endIndex) != nil)
-        let said = try #require(task.range(of: "let said = cloud.failure"))
-        #expect(said.upperBound < (task.range(of: "cloud.stop(nil)")?.lowerBound ?? task.startIndex))
+        // The page knows its own line by its kind (`pressLine`), never by its words, which a provider's line can share.
+        let said = try #require(task.range(of: "let said = pressLine"))
+        #expect(said.upperBound < (task.range(of: "say(nil)")?.lowerBound ?? task.startIndex))
+        #expect(!source.contains("cloud.failure == Self."))
+        // The build's own line when it had no reading of the network is the page's `offNetwork`, by its kind.
+        #expect(source.contains("private var pressLine: PressLine? { if cloud.pressLine?.base is NoNetworkReading "
+                                + "{ return .offNetwork } return cloud.pressLine?.base as? PressLine }"))
         // The press after that line rents a server, and the press after one that chose a row starts an install: the
         // second click of a double click and the repeats of a held key are no press, on either.
         #expect(source.contains("if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat, "
@@ -499,12 +537,15 @@ struct CloudChoiceTests {
         #expect(source.contains("private func makeHub() { if !asksNetwork, !pressRepeats { makeAsked += 1 } }"))
         #expect(body.hasPrefix(" guard !pressRepeats else { return } "))
         #expect(source.contains("EarlierServerLines(made.map { (Self.stillCosts($0.name, at: provider), hubAgain($0) != nil) })"))
-        #expect(source.contains("|| earlierLines.has(cloud.failure) { cloud.stop(nil) }"))
-        #expect(source.contains("|| earlierLines.stale(cloud.failure) { cloud.stop(nil) }"))
+        #expect(source.contains("switch pressLine { case .offNetwork, .earlier: say(nil) "
+                                + "case .tookRow where before != nil: say(nil) case .tookRow, nil: break }"))
+        #expect(source.contains("switch pressLine { case .offNetwork: say(nil) case .tookRow where !took: say(nil) "
+                                + "case .earlier(let line) where earlierLines.stale(line): say(nil) "
+                                + "case .tookRow, .earlier, nil: break }"))
         #expect(task.components(separatedBy: "cloud.makeNew").count == 3)
         // Only a reading of this press chooses a row, and the press that chose one says so over the press.
-        #expect(task.contains("if live, cloud.chosen == nil, !suggestedHub, let first = "))
-        #expect(task[chosen.upperBound..<refuses.lowerBound].contains("cloud.stop(Self.tookRow)"))
+        #expect(task.contains("if live, cloud.chosen == nil, !listPage.suggestedHub, let first = "))
+        #expect(task[chosen.upperBound..<refuses.lowerBound].contains("say(.tookRow)"))
         #expect(source.contains("let devices = FleetOnTailscale.live(in: answer), !Task.isCancelled else { return false }"))
     }
 

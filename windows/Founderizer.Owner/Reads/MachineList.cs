@@ -8,8 +8,9 @@ namespace Founderizer.Owner.Reads;
 
 // GET /ui/machines (owner API 1.2), as the Mac's FleetCore/Machines.swift and MachineSignin.swift read it: each agent's
 // machine with its reading, its sign-in and its newest check. The fields that the setup and the sign-in read are typed;
-// the ones that only other pages read (its access, its models, its settings, its use) are skipped, and a field that the
-// Mac requires and that this app does not read is kept as a JsonElement whose presence the decode still requires.
+// required object fields (<c>security</c>, <c>os</c>) and optional family fields (<c>access</c>, <c>needs</c>,
+// <c>models</c>, <c>screen_models</c>, <c>settings</c>, <c>use</c>) are kept as JsonElement values so lenient typed
+// helpers in <c>Founderizer.Owner.Servers</c> can read them without ever failing the machine list decode.
 
 /// <summary>GET /ui/machines (the Mac's MachineList).</summary>
 public sealed record MachineList(string Db, IReadOnlyList<MachineStatus> Machines, string? DesiredRevision = null)
@@ -31,8 +32,9 @@ public sealed record MachineList(string Db, IReadOnlyList<MachineStatus> Machine
     public MachineStatus? Of(string agent) => Machines.FirstOrDefault(m => m.Agent == agent);
 }
 
-/// <summary>One agent's machine (the Mac's MachineStatus). <c>Security</c> and <c>Os</c> are objects that the Mac
-/// requires and that no page of the setup reads.</summary>
+/// <summary>One agent's machine (the Mac's MachineStatus). <c>Security</c> and <c>Os</c> are required JSON objects;
+/// optional extended fields (<c>Access</c>, <c>Needs</c>, <c>Models</c>, <c>ScreenModels</c>, <c>Settings</c>,
+/// <c>Use</c>) are kept as <see cref="JsonElement"/> values for lenient typed helpers.</summary>
 public sealed record MachineStatus(
     string Agent,
     string Machine,
@@ -52,10 +54,26 @@ public sealed record MachineStatus(
     MachineLogin? Login = null,
     JsonElement? Runtimes = null,
     IReadOnlyDictionary<string, IReadOnlyList<string>>? SignInShared = null,
-    bool? ReleaseRefused = null)
+    bool? ReleaseRefused = null,
+    JsonElement? Access = null,
+    JsonElement? Needs = null,
+    JsonElement? Models = null,
+    JsonElement? ScreenModels = null,
+    JsonElement? Settings = null,
+    JsonElement? Use = null)
 {
     /// <summary>Its report is of the last ten minutes, by the hub's clock, and the hub does not call it stale.</summary>
     public bool IsCurrent(double time) => Stale != true && ReportedAt is { } at && time - at >= -5 && time - at < 600;
+
+    /// <summary>This helper runs a revision that is not the fleet's own.</summary>
+    public bool IsBehind => Update.State == "behind";
+
+    /// <summary>A release did not start on its server, by the hub's own decision; false from a hub without the field.</summary>
+    public bool RefusedRelease => ReleaseRefused == true;
+
+    /// <summary>Whether the hub's own update route takes this helper: managers and workers always, and leads when the hub
+    /// offers the <c>leads</c> feature.</summary>
+    public bool UpdatesThroughHub(bool leads) => Role is "manager" or "worker" || (Role == "lead" && leads);
 
     /// <summary>The names of the runtimes that its helper reads (the Mac's <c>Runtimes.byName</c>: an entry that cannot
     /// be read is left out).</summary>

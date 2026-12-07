@@ -195,21 +195,39 @@ struct InstallRecordTests {
         #expect(long.record.says?.count == InstallRecord.saysLimit)
     }
 
-    /// The log lets go of the plan's secrets at the install's end, and takes none after it: a line that is kept later
-    /// (a Mac's install that goes on, and stops again) is cleaned only of what was hidden again since.
-    @Test func theLogLetsGoOfItsSecretsAtTheEnd() {
+    /// **A Mac's stop keeps the secrets; only an end lets go of them.** A Mac's install that goes on after its stop and
+    /// stops again keeps none of its first secrets in its line (a stop that dropped them and a `goOn` that did not
+    /// bring them back kept a link code in the clear), a secret given while it stands stopped is not taken, and after
+    /// its end a stop changes nothing. A hub's or a join's record never goes on.
+    @Test func aStopKeepsTheSecretsAndAnEndLetsGoOfThem() {
         let code = "QRSTUVWX"
         var log = newLog(.mac)
         log.hide([code])
         log.stop(.macRefused, says: nil, at: time(1))
-        log.hide(["ZZZZYYYY"])                      // after the end: not taken
+        log.hide(["ZZZZYYYY"])                      // while it stands stopped: not taken
         log.goOn()
         log.stop(.cannotStart, says: "The codes \(code) and ZZZZYYYY.", at: time(2))
-        #expect(log.record.says == "The codes \(code) and ZZZZYYYY.")
-        log.goOn()
-        log.hide([code])
-        log.stop(.cannotStart, says: "The codes \(code) and ZZZZYYYY.", at: time(3))
         #expect(log.record.says == "The codes (not shown) and ZZZZYYYY.")
+        log.goOn()
+        log.done(at: time(3))
+        do { let changed = log.stop(.cannotStart, says: "The code \(code).", at: time(4)); #expect(!changed) }
+        #expect(log.record.outcome == .done && log.record.says == nil && log.record.stop == nil)
+        // A late report of a step after the end adds no step that runs.
+        do { let changed = log.note(step: "order", state: .running, at: time(5)); #expect(!changed) }
+        #expect(log.record.steps.allSatisfy { $0.state != .running })
+
+        // A hub or join stop scrubs its own stop line and drops the secrets from memory right away, so that record
+        // never goes on: a later stop of it would keep a secret in the clear. Only a Mac's installer goes on.
+        for kind in [InstallRecord.Kind.hub, .join] {
+            var other = newLog(kind)
+            other.hide([code])
+            other.stop(.cannotStart, says: "Key \(code).", at: time(1))
+            #expect(other.record.says == "Key (not shown).", "\(kind)")
+            let wentOn = other.goOn()
+            #expect(!wentOn, "\(kind)")
+            do { let changed = other.stop(.cannotStart, says: "After drop \(code).", at: time(2)); #expect(!changed) }
+            #expect(other.record.says == "Key (not shown).", "\(kind)")
+        }
     }
 
     /// The record's file has these fields and no other: no field for a user, a port, a path of a key or a step's lines.
@@ -420,16 +438,57 @@ struct InstallRecordTests {
         try Data().write(to: scratch.folder)
         let records = InstallRecords(folder: scratch.folder, launch: "now")
         let log = newLog()
+        // The change's notification says that the record waits for the disk: a write that failed is never silent.
+        final class Told: @unchecked Sendable { var unsaved: [Int] = [] }
+        let told = Told()
+        let watch = NotificationCenter.default.addObserver(forName: InstallRecords.changed, object: records, queue: nil) {
+            told.unsaved.append($0.userInfo?[InstallRecords.unsavedKey] as? Int ?? -1)
+        }
+        defer { NotificationCenter.default.removeObserver(watch) }
         records.write(log.record)
         #expect(records.changes == 1 && records.all() == [log.record])
+        #expect(records.waitingForDisk == 1 && told.unsaved == [1])
         try FileManager.default.removeItem(at: scratch.folder)
         records.write(log.record)
-        #expect(records.changes == 1)
+        #expect(records.changes == 1 && records.waitingForDisk == 0)
         #expect(InstallRecords(folder: scratch.folder, launch: "now").all() == [log.record])
         // Once it is on the disk, the same record writes nothing more.
         try FileManager.default.removeItem(at: scratch.folder)
         records.write(log.record)
         #expect(!FileManager.default.fileExists(atPath: scratch.folder.path))
+    }
+
+    /// **A change is told after the disk's lock is free.** The app's reader of the notification (SetupChannel) is a
+    /// block on the main queue, and a post waits for that block. With the post under the disk's lock, a server that a
+    /// provider made (its record written off the main thread) while the main thread writes or removes a build record
+    /// can stop the window for ever (T07's read B, 3 December 2026). Here the reader's own queue takes the disk's lock
+    /// (a removal that matches nothing, so it tells nothing): with the post under the lock, the write and the removal
+    /// never end. Bug: a post before `disk` is free, in `write` or in `remove`.
+    @Test func aChangeIsToldAfterTheDiskIsFreeSoAReaderThatTakesTheDiskEnds() throws {
+        let scratch = Scratch()
+        defer { scratch.remove() }
+        let records = InstallRecords(folder: scratch.folder, launch: "now")
+        let reader = OperationQueue()
+        reader.maxConcurrentOperationCount = 1
+        reader.qualityOfService = .userInitiated
+        let watch = NotificationCenter.default.addObserver(forName: InstallRecords.changed, object: records,
+                                                           queue: reader) { _ in records.remove { _ in false } }
+        defer { NotificationCenter.default.removeObserver(watch) }
+        let record = newLog().record
+        let wrote = DispatchSemaphore(value: 0), removed = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            records.write(record)
+            wrote.signal()
+            records.remove { $0.id == record.id }
+            removed.signal()
+        }
+        // A wait that ends is the proof; with the old order the thread stays stopped, and the test stops here (no
+        // read after it can wait for a lock that the stopped thread holds).
+        try #require(wrote.wait(timeout: .now() + 10) == .success,
+                     "a write that tells under the disk's lock never ends")
+        try #require(removed.wait(timeout: .now() + 10) == .success,
+                     "a removal that tells under the disk's lock never ends")
+        #expect(records.changes == 2 && records.all().isEmpty)
     }
 
     /// The last write of a record has no next write of its own: a write of another record tries it again.

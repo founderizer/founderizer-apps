@@ -45,13 +45,23 @@ public struct RecordKeeper<Record: Codable & Equatable> {
     private var waiting: [(inout Record) -> Void] = []
     /// **The record as this Mac knows it**: `base` with each change that waits.
     public private(set) var record: Record
+    /// **What this keeper knows of the file, as one closed value.**
+    enum Standing: Equatable {
+        /// No read gave a record or found no file yet, and no `mostUnread` round reads in a row failed to give one.
+        case unknown
+        /// A read gave the file's record or found no file, this keeper wrote the file, or the file gave no record at
+        /// `mostUnread` round reads in a row.
+        case known
+        /// This keeper moved the file to a new name, and no read gave a record since: the next move needs a good read
+        /// first.
+        case movedAside
+    }
+    private(set) var standing = Standing.unknown
     /// A read gave the file's record or found no file, this keeper wrote the file, or the file gave no record at
     /// `mostUnread` round reads in a row.
-    public private(set) var known = false
+    public var known: Bool { standing != .unknown }
     /// The round reads in a row that found a file and gave no record.
     public private(set) var unread = 0
-    /// This keeper moved the file to a new name, and no read gave a record since.
-    private var movedSinceGoodRead = false
     /// The move in two steps also on a volume that can swap two names: for a test of that way.
     var swapsNames = true
 
@@ -111,8 +121,7 @@ public struct RecordKeeper<Record: Codable & Equatable> {
             if round { unread += 1 }
             record = applied(to: base)
             guard round, unread % Self.mostUnread == 0 else { return nil }
-            known = true
-            if movedSinceGoodRead {
+            if standing == .movedAside {
                 return .notMoved(file: file.lastPathComponent, cause: "this Mac's copy at its name gave no record either")
             }
             switch replace(with: record) {
@@ -120,15 +129,16 @@ public struct RecordKeeper<Record: Codable & Equatable> {
                 base = record
                 waiting = []
                 unread = 0
-                movedSinceGoodRead = true
+                standing = .movedAside
                 return .movedAside(file: file.lastPathComponent, aside: aside)
             case .failed(let cause):
+                // Known all the same (the type's words): the steps go on with this Mac's copy.
+                standing = .known
                 return .notMoved(file: file.lastPathComponent, cause: cause)
             }
         }
-        known = true
+        standing = .known
         unread = 0
-        movedSinceGoodRead = false
         record = applied(to: base)
         // What the file's name holds now, as a record: when the copy is the same, there is nothing to write.
         if record == (missing ? empty : base) {

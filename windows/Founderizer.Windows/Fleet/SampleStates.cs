@@ -83,6 +83,15 @@ public sealed partial class SampleSource
                 var place = pictureState == "undo" ? Page.Chat("manager") : Page.Needs;
                 return s with { HeldAnswers = s.HeldAnswers.SetItem(2, new HeldAnswer(2, s.Hub!, s.Fleet.Db, CardAnswer.Option(0), held, 1) { Place = place }) };
             }
+            case "later-held":
+            {
+                // His press "This evening" in the clock's menu of the request about the email waits with Undo
+                // (OwnerStore.HoldLater): the request is in the row "1 later", and the badge "Back at 18:00" stands under
+                // the next one, for as long as the picture.
+                var until = now + 10_080;
+                var held = PendingRequest.New(s.Hub!, s.Fleet!.Db, "PC", NeedLater.BackLabel(until, now, ScreenContext.Local), needId: 2);
+                return s with { HeldAnswers = s.HeldAnswers.SetItem(2, new HeldAnswer(2, s.Hub!, s.Fleet.Db, CardAnswer.Later(until), held, 1) { Place = Page.Needs }) };
+            }
             default:
                 return s;
         }
@@ -390,6 +399,23 @@ public sealed partial class SampleSource
                     ["door_call"] = new string('a', 64), ["door_host"] = "web-1", ["door_script"] = script,
                     ["details"] = "```\n" + script + "```", ["multi"] = false, ["talk"] = new JsonArray(),
                 });
+                break;
+            }
+            case "later" or "later-held" or "later-clarify":
+            {
+                // Later (owner feature need_later): "later": he set the request about the email aside until 18:00 on
+                // another computer, so Needs you lists it in the row "1 later" under the lane, and the request at hand has
+                // the clock. "later-held": he set it aside on this PC a moment ago, and it waits with Undo (Picture).
+                // "later-clarify": as "later", and every card takes his message (need_clarify), so the key L meets the
+                // box "Needs clarification" too.
+                mobile["ui_features"]!.AsArray().Add((JsonNode)NeedLater.Feature);
+                if (pictureState != "later-held")
+                    foreach (var n in mobile["needs"]!.AsArray()) if ((long?)n!["id"] == 2) n["later_until"] = now + 10_080;
+                if (pictureState == "later-clarify")
+                {
+                    mobile["ui_features"]!.AsArray().Add((JsonNode)NeedClarify.Feature);
+                    foreach (var n in mobile["needs"]!.AsArray()) n!["clarify"] = true;
+                }
                 break;
             }
             case "answered":

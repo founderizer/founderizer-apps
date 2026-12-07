@@ -58,10 +58,23 @@ public struct OwnerContext: Sendable {
 public final class OwnerTools: @unchecked Sendable {
     public let table: OwnerTable
     let context: OwnerContext
-    private var hub: OwnerHub?
+    /// **What changes after the start, behind one lock**: the client of the hub (made at the first call that needs
+    /// it) and whether the standard input is free. The MCP form answers calls on more than one thread, so two calls
+    /// must not make two clients or read a half-written value.
+    private struct Changing {
+        var hub: OwnerHub?
+        var standardInputFree = false
+    }
+
+    private let lock = NSLock()
+    private var changing = Changing()
+
     /// **Whether the standard input is free for a value** (`from` `stdin`): only for `founderizer-cli write`, which
     /// `OwnerCLI` sets. In the MCP form the standard input is the protocol, so the default refuses it.
-    public var standardInputFree = false
+    public var standardInputFree: Bool {
+        get { lock.withLock { changing.standardInputFree } }
+        set { lock.withLock { changing.standardInputFree = newValue } }
+    }
 
     /// The only set of this version. The set `guide` of the plan comes with the guide inside the app.
     public static let sets = ["owner"]
@@ -281,17 +294,19 @@ public final class OwnerTools: @unchecked Sendable {
     func currentHub() throws -> OwnerHub {
         guard let base = Self.hubBase(context.hubSetting()), let url = URL(string: base),
               FleetClientBuild.current.permitsHub(url) else { throw OwnerRefusal(Self.noFleet) }
-        if let hub {
-            hub.move(to: base)
-            return hub
+        let home = context.home, context = context
+        // One look and one make under the lock: two calls at once share one client. The make reads no network.
+        let (hub, made) = lock.withLock { () -> (OwnerHub, Bool) in
+            if let hub = changing.hub { return (hub, false) }
+            let hub = OwnerHub(base: base, transport: context.transport, userAgent: context.userAgent,
+                               clientLabel: context.clientLabel,
+                               lockFile: FleetClientBuild.current.clientDirectory(in: home).appendingPathComponent("lock"),
+                               ownerKey: { OwnerComputerKey.find(base: $0, home: home) })
+            changing.hub = hub
+            return (hub, true)
         }
-        let home = context.home
-        let made = OwnerHub(base: base, transport: context.transport, userAgent: context.userAgent,
-                            clientLabel: context.clientLabel,
-                            lockFile: FleetClientBuild.current.clientDirectory(in: home).appendingPathComponent("lock"),
-                            ownerKey: { OwnerComputerKey.find(base: $0, home: home) })
-        hub = made
-        return made
+        if !made { hub.move(to: base) }
+        return hub
     }
 
     // ------------------------------------------------------------ one call

@@ -136,6 +136,18 @@ enum MobileError: LocalizedError, Sendable, Equatable {
             || words == tooManyClaimCodes
     }
 
+    /// **What a code that did not join this phone came to** (`EnrollFlow`, #197): its line, and whether the hub refused
+    /// the code itself, so that the same code never goes again. Read once, when the answer comes (`codeFailure`): the
+    /// page keeps the value, and no drawing reads the line's words again to find it.
+    struct CodeFailure: Equatable, Sendable {
+        let words: String
+        /// The hub refused this code (a wrong one, a used one, too many tries): sending it again changes nothing.
+        let spent: Bool
+    }
+
+    /// The failure that the store's words of an enrolment or a claim stand for (`MobileStore.enroll`, `claim`).
+    static func codeFailure(_ words: String) -> CodeFailure { CodeFailure(words: words, spent: refusedCode(words)) }
+
     /// What a refusal of this device means and what the owner does next. Each `auth` value is a different thing: not
     /// enrolled yet, no key sent, the wrong key, a route that the phone may not use, and a key where none is wanted.
     static func authWords(_ auth: String) -> String {
@@ -234,11 +246,24 @@ final class MobileClient: Sendable {
 
     static func address(_ text: String) throws -> URL {
         guard let parts = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = parts.scheme, ["http", "https"].contains(scheme), let host = parts.host, !host.isEmpty,
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme), let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
               parts.path.isEmpty || parts.path == "/", let url = parts.url
         else { throw MobileError.invalidAddress }
         return url.appendingPathComponent("")
+    }
+
+    /// Normalizes a manually entered hub address, auto-prepending `http://` when no URL scheme is provided
+    /// (for example `100.84.1.2:8765` or `hub.example`), then validates with `address(_:)`.
+    static func normalizedAddress(_ text: String) throws -> URL {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            throw MobileError.invalidAddress
+        }
+        if trimmed.contains("://") {
+            return try address(trimmed)
+        }
+        return try address("http://" + trimmed)
     }
 
     // MARK: Building one request
@@ -480,6 +505,22 @@ final class MobileClient: Sendable {
         return code
     }
 
+    /// Formats a typed or pasted pairing/claim code live: uppercases every letter, drops whitespace, hyphens, and
+    /// characters outside `codeAlphabet` (such as `0`, `1`, `I`, `O`), caps at `length` (8 for enroll, 12 for claim),
+    /// and inserts hyphens every four characters (`ABCD-EFGH` or `ABCD-EFGH-IJKL`).
+    static func formatCodeInput(_ raw: String, length: Int) -> String {
+        guard length > 0 else { return "" }
+        let filtered = raw.uppercased().filter { codeAlphabet.contains($0) }
+        let capped = filtered.prefix(length)
+        var result = ""
+        result.reserveCapacity(capped.count + max(0, (capped.count - 1) / 4))
+        for (index, character) in capped.enumerated() {
+            if index > 0 && index % 4 == 0 { result.append("-") }
+            result.append(character)
+        }
+        return result
+    }
+
     /// `POST /ui/owner/enroll`, from this phone's own address and before it has a key, so it carries no bearer token
     /// and no request number. The hub gives the key once and never again.
     /// `signing` (owner feature `door_calls`): this phone's own signing key and its binding to the QR's one-time value.
@@ -701,6 +742,118 @@ final class MobileClient: Sendable {
         let receipt = try JSONDecoder().decode(ControlReceipt.self, from: data)
         guard receipt.matches(pending) else { throw MobileError.invalidResponse }
         return receipt
+    }
+}
+
+/// Parsed invite/claim link or hub address pasted or scanned into Add hub.
+struct HubInviteLink: Equatable, Sendable {
+    enum CodeKind: Equatable, Sendable {
+        case enroll
+        case claim
+    }
+
+    let hub: URL
+    let code: String?
+    let codeKind: CodeKind?
+    let bind: String?
+
+    /// Parses a Founderizer invite/claim link (`founderizer://...`, `fleet://enroll?...`,
+    /// `https://platform.founderizer.com/enroll#...`, `http(s)://host[:port][?code=|claim=]`) or bare hub address
+    /// (`100.84.1.2:8765`, `hub.example`). Returns nil when the input carries no valid HTTP/HTTPS hub address.
+    static func parse(_ raw: String) -> HubInviteLink? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
+
+        if trimmed.contains("://") {
+            return parseWithScheme(trimmed)
+        }
+        // Bare host, host:port, or host:port/claim?code=...
+        if let direct = try? MobileClient.normalizedAddress(trimmed) {
+            return HubInviteLink(hub: direct, code: nil, codeKind: nil, bind: nil)
+        }
+        return parseWithScheme("http://" + trimmed)
+    }
+
+    private static func parseWithScheme(_ text: String) -> HubInviteLink? {
+        guard let url = URL(string: text),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased() else { return nil }
+
+        // Custom app schemes: fleet://enroll?hub=...&code=... or founderizer://claim?hub=...&code=...
+        if scheme == "fleet" || scheme == "founderizer" {
+            let items = queryAndFragmentItems(components)
+            guard let rawHub = value(named: ["hub", "url", "host"], in: items),
+                  let hubURL = try? MobileClient.normalizedAddress(rawHub) else { return nil }
+            let isClaimHint = components.host?.lowercased() == "claim"
+            return make(hub: hubURL, items: items, claimHint: isClaimHint)
+        }
+
+        guard scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else { return nil }
+
+        let loweredHost = host.lowercased()
+        let path = components.path.lowercased()
+
+        // Platform enroll links: https://platform.founderizer.com/enroll#hub=...&code=...
+        if scheme == "https", loweredHost == "platform.founderizer.com",
+           path == "/enroll" {
+            let items = queryAndFragmentItems(components)
+            guard let rawHub = value(named: ["hub", "url", "host"], in: items),
+                  let hubURL = try? MobileClient.normalizedAddress(rawHub) else { return nil }
+            return make(hub: hubURL, items: items, claimHint: false)
+        }
+
+        // Direct hub URLs: http(s)://host[:port], optional /claim or /enroll path, optional ?code=/claim= parameters.
+        guard path.isEmpty || path == "/" || path == "/claim" || path == "/enroll" else { return nil }
+        var base = URLComponents()
+        base.scheme = scheme
+        base.host = host
+        base.port = components.port
+        guard let baseURL = base.url, let validated = try? MobileClient.address(baseURL.absoluteString) else { return nil }
+        let items = queryAndFragmentItems(components)
+        return make(hub: validated, items: items, claimHint: path == "/claim")
+    }
+
+    private static func queryAndFragmentItems(_ components: URLComponents) -> [URLQueryItem] {
+        var items = components.queryItems ?? []
+        if let fragment = components.percentEncodedFragment, !fragment.isEmpty, fragment.contains("="),
+           let parsed = URLComponents(string: "fleet://enroll?" + fragment)?.queryItems {
+            items.append(contentsOf: parsed)
+        }
+        return items
+    }
+
+    private static func value(named keys: [String], in items: [URLQueryItem]) -> String? {
+        for key in keys {
+            if let found = items.first(where: { $0.name.lowercased() == key })?.value?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !found.isEmpty {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func make(hub: URL, items: [URLQueryItem], claimHint: Bool) -> HubInviteLink {
+        let claimParam = value(named: ["claim"], in: items)
+        let codeParam = value(named: ["code"], in: items)
+        let rawCode = claimParam ?? codeParam
+        let bind = value(named: ["bind"], in: items)
+
+        guard let rawCode else {
+            return HubInviteLink(hub: hub, code: nil, codeKind: nil, bind: bind)
+        }
+        if claimParam != nil || MobileClient.normalizedClaimCode(rawCode) != nil {
+            let formatted = MobileClient.normalizedClaimCode(rawCode) != nil
+                ? MobileClient.formatCodeInput(rawCode, length: 12)
+                : rawCode
+            return HubInviteLink(hub: hub, code: formatted, codeKind: .claim, bind: bind)
+        }
+        if MobileClient.normalizedCode(rawCode) != nil {
+            let formatted = MobileClient.formatCodeInput(rawCode, length: 8)
+            return HubInviteLink(hub: hub, code: formatted, codeKind: .enroll, bind: bind)
+        }
+        return HubInviteLink(hub: hub, code: rawCode, codeKind: claimHint ? .claim : .enroll, bind: bind)
     }
 }
 

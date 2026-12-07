@@ -77,8 +77,7 @@ public enum HubRootRoute {
     /// whole name, or a first label that one node has), with its whole name, its own Tailscale address (IPv4 first) and
     /// its system (`OS`). The route connects to that address, never to a name that `ssh` would look up elsewhere.
     public static func node(of host: String, in json: String) -> Node? {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        guard let object = FleetOnTailscale.statusObject(in: json) else { return nil }
         let wanted = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         let peers = (object["Peer"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
         let found = ([object["Self"] as? [String: Any]].compactMap { $0 } + peers).compactMap { node -> Node? in

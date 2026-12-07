@@ -165,6 +165,13 @@ struct AgentSetupFlowTests {
         let stopped = try job("failed", kind: "prepare", runtime: "claude", step: "runtime", detail: "The install failed.")
         #expect(AgentSetupFlow.page(runtime: "codex", job: stopped, machine: leo, switchingTo: "claude") == .provider)
         #expect(AgentSetupFlow.stopped(runtime: "codex", job: stopped, machine: leo) == "The install failed.")
+        // So is an install of the other provider that the switch started and that failed: no machine ever loads it,
+        // and the page must not wait on "switching" for ever.
+        let install = try job("failed", kind: "install", runtime: "claude", step: "runtime", detail: "The install failed.")
+        #expect(AgentSetupFlow.page(runtime: "claude", job: install, machine: leo, switchingTo: "claude") == .provider)
+        // A failed job of the provider that it leaves is not the switch's.
+        #expect(AgentSetupFlow.page(runtime: "codex", job: try job("failed", runtime: "codex"), machine: leo, switchingTo: "claude")
+                == .switching(runtime: "claude"))
     }
 
     /// **The rule of an agent's first server** (`ServerList.takesFirst`), which the setup checks before its move and
@@ -407,6 +414,7 @@ struct ManagerServerTests {
         #expect(shows(try manager(placed: true, signedIn: true, alive: "owner-chat")))
         #expect(!shows(try manager(placed: true, signedIn: true, alive: "owner-chat,manager")))
         #expect(AgentSetupFlow.runs(try manager(placed: true, signedIn: true, alive: "manager")))
+        #expect(AgentSetupFlow.runs(try manager(placed: true, signedIn: true, alive: "owner-chat, manager")))
         #expect(!AgentSetupFlow.runs(try manager(placed: false, signedIn: true, alive: "manager")))
     }
 

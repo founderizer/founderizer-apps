@@ -29,16 +29,17 @@ public sealed class WindowRulesTests
     /// <summary>**Each answer of a page names that page** (the Mac's AnswerHolds.Place, F12): its one Undo stands where he
     /// gave it, on the card's line in that chat or under the request at hand on Needs you, and the pane's badge on every
     /// other page. The bugs that this catches: an answer path of a page (a tick, a quick reply, his words, a card with
-    /// steps) that names no page or another one, so its Undo stands in the pane on the page where he answered, or nowhere
+    /// steps, a card set aside) that names no page or another one, so its Undo stands in the pane on the page where he answered, or nowhere
     /// near his press.</summary>
     [TestMethod]
     public void EachAnswerOfAPageNamesThatPage()
     {
-        foreach (var (file, here) in new[] { ("Pages/ChatPage.cs", "Here"), ("Pages/NeedsPage.cs", "Page.Needs") })
+        // on Needs you also the clock's menu (owner feature need_later), which the chat's card does not have yet
+        foreach (var (file, here, count) in new[] { ("Pages/ChatPage.cs", "Here", 5), ("Pages/NeedsPage.cs", "Page.Needs", 6) })
         {
             var source = Source(file);
-            var holds = System.Text.RegularExpressions.Regex.Matches(source, @"source\.(Hold|PressQuestion)\(([^;]*)\);").ToList();
-            Assert.AreEqual(5, holds.Count, $"{file}: a press, a quick reply, his words, ticks and a card with steps");
+            var holds = System.Text.RegularExpressions.Regex.Matches(source, @"source\.(Hold|HoldLater|PressQuestion)\(([^;]*)\);").ToList();
+            Assert.AreEqual(count, holds.Count, $"{file}: a press, a quick reply, his words, ticks, a card with steps (and Later)");
             foreach (var hold in holds)
                 Assert.IsTrue(hold.Groups[2].Value.EndsWith(", " + here + ")", StringComparison.Ordinal) ||
                               hold.Groups[2].Value.EndsWith(", " + here, StringComparison.Ordinal), $"{file}: {hold.Value}");
@@ -136,11 +137,11 @@ public sealed class WindowRulesTests
                       At(close, "OneCopyGate.Leave();") < At(close, "ending = source.DisposeAsync();"), "Leave in the first Closed handler");
         var launcher = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "launcher", "Program.cs")).Replace("\r\n", "\n");
         Assert.Contains("var appRuns = !restart && OneCopy.GateHeld(OneCopy.UserStore);", launcher, "an app runs: a copy that holds the store's gate, also one that ends");
-        Assert.Contains("return Choose(folder, passOn, restart: after is not null);", launcher, "the update's restart never asks");
+        Assert.Contains("return Choose(folder, passOn, restart: after is not null, who);", launcher, "the update's restart never asks");
         Assert.Contains("if (LaunchPlan.TriesNext(folder, appRuns) is { } next)", launcher, "no waiting build while the app runs");
         Assert.IsGreaterThanOrEqualTo(0, At(launcher, "if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))"));
         Assert.IsGreaterThan(At(launcher, "if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))"),
-                             launcher.LastIndexOf("folder.MarkFailed(next);", StringComparison.Ordinal), "a hand-over is not marked failed");
+                             launcher.LastIndexOf("KeepFailed(folder, next, who);", StringComparison.Ordinal), "a hand-over is not marked failed");
         Assert.Contains("public static string Store => OneCopy.UserStore;", Source("Fleet/WindowsParts.cs"), "the launcher reads the window's own store");
     }
 
@@ -161,7 +162,7 @@ public sealed class WindowRulesTests
         var send = Method(page, "private async Task SendAsync()");
         Assert.DoesNotContain("composer.Clear()", send);
         Assert.DoesNotContain("return;", send, "a press while a Send runs sends too: the store reads the draft in its turn");
-        Assert.Contains("boxDraft.Take(composer.Box.Text, s.Drafts.GetValueOrDefault(agent, \"\"), s.Version)",
+        Assert.Contains("boxDraft.Take(composer.Text, s.Drafts.GetValueOrDefault(agent, \"\"), s.Version)",
                         Method(page, "private void Sync(StoreState s)"), "the box follows the store's draft by its rule");
         var show = Method(page, "public void Show(StoreState next, DateTimeOffset at, bool reduceMotion)");
         Assert.Contains("boxDraft.Showed(model.Composer.Draft, next.Version);", show, "the page's own text is none of his");
@@ -186,13 +187,58 @@ public sealed class WindowRulesTests
         Assert.DoesNotContain("guidance.Clear()", guide);
         Assert.DoesNotContain("return;", guide, "a press while a guidance runs sends too");
         Assert.Contains("await source.GuideAsync(id);", guide, "the store reads the draft in its turn");
-        Assert.Contains("boxDraft.Take(guidance.Box.Text, s.GuidanceDrafts.GetValueOrDefault(id, \"\"), s.Version)",
+        Assert.Contains("boxDraft.Take(guidance.Text, s.GuidanceDrafts.GetValueOrDefault(id, \"\"), s.Version)",
                         Method(page, "private void Sync(StoreState s)"), "the box follows the store's draft by its rule");
         var show = Method(page, "public void Show(StoreState next, DateTimeOffset at, bool reduceMotion)");
         Assert.Contains("boxDraft.Showed(next.GuidanceDrafts.GetValueOrDefault(id, \"\"), next.Version);", show, "the page's own text is none of his");
         Assert.Contains("else Sync(next);", show, "at each change of the store");
         Assert.Contains("boxDraft.Gone = true;", page, "a page that left the window gives nothing more");
         Assert.Contains("Loaded += (_, _) => boxDraft.Gone = false;", page);
+    }
+
+    /// <summary>**A start or a setup that passes a launcher which waits for a new build's first good start goes to that build
+    /// and writes nothing; a setup that holds the gate installs by LaunchPlan's rule; and a failed build's mark ends no
+    /// start** (the launcher's Start.Run, Setup.Run and TryNew: its project has no tests, and LaunchPlan's rules have
+    /// theirs in InstallTests). The bugs that this catches: a passed start that goes to "current" in the place of
+    /// LaunchPlan.PassesTo, or that cleans up, writes a pointer or marks a build failed; a passed setup that writes a
+    /// build folder, a pointer, the launcher or an entry (its build's folder can be the one that the waiting launcher
+    /// starts, and it placed the launcher with no gate); a held setup that compares its build only with "current" (it
+    /// removed the folder of the waiting "next"), that places on a keep another launcher than the one that LaunchPlan
+    /// names, or that removes a build folder that a process runs from; and a MarkFailed whose write fails and ends the
+    /// launcher before it starts a build.</summary>
+    [TestMethod]
+    public void AStartOrASetupThatPassesAWaitingLauncherGoesToItsBuildAndWritesNothing()
+    {
+        int At(string text, string part) => text.IndexOf(part, StringComparison.Ordinal);
+        var launcher = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "launcher", "Program.cs")).Replace("\r\n", "\n");
+        var start = Method(launcher, "public static int Run(InstallFolder folder, string[] args, string who)");
+        var passes = At(start, "if (Program.TakeOrPass(gate, holderWaits) == Gate.BehindANewBuild)");
+        Assert.IsGreaterThanOrEqualTo(0, passes, "a start passes a launcher that waits");
+        var passed = start[passes..At(start, "return Choose(folder, passOn, restart: after is not null, who);")];
+        Assert.Contains("var to = LaunchPlan.PassesTo(folder);", passed, "it goes to the build that the holder waits for");
+        Assert.Contains("return StartCurrent(folder, to, passOn, who);", passed);
+        foreach (var write in new[] { "CleanUp(", "folder.Set", "folder.ClearNext(", "KeepFailed(", "MarkFailed(" })
+            Assert.DoesNotContain(write, passed, "a passed start changes nothing: " + write);
+
+        var setup = Method(launcher, "public static int Run(Stream zip, string[] args)");
+        var leaves = At(setup, "if (!held)\n            {");
+        Assert.IsGreaterThanOrEqualTo(0, leaves, "a setup that passes the gate");
+        var started = setup.IndexOf("return StartLauncher(folder, args);", leaves, StringComparison.Ordinal);
+        Assert.IsGreaterThan(leaves, started, "it only starts the launcher");
+        foreach (var write in new[] { "Directory.CreateDirectory(", "Directory.Delete(", "Directory.Move(", "folder.SetCurrent(",
+                                      "folder.SetNext(", "folder.PlaceLauncher(", "WindowsEntries.Write" })
+            Assert.IsGreaterThan(started, At(setup, write), "a passed setup ends before " + write);
+        Assert.Contains("if (LaunchPlan.SetupKeeps(folder, info.Build) is { } keep)", setup, "a held setup installs by LaunchPlan's rule");
+        Assert.Contains("launch = keep.Launcher;", setup, "and a keep places the launcher that LaunchPlan names");
+        Assert.DoesNotContain(">= info.Build", setup, "and by no rule of its own");
+        var guard = At(setup, "var apps = Program.AppsIn(target);");
+        Assert.IsGreaterThanOrEqualTo(0, guard);
+        Assert.IsGreaterThan(guard, At(setup, "Directory.Delete(target, recursive: true);"), "no build folder goes under a process that runs from it");
+
+        Assert.AreEqual(1, System.Text.RegularExpressions.Regex.Count(launcher, @"\.MarkFailed\("), "one mark, in KeepFailed");
+        Assert.AreEqual(2, System.Text.RegularExpressions.Regex.Count(launcher, @"KeepFailed\(folder, next, who\);"), "both of TryNew's marks");
+        Assert.Contains("catch (Exception e) when (e is IOException or UnauthorizedAccessException)",
+                        Method(launcher, "private static void KeepFailed(InstallFolder folder, long build, string who)"), "a write that fails ends no start");
     }
 
     /// <summary>An icon button has no grey ground at rest, as on the Mac (the owner, 23 November 2026: "dont add the grey
@@ -623,6 +669,51 @@ public sealed class WindowRulesTests
         Assert.Contains("CrashReports.RemoveAll(CrashReports.Windows, folder);", launcher);
     }
 
+    /// <summary>**The app's first window after a setup comes to the front** (the clean install of build 102, 3 December
+    /// 2026: after Run anyway, the window opened behind Edge). For its own build (also one that is installed already),
+    /// the setup runs the launcher's start in its own process, which Windows let come to the front for that press, and
+    /// the one place where that start starts a build passes the right on to the build's process at once; the app takes
+    /// the front at its first window (only the update's restart, --after-update, does not). Any other build (a newer one
+    /// that stays, the waiting build that a keep names, or a setup that passes a launcher which waits) goes to the
+    /// launcher at the top of the folder, as before, which gets the right at once. A refusal of Windows is one line of
+    /// update.log, with Windows' error. The bugs that this catches: a setup that starts the launcher's own program for
+    /// its own build again (that program had no right to pass on); an old setup whose own start decides for a newer
+    /// install; a start of a build or of the launcher that passes no right; and a refusal with no line, or with an error
+    /// that Windows did not keep for it.</summary>
+    [TestMethod]
+    public void TheSetupsStartOfTheAppPassesItTheRightToComeToTheFront()
+    {
+        int At(string text, string part) => text.IndexOf(part, StringComparison.Ordinal);
+        int Starts(string text) => System.Text.RegularExpressions.Regex.Count(text, @"Process\.Start\(");
+        var launcher = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "launcher", "Program.cs")).Replace("\r\n", "\n");
+        var setup = Method(launcher[At(launcher, "internal static class Setup")..], "public static int Run(Stream zip, string[] args)");
+        Assert.Contains("                own = info.Build;\n", setup);
+        var own = At(setup, "        if (launch == own) return Start.Run(folder, [], Who);\n");
+        Assert.IsGreaterThan(At(setup, "        if (args.Contains(\"--no-start\")) return 0;\n"), own, "its own build: the launcher's start, here");
+        Assert.IsGreaterThan(own, At(setup, "        return StartLauncher(folder, args, launch);"), "any other build: the launcher");
+        var setups = launcher[At(launcher, "internal static class Setup")..];
+        Assert.AreEqual(1, Starts(setups), "the setup starts one program: the launcher");
+        var newer = Method(setups, "private static int StartLauncher(");
+        Assert.IsTrue(At(newer, "Process.Start(new ProcessStartInfo(folder.Launcher)") is >= 0 and var at &&
+                      at < At(newer, "        using (launcher) Start.Front(folder, launcher.Id, "), "which gets the right at once");
+        var start = launcher[At(launcher, "internal static class Start")..At(launcher, "internal static class Removal")];
+        Assert.AreEqual(1, Starts(start), "one place starts a build");
+        var launch = Method(start, "private static Process Launch(InstallFolder folder, long build, List<string> passOn, string who)");
+        Assert.Contains("var process = Process.Start(start) ?? throw new InvalidOperationException(\"no process\");", launch);
+        Assert.IsTrue(At(launch, "Process.Start(start)") < At(launch, "        Front(folder, process.Id, "), "and passes the right at once");
+        Assert.Contains("asks: !passOn.Any(a => a.StartsWith(\"--after-update\", StringComparison.Ordinal)));", launch,
+                        "every start but the update's restart asks for the front");
+        var front = Method(start, "internal static void Front(");
+        Assert.Contains("if (!WindowsEntries.LetComeToFront(processId, out var error) && asks)\n            folder.Log(who, ", front);
+        var entries = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "sources", "install", "WindowsEntries.cs")).Replace("\r\n", "\n");
+        Assert.Contains("var given = AllowSetForegroundWindow(processId);", entries, "Windows' own answer");
+        Assert.Contains("error = given ? 0 : Marshal.GetLastPInvokeError();\n        return given;", entries, "is the answer");
+        Assert.Contains("[LibraryImport(\"user32.dll\", SetLastError = true)]\n    [return: MarshalAs(UnmanagedType.Bool)]\n" +
+                        "    private static partial bool AllowSetForegroundWindow(int processId);", entries, "Windows keeps its error");
+        Assert.Contains("if (afterUpdate is not null && updater is not null) Updater.ShowWithoutActivation(window);\n        else window.Activate();",
+                        Source("App.xaml.cs"), "the first window takes the front");
+    }
+
     /// <summary>**The welcome page's scale reads nothing that it sets, and the window's least size does not set itself
     /// again from inside its own set** (the PC fixes of 28 November 2026). The bugs that this catches: Fit measures the
     /// words' panel, whose height holds the two gaps that Fit sets (the layout then need not settle: a restore of the
@@ -635,7 +726,11 @@ public sealed class WindowRulesTests
     {
         var page = Source("Pages/FirstRun/WelcomePage.cs");
         var fit = Method(page, "private void Fit()");
-        Assert.Contains("fixedWords = title.DesiredSize.Height + way.DesiredSize.Height + addThisPc.DesiredSize.Height;", fit);
+        // The Signal welcome's sentence is a fixed word too. Its DesiredSize holds its margin (WinUI), as the link's does,
+        // so the sum adds no margin again, and the scale never sets the margin that its sum reads.
+        Assert.Contains("fixedWords = title.DesiredSize.Height + sentence.DesiredSize.Height + way.DesiredSize.Height\n" +
+                        "                         + addThisPc.DesiredSize.Height;", fit);
+        Assert.DoesNotContain("sentence.Margin =", fit);
         Assert.Contains("double next = WelcomePlan.Scale(column.ActualWidth, room, fixedWords);", fit);
         Assert.DoesNotContain("words.DesiredSize", fit);
         Assert.Contains("wayRoom.Padding = new Thickness(0, WelcomePlan.TitleGap * scale - Look.TitleNudge, 0, 0);", fit);
@@ -819,7 +914,7 @@ public sealed class WindowRulesTests
     {
         var grant = Method(Source("Fleet/KeyForms.cs"), "public Task<bool> GrantReadAsync(");
         Assert.Contains("var calls = VaultCalls.Of(store).Held();", grant);
-        Assert.Contains("return ModelKeyGrant.GiveAsync(calls, new VaultSigning(calls, OwnerKey, clock), reference, agent,", grant);
+        Assert.Contains("return ModelKeyGrant.GiveAsync(calls, new VaultSigning(calls, OwnerKey, clock), account, agent,", grant);
         Assert.DoesNotContain("SecretGrant.", grant);
     }
 
@@ -838,14 +933,82 @@ public sealed class WindowRulesTests
 
     /// <summary>**"Paste it anyway" pastes the whole text** (the readers of PC piece U5d, round 2, SHOULD 3): its read of the
     /// clipboard has no cap but the block's own size and its first NUL, while the guard's own read keeps one character over
-    /// the Mac's 100,000. The bug that this catches: a clipboard that took a text over 100,000 characters before the press,
-    /// pasted cut with no sign.</summary>
+    /// the Mac's 100,000; in a composer, which takes new lines, its lines end with one character, as the box keeps them.
+    /// The bugs that this catches: a clipboard that took a text over 100,000 characters before the press, pasted cut with
+    /// no sign; and a caret one character too far for each "\r\n" of the pasted text, so his next letter goes elsewhere.</summary>
     [TestMethod]
     public void PasteItAnywayPastesTheWholeText()
     {
         var guard = Source("Pages/Cards/PasteGuard.cs");
         Assert.Contains("if (Clipboard(int.MaxValue) is { } text) Insert(box, text);", Method(guard, "public void PasteAnyway()"));
         Assert.Contains("internal static string? Clipboard(int most = KeyCut.Most + 1)", guard, "the guard's own read keeps its cap");
+        Assert.Contains("text = box.AcceptsReturn ? BoxDraft.Lines(text) :", Method(guard, "internal static void Insert("),
+                        "the caret counts each line end as the box keeps it");
+    }
+
+    /// <summary>**Each box that takes new lines gives his words with "\n", and its input method's Enter is the method's**
+    /// (the readers of the composer's Shift+Enter, round 2, S2): WinUI's text box keeps each line end as "\r". The bugs
+    /// that this catches: a field whose words are the box's raw text, so the key card's message, its key guard and its
+    /// kept draft get "\r" (the store's own writes take "\n": BoxDraftTests.TheStoreKeepsHisOtherWordsWithNewLines); a
+    /// quote's reply box or its chip's editor that takes no new line or keeps the raw text, so his second line is lost, or
+    /// goes as "\r"; a chip's editor that gets the reply before it takes new lines, so it opens with the first line alone
+    /// and the lost focus saves that (round 3, seen on a lane); and a mark of a word in the making that stays after the box
+    /// let it go (a new draft, an empty box, a lost focus), so his next Enter writes a line and sends nothing. And the
+    /// wiring of each such box's Enter (the PC readers of 761fe709f9, S2; ComposerKeysTests holds only the rule): an Enter
+    /// in KeyDown, which the box's own Enter comes before, so Enter writes a line and never sends; a composer that takes no
+    /// line; an Enter that is handled only after the send or the edit, so the box also writes its own line and the sent
+    /// words come back as a draft; a box with no mark of a word in the making, so the Enter that takes a Japanese word
+    /// sends the half-written message; a repeat of a held Enter that sends from the composer; and a quote's reply card that
+    /// keeps the place of its most lines and not of its height.</summary>
+    [TestMethod]
+    public void EachBoxThatTakesLinesGivesThemWithNewLines()
+    {
+        var field = Source("Pages/Field.cs");
+        Assert.Contains("            AcceptsReturn = composer,\n", field, "a composer takes lines");
+        Assert.Contains("        if (composer)\n        {\n            // Before the box's own Enter, which writes a new line in a box that takes them (the Mac's onKeyPress).\n"
+                        + "            box.PreviewKeyDown += Key;\n", field, "a composer's Enter comes before the box's own");
+        Assert.Contains("            box.TextCompositionStarted += (_, _) => composing = true;\n", field, "a composer marks a word in the making");
+        var enter = Method(field, "internal static bool Enter(");
+        Assert.Contains("held: e.KeyStatus.WasKeyDown", enter, "a repeat of a held Enter");
+        Before(enter, "e.Handled = true;", "if (press.Does == EnterDoes.Nothing) return false;", "a repeat is handled");
+        Before(enter, "e.Handled = true;", "if (press.Edit is not { } edit) return true;", "the send is handled");
+        Before(enter, "e.Handled = true;", "box.SelectedText = edit.Insert;", "the new line is handled");
+        Assert.Contains("public string Text => BoxDraft.Lines(box.Text);", field);
+        Assert.Contains("composing = false;", Method(field, "public void Load(string draft)"), "a new draft ends the mark");
+        Assert.Contains("composing = false;", Method(field, "public void Clear()"), "and so does an empty box");
+        Assert.Contains("box.LostFocus += (_, _) => composing = false;", field, "and a lost focus");
+        var quotes = Source("Pages/ChatQuoteUI.cs");
+        Assert.AreEqual(2, System.Text.RegularExpressions.Regex.Count(quotes, @"AcceptsReturn = true,"), "the reply box and the chip's editor");
+        Assert.Contains("var reply = BoxDraft.Lines(input.Text).Trim();", quotes, "the reply box");
+        Assert.Contains("        input.TextCompositionStarted += (_, _) => composing = true;\n", quotes, "the reply box marks a word in the making");
+        Assert.Contains("input.PreviewKeyDown += (_, e) =>\n        {\n            if (Field.Enter(input, lines: true, composing, e)) Commit();", quotes,
+                        "the reply box's Enter comes before the box's own");
+        Assert.Contains("input.LostFocus += (_, _) => composing = false;", quotes);
+        Assert.Contains("card.SizeChanged += (_, e) => replyPopup.VerticalOffset = Top(e.NewSize.Height);", quotes,
+                        "the reply card's place follows its height (ComposerKeys.ReplyCardTop)");
+        Assert.Contains("if (save) onSave(item.Id, BoxDraft.Lines(box.Text));\n                Render();", quotes,
+                        "the chip's editor closes itself after a save too: a reply that did not change keeps the chip (QuoteChipKeeper)");
+        Before(Method(quotes, "private void Render()"), "AcceptsReturn = true,", "box.Text = item.Reply;",
+               "the chip's editor takes lines before it gets the reply");
+        Assert.Contains("            box.TextCompositionStarted += (_, _) => composing = true;\n", quotes, "the chip's editor marks a word in the making");
+        Assert.Contains("box.PreviewKeyDown += (_, e) =>\n            {\n                if (Field.Enter(box, lines: true, composing, e)) Finish(true);", quotes,
+                        "the chip's editor's Enter comes before the box's own");
+        Assert.Contains("box.LostFocus += (_, _) =>\n            {\n                composing = false;\n                Finish(true);", quotes,
+                        "the chip's editor ends the mark at a lost focus");
+    }
+
+    /// <summary>**A chip's editor stays open while the page draws again** (PC reader 1 of composer-newline, S3;
+    /// ComposerKeysTests.AnOpenChipEditorOutlivesAPageDraw holds the keeper): each box keeps its chips across draws and
+    /// puts them in its panel with no chip taken out that stays. The bug: a page that makes new chips at each draw, or a
+    /// box that empties its panel, so the editor closes while he writes in it (every 15 s in the sample's app).</summary>
+    [TestMethod]
+    public void TheQuoteChipsOfABoxOutliveItsDraws()
+    {
+        var show = Method(Source("Pages/Field.cs"), "public void ShowQuoteChips(");
+        Assert.Contains("QuoteChipKeeper<UIElement>.Place(quoteChips.Children, quoteViews.Views(key, quotes, make));", show);
+        Assert.DoesNotContain("Children.Clear()", show, "the panel is never emptied");
+        Assert.Contains("composer.ShowQuoteChips(composerKey, model.Composer.Quotes, q => new QuoteChipView(", Source("Pages/ChatPage.cs"));
+        Assert.Contains("guidance.ShowQuoteChips(composerKey, next.QuotesFor(composerKey), q => new QuoteChipView(", Source("Pages/TasksPages.cs"));
     }
 
     /// <summary>**A new set of the key card's rows moves no field** (the readers of PC piece U5d, SHOULD 6; the 960 fault of
@@ -881,7 +1044,7 @@ public sealed class WindowRulesTests
         var take = Method(guard, "public bool TakeKey(");
         Before(take, "if (!save(", "Held = null;", "the hold stays for a card that did not open");
         var kept = Method(field, "private void Kept()");
-        Before(kept, "Typed?.Invoke(box.Text);", "KeepPressed?.Invoke();", "the store has the words before his choice");
+        Before(kept, "Typed?.Invoke(Text);", "KeepPressed?.Invoke();", "the store has the words before his choice");
         var clipboard = Method(guard, "internal static string? Clipboard(");
         Assert.Contains("GlobalSize(data)", clipboard);
         Assert.Contains("Marshal.PtrToStringUni(at, length)", clipboard);

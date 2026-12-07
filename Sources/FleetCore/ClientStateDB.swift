@@ -165,6 +165,7 @@ public final class ClientStateDB: @unchecked Sendable {
             CREATE TABLE IF NOT EXISTS history_heads(kind TEXT PRIMARY KEY,mark TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS block_marks(kind TEXT NOT NULL, block INTEGER NOT NULL, mark TEXT NOT NULL,
                 PRIMARY KEY(kind,block)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS epochs(kind TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
             """)
         try writer.exec("""
             CREATE INDEX IF NOT EXISTS chat_window ON rows(
@@ -235,7 +236,7 @@ public final class ClientStateDB: @unchecked Sendable {
 
     private func exec(_ sql: String) throws { try writer.exec(sql) }
 
-    enum Arg { case text(String), integer(Int64), json(Data) }
+    enum Arg { case text(String), integer(Int64), double(Double), json(Data) }
 
     @discardableResult
     private func run(_ sql: String, _ args: [Arg] = [], record: Bool = true, row: (OpaquePointer) throws -> Void = { _ in }) throws -> Int {
@@ -330,6 +331,7 @@ public final class ClientStateDB: @unchecked Sendable {
                 let at = Int32(i + 1)
                 switch argument {
                 case .integer(let value): rc = sqlite3_bind_int64(statement, at, value)
+                case .double(let value): rc = sqlite3_bind_double(statement, at, value)
                 case .text(let value):
                     rc = value.withCString { sqlite3_bind_text(statement, at, $0, Int32(value.utf8.count), copy) }
                 case .json(let bytes):
@@ -456,6 +458,21 @@ public final class ClientStateDB: @unchecked Sendable {
         metaLock.withLock { historyWrites += 1 }
     }
 
+    /// Under `lock` inside an active SQLite write transaction: atomically advance the persisted monotonic epoch `kind`
+    /// (`"history"` on any history/mask write; `"version"` on destructive/mask/overwrite transitions) so WAL readers
+    /// observe epoch updates in the exact same committed snapshot as `history` and `meta` (CLI-06).
+    private func bumpEpoch(_ kind: String) throws {
+        try run("INSERT INTO epochs VALUES(?,1) ON CONFLICT(kind) DO UPDATE SET n=n+1", [.text(kind)], record: false)
+    }
+
+    private static func storedEpoch(_ connection: Connection, kind: String) throws -> Int64 {
+        var n: Int64 = 0
+        try connection.run("SELECT n FROM epochs WHERE kind=?", [.text(kind)], record: false) {
+            n = sqlite3_column_int64($0, 0)
+        }
+        return n
+    }
+
     /// Outside `lock`, after a commit that cleared or changed `history`: drop decoded older rows from RAM immediately
     /// (preserving mask hygiene without nesting `cardsLock` inside the writer `lock`).
     private func clearOlderCache() {
@@ -513,16 +530,21 @@ public final class ClientStateDB: @unchecked Sendable {
         private let loads: Count
         /// The logins' mark of this reading's snapshot (`mask`), which a read at a later cursor must find unchanged.
         private let mask: String?
+        /// Persisted SQLite `"version"` epoch observed in the same WAL snapshot as `cursor` and `mask` (CLI-06).
+        private let epoch: Int64
         fileprivate init(reader: Reader, cursor: Cursor, loads: Count) throws {
             self.reader = reader
             self.cursor = cursor
             self.loads = loads
-            mask = try reader.read { (connection: Connection) -> String? in
-                try Version.transaction(connection, cursor) { (seq: Int64?) -> String? in
+            let opened: (mask: String?, epoch: Int64) = try reader.read { connection in
+                try Version.transaction(connection, cursor) { seq in
                     guard seq == cursor.seq else { throw Failure.gap }
-                    return try ClientStateDB.heldMask(connection)
+                    return (try ClientStateDB.heldMask(connection),
+                            try ClientStateDB.storedEpoch(connection, kind: "version"))
                 }
             }
+            mask = opened.mask
+            epoch = opened.epoch
         }
 
         /// Under the reader's lock: `body` in one read transaction, which ends before it returns, with the number of the
@@ -537,11 +559,13 @@ public final class ClientStateDB: @unchecked Sendable {
 
         /// Under the reader's lock: `body` in one read transaction; `exact` when the cache holds this cursor, else it
         /// holds a later one of the same database and logins (only then is the header read for its `mask`). Any other
-        /// cursor: `gap`.
+        /// cursor, or any destructive/mask history epoch change in SQLite, throws `gap`.
         private func read<T>(_ body: (_ connection: Connection, _ exact: Bool) throws -> T) throws -> T {
             try reader.read { connection in
                 try Self.transaction(connection, cursor) { seq in
-                    guard let seq, seq >= cursor.seq, try seq == cursor.seq || ClientStateDB.heldMask(connection) == mask
+                    guard let seq, seq >= cursor.seq,
+                          try ClientStateDB.storedEpoch(connection, kind: "version") == epoch,
+                          try seq == cursor.seq || ClientStateDB.heldMask(connection) == mask
                     else { throw Failure.gap }
                     return try body(connection, seq == cursor.seq)
                 }
@@ -671,7 +695,9 @@ public final class ClientStateDB: @unchecked Sendable {
         }
     }
 
-    public func version(_ cursor: Cursor) throws -> Version { try Version(reader: reader, cursor: cursor, loads: loads) }
+    public func version(_ cursor: Cursor) throws -> Version {
+        try Version(reader: reader, cursor: cursor, loads: loads)
+    }
 
     /// For a test: the plan of each statement of the narrow read of `kind` by `field` (`Version.narrowSQL`).
     func narrowPlans(kind: String, field: String) throws -> [String] {
@@ -702,6 +728,15 @@ public final class ClientStateDB: @unchecked Sendable {
     /// The committed cursor from the WAL `reader` connection (`record: false`), closing the microsecond race between
     /// SQLite `COMMIT` and `keepCursor()` for `boardReading`'s final cursor guard.
     func committedCursor() throws -> Cursor? { try reader.read { try Self.storedCursor($0) } }
+
+    /// The committed `"history"` epoch from SQLite WAL (`record: false`), used by `boardReading` to detect concurrent
+    /// history writes (`putBlock`, `removeBlocks`, mask clears) without post-commit races (CLI-06).
+    func committedHistoryEpoch() throws -> Int64 { try reader.read { try Self.storedEpoch($0, kind: "history") } }
+
+    /// Atomically reads committed cursor and `"history"` epoch in one WAL read transaction (`record: false`).
+    func committedCursorAndHistoryEpoch() throws -> (cursor: Cursor?, epoch: Int64) {
+        try reader.snapshot { (try Self.storedCursor($0), try Self.storedEpoch($0, kind: "history")) }
+    }
 
     private func includes(_ kind: Kind) -> Bool {
         view == .desktop || [.tasks, .needs, .agents, .holds, .outcomes].contains(kind)
@@ -754,6 +789,8 @@ public final class ClientStateDB: @unchecked Sendable {
             cleared = previous != db || mask == nil || previousMask != mask
             if cleared {
                 try exec("DELETE FROM history; DELETE FROM block_marks; DELETE FROM history_heads")
+                try bumpEpoch("history")
+                try bumpEpoch("version")
             }
             header.removeValue(forKey: "reset")
             // with the older blocks gone the counts are the window's alone, counted again; else the new window's share
@@ -794,6 +831,8 @@ public final class ClientStateDB: @unchecked Sendable {
             let valid = try run("SELECT 1 WHERE ?1->>'$.db'=?2 AND ?1->>'$.from'=?3 AND ?1->>'$.mark'=?4",
                                 [.json(data), .text(db), .integer(Int64(from)), .text(mark)])
             guard valid == 1 else { throw Failure.invalid }
+            let existed = try run("SELECT 1 FROM block_marks WHERE kind=? AND block=?",
+                                  [.text(list), .integer(Int64(from))], record: false) > 0
             for kind in kinds {
                 try run("DELETE FROM history WHERE kind=? AND block=?", [.text(kind.rawValue), .integer(Int64(from))])
                 try run("""
@@ -804,6 +843,8 @@ public final class ClientStateDB: @unchecked Sendable {
             }
             try run("INSERT OR REPLACE INTO block_marks VALUES(?,?,?)",
                     [.text(list), .integer(Int64(from)), .text(mark)])
+            try bumpEpoch("history")
+            if existed { try bumpEpoch("version") }
         }
         clearOlderCache()
     }
@@ -855,6 +896,8 @@ public final class ClientStateDB: @unchecked Sendable {
                 }
                 try run("DELETE FROM block_marks WHERE kind=? AND block=?", [.text(list), .integer(Int64(block))])
             }
+            try bumpEpoch("history")
+            try bumpEpoch("version")
         }
         clearOlderCache()
     }
@@ -947,6 +990,15 @@ public final class ClientStateDB: @unchecked Sendable {
             for (name, value) in head {
                 guard name.allSatisfy({ $0.isLetter || $0 == "_" }) else { throw Failure.invalid }
                 try run("UPDATE meta SET head=json_set(head,?,json(?))", [.text("$.\(name)"), .json(try Self.json(value))])
+            }
+            if masks {
+                // CLI-06: a mask change or removal in a delta invalidates older blocks and must scrub them from disk and WAL.
+                try exec(Self.keptCountsDrop)
+                try exec("DELETE FROM history; DELETE FROM block_marks; DELETE FROM history_heads")
+                try exec(Self.keptCountsMake)
+                try bumpEpoch("history")
+                try bumpEpoch("version")
+                truncatePending = true
             }
             try run("UPDATE meta SET seq=?", [.integer(seq)])
             return true

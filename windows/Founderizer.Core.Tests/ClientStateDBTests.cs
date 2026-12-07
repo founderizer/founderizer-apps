@@ -425,7 +425,7 @@ public sealed class ClientStateDBTests
         Assert.IsNull(db.VisibleBoard(indexed, null, null, 10, expanded: false));
         Assert.IsNull(db.SidebarAgent(indexed, legacy.Fleet!.Agents[0].Name));
         Assert.IsNull(db.TasksForNeeds(indexed));
-        Assert.IsNull(db.VisibleNeeds(indexed, new HashSet<long>(), null, null, 10));
+        Assert.IsNull(db.VisibleNeeds(indexed, new HashSet<long>(), new HashSet<long>(), null, null, 10));
         Assert.AreEqual(Screens.Board(legacy, ActivityPeriod.All, null, SampleFleet.Clock, SampleFleet.Utc, limit: 1),
                         Screens.Board(indexed, ActivityPeriod.All, null, SampleFleet.Clock, SampleFleet.Utc, limit: 1));
         Assert.AreEqual(Screens.Needs(legacy, chosen: 1, order: null, SampleFleet.Clock, SampleFleet.Utc, limit: 1),
@@ -885,5 +885,85 @@ public sealed class ClientStateDBTests
         await store.RefreshAsync();
         Assert.AreEqual(1, Volatile.Read(ref scrubbed), "new logins take the chat that no file holds");
         Assert.AreEqual("Line 2", store.State.Chats["manager"].Items.Single().Text);
+    }
+
+    [TestMethod]
+    public void RolledBackSnapshotLeavesInMemoryHistoryCacheConsistent()
+    {
+        // CLI-06: ApplySnapshot mutates history cache only after SQLite COMMIT so a rollback never poisons
+        // indexedHistory / historyLoaded and skips clearing rolled-back history rows.
+        using var db = new ClientStateDB(Path.Combine(folder, "state-rollback"));
+        var snap1 = SampleFleet.Snapshot(db: "db1");
+        snap1["seq"] = 1;
+        snap1["mask"] = "m1";
+        var snapBytes = Encoding.UTF8.GetBytes(snap1.ToJsonString());
+        db.ApplySnapshot(snapBytes);
+        var fleet1 = HubDecode.Snapshot(snapBytes);
+        var baseline = db.VisibleBoard(new StoreState { Fleet = fleet1, Ended = null }, null, null, 50, expanded: true);
+        Assert.IsNotNull(baseline);
+        var baseDone = baseline.Counts[ActivityColumn.Done];
+
+        var endedTask = new MobileTaskHead(900, "Old ended task", "completed", "manager", "manager", 1, 10);
+        var stateWithEnded = new StoreState { Fleet = fleet1, Ended = new EndedReading("db1", "archive", [endedTask]) };
+        var board1 = db.VisibleBoard(stateWithEnded, null, null, 50, expanded: true);
+        Assert.IsNotNull(board1);
+        Assert.AreEqual(baseDone + 1, board1.Counts[ActivityColumn.Done]);
+        Assert.IsTrue(board1.Columns[ActivityColumn.Done].Any(t => t.Id == 900));
+
+        // Malformed snapshot for db2 triggers DELETE FROM history inside the transaction then throws and rolls back.
+        var broken = Encoding.UTF8.GetBytes("""{"db":"db2","seq":2,"tasks":"not-an-array"}""");
+        Assert.ThrowsExactly<JsonException>(() => db.ApplySnapshot(broken));
+        Assert.AreEqual(new StateCursor("db1", 1), db.Cursor);
+
+        // Passing Ended = null must NOT short-circuit on poisoned (indexedHistory == null && historyLoaded == true);
+        // it must clear the rolled-back history row from SQLite.
+        var stateNoEnded = new StoreState { Fleet = fleet1, Ended = null };
+        var board2 = db.VisibleBoard(stateNoEnded, null, null, 50, expanded: true);
+        Assert.IsNotNull(board2);
+        Assert.AreEqual(baseDone, board2.Counts[ActivityColumn.Done], "rolled-back history must be cleared when Ended becomes null");
+        Assert.IsFalse(board2.Columns[ActivityColumn.Done].Any(t => t.Id == 900));
+    }
+
+    [TestMethod]
+    public void ApplyDeltaRollbackTombstoneOrderAndMaskChangeStayConsistent()
+    {
+        // CLI-06: (1) rolled-back ApplyDelta leaves caches intact and resets tx state, (2) tombstones run before
+        // changes so a key in both keeps its new value, (3) header/mask delta wipes history/rows/chats and caches.
+        using var db = new ClientStateDB(Path.Combine(folder, "state-delta-hardening"));
+        var snap = SampleFleet.Snapshot(db: "db1");
+        snap["seq"] = 1;
+        snap["mask"] = "m1";
+        var snapBytes = Encoding.UTF8.GetBytes(snap.ToJsonString());
+        db.ApplySnapshot(snapBytes);
+        var fleet1 = HubDecode.Snapshot(snapBytes);
+        var endedTask = new MobileTaskHead(901, "Archived task", "completed", "manager", "manager", 1, 10);
+        var withEnded = new StoreState { Fleet = fleet1, Ended = new EndedReading("db1", "archive", [endedTask]) };
+        var b0 = db.VisibleBoard(withEnded, null, null, 50, expanded: true);
+        Assert.IsNotNull(b0);
+        Assert.IsTrue(b0.Columns[ActivityColumn.Done].Any(t => t.Id == 901));
+
+        // 1. Rolled-back delta (throws during changes after tombstone) must not corrupt cursor or caches.
+        var badDelta = Encoding.UTF8.GetBytes("""{"db":"db1","since":1,"seq":2,"reset":false,"tombstones":[{"kind":"tasks","key":"1"}],"changes":[{"kind":"tasks","key":"2"}]}""");
+        Assert.ThrowsExactly<KeyNotFoundException>(() => db.ApplyDelta(badDelta));
+        Assert.AreEqual(new StateCursor("db1", 1), db.Cursor);
+
+        // 2. Same key in both tombstones and changes: tombstones run first, so new value stays present.
+        var replacedJson = JsonSerializer.Serialize(new MobileTaskHead(777, "Replaced", "working", "manager", "manager", 1, 2), CoreJson.Default.MobileTaskHead);
+        var bothDelta = Encoding.UTF8.GetBytes($$"""{"db":"db1","since":1,"seq":2,"reset":false,"tombstones":[{"kind":"tasks","key":"777"}],"changes":[{"kind":"tasks","key":"777","value":{{replacedJson}}}]}""");
+        db.ApplyDelta(bothDelta);
+        Assert.AreEqual(new StateCursor("db1", 2), db.Cursor);
+        var bBoth = db.VisibleBoard(new StoreState { Fleet = fleet1 with { Seq = 2 }, Ended = withEnded.Ended }, null, null, 50, expanded: true);
+        Assert.IsNotNull(bBoth);
+        Assert.IsTrue(bBoth.Columns[ActivityColumn.InProgress].Any(t => t.Id == 777), "tombstones must run before changes");
+
+        // 3. Header/mask change inside ApplyDelta must clear history, rows, and chats and reset caches.
+        db.RememberChat("manager", [], Chat("Secret message before mask change"));
+        Assert.AreEqual(1, db.ReadChatWindow("manager", 30).Count);
+        var maskDelta = Encoding.UTF8.GetBytes("""{"db":"db1","since":2,"seq":3,"reset":false,"tombstones":[],"changes":[{"kind":"header","key":"mask","value":"m2"}]}""");
+        db.ApplyDelta(maskDelta);
+        Assert.AreEqual(0, db.ReadChatWindow("manager", 30).Count, "mask change in delta must clear cached chat rows");
+        var bAfterMask = db.VisibleBoard(new StoreState { Fleet = fleet1 with { Seq = 3 }, Ended = null }, null, null, 50, expanded: true);
+        Assert.IsNotNull(bAfterMask);
+        Assert.IsFalse(bAfterMask.Columns[ActivityColumn.Done].Any(t => t.Id == 901), "mask change in delta must wipe history");
     }
 }

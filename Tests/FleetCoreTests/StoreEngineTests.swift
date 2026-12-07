@@ -268,4 +268,37 @@ struct StoreEngineTests {
         await second.value
         #expect(lanes.went == ["a", "b"] && lanes.waiters.scopes.isEmpty)
     }
+
+    /// CLI-06: Same-watch follow refreshes links, and overflowing framesHeld drops all frames cleanly instead of retaining a gapped tail.
+    @Test func followRefreshesLinksOnSameWatchAndOverflowDropsGappedFrames() async throws {
+        let engine = StoreEngine(), firstFeed = Feed(), secondFeed = Feed()
+        let next = try #require(LiveToken("boot.2.1"))
+        let gate = AsyncStream<Void>.makeStream()
+        let links1 = StoreEngine.Links(
+            cursor: { ClientStateDB.Cursor(db: $0.database, seq: 1) },
+            stream: { _, _, _ in try await Task.sleep(for: .seconds(60)) },
+            wait: { _, _ in
+                for await _ in gate.stream { break }
+                return .token(next)
+            },
+            takesFrames: { true },
+            wake: { firstFeed.wakes.append($0) })
+        await engine.follow(hub: Self.hub, database: "db", token: Self.first, stream: false, order: 1, links: links1)
+        // Updating links on the same (hub, database, stream) watch replaces the wake callback.
+        await engine.follow(hub: Self.hub, database: "db", token: Self.first, stream: false, order: 2, links: secondFeed.links())
+        gate.continuation.yield()
+        gate.continuation.finish()
+        try await until { secondFeed.wakes.count == 1 }
+        #expect(secondFeed.wakes == [next] && firstFeed.wakes.isEmpty)
+        await engine.stop(order: 3)
+
+        // Overflowing framesHeld (> 256 frames) must clear the queue to 0 rather than leaving frame #257 with a gap.
+        let big = Feed()
+        big.frames = (0...(StoreEngine.framesHeld + 2)).map { Data("\($0)".utf8) }
+        await engine.follow(hub: Self.hub, database: "db", token: Self.first, stream: true, order: 4, links: big.links())
+        try await until { big.streams == 1 && !big.wakes.isEmpty }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await engine.framesWaiting == 0)
+        await engine.stop(order: 5)
+    }
 }

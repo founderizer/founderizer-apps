@@ -16,9 +16,25 @@ public final class ScreenRelay: @unchecked Sendable {
     private let request: ScreenSharingConnection
     private let source: DispatchSourceRead
     private let lock = NSLock()
-    private var sockets: Set<Int32> = []
-    private var refusedGreeting = false
-    private var stopped = false
+    /// Under `lock`: the relay listens with the sockets of the connections that it passes on, or it closed for good.
+    private var life: Life = .listening(sockets: [])
+    /// Under `lock`: what the greetings of its connections were.
+    private var line: Line = .unread
+
+    private enum Life {
+        case listening(sockets: Set<Int32>)
+        case closed
+    }
+
+    /// **The greetings that the relay read**: none yet, only x11vnc's, or another one. Another one is kept for the
+    /// relay's whole life, whatever greetings come after it: a second program answered that tunnel's port once, so
+    /// the next press ends this relay and its tunnel and opens new ones (`ScreenSharingTunnels`), and never trusts
+    /// this one again.
+    private enum Line {
+        case unread
+        case expected
+        case foreign
+    }
 
     /// Listens on a free port of 127.0.0.1 for the tunnel's port `inner`, or nil when no port could be opened.
     public init?(inner: Int, request: ScreenSharingConnection) {
@@ -42,15 +58,21 @@ public final class ScreenRelay: @unchecked Sendable {
     }
 
     /// Whether a connection of Screen Sharing met a greeting that is not x11vnc's since the relay began.
-    public var refused: Bool { lock.withLock { refusedGreeting } }
+    public var refused: Bool { lock.withLock { line == .foreign } }
 
-    /// Stops listening and ends every connection that it passes on.
+    /// A relay that its owner let go of without `close` closes its port: the listening socket and its source would
+    /// else stay for the life of the process. (A connection that it passes on holds the relay until it ends.)
+    deinit { close() }
+
+    /// Stops listening and ends every connection that it passes on. A second call does nothing.
     public func close() {
-        lock.withLock {                         // under the lock: `finish` takes a socket out before it closes it
-            stopped = true
+        let wasListening: Bool = lock.withLock {    // under the lock: `finish` takes a socket out before it closes it
+            guard case .listening(let sockets) = life else { return false }
             for fd in sockets { shutdown(fd, SHUT_RDWR) }
+            life = .closed
+            return true
         }
-        source.cancel()
+        if wasListening { source.cancel() }
     }
 
     private static func loopback(port: UInt16) -> sockaddr_in {
@@ -65,8 +87,9 @@ public final class ScreenRelay: @unchecked Sendable {
     /// Keeps `fd` among the open connections, or says no once the relay stopped.
     private func track(_ fd: Int32) -> Bool {
         lock.withLock {
-            guard !stopped else { return false }
+            guard case .listening(var sockets) = life else { return false }
             sockets.insert(fd)
+            life = .listening(sockets: sockets)
             return true
         }
     }
@@ -101,8 +124,14 @@ public final class ScreenRelay: @unchecked Sendable {
         var banner = [UInt8](repeating: 0, count: 12)
         let count = connected == 0 ? recv(server, &banner, banner.count, MSG_WAITALL) : -1
         let greeting = request.greeting(Array(banner.prefix(max(count, 0))))
+        lock.withLock {
+            switch (line, greeting) {
+            case (_, .foreign): line = .foreign
+            case (.unread, .expected): line = .expected
+            default: break
+            }
+        }
         guard greeting == .expected, banner.withUnsafeBytes({ send(client, $0) }) else {
-            if greeting == .foreign { lock.withLock { refusedGreeting = true } }
             finish(client, server)
             return
         }
@@ -142,8 +171,10 @@ public final class ScreenRelay: @unchecked Sendable {
 
     private func finish(_ client: Int32, _ server: Int32?) {
         lock.withLock {
+            guard case .listening(var sockets) = life else { return }
             sockets.remove(client)
             if let server { sockets.remove(server) }
+            life = .listening(sockets: sockets)
         }
         Darwin.close(client)
         if let server { Darwin.close(server) }

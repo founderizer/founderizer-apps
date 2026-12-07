@@ -14,9 +14,21 @@ extension FleetStore {
     /// (fix round 3, item 33: Servers said one outage three times).
     var hubNoticeShows: Bool { connectionError != nil || staleNoticeShows }
     var storageCause: String? { storageCauses.flatMap { $0.words == storageError ? $0.cause : nil } }
+    /// **The cache of this reading**, found once for it, for its heads of the blocks and its open cache
+    /// (`clientStateKept`): the board, the asks, the chats' waits and the card Work ask for it many times at each draw.
+    /// A delta that a read writes into the cache meanwhile moves its cursor past the reading, and ends it, as before.
     var clientStateDB: ClientStateDB? {
-        guard let state, let window = lastWindow, window.db == state.db, window.seq == state.seq else { return nil }
-        return indexedCache(for: window)
+        guard let state, let window = lastWindow, window.db == state.db, let seq = window.seq, seq == state.seq else {
+            return nil
+        }
+        let open = cursorCache.store.map { ObjectIdentifier($0) }
+        if let kept = clientStateKept, kept.reading == readingCount, kept.heads == indexedHeadsVersion, kept.store == open {
+            guard let cache = kept.cache, (try? cache.cursor()) == .init(db: window.db, seq: seq) else { return nil }
+            return cache
+        }
+        let cache = indexedCache(for: window)
+        clientStateKept = (readingCount, indexedHeadsVersion, open, cache)
+        return cache
     }
 
     func indexedCache(for window: HubState) -> ClientStateDB? {
@@ -61,41 +73,65 @@ extension FleetStore {
     /// October 2026: "never for one short break", and 17 November 2026): a reading is old once the hub has left the app
     /// for 30 seconds with no answer, whatever its reads did meanwhile, and the hub's own notice comes at that moment
     /// (`watchBreak`, `HubReach.tells`). A control writes only within 12 seconds of the last answer (`writesNow`).
-    var isFresh: Bool {
-        guard state != nil, connectionError == nil else { return false }
-        return StateReading.isCurrent(held: readHeld, sinceAnswer: sinceAnswer, firstReadEnded: firstReadEnded)
-    }
+    var isFresh: Bool { freshness.isFresh }
     /// **The seconds since the hub's last answer of this launch**, or nil before the first one. They are counted on the
     /// Mac's uptime, which stops while the Mac sleeps: a Mac that wakes up starts no break, its first read comes at
     /// once, and the reading on the screen is old only when the hub then leaves it one whole break with no answer. Its
     /// agents' work rests until the hub's first answer after the wake (`marksMove`).
-    var sinceAnswer: TimeInterval? {
-        // Read, so that a view that asks draws again at the end of each read and of each break (`clock`).
-        _ = clock
-        return answeredUptime.map { max(0, ProcessInfo.processInfo.systemUptime - $0) }
-    }
+    var sinceAnswer: TimeInterval? { answeredUptime.map { max(0, ProcessInfo.processInfo.systemUptime - $0) } }
     /// **An agent's work moves on the screen** (`StateReading.workMoves`): the reading is current, and the hub answered
     /// to a read that began after the Mac's last wake. Only the motion of an agent's work reads it: its glyph, the line
     /// of its sidebar row, the chat's "Thinking" and the marks of its work, which rest in their colour, with no dot,
     /// while it is false. Every look follows `isFresh`, so a wake shows nothing new.
-    var marksMove: Bool { StateReading.workMoves(stateIsCurrent: isFresh, readBegan: lastAnswer, wokeAt: wokeAt) }
-    /// The hub answered this launch, within the last 12 seconds on the wall clock, and no connection notice stands. A
+    var marksMove: Bool { freshness.marksMove }
+    /// The hub answered this launch, within the last 12 seconds on the continuous clock (`answeredAt`), and no connection notice stands. A
     /// read that is slow or failed once leaves a write as it was (fix round 3b): the old look is the reading's, and a
     /// write has its own answer. **Not one break** (`StateReading.limit`): a write waits quietly for the hub's next
     /// answer, and never goes on a reading that is 25 seconds old, or one from before the Mac slept.
-    var answersWrites: Bool {
-        guard state != nil, connectionError == nil, let lastSuccess else { return false }
-        return max(clock, Date()).timeIntervalSince(lastSuccess) < Self.writesWithin
-    }
+    var answersWrites: Bool { freshness.answersWrites }
     /// **A control may write now** (its `canChange`, `canWrite`, its `.disabled`): the reading is current, and while
     /// the app runs the hub answered within the last 12 seconds. A reading is current for one break of the hub
     /// (`StateReading.limit`, 30 s), and a write never went on one more than 12 seconds old: 12 to 30 seconds into a
     /// break, a control waits greyed, as it does while a change of it is on its way, and says nothing. Before the
     /// launch's first answer it follows the reading, as before: no control greys out for the moment of that read.
-    var writesNow: Bool {
-        guard isFresh else { return false }
-        guard let lastSuccess else { return true }
-        return max(clock, Date()).timeIntervalSince(lastSuccess) < Self.writesWithin
+    var writesNow: Bool { freshness.writesNow }
+    /// The hub's answer at `answered` is within `writesWithin`, on the clock that counts the Mac's sleep and never goes
+    /// back (`answeredAt`): the wall clock let a write go on an old reading once it was set back.
+    func writesWithin(_ answered: ContinuousClock.Instant) -> Bool {
+        ContinuousClock.now - answered < .seconds(Self.writesWithin)
+    }
+
+    /// **The marks of freshness, by their rules, at each change of what they read** (`freshness`): of the state, of the
+    /// connection's notice, of the reads (their end, their hold, the first one's end, the hub's answers) and of the
+    /// Mac's wake, and at the end of the 12 seconds of writes (`watchWrites`) and of a break (`watchBreak`). The rules
+    /// are the ones the marks read at each draw before; a view now draws again only when one of them changes.
+    func syncFreshness() {
+        let shown = state != nil && connectionError == nil
+        let fresh = shown && StateReading.isCurrent(held: readHeld, sinceAnswer: sinceAnswer, firstReadEnded: firstReadEnded)
+        let recent = answeredAt.map { writesWithin($0) }
+        let next = FreshnessState(isFresh: fresh,
+                                  marksMove: StateReading.workMoves(stateIsCurrent: fresh, readBegan: lastAnswer, wokeAt: wokeAt),
+                                  answersWrites: shown && recent == true,
+                                  writesNow: fresh && recent ?? true,
+                                  hasAnswered: lastSuccess != nil,
+                                  connecting: !fresh && lastSuccess == nil && refreshing)
+        if freshness != next { freshness = next }
+    }
+
+    /// **The 12 seconds of writes end at their moment** (`answersWrites`, `writesNow`), with no read of the hub to
+    /// mark it: a hub that stops answering greys the controls 12 seconds after its last answer, as each draw found it.
+    /// At each change of `answeredAt`, on its clock.
+    func watchWrites() {
+        writesEnd?.cancel()
+        guard let answered = answeredAt else { writesEnd = nil; return }
+        let left: Duration = .seconds(Self.writesWithin) - (ContinuousClock.now - answered)
+        guard left > .zero else { writesEnd = nil; return }
+        writesEnd = Task { [weak self] in
+            // (a twentieth of a second past the moment, so the rule finds the 12 seconds gone)
+            do { try await Task.sleep(for: left + .milliseconds(50)) } catch { return }
+            guard let self, self.answeredAt == answered else { return }
+            self.syncFreshness()
+        }
     }
     /// Whether a write in `scope` may proceed now without waiting for unrelated scopes.
     func canWrite(in scope: OutboxScope) -> Bool {
@@ -104,7 +140,6 @@ extension FleetStore {
     /// Nothing is written on a kept reading alone: a write waits for the hub's own answer of this launch, and up to
     /// `Outbox.maxConcurrentScopes` independent scopes may transmit concurrently.
     var canWrite: Bool { answersWrites && storageError == nil && outboxQueue.hasAvailableSlot }
-    var openNeeds: [OwnerNeed] { state?.needs.filter(\.isOpen) ?? [] }
     /// The task of the card's task level, for its thread's reading (`taskFiles` and its kin).
     var currentTask: FleetTask? {
         guard let id = detail?.shown.task else { return nil }
@@ -112,9 +147,9 @@ extension FleetStore {
     }
     var canRetry: Bool { pending.map { canRetry($0) } ?? false }
     var connectionLabel: String {
-        if isFresh { return String(l10n: "Connected") }
-        if lastSuccess != nil { return String(l10n: "Disconnected · last state") }
-        return refreshing ? String(l10n: "Connecting") : String(l10n: "Disconnected")
+        if freshness.isFresh { return String(l10n: "Connected") }
+        if freshness.hasAnswered { return String(l10n: "Disconnected · last state") }
+        return freshness.connecting ? String(l10n: "Connecting") : String(l10n: "Disconnected")
     }
 
     /// **An update waits for his press** (D-4): a release of the fleet that the hub offers to take, or a build of this
@@ -190,10 +225,13 @@ extension FleetStore {
             let next = try HubClient.address(addressText)
             guard AppFolders.build.permitsHub(next) else { throw HubError.invalidAddress }
             guard !sending else { return }
-            if next != hub { childThreadRequest = nil; cancelEdit(); endProviderSetups(); state = nil; changesFailedAt = nil; chatTimeline = ChatTimeline(); lastSuccess = nil; answeredUptime = nil; lastAnswer = nil; lastReceipt = nil; sendReceiptsByScope = [:]; controlReceipts = [:]; stopWatching(); stateToken = nil; forgetOlder() }
+            // a read that began before this connect comes in no more, also one of the same hub (`readState`)
+            hubGeneration &+= 1
+            forceWholeRead = true
+            if next != hub { closeWorkOfAnotherFleet(); state = nil; changesFailedAt = nil; chatTimeline = ChatTimeline(); timelineMark = nil; forgetAnswers(); lastReceipt = nil; sendReceiptsByScope = [:]; controlReceipts = [:]; stopWatching(); stateToken = nil; forgetOlder(); forgetPlacingNotes() }
             // Another hub is not the fleet that this start of the app opened on (`welcomeCovers`), and its error
             // reports go on no answer of the hub before it (W17).
-            if next != hub { welcomePassed = true; ErrorReportsDay.forget() }
+            if next != hub { passWelcome(); ErrorReportsDay.forget() }
             hub = next
             restore.hubMoved(store: self)       // the way back of the first hub ends here, and its upload with it
             // A connect is the owner's own ask (the first run's own search never asks for a hub that "Start again"
@@ -201,12 +239,13 @@ extension FleetStore {
             StartAgain.LeftHubs.forget(next)
             hubAnsweredBefore = Self.answeredHubs.contains(next.absoluteString)
             AppDefaults.store.set(next.absoluteString, forKey: "hubAddress")
-            connectionError = nil; failedReads = 0; readsFail = false; staleNoticeStood = false; readHeld = false
+            reachStartsOver(forgettingError: false)
             await refresh()
             guard hub == next else { return }
             ownerSigning.connected(store: self)
             serverStatements.forHub(next).submit(store: self)
         } catch { lastReadError = error; connectionError = HubReach.words(error, hub: nil).line }
+        syncFreshness()
     }
 
     /// **The app forgets this fleet** (the last step of "Start again", `StartAgain.run`; the owner's "Yes, build it"
@@ -224,20 +263,20 @@ extension FleetStore {
     func forgetFleet(_ fleet: URL, hubServerDeleted: Bool) {
         guard fleet == hub else { return }
         let old = hub, address = old.absoluteString
-        // In memory first: a value that this store writes itself would come back with its next write.
-        childThreadRequest = nil; cancelEdit(); endProviderSetups(); stopWatching()
+        // In memory first: a value that this store writes itself would come back with its next write. No read that is on
+        // its way comes in after this, also when he connects to the same hub again before it ends (`readState`).
+        hubGeneration &+= 1
+        forceWholeRead = true
+        closeWorkOfAnotherFleet(); stopWatching()
         stagedQuotes = [:]
-        state = nil; chatTimeline = ChatTimeline(); lastSuccess = nil; answeredUptime = nil; lastAnswer = nil; lastReceipt = nil
+        state = nil; chatTimeline = ChatTimeline(); timelineMark = nil; forgetAnswers(); lastReceipt = nil
         sendReceiptsByScope = [:]; controlReceipts = [:]
         stateToken = nil
         forgetOlder()
         unwrittenReading = nil; unwrittenKept = [:]
         keptHealth = KeptReading(); keptReleases = KeptReading()
         let bar = "\(address)|"
-        unplaced = unplaced.filter { !$0.hasPrefix(bar) }
-        adding = adding.filter { !$0.hasPrefix(bar) }
-        joinedFor = joinedFor.filter { !$0.key.hasPrefix(bar) }
-        madeFor = madeFor.filter { !$0.key.hasPrefix(bar) }
+        forgetPlacing(of: address)
         pins[address] = nil
         keptPages[address] = nil
         if seenContext.hasPrefix("\(address)\n") { seenContext = ""; seenReplies = [:] }
@@ -292,11 +331,12 @@ extension FleetStore {
         hub = (try? HubClient.address(HubClient.defaultAddress)) ?? old
         restore.hubMoved(store: self)
         addressText = ""
-        hubAnsweredBefore = false; startedWithFleet = false; firstRunHolds = false
+        hubAnsweredBefore = false; welcomeGate = .none; firstRunHolds = false
         // The next first run opens on its welcome page, with none of an earlier one's work (`FirstRunWork`).
         FirstRunWork.drop()
-        connectionError = nil; lastReadError = nil; failedReads = 0; readsFail = false; staleNoticeStood = false; readHeld = false
+        reachStartsOver(forgettingError: true)
         history = PageHistory(); homeChosen = false
+        syncFreshness()
     }
 
     /// The scroll view of a chat, a thread or a knowledge file began to move, or came to rest (`scrollsAsAChat`).
@@ -317,19 +357,24 @@ extension FleetStore {
 
     func readState() async {
         refreshing = true
-        let requestedHub = hub
+        let requestedHub = hub, requestedGeneration = hubGeneration
+        // **This read is still the store's after each wait**: the same hub, and no connect, other hub or "Start again"
+        // since it began (`hubGeneration`), so a read of a fleet that he left never comes in after he connects to the
+        // same hub's address again.
+        func mine() -> Bool { requestedHub == hub && requestedGeneration == hubGeneration }
         // Eight seconds into this read, it is held until a read answers (`readPatience`; fix round 3b, item 17).
         readCount += 1
         let count = readCount, began = ContinuousClock.now
         let held = Task { [weak self, lastReadTook] in
             do { try await Task.sleep(for: max(Self.readPatience, lastReadTook * 2)) } catch { return }
-            guard let self, self.readCount == count, self.refreshing, self.hub == requestedHub else { return }
+            guard let self, self.readCount == count, self.refreshing, self.hub == requestedHub,
+                  self.hubGeneration == requestedGeneration else { return }
             self.readHeld = true
         }
         defer {
             held.cancel()
-            refreshing = false; clock = Date(); lastRead = ProcessInfo.processInfo.systemUptime; launched = true
-            if !firstReadEnded { firstReadEnded = true }
+            refreshing = false; clock = Date(); lastRead = ProcessInfo.processInfo.systemUptime
+            firstReadHasEnded()
         }
         do {
             // Owner API 1.370: only the changes from the window that this Mac holds; the whole window when it holds none
@@ -345,7 +390,7 @@ extension FleetStore {
             if state?.ui_features?.contains(HubClient.streamFeature) == true, let model = await readCache(at: requestedHub) {
                 // The whole window at least once in ten minutes (`StateChanges.cursorWholeDue`), and otherwise the
                 // changes from the cursor that the cache holds: the frames of the stream (`StoreEngine`), or a poll.
-                let resync = StateChanges.cursorWholeDue(lastWhole: lastWholeRead, now: uptime)
+                let resync = forceWholeRead || StateChanges.cursorWholeDue(lastWhole: lastWholeRead, now: uptime)
                 let waiting = await engine.takeFrames(hub: requestedHub, database: state?.db)
                 let frames = resync ? [] : waiting
                 let result: HubClient.StateRead?
@@ -355,18 +400,15 @@ extension FleetStore {
                                                             previous: lastWindow, frames: frames)
                 } catch is ClientStateDB.Failure {
                     // a fault of the cache itself, which the reads again of `cursorReading` did not cure (`dropCache`)
-                    guard requestedHub == hub else { return }
+                    guard mine() else { return }
                     await dropCache(requestedHub)
                     result = try await client.stateReading(at: requestedHub, present: present, asking: ask)
                 }
-                guard requestedHub == hub else { return }
+                guard mine() else { return }
                 if lastWholeRead == nil { lastWholeRead = ProcessInfo.processInfo.systemUptime }
                 guard let result else {
                     // A healthy empty poll advances the connection clock without joining any history.
-                    lastSuccess = Date(); answeredUptime = ProcessInfo.processInfo.systemUptime
-                    lastAnswer = began; lastReadTook = .now - began; watchBreak()
-                    readHeld = false; connectionError = nil; lastReadError = nil
-                    staleNoticeStood = false; failedReads = 0; readsFail = false
+                    readAnswered(at: Date(), uptime: ProcessInfo.processInfo.systemUptime, instant: .now, began: began)
                     readOlder(); readOlderRows()
                     // The state of the last read stands, a frame's message too that came while its send ran: R23's
                     // receipt check runs against it (B6 of R24's round-8 second reader), and the stream of a launch
@@ -381,29 +423,29 @@ extension FleetStore {
             } else {
                 read = try await client.stateReading(at: requestedHub, present: present, asking: ask)
                 if read.state.seq != nil, read.state.ui_features?.contains(HubClient.streamFeature) == true,
-                   requestedHub == hub, let model = await readCache(at: requestedHub) {
+                   mine(), let model = await readCache(at: requestedHub) {
                     do { try model.applySnapshot(read.data) } catch { await dropCache(requestedHub) }
                 }
             }
             let window = read.state, data = read.data
-            guard requestedHub == hub else { return }
+            guard mine() else { return }
             if read.whole { indexedHeads = (try? cursorCache.store?.indexedHeads()) ?? [:] }
             stateWindow = read.window
-            if read.whole { lastWholeRead = ProcessInfo.processInfo.systemUptime }
+            if read.whole { lastWholeRead = ProcessInfo.processInfo.systemUptime; forceWholeRead = false }
             if read.fellBack { changesFailedAt = ProcessInfo.processInfo.systemUptime }
             // The hub answered, so this read is not slow, whatever waits now (`readPatience`), and the reading's age
             // counts from this answer (`lastSuccess`, `sinceAnswer`). A read that is slow already comes in at once.
             let answered = ContinuousClock.now, answeredAt = Date(), answeredUp = ProcessInfo.processInfo.systemUptime
             held.cancel()
             if !readHeld { await readingsRest() }
-            guard requestedHub == hub else { return }
+            guard mine() else { return }
             // The window of the tasks, joined with the blocks of older tasks that this Mac holds (`OlderTasks`): at
             // the first read of a fleet in this start (a connect, a launch that kept no reading), the ones on its disk.
             let generation = olderReads
             if let loading = launchHistory {
                 if window.db == lastWindow?.db {
                     let all = await loading.value
-                    guard requestedHub == hub, generation == olderReads else { return }
+                    guard mine(), generation == olderReads else { return }
                     (older, olderRows) = all
                 }
                 launchHistory = nil
@@ -418,12 +460,33 @@ extension FleetStore {
                                             tasks: needsTasks, rows: needsRows)
                     return KeptHistory.read(files.needed + files.later)
                 }.value
-                guard requestedHub == hub, generation == olderReads else { return }
+                guard mine(), generation == olderReads else { return }
                 if needsTasks { older = OlderTasks(kept: blocks.tasks, db: window.db) }
                 if needsRows { olderRows = OlderRows(kept: blocks.rows, db: window.db) }
             }
+            // **The reading's work with the cache, away from the main thread** (`ReadingPrep`): its version and history,
+            // each agent's newest reply, the board's reading and each agent's open tasks, which held the main thread at
+            // each update of the hub. It counts only while the cache is still this window's when it comes back; else the
+            // main thread reads as before.
+            var prep: ReadingPrep?, versionRead = false
+            if window.seq != nil, let model = indexedCache(for: window) {
+                let sameArchive = window.older_tasks == lastWindow?.older_tasks && window.older_rows == lastWindow?.older_rows
+                let previous = sameArchive ? state : nil, changed = read.changedKeys
+                // **The chats too, when this read makes their timeline again** (`timelineStands`): each one's page, its
+                // count and the blocks of its newest rows, so the chat that he opens next reads nothing on the main
+                // thread. A chat that did not change keeps its decoded rows (`timelineCarries`).
+                let chats = timelineStands(window, cache: model, changedKeys: changed, whole: read.whole) ? nil
+                    : ReadingPrep.Chats(previous: timelineCarries(window, cache: model))
+                let made = await Task.detached(priority: .userInitiated) {
+                    ReadingPrep.make(window: window, model: model, previous: previous, changed: changed, chats: chats)
+                }.value
+                guard mine() else { return }
+                if indexedCache(for: window) === model { prep = made; versionRead = true }
+            }
             let fresh: HubState
-            if let version = try? readVersion(window) {
+            if let prep {
+                fresh = prep.fresh
+            } else if !versionRead, let version = try? readVersion(window) {
                 let sameArchive = window.older_tasks == lastWindow?.older_tasks && window.older_rows == lastWindow?.older_rows
                 fresh = window.withHistory(version, previous: sameArchive ? state : nil, changed: read.changedKeys)
             } else if let keys = read.changedKeys, let shown = state, let previous = lastWindow,
@@ -434,37 +497,32 @@ extension FleetStore {
             }
             lastWindow = window
             if let state, state.db != fresh.db {
-                childThreadRequest = nil; cancelEdit(); endProviderSetups()
+                closeWorkOfAnotherFleet()
                 lastReceipt = nil; sendReceiptsByScope = [:]
                 outboxQueue.endAllSending()
                 wakeEveryWaiter()
             }
             // The outbox survives without a cached state. A failed cleanup stays in memory for the next read.
             pruneOtherGenerations(for: fresh.db)
-            updateTimeline(fresh, window: window)
+            updateTimeline(fresh, window: window, changedKeys: read.changedKeys, whole: read.whole,
+                           warmed: prep?.chats?.timeline)
             notePlacing(fresh)
             // A manager that has its server is no setup that an earlier start left unfinished: the welcome page in
             // front of it is passed for this start, whatever a later reading says.
-            if startedWithFleet, !welcomePassed, fresh.agents.first(where: { $0.role == "manager" })?.placed == true {
-                welcomePassed = true
+            if welcomeGate == .stands, fresh.agents.first(where: { $0.role == "manager" })?.placed == true {
+                passWelcome()
             }
             noteAdded(fresh)
+            pendingPrep = prep
             state = fresh
+            // with the reading and its timeline in place, and before any view draws them: the words of other logins
+            // out of the cache of blocks, then the blocks that the read made ahead in (`settleWords`)
+            settleWords(db: fresh.db, whole: read.whole, ahead: prep?.chats)
             restore.hubRead(fresh.db, at: requestedHub)     // a generation that moved is the landing of a restore
             chooseHome()
             follow(fresh)
             markRepliesSeen()
-            lastSuccess = answeredAt
-            answeredUptime = answeredUp
-            lastAnswer = began
-            watchBreak()
-            lastReadTook = answered - began
-            if readHeld { readHeld = false }
-            connectionError = nil
-            lastReadError = nil
-            staleNoticeStood = false
-            failedReads = 0
-            if readsFail { readsFail = false }
+            readAnswered(at: answeredAt, uptime: answeredUp, instant: answered, began: began)
             // SQLite has already committed every delta. The last full window is the migration
             // and disk-failure fallback for the next launch.
             if !data.isEmpty { keepReading(data) }
@@ -482,18 +540,75 @@ extension FleetStore {
             try confirmReceipts(in: fresh)
             await notifications.update(hub: requestedHub, state: fresh)
         } catch {
-            guard requestedHub == hub else { return }
+            guard mine() else { return }
             // A read of the address of no hub always fails, and that is no news: it does not take away the line about
             // an address that the owner typed in Settings and that was refused (`quietAboutNoHub`).
             if hubIsUnset, case .invalidAddress? = lastReadError as? HubError { return }
-            lastReadError = error
-            failedReads += 1
-            if !readsFail { readsFail = true }
-            ownerSigning.readFailed(store: self)
-            if HubReach.tells(failedReads: failedReads, answeredBefore: state != nil, sinceAnswer: sinceAnswer) {
-                connectionError = HubReach.words(error, hub: requestedHub).line
-            }
+            readFailed(error, at: requestedHub)
         }
+    }
+
+    // MARK: The hub's answers and failures: one step for each
+
+    /// **The hub answered a read** (a reading, or an empty poll of the cursor): the reading's age, the writes' window
+    /// and the watch of the break count from this answer, and no failure, held read or notice of the hub stands. The
+    /// one place that writes them for an answer, so the two ways of an answer cannot say two things.
+    func readAnswered(at wallClock: Date, uptime: TimeInterval, instant: ContinuousClock.Instant,
+                      began: ContinuousClock.Instant) {
+        lastSuccess = wallClock
+        answeredUptime = uptime
+        answeredAt = instant
+        lastAnswer = began
+        watchBreak()
+        lastReadTook = instant - began
+        if readHeld { readHeld = false }
+        if connectionError != nil { connectionError = nil }
+        lastReadError = nil
+        if staleNoticeStood { staleNoticeStood = false }
+        failedReads = 0
+        if readsFail { readsFail = false }
+    }
+
+    /// **A read of the hub failed**. The old-reading notice that stands as the first read of a row fails stays
+    /// (`staleNoticeStood`): the store decides it here, on its own state, and no view writes it as it draws.
+    func readFailed(_ error: Error, at requestedHub: URL) {
+        lastReadError = error
+        failedReads += 1
+        if !readsFail {
+            if staleNoticeShows { staleNoticeStood = true }
+            readsFail = true
+        }
+        ownerSigning.readFailed(store: self)
+        if HubReach.tells(failedReads: failedReads, answeredBefore: state != nil, sinceAnswer: sinceAnswer) {
+            connectionError = HubReach.words(error, hub: requestedHub).line
+        }
+    }
+
+    /// **The reach of a hub starts over** (`connect`, `forgetFleet`): no failed read, no notice and no held read of
+    /// the hub before. `forgettingError`: the cause of the last failure goes too.
+    func reachStartsOver(forgettingError: Bool) {
+        connectionError = nil; failedReads = 0; readsFail = false; staleNoticeStood = false; readHeld = false
+        if forgettingError { lastReadError = nil }
+    }
+
+    /// **No answer of the hub before counts any more** (another hub, Start again): the reading's age, the writes'
+    /// window and the watch of the break start again at the next answer. The watches of the break and of the writes of
+    /// the hub before end.
+    func forgetAnswers() {
+        lastSuccess = nil; answeredUptime = nil; answeredAt = nil; lastAnswer = nil
+        breakEnds?.cancel(); breakEnds = nil
+        writesEnd?.cancel(); writesEnd = nil
+    }
+
+    /// **What the window holds open for one hub generation closes with it** (another hub, Start again, a new
+    /// database): a form, a card, a question or an ask of the owner's would act on the next fleet, where the same
+    /// name or number is another thing (a Delete… of an agent, an Add secret with a pasted key). The card over the
+    /// window and the take-over card close by the reading itself (`state`, `closeAnsweredTakeOvers`).
+    func closeWorkOfAnotherFleet() {
+        childThreadRequest = nil; cancelEdit(); endProviderSetups()
+        secretForm = nil; secretCard = nil; heldKey = nil; clarifying = nil
+        deleting = nil; agentAction = nil; agentTasks = nil; knowledgeRead = nil; addDeviceAsked = false
+        selectedNeed = nil; chatFocus = nil
     }
 
     /// **At the end of one break with no answer, the screen says it** (`StateReading.limit`): the reading turns old at
@@ -503,6 +618,7 @@ extension FleetStore {
     /// the Mac sleeps, as `sinceAnswer` does.
     func watchBreak() {
         breakEnds?.cancel()
+        defer { syncFreshness() }
         let answered = answeredUptime, watched = hub
         // From the answer itself: a scroll can hold the answer for some seconds before it comes in (`readingsRest`).
         let left = StateReading.limit - (sinceAnswer ?? 0)
@@ -516,4 +632,21 @@ extension FleetStore {
             }
         }
     }
+}
+
+/// **The marks of freshness that the views read** (`FleetStore.freshness`, `syncFreshness`), as one value: a view that
+/// reads them draws again only when one of them changes, and not at each read of the hub.
+struct FreshnessState: Equatable, Sendable {
+    /// `FleetStore.isFresh`.
+    var isFresh: Bool
+    /// `FleetStore.marksMove`.
+    var marksMove: Bool
+    /// `FleetStore.answersWrites`.
+    var answersWrites: Bool
+    /// `FleetStore.writesNow`.
+    var writesNow: Bool
+    /// The hub answered in this launch (`connectionLabel`).
+    var hasAnswered: Bool
+    /// The first read of a hub that has not answered in this launch is on its way (`connectionLabel`).
+    var connecting: Bool
 }

@@ -28,13 +28,11 @@ struct AgentsPage: View {
     private var machines: MachineList? {
         get { store.reading("machines") } nonmutating set { store.keep(newValue, as: "machines") }
     }
-    /// The read of this visit failed and none was kept: Not reported in the server's place.
-    @State private var readFailed = false
-    /// When the first of the reads that failed in a row failed: one break of them says nothing (`saysFailed`).
-    @State private var readFailedSince: ContinuousClock.Instant?
+    /// The machines' reads of this poll (`PageReadStreak`): a failed one says Not reported in the server's place.
+    @State private var reads = PageReadStreak.reaching
     /// The machines' reads have failed one whole break, or the fleet's state is old (`FleetStore.pageReadingIsOld`;
     /// 17 November 2026): only then is the last reading gray, and "Not reported" said.
-    private var saysFailed: Bool { readFailed && store.pageReadingIsOld(failedSince: readFailedSince) }
+    private var saysFailed: Bool { reads.isFailing && store.pageReadingIsOld(failedSince: reads.failedSince) }
     @Environment(\.glyphTeam) private var team
     private var time: Double { store.state?.time ?? 0 }
     private var features: [String] { store.state?.ui_features ?? [] }
@@ -69,7 +67,8 @@ struct AgentsPage: View {
                 }
             }
         }
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")") { await poll() }
+        // Another hub or generation: the failed reads of the last one say nothing to it.
+        .task(id: "\(store.hub)/\(store.state?.db ?? "")") { reads = .reaching; await poll() }
         .task(id: "\(store.hub)/\(store.state?.db ?? "")") { await store.keepAccountShares() }
     }
 
@@ -366,13 +365,12 @@ struct AgentsPage: View {
                 let list = try? await HubClient().machines(hub: hub, database: database)
                 guard !Task.isCancelled else { return }
                 if store.hub == hub, store.state?.db == database {
-                    if let list { machines = list; readFailed = false; readFailedSince = nil }
-                    else { readFailed = true; readFailedSince = readFailedSince ?? .now }
+                    if let list { machines = list; reads.reach() } else { reads.fail() }
                 }
             }
             guard !Task.isCancelled else { return }
             // 3 s after a read that failed, as the lists do: the gray goes as soon as the hub is back.
-            do { try await store.nap(readFailed ? 3 : machines != nil ? 30 : 5) } catch { return }
+            do { try await store.nap(reads.isFailing ? 3 : machines != nil ? 30 : 5) } catch { return }
         }
     }
 }
@@ -554,3 +552,31 @@ struct AgentsRowLayout: Layout {
     }
 }
 
+
+/// **The reads of one page reading, in a row** (the machines of Agents and of an agent's panel, the tokens of Stats,
+/// System status, the fleet's updates): they reach the hub, or they fail since the first failure of the row, with the
+/// words of the last one. One value, so a failure never stands without its time nor a time without its failure; and a
+/// poll that starts for another hub, generation or agent starts from `.reaching`, so the failure of the last one says
+/// nothing to it (they kept it: a page met on another fleet said Not reported at its first failed read).
+enum PageReadStreak: Equatable {
+    case reaching
+    case failing(since: ContinuousClock.Instant, words: String?)
+
+    var isFailing: Bool { failedSince != nil }
+    /// When the first of the reads that failed in a row failed: one break of them says nothing
+    /// (`FleetStore.pageReadingIsOld`).
+    var failedSince: ContinuousClock.Instant? { if case .failing(let since, _) = self { since } else { nil } }
+    /// The words of the last read that failed, where the page says them.
+    var words: String? { if case .failing(_, let words) = self { words } else { nil } }
+
+    mutating func reach() { self = .reaching }
+    /// A read failed: the row keeps its first failure's time, and takes this one's words.
+    mutating func fail(_ words: String? = nil, now: ContinuousClock.Instant = .now) {
+        self = .failing(since: failedSince ?? now, words: words)
+    }
+    /// **A new visit counts its own break**: reads that failed in an earlier visit say nothing to it at its first failed
+    /// read.
+    mutating func revisit(now: ContinuousClock.Instant = .now) {
+        if case .failing(_, let words) = self { self = .failing(since: now, words: words) }
+    }
+}

@@ -189,12 +189,45 @@ public struct GuideState: Codable, Equatable, Sendable {
         public var carriedOut = false
         /// For a team card: what came of each thing that an agent uses, by `GuideTeam.Use.key`.
         public var settled: [String: String] = [:]
-
         /// **What came of one thing of an agent of this card**, by its key (`GuideTeam.Use.key`): a key of the app's
         /// table by the table's name, so the card's name and the step's name find the same result. A state kept
         /// before that held it under the name as it was given (`keyAsGiven`) still gives it.
         public func result(of use: GuideTeam.Use, role: String) -> String? {
             settled[use.key(role: role)] ?? settled[use.keyAsGiven(role: role)]
+        }
+
+        /// **The card's whole state as one closed value.** The file keeps it as `state` and `carriedOut`, as before;
+        /// each change of a card goes through this, so a card that is not pressed is never carried out.
+        public enum Stage: Equatable, Sendable {
+            case shown
+            /// Pressed; `carriedOut`: each step of it ran.
+            case pressed(carriedOut: Bool)
+            /// A newer card of its kind took its button, or its press.
+            case replaced
+            case declined
+            case leftOut
+        }
+
+        public var stage: Stage {
+            get {
+                switch state {
+                case .shown: .shown
+                case .pressed: .pressed(carriedOut: carriedOut)
+                case .replaced: .replaced
+                case .declined: .declined
+                case .leftOut: .leftOut
+                }
+            }
+            set {
+                switch newValue {
+                case .shown: state = .shown
+                case .pressed(let done): state = .pressed; carriedOut = done; return
+                case .replaced: state = .replaced
+                case .declined: state = .declined
+                case .leftOut: state = .leftOut
+                }
+                carriedOut = false
+            }
         }
     }
 
@@ -307,8 +340,8 @@ public struct GuideState: Codable, Equatable, Sendable {
 
     private mutating func show(_ kind: Card.Kind, _ fill: (inout Card) -> Void) -> String {
         // A new call takes the button from the card before it: only the newest card of a kind can be pressed.
-        for index in cards.indices where cards[index].kind == kind && cards[index].state == .shown {
-            cards[index].state = .replaced
+        for index in cards.indices where cards[index].kind == kind && cards[index].stage == .shown {
+            cards[index].stage = .replaced
         }
         cardCount += 1
         var card = Card(id: "c\(cardCount)", kind: kind, state: .shown)
@@ -337,14 +370,14 @@ public struct GuideState: Codable, Equatable, Sendable {
     /// A card that was carried out stays pressed, because what it made is in the fleet. A repair's card is for its own
     /// server, so it takes the place of no other.
     public mutating func press(_ id: String, servers roles: [GuideServerChoice]? = nil, at: Date = Date()) -> GuideAppEvent? {
-        guard let index = cards.firstIndex(where: { $0.id == id }), cards[index].state == .shown else { return nil }
+        guard let index = cards.firstIndex(where: { $0.id == id }), cards[index].stage == .shown else { return nil }
         if cards[index].kind != .repair {
-            for older in cards.indices where cards[older].kind == cards[index].kind && cards[older].state == .pressed
-                && !cards[older].carriedOut {
-                cards[older].state = .replaced
+            for older in cards.indices where cards[older].kind == cards[index].kind
+                && cards[older].stage == .pressed(carriedOut: false) {
+                cards[older].stage = .replaced
             }
         }
-        cards[index].state = .pressed
+        cards[index].stage = .pressed(carriedOut: false)
         cards[index].pressedAt = at
         let event: GuideAppEvent
         switch cards[index].kind {
@@ -362,8 +395,8 @@ public struct GuideState: Codable, Equatable, Sendable {
     /// The owner pressed **Leave out** on a repair's card.
     public mutating func leaveOut(_ id: String) -> GuideAppEvent? {
         guard let index = cards.firstIndex(where: { $0.id == id }), cards[index].kind == .repair,
-              cards[index].state == .shown, let server = cards[index].repair else { return nil }
-        cards[index].state = .leftOut
+              cards[index].stage == .shown, let server = cards[index].repair else { return nil }
+        cards[index].stage = .leftOut
         installStops[server] = nil
         let event = GuideAppEvent.repair(server: server, result: .leftOut)
         waiting.append(event)
@@ -390,7 +423,9 @@ public struct GuideState: Codable, Equatable, Sendable {
 
     /// Each step of a pressed card ran.
     public mutating func carriedOut(_ id: String) {
-        if let index = cards.firstIndex(where: { $0.id == id && $0.state == .pressed }) { cards[index].carriedOut = true }
+        if let index = cards.firstIndex(where: { $0.id == id && $0.state == .pressed }) {
+            cards[index].stage = .pressed(carriedOut: true)
+        }
     }
 
     /// What came of one thing that an agent of the pressed team card uses: a key saved or declined, GitHub or Google
@@ -426,22 +461,38 @@ public struct GuideState: Codable, Equatable, Sendable {
 
 /// **The kept state and its file.** Each change is in the file before the change's caller goes on: so a press is in the
 /// file before its first step runs, and a quit between the two loses no press.
+///
+/// **Its life is one closed value**: open, or ended (its folder gone, with the last state still readable). The end and
+/// each change hold the one lock, so no change writes a file into a folder that the end removes, and no change is made
+/// after the end.
 public final class GuideStore: @unchecked Sendable {
     public let places: GuidePlaces
     private let lock = NSLock()
-    private var state: GuideState
+
+    /// A change after the guide's end: nothing is written.
+    public struct Ended: Error, Equatable, Sendable {}
+
+    private enum Life {
+        case open(GuideState)
+        case ended(GuideState)
+
+        var state: GuideState {
+            switch self { case .open(let state), .ended(let state): state }
+        }
+    }
+    private var life: Life
 
     /// A new session's state, written at once.
     public init(_ state: GuideState, in places: GuidePlaces) throws {
         self.places = places
-        self.state = state
+        self.life = .open(state)
         try places.make()
         try places.write(try state.file(), to: places.state)
     }
 
     private init(read state: GuideState, in places: GuidePlaces) {
         self.places = places
-        self.state = state
+        self.life = .open(state)
     }
 
     /// **The state that a first run finds at its start**, or nil: no file, a file that was cut in the middle of a
@@ -451,23 +502,29 @@ public final class GuideStore: @unchecked Sendable {
         return GuideStore(read: state, in: places)
     }
 
-    public var now: GuideState { lock.withLock { state } }
+    public var now: GuideState { lock.withLock { life.state } }
 
     /// **One change, written whole to the file before this returns.** When the file cannot be written, the change is
-    /// not made and the error goes to the caller: nothing is carried out on a press that the file does not hold.
+    /// not made and the error goes to the caller: nothing is carried out on a press that the file does not hold. After
+    /// the guide's end it throws `Ended`.
     @discardableResult
     public func change<T>(_ body: (inout GuideState) throws -> T) throws -> T {
         try lock.withLock {
-            var next = state
+            guard case .open(var next) = life else { throw Ended() }
             let result = try body(&next)
             try places.write(try next.file(), to: places.state)
-            state = next
+            life = .open(next)
             return result
         }
     }
 
-    /// The guide's end: the file and the whole folder go.
-    public func end() { places.remove() }
+    /// The guide's end: the file and the whole folder go, under the lock, and no change comes after it.
+    public func end() {
+        lock.withLock {
+            life = .ended(life.state)
+            places.remove()
+        }
+    }
 }
 
 // MARK: - The events

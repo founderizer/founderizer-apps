@@ -77,7 +77,7 @@ public struct PendingRequest: Codable, Equatable, Sendable {
     public let choice: Int?
     /// Owner feature `need_proposal` (API 1.429): edited draft email body sent alongside `choice == 0` when the owner
     /// edited a hub-executed draft before pressing Send; nil when unedited or on every other request.
-    public let proposalText: String?
+    public fileprivate(set) var proposalText: String?
     /// Owner feature `need_talk` (API 1.106): the options he ticked on an item whose options combine, their indexes in
     /// order. The hub joins their words as the answer, so `text` holds them for this app to show and is not sent.
     public let choices: [Int]?
@@ -137,13 +137,19 @@ public struct PendingRequest: Codable, Equatable, Sendable {
     /// that an older version of the app kept for it, "Hub refused the request (409): ..." in English, which
     /// `HubError.refusalStatus(in:)` reads back. A version that has `hubRefusal` writes both (`refuse(_:)`), so that
     /// every reader of the mark, the iPhone's among them, stands as it did. Read the refusal through `refusedByHub`.
-    public var refusal: String?
+    /// **Words of the app's own here end the hub's fields** (`hubRefusal`): a 422's scrub over a request that a 409 had
+    /// refused kept that 409's fields, and they stood in front of the 422's words (`refusedByHub`).
+    public var refusal: String? {
+        didSet {
+            if let hubRefusal, refusal != HubError.refusalText(hubRefusal) { self.hubRefusal = nil }
+        }
+    }
     /// **The hub's refusal of this request as fields** (the design `hub-refusal-words-design.md`): its status, its English
     /// line, its code and its names, as `HubRefusal` has them. The app's words for it are made when the owner reads
     /// them, in the language of that day, and never kept: a refusal that was written in Spanish could not be read
     /// back by its prefix, and a hub's English line must stay the hub's. nil for a request that was never refused and
-    /// for one that an older version refused (its words are in `refusal`).
-    public var hubRefusal: HubRefusal?
+    /// for one that an older version refused (its words are in `refusal`). Set only with its words (`refuse(_:)`).
+    public private(set) var hubRefusal: HubRefusal?
 
     public init(hub: URL, database: String, client: String, needID: Int? = nil, choice: Int? = nil, choices: [Int]? = nil, steps: [Int]? = nil, stepsThenWords: Bool = false, recipient: String? = nil, replacesRequestID: String? = nil, command: OwnerCommand? = nil, attachments: [Int] = [], approval: (statement: String, signature: String)? = nil, ran: NeedRunResult? = nil, clarifies: Bool = false, about: MessagePlace? = nil, mentions: [AgentTags.Mention]? = nil, skills: [MessageSkill]? = nil, ask: String? = nil, orderingTask: Int? = nil, proposalText: String? = nil, text: String) {
         requestID = UUID()
@@ -234,6 +240,53 @@ public struct PendingRequest: Codable, Equatable, Sendable {
         self.refusal = HubError.refusalText(refusal)
     }
 
+    /// **Where the request stands on its way**, as one closed value over `refusal` and `hubRefusal`.
+    public enum Delivery: Equatable, Sendable {
+        /// It waits to go, or goes: nothing refused it.
+        case waiting
+        /// The hub refused it, with these fields (also read back from an older version's words).
+        case refusedByHub(HubRefusal)
+        /// Words that no status stands in front of (the app's own refusal) hold it for the owner's Discard.
+        case held(String)
+    }
+
+    public var delivery: Delivery {
+        if let refused = refusedByHub { return .refusedByHub(refused) }
+        return refusal.map(Delivery.held) ?? .waiting
+    }
+
+    /// **What the request is**, as one closed value over its fields: the init and the decoder keep at most one of them,
+    /// and `body()` writes each case by one switch.
+    public enum Kind: Equatable, Sendable {
+        /// A command to a route of its own (`OwnerCommand.route`).
+        case command(OwnerCommand)
+        /// A message to a chat: `text` goes as `text`.
+        case message
+        /// An answer in words to a Needs-you item: `text` goes as `answer`.
+        case answer
+        /// The press of one option of an item.
+        case choice(Int)
+        /// The options that he ticked on an item whose options combine.
+        case choices([Int])
+        /// His press of Run, with what this Mac read of the run.
+        case run(NeedRunResult)
+        /// The option at each question of an item with steps, and whether his words answer the question after them.
+        case steps([Int], thenWords: Bool)
+        /// His words about a request for a key or a login (`clarifies`).
+        case clarify
+    }
+
+    /// The request's kind, in the order in which `body()` always read its fields.
+    public var kind: Kind {
+        if let command { return .command(command) }
+        guard needID != nil else { return .message }
+        if let choice { return .choice(choice) }
+        if let choices { return .choices(choices) }
+        if let ran { return .run(ran) }
+        if let steps { return .steps(steps, thenWords: stepsThenWords) }
+        return clarifies ? .clarify : .answer
+    }
+
     /// **The hub's refusal of this request, as the apps read it**: the fields where this version wrote them, else the
     /// text that an older version kept, read back by its English prefix (`HubError.refusalStatus(in:)`); nil for a
     /// request that was never refused and for words that are the app's own (a door card's refusal, registered login
@@ -277,41 +330,46 @@ public struct PendingRequest: Codable, Equatable, Sendable {
     }
 
     public func body() throws -> Data {
-        if let command {
-            var fields = try command.bodyFields(text: text).merging(["request_id": requestID.uuidString.lowercased(), "db": database]) { _, new in new }
+        var fields: [String: Any] = ["request_id": requestID.uuidString.lowercased(), "db": database]
+        switch kind {
+        case .command(let command):
+            fields = try command.bodyFields(text: text).merging(fields) { _, new in new }
             // A guidance's files (owner API 1.223): the only command that carries any.
             if !attachments.isEmpty {
                 guard case .steer = command else { throw HubError.invalidResponse }
                 fields["attachments"] = attachments
             }
             return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
-        }
-        var fields: [String: Any] = ["request_id": requestID.uuidString.lowercased(), "db": database]
-        if let choice, needID != nil {
-            fields["choice"] = choice
-            if choice == 0, let proposalText { fields["proposal_text"] = proposalText }
-        }
-        else if let choices, needID != nil { fields["choices"] = choices }
-        else if let ran, needID != nil { fields["ran"] = ["status": ran.status, "output": ran.output] }
-        else if let steps, needID != nil {
-            // owner feature need_steps: the indexes that he pressed, and his words at the question after them
-            fields["steps"] = steps
-            if stepsThenWords { fields["answer"] = text }
-        }
-        else if clarifies, needID != nil {
+        case .clarify:
             // his words about a key request, alone: that route takes no file, no statement and no other field
             fields["clarify"] = text
             return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+        case .choice(let choice):
+            fields["choice"] = choice
+            if choice == 0, let proposalText { fields["proposal_text"] = proposalText }
+        case .choices(let choices):
+            fields["choices"] = choices
+        case .run(let ran):
+            fields["ran"] = ["status": ran.status, "output": ran.output]
+        case .steps(let steps, let thenWords):
+            // owner feature need_steps: the indexes that he pressed, and his words at the question after them
+            fields["steps"] = steps
+            if thenWords { fields["answer"] = text }
+        case .answer:
+            fields["answer"] = text
+        case .message:
+            fields["text"] = text
         }
-        else { fields[needID == nil ? "text" : "answer"] = text }
         if let recipient { fields["recipient"] = recipient }
         if let replacesRequestID { fields["replaces_request_id"] = replacesRequestID }
-        if let about, needID == nil { fields["about"] = about.fields }
-        if let mentions, needID == nil {
-            fields["mentions"] = mentions.map { ["agent": $0.agent, "start": $0.start, "length": $0.length] as [String: Any] }
+        if needID == nil {
+            if let about { fields["about"] = about.fields }
+            if let mentions {
+                fields["mentions"] = mentions.map { ["agent": $0.agent, "start": $0.start, "length": $0.length] as [String: Any] }
+            }
+            if let skills { fields["skills"] = skills.map(\.fields) }
+            if let ask { fields["ask"] = ask }
         }
-        if let skills, needID == nil { fields["skills"] = skills.map(\.fields) }
-        if let ask, needID == nil { fields["ask"] = ask }
         if !attachments.isEmpty { fields["attachments"] = attachments }
         if let statement, let signature, needID != nil { fields["statement"] = statement; fields["signature"] = signature }
         return try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
@@ -584,7 +642,9 @@ public struct Outbox: Sendable {
         guard let index = all.firstIndex(where: { $0.requestID == id }) else { return nil }
         var rejected = all[index]
         rejected.text = ""
+        rejected.proposalText = nil
         rejected.mentions = nil          // their places were in the words that are gone
+        // The app's own words: they end the fields of a refusal before them (`refusal`), which would stand in front.
         rejected.refusal = "The hub refused registered login text (422). Saved text and drafts were removed."
         var remaining: [PendingRequest] = [], dropped: [PendingRequest] = []
         for (place, item) in all.enumerated() {
@@ -599,6 +659,7 @@ public struct Outbox: Sendable {
         existing.requestID == request.requestID && existing.hub == request.hub &&
             existing.database == request.database && existing.needID == request.needID &&
             existing.choice == request.choice && existing.choices == request.choices &&
+            existing.proposalText == request.proposalText &&
             existing.steps == request.steps && existing.stepsThenWords == request.stepsThenWords &&
             existing.command == request.command && existing.recipient == request.recipient &&
             existing.replacesRequestID == request.replacesRequestID &&
@@ -764,6 +825,9 @@ public struct OutboxQueue: Equatable, Sendable {
             list.append(request)
         }
         lanes[scope] = list
+        if request.refusal != nil {
+            readyHeads.removeAll { $0 == request.requestID }
+        }
     }
 
     public mutating func update(_ request: PendingRequest) {
@@ -772,6 +836,9 @@ public struct OutboxQueue: Equatable, Sendable {
               let index = list.firstIndex(where: { $0.requestID == request.requestID }) else { return }
         list[index] = request
         lanes[scope] = list
+        if request.refusal != nil {
+            readyHeads.removeAll { $0 == request.requestID }
+        }
     }
 
     @discardableResult
@@ -779,6 +846,9 @@ public struct OutboxQueue: Equatable, Sendable {
         let scope = next.scope
         guard var list = lanes[scope],
               let index = list.firstIndex(where: { $0.requestID == id }) else { return false }
+        if id != next.requestID || next.refusal != nil {
+            readyHeads.removeAll { $0 == id || $0 == next.requestID }
+        }
         list[index] = next
         lanes[scope] = list
         return true
@@ -840,6 +910,18 @@ public struct OutboxQueue: Equatable, Sendable {
         readyHeads.removeAll { $0 == next.requestID }
         readyHeads.append(next.requestID)
         return true
+    }
+
+    /// Clears every ready-head mark without dropping claims (e.g. when local storage fails and no queued head can go).
+    public mutating func clearReadyHeads() {
+        readyHeads = []
+    }
+
+    /// Clears the ready-head mark of `scope`'s current head when a drain ends without transmitting it (CLI-05).
+    public mutating func clearReadyHead(in scope: OutboxScope) {
+        if let id = lanes[scope]?.first?.requestID {
+            readyHeads.removeAll { $0 == id }
+        }
     }
 
     /// The head `id` goes now: it waits in line no more.

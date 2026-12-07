@@ -150,6 +150,12 @@ struct OnboardingTests {
         #expect(failed.signIn == nil)
         try timeline.append(event(#"{"v":1,"run":"one","seq":4,"type":"step","id":"runtime_login","status":"done"}"#))
         #expect(timeline.signIn == nil)
+        // A step after a prompt that was never answered here (the executor moved on) ends the prompt too: no prompt
+        // stays on the page to take an answer that nothing waits for.
+        var moved = SetupTimeline()
+        try moved.append(event(#"{"v":1,"run":"one","seq":1,"type":"prompt","id":"login","kind":"open_url","data":{"purpose":"codex_login","url":"https://auth.openai.com/codex/device","code":"TEST-ONLY"}}"#))
+        try moved.append(event(#"{"v":1,"run":"one","seq":2,"type":"step","id":"runtime_login","status":"failed"}"#))
+        #expect(moved.prompt == nil && moved.ask == .nothing)
     }
 
     @Test func eachPromptTakesOnlyItsOwnAnswerAsTheSetupServiceChecksIt() throws {

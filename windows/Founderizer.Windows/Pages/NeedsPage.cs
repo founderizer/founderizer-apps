@@ -27,6 +27,10 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
     private readonly PictureReads reads;
     private readonly ScrollViewer stage;
     private readonly EndedView ended;
+    /// <summary>The row "N later" over the answered ones (owner feature `need_later`).</summary>
+    private readonly LaterView later;
+    /// <summary>The cards of "N later" in the last drawing.</summary>
+    private IReadOnlySet<long> laterIds = new HashSet<long>();
     /// <summary>"Nothing needs you", at the top of its column: its height is its own, which the badge's place reads.</summary>
     private readonly StackPanel empty = new()
     {
@@ -65,6 +69,11 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         this.chosen = chosen;
         reads = new PictureReads(source, () => Show(state, DateTimeOffset.UtcNow, reduceMotion));
         ended = new EndedView(OpenNeed);
+        // the Mac's laterRows: a press on a row puts its card at hand, and a close of the row takes it away
+        later = new LaterView(OpenNeed, () =>
+        {
+            if (chosen is { } c && laterIds.Contains(c)) Choose(null);
+        });
         Padding = new Thickness(24, 0, 24, 0);
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -76,6 +85,7 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         lanes.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(341) });
         lanes.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         lane = new LaneView(this) { MoreRows = () => { limit += 60; Show(state, now, reduceMotion); } };
+        lane.Footer(later);
         lane.Footer(ended);
         lanes.Children.Add(lane);
         // at the top of its column, so that its height is its own and not the column's, which a scroll gives to what
@@ -133,6 +143,8 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         chosen = model.Choice;
         source.ObserveNeeds(chosen, limit);
         lane.Show(model.LaneHeading, model.OpenCount, model.Cards.Select(LaneCard.Of).ToList());
+        laterIds = model.Later.Select(r => r.Id).ToHashSet();
+        later.Show(model.LaterWords, model.Later);
         ended.Show([], model.EndedCount == 0 ? null : model.EndedWords,
                    model.Ended.Select(day => (day.Day, (IReadOnlyList<EndedLine>)day.Rows
                        .Select(r => new EndedLine(r.Key, r.Mark, r.Title, r.Badge, r.Id)).ToList())).ToList());
@@ -197,7 +209,10 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
         Show(state, DateTimeOffset.UtcNow, reduceMotion);
     }
 
-    public void OpenNeed(long need)
+    public void OpenNeed(long need) => Choose(need);
+
+    /// <summary>The request at hand: <paramref name="need"/>, or the lane's first for null.</summary>
+    private void Choose(long? need)
     {
         chosen = need;
         Show(state, DateTimeOffset.UtcNow, reduceMotion);
@@ -274,6 +289,11 @@ internal sealed class NeedsPage : Grid, IPageView, IAnswers, ILaneContext
 
     public void Tick(long need, IReadOnlyCollection<int> choices) => Answered(need, () => source.Hold(need, CardAnswer.Ticked(choices), Page.Needs));
 
+    // The clock's menu (owner feature need_later): its times from the hub's time now, in this PC's days; a row sets the
+    // card aside, which waits 5 seconds with Undo under the request at hand ("Back at …") as an answer does.
+    public IReadOnlyList<LaterChoice> LaterChoices() => NeedLater.Choices(source.State.HubNow(DateTimeOffset.UtcNow), ScreenContext.Local);
+
+    public void Later(long need, double until) => Answered(need, () => source.HoldLater(need, until, Page.Needs));
 
 
     public bool CanSendTicks(long need, int ticked) => OptionsModel.CanSendTicks(state, DateTimeOffset.UtcNow, need, ticked);

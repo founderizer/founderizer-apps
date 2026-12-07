@@ -37,13 +37,25 @@ struct AddPersonView: View {
 
     enum Page { case who, note, role, agents, places }
 
-    @State private var page = Page.who
+    /// **The wizard's one state**: on one page, or the hub adding the person from one page (its moving title). While
+    /// it adds, no page shows and no Back acts: Back and Esc raced the add, so the person could be added after he had
+    /// gone back, and the wizard closed on a page that he had left.
+    enum Stage: Equatable {
+        case on(Page)
+        case adding(from: Page)
+
+        var page: Page { switch self { case .on(let page), .adding(let page): page } }
+        var adding: Bool { if case .adding = self { true } else { false } }
+    }
+
+    @State private var stage = Stage.on(.who)
     @State private var input = PersonInput()
-    @State private var busy = false
     @State private var problem: String?
     @State private var filled = false
     private let client = PeopleClient()
 
+    private var page: Page { stage.page }
+    private var busy: Bool { stage.adding }
     private var canWrite: Bool { store.writesNow && store.state?.db != nil && !busy }
     /// The agents a person may reach: every configured agent but the fleet's manager, which the hub refuses.
     private var agents: [FleetAgent] { (store.state?.agents ?? []).filter { $0.role != "manager" } }
@@ -103,9 +115,10 @@ struct AddPersonView: View {
     /// Out of the wizard from its first page, and one step back from every other: at the page's top left, and Esc too.
     @ViewBuilder private var backLink: some View {
         if page == .who {
-            SetupBack(action: back).keyboardShortcut(.cancelAction).accessibilityIdentifier("add-person-back-people")
+            SetupBack { if !busy { back() } }.keyboardShortcut(.cancelAction).disabled(busy)
+                .accessibilityIdentifier("add-person-back-people")
         } else {
-            SetupBack { step(from: page, back: true) }.keyboardShortcut(.cancelAction)
+            SetupBack { step(from: page, back: true) }.keyboardShortcut(.cancelAction).disabled(busy)
                 .accessibilityIdentifier("add-person-back")
         }
     }
@@ -114,13 +127,13 @@ struct AddPersonView: View {
     /// field and the default button both take moves one step and not two: the second press is no longer on the page it
     /// was made on.
     private func step(from: Page, back: Bool = false) {
-        guard page == from else { return }
+        guard stage == .on(from) else { return }
         problem = nil
         if !back, from == last {
             Task { await add() }
             return
         }
-        if let next = Self.next(from: from, back: back, agent: agent) { page = next }
+        if let next = Self.next(from: from, back: back, agent: agent) { stage = .on(next) }
     }
 
     /// **The page after `from`, or before it**, or nil where there is none: step four only with no agent of the page
@@ -339,18 +352,23 @@ struct AddPersonView: View {
         if input.name.isEmpty { input.name = People.oneLine(handle.name) }
     }
 
+    /// The hub adds the person, once: from the last page, with no Back while it goes. The wizard ends on the person
+    /// only while the app still reads the hub that added them.
     private func add() async {
-        guard canWrite, let db = store.state?.db else { return }
+        guard canWrite, case .on(let from) = stage, let here = PageHub(store) else { return }
         // A role's card that adds the person has no place for the line of a refusal before the press: it says it after.
         if let reason { problem = reason; return }
-        busy = true; problem = nil
-        defer { busy = false }
+        stage = .adding(from: from); problem = nil
         do {
-            let receipt = try await client.add(hub: store.hub, database: db, client: store.installation, person: input)
+            let receipt = try await client.add(hub: here.hub, database: here.db, client: store.installation, person: input)
             guard let id = receipt.full?.id ?? receipt.person?.id else { throw HubError.invalidResponse }
-            added(id)
+            guard stage == .adding(from: from) else { return }
+            stage = .on(from)
+            if here.isCurrent(in: store) { added(id) }
         } catch {
-            problem = People.reason(error)
+            guard stage == .adding(from: from) else { return }
+            stage = .on(from)
+            if here.isCurrent(in: store) { problem = People.reason(error) }
         }
     }
 }

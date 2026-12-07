@@ -145,6 +145,11 @@ public sealed class ModelAccountTests
         }
         Assert.AreEqual(Enum.GetValues<ModelProvider>().Length, cases.Count, "no provider of the PC's own");
         Assert.AreEqual("grok", ModelProvider.Grok.Runtime());
+        // the key site of each provider, which a model_grant names (owner API 1.430): the Mac's keySite, byte for byte
+        var keySites = swift[swift.IndexOf("public var keySite: String", StringComparison.Ordinal)..];
+        var sites = Regex.Matches(keySites, @"case \.(\w+): ""([^""]*)""").Take(cases.Count).ToDictionary(m => m.Groups[1].Value, m => m.Groups[2].Value);
+        foreach (var (name, raw) in cases)
+            Assert.AreEqual(sites[name], ModelProviders.Of(raw)!.Value.KeySite(), raw + ": its key site");
         Assert.IsTrue(Enum.GetValues<ModelProvider>().Where(p => p != ModelProvider.Grok).All(p => p.Runtime() == "opencode"));
         Assert.Contains("public static let feature = \"" + ModelProviders.Feature + "\"", swift);
     }

@@ -71,6 +71,21 @@ struct ResourceTests {
         #expect(tool.toolAgents(giving: "scout", level: nil) == ["dev"])
         // The same agent twice is one agent, whichever way the change came.
         #expect(tool.toolAgents(giving: "dev", level: "use") == ["dev", "scout"])
+
+        // "All agents" writes every changed agent together in one whole call, so later agents never overwrite earlier ones.
+        #expect(tool.toolAgents(giving: ["writer", "ops"], level: "use") == ["dev", "ops", "scout", "writer"])
+        #expect(tool.toolAgents(giving: ["dev", "scout"], level: nil) == [])
+        #expect(repo.repositoryAccess(giving: ["writer", "ops"], level: "write")
+                == ["dev": "write", "ops": "write", "scout": "read", "writer": "write"])
+        #expect(repo.repositoryAccess(giving: ["dev", "scout"], level: nil) == [:])
+
+        let drive = FleetResource(id: "drive:team@example.com", kind: "drive", what: "team@example.com",
+                                  title: "team@example.com", needs: "Google Drive", levels: ["read", "write"], uses: [],
+                                  credential: "google", connected: true, grant: nil,
+                                  holders: [ResourceHolder(agent: "dev", level: "read")])
+        #expect(drive.googleAccess(giving: ["scout", "writer"], level: "write")
+                == ["dev": .read, "scout": .write, "writer": .write])
+        #expect(drive.googleAccess(giving: ["dev"], level: nil) == [:])
     }
 
     @Test func theListGivesEachResourceItsStandingItsSecretsAndItsHolders() throws {

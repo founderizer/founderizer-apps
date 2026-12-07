@@ -157,21 +157,15 @@ import SwiftUI
     /// it, the store's run of its command, and the card's key save. Asked after each reading that changes the request or
     /// its run, and after the card's word of its key save. The close comes later, on the main queue: the window's own
     /// drawing asks it.
-    static func stepAside(_ key: Key) { shown[key]?.panel.orderOut(nil) }
+    static func stepAside(_ key: Key) { shown[key]?.stepAside() }
 
-    static func comeBack(_ key: Key) {
-        guard let open = shown[key], !open.closing else { return }
-        open.panel.orderFront(nil)
-    }
+    static func comeBack(_ key: Key) { shown[key]?.comeBack() }
 
     fileprivate static func check(_ key: Key) {
         guard let open = shown[key], !open.closing, let store = open.link.store else { return }
         guard NeedWindowEnd.closes(reading: key.reading(in: store), runs: store.needRuns[key.id]?.busy == true,
                                    keySave: open.link.keySave) else { return }
-        // as the badge of his answer: the badge fades out, and the window closes then
-        if open.badgePanel != nil { open.badgeWent(still: FleetMotion.reduced); return }
-        open.closing = true
-        DispatchQueue.main.async { open.panel.close() }
+        open.close()
     }
 
     /// The window closed, by his press or by itself.
@@ -220,12 +214,45 @@ import SwiftUI
     }
 
     /// One open window: its panel, its link with the card, and how it fits the card.
+    ///
+    /// **Where it stands, as one value** (`Stage`), in place of four flags and two optionals that each change set in
+    /// step (on the screen, closing, the badge and the card's frame under it):
+    /// - `preparing` → `card` one turn after its first layout (`show`), or `aside` when the take-over card asked for
+    ///   that meanwhile, or the badge of his answer when he answered meanwhile (both waited for that turn, and were lost:
+    ///   the badge never came, and `show` put the card over the take-over card).
+    /// - `card` ⇄ `aside` (`stepAside`, `comeBack`); `card` → `badge` (`becomeBadge`) → `card` (`becomeCard`, Undo).
+    /// - each stage → `closing` (`close`, `badgeWent`); nothing leaves `closing`. `comeBack` never puts the card over its
+    ///   own badge, and the badge's going stops the motion that made it.
     @MainActor fileprivate final class Shown: NSObject, NSWindowDelegate {
         let key: Key
         let panel: NeedPanel
         let link: NeedWindowLink
-        /// Its rule closed it, and it goes on the next turn.
-        var closing = false
+        /// His answer's badge that waits for the window's first turn on the screen (`show`).
+        private struct BadgeAsk {
+            let look: AnswerBadge.Look
+            let need: OwnerNeed
+            let store: FleetStore
+        }
+        /// What came before the window was on the screen: it acts at `show`.
+        private enum Waiting {
+            case nothing, aside, badge(BadgeAsk, aside: Bool)
+        }
+        private enum Stage {
+            case preparing(Waiting)
+            case card
+            /// Ordered out while the take-over card stands over the main window.
+            case aside
+            /// The capsule window that this window became while his answer in it waits, and the card's frame before
+            /// it, which Undo gives back. `aside`: whether the take-over modal is active so Undo must stay aside (CLI-09).
+            case badge(NeedBadgePanel, cardFrame: NSRect, aside: Bool)
+            /// Its rule closed it, or its badge went: it goes on the next turn, with the badge that it still has.
+            case closing(badge: NeedBadgePanel?, cardFrame: NSRect?)
+        }
+        private var stage = Stage.preparing(.nothing)
+        /// It goes on the next turn.
+        var closing: Bool {
+            if case .closing = stage { true } else { false }
+        }
         /// The watch of the app's end (`NeedPanel.endSecureInput`).
         var quitWatch: NSObjectProtocol?
         /// He changed its height himself: it keeps his height.
@@ -236,12 +263,22 @@ import SwiftUI
         private var heightBefore: CGFloat = 0
         /// The app sets its frame now: no move of his.
         private var placing = false
-        /// It is on the screen (`show`).
-        private var onScreen = false
         /// **The capsule window that this window became while his answer in it waits** (`becomeBadge`), and the card's
-        /// frame before it, which Undo gives back.
-        private var badge: NeedBadgePanel?
-        private var cardFrame: NSRect?
+        /// frame before it, which Undo gives back: the badge stage's, also while it closes.
+        private var badge: NeedBadgePanel? {
+            switch stage {
+            case .badge(let badge, _, _): badge
+            case .closing(let badge, _): badge
+            case .preparing, .card, .aside: nil
+            }
+        }
+        private var cardFrame: NSRect? {
+            switch stage {
+            case .badge(_, let frame, _): frame
+            case .closing(_, let frame): frame
+            case .preparing, .card, .aside: nil
+            }
+        }
         private let motion = PanelMotion()
         private let badgeFade = WindowFade()
 
@@ -274,9 +311,22 @@ import SwiftUI
         /// keyboard's ring; with it off it is the form's first field, so a key card's window came with the cursor in
         /// its Key field and the system's Passwords offer under it, and the keys typed next went into that field. The
         /// window comes with none: a click or Tab gives the first one.
+        ///
+        /// What came before this turn acts now: aside, the window stays off the screen; as his answer's badge, the badge
+        /// comes in one frame, with the keys that the window would have had.
         func show() {
-            guard !onScreen, !closing else { return }
-            onScreen = true
+            guard case .preparing(let waiting) = stage else { return }
+            switch waiting {
+            case .aside:
+                stage = .aside
+                return
+            case .badge(let ask, let aside):
+                stage = aside ? .aside : .card
+                becomeBadge(ask.look, need: ask.need, store: ask.store, still: true, keys: !aside)
+                return
+            case .nothing:
+                stage = .card
+            }
             panel.coming = true
             panel.makeKeyAndOrderFront(nil)
             panel.coming = false
@@ -287,21 +337,83 @@ import SwiftUI
         /// His press of the card's icon again: the window comes to the front, or comes as it is ready (`show`); as the
         /// badge of his answer, the badge does.
         func front() {
-            if let badge { badge.orderFront(nil); return }
-            if onScreen { panel.makeKeyAndOrderFront(nil) }
+            switch stage {
+            case .badge(let badge, _, _): badge.orderFront(nil)
+            case .card, .aside:
+                stage = .card
+                panel.makeKeyAndOrderFront(nil)
+            case .preparing, .closing: break
+            }
+        }
+
+        /// **The take-over card stands over the main window**: the card steps aside, also before its first turn on the
+        /// screen. The badge of his answer is no card, and stays.
+        func stepAside() {
+            switch stage {
+            case .card:
+                stage = .aside
+                panel.orderOut(nil)
+            case .preparing(.nothing): stage = .preparing(.aside)
+            case .preparing(.badge(let ask, _)): stage = .preparing(.badge(ask, aside: true))
+            case .badge(let badge, let frame, _): stage = .badge(badge, cardFrame: frame, aside: true)
+            case .preparing(.aside), .aside, .closing: break
+            }
+        }
+
+        /// The take-over card closed with the request still open: the card comes back, never over its own badge.
+        func comeBack() {
+            switch stage {
+            case .aside, .card:
+                stage = .card
+                panel.orderFront(nil)
+            case .preparing(.aside): stage = .preparing(.nothing)
+            case .preparing(.badge(let ask, true)): stage = .preparing(.badge(ask, aside: false))
+            case .badge(let badge, let frame, true): stage = .badge(badge, cardFrame: frame, aside: false)
+            case .preparing, .badge, .closing: break
+            }
+        }
+
+        /// **Its rule closes it** (`NeedWindows.check`): as the badge of his answer, the badge fades out and the window
+        /// closes then; else it closes on the next turn, also before it came on the screen.
+        func close() {
+            switch stage {
+            case .badge: badgeWent(still: FleetMotion.reduced)
+            case .preparing(.badge): badgeWent(still: true)
+            case .closing: break
+            case .preparing, .card, .aside:
+                stage = .closing(badge: nil, cardFrame: nil)
+                DispatchQueue.main.async { self.panel.close() }
+            }
         }
 
         /// **His answer in this window waits: the window becomes its badge** (F22-2 (a)). The card window shrinks into a
         /// capsule window at its top-right corner, over 0.25 s, ease-out, and fades as the capsule comes; then the card
         /// window stands hidden behind it, as it was, for Undo. A new look of the same answer changes only the capsule's
         /// words. `still`: Reduce Motion, all in one frame.
-        func becomeBadge(_ look: AnswerBadge.Look, need: OwnerNeed, store: FleetStore, still: Bool) {
-            guard !closing, onScreen else { return }
+        ///
+        /// Before its first turn on the screen the badge waits for it (`show`). `keys`: whether the badge takes the keys,
+        /// else as the card has them now.
+        func becomeBadge(_ look: AnswerBadge.Look, need: OwnerNeed, store: FleetStore, still: Bool, keys: Bool? = nil) {
+            let wasAside: Bool
+            switch stage {
+            case .preparing(let waiting):
+                let aside: Bool = switch waiting {
+                case .aside: true
+                case .badge(_, let was): was
+                case .nothing: false
+                }
+                stage = .preparing(.badge(BadgeAsk(look: look, need: need, store: store), aside: aside))
+                return
+            case .closing: return
+            case .aside: wasAside = true
+            case .badge(_, _, let aside): wasAside = aside
+            case .card: wasAside = false
+            }
             let host = NeedBadgeHosting(rootView: AnswerBadgeCapsule(look: look, title: need.shownTitle) {
                 AnswerHolds.shared.undo(need, store: store)
             }
                 .frame(maxWidth: panel.frame.width, alignment: .trailing)
-                .font(FleetStyle.body).tint(FleetStyle.accent).preferredColorScheme(.dark))
+                .font(FleetStyle.body).tint(FleetStyle.accent).preferredColorScheme(.dark).checksLinks(card: link))
             let size = host.fittingSize
             if let badge {
                 let top = badge.frame.maxY, right = badge.frame.maxX
@@ -311,8 +423,7 @@ import SwiftUI
                 return
             }
             let card = panel.frame
-            let hadKeys = panel.isKeyWindow
-            cardFrame = card
+            let hadKeys = keys ?? panel.isKeyWindow
             let target = NSRect(x: card.maxX - size.width, y: card.maxY - size.height, width: size.width, height: size.height)
             let badge = NeedBadgePanel(contentRect: target, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
                                        defer: false)
@@ -331,7 +442,7 @@ import SwiftUI
             badge.identifier = NSUserInterfaceItemIdentifier("need-window-badge-\(key.id)")
             badge.contentView = host
             badge.takesKeys = hadKeys
-            self.badge = badge
+            stage = .badge(badge, cardFrame: card, aside: wasAside)
             // **Edit › Undo (⌘Z) takes it back while the badge has the keys**, as the main window does for an answer
             // on a page; Tab reaches its Undo with the keyboard's full access
             badge.undoManager?.registerUndo(withTarget: self) { _ in
@@ -378,10 +489,13 @@ import SwiftUI
         /// badge stands and inside the screen (`cardPlace`), over 0.25 s, and the card takes the keys, also after
         /// VoiceOver's action, which gives the badge none. `still`: in one frame. Not while the window closes.
         func becomeCard(still: Bool) {
-            guard !closing, let badge, let frame = cardPlace else { return }
+            // an Undo before the window's first turn: preserve aside state if TakeOver modal is active (CLI-09)
+            if case .preparing(.badge(_, let aside)) = stage {
+                stage = .preparing(aside ? .aside : .nothing)
+                return
+            }
+            guard case .badge(let badge, _, let aside) = stage, let frame = cardPlace else { return }
             badge.undoManager?.removeAllActions(withTarget: self)
-            self.badge = nil
-            cardFrame = nil
             motion.stop()
             badgeFade.stop()
             placing = true
@@ -389,6 +503,18 @@ import SwiftUI
             let from = badge.frame
             badge.orderOut(nil)
             badge.close()
+            if aside {
+                // TakeOver modal is active: restore the card's frame off-screen and stay aside until comeBack().
+                stage = .aside
+                panel.setFrame(frame, display: false)
+                panel.alphaValue = 1
+                panel.orderOut(nil)
+                placing = false
+                NeedWindows.keep(panel.frame)
+                if let cardHeight { fit(cardHeight) }
+                return
+            }
+            stage = .card
             if still {
                 panel.setFrame(frame, display: true)
                 panel.alphaValue = 1
@@ -413,9 +539,22 @@ import SwiftUI
         /// (`NeedWindows.check`): the badge fades out over 0.12 s, and the window closes then, with the card's own
         /// frame kept for the next window (`closed`). `still`: at once, and the close after the change of the window's
         /// own view that asked it, as `check` closes.
+        ///
+        /// The motion that made the badge stops, and the card under it is off the screen at once: a motion that went on
+        /// would set its frame and its alpha while the window closes.
         func badgeWent(still: Bool) {
-            guard let badge, !closing else { return }
-            closing = true
+            if case .preparing(.badge) = stage {
+                // his answer went before the window's first turn: no badge came, and the window closes
+                stage = .closing(badge: nil, cardFrame: nil)
+                DispatchQueue.main.async { self.panel.close() }
+                return
+            }
+            guard case .badge(let badge, let card, _) = stage else { return }
+            stage = .closing(badge: badge, cardFrame: card)
+            motion.stop()
+            placing = false
+            panel.orderOut(nil)
+            panel.alphaValue = 1
             badge.undoManager?.removeAllActions(withTarget: self)
             if still {
                 badge.orderOut(nil)
@@ -435,7 +574,7 @@ import SwiftUI
             badge?.undoManager?.removeAllActions(withTarget: self)
             badge?.orderOut(nil)
             badge?.close()
-            badge = nil
+            stage = .closing(badge: nil, cardFrame: nil)
         }
 
         /// The window shows as the badge of his answer now (a test reads it).
@@ -596,10 +735,11 @@ private final class NeedHosting: NSHostingView<NeedWindowRoot> {
 
     /// **A press on a name in the card's words** (a badge): an agent's page, a server's page or a page of the app opens
     /// in the main window, which comes to the front with the app (`showMainWindow`); a repository's page and every other
-    /// link open as a link does, a web page in the browser.
+    /// link open in the browser when they are a web page, and else open nothing (`FleetStore.outsideLink`).
     func open(_ url: URL) -> OpenURLAction.Result {
-        guard let store, let target = CardNames.Target(url: url) else { return .systemAction }
-        if case .repository = target { return .systemAction }
+        guard let target = CardNames.Target(url: url) else { return FleetStore.outsideLink(url) }
+        if case .repository = target { return FleetStore.outsideLink(url) }
+        guard let store else { return .discarded }
         let result = store.openCardLink(url)
         showMainWindow()
         return result
@@ -637,18 +777,8 @@ extension EnvironmentValues {
 
 extension FleetStore {
     /// Every agent's presence, for the glyphs that are given none, as the main window gives it (`FleetView`): the
-    /// glyphs and badges of a card's window take the same.
-    var glyphPresences: [String: AgentPresence] {
-        guard let state else { return [:] }
-        var presences: [String: AgentPresence] = [:]
-        for agent in state.agents {
-            let open = openTasksByAgent[agent.name] ?? []
-            presences[agent.name] = agent.presence(isFresh: marksMove, serverTime: state.time, openTasks: open,
-                                                   holds: state.holds ?? [], waits: state.ownerWaits(of: open),
-                                                   request: state.ownKeyRequest(of: agent.name), thinking: thinks(agent.name))
-        }
-        return presences
-    }
+    /// glyphs and badges of a card's window take the same, worked out once for each reading (`presenceBook`).
+    var glyphPresences: [String: AgentPresence] { presenceBook()?.glyphs ?? [:] }
 }
 
 /// The root of a card's window: the store's agents for the glyphs, the window's link, the dark look and his zoom.
@@ -661,6 +791,7 @@ private struct NeedWindowRoot: View {
 
     var body: some View {
         NeedWindowCard(store: store, link: link, fit: fit, titled: titled)
+            .checksLinks(card: link)
             .viewZoomed()
             .preferredColorScheme(.dark)
             .environment(\.needWindow, link)

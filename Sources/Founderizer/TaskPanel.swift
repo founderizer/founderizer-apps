@@ -23,14 +23,11 @@ struct TaskPanel: View {
     let escapes: Bool
     /// Done of the card that it stands in.
     let done: () -> Void
+    /// The read of the machines in this visit, on one hub and fleet (`MachinesRead`): on its way, answered, or failed
+    /// one whole break with the hub's words.
+    @State private var machines = MachinesRead()
     /// The read of the machines failed, in the hub's words, and none was kept.
-    @State private var readError: String?
-    /// The read of the machines has answered or failed in this visit.
-    @State private var readEnded = false
-    /// The machines' read has gone on for a second: only then does its row say so (`readingRow`).
-    @State private var slow = false
-    /// The pointer is on the server's row: its one fill (`serverRow`).
-    @State private var serverHovered = false
+    private var readError: String? { machines.error }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var state: HubState? { store.state }
@@ -63,9 +60,15 @@ struct TaskPanel: View {
         .environment(\.cardFill, FleetStyle.chrome)
         .background(FleetStyle.rail)
         .task(id: "\(store.hub)/\(state?.db ?? "")/\(store.isFresh)") { await readMachines() }
-        .task(id: "\(store.hub)/\(state?.db ?? "")/\(store.isFresh)") {
-            if (store.reading(AgentTaskCostsReader.fleetName) as TaskTokenSeries?) == nil {
-                _ = try? await AgentTaskCostsReader.readFleetOnce(store: store)
+        // **The task's cost as the hub has it now**: while the card is open, it reads the fleet's costs again once their
+        // reading is a minute old (`AgentTaskCostsReader.panelReadsAgain`). It read them only when the store held none, so
+        // the launch's reading stayed: a running task showed its cost of the launch, and a later task had no Cost row.
+        .task(id: "\(store.hub)/\(state?.db ?? "")/\(task.id)/\(store.isFresh)") {
+            while !Task.isCancelled {
+                if AgentTaskCostsReader.panelReadsAgain(store: store) {
+                    _ = try? await AgentTaskCostsReader.readFleetOnce(store: store)
+                }
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
     }
@@ -359,14 +362,11 @@ struct TaskPanel: View {
             }
             // **One fill under the whole row**, as `FleetRowButtonStyle` draws it under a row that is one button: the
             // icons are controls of their own, so the row cannot be one button.
-            .background(RoundedRectangle(cornerRadius: FormMetrics.inner)
-                .fill(Color.white.opacity(serverHovered ? 0.035 : 0))
-                .padding(.horizontal, 6).padding(.vertical, 3))
-            .onHover { serverHovered = $0 }
+            .modifier(ServerRowFill())
         } else if let readError {
             // In the card, also while the window's notice says the outage: that notice is under the card's dim.
             row(readError, symbol: "desktopcomputer", muted: true)
-        } else if store.isFresh && !readEnded && state?.ui_features?.contains("machines") == true {
+        } else if store.isFresh && !machines.ended && state?.ui_features?.contains("machines") == true {
             // Its read is on its way: the one loading look of the app, as the chat panel's (`AgentStatusPanel.readingRow`).
             // Never while the hub does not answer.
             readingRow
@@ -382,7 +382,7 @@ struct TaskPanel: View {
     private var readingRow: some View {
         HStack(spacing: 0) {
             RowMark { Image(systemName: "desktopcomputer").font(IconMetrics.symbol(Self.mark)).foregroundStyle(FleetStyle.muted) }
-            if slow {
+            if machines.slow {
                 Group {
                     if reduceMotion { Text("Reading…").font(FormMetrics.detail).foregroundStyle(FleetStyle.muted) }
                     else { ShimmeringWords(text: String(l10n: "Reading…")) }
@@ -391,11 +391,13 @@ struct TaskPanel: View {
             Spacer(minLength: 8)
         }
         .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 11).frame(minHeight: FormMetrics.row)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: slow)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: machines.slow)
         .accessibilityElement(children: .ignore).accessibilityLabel("Reading")
-        .task {
-            try? await Task.sleep(for: LoadingLine.quiet)
-            slow = true
+        // The second of this read alone: it begins again with the read of another hub or fleet, and a row that
+        // leaves before its second is over says nothing later.
+        .task(id: machines.context) {
+            do { try await Task.sleep(for: LoadingLine.quiet) } catch { return }
+            machines.wentOn()
         }
     }
 
@@ -534,6 +536,8 @@ struct TaskPanel: View {
     /// only once this visit's reads have failed one whole break (`FleetStore.pageReadsFailedABreak`); until then the row
     /// is as it was, or says that its read is on its way. It reads again every 3 seconds until a read answers.
     private func readMachines() async {
+        // What the read of another hub or fleet left (its words, its "Reading…") is not this one's.
+        machines.begins(in: "\(store.hub)/\(state?.db ?? "")")
         guard store.isFresh, let database = state?.db, state?.ui_features?.contains("machines") == true else { return }
         let hub = store.hub
         var failedSince: ContinuousClock.Instant?
@@ -541,18 +545,69 @@ struct TaskPanel: View {
             do {
                 let list = try await HubClient().machines(hub: hub, database: database)
                 guard !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
-                store.keep(list, as: "machines"); readError = nil; readEnded = true
+                store.keep(list, as: "machines"); machines.answered()
                 return
             } catch {
                 guard !Task.isCancelled else { return }
                 failedSince = failedSince ?? .now
                 // It reads on after that too, as the chat panel's row does: the gray goes as soon as the hub is back.
                 if store.pageReadsFailedABreak(failedSince: failedSince) {
-                    readError = HubError.said(error) ?? String(l10n: "Server access is unavailable.")
-                    readEnded = true
+                    machines.failed(HubError.said(error) ?? String(l10n: "Server access is unavailable."))
                 }
             }
             do { try await store.nap(3) } catch { return }
         }
+    }
+}
+
+/// **The panel's read of the machines, in one value** (`TaskPanel.readMachines`): on its way (and whether it has gone
+/// on for a second, when its row says "Reading…"), answered, or failed one whole break with the hub's words, each for
+/// one hub and fleet. They were three values that no new hub or fleet reset: the words of the old hub's failed read
+/// stood on the new fleet's server, and its "Reading…" came at once, with no quiet second.
+struct MachinesRead: Equatable {
+    enum Phase: Equatable {
+        /// `slow`: it has gone on for a second.
+        case reading(slow: Bool)
+        case answered
+        case failed(String)
+    }
+
+    private(set) var phase = Phase.reading(slow: false)
+    /// The hub and fleet that it reads.
+    private(set) var context = ""
+
+    /// The read has answered or failed in this visit.
+    var ended: Bool { if case .reading = phase { false } else { true } }
+    var error: String? { if case .failed(let words) = phase { words } else { nil } }
+    var slow: Bool { phase == .reading(slow: true) }
+
+    /// A read begins in `context`: in the same hub and fleet it goes on from what the visit knows (a reading that goes
+    /// old and comes back reads again, and keeps its last answer until the next one), in another it starts over.
+    mutating func begins(in context: String) {
+        guard context != self.context else { return }
+        self = MachinesRead(phase: .reading(slow: false), context: context)
+    }
+
+    /// The read has gone on for a second and is still on its way.
+    mutating func wentOn() {
+        if phase == .reading(slow: false) { phase = .reading(slow: true) }
+    }
+
+    mutating func answered() { phase = .answered }
+    mutating func failed(_ words: String) { phase = .failed(words) }
+}
+
+/// **The server row's one fill under the pointer** (`TaskPanel.serverRow`), with the pointer's state its own: it was the
+/// panel's, so each move onto the row and off it drew the whole panel again, with its reads of the task's subtasks, its
+/// agent's presence and its costs.
+private struct ServerRowFill: ViewModifier {
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: FormMetrics.inner)
+                .fill(Color.white.opacity(hovered ? 0.035 : 0))
+                .padding(.horizontal, 6).padding(.vertical, 3))
+            .onHover { hovered = $0 }
     }
 }

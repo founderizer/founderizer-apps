@@ -95,9 +95,9 @@ final class AddServerEngine {
         let fleet = store.hub
         model.makeNew(for: fleet, made: { [weak store] name, id in
             MadeServers.note(name, id: id, hub: fleet)
-            if id != nil, let store, store.hub == fleet {
-                store.serverStatements.forHub(fleet).submit(store: store)
-            }
+            // Signed on this Mac at once, for the hub that it was made for, also when the store went to another fleet
+            // meanwhile; the round that sends it runs only while the store shows that hub.
+            if id != nil, let store { store.serverStatements.forHub(fleet).keepFresh(store: store) }
         }, then: { [weak store] target in if store?.hub == fleet { install(target) } })
     }
 
@@ -115,11 +115,19 @@ final class AddServerEngine {
         }
         model.use(target, sudo: sudo)
         model.provenServer = proven
-        let ran = model.running
-        model.installMachine(store: store)
         // Only a start that this call began names its agent: a start that the model refused keeps the earlier
         // install's end, and its agent with it.
-        if model.running, !ran { model.forAgent = forAgent }
+        if model.installMachine(store: store) { model.forAgent = forAgent }
+    }
+
+    /// **Add agent's New server opened the wizard** (`AddServerView.fromAddAgent`): the page before it was Add agent,
+    /// or the install that the wizard follows is the one that it started for the new agent that Add agent named
+    /// (`MachineInstallModel.forAgent`). The page history is the store's and moves while an install runs, so a page
+    /// that is made again during that install still goes on to Add agent at its end. An agent's own setup
+    /// (`placing`) never does.
+    static func fromAddAgent(placing: Bool, cameFromAddAgent: Bool, installFor: String?, newAgent: String?) -> Bool {
+        guard !placing else { return false }
+        return cameFromAddAgent || (newAgent != nil && installFor == newAgent)
     }
 
     /// **The fleet's servers whose install this Mac saw end**, by name in lower case: the address that the install
@@ -133,7 +141,76 @@ final class AddServerEngine {
     /// The servers of an account's list that this Mac made for this hub, by name in lower case (`MadeServers.holds`),
     /// and never the fleet's own VPS, which a first run keeps in the same record since "Start again".
     static func made(_ existing: [CloudExisting], kept: [String: String], hub: URL) -> Set<String> {
+        Set(ours(existing, kept: kept, hub: hub).map { $0.name.lowercased() })
+    }
+
+    /// **The same servers by the provider's own id** (`CloudExisting.reuse`'s `madeIDs`): DigitalOcean, Vultr and Akamai
+    /// let two servers of an account have one name, and another fleet's server of the name of one that this Mac made
+    /// is no server of this fleet.
+    static func madeIDs(_ existing: [CloudExisting], kept: [String: String], hub: URL) -> Set<String> {
+        Set(ours(existing, kept: kept, hub: hub).map(\.id))
+    }
+
+    private static func ours(_ existing: [CloudExisting], kept: [String: String], hub: URL) -> [CloudExisting] {
         let hubs = MadeServers.hubsOwn(hub: hub, builds: BuildRecords.shared.all())
-        return Set(existing.filter { MadeServers.holds($0, in: kept) && !hubs.contains($0.id) }.map { $0.name.lowercased() })
+        return existing.filter { MadeServers.holds($0, in: kept) && !hubs.contains($0.id) }
+    }
+}
+
+/// **Where Add server's wizard stands, as one value** (`AddServerView`): its page, the page that its install page came
+/// from, and the join line of Install by hand, which only the install page holds. Its transitions are the only writes,
+/// so Back from the install goes where the install began, and a line that its page left is read no more: the page's
+/// reads go back to their slow pace (`AddServerView.poll`).
+struct AddServerFlow {
+    /// `machine` is the first run's three cards for a VPS, and `key`, `token` and `vps` are the first run's pages after
+    /// them. `again` is "Start again", from the link under the two cards of the manager's server page
+    /// (`StartAgainModel`).
+    enum Page: Equatable { case ways, ai, opening, machine, install, key(CloudProvider), token(CloudProvider), vps, again }
+
+    private(set) var page = Page.ways
+    /// Where Back from the install page goes: the first page when the install began there (an agent's own server that
+    /// the first run made, or an install that the wizard opened on), else the page of the machine.
+    private(set) var installFrom = Page.machine
+    /// The line that Install by hand made, while its install page shows.
+    private(set) var line: JoinCode?
+    /// The last line that Install by hand made on this page: kept after Back so the slow poll still sees that server
+    /// join and clears its vault removal mark (`AddServerView.poll`), while `line` clears so the fast 3 s poll ends.
+    private(set) var watching: JoinCode?
+    /// The line's Copy was pressed.
+    var copied = false
+
+    /// To another page. The install page keeps where it came from; a page that leaves it clears the shown `line`
+    /// (slowing the poll back to 15 s) while `watching` keeps following the line for its join.
+    mutating func go(_ next: Page) {
+        guard next != page else { return }
+        if next == .install {
+            installFrom = page == .ways ? .ways : .machine
+        } else if page == .install {
+            line = nil; copied = false
+        }
+        page = next
+    }
+
+    /// Install by hand made its line: the install page shows it.
+    mutating func show(_ line: JoinCode) {
+        self.line = line; self.watching = line; copied = false
+        go(.install)
+    }
+
+    /// New line, under a line that expired or that a newer one replaced: its form again.
+    mutating func newLine() {
+        line = nil; copied = false
+        go(.machine)
+    }
+
+    /// The page before this one. `mac`: the way is a Mac's; `asksAI`: its AI has a page of its own.
+    func previous(mac: Bool, asksAI: Bool) -> Page {
+        switch page {
+        case .install: installFrom
+        case .machine: mac ? .opening : .ways
+        case .opening: asksAI ? .ai : .ways
+        case .key, .token, .vps: .machine
+        case .ways, .ai, .again: .ways
+        }
     }
 }

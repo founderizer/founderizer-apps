@@ -27,33 +27,83 @@ final class CentralVaultModel {
     private var database: String?
     /// What the last reading decided: the step, and the rows of the Secrets page.
     private(set) var plan = VaultPlan.none
-    /// A round runs now, by itself or for the owner's Retry or Set up.
-    private(set) var working = false
+    /// **What the model does now, one thing at a time.** Each of its works waits for the one before in `turns`, in the
+    /// order that they came and with no poll (a root step of another part of the app spun on a 2-second nap before), so
+    /// this app starts no two runs of root's clone at once and no two reads of the vault change the model together.
+    enum Activity: Equatable {
+        case idle
+        /// A page's read of the vault (`refreshReading`).
+        case pageRead
+        /// A pass of the vault's own work (`background`), or the trust step after the owner's install (`installedServer`).
+        case pass
+        /// The owner's Retry or Set up of one row ("vault", or a machine), and then the rounds after it (`afterPress`).
+        case press(row: String)
+        case afterPress
+        /// A root step of another part of this app (`rootRun`).
+        case rootRun
+        /// The unpin after the owner's Remove server (`removed`).
+        case unpin
+    }
+    private(set) var activity = Activity.idle
+    /// A work of the model runs now, by itself or for the owner's Retry or Set up.
+    var working: Bool { activity != .idle }
     /// The row whose Retry or Set up runs now: "vault", or a machine.
-    private(set) var acting: String?
-    /// Why the owner's own Set up (taking the vault over) stopped.
-    private(set) var takeOverProblem: String?
+    var acting: String? { if case .press(let row) = activity { row } else { nil } }
+    @ObservationIgnored private let turns = ModelTurns()
+    /// **What one generation of the hub's database decides with** (`read`): a reading of another generation starts with
+    /// a new one, so no try, confirmation or stop of the old one carries over. What outlives a generation is named
+    /// where it is kept: the servers' tries, the seeds, the unpins, the root route's stops, `signedAt`, `resigned` and
+    /// the ports step's tries are this run's, by machine, so that a hub that changes its generation at each reading
+    /// gets no new SSH session for it; the marks of this session's Remove and Add servers are the owner's; the key
+    /// swap's keys and rows are the fleet's (`keySwapKeys`, `keySwapRows`).
+    private struct Generation {
+        var install: VaultTries?
+        var recovery: VaultTries?
+        /// The tries of the update, and the program of the hub's release they were for.
+        var update: VaultTries?
+        var updateFor: String?
+        /// The tries of the hub's TCP step (`HubTCP`), and the hub's release they were for. A done step is kept in this
+        /// Mac's defaults, not here.
+        var tcpWindow: VaultTries?
+        var tcpWindowFor: String?
+        var otherOwner = false
+        /// Why the owner's own Set up (taking the vault over) stopped.
+        var takeOverProblem: String?
+        /// What the vault confirmed in this session, which the hub's reading shows up to a minute later, because the hub
+        /// reads the vault's status once a minute. Without them a pin would read as missing for that minute.
+        var confirmedRecovery: String?
+        var confirmedPins: [String: String] = [:]
+        /// The install has a way to the hub's machine (`hubOnRecord(_:kept:)`), read again with each reading that names
+        /// no vault.
+        var hubOnRecord = false
+    }
+    private var generation = Generation()
+    private(set) var takeOverProblem: String? {
+        get { generation.takeOverProblem }
+        set { generation.takeOverProblem = newValue }
+    }
     private var lastRead: Date?
-    private var hubOnRecord = false
-    private var otherOwner = false
-    private var install: VaultTries?
-    private var recovery: VaultTries?
+    private var hubOnRecord: Bool { get { generation.hubOnRecord } set { generation.hubOnRecord = newValue } }
+    private var otherOwner: Bool { get { generation.otherOwner } set { generation.otherOwner = newValue } }
+    private var install: VaultTries? { get { generation.install } set { generation.install = newValue } }
+    private var recovery: VaultTries? { get { generation.recovery } set { generation.recovery = newValue } }
     private var servers: [String: VaultTries] = [:]
-    /// The tries of the update, and the program of the hub's release they were for.
-    private var update: VaultTries?
-    private var updateFor: String?
-    /// The tries of the hub's TCP step (`HubTCP`), and the hub's release they were for. A done step is kept in this
-    /// Mac's defaults, not here.
-    private var tcpWindow: VaultTries?
-    private var tcpWindowFor: String?
+    private var update: VaultTries? { get { generation.update } set { generation.update = newValue } }
+    private var updateFor: String? { get { generation.updateFor } set { generation.updateFor = newValue } }
+    private var tcpWindow: VaultTries? { get { generation.tcpWindow } set { generation.tcpWindow = newValue } }
+    private var tcpWindowFor: String? { get { generation.tcpWindowFor } set { generation.tcpWindowFor = newValue } }
     /// The tries of the hub's ports step (`HubPorts`), and the hub's release they were for. A done step is kept for one
     /// release in this Mac's defaults, not here.
     private var portsRule: VaultTries?
     private var portsRuleFor: String?
-    /// What the vault confirmed in this session, which the hub's reading shows up to a minute later, because the hub
-    /// reads the vault's status once a minute. Without them a pin would read as missing for that minute.
-    private var confirmedRecovery: String?
-    private var confirmedPins: [String: String] = [:]
+    private var confirmedRecovery: String? {
+        get { generation.confirmedRecovery }
+        set { generation.confirmedRecovery = newValue }
+    }
+    private var confirmedPins: [String: String] {
+        get { generation.confirmedPins }
+        set { generation.confirmedPins = newValue }
+    }
     /// When this session last signed each machine's pin (`VaultFacts.signedAt`).
     private var signedAt: [String: Double] = [:]
     /// The seed reads of this run of the app, by machine (`MacVaultPin.seedsDue`).
@@ -78,11 +128,17 @@ final class CentralVaultModel {
         set { VaultRecordFiles.keySwap = newValue }
     }
     private var resigned: Set<String> = []
-    private(set) var keySwapNeeds: [VaultServerNeed] = []
-    /// The central vault's owner keys and fleet as this session last read them on the hub's machine, and when: read
-    /// again only before a step (at most once in `KeySwapPlan.wait`), for the owner's Try again, and once in
-    /// `keySwapKeysEvery`, so a round with no step opens no SSH session.
-    private var keySwapKeys: (central: KeySwapCentral?, at: Date)?
+    /// The server rows that the key swap's stops gave, for the fleet they were read in: a reading of another fleet
+    /// shows none of them (`keySwapNeeds`).
+    private var keySwapRows: (fleet: String, needs: [VaultServerNeed])?
+    var keySwapNeeds: [VaultServerNeed] {
+        guard let rows = keySwapRows, rows.fleet == reading?.fleetID else { return [] }
+        return rows.needs
+    }
+    /// The central vault's owner keys and fleet as this session last read them on the hub's machine, for the fleet that
+    /// it read them for, and when: read again only before a step (at most once in `KeySwapPlan.wait`), for the owner's
+    /// Try again, once in `keySwapKeysEvery`, and for another fleet, so a round with no step opens no SSH session.
+    private var keySwapKeys: (fleet: String, central: KeySwapCentral?, at: Date)?
     private static let keySwapKeysEvery: Double = 6 * 3600
     /// **The root route's last stop of each machine** (`rootRoute`), by the machine's name, so that the hub cannot get a
     /// new try by another form of the address or another port: for `VaultTries.wait` after it, each root step of a round
@@ -126,11 +182,25 @@ final class CentralVaultModel {
 
     /// Update the visible page's reading. This never starts any infrastructure work.
     func refreshReading(_ store: FleetStore) async {
-        guard !working, store.hub == hub, store.isFresh, let generation = store.state?.db else { return }
+        guard activity == .idle, store.hub == hub, store.isFresh, let generation = store.state?.db else { return }
         if database == generation, let lastRead, Date().timeIntervalSince(lastRead) < 15 { return }
-        working = true
-        defer { working = false }
+        activity = .pageRead
+        defer { end() }
         if await read(store) { lastRead = Date() }
+    }
+
+    /// The model's one turn for `next`, after what runs now (`activity`); false when the task was cancelled while it
+    /// waited, or `still` no longer holds (checked at least every 200 ms so a hub switch leaves the line without
+    /// waiting for an old turn). `end` gives it back, and the next task that waits goes on.
+    private func begin(_ next: Activity, while still: () -> Bool = { true }) async -> Bool {
+        await turns.begin(whileBusy: { activity != .idle }, still: still, checkEvery: .milliseconds(200)) {
+            activity = next
+        }
+    }
+
+    private func end() {
+        activity = .idle
+        turns.wakeNext()
     }
 
     /// One pass of the vault's own work (`rounds`), from `OwnerSigningCoordinator`. It waits for a page's read or an
@@ -138,14 +208,9 @@ final class CentralVaultModel {
     /// step that gave up waits for the owner's Retry, and an update or a re-sign that gave up for the hourly pass. A
     /// pass whose reading was not fresh, or whose first read of the vault failed, did not run.
     func background(store: FleetStore) async -> OwnerSigningPass {
-        while working {
-            guard !Task.isCancelled, store.hub == hub else { return .ran(retry: nil) }
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return .ran(retry: nil) }
-        }
-        guard !Task.isCancelled, store.hub == hub else { return .ran(retry: nil) }
+        guard await begin(.pass, while: { store.hub == hub }) else { return .ran(retry: nil) }
+        defer { end() }
         guard store.isFresh, store.state?.db != nil else { return .notRun }
-        working = true
-        defer { working = false }
         guard await rounds(store) else { return .notRun }
         lastRead = Date()
         let tries = VaultOwedTries(install: install, recovery: recovery, update: update, servers: servers)
@@ -154,13 +219,9 @@ final class CentralVaultModel {
 
     /// Initialize trust as part of the install that the owner requested. Root and owner keys stay on their devices.
     func installedServer(_ machine: String, store: FleetStore) async {
-        while working {
-            guard !Task.isCancelled, store.hub == hub else { return }
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-        }
-        guard !Task.isCancelled, store.hub == hub, store.isFresh else { return }
-        working = true
-        defer { working = false }
+        guard await begin(.pass, while: { store.hub == hub }) else { return }
+        defer { end() }
+        guard store.isFresh else { return }
         added(machine)
         await rounds(store)
         store.serverStatements.forHub(hub).submit(store: store)
@@ -212,7 +273,9 @@ final class CentralVaultModel {
     private func poolRound(_ store: FleetStore) async {
         guard store.hub == hub, store.state?.ui_features?.contains("pool_default") == true,
               let database = store.state?.db, let due = reading?.poolDue, !due.isEmpty else { return }
-        _ = await GrantSigning.pools(Array(due.prefix(Self.poolBatch)), store: store, hub: hub, database: database)
+        // Unpool revocations first before capping to poolBatch (matching Windows GrantClock.PoolsAsync).
+        let prioritized = due.filter { !$0.in } + due.filter { $0.in }
+        _ = await GrantSigning.pools(Array(prioritized.prefix(Self.poolBatch)), store: store, hub: hub, database: database)
     }
 
     /// One reading and the plan it gives. A failed read keeps the last reading and decides nothing.
@@ -226,8 +289,7 @@ final class CentralVaultModel {
         // nothing, as a read that failed, and no install runs on it.
         if let fresh, !fresh.vaultRead { return false }
         if self.database != database {        // another generation starts clean
-            install = nil; recovery = nil; otherOwner = false; takeOverProblem = nil
-            confirmedRecovery = nil; confirmedPins = [:]; update = nil; updateFor = nil; tcpWindow = nil; tcpWindowFor = nil
+            generation = Generation()
             // signedAt stays: a new generation of the hub does not shorten the day of wait after a signature. So do the
             // tries of each server (package 4): a hub that changes its generation at each reading gets one SSH session
             // for each wait, not one each minute, and after a real restore a server whose try failed waits its due time.
@@ -317,7 +379,10 @@ final class CentralVaultModel {
             removedHere[machine] = at
         }
         unpins[machine] = nil; servers[machine] = nil
+        // in the model's turn: a round that runs now unpins it itself, and two reads never change the model together
         Task {
+            guard await begin(.unpin, while: { store.hub == hub }) else { return }
+            defer { end() }
             guard await read(store) else { return }
             await unpinRemoved(store)
         }
@@ -441,12 +506,13 @@ final class CentralVaultModel {
     }
 
     private func run(_ row: String, _ store: FleetStore, _ action: @escaping @MainActor (CentralVaultModel) async -> Void) {
-        working = true; acting = row
+        guard activity == .idle else { return }
+        activity = .press(row: row)
         Task {
+            defer { end() }
             await action(self)
-            acting = nil
+            activity = .afterPress
             await rounds(store)
-            working = false
         }
     }
 
@@ -569,9 +635,8 @@ final class CentralVaultModel {
     /// this app starts no two runs of root's clone at once. The time-out is the install's, because its `kit-clone` can
     /// also make root's first clone.
     func rootRun(_ program: String, store: FleetStore) async throws -> LocalShell.Answer {
-        while working { _ = try await store.nap(2) }
-        working = true
-        defer { working = false }
+        guard await begin(.rootRun) else { throw CancellationError() }
+        defer { end() }
         guard store.hub == hub, let database = store.state?.db else { throw Stop(String(l10n: "Founderizer has no current status of the hub.")) }
         pressed()                       // the owner's own press
         _ = await read(store)
@@ -601,20 +666,22 @@ final class CentralVaultModel {
               store.state?.ui_features?.contains(KeySwapPlan.feature) == true, let fleet = reading?.fleetID,
               let rows = try? await KeySwapClient().rows(hub: hub, database: database) else { return }
         let removed = facts.removed
-        defer { keySwapNeeds = KeySwapPlan.needs(rows, records: keySwap.record.records(fleet: fleet), removed: removed) }
-        var keyFacts = KeySwapFacts(central: keySwapKeys?.central, hubProgram: reading?.program,
+        defer { keySwapRows = (fleet, KeySwapPlan.needs(rows, records: keySwap.record.records(fleet: fleet), removed: removed)) }
+        // the keys read for this fleet only: a reading of another fleet reads them again
+        let keptKeys = keySwapKeys.flatMap { $0.fleet == fleet ? $0 : nil }
+        var keyFacts = KeySwapFacts(central: keptKeys?.central, hubProgram: reading?.program,
                                     records: keySwap.record.records(fleet: fleet), removed: removed, resignDue: resigned,
                                     recordsKnown: keySwap.known, removedKnown: removals.known,
                                     now: Date().timeIntervalSince1970)
         let mine = only.map { name in rows.filter { $0.name == name } } ?? rows
         var next = KeySwapPlan.next(mine, facts: keyFacts)
-        let age = keySwapKeys.map { Date().timeIntervalSince($0.at) } ?? .infinity
+        let age = keptKeys.map { Date().timeIntervalSince($0.at) } ?? .infinity
         // a list that could not be read is read again after `wait` also when no step is due, so one failed read never
         // holds each switch for `keySwapKeysEvery`
         if only != nil || age >= Self.keySwapKeysEvery
-            || (age >= KeySwapPlan.wait && (next != nil || keySwapKeys?.central == nil)) {
+            || (age >= KeySwapPlan.wait && (next != nil || keptKeys?.central == nil)) {
             let read = await keySwapCentral(database: database)
-            keySwapKeys = (read, Date())
+            keySwapKeys = (fleet, read, Date())
             keyFacts.central = read
             next = KeySwapPlan.next(mine, facts: keyFacts)
         }

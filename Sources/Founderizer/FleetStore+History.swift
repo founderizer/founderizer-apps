@@ -9,7 +9,10 @@ import OSLog
 extension FleetStore {
     /// A read of the blocks of older tasks or of older rows runs now (`readOlder`, `readOlderRows`): a test waits for
     /// its end.
-    var readsOlderBlocks: Bool { olderRead != nil || olderRowsRead != nil }
+    var readsOlderBlocks: Bool { olderFlight.running || olderRowsFlight.running }
+    /// The number of the newest read of the blocks of older tasks, or of older rows (`BlockFlight.number`).
+    var olderReads: Int { olderFlight.number }
+    var olderRowsReads: Int { olderRowsFlight.number }
     /// A read of this launch failed: the reading kept from the last launch under that page reading's name goes with it,
     /// the health (`servers.health`) or the releases (`releases`).
     func keptReadingFailed(_ name: String) {
@@ -56,6 +59,8 @@ extension FleetStore {
     /// Writes the newest reading, and the readings kept with it: away from the window's work while the app runs, at once
     /// when it quits.
     func writeReading(now: Bool) {
+        // A quit writes the drafts that wait for their half second too (`noteDraft`).
+        if now { flushDrafts() }
         let window = unwrittenReading, other = Array(unwrittenKept.values), folder = readingsFolder
         if window != nil || !other.isEmpty {
             unwrittenReading = nil; unwrittenKept = [:]; readingWritten = Date()
@@ -78,24 +83,24 @@ extension FleetStore {
     /// runs after a read of the state whose mark is not the one that the held blocks are current at: at the first
     /// read of a launch, when a task ended below the window, and when the window moved up a block.
     func readOlder() {
-        guard olderRead == nil, let window = lastWindow else { return }
+        guard !olderFlight.running, let window = lastWindow else { return }
         if window.seq != nil, let cache = cursorCache.current, cache.hub == hub {
             guard let head = window.older_tasks, indexedHeads["tasks"] != head.mark else { return }
-            olderReads += 1
-            let number = olderReads
-            olderRead = Task { [weak self] in
-                await self?.indexBlocks("tasks", hub: cache.hub, db: window.db, mark: head.mark, model: cache.store)
-                if self?.olderReads == number { self?.olderRead = nil }
+            olderFlight.begin { number in
+                Task { [weak self] in
+                    await self?.indexBlocks("tasks", hub: cache.hub, db: window.db, mark: head.mark, model: cache.store)
+                    self?.olderFlight.ended(number)
+                }
             }
             return
         }
         guard older.isBehind(window) else { return }
         let hub = hub, database = window.db
-        olderReads += 1
-        let number = olderReads
-        olderRead = Task { [weak self] in
-            await self?.readOlderBlocks(number, hub: hub, database: database)
-            if self?.olderReads == number { self?.olderRead = nil }
+        olderFlight.begin { number in
+            Task { [weak self] in
+                await self?.readOlderBlocks(number, hub: hub, database: database)
+                self?.olderFlight.ended(number)
+            }
         }
     }
 
@@ -164,37 +169,67 @@ extension FleetStore {
                 wanted = index.blocks.map { ($0.from, $0.mark) }
             }
             let held = try model.blockMarks(list: name)
+            // **The disk, the checks of a block and the writes of the cache run away from the main thread**, each step
+            // after the one before it, and this read goes on only while it is still the one that the store wants.
             for (from, revision) in wanted.reversed() where held[from] != revision {
                 guard mine() else { return }
                 let file = list.map { rowBlockFile($0, from, hub: address) } ?? blockFile(from, hub: address)
-                var data: Data?
-                if let bytes = KeptFile.bytes(of: file, atMost: KeptFile.largestRecord) {
-                    if let list, let block = try? OlderRowsBlock.decode(bytes), block.db == db,
-                       block.from == from, block.kind == list, block.mark == revision { data = bytes }
-                    if list == nil, let block = try? OlderBlock.decode(bytes), block.db == db,
-                       block.from == from, block.mark == revision { data = bytes }
-                }
+                let data = await Task.detached(priority: .utility) {
+                    FleetStore.keptBlock(file, list: list, db: db, from: from, mark: revision)
+                }.value
+                guard mine() else { return }
                 let verified: Data
                 if let data { verified = data }
                 else if let list { verified = try await client.olderRowsBlock(at: address, database: db, list: list, from: from).data }
                 else { verified = try await client.olderBlock(at: address, database: db, from: from).data }
                 guard mine() else { return }
-                try model.putBlock(verified, db: db, list: name, from: from, mark: revision, mask: mask)
+                try await Task.detached(priority: .userInitiated) {
+                    try model.putBlock(verified, db: db, list: name, from: from, mark: revision, mask: mask)
+                }.value
             }
             guard mine() else { return }
-            try model.removeBlocks(db: db, list: name, blocks: Set(held.keys).subtracting(wanted.map { $0.0 }))
-            try model.indexed(db: db, list: name, mark: mark)
+            let gone = Set(held.keys).subtracting(wanted.map { $0.0 })
+            try await Task.detached(priority: .userInitiated) {
+                try model.removeBlocks(db: db, list: name, blocks: gone)
+                try model.indexed(db: db, list: name, mark: mark)
+            }.value
+            guard mine() else { return }
             indexedHeads[name] = mark
-            if let window = lastWindow, let version = try readVersion(window) {
-                older = OlderTasks(); olderRows = OlderRows()
-                state = window.withHistory(version, previous: nil, changed: nil)
-                chatTimeline = ChatTimeline(database: model)
-                markRepliesSeen()
-                settleCache()
+            guard let window = lastWindow, window.seq != nil, indexedCache(for: window) === model else { return }
+            // the chats of the blocks too, read ahead: a chat that the blocks did not change keeps its decoded rows
+            let chats = ReadingPrep.Chats(previous: timelineCarries(window, cache: model))
+            let made = await Task.detached(priority: .userInitiated) {
+                ReadingPrep.make(window: window, model: model, previous: nil, changed: nil, chats: chats)
+            }.value
+            // still the window and the cache that the blocks complete
+            guard mine(), lastWindow?.db == window.db, lastWindow?.seq == window.seq, indexedCache(for: window) === model
+            else { return }
+            guard let made else {
+                if name == "reports" { rowsReadFailed = db }
+                return
             }
+            older = OlderTasks(); olderRows = OlderRows()
+            pendingPrep = made
+            state = made.fresh
+            chatTimeline = made.chats.flatMap { $0.timeline.reads(model) ? $0.timeline : nil } ?? ChatTimeline(database: model)
+            timelineMark = TimelineMark(window, cache: model)
+            settleWords(db: window.db, whole: false, ahead: made.chats)
+            markRepliesSeen()
+            settleCache()
         } catch {
             if mine(), name == "reports" { rowsReadFailed = db }
         } // The next state poll retries an incomplete block index.
+    }
+
+    /// **A block that this Mac kept on its disk, when it is the one that the list names** (`indexBlocks`): its database,
+    /// its first row, its list and its mark. Away from the main thread: it reads and decodes the file.
+    nonisolated static func keptBlock(_ file: URL, list: OlderRowsList?, db: String, from: Int, mark: String) -> Data? {
+        guard let bytes = KeptFile.bytes(of: file, atMost: KeptFile.largestRecord) else { return nil }
+        if let list, let block = try? OlderRowsBlock.decode(bytes), block.db == db,
+           block.from == from, block.kind == list, block.mark == mark { return bytes }
+        if list == nil, let block = try? OlderBlock.decode(bytes), block.db == db,
+           block.from == from, block.mark == mark { return bytes }
+        return nil
     }
 
     /// The log of the cache, cut after a snapshot whose commit met a reading's read (`ClientStateDB.settle`), off the
@@ -223,6 +258,7 @@ extension FleetStore {
         guard let window = lastWindow, let shown = state, shown.db == window.db else { return }
         if window.seq != nil, blocksDrawn == blocksTaken, indexedCache(for: window) != nil {
             updateTimeline(shown, window: window)
+            settleWords(db: shown.db, whole: false)
             markRepliesSeen()
             return
         }
@@ -235,16 +271,63 @@ extension FleetStore {
         // The chats draw from the timeline, and a new generation's marks of seen replies wait for every report
         // (`markRepliesSeen`): both follow the blocks as they come, and not only the next read of the state.
         updateTimeline(fresh, window: window)
+        settleWords(db: fresh.db, whole: false)
         markRepliesSeen()
     }
 
-    func updateTimeline(_ fresh: HubState, window: HubState) {
+    /// **The chats' timeline of a reading** (`chatTimeline`). One of the cache is made again only when the chats can have
+    /// changed: a whole window, a change of a message or a reply, another database, cache or head of the older rows. A
+    /// change of tasks or of a heartbeat keeps it, with the pages and counts that it read, and the chat does not draw
+    /// again. `changedKeys` and `whole` are the read's (`HubClient.StateRead`); a caller with none makes it again.
+    /// `warmed`: the timeline that the read made of this cache ahead, away from the main thread (`ReadingPrep.chats`),
+    /// which takes the new one's place; a new timeline of another cache, or none, reads each chat at its draw. The
+    /// caller settles the cache of blocks after it, with the state (`settleWords`).
+    func updateTimeline(_ fresh: HubState, window: HubState, changedKeys: [String: Set<String>]? = nil, whole: Bool = true,
+                        warmed: ChatTimeline? = nil) {
         if let cache = indexedCache(for: window) {
-            chatTimeline = ChatTimeline(database: cache)
+            if timelineStands(window, cache: cache, changedKeys: changedKeys, whole: whole) { return }
+            chatTimeline = warmed.flatMap { $0.reads(cache) ? $0 : nil } ?? ChatTimeline(database: cache)
+            timelineMark = TimelineMark(window, cache: cache)
         } else {
+            timelineMark = nil
             var timeline = chatTimeline
             if timeline.update(messages: fresh.messages, reports: fresh.reports) { chatTimeline = timeline }
         }
+    }
+
+    /// The timeline of the cache stands for a read of `window` (`updateTimeline`): no message or reply changed, it was
+    /// made for the same database, cache and heads of the older rows, and the cache still holds the logins' mark that it
+    /// was made under (`ChatTimeline.markHolds`), so a change of the header alone that masks words never leaves the
+    /// pages of the words before on the screen.
+    func timelineStands(_ window: HubState, cache: ClientStateDB, changedKeys: [String: Set<String>]?, whole: Bool) -> Bool {
+        guard !whole, let keys = changedKeys, keys["messages"]?.isEmpty ?? true, keys["reports"]?.isEmpty ?? true
+        else { return false }
+        return timelineMark == TimelineMark(window, cache: cache) && chatTimeline.markHolds
+    }
+
+    /// **The timeline whose decoded chats the next one may take** (`ChatTimeline.warmed`'s `previous`), or nil: only for
+    /// the same database, cache and heads of the older rows. A whole window too, as the resync of ten minutes: the next
+    /// timeline takes a chat's rows only under the same logins' mark, and only where its page is the same bytes
+    /// (`ChatTimeline.warmed`), so words that a snapshot masked or edited are decoded again. Another fleet, cache or block
+    /// gives none, and the next timeline decodes every chat again.
+    func timelineCarries(_ window: HubState, cache: ClientStateDB) -> ChatTimeline? {
+        timelineMark == TimelineMark(window, cache: cache) ? chatTimeline : nil
+    }
+
+    /// **The words of other logins leave the cache of blocks, and the blocks that the read made ahead come in**
+    /// (`MessageText.clearCache`, `MessageText.install`; the reviews of 6 December 2026): on the main thread, in that
+    /// order, right after the reading of `db` and its timeline stand, so no draw comes between them, none finds words
+    /// that the reading masks, and no clear takes the blocks read for it. The reading's words are under the logins' mark
+    /// of its timeline's cache (`ChatTimeline.madeUnder`, which holds: `timelineStands`), and under none known with no
+    /// cache. **The cache of blocks is emptied** when its words are of another mark (`appliedMask`: another database,
+    /// other logins, none yet), and at a whole window with no mark, which the cache of the reading takes as new logins
+    /// too (`ClientStateDB.applySnapshot`); the resync of ten minutes under the same mark keeps it. `ahead`: the read's
+    /// chats (`ReadingPrep.chats`), whose blocks go in only while the cache still holds their mark.
+    func settleWords(db: String, whole: Bool, ahead: ReadingPrep.ChatsAhead? = nil) {
+        let mask = chatTimeline.madeUnder ?? nil
+        if (whole && mask == nil) || appliedMask.map({ $0.db != db || $0.mask != mask }) ?? true { MessageText.clearCache() }
+        appliedMask = (db, mask)
+        if let ahead, ahead.timeline.madeUnder == .some(mask), ahead.timeline.markHolds { MessageText.install(ahead.text) }
     }
 
     /// The reading that the pages draw for a window read: joined with the blocks of older tasks, and then with the
@@ -258,12 +341,11 @@ extension FleetStore {
     /// then), and `forgetFleet` removes them.
     func forgetOlder() {
         cursorCache.close(); indexedHeads = [:]; cacheFailedAt = nil
-        olderRead?.cancel(); olderRead = nil
-        olderReads += 1
+        timelineMark = nil
+        olderFlight.cancel()
         launchHistory?.cancel(); launchHistory = nil
         older = OlderTasks(); lastWindow = nil
-        olderRowsRead?.cancel(); olderRowsRead = nil
-        olderRowsReads += 1
+        olderRowsFlight.cancel()
         olderRows = OlderRows(); rowsReadFailed = nil
     }
 
@@ -309,30 +391,30 @@ extension FleetStore {
     /// as `readOlder` reads the tasks': one read at a time, for each list whose mark is not the one that its held
     /// blocks are current at, its list first, then each block whose mark differs, the newest first.
     func readOlderRows() {
-        guard olderRowsRead == nil, let window = lastWindow else { return }
+        guard !olderRowsFlight.running, let window = lastWindow else { return }
         if window.seq != nil, let cache = cursorCache.current, cache.hub == hub {
             let missing = OlderRowsList.allCases.compactMap { list -> (String, String)? in
                 guard let head = window.older_rows?[list], indexedHeads[list.rawValue] != head.mark else { return nil }
                 return (list.rawValue, head.mark)
             }
             guard !missing.isEmpty else { return }
-            olderRowsReads += 1
-            let number = olderRowsReads
-            olderRowsRead = Task { [weak self] in
-                for (list, mark) in missing {
-                    await self?.indexBlocks(list, hub: cache.hub, db: window.db, mark: mark, model: cache.store)
+            olderRowsFlight.begin { number in
+                Task { [weak self] in
+                    for (list, mark) in missing {
+                        await self?.indexBlocks(list, hub: cache.hub, db: window.db, mark: mark, model: cache.store)
+                    }
+                    self?.olderRowsFlight.ended(number)
                 }
-                if self?.olderRowsReads == number { self?.olderRowsRead = nil }
             }
             return
         }
         guard !olderRows.behind(window).isEmpty else { return }
         let hub = hub, database = window.db
-        olderRowsReads += 1
-        let number = olderRowsReads
-        olderRowsRead = Task { [weak self] in
-            await self?.readOlderRowBlocks(number, hub: hub, database: database)
-            if self?.olderRowsReads == number { self?.olderRowsRead = nil }
+        olderRowsFlight.begin { number in
+            Task { [weak self] in
+                await self?.readOlderRowBlocks(number, hub: hub, database: database)
+                self?.olderRowsFlight.ended(number)
+            }
         }
     }
 

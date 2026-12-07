@@ -3,7 +3,7 @@ import SwiftUI
 
 /// **One card of an agent's AI provider**: the provider's own icon and name, and a check mark on the one that is chosen
 /// now. A press on it is the way on. The manager's own setup (`AgentSetupWizard`) and the first run's page of the
-/// manager's AI provider (`ManagerAIPage`) draw the same cards.
+/// manager's AI provider drew the same cards until the Signal look (`SignalProviderList`).
 struct ProviderCard: View {
     /// The provider by the name of its program on a server: `claude` or `codex`.
     let provider: String

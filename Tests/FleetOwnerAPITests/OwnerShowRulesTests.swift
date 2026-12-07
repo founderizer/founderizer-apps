@@ -1090,7 +1090,8 @@ struct OwnerShowRulesTests {
         // **A chat under the detail card does not show**: it is marked read only with no card over it, and an act of
         // the owner's in the card marks it not read; it is read once the card closes.
         let marks = try Self.body(of: "func markRepliesSeen() {", in: store)
-        #expect(marks.contains("if detail == nil, case .agent(let name) = destination, name != keptUnread, shown.countsAsRead(name) {"))
+        #expect(marks.contains("if chatCover == nil, case .agent(let name) = destination, name != keptUnread, shown.countsAsRead(name) {"))
+        #expect(try Self.body(of: "var chatCover: ChatCover? {", in: store).contains("if detail != nil { return .detail }"))
         let handled = try Self.body(of: "func ownerHandled(_ act: ShownPage.Act) {", in: store)
         #expect(handled.contains("let chat = detail == nil && destination.agentTab == .chat ? destination.agentName : nil"))
         #expect(store.contains("if detail == nil { markRepliesSeen() }"))
@@ -1104,10 +1105,10 @@ struct OwnerShowRulesTests {
         #expect(!store.contains("func ownerActed") && store.components(separatedBy: "shown.handled(").count == 2)
         let renamed = try #require(store.range(of: "shown.renamed(from: renamed.was, to: now)"))
         let moves = try #require(store.range(of: "if let page = Self.renamed(destination, was: renamed.was, now: now) {\n"
-                                                + "                keepsDetail = true; destination = page; keepsDetail = false"))
+                                                + "                go(to: page, as: .renamed)"))
         #expect(renamed.upperBound < moves.lowerBound)
         // The new name keeps the detail card over the page: only a page that the owner opens closes it.
-        #expect(store.contains("if !stepping, !keepsDetail, detail != nil { detail = nil }"))
+        #expect(store.contains("if pageCause == .opened, detail != nil { detail = nil }"))
     }
 
     /// **Every watch of the app's own events is known, and each one that can act on a key or on a mouse-down asks

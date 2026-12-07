@@ -198,6 +198,13 @@ struct ConnectGateTests {
         let stop = await ConnectGate.turnOn(steps(calls, setting: { _ in throw HubError.invalidResponse }))
         #expect(stop?.words == "Turning on stopped on your hub's server." && stop?.retries == true)
         #expect(calls.list == ["root on", "setting true", "root off"])
+        // A take-back that stops too is not lost: its words go with the stop, for a report.
+        let stuck = await ConnectGate.turnOn(steps(Calls(), printed: { turn in
+            turn == .on ? LocalShell.Answer(status: 0, output: #"{"ok": true, "state": "made"}"#)
+                : LocalShell.Answer(status: 1, output: #"{"ok": false, "error": "the service founderizer-connect could not be stopped: busy"}"#)
+        }, setting: { _ in throw HubError.invalidResponse }))
+        #expect(stuck?.words == "Turning on stopped on your hub's server.")
+        #expect(stuck?.said.contains("connect off: the service founderizer-connect could not be stopped: busy") == true)
         // The hub took the write and only its answer was lost: the hub says on, so nothing is taken back and the
         // wait goes on to its end.
         let lost = Calls()
@@ -211,6 +218,16 @@ struct ConnectGateTests {
         unknown.isOn = { silent.add("on?"); return nil }
         #expect(await ConnectGate.turnOn(unknown)?.retries == true)
         #expect(silent.list == ["root on", "setting true", "on?"])
+    }
+
+    /// A wait that fails is a stop with Try again, never a Turn on that ended well; only a cancelled wait is no stop.
+    @Test func aFailedWaitIsAStopAndOnlyACancelledOneIsNot() async {
+        var failing = steps(Calls(), readyAfter: 99)
+        failing.wait = { throw HubError.invalidResponse }
+        #expect(await ConnectGate.turnOn(failing)?.retries == true)
+        var cancelled = steps(Calls(), readyAfter: 99)
+        cancelled.wait = { throw CancellationError() }
+        #expect(await ConnectGate.on(cancelled) == .cutOff)
     }
 
     /// The hub is on and says why no connected app can reach it: the wait ends with his sentence for that reason.

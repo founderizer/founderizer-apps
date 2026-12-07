@@ -266,6 +266,7 @@ extension ClientStateDB {
         noteBoardRead()
         guard let seq = state.seq else { throw Failure.gap }
         let expected = Cursor(db: state.db, seq: seq)
+        let epochAtStart = try committedHistoryEpoch()
         let decoder = JSONDecoder()
         // each decode of this reading, for the check of its work (`recordingReads`)
         var decodes = 0
@@ -408,8 +409,10 @@ extension ClientStateDB {
         }
         result.messages = messages
         noteDecodes(decodes)
-        guard try committedCursor() == expected else { throw Failure.gap }
-        return (result, total, deferred)
+        // CLI-06: verify atomically in one WAL snapshot that neither cursor nor history/mask epoch moved.
+        let end = try committedCursorAndHistoryEpoch()
+        guard end.epoch == epochAtStart, end.cursor == expected else { throw Failure.gap }
+        return (result, max(0, total), deferred)
     }
 
     /// **The queries of the older rows that a reading names by key** (`ClientStateDB.olderTasks`, `olderMessages`): an

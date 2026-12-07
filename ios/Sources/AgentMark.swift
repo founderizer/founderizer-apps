@@ -52,8 +52,20 @@ struct AgentMark: View {
     var moves = true
     @Environment(\.markTeam) private var team
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The moving layers stay until their motion is back at rest, so work never ends with a snap.
-    @State private var layered = false
+    /// What draws the mark (`Drawing`): the moving layers stay until their motion is back at rest, so work never ends
+    /// with a snap.
+    @State private var drawing = Drawing.shapes
+
+    /// **What draws the mark** (#198): SwiftUI's shapes at rest, or the Core Animation layers from the start of work
+    /// until they are back at rest.
+    enum Drawing: Equatable {
+        case shapes, layers
+
+        /// Work began: the layers draw the mark.
+        mutating func works() { self = .layers }
+        /// The layers are back at rest (`MarkLayerView.settle`): the shapes take their place, unless work began again.
+        mutating func rested(moving: Bool) { if !moving { self = .shapes } }
+    }
 
     /// The grey of an agent that is not there, the Mac's two steps (`AgentGlyph.absentLight`, `absentDeep`).
     static let absentLight = Color(white: 0.62)
@@ -62,14 +74,14 @@ struct AgentMark: View {
     var body: some View {
         let look = MarkTeam.look(of: name, in: team)
         Group {
-            if moving || layered {
-                MovingMark(look: look, moving: moving, eased: !reduceMotion) { layered = false }
+            if moving || drawing == .layers {
+                MovingMark(look: look, moving: moving, eased: !reduceMotion) { drawing.rested(moving: moving) }
             } else {
                 figure(look)
             }
         }
         .frame(width: size, height: size)
-        .onChange(of: moving, initial: true) { _, now in if now { layered = true } }
+        .onChange(of: moving, initial: true) { _, now in if now { drawing.works() } }
         .accessibilityHidden(true)
     }
 
@@ -141,12 +153,21 @@ final class MarkLayerView: UIView {
     private var look: GlyphLook?
     /// The kind, the colour and the size that the layers show now.
     private var drawn: (kind: GlyphKind, tone: Int, size: CGSize)?
+    /// **Where the layers stand** (#198): one value in the place of `moving`, the kept `rested` and its number, so the end
+    /// of a way back tells its mark only while that way back is still the one that runs.
+    private enum Phase {
+        /// The layers move, or will once they are laid out.
+        case moving
+        /// Work ended, and the layers go back to rest: the way back's number, and what to tell at its end.
+        case settling(number: Int, then: () -> Void)
+        /// The way back ended, and its end was told.
+        case atRest
+    }
+    private var phase = Phase.moving
     /// The layers move; false from the moment work ends, while they go back to rest.
-    private var moving = true
-    /// What to tell once the layers are back at rest, while they go there.
-    private var rested: (() -> Void)?
-    /// The number of the way back to rest that runs now: the end of a way back that work cut short tells nothing, also
-    /// when work ended again before that end came.
+    private var moving: Bool { if case .moving = phase { true } else { false } }
+    /// The number of the last way back to rest: the end of a way back that work cut short tells nothing, also when work
+    /// ended again before that end came.
     private var settles = 0
     /// When each track of the motion began, its loop at the mark's own pace, and where its way in started: for the way
     /// back to rest.
@@ -188,8 +209,12 @@ final class MarkLayerView: UIView {
     func show(_ look: GlyphLook, moving: Bool, eased: Bool, rested: @escaping () -> Void) {
         self.look = look
         if moving != self.moving {
-            self.moving = moving
-            if !moving { settle(eased: eased, then: rested) } else if drawn != nil { move(look) }
+            if !moving {
+                settle(eased: eased, then: rested)
+            } else {
+                phase = .moving
+                if drawn != nil { move(look) }
+            }
         }
         setNeedsLayout()
     }
@@ -279,7 +304,6 @@ final class MarkLayerView: UIView {
     /// loop alone goes on. The tracks of a kind start together, so its parts keep in step. Each mark keeps its own pace,
     /// within 10% of its kind's (`GlyphLook.phase`), so two marks at work do not move in step.
     private func move(_ look: GlyphLook) {
-        rested = nil
         loops = []
         let motion = look.kind.workMotion, now = CACurrentMediaTime()
         let seconds = motion.loop * (0.9 + 0.2 * look.phase / (2 * .pi))
@@ -348,8 +372,8 @@ final class MarkLayerView: UIView {
     /// the mark at rest does; an inner mark, which has no gradient, to the nearest turn of its own symmetry
     /// (`GlyphKind.coreSymmetry`). A long way back takes a little longer.
     private func settle(eased: Bool, then rested: @escaping () -> Void) {
-        self.rested = rested
         settles += 1
+        phase = .settling(number: settles, then: rested)
         let settle = settles, now = CACurrentMediaTime(), symmetry = Double(look?.kind.coreSymmetry ?? 1)
         typealias Way = (part: GlyphMotion.Part, channel: GlyphMotion.Channel, from: Double, to: Double)
         let ways = loops.map { loop -> Way in
@@ -361,12 +385,11 @@ final class MarkLayerView: UIView {
             return (track.part, track.channel, value, to)
         }
         CATransaction.begin()
+        // **Never inside the update that began this way back** (#198): a transaction with no motion in it (Reduce Motion,
+        // layers that were never laid out, parts that stand at rest) ends at its own commit, inside `updateUIView`, and
+        // the mark's state then changed while SwiftUI drew it. The end is told on the main actor's next turn.
         CATransaction.setCompletionBlock { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, !self.moving, self.settles == settle, let rested = self.rested else { return }
-                self.rested = nil
-                rested()
-            }
+            Task { @MainActor [weak self] in self?.settled(settle) }
         }
         for part in [holder, figure, orbit, core] as [CALayer] { part.removeAllAnimations() }
         loops = []
@@ -382,6 +405,13 @@ final class MarkLayerView: UIView {
             self.ways.append((way.part, way.channel, way.from, way.to, now, seconds))
         }
         CATransaction.commit()
+    }
+
+    /// The way back `number` ended: its mark hears it once, and only while that way back is still the one that runs.
+    private func settled(_ number: Int) {
+        guard case .settling(let running, let then) = phase, running == number else { return }
+        phase = .atRest
+        then()
     }
 }
 

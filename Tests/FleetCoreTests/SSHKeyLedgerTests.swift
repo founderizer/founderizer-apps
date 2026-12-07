@@ -153,6 +153,46 @@ struct SSHKeyLedgerTests {
                     .refused == 1)
     }
 
+    /// **A gate run whose runner threw for a cancel is no try.** Bug: the cancel's error read as a run that did not get
+    /// in, and a round that its runner ended for a cancel in the middle of `ssh` held the gate of that account for a
+    /// day.
+    @Test func aCancelledGateRunKeepsNoTry() async {
+        let folder = Self.folder()
+        defer { try? FileManager.default.removeItem(at: folder.deletingLastPathComponent()) }
+        let ledger = SSHKeyLedger(folder: folder), app = "/Users/me/.ssh/founderizer_ed25519"
+        let target = InstallTarget(host: "100.84.1.2", user: "root", port: 22, identityFile: app)
+        let account = SSHKeyLedger.Account(address: "100.84.1.2", user: "root", port: 22)
+        let (started, begin) = AsyncStream<Void>.makeStream()
+        let run: ShellRunner = { _, _, _, _ in
+            begin.yield()
+            try await Task.sleep(for: .seconds(60))
+            return LocalShell.Answer(status: 255, output: "root@100.84.1.2: Permission denied (publickey).\r\n")
+        }
+        let gate = Task { await SSHRun.prove(target, ledger: ledger, appKey: app, run: run, now: 1_794_000_000) }
+        var began = started.makeAsyncIterator()
+        _ = await began.next()
+        gate.cancel()
+        await gate.value
+        #expect(ledger.row(account) == nil && ledger.provable(account, now: 1_794_000_001))
+
+        // When the runner ignores cancel and returns the server's refusal, the refusal is still counted.
+        let (started2, begin2) = AsyncStream<Void>.makeStream()
+        let (released2, release2) = AsyncStream<Void>.makeStream()
+        let ignoresCancel: ShellRunner = { _, _, _, _ in
+            begin2.yield()
+            var wait = released2.makeAsyncIterator()
+            _ = await wait.next()
+            return LocalShell.Answer(status: 255, output: "root@100.84.1.2: Permission denied (publickey).\r\n")
+        }
+        let gate2 = Task { await SSHRun.prove(target, ledger: ledger, appKey: app, run: ignoresCancel, now: 1_794_000_000) }
+        var began2 = started2.makeAsyncIterator()
+        _ = await began2.next()
+        gate2.cancel()
+        release2.yield()
+        await gate2.value
+        #expect(ledger.row(account)?.refused == 1)
+    }
+
     /// **A refused key ends by a count** (Fable's check of 21 November 2026): three runs of the gate that the server
     /// refused, a day apart, and it runs no more for that account until the app puts its key there again
     /// (`PasswordOnce`); a refused host key and no answer sent no login, so they only wait a day each. Bugs: a refused

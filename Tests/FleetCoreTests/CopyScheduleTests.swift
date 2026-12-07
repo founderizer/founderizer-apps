@@ -85,6 +85,23 @@ struct CopyScheduleTests {
                                  failedAt: now.addingTimeInterval(-CopySchedule.afterAFailure),
                                  failure: "That folder is not there.")
         #expect(later.isDue(now: now))
+        // The hour is over and the last copy is still fresh: the wait is the daily one, not a retry, also while the
+        // old failure's words are kept.
+        let stale = CopySchedule(on: true, hasFolder: true, keptAt: now.addingTimeInterval(-3 * 3600),
+                                 failedAt: now.addingTimeInterval(-2 * 3600), failure: "That folder is not there.")
+        #expect(stale.next(now: now) == .notUntil(now.addingTimeInterval(21 * 3600)))
+        #expect(!stale.says(now: now).contains("did not work") && stale.says(now: now).contains("first time it is open"))
+    }
+
+    /// A clock set back a year must not hold the copies back for a year: a recorded time far ahead of now holds
+    /// nothing back, and one a little ahead (a small step of the clock) still counts.
+    @Test func aClockThatWentBackHoldsNoCopyBack() {
+        let ahead = now.addingTimeInterval(365 * 86_400)
+        #expect(CopySchedule(on: true, hasFolder: true, keptAt: ahead).isDue(now: now))
+        #expect(CopySchedule(on: true, hasFolder: true, keptAt: now.addingTimeInterval(-48 * 3600), failedAt: ahead,
+                             failure: "x").isDue(now: now))
+        #expect(CopySchedule(on: true, hasFolder: true, keptAt: now.addingTimeInterval(60)).next(now: now)
+                == .notUntil(now.addingTimeInterval(86_400)))
     }
 
     /// A copy that was never kept and a failed attempt together still say "nothing kept yet", never a date.

@@ -149,8 +149,12 @@ code, or of what that code calls, runs both test projects with the switch on a W
 - **The setup** checks its build as an update is checked, puts it in `builds\<build>`, writes `current`, the
   launcher, the Start menu entry (with the app's identity `Founderizer.Founderizer`, which the running app takes too,
   so that a pin of its window pins the launcher) and the entry of Windows' list of installed apps (under
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Founderizer`), and starts the app. Its manifest asks for
-  the user's own rights (`asInvoker`): no step needs an administrator.
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Founderizer`), and starts the app with the launcher's
+  start, in its own process, so that the right to come to the front that Windows gave it for the press that started it
+  (Run anyway) goes on to the app's first window, while no click or key goes to another window. When its build is not
+  the one that a start goes to (a newer build stays, or waits for its first start), and when it passes a launcher that
+  waits for a new build (it then writes nothing), it starts the launcher at the top of the folder, and passes the right
+  to it. Its manifest asks for the user's own rights (`asInvoker`): no step needs an administrator.
 - **The launcher** starts the build of `current`, or a waiting `next` build. It waits for the new build's first good
   start (its window drew, and the store read its folder: the event `Local\Founderizer.GoodStart.<build>`) or for its
   end, and when it ended first, keeps it in `failed` and starts the build of `current` again. Each wait ends on an

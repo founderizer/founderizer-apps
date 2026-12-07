@@ -53,38 +53,40 @@ struct WhatsAppSetupPage: View {
     let refresh: () async -> Void
     let close: () -> Void
 
-    /// The number whose code shows, and its last link reading.
-    @State private var account: String?
+    /// **The step's one state** (`WhatsAppPhase`): before the ask, the ask on its way, its refusal, the number that the
+    /// bridge links with its code, the phone that linked, and Back. Each answer that comes after the state moved on
+    /// (Back during a read of the link, a start that ended after Back) changes nothing.
+    @State private var phase = WhatsAppPhase.idle
+    /// The last link reading of the number that links now.
     @State private var link: ChatLinkReading?
-    /// When Founderizer asked for a code: until the bridge answers, an older state of the link does not count.
-    @State private var asked: Date?
-    @State private var starting = false
-    @State private var problem: String?
-    /// This page drew a code for the number that it links now.
-    @State private var drew = false
+    /// The ask on its way (`begin`): Back waits for it before it decides what to take away, with no loop of looks.
+    @State private var asking: Task<Void, Never>?
     /// What the number was when these steps opened, which decides what Back does with it.
     private enum Found { case made, leftOver, worked }
     @State private var found: Found?
     /// The hub's time when Founderizer last asked for a code.
     @State private var askedAt: Double = 0
-    /// This page saw the phone link.
-    @State private var linked = false
-    @State private var leaving = false
+    /// Each Try again: the page's own task (`.task(id:)`) runs the ask again, so that it ends with the page too. As its
+    /// own `Task`, an ask that ran when the page closed (a change of hub, generation or agent) could still make a
+    /// number, with no page and no Back to take it away.
+    @State private var tries = 0
     private let client = ChatAppsClient()
 
     private var name: String { ChatAppWords.agent(agent) }
     /// The accounts as the Channels page last read them: the store's reading, so a wait reads the newest one.
     private var accounts: ChatAppsSnapshot? { store.reading(AgentPage.channelsName) }
     private var number: ChatAppsSnapshot.Account? { accounts?.channel("whatsapp", of: agent) }
+    private var account: String? { phase.account }
+    private var problem: String? { phase.problem }
     private var code: String? {
-        guard asked == nil, let link, link.state == "waiting", let qr = link.qr, !qr.isEmpty else { return nil }
+        guard phase.answered, let link, link.state == "waiting", let qr = link.qr, !qr.isEmpty else { return nil }
         return qr
     }
 
     var body: some View {
         Group {
             // Only what this page saw: an old report of the bridge about an account of this name is no link.
-            if linked {
+            if phase == .linked {
                 if follows {
                     ChannelFollowSteps(store: store, app: "whatsapp", agent: agent, flow: true, refresh: refresh, close: close)
                 } else {
@@ -98,7 +100,7 @@ struct WhatsAppSetupPage: View {
                     step.animation(.easeInOut(duration: 0.18), value: code)
                 }
                 .foregroundStyle(FleetStyle.text)
-                .task { await begin() }
+                .task(id: tries) { await begin() }
                 .task(id: account) {
                     link = nil
                     while let id = account, !Task.isCancelled {
@@ -116,7 +118,8 @@ struct WhatsAppSetupPage: View {
     }
 
     @ViewBuilder private var step: some View {
-        if let code {
+        switch phase.step(code: code) {
+        case .code(let code):
             SetupStep(title: String(l10n: "Link \(name)'s WhatsApp number")) { mark } content: {
                 // A little wider than a field: WhatsApp's own path is one line.
                 SetupSteps([String(l10n: "Take the phone with its own number, not yours"),
@@ -124,79 +127,89 @@ struct WhatsAppSetupPage: View {
                             String(l10n: "Scan this code")], width: SetupMetrics.field + 40)
                 QRCodeView(text: code, size: 196).accessibilityIdentifier("whatsapp-qr")
             }
-        } else if let problem {
+        case .problem(let problem, let again):
             // What stopped it, in one orange line over the one way on.
             SetupStep(title: String(l10n: "Link \(name)'s WhatsApp number")) { mark } content: {
                 SetupWarning(problem).accessibilityIdentifier("whatsapp-problem")
-                if store.writesNow {
-                    Button("Try again") { Task { await begin() } }
+                if again && store.writesNow {
+                    Button("Try again") { if phase.tryAgain() { tries += 1 } }
                         .buttonStyle(FleetPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
                         .accessibilityIdentifier("whatsapp-again")
                 }
             }
-        } else {
+        case .still:
+            SetupStep(title: String(l10n: "Link \(name)'s WhatsApp number")) { mark }
+        case .waiting:
             SetupStep(title: String(l10n: "Getting the code for \(name)"), waits: true) { mark }
                 .accessibilityIdentifier("whatsapp-waiting")
         }
     }
 
     /// The number, and the hub asked for its code. A refusal is the step's orange line, with Try again. While the hub
-    /// does not answer, the step waits under its moving title: the window's own notice says an outage.
+    /// does not answer, the step waits under its moving title: the window's own notice says an outage. The ask runs in
+    /// a task of its own (`asking`), which Back waits for, and which ends with the page.
     private func begin() async {
-        guard !starting, account == nil, !linked else { return }
-        starting = true; problem = nil
-        defer { starting = false }
+        guard phase.begins else { return }
+        phase = .starting
+        let work = Task { await ask() }
+        asking = work
+        await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        if asking == work { asking = nil }
+    }
+
+    private func ask() async {
         do {
             // Back ends this wait too: nothing was made yet, so Back has nothing to take away.
-            while (!store.writesNow || accounts == nil) && !leaving { _ = try await store.nap(1) }
-            guard !leaving else { return }
+            while (!store.writesNow || accounts == nil) && phase == .starting { _ = try await store.nap(1) }
+            guard phase == .starting else { return }
             if found == nil { found = number.map { $0.neverLinked ? .leftOver : .worked } ?? .made }
-            let id = try await start { !leaving }
-            link = nil; asked = Date(); drew = false; account = id
+            let id = try await start { phase == .starting }
+            guard phase == .starting else { return }
+            link = nil
+            phase = .linking(account: id, asked: .now, answered: false, drew: false)
             // The hub's time now: its last state's time and the time since that reading.
             askedAt = (store.state?.time ?? 0) + Date().timeIntervalSince(store.lastSuccess ?? Date())
         } catch is CancellationError {
+            if phase == .starting { phase = .idle }
         } catch HubError.invalidResponse {
             // The hub took the write and gave nothing that this page can go on with.
-            problem = String(l10n: "The hub gave no code.")
+            if phase == .starting { phase = .failed(String(l10n: "The hub gave no code.")) }
         } catch {
-            problem = ChatAppWords.reason(error)
+            if phase == .starting { phase = .failed(ChatAppWords.reason(error)) }
         }
     }
 
     /// One reading of the number's link. A reading that fails is read again in 2 seconds, and the window's own notice
-    /// says an outage: the page says nothing of it.
+    /// says an outage: the page says nothing of it. For a brand-new number, `wa-link` can report `logged_out` right
+    /// after start before the QR code arrives, so `error` and `logged_out` are ignored for 30 seconds after the ask
+    /// while no `waiting` / bridge answer has arrived (`WhatsAppPhase.grace`).
     private func readLink(_ id: String) async {
         guard let db = store.state?.db,
               let reading = try? await client.linkState(hub: store.hub, database: db, client: store.installation,
                                                         account: id),
-              account == id else { return }
+              phase.account == id else { return }
         link = reading
-        if let at = asked, reading.state == "waiting" || reading.state == "linked" || Date().timeIntervalSince(at) > 30 {
-            asked = nil
-        }
-        guard asked == nil else { return }
-        if reading.state == "waiting", reading.qr?.isEmpty == false { drew = true }
-        if reading.state == "linked" {
-            await refresh()
-            linked = true
-        } else if reading.state == "error" || reading.state == "logged_out" {
-            // The link ended with no scan: the bridge's reason, or what this page saw, and Try again asks for a new code.
-            problem = ChatApps.clean(reading.error)
-                ?? (drew ? String(l10n: "The code was not scanned.") : String(l10n: "The hub gave no code."))
-            account = nil
-        }
+        let next = phase.read(reading.state, qr: reading.qr, error: reading.error)
+        guard next == .linked else { phase = next; return }
+        // The phone linked: the Channels page's reading first, then the steps after it, unless Back came meanwhile.
+        await refresh()
+        if phase.account == id { phase = .linked }
     }
 
     /// Back: out of the steps. The number that this visit made, or found left over, goes with it, so its card says
-    /// Connect again. It decides on a reading made now, after a start that is on its way has ended.
+    /// Connect again. It decides on a reading made now, after the ask that is on its way has ended (`asking`).
     private func leave() {
-        guard !leaving else { return }
-        leaving = true
+        guard !phase.leaving else { return }
+        phase = .leaving(problem: phase.problem)
+        let pending = asking, here = PageHub(store)
         Task {
-            while starting { try? await Task.sleep(for: .milliseconds(100)) }
+            await pending?.value
             await refresh()
-            if let number, found == .made || found == .leftOver, !scanned(number) { await remove(number.id) }
+            // only on the hub that Back was pressed on: after a change of hub meanwhile, an account of the same id
+            // there is another one
+            if let here, here.isCurrent(in: store), let number, found == .made || found == .leftOver, !scanned(number) {
+                await remove(number.id)
+            }
             close()
         }
     }
@@ -208,6 +221,78 @@ struct WhatsAppSetupPage: View {
         guard askedAt > 0 else { return false }
         if number.link?.state == "linked" { return true }
         return (number.status_at ?? 0) > askedAt && (number.isConnected || number.user != nil)
+    }
+}
+
+/// **The one state of the WhatsApp step** (`WhatsAppSetupPage`), with its moves: it replaced ten flags (`starting`,
+/// `leaving`, `linked`, `asked`, `drew`, `account`, `problem` …) whose mixes could not happen, or should not: a read of
+/// the link that set `linked` after Back, and Back that looked every 100 ms for the end of a start.
+enum WhatsAppPhase: Equatable {
+    /// Nothing asked yet (or an ask that ended with the page).
+    case idle
+    /// The ask on its way: the wait for the hub and its answer.
+    case starting
+    /// The ask was refused, or the link ended with no scan: the orange line, with Try again.
+    case failed(String)
+    /// The bridge links this number. `asked`: when the ask finished, for the 30-second grace on early `error`/
+    /// `logged_out` before the first bridge answer; `answered`: the bridge has said something since the ask, so its
+    /// code is this ask's; `drew`: this page showed a code for it.
+    case linking(account: String, asked: ContinuousClock.Instant, answered: Bool, drew: Bool)
+    /// This page saw the phone link: the steps after it.
+    case linked
+    /// Back: the number that this visit made goes, and the steps close. Nothing moves the state on from here.
+    /// `problem`: the orange line that showed at Back, which stays until the steps close, as before this state.
+    case leaving(problem: String?)
+
+    /// How long `error` and `logged_out` are ignored after the ask while no bridge answer (`waiting` / `linked`) has
+    /// arrived yet, so a brand-new `wa-link` process's initial `logged_out` does not fail the step before the QR code.
+    static let grace: Duration = .seconds(30)
+
+    var account: String? { if case .linking(let id, _, _, _) = self { id } else { nil } }
+    var answered: Bool { if case .linking(_, _, let answered, _) = self { answered } else { false } }
+    var problem: String? { switch self { case .failed(let why), .leaving(let why?): why; default: nil } }
+    var leaving: Bool { if case .leaving = self { true } else { false } }
+    /// An ask can start: before the first one, and from a refusal (Try again).
+    var begins: Bool { switch self { case .idle, .failed: true; default: false } }
+
+    /// Try again: a new ask, only from the orange line of a failed one. The step waits at once, so a second press that
+    /// comes before the ask begins does nothing (two presses in one turn cancelled the ask that
+    /// the first began, and the step waited under "Getting the code" with no ask).
+    mutating func tryAgain() -> Bool {
+        guard case .failed = self else { return false }
+        self = .idle
+        return true
+    }
+
+    /// **What the step shows** (`WhatsAppSetupPage.step`), with the code that the link drew (nil but while linking).
+    /// After Back no code is got any more: the step keeps its own title, still and with no code, and the orange line
+    /// that showed, with no Try again, until the steps close (Back showed "Getting the code"
+    /// with its moving title while the number went).
+    enum Step: Equatable { case code(String), problem(String, again: Bool), still, waiting }
+
+    func step(code: String?) -> Step {
+        if let code, !leaving { return .code(code) }
+        if let problem { return .problem(problem, again: begins) }
+        return leaving ? .still : .waiting
+    }
+
+    /// **The state after one reading of the link**: a code that waits, a phone that linked, or an end with no scan,
+    /// with the bridge's reason when it gave one. A reading with no state yet is no answer. Before the first answer,
+    /// `error` and `logged_out` are ignored for `grace` (30 s) after the ask. Only while linking.
+    func read(_ state: String?, qr: String?, error: String? = nil,
+              now: ContinuousClock.Instant = .now) -> WhatsAppPhase {
+        guard case .linking(let id, let asked, let answered, var drew) = self else { return self }
+        switch state {
+        case "waiting":
+            if qr?.isEmpty == false { drew = true }
+            return .linking(account: id, asked: asked, answered: true, drew: drew)
+        case "linked": return .linked
+        case "error", "logged_out":
+            if !answered, now - asked < Self.grace { return self }
+            return .failed(ChatApps.clean(error)
+                ?? (drew ? String(l10n: "The code was not scanned.") : String(l10n: "The hub gave no code.")))
+        default: return self        // no state yet, or one that tells nothing of the code
+        }
     }
 }
 
@@ -248,7 +333,9 @@ struct ChannelFollowSteps: View {
         var agent = false
     }
 
-    /// The page that he went to; nil is the page that the steps open on.
+    /// **The page that shows, once it is known** (`opening`, then each move): nil only until the readings that decide
+    /// the first page are in. The page that the steps open on is then pinned, so a later reading (a role, a person's
+    /// ID) no longer moves him to another page by itself; only a press or a bound sender does.
     @State private var chosen: Page?
     @State private var code: LinkCode?
     /// The owner's IDs of this app when the code was made, and when it was made.
@@ -258,7 +345,13 @@ struct ChannelFollowSteps: View {
     @State private var ticked: [Int: Tick] = [:]
     /// The people that New person made from these steps.
     @State private var newPeople: Set<Int> = []
-    @State private var writing: Int?
+    /// **The tiles' one write**: none, or the tick of one person on its way, to the hub and generation that it went
+    /// to. A tile waits while it is on its way, and its answer changes nothing after the app moved to another hub.
+    private enum TileWrite: Equatable {
+        case idle
+        case writing(person: Int, at: PageHub)
+    }
+    @State private var tileWrite = TileWrite.idle
     private let chat = ChatAppsClient()
     private let client = PeopleClient()
 
@@ -274,7 +367,7 @@ struct ChannelFollowSteps: View {
         let handles = people.map { !$0.handles(of: app).isEmpty } == true
         return account?.ownerLinked(handles: handles) ?? handles
     }
-    private var canWrite: Bool { store.writesNow && store.state?.db != nil && writing == nil }
+    private var canWrite: Bool { store.writesNow && store.state?.db != nil && tileWrite == .idle }
     /// People can write to a worker and to a lead that can hold a conversation, never to the fleet's manager (the hub
     /// refuses it) and not to an agent that other people cannot reach yet (`People.cannotChat`): such an agent's steps
     /// have no tiles, and the owner's own link stands in their place.
@@ -287,7 +380,16 @@ struct ChannelFollowSteps: View {
     /// The page that shows. **It is whole in its first frame**: the steps of a new channel open on the tiles; for an
     /// agent with no tiles they open on the owner's own link, or on the end when the owner can write from this app
     /// already.
-    private var page: Page { chosen ?? (flow ? (takesPeople ? .who : (ownerLinked ? .done : .me)) : .me) }
+    private var page: Page { chosen ?? opening ?? (flow ? (takesPeople ? .who : (ownerLinked ? .done : .me)) : .me) }
+    /// The page that the steps open on, once the readings that decide it are in: the agents for the tiles, and for an
+    /// agent with no tiles the people, which say whether the owner can write from this app already.
+    private var opening: Page? {
+        guard flow else { return .me }
+        guard let agents = store.state?.agents, agents.contains(where: { $0.name == agent }) else { return nil }
+        if takesPeople { return .who }
+        guard people != nil else { return nil }
+        return ownerLinked ? .done : .me
+    }
     /// Skip stands under the owner's own link only where that link is a step of its own: in the steps of an agent with
     /// no tiles. Opened from You, the page's Back is the way out.
     private var skips: Bool { flow && !takesPeople }
@@ -318,6 +420,7 @@ struct ChannelFollowSteps: View {
             }
         }
         .task { await watchLink() }
+        .onChange(of: opening, initial: true) { _, first in if chosen == nil, let first { chosen = first } }
         .accessibilityIdentifier("channel-steps-\(app)")
     }
 
@@ -572,28 +675,34 @@ struct ChannelFollowSteps: View {
         _ = await write(person)
     }
 
-    /// What a tick writes: this agent on their list. True when the hub took it.
+    /// What a tick writes: this agent on their list. True when the hub took it. **Its line lands only on the tiles**:
+    /// one that comes after he went on or back stands under no other page, and none comes after a move to another hub.
     private func write(_ person: PeopleSnapshot.Person) async -> Bool {
-        guard canWrite, let db = store.state?.db else { return false }
-        writing = person.id
-        defer { writing = nil }
+        guard canWrite, let here = PageHub(store) else { return false }
+        let mine = TileWrite.writing(person: person.id, at: here)
+        tileWrite = mine
+        defer { if tileWrite == mine { tileWrite = .idle } }
         var wrote = ticked[person.id] ?? Tick()
         var done = false
         do {
             if !person.agentNames.contains(agent) {
                 var input = PersonInput(person)
                 input.agents = (person.agentNames + [agent]).sorted()
-                _ = try await client.change(hub: store.hub, database: db, client: store.installation, person: person, to: input)
+                _ = try await client.change(hub: here.hub, database: here.db, client: store.installation, person: person, to: input)
                 wrote.agent = true
             }
+            guard here.isCurrent(in: store) else { return false }
             ticked[person.id] = wrote
             done = true
         } catch {
-            problem = People.reason(error)
+            guard here.isCurrent(in: store) else { return false }
+            if page == .who { problem = People.reason(error) }
         }
         await refresh()
+        guard here.isCurrent(in: store) else { return done }
         // The hub says when this person cannot talk to this agent after all (their role, the agent's Shell box).
-        if done, let entry = people?.person(person.id)?.agents.first(where: { $0.agent == agent }), !entry.can_chat, let says = entry.says {
+        if done, page == .who, let entry = people?.person(person.id)?.agents.first(where: { $0.agent == agent }),
+           !entry.can_chat, let says = entry.says {
             problem = says
         }
         return done
@@ -601,19 +710,22 @@ struct ChannelFollowSteps: View {
 
     /// The tick goes: exactly what it wrote goes with it.
     private func untick(_ person: PeopleSnapshot.Person) async {
-        guard canWrite, let db = store.state?.db, let wrote = ticked[person.id] else { return }
+        guard canWrite, let here = PageHub(store), let wrote = ticked[person.id] else { return }
         problem = nil
-        writing = person.id
-        defer { writing = nil }
+        let mine = TileWrite.writing(person: person.id, at: here)
+        tileWrite = mine
+        defer { if tileWrite == mine { tileWrite = .idle } }
         do {
             if wrote.agent, person.agentNames.contains(agent) {
                 var input = PersonInput(person)
                 input.agents = person.agentNames.filter { $0 != agent }
-                _ = try await client.change(hub: store.hub, database: db, client: store.installation, person: person, to: input)
+                _ = try await client.change(hub: here.hub, database: here.db, client: store.installation, person: person, to: input)
             }
+            guard here.isCurrent(in: store) else { return }
             ticked[person.id] = nil
         } catch {
-            problem = People.reason(error)
+            guard here.isCurrent(in: store) else { return }
+            if page == .who { problem = People.reason(error) }
         }
         await refresh()
     }

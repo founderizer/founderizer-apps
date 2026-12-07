@@ -27,7 +27,9 @@ final class FleetCopyKeeper {
     private(set) var schedule: CopySchedule
     /// The name of the folder he chose, for the screens. The folder itself is behind a bookmark.
     private(set) var folderName: String?
-    private(set) var busy = false
+    /// **What the keeper does now** (`Activity`).
+    private(set) var activity = Activity.idle
+    var busy: Bool { activity != .idle }
     /// The copies of the hub that the app shows that stayed in his folder after its last copy that this Mac kept, weighed
     /// (the Where row's sizes), or nil before the first one of that hub and after a change of folder.
     private(set) var kept: CopyFolder.Kept?
@@ -38,10 +40,20 @@ final class FleetCopyKeeper {
     /// This start tried to make the default folder (`takeTheDefaultFolder`), with or without a result.
     @ObservationIgnored private var defaultTried = false
 
+    /// **What the keeper does now**: nothing, making the default folder while macOS may ask (`takeTheDefaultFolder`), or
+    /// keeping one hub's copy in one folder (`keepOne`). One at a time: a tick while either goes on does nothing. He can
+    /// choose another folder meanwhile: what ends then is of the folder that it began with, and says nothing of his new
+    /// one (`keepOne`).
+    enum Activity: Equatable {
+        case idle
+        case makingFolder
+        case keeping(hub: String, folder: URL)
+    }
+
     /// How many copies stay in his folder. A week of daily copies is enough to find a fleet that went wrong a few
     /// days ago, and his standing rule is against copies piling up. The screens say this number, because deleting
     /// a file of his quietly is the one thing a backup must never do.
-    static let keeps = 7
+    nonisolated static let keeps = 7
 
     private let defaults: UserDefaults
 
@@ -103,8 +115,8 @@ final class FleetCopyKeeper {
 
     /// A Documents permission prompt can stay open while the window continues to read the fleet.
     private func takeTheDefaultFolder() async {
-        busy = true
-        defer { busy = false }
+        activity = .makingFolder
+        defer { activity = .idle }
         let bookmark = await Task.detached(priority: .utility) { Self.makeTheDefaultFolder() }.value
         defaultTried = true
         // Keep a folder chosen while macOS asked.
@@ -285,8 +297,8 @@ final class FleetCopyKeeper {
         // The hub of this copy, read once: another hub that the app meets while the copy arrives is not its hub, also
         // not for the confirm. The same for the folder: he can choose another one while the copy arrives.
         let hub = store.hub
-        busy = true
-        defer { busy = false }
+        activity = .keeping(hub: hub.absoluteString, folder: folder)
+        defer { activity = .idle }
         let client = HubClient()
         var taken: FleetCopy?
         defer { taken.map { try? FileManager.default.removeItem(at: $0.file.deletingLastPathComponent()) } }
@@ -299,11 +311,14 @@ final class FleetCopyKeeper {
             let file = copy.file
             let form = try await Task.detached(priority: .utility) { try OwnerAccess.checkHubForm(file) }.value
             let kept = folder.appendingPathComponent(copy.suggestedName)
-            try? FileManager.default.removeItem(at: kept)
-            try FileManager.default.moveItem(at: try form.unchanged(), to: kept)
+            // Under a name that is new: the hub chose it, so a file of that name in the owner's folder is never removed
+            // or replaced here, also not one that a hub broken into names (the validator's M1 of 26 November 2026). A
+            // name that is taken keeps nothing, and the row's failure says so. Off the main actor, in the lock of the
+            // copies' folder (`FleetCopy.inFolderLock`), as Save copy puts its copy.
+            try await FleetCopy.inFolderLock { try FleetCopy.put(try form.unchanged(), at: kept, new: true) }
             try await client.confirmCopy(hub: hub, database: database, client: store.installation,
                                          sha256: copy.sha256, bytes: copy.bytes)
-            let found = prune(in: folder, fleet: CopyFolder.fleet(of: copy.suggestedName))
+            let found = await Self.pruned(in: folder, fleet: CopyFolder.fleet(of: copy.suggestedName))
             // When it was kept, not when it began: a Save copy that failed while this copy arrived ends here
             // (`CopySchedule.warning`; the second reader's R2-3).
             let keptAt = Date(), address = hub.absoluteString
@@ -317,6 +332,9 @@ final class FleetCopyKeeper {
             }
             clearFailure(hub: address)
         } catch {
+            // A folder that he chose while the copy arrived makes a failure about the old one meaningless, as his choice
+            // does (`keep(folder:)`): the next try keeps one in the new folder.
+            guard self.folder?.standardizedFileURL.path == folder.standardizedFileURL.path else { return }
             // Now, not when the copy began: a copy that takes long and fails waits an hour from the failure (R15-6).
             fail((error as? LocalizedError)?.errorDescription ?? error.localizedDescription, hub: hub.absoluteString)
         }
@@ -326,20 +344,35 @@ final class FleetCopyKeeper {
     /// with this fleet's id, only in his folder. A copy whose name gives no fleet prunes the app's fallback names. What
     /// stays, weighed, from the same list and the same group (`CopyFolder.kept`): the folder is read for the sizes at
     /// this moment and at no other, as for the prune itself.
-    private func prune(in folder: URL, fleet: String?) -> CopyFolder.Kept? {
+    ///
+    /// It runs in the lock of the copies' folder (`FleetCopy.inFolderLock`), off the main actor: its list of the folder
+    /// and its removals are one step that no Save and no automatic copy meets half done (the Door area's read of 28
+    /// November 2026: a Save into an old name, past the newest seven, while the automatic copy's prune ran, was removed
+    /// at once, and its line said "Saved to").
+    nonisolated static func pruned(in folder: URL, fleet: String?) async -> CopyFolder.Kept? {
+        try? await FleetCopy.inFolderLock { prune(in: folder, fleet: fleet) }
+    }
+
+    nonisolated private static func prune(in folder: URL, fleet: String?) -> CopyFolder.Kept? {
         let manager = FileManager.default
         // Hidden files are listed too: an evicted iCloud copy is `.founderizer-….zip.icloud`, which is still
         // one of his copies and has to be counted as one (`CopyFolder.real`).
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
         guard let found = try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
                                                            options: []) else { return nil }
+        // A file of no bytes is no copy, and is neither counted nor removed (the audit's finding 2, 24 November 2026):
+        // an owner command whose rename failed left the name that it had made new as an empty file, and as one of the
+        // seven it pushed a day of his copies out. A folder of a copy's name has no size either, and `unlink` below
+        // removes no folder. Its limit (the reader B's N5 of 3 December 2026): a name counts as one of this fleet's
+        // copies by its prefix, the fleet's id and `.zip` (`CopyFolder.toDelete`), wider than the hub's own names, so a
+        // file of his named `founderizer-<the fleet's id>-<anything>.zip` in this folder goes in its turn too.
         let dated = found.map { file -> (name: String, at: Date, bytes: Int64) in
             let values = try? file.resourceValues(forKeys: Set(keys))
             return (file.lastPathComponent, values?.contentModificationDate ?? .distantPast,
                     Self.bytes(of: file, size: values?.fileSize))
-        }
+        }.filter { $0.bytes > 0 }
         for name in CopyFolder.toDelete(dated.map { (name: $0.name, at: $0.at) }, keeping: Self.keeps, fleet: fleet) {
-            try? manager.removeItem(at: folder.appendingPathComponent(name))
+            unlink(folder.appendingPathComponent(name).path)        // a file, never a folder with what is in it
         }
         return CopyFolder.kept(dated, keeping: Self.keeps, fleet: fleet)
     }
@@ -355,7 +388,8 @@ final class FleetCopyKeeper {
     }
 
     /// A failure of one hub's copy, or of the folder (which is the app's, so for the hub that it shows). The older
-    /// build's two values go too, for an older build that reads them.
+    /// build's two values go too, for an older build that reads them, **only for the hub that the app shows**: that build
+    /// reads them as that hub's, so another hub's failure there was a failure of the fleet that he looks at.
     private func fail(_ says: String, at: Date = Date(), hub failing: String? = nil) {
         guard let address = failing ?? hub else {
             schedule.failure = says
@@ -363,10 +397,9 @@ final class FleetCopyKeeper {
             return
         }
         CopyKept.keep(failure: says, at: at, hub: address, in: defaults)
-        if CopyKept.key(address) == CopyKept.key(hub ?? address) {
-            schedule.failure = says
-            schedule.failedAt = at
-        }
+        guard CopyKept.key(address) == CopyKept.key(hub ?? address) else { return }
+        schedule.failure = says
+        schedule.failedAt = at
         defaults.set(says, forKey: "copyFailure")
         defaults.set(at.timeIntervalSince1970, forKey: "copyFailedAt")
     }

@@ -117,7 +117,16 @@ extension FleetStore {
     /// A file that is not on the hub, or a skill whose gift the hub refused (`skillRefused`): its chip says why, and
     /// Send waits until he takes it out.
     func filesAreWaiting(for composer: String) -> Bool {
-        stagedFiles(for: composer).contains { !$0.isOnHub || $0.failure != nil }
+        stagedFiles(for: composer).contains { phase(of: $0).holdsSend }
+    }
+
+    /// **Where one picked file is, in one value** (`StagedPhase`), from what `StagedFile` keeps and from the uploads
+    /// that run now: `StagedFile` alone can hold a number and a failure at once (a skill whose gift the hub refused) and,
+    /// after a quit in the middle of an upload, neither (a file that waits to go up again, `resumeStaged`).
+    func phase(of file: StagedFile) -> StagedPhase {
+        if let id = file.attachmentID { return file.failure.map { .refused(id, $0) } ?? .onHub(id) }
+        if uploading.contains(file.requestID) { return .uploading }
+        return file.failure.map(StagedPhase.failed) ?? .waiting
     }
     func composerOf(_ file: StagedFile) -> String? {
         staged.first { $0.value.contains(where: { $0.requestID == file.requestID }) }?.key
@@ -185,9 +194,7 @@ extension FleetStore {
     }
 
     /// The file is not on the hub, did not fail, and does not go up now.
-    func waitsToGoUp(_ file: StagedFile) -> Bool {
-        !file.isOnHub && file.failure == nil && !uploading.contains(file.requestID)
-    }
+    func waitsToGoUp(_ file: StagedFile) -> Bool { phase(of: file) == .waiting }
 
     /// **A file that waits goes up at the first reading of a hub and database** (`sendStaged`): one that the app left
     /// when it stopped in the middle of its upload stood with no mark and no Retry, and never went (the readers of 26
@@ -341,7 +348,9 @@ extension FleetStore {
             generation == filesGeneration && files.isSubset(of: Set(stagedFiles(for: composer).map(\.requestID)))
         }
         let now = state.time
-        for file in stagedFiles(for: composer) where file.isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor
+        // (only a file that is on the hub as it is: a skill whose gift the hub refused keeps its chip's words and holds
+        // Send, and an upload again would take them away and give the same skill once more)
+        for file in stagedFiles(for: composer) where phase(of: file).isOnHub && now - (file.hubCreated ?? 0) > Self.uploadStaysFor
             && !filesOnTheirWay(in: composer).contains(file.attachmentID ?? -1) {
             change(file, in: composer) { $0.attachmentID = nil; $0.hubCreated = nil; $0.uploadID = UUID() }
             if let again = stagedFiles(for: composer).first(where: { $0.requestID == file.requestID }) {
@@ -424,42 +433,87 @@ extension FleetStore {
 
     /// The bytes held for this file, for a view that draws them (`PictureTile`): only bytes whose read checked this
     /// file's size and SHA-256. A number can name another file: the hub can give a number again after its file went.
-    func heldBytes(of file: MessageAttachment) -> Data? { fileBytes.held(file) }
+    /// **A view that asks watches this file alone** (`fileSignal`) and a change of hub or database
+    /// (`filesGeneration`): the bytes of another file draw no picture again.
+    func heldBytes(of file: MessageAttachment) -> Data? {
+        _ = filesGeneration
+        _ = fileSignal(file.id).version
+        return fileBytes.held(file)
+    }
+
+    /// The signal of one file's bytes, made at the first view that draws it.
+    private func fileSignal(_ id: Int) -> FileLoadSignal {
+        if let signal = fileSignals[id] { return signal }
+        let signal = FileLoadSignal()
+        fileSignals[id] = signal
+        return signal
+    }
+
+    /// The bytes held under these numbers changed: the views that draw them draw again (`heldBytes`).
+    private func filesChanged(_ ids: some Sequence<Int>) {
+        for id in ids { if let signal = fileSignals[id] { signal.version &+= 1 } }
+    }
+
+    /// What is held under this number goes (`AttachmentCache.forget`), and its pictures hear it.
+    private func forgetBytes(_ id: Int) {
+        fileBytes.forget(id)
+        filesChanged([id])
+    }
+
+    /// The bytes of a read that checked them are kept (`AttachmentCache.keep`), and the pictures of this file hear it,
+    /// with those of the oldest file that they pushed out of the 16.
+    func keepBytes(_ data: Data, of file: MessageAttachment) {
+        let before = Set(fileBytes.bytes.keys)
+        fileBytes.keep(data, of: file)
+        filesChanged(before.subtracting(fileBytes.bytes.keys).union([file.id]))
+    }
 
     /// The bytes of one file of a message, for the chat that shows it. Nothing is kept before its size and its
     /// SHA-256 match what the hub said.
+    ///
+    /// **One read of a file at a time, which every caller awaits** (`fileLoads`): a second caller, such as a press on a
+    /// tile whose row started the read, waits for that read's end and no longer looks again every 50 ms.
     func load(_ file: MessageAttachment) async {
         // Bytes held under this number for another file go, so that this file is read.
-        if fileBytes.holds(file.id), heldBytes(of: file) == nil { fileBytes.forget(file.id) }
-        guard let state, !fileBytes.holds(file.id), !fileReads.contains(file.id) else { return }
-        let generation = filesGeneration
+        if fileBytes.holds(file.id), fileBytes.held(file) == nil { forgetBytes(file.id) }
+        guard let state, !fileBytes.holds(file.id) else { return }
+        if let flight = fileLoads[file.id] { return await flight.value }
+        let generation = filesGeneration, client = client, hub = hub, database = state.db
         fileReads.insert(file.id)
-        defer { if generation == filesGeneration { fileReads.remove(file.id) } }
-        do {
-            let data = try await client.attachment(file, hub: hub, database: state.db)
-            // A read that a change of hub or database overtook keeps nothing: its number names another file now.
-            guard generation == filesGeneration else { return }
-            fileBytes.keep(data, of: file)
-            unloadedFiles.remove(file.id)
-        } catch {
-            if generation == filesGeneration { unloadedFiles.insert(file.id) }
+        let flight = Task { [weak self] in
+            let read: Result<Data, Error>
+            do { read = .success(try await client.attachment(file, hub: hub, database: database)) }
+            catch { read = .failure(error) }
+            guard let self, generation == self.filesGeneration else { return }
+            // (only its own flight: a change of hub or database ended it, and a later one may read the same number)
+            self.fileReads.remove(file.id); self.fileLoads[file.id] = nil
+            switch read {
+            case .success(let data):
+                self.keepBytes(data, of: file)
+                // (only a change of the set: each file's tile reads it, and a write that changes nothing draws them all)
+                if self.unloadedFiles.contains(file.id) { self.unloadedFiles.remove(file.id) }
+            case .failure:
+                if !self.unloadedFiles.contains(file.id) { self.unloadedFiles.insert(file.id) }
+            }
         }
+        fileLoads[file.id] = flight
+        await flight.value
     }
 
     /// The bytes of one file of a message for a press on it (open, save): read now, or by the read that is already on
-    /// its way, such as the one that its row started when it came on the screen. nil when the read failed.
+    /// its way, such as the one that its row started when it came on the screen. nil when the read failed. **The bytes
+    /// held are given as their read checked them** (`AttachmentCache.held`: their size, and the SHA-256 that the read
+    /// checked), with no second hash of a file of megabytes on the main thread.
     func bytes(of file: MessageAttachment) async -> Data? {
         // Bytes held under this number that are not this file's go, and the file is read: a new fleet numbers its
         // files from 1 again, and open, save and a drag would give out the other file.
-        if let held = fileBytes.bytes[file.id] {
-            if file.matches(held) { return held }
-            fileBytes.forget(file.id)
+        if fileBytes.holds(file.id) {
+            if let held = fileBytes.held(file) { return held }
+            forgetBytes(file.id)
         }
         await load(file)
-        while !fileBytes.holds(file.id), fileReads.contains(file.id) {
-            do { try await Task.sleep(for: .milliseconds(50)) } catch { return nil }
-        }
-        return fileBytes.bytes[file.id].flatMap { file.matches($0) ? $0 : nil }
+        guard !Task.isCancelled else { return nil }
+        return fileBytes.held(file)
     }
 
     // MARK: Keeping a file he attached (owner feature attachment_knowledge)
@@ -518,9 +572,12 @@ extension FleetStore {
         fileCauses[composer].flatMap { $0.words == fileErrors[composer] ? $0.cause : nil }
     }
 
-    func storageFailed(_ words: String, cause error: Error) {
+    /// **This Mac cannot keep a request, and sending is blocked** (`storageError`): the one way into that state, so
+    /// its line and the system's words behind it (`storageCauses`) are always of the same failure. nil: no words of
+    /// the system's, and none of an earlier failure.
+    func storageFailed(_ words: String, cause error: Error?) {
         storageError = words
-        storageCauses = (words, error.localizedDescription)
+        storageCauses = error.map { (words, $0.localizedDescription) }
     }
 
     func fileFailed(_ words: String, cause error: Error, for composer: String) {
@@ -560,8 +617,17 @@ extension FleetStore {
         // (a file keeps the hub's time of its upload: it is of its own fleet, `StagedFile.fleet`, and `freshFiles`
         // reads it there; at each start it went, and each file went up again before its next send)
         keepStaged()
-        fileBytes.forgetAll(); fileReads = []
+        // the reads on their way end: their numbers name files of another fleet (`load`); each picture watches
+        // `filesGeneration` too, which this change moved: it draws again, with a new signal
+        for flight in fileLoads.values { flight.cancel() }
+        fileBytes.forgetAll(); fileSignals = [:]; fileReads = []; fileLoads = [:]
         unloadedFiles = []; fileProblems = [:]
         if state != nil { resumeStaged() }
     }
+}
+
+/// **The signal of one file's bytes** (`FleetStore.heldBytes`): it moves when the bytes held under its number come or go,
+/// so that only the pictures of that file draw again.
+@MainActor @Observable final class FileLoadSignal {
+    var version = 0
 }

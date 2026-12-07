@@ -109,16 +109,29 @@ public struct HubDiagnostics: Decodable, Sendable, Equatable {
               let expression = try? NSRegularExpression(pattern: "^(?:\(pattern))\\z") else { return false }
         return expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
-    /// The hub's program files, as `publish.TAKEN` names them on 14 November 2026. A frame in any other file is shown as
-    /// `lib`: a file name is a word that a wrong hub could choose. A file that a later hub adds shows as `lib` until
-    /// this list has it.
+    /// The hub's program files: the `.py` names of `publish.TAKEN` on 6 December 2026 with `page_names.py`, which the
+    /// hub's piece of agent pages adds to it, and the files of the hub package (R16 of 2 December 2026: the folder
+    /// `hub/` in place of the one `hub.py`, whose parts a frame names; a hub from before the package names `hub.py`). A
+    /// frame in any other file is shown as `lib`: a file name is a word that a wrong hub could choose. A file that a
+    /// later hub adds shows as `lib` until this list has it.
     static let files: Set<String> = [
-        "acp_programs.py", "acp_runner.py", "channels.py", "desktop.py", "diagnostics.py", "door.py", "door_providers.py",
-        "door_render.py", "door_targets.py", "fleet.py", "gate.py", "google.py", "hidden.py", "hook_clean.py",
-        "hook_hosts.py", "hub.py", "hubsetup.py", "lifecycle.py", "mcp.py", "oauth_server.py", "onboard.py", "ops.py",
-        "owner_mcp.py", "pins.py", "place.py", "prices.py", "push.py", "releases.py", "screen_runner.py", "selftest.py",
-        "server.py", "thread_door.py", "threads.py", "usage.py", "vault.py", "verify.py", "verify_case.py", "wakeups.py",
-        "worker_install.py"]
+        "acp_programs.py", "acp_runner.py", "atrest.py", "canvas_assistant.py", "channels.py",
+        "checks/synthetic_value.py", "checks/url_lines.py", "claude_runner.py", "cloud_gate.py", "cloud_hub.py",
+        "customer_actions.py", "desktop.py", "diagnostics.py", "door.py", "door_providers.py", "door_render.py",
+        "door_targets.py", "errorreports.py", "fleet.py", "gate.py", "google.py", "hidden.py", "home_reading.py",
+        "hook_clean.py", "hook_hosts.py", "hub.py", "hubpieces.py", "hubsetup.py", "lifecycle.py", "locked_runner.py",
+        "mail_connector.py", "mcp.py", "oauth_server.py", "onboard.py", "ops.py", "owner_mcp.py", "page_names.py",
+        "pins.py", "place.py", "ports.py", "prices.py", "push.py", "refusal_words.py", "releases.py", "remote_mcp.py",
+        "runner_io.py", "screen_runner.py", "selftest.py", "server.py", "teamspack.py", "thread_door.py", "threads.py",
+        "tool_proxy.py", "usage.py", "vault.py", "verify.py", "verify_case.py", "wakeups.py", "worker_install.py",
+        "hub/__init__.py", "hub/__main__.py", "hub/db.py", "hub/auth.py", "hub/needs_you.py", "hub/faults.py",
+        "hub/scrub.py", "hub/schema.py", "hub/tasks.py", "hub/task_outputs.py", "hub/jobs.py", "hub/knowledge_index.py",
+        "hub/cards.py", "hub/vault_sync.py", "hub/chat_apps.py", "hub/people.py", "hub/conversations.py", "hub/kit.py",
+        "hub/integrations.py", "hub/chat_files.py", "hub/duties.py", "hub/memory.py", "hub/team_changes.py",
+        "hub/standing.py", "hub/mcp_server.py", "hub/triggers.py", "hub/sweeps.py", "hub/owner_knowledge.py",
+        "hub/settings.py", "hub/servers.py", "hub/server_keys.py", "hub/github.py", "hub/doors.py",
+        "hub/releases_sync.py", "hub/connect.py", "hub/ui_routes.py", "hub/ui_team_routes.py", "hub/helper_routes.py",
+        "hub/http_server.py", "hub/seam.py"]
     /// A file of the hub's code tree as the hub names it, or `lib`.
     static func isFile(_ text: String) -> Bool {
         text == "lib" || (text.count <= 330 && !text.contains("..")

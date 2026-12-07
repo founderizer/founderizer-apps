@@ -274,6 +274,13 @@ public static class OwnerStatement
     public static string Grant(string fleet, string login, string agent, string machine, long at) =>
         Make("grant", fleet, at, ("login", login.ToLowerInvariant()), ("agent", agent), ("machine", machine));
 
+    /// <summary>**The typed grant of a model account's key** (owner API 1.430; the Mac's <c>OwnerStatement.modelGrant</c>): a
+    /// <c>grant</c> that also names <paramref name="site"/>, the site of the account's provider from this app's own table
+    /// (<c>ModelProviders.KeySite</c>), never text from the hub. The central vault keeps it as a grant only for a key whose own
+    /// saved site is that one, so a hub that names another secret as the account's key gets no grant of it.</summary>
+    public static string ModelGrant(string fleet, string login, string agent, string machine, string site, long at) =>
+        Make("model_grant", fleet, at, ("login", login.ToLowerInvariant()), ("agent", agent), ("machine", machine), ("site", site));
+
     public static string Ungrant(string fleet, string login, string agent, long at) =>
         Make("ungrant", fleet, at, ("login", login.ToLowerInvariant()), ("agent", agent));
 

@@ -49,13 +49,13 @@ public sealed partial class ClientStateDB
 
     private void TrackTask(string key, long? parent, string table)
     {
-        if (!boardReady) return;
+        if (!boardReady || (inTx && txSkipTracking)) return;
         long id = long.Parse(key, CultureInfo.InvariantCulture);
-        changedHeads.Add(id);
-        if (parent is { } above) changedHeads.Add(above);
+        MarkHeadChanged(id);
+        if (parent is { } above) MarkHeadChanged(above);
         var s = Prepare($"SELECT parent FROM {table} WHERE id=? AND parent IS NOT NULL");
         Check(sqlite3_bind_int64(s, 1, id));
-        if (sqlite3_step(s) == Row) changedHeads.Add(sqlite3_column_int64(s, 0));
+        if (sqlite3_step(s) == Row) MarkHeadChanged(sqlite3_column_int64(s, 0));
         sqlite3_reset(s);
     }
 
@@ -110,13 +110,16 @@ public sealed partial class ClientStateDB
         if (boardReady && changedHeads.Count == 0 && ReferenceEquals(boardSnapshot, fleet)) return;
         var agents = fleet.Agents.Select(a => new AgentRules(a.Name, a.Role, a.Can?.Contains("shell") == true, a.Limit is not null)).ToArray();
         var features = (fleet.Offers(TaskLimit.Feature), fleet.Offers(TaskOutcome.RoutedFeature));
-        if (boardFeatures != features || !boardAgents.SequenceEqual(agents)) boardReady = false;
-        boardSnapshot = fleet;
-        if (boardReady && changedHeads.Count == 0) return;
+        var rebuild = !boardReady || boardFeatures != features || !boardAgents.SequenceEqual(agents);
+        if (!rebuild && changedHeads.Count == 0)
+        {
+            boardSnapshot = fleet;
+            return;
+        }
         Exec("BEGIN IMMEDIATE");
         try
         {
-            if (!boardReady)
+            if (rebuild)
             {
                 Exec(NoCountTriggers + "DELETE FROM board_index; DELETE FROM board_counts;");
                 const string heads = "SELECT body FROM tasks WHERE state NOT IN ('completed','failed','rejected','canceled') " +
@@ -155,14 +158,20 @@ public sealed partial class ClientStateDB
                 Classify(fleet, changed);
             }
             Exec("COMMIT");
-            lastBoard = null;
-            agentSlices.Clear();
-            changedHeads.Clear();
-            boardAgents = agents;
-            boardFeatures = features;
-            boardReady = true;
         }
-        catch { Exec("ROLLBACK"); boardReady = false; throw; }
+        catch
+        {
+            try { Exec("ROLLBACK"); } catch (System.IO.IOException) { }
+            boardReady = false;
+            throw;
+        }
+        lastBoard = null;
+        agentSlices.Clear();
+        changedHeads.Clear();
+        boardSnapshot = fleet;
+        boardAgents = agents;
+        boardFeatures = features;
+        boardReady = true;
     }
 
     private void Classify(MobileSnapshot fleet, IReadOnlyList<MobileTaskHead> heads)
@@ -201,15 +210,15 @@ public sealed partial class ClientStateDB
 
     private void TrackDependency(string kind, string key, JsonElement? value)
     {
-        if (!boardReady) return;
+        if (!boardReady || (inTx && txSkipTracking)) return;
         if (kind is "holds" or "outcomes")
         {
             var old = Prepare("SELECT task FROM extra WHERE kind=? AND key=? AND task IS NOT NULL");
             Bind(old, 1, kind);
             Bind(old, 2, key);
-            if (sqlite3_step(old) == Row) changedHeads.Add(sqlite3_column_int64(old, 0));
+            if (sqlite3_step(old) == Row) MarkHeadChanged(sqlite3_column_int64(old, 0));
             sqlite3_reset(old);
-            if (value is { } v && v.TryGetProperty("task", out var id)) changedHeads.Add(id.GetInt64());
+            if (value is { } v && v.TryGetProperty("task", out var id)) MarkHeadChanged(id.GetInt64());
         }
         else if (kind == "needs")
         {
@@ -233,7 +242,7 @@ public sealed partial class ClientStateDB
                 var ids = Prepare("SELECT id FROM tasks WHERE waiting=?1 UNION SELECT id FROM history WHERE waiting=?1");
                 Bind(ids, 1, reference);
                 int r;
-                while ((r = sqlite3_step(ids)) == Row) changedHeads.Add(sqlite3_column_int64(ids, 0));
+                while ((r = sqlite3_step(ids)) == Row) MarkHeadChanged(sqlite3_column_int64(ids, 0));
                 if (r != Done) Check(r);
             }
         }

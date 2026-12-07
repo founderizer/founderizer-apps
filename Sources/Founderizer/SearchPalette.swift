@@ -28,6 +28,8 @@ struct SearchPalette: View {
     /// The hub's message matches, and the words they were asked for: they stay until the answer for newer words comes.
     @State private var matches: [MessageMatch] = []
     @State private var matched = ""
+    /// What matches, worked out once for each reading and each change of the words or the pins (`SearchFinds`).
+    @State private var finds = SearchFinds()
 
     /// The card's size, the mockup's.
     static let size = CGSize(width: 460, height: 370)
@@ -119,18 +121,36 @@ struct SearchPalette: View {
     /// The agents whose name holds the words, in the sidebar's order: the ones he pinned first, then the hub's.
     private var matchingAgents: [FleetAgent] {
         let listed = store.state?.agents ?? []
+        let key = SearchFinds.AgentsKey(reading: store.readingCount, words: words, pinned: store.pinned)
+        if let kept = finds.agents, kept.key == key { return kept.list }
         let ordered = ChatList.order(listed.map(\.name), pinned: store.pinned).compactMap { name in listed.first { $0.name == name } }
-        guard !words.isEmpty else { return ordered }
-        return ordered.filter { AgentNames.shared.matches($0.name, words) }      // its role or its name
+        let list = words.isEmpty ? ordered : ordered.filter { AgentNames.shared.matches($0.name, words) }  // role or name
+        finds.agents = (key, list)
+        return list
     }
 
     /// The tasks whose title or number holds the words, the one that moved last first. With nothing typed, the newest
-    /// ones: the card is as quick to open a recent task as an agent.
+    /// ones: the card is as quick to open a recent task as an agent. The history is read and sorted once for each
+    /// reading, and filtered once for each change of the words: ↑ and ↓ draw the card again and read none of it.
     private var matchingTasks: [FleetTask] {
-        let tasks = (store.state?.tasks ?? []).sorted { ($0.activityTime, $0.id) > ($1.activityTime, $1.id) }
-        guard !words.isEmpty else { return Array(tasks.prefix(20)) }
-        let number = words.uppercased().hasPrefix("T-") ? String(words.dropFirst(2)) : words
-        return Array(tasks.filter { $0.title.localizedStandardContains(words) || String($0.id) == number }.prefix(50))
+        let reading = store.readingCount
+        if let kept = finds.tasks, kept.reading == reading, kept.words == words { return kept.list }
+        let sorted: [FleetTask]
+        if let kept = finds.sorted, kept.reading == reading {
+            sorted = kept.list
+        } else {
+            sorted = (store.state?.tasks ?? []).sorted { ($0.activityTime, $0.id) > ($1.activityTime, $1.id) }
+            finds.sorted = (reading, sorted)
+        }
+        let list: [FleetTask]
+        if words.isEmpty {
+            list = Array(sorted.prefix(20))
+        } else {
+            let number = words.uppercased().hasPrefix("T-") ? String(words.dropFirst(2)) : words
+            list = Array(sorted.filter { $0.title.localizedStandardContains(words) || String($0.id) == number }.prefix(50))
+        }
+        finds.tasks = (reading, words, list)
+        return list
     }
 
     /// The matches while the field holds words enough for them, on a hub that has the search.
@@ -276,6 +296,17 @@ struct SearchPalette: View {
             store.show(.task(id))
         }
     }
+}
+
+/// **What the search card found, kept with the reading and the words that it was found for** (`SearchPalette`), in a
+/// box that SwiftUI does not observe: ↑ and ↓ draw the card again, and each draw read the whole history of tasks,
+/// sorted it and filtered every title, and ordered and filtered the agents.
+private final class SearchFinds {
+    struct AgentsKey: Equatable { let reading: Int, words: String, pinned: [String] }
+    var agents: (key: AgentsKey, list: [FleetAgent])?
+    /// Every task of the reading, the one that moved last first.
+    var sorted: (reading: Int, list: [FleetTask])?
+    var tasks: (reading: Int, words: String, list: [FleetTask])?
 }
 
 /// One row of the search card: the whole row is the button, with the sidebar's soft fill under the pointer and its

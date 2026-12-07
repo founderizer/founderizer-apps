@@ -82,35 +82,78 @@ public final class LinkWork {
         var stage = Stage.registering
         /// The runs so far, the one that runs now included.
         var tries = 0
-        /// Nil while a run runs.
-        var ended: Ended?
-        /// The tool's closure, kept only while the work runs or can go on.
-        var run: Run?
-        /// The run that runs now. The table keeps it so that the work has an owner that is no call. No line of this
-        /// file cancels it.
-        var task: Task<Void, Never>?
-        /// The calls of `begin` or `wait` since the work ended.
-        var laterCalls = 0
+        /// **The one state of a work**, so that a closure with no run, a task of an ended work or a count of later
+        /// calls of a work that runs cannot be. Only `start` and `end` change the phase; `counted` changes only the
+        /// count of an ended one.
+        var phase: Phase
+
+        enum Phase {
+            /// Made by `begin`: its first run starts in the same call, with this closure.
+            case ready(Run)
+            /// A run runs. The task is the work's owner, which no call is: no line of this file cancels it. The
+            /// closure is kept for a later run.
+            case running(Task<Void, Never>, Run)
+            /// The run failed with `again` true and the work can go on: the closure stays, because it holds what the
+            /// remaining steps need. `laterCalls`: the calls of `begin` or `wait` since the end.
+            case paused(String, laterCalls: Int, resume: Run)
+            /// The work ended for good (`done`, `nothing`, or `failed` with `again` false): the closure is gone.
+            case ended(Ended, laterCalls: Int)
+        }
 
         init(id: String, digest: [UInt8], run: @escaping Run) {
             self.id = id
             self.digest = digest
-            self.run = run
+            phase = .ready(run)
         }
 
-        var state: State { ended.map(State.ended) ?? .running(stage) }
+        var state: State {
+            switch phase {
+            case .ready, .running: .running(stage)
+            case .paused(let words, _, _): .ended(.failed(words, again: true))
+            case .ended(let answer, _): .ended(answer)
+            }
+        }
 
-        /// Whether the work failed and the same call again makes it run again.
-        var goesOn: Bool {
-            if case .failed(_, again: true)? = ended { return run != nil }
-            return false
+        var runs: Bool {
+            switch phase {
+            case .ready, .running: true
+            case .paused, .ended: false
+            }
+        }
+
+        /// The closure of the next run: a new work's, or one that failed and can go on. Nil for a work that runs or
+        /// ended for good.
+        var nextRun: Run? {
+            switch phase {
+            case .ready(let run), .paused(_, _, let run): run
+            case .running, .ended: nil
+            }
+        }
+
+        /// The calls since the end of an ended work, nil for one that runs.
+        var laterCalls: Int? {
+            switch phase {
+            case .paused(_, let calls, _), .ended(_, let calls): calls
+            case .ready, .running: nil
+            }
+        }
+
+        /// One more call since the end of an ended work.
+        func countCall() {
+            switch phase {
+            case .paused(let words, let calls, let run): phase = .paused(words, laterCalls: calls + 1, resume: run)
+            case .ended(let answer, let calls): phase = .ended(answer, laterCalls: calls + 1)
+            case .ready, .running: break
+            }
         }
     }
 
     let waitMax: Duration
     /// The works that run, and the ended ones in the order of their ends: an end moves its work to the back.
     private var works: [Work] = []
-    private var waits: [UUID: (work: Work, resume: CheckedContinuation<State, Never>, clock: Task<Void, Never>)] = [:]
+    /// The calls that wait on a work. One that ends with no end of its work (its limit, its cancel) gets the stage
+    /// that the work is at then.
+    private let waits = CallWaits<Work, State> { .running($0.stage) }
 
     /// A test gives a short `waitMax`.
     public init(waitMax: Duration = LinkWork.waitLimit) {
@@ -198,9 +241,9 @@ public final class LinkWork {
         case .started:
             let work = Work(id: id, digest: digest, run: run)
             works.append(work)
-            start(work, run)
+            start(work)
         case .joined:
-            if let own, own.goesOn, let kept = own.run { start(own, kept) }
+            if let own { start(own) }
         case .otherFields, .busy:
             break
         }
@@ -209,11 +252,11 @@ public final class LinkWork {
 
     /// **The one decision of `begin` and of `check`**, from the table as it is now. It changes nothing.
     private func decide(_ own: Work?, _ digest: [UInt8]) -> Begin {
-        let free = works.filter { $0.ended == nil }.count < Self.runningMax
+        let free = works.filter(\.runs).count < Self.runningMax
         guard let own else { return free ? .started : .busy }
         guard own.digest == digest else { return .otherFields }
         // A failed work that can go on needs the one place of a work that runs.
-        if own.goesOn, !free { return .busy }
+        if own.nextRun != nil, !free { return .busy }
         return .joined
     }
 
@@ -228,21 +271,8 @@ public final class LinkWork {
         let now = work?.state
         // After the read: the sixteenth later call of an ended work still gets its answer.
         counted()
-        guard let work, work.ended == nil, waits.count < Self.waitsMax, !Task.isCancelled else { return now }
-        let key = UUID()
-        let limit = waitMax
-        let state: State = await withTaskCancellationHandler {
-            await withCheckedContinuation { resume in
-                let clock = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: limit)
-                    self?.endWait(key)
-                }
-                waits[key] = (work, resume, clock)
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in self?.endWait(key) }
-        }
-        return state
+        guard let work, work.runs, waits.count < Self.waitsMax, !Task.isCancelled else { return now }
+        return await waits.wait(work, limit: waitMax)
     }
 
     /// The calls that wait now: for a test.
@@ -252,20 +282,21 @@ public final class LinkWork {
 
     /// **One run of a work, in a task that is no child of the call**: such a task does not take the cancel of the
     /// call's task, so the call's end cannot stop the work between two sends. The task holds the table until the run
-    /// ends, because the end must find its record.
-    private func start(_ work: Work, _ run: @escaping Run) {
+    /// ends, because the end must find its record. A work with no next run (it runs, or it ended for good) starts
+    /// nothing.
+    private func start(_ work: Work) {
+        guard let run = work.nextRun else { return }
         work.tries += 1
-        work.ended = nil
-        work.laterCalls = 0
         let attempt = work.tries
-        work.task = Task { @MainActor in
+        work.phase = .running(Task { @MainActor in
             let answer = await run({ work.stage = $0 }, attempt)
             self.end(work, with: answer)
-        }
+        }, run)
     }
 
     /// The end of a run: the record, the closure, the bound of the kept works, and then every call that waits.
     private func end(_ work: Work, with answer: Ended) {
+        guard case .running(_, let run) = work.phase else { return }
         var answer = answer
         // **A work runs at most `triesMax` times.** The bound is the table's, so its state says so whatever the last
         // run said: a caller that reads `again` true calls again, and that call would start nothing.
@@ -279,36 +310,29 @@ public final class LinkWork {
         if case .nothing(let words) = answer, work.tries > 1 {
             answer = .failed(words, again: false)
         }
-        work.task = nil
-        work.ended = answer
-        work.laterCalls = 0
         works.removeAll { $0 === work }
         switch answer {
         case .nothing:
             // Nothing was saved, so there is nothing to ask about later. The work leaves the table at once, and the
             // same call again is a new save and no join.
-            work.run = nil
-        case .failed(_, again: true):
+            work.phase = .ended(answer, laterCalls: 0)
+        case .failed(let words, again: true):
             // The closure stays: it holds what the remaining steps need.
+            work.phase = .paused(words, laterCalls: 0, resume: run)
             keep(work)
         case .done, .failed:
             // The work can run no more, so the closure goes now, and with it what the tool's box still holds.
-            work.run = nil
+            work.phase = .ended(answer, laterCalls: 0)
             keep(work)
         }
-        for (key, wait) in waits where wait.work === work {
-            waits[key] = nil
-            wait.clock.cancel()
-            wait.resume.resume(returning: .ended(answer))
-        }
+        waits.end(where: { $0 === work }, with: { _ in .ended(answer) })
     }
 
     /// An ended work goes to the back, and one more than `keptMax` drops the oldest: its record, and with it a
     /// closure that it still held.
     private func keep(_ work: Work) {
         works.append(work)
-        if works.filter({ $0.ended != nil }).count > Self.keptMax,
-           let oldest = works.firstIndex(where: { $0.ended != nil }) {
+        if works.filter({ !$0.runs }).count > Self.keptMax, let oldest = works.firstIndex(where: { !$0.runs }) {
             works.remove(at: oldest)
         }
     }
@@ -318,15 +342,72 @@ public final class LinkWork {
     /// quiet link drops nothing. `own` is the work that a `begin` found under its id: that call counts for it and
     /// does not drop it, so it leaves at the first later call that is not a `begin` of its own id.
     private func counted(keeping own: Work? = nil) {
-        for work in works where work.ended != nil { work.laterCalls += 1 }
-        works.removeAll { $0.ended != nil && $0.laterCalls >= Self.callsMax && $0 !== own }
+        for work in works { work.countCall() }
+        works.removeAll { ($0.laterCalls ?? 0) >= Self.callsMax && $0 !== own }
+    }
+}
+
+/// **The calls that wait, each with its clock**: the one form of a wait of the link's table (`LinkWork.wait`) and of
+/// the setup board (`SetupBoard`). A wait ends in one of four ways, and its call is answered exactly once: `end` (what
+/// it waits on came), its limit, its call's cancel (its connection ended), or the end of its owner. The last three
+/// answer `unchanged`, read at that moment. The limit and the cancel end the wait only, never the thing it waits on.
+///
+/// **No call waits for ever.** The owner's end answers each wait that is still here, and its clocks stop with it: a
+/// clock or a cancel that comes later finds no wait (each holds the owner weakly).
+@MainActor
+final class CallWaits<Tag, Value: Sendable> {
+    private struct Wait {
+        let tag: Tag
+        let resume: CheckedContinuation<Value, Never>
+        let clock: Task<Void, Never>
     }
 
-    /// Ends one wait at its limit or at its call's cancel. A wait that is still here has a work that runs, because a
-    /// work's end takes all its waits away first: so no wait is answered twice, and the answer is `running`.
-    private func endWait(_ key: UUID) {
+    private var waits: [UUID: Wait] = [:]
+    private let unchanged: @MainActor (Tag) -> Value
+
+    init(unchanged: @escaping @MainActor (Tag) -> Value) {
+        self.unchanged = unchanged
+    }
+
+    isolated deinit {
+        for wait in waits.values {
+            wait.clock.cancel()
+            wait.resume.resume(returning: unchanged(wait.tag))
+        }
+    }
+
+    /// The calls that wait now.
+    var count: Int { waits.count }
+
+    /// The calls that wait now with a tag that `matches`.
+    func count(where matches: (Tag) -> Bool) -> Int { waits.values.filter { matches($0.tag) }.count }
+
+    /// Waits for `end`, `limit`, the call's cancel or the owner's end. A caller that is cancelled already is answered
+    /// at the first turn of the main actor, with `unchanged`.
+    func wait(_ tag: Tag, limit: Duration) async -> Value {
+        let key = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { resume in
+                let clock = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: limit)
+                    self?.finish(key, with: nil)
+                }
+                waits[key] = Wait(tag: tag, resume: resume, clock: clock)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finish(key, with: nil) }
+        }
+    }
+
+    /// Answers each wait with a tag that `matches`, with `value` of its tag.
+    func end(where matches: (Tag) -> Bool, with value: (Tag) -> Value) {
+        for (key, wait) in waits where matches(wait.tag) { finish(key, with: value(wait.tag)) }
+    }
+
+    /// The one answer of a wait: it leaves the map first, so a second end of the same wait finds nothing.
+    private func finish(_ key: UUID, with value: Value?) {
         guard let wait = waits.removeValue(forKey: key) else { return }
         wait.clock.cancel()
-        wait.resume.resume(returning: .running(wait.work.stage))
+        wait.resume.resume(returning: value ?? unchanged(wait.tag))
     }
 }

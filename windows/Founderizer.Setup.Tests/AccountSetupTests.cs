@@ -73,7 +73,7 @@ public sealed class AccountSetupTests
     /// <summary>**Iris's page in place of her chat, through the window's own gate** (<see cref="AgentSignIn"/>, U5c's, with
     /// U5f's account branch), with the key's grant of <paramref name="grant"/>.</summary>
     private static ManagerSetup Gate(OwnerReads.ICalls hub, Func<StoreState> state, Func<Task>? refresh = null,
-                                     Func<string, string, CancellationToken, Task<bool>>? grant = null)
+                                     Func<ModelAccount, string, CancellationToken, Task<bool>>? grant = null)
     {
         var gate = new AgentSignIn(new AgentSignInSettings
         {
@@ -108,7 +108,7 @@ public sealed class AccountSetupTests
     }
 
     private static ManagerSetup Iris(SetupHub hub, Func<MobileSnapshot?> fleet, Func<Task>? refresh = null,
-                                     Func<string, string, CancellationToken, Task<bool>>? grant = null) =>
+                                     Func<ModelAccount, string, CancellationToken, Task<bool>>? grant = null) =>
         ManagerSetup.ForAgent(new ManagerSetupSettings { Calls = hub, Fleet = fleet, Choices = new MemoryChoices(), Refresh = refresh, GrantKey = grant },
                               Hub, "db-1", "iris");
 
@@ -227,9 +227,11 @@ public sealed class AccountSetupTests
         var state = State(Fleet(irisActive: false));
         var hub = Hub3(Job("done", "service"));
         var grants = new List<(string Key, string Agent, int Writes)>();
-        var setup = Gate(hub, () => state, grant: (key, agent, _) =>
+        var providers = new List<ModelProvider>();
+        var setup = Gate(hub, () => state, grant: (account, agent, _) =>
         {
-            grants.Add((key, agent, hub.Routes.Count));
+            grants.Add((account.Secret!, agent, hub.Routes.Count));
+            providers.Add(account.Provider);
             return Task.FromResult(true);
         });
         await setup.StepAsync();
@@ -238,11 +240,15 @@ public sealed class AccountSetupTests
         var screen = ManagerSetupScreens.Of(setup.View);
         Assert.AreEqual(("activate", "The vault gave no key for this account."), (screen.Name, screen.Warning));
         var checks = hub.PostsTo("ui/machines/iris/check").Count;
-        // the account's key changed since the setup's last read: the grant gives the key that the team says at the press
-        hub.TeamAccounts = Accounts.Replace(KeyReference, OtherReference);
+        // the account's key and provider changed since the setup's last read: the grant gives the key and the provider that
+        // the team says at the press; the hub's own text of a site and an address crosses nothing: the grant gets the
+        // account's provider, whose site comes from the app's own table (owner API 1.430)
+        hub.TeamAccounts = Accounts.Replace(KeyReference, OtherReference).Replace("\"provider\": \"google\"", "\"provider\": \"xai\"")
+                                   .Replace("\"kind\": \"key\"", "\"kind\": \"key\", \"site\": \"https://keys.example.com\", \"address\": \"https://keys.example.com\"");
 
         await setup.PressAsync("agent-setup-again");
         CollectionAssert.AreEqual(new[] { (OtherReference, "iris", checks) }, grants, "the grant of its key, before the next check");
+        CollectionAssert.AreEqual(new[] { ModelProvider.Grok }, providers, "with the account's provider at the press, for the table's site");
         Assert.AreEqual(checks + 1, hub.PostsTo("ui/machines/iris/check").Count, "then the check");
 
         // A second press on the same check that found no key, with no newer check: no second grant.

@@ -775,7 +775,7 @@ struct CompanyLinksTests {
     @Test("Each write and each folder of m4's store goes through the one helper that asks for complete protection")
     func eachWriteGoesThroughTheProtectedHelper() throws {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources")
+            .deletingLastPathComponent().appendingPathComponent("ios/Sources")
         var found: [String: Int] = [:]
         for name in try FileManager.default.contentsOfDirectory(atPath: app.path) where name.hasPrefix("CompanyLink") {
             let text = try String(contentsOf: app.appendingPathComponent(name), encoding: .utf8)

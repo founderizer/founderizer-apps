@@ -853,6 +853,44 @@ struct MCPFindTests {
         #expect(!MCP.hasNoOAuth(URLError(.timedOut)))
     }
 
+    /// Checking a remote URL before saving detects whether it needs no sign-in, OAuth or an API key, fills an empty
+    /// title from the server's own name, and respects a manual auth choice.
+    @Test func aRemoteCheckDetectsAuthAndFillsAnEmptyTitle() throws {
+        var draft = MCPDraft()
+        draft.address = "https://mcp.acme.example/mcp"
+        let open = MCPCheckResult(answers: true, needs: nil, says: "ok", server: "Acme Docs", tools: ["search"])
+        #expect(open.detectedAuth == MCPAuth.none)
+        draft.apply(open, chooseAuth: true)
+        #expect(draft.auth == .none && draft.title == "Acme Docs")
+
+        let oauth = MCPCheckResult(answers: true, needs: "connect", oauth: true, says: "connect")
+        #expect(oauth.detectedAuth == .oauth)
+        draft.apply(oauth, chooseAuth: true)
+        #expect(draft.auth == .oauth && draft.title == "Acme Docs")
+
+        let keyed = MCPCheckResult(answers: true, needs: "connect", oauth: false, says: "connect")
+        #expect(keyed.detectedAuth == .key)
+        draft.apply(keyed, chooseAuth: true)
+        #expect(draft.auth == .key)
+
+        // When the owner picked an auth mode manually, auto-detection leaves it alone.
+        draft.apply(open, chooseAuth: false)
+        #expect(draft.auth == .key)
+
+        // A failed check does not change auth.
+        let down = MCPCheckResult(answers: false, needs: nil, says: "did not answer")
+        #expect(down.detectedAuth == nil)
+        draft.apply(down, chooseAuth: true)
+        #expect(draft.auth == .key)
+
+        let spec = MCPServerSpec(title: "MCP", url: "https://mcp.acme.example/mcp", auth: .oauth)
+        let body = try sent(MCPCommand.check(name: "probe", server: spec))
+        #expect(body["name"] as? String == "probe")
+        #expect((body["server"] as? [String: Any])?["url"] as? String == "https://mcp.acme.example/mcp")
+        #expect(MCPCommand.check(name: "probe", server: spec).route == "ui/mcp/check")
+        #expect(!MCPCommand.check(name: "probe", server: spec).changes)
+    }
+
     @Test func theSearchAndTheLookupAreCommandsThatWriteNothing() throws {
         #expect(try sent(.find(words: "odoo")) as? [String: String] == ["request_id": requestID, "db": "db", "words": "odoo"])
         #expect(try sent(.package(MCPPackageRef(registry: .pypi, name: "mcp-server-odoo"))) as? [String: String]

@@ -38,7 +38,31 @@ public actor ServerRecords {
 
     private let machines: @Sendable () async -> [MachineStatus]?
     private let own: @Sendable () async throws -> VaultHub?
-    private var list: [MachineStatus]?
+    private var list: ListRead = .unread
+
+    /// **The round's one read of the list**: not read yet (or its read did not answer, so the next server reads it
+    /// again), a read that runs, which every server that needs the list meanwhile waits for, or the list. Two servers
+    /// of one round at once made two reads of it, since the actor runs another call while one waits for its read.
+    private enum ListRead {
+        case unread
+        case reading(Task<[MachineStatus]?, Never>)
+        case read([MachineStatus])
+    }
+
+    /// The list of machines, read at most once at a time in this round.
+    private func machineList() async -> [MachineStatus]? {
+        switch list {
+        case .read(let machines): return machines
+        case .reading(let read): return await read.value
+        case .unread:
+            let machines = self.machines
+            let read = Task { await machines() }
+            list = .reading(read)
+            let answer = await read.value
+            list = answer.map(ListRead.read) ?? .unread
+            return answer
+        }
+    }
 
     /// `machines`: the list of machines, or nil when it did not answer. `own`: the hub's record of its own server, nil
     /// when the hub names none; it throws when the page did not answer.
@@ -52,8 +76,7 @@ public actor ServerRecords {
     /// server (`ServerEntry.hub`). `row`: what the server's own row of that list says of its record
     /// (`ServerEntry.reach`), nil when it says nothing.
     public func record(of server: String, isHub: Bool, row: MachineReach? = nil) async -> OwnerKeyPlan.Record {
-        if list == nil { list = await machines() }
-        let list = list
+        let list = await machineList()
         if isHub { return await OwnerKeyPlan.record(server: server, row: row, machines: { list }, own: own) }
         return OwnerKeyPlan.record(server: server, listed: list.flatMap { MachineReach.of(server, in: $0) },
                                    listRead: list != nil, row: row, own: nil, ownRead: true)

@@ -68,7 +68,9 @@ public static class GrantClock
         lock (Gate)
         {
             var last = record.Last(fleet) ?? 0;
-            var at = last >= now && last - now < Ahead ? last + 1 : now;     // no overflow, also for a damaged value
+            // Overflow-free unsigned difference + long.MaxValue guard (CLI-04, Z3 INV-17B).
+            var at = last >= now && last < long.MaxValue && unchecked((ulong)last - (ulong)now) < (ulong)Ahead
+                ? last + 1 : now;
             record.Keep(fleet, at);
             return at;
         }
@@ -99,7 +101,8 @@ public sealed record HubClock(double? HubTime, double? ReadAt);
 /// **The owner key is the caller's.** <c>ownerKey</c> gives the key that this PC holds for a fleet, or null; the caller
 /// owns each key that it gives (the window's key store, U4, which keeps one key for each fleet and disposes it), and this
 /// class never disposes one and keeps none past the call that signs.</summary>
-public sealed class VaultSigning(IVaultCalls calls, Func<string, IOwnerKey?> ownerKey, IGrantClockRecord record)
+public sealed class VaultSigning(IVaultCalls calls, Func<string, IOwnerKey?> ownerKey, IGrantClockRecord record,
+                                 Func<string, string?>? centralPin = null)
 {
     public const string Feature = "signed_grants";
     /// <summary>The hub's default of the grantable pool (owner API 1.328): <see cref="PoolsAsync"/> signs what it owes.</summary>
@@ -113,7 +116,7 @@ public sealed class VaultSigning(IVaultCalls calls, Func<string, IOwnerKey?> own
     public bool Offered => calls.Features.Contains(Feature);
 
     /// <summary>The same signatures over other calls: a form's, which are of one hub and one generation.</summary>
-    internal VaultSigning On(IVaultCalls other) => new(other, ownerKey, record);
+    internal VaultSigning On(IVaultCalls other) => new(other, ownerKey, record, centralPin);
 
     /// <summary>A stop, in the pin's own words, while the two clocks are more than an hour apart.</summary>
     public async Task CheckClockAsync(CancellationToken cancel = default)
@@ -124,7 +127,19 @@ public sealed class VaultSigning(IVaultCalls calls, Func<string, IOwnerKey?> own
 
     /// <summary>The signed statement of one agent's grant of one secret, sent to the vault: <c>grant</c> with the agent's
     /// machine for a use or a read, <c>ungrant</c> for null.</summary>
-    public async Task GrantAsync(SecretGrant? level, string reference, string agent, string agentLabel, CancellationToken cancel = default)
+    public Task GrantAsync(SecretGrant? level, string reference, string agent, string agentLabel, CancellationToken cancel = default) =>
+        SignAsync(level, reference, agent, agentLabel, null, cancel);
+
+    /// <summary>**The signed <c>model_grant</c> of a model account's key to one agent** (owner API 1.430; the Mac's
+    /// <c>GrantSigning.grant</c> with a <c>site</c>): a read grant's statement, with the clock and the server of a grant,
+    /// that also names <paramref name="site"/>, the provider's site of this app's own table, which the central vault checks
+    /// against the key's own saved site.</summary>
+    public Task ModelGrantAsync(string reference, string agent, string agentLabel, string site, CancellationToken cancel = default) =>
+        SignAsync(SecretGrant.Read, reference, agent, agentLabel, site, cancel);
+
+    /// <summary>The one path of a grant's signature (the Mac's one <c>GrantSigning.grant</c>): a give waits for the clock and
+    /// names the agent's server as the hub names it; a <paramref name="site"/> makes it a <c>model_grant</c>.</summary>
+    private async Task SignAsync(SecretGrant? level, string reference, string agent, string agentLabel, string? site, CancellationToken cancel)
     {
         if (!Offered) return;
         if (level is not null) await CheckClockAsync(cancel).ConfigureAwait(false);
@@ -138,8 +153,9 @@ public sealed class VaultSigning(IVaultCalls calls, Func<string, IOwnerKey?> own
             if (!VaultIds.IsMachine(machine)) throw new SignStop(VaultWords.NoServer(agentLabel));
         }
         var at = Next(fleet);
-        var statement = machine is not null ? OwnerStatement.Grant(fleet, reference, agent, machine, at)
-                                            : OwnerStatement.Ungrant(fleet, reference, agent, at);
+        var statement = machine is null ? OwnerStatement.Ungrant(fleet, reference, agent, at)
+                        : site is null ? OwnerStatement.Grant(fleet, reference, agent, machine, at)
+                        : OwnerStatement.ModelGrant(fleet, reference, agent, machine, site, at);
         await VaultRoutes.SignedGrantAsync(calls, statement, key.Sign(statement), Guid.NewGuid(), cancel).ConfigureAwait(false);
     }
 
@@ -189,11 +205,15 @@ public sealed class VaultSigning(IVaultCalls calls, Func<string, IOwnerKey?> own
         IOwnerKey key;
         try
         {
-            (fleet, key) = await OwnerAsync(cancel).ConfigureAwait(false);
+            var reading = await VaultRoutes.ReadingAsync(calls, cancel).ConfigureAwait(false);
+            if (reading?.FleetId is not { } readFleet || centralPin is null || reading.Trusted(centralPin(readFleet)) is null)
+                return 0;
+            fleet = readFleet;
+            key = ownerKey(fleet) ?? throw new SignStop(VaultWords.NoOwnerKey);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            return 0;           // no fleet, no answer, or a key store that failed in any way: nothing is signed
+            return 0;           // no fleet, no trusted vault, no answer, or a key/pin store that failed: nothing is signed
         }
         var made = new List<(string Statement, string Signature)>();
         foreach (var one in owed)

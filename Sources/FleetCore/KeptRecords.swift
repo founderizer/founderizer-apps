@@ -49,20 +49,36 @@ enum KeptRecordsPlace {
 /// **A record can have a mark beside it, an empty file `<id>.swept`** (`sweep`, F17's SP1): the record, its file and
 /// every read of it stay as they are, so an older build of the app, which reads only `<id>.json`, has every record too;
 /// only `unswept` leaves a marked record out.
+///
+/// **Memory and the disk have a lock each.** `lock` guards what this object knows, for a moment; `disk` lets one
+/// writer at a time change files, and is never taken while `lock` is held. So a read from memory never waits for a
+/// slow disk. A record's file is always written from the record as memory has it at that moment, so two writers that
+/// reach the disk out of order still leave the newest. **Each record that waits for the disk has the change count of
+/// its newest change** (`unsaved`): a write that reached the disk clears it only when no newer change came meanwhile,
+/// and the notification of a change says how many records still wait (`unsavedKey`), so a write that never reached
+/// the disk is never silent. **A change is told after `disk` is free** (`post`): the app's reader of the notification
+/// is a block on the main queue, and a post waits for that block.
 public final class KeptRecords<Record: KeptRecord>: @unchecked Sendable {
     /// The largest file that is read as a record: a record is about 2 KiB.
     public static var largestFile: Int { 64 * 1024 }
     /// Posted on `NotificationCenter.default` after a write that changed a record of this kind, with this object.
     public static var changed: Notification.Name { Record.changed }
+    /// The key of `changed`'s user info: how many records still waited for the disk at the end of that write's disk
+    /// work, as an `Int`. Two writers' notifications can come in the other order: `waitingForDisk` gives the number
+    /// now.
+    public static var unsavedKey: String { "unsaved" }
 
     private let folder: URL
     private let launch: String
     private let keeps: Int
     private let lock = NSLock()
+    /// Taken by each writer for its files, before `lock` and never inside it.
+    private let disk = NSLock()
     private var records: [UUID: Record]?
     private var counted = 0
-    /// The records whose last write did not reach the disk: each write tries them again.
-    private var unsaved: Set<UUID> = []
+    /// The records whose newest change did not reach the disk yet, each with the change count of that change: each
+    /// write, removal and sweep tries them again.
+    private var unsaved: [UUID: Int] = [:]
     /// The records with a mark beside them (`sweep`).
     private var marked: Set<UUID> = []
 
@@ -77,6 +93,12 @@ public final class KeptRecords<Record: KeptRecord>: @unchecked Sendable {
     public var changes: Int {
         lock.lock(); defer { lock.unlock() }
         return counted
+    }
+
+    /// How many records wait for the disk: their newest change is in memory and not in their file.
+    public var waitingForDisk: Int {
+        lock.lock(); defer { lock.unlock() }
+        return unsaved.count
     }
 
     /// Reads the folder, one time. Every read and every write does it when it is still to do; a caller that wants it
@@ -102,57 +124,118 @@ public final class KeptRecords<Record: KeptRecord>: @unchecked Sendable {
     /// **These records get a mark beside them**: an empty file `<id>.swept`, and nothing else of a record changes, so
     /// it counts and says no change. A record whose mark does not reach the disk stays in `unswept`.
     public func sweep(_ ids: Set<UUID>) {
-        lock.lock(); defer { lock.unlock() }
-        let all = loaded()
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        for id in ids where all[id] != nil && !marked.contains(id) {
-            guard (try? Data().write(to: mark(id), options: .atomic)) != nil else { continue }
-            marked.insert(id)
+        disk.lock(); defer { disk.unlock() }
+        let wanted: [UUID] = locked { ids.filter { loaded()[$0] != nil && !marked.contains($0) } }
+        if !wanted.isEmpty {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
         }
+        let made = wanted.filter { (try? Data().write(to: mark($0), options: .atomic)) != nil }
+        locked {
+            // A record that went meanwhile keeps no mark: its files went with it, under `disk`, before or after.
+            for id in made where records?[id] != nil { marked.insert(id) }
+        }
+        saveWaiting()
     }
 
     /// Keeps the record as it is now. A record that did not change writes nothing and counts nothing. Every record
     /// whose last write did not reach the disk is written again at each call, also at one that changes nothing; a
     /// write counts only when it changed a record.
     public func write(_ record: Record) {
-        lock.lock()
-        var all = loaded()
-        let changed = all[record.id] != record
-        guard changed || !unsaved.isEmpty else { lock.unlock(); return }
-        all[record.id] = record
-        // The oldest go, with their files; never one that this start of the app still runs, and never one that stays.
-        let extra = Self.sorted(all.values).dropFirst(keeps).filter { !($0.runs && $0.launch == launch) && !$0.keepsAlways }
-        for old in extra where old.id != record.id {
-            all[old.id] = nil
-            removeFiles(old.id)
+        let left: Int? = onDisk {
+            writeFiles(record)
         }
-        records = all
-        if changed { counted += 1; unsaved.insert(record.id) }
+        if let left { post(unsaved: left) }
+    }
+
+    /// With `disk` held: `write`'s work. It gives how many records still wait for the disk when the write changed a
+    /// record, and nil when it changed none.
+    private func writeFiles(_ record: Record) -> Int? {
+        let step: (changed: Bool, gone: [UUID])? = locked {
+            var all = loaded()
+            let changed = all[record.id] != record
+            guard changed || !unsaved.isEmpty else { return nil }
+            all[record.id] = record
+            // The oldest go, with their files; never one that this start of the app still runs, and never one that
+            // stays.
+            let extra = Self.sorted(all.values).dropFirst(keeps)
+                .filter { !($0.runs && $0.launch == launch) && !$0.keepsAlways && $0.id != record.id }
+            for old in extra { forget(old.id, in: &all) }
+            records = all
+            if changed {
+                counted += 1
+                unsaved[record.id] = counted
+            }
+            return (changed, extra.map(\.id))
+        }
+        guard let step else { return nil }
+        for id in step.gone { removeFiles(id) }
         // The last write of a record (its end) has no next write of its own: each write, also one that changes
         // nothing, tries every record that still waits for the disk.
-        for id in Array(unsaved) {
-            if let waits = all[id] { if save(waits) { unsaved.remove(id) } } else { unsaved.remove(id) }
-        }
-        lock.unlock()
-        if changed { NotificationCenter.default.post(name: Record.changed, object: self) }
+        let left = saveWaiting()
+        return step.changed ? left : nil
     }
 
     /// **Takes records away, with their files**: the ones for which `matches` is true, as this start of the app
     /// reads them. For a fleet that the app forgets ("Start again"). It counts and says one change when a record went.
     public func remove(where matches: (Record) -> Bool) {
-        lock.lock()
-        var all = loaded()
-        let gone = all.values.filter { matches($0.runs && $0.launch != launch ? $0.cutOff() : $0) }
-        for record in gone {
-            all[record.id] = nil
-            unsaved.remove(record.id)
-            removeFiles(record.id)
+        let left: Int? = onDisk {
+            let gone: [UUID] = locked {
+                var all = loaded()
+                let gone = all.values.filter { matches($0.runs && $0.launch != launch ? $0.cutOff() : $0) }.map(\.id)
+                for id in gone { forget(id, in: &all) }
+                records = all
+                if !gone.isEmpty { counted += 1 }
+                return gone
+            }
+            for id in gone { removeFiles(id) }
+            let waiting = saveWaiting()
+            return gone.isEmpty ? nil : waiting
         }
-        records = all
-        if !gone.isEmpty { counted += 1 }
-        lock.unlock()
-        if !gone.isEmpty { NotificationCenter.default.post(name: Record.changed, object: self) }
+        if let left { post(unsaved: left) }
+    }
+
+    /// **Never with `disk` (or `lock`) held.** The app's reader of `changed` is a block on the main queue
+    /// (SetupChannel), and a post waits until that block has run. A post under `disk` from another thread (a server
+    /// that a provider made, `bought`) while the main thread waits for `disk` to write or remove a record waits for
+    /// ever, and the window stops (T07's read B, 3 December 2026).
+    private func post(unsaved: Int) {
+        NotificationCenter.default.post(name: Record.changed, object: self, userInfo: [Self.unsavedKey: unsaved])
+    }
+
+    /// `body` with `disk` held, and `disk` free again when it gives its value.
+    private func onDisk<T>(_ body: () -> T) -> T {
+        disk.lock(); defer { disk.unlock() }
+        return body()
+    }
+
+    /// `body` with `lock` held.
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        return body()
+    }
+
+    /// With `lock` held: the record leaves memory, its mark and its wait for the disk. Its files go after, under
+    /// `disk` (`removeFiles`).
+    private func forget(_ id: UUID, in all: inout [UUID: Record]) {
+        all[id] = nil
+        unsaved[id] = nil
+        marked.remove(id)
+    }
+
+    /// With `disk` held: every record that waits is written from memory as it is now. A record that reached the disk
+    /// stops waiting only when no newer change came while it was written. It gives how many still wait.
+    @discardableResult
+    private func saveWaiting() -> Int {
+        let waiting: [(id: UUID, record: Record?, stamp: Int)] = locked {
+            unsaved.map { (id: $0.key, record: records?[$0.key], stamp: $0.value) }
+        }
+        for item in waiting {
+            let reached = item.record.map { save($0) } ?? true
+            guard reached else { continue }
+            locked { if unsaved[item.id] == item.stamp { unsaved[item.id] = nil } }
+        }
+        return locked { unsaved.count }
     }
 
     private static func sorted(_ records: some Collection<Record>) -> [Record] {
@@ -164,10 +247,9 @@ public final class KeptRecords<Record: KeptRecord>: @unchecked Sendable {
     /// The mark beside a record (`sweep`).
     private func mark(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString.lowercased()).swept") }
 
-    /// With the lock held: the record's file goes, and its mark.
+    /// With `disk` held: the record's file goes, and its mark.
     private func removeFiles(_ id: UUID) {
         for place in [file(id), mark(id)] { try? FileManager.default.removeItem(at: place) }
-        marked.remove(id)
     }
 
     /// With the lock held: the records of the folder, read at the first call. A file that is no record of this
@@ -215,7 +297,7 @@ public final class KeptRecords<Record: KeptRecord>: @unchecked Sendable {
         KeptFile.bytes(of: file, atMost: largestFile, followsLinks: false)
     }
 
-    /// With the lock held: the record's file, whole, for its user only. False when it did not reach the disk.
+    /// With `disk` held: the record's file, whole, for its user only. False when it did not reach the disk.
     private func save(_ record: Record) -> Bool {
         guard let data = try? keptEncoder().encode(record) else { return false }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,

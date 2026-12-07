@@ -43,48 +43,112 @@ final class RestoreModel {
         case landed
     }
 
-    private(set) var phase: Phase = .idle
-    private(set) var copy: ChosenCopy?
-    private(set) var failure: String?
-    /// What the hub answered when it refused because it already holds work, in its own words.
-    private(set) var hubSaid: String?
-    private(set) var holds: FleetHolds?
-    private(set) var receipt: RestoreReceipt?
+    /// **A step of a restore with its copy, and what that step alone holds** (`flow`): the question of .holdsWork keeps
+    /// what the hub holds and its words, so that no other step shows them, and no step but .idle is without its copy.
+    enum Stage: Equatable {
+        case chosen
+        /// `holds`: what the hub holds, when it said; `said`: its own words of the refusal.
+        case holdsWork(holds: FleetHolds?, said: String?)
+        case sending
+        case restarting
+        case lost
+        case staged
+        case landed
+    }
 
-    /// The id of the send that is in flight. It stays the same across a retry, so a send that was lost in
-    /// transport is replayed by the hub and never restores twice. A send with another `replace` is a different
-    /// command to the hub — it compares the body it recorded — so changing that flag takes a new id.
-    private var sendID = UUID()
-    /// `replace=yes` goes only with the press that answered the question of .holdsWork, and with its Send it again:
-    /// each way back to a chosen copy turns it off with a new id (`newCommand`), because that copy can stand there for
-    /// days, over work that his answer did not cover (the validator's list on R12-2, 23 November 2026). Only a copy that
-    /// the hub has staged keeps both (`left`): the hub answers that command with its first answer and does nothing.
-    private var sendReplace = false
-    /// True from the wait of a send on (`waitForIt`) until it lands, he leaves it or Replace makes another command: its
-    /// copy may be on the hub, so the answer to a resend of it is read by the generation, never as "nothing written"
-    /// (the second reader's R5-1, 22 November 2026), and a generation that moved is its landing (`hubRead`).
-    private var outcomeUnknown = false
-    private var watch: RestoreWatch?
-    /// The hub of the last send (each `send` sets it): the watch and the conflict read only it, and a change of it
-    /// leaves that send (`hubMoved`; the validator's G3, the reader's R9-1, 22 November 2026). A server rebuilt at the
-    /// same address also moves the generation; the state has no fleet id to tell it apart, so that case reads as the
-    /// landing (a known limit).
-    private var sendHub: URL?
-    /// The generation that the last send named. The question of .holdsWork is about the fleet of that one (`hubRead`).
-    private var sendDatabase: String?
+    /// **Where the restore stands**: nothing chosen, or a copy and its step. `phase`, `copy`, `holds` and `hubSaid` are
+    /// read from it, and it changes only through `move(to:)`, `read` and `forget`.
+    enum Flow: Equatable {
+        case idle
+        case copy(ChosenCopy, Stage)
+    }
+
+    /// The command of a send to the hub: its id, and whether it says `replace=yes`.
+    struct Command: Equatable {
+        /// It stays the same across a retry, so a send that was lost in transport is replayed by the hub and never
+        /// restores twice. A send with another `replace` is a different command to the hub — it compares the body it
+        /// recorded — so changing that flag takes a new id.
+        var id = UUID()
+        var replace = false
+    }
+
+    /// What this screen knows of the last send's outcome.
+    enum Outcome: Equatable {
+        /// Nothing of it can be on the hub, or it landed and the screen read that.
+        case known
+        /// From the wait of a send on (`waitForIt`) until it lands, he leaves it or Replace makes another command: its
+        /// copy may be on the hub, so the answer to a resend of it is read by the generation, never as "nothing
+        /// written" (the second reader's R5-1, 22 November 2026), and a generation other than the watch's `before` is
+        /// its landing (`hubRead`). The watch is this outcome's own: no other outcome has one.
+        case unknown(RestoreWatch)
+    }
+
+    /// **The last send, as the hub may know it**: one value, so that its command, its outcome, its hub and the
+    /// generation that it named are left together (`dropSend`), and a chosen copy says by it alone whether its next
+    /// press is a first send, the resend of a send that may have landed, or the same command of a copy that the hub
+    /// staged.
+    struct LastSend: Equatable {
+        /// `replace=yes` goes only with the press that answered the question of .holdsWork, and with its Send it again:
+        /// each way back to a chosen copy turns it off with a new id (`newCommand`), because that copy can stand there
+        /// for days, over work that his answer did not cover (the validator's list on R12-2, 23 November 2026). Only a
+        /// copy that the hub has staged keeps both (`left`): the hub answers that command with its first answer and does
+        /// nothing.
+        var command = Command()
+        var outcome = Outcome.known
+        /// The hub of the last send (each `send` sets it): the watch and the conflict read only it, and a change of it
+        /// leaves that send (`hubMoved`; the validator's G3, the reader's R9-1, 22 November 2026). A server rebuilt at
+        /// the same address also moves the generation; the state has no fleet id to tell it apart, so that case reads as
+        /// the landing (a known limit).
+        var hub: URL?
+        /// The generation that the last send named. The question of .holdsWork is about the fleet of that one
+        /// (`hubRead`).
+        var database: String?
+    }
+
+    private(set) var flow = Flow.idle
+    private(set) var failure: String?
+    private(set) var receipt: RestoreReceipt?
+    private var last = LastSend()
+
+    var phase: Phase {
+        switch flow {
+        case .idle: .idle
+        case .copy(_, let stage):
+            switch stage {
+            case .chosen: .chosen
+            case .holdsWork: .holdsWork
+            case .sending: .sending
+            case .restarting: .restarting
+            case .lost: .lost
+            case .staged: .staged
+            case .landed: .landed
+            }
+        }
+    }
+    var copy: ChosenCopy? { if case .copy(let copy, _) = flow { copy } else { nil } }
+    /// What the hub answered when it refused because it already holds work, in its own words.
+    var hubSaid: String? { if case .copy(_, .holdsWork(_, let said)) = flow { said } else { nil } }
+    var holds: FleetHolds? { if case .copy(_, .holdsWork(let holds, _)) = flow { holds } else { nil } }
+
+    private var outcomeUnknown: Bool { if case .unknown = last.outcome { true } else { false } }
+
     /// The attempt that this screen follows. A change of hub, a new copy, Cancel and a landing that the store read make
     /// a new one, and a send or a watch of an older one writes nothing more after its next wait (the reader's R9-2, 22
     /// November 2026).
     private var attempt = UUID()
+    /// The watch that looks now (`keepWatching`): a second one, Check again's or a send's, ends the first at its next
+    /// look, so that two never write the phase in turn.
+    private var watching: UUID?
     /// The upload of the send that runs now. A change of hub cancels it (`hubMoved`, which the store calls at each of
     /// its changes of hub, and this model lives in the store, so a change of tab or page ends nothing; the validator's
     /// N6 and P1, 22 November 2026): a copy whose body is cut never lands, because the hub drops a body that does not
     /// come whole and removes its folder. A known limit: once the whole body is on the first hub, which unpacks and
     /// stages it before it answers, a cancel ends only this app's wait, so the copy can still land there with nothing
-    /// on this screen.
+    /// on this screen. It is let go when it ends, however it ends.
     private var upload: Task<RestoreReceipt, Error>?
     /// How long a restart may take before the wait gives up (`RestoreWatch.patience`); a test's own is short.
     var patience = RestoreWatch.patience
+    /// When the watch that looks now began: each watch, Check again's too, has its own patience.
     private var began = Date()
 
     /// What this fleet must reconnect once the copy is in place.
@@ -101,6 +165,12 @@ final class RestoreModel {
     /// Whether a restore is under way at all, from the copy being chosen to the fleet being back. A screen that
     /// can fold its own section away must not fold this one, because what is in it is the restore.
     var inFlow: Bool { phase != .idle }
+
+    /// The one change of step of a chosen copy. With no copy there is no step, so nothing changes.
+    private func move(to stage: Stage) {
+        guard case .copy(let copy, _) = flow else { return }
+        flow = .copy(copy, stage)
+    }
 
     // ---------------------------------------------------------------- choosing the copy
 
@@ -121,11 +191,9 @@ final class RestoreModel {
     func read(_ file: URL) {
         dropSend()
         do {
-            copy = try ChosenCopy.read(file)
-            phase = .chosen
+            flow = .copy(try ChosenCopy.read(file), .chosen)
         } catch {
-            copy = nil
-            phase = .idle
+            flow = .idle
             failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
@@ -136,15 +204,14 @@ final class RestoreModel {
     func forget() {
         guard !running else { return }
         dropSend()
-        copy = nil
-        phase = .idle
+        flow = .idle
     }
 
     /// **He left the page** (`BackupSettings`) while a wait stood that has no Cancel (the app reader's R12-2, 23
     /// November 2026): the store keeps this model, so only this gives him the way out that the end of the page gave.
-    /// .staged and .lost become a chosen copy, which has Cancel and Choose another. The watch, the hub and
-    /// `outcomeUnknown` stay, so its Restore this copy looks first and names the first send's generation, and a landing
-    /// shows by itself (`hubRead`). A send or a watch that runs goes on.
+    /// .staged and .lost become a chosen copy, which has Cancel and Choose another. The last send's outcome and hub stay,
+    /// so its Restore this copy looks first and names the first send's generation, and a landing shows by itself
+    /// (`hubRead`). A send or a watch that runs goes on.
     ///
     /// After .lost, whose send may never have arrived, `replace` goes off with a new id, so that press asks again before
     /// it replaces anything (the validator's list); the words of .lost promise the first answer to a second send, which
@@ -152,10 +219,11 @@ final class RestoreModel {
     /// and the command stays as it is: the hub has the copy and answers the same id with its first answer. A new one
     /// could end in the question of .holdsWork, whose Keep this fleet keeps nothing (the validator's N12).
     func left() {
+        let phase = phase
         guard phase == .staged || phase == .lost else { return }
         failure = phase == .staged ? Self.stagedWords : nil
         if phase == .lost { newCommand() }
-        phase = .chosen
+        move(to: .chosen)
     }
 
     /// What .staged says.
@@ -164,15 +232,14 @@ final class RestoreModel {
     }
 
     /// The next press is a command of its own, with `replace` off.
-    private func newCommand() { sendID = UUID(); sendReplace = false }
+    private func newCommand() { last.command = Command() }
 
     /// The last send is no longer this screen's: nothing of it stays, and no send or watch of it writes here again.
     private func dropSend() {
-        newCommand()
-        outcomeUnknown = false
-        sendHub = nil; sendDatabase = nil; watch = nil; attempt = UUID()
+        last = LastSend()
+        attempt = UUID(); watching = nil
         upload?.cancel(); upload = nil
-        failure = nil; hubSaid = nil; holds = nil; receipt = nil
+        failure = nil; receipt = nil
     }
 
     // ---------------------------------------------------------------- sending it
@@ -181,20 +248,20 @@ final class RestoreModel {
     /// hub replays its first answer instead of restoring twice.
     func send(store: FleetStore, replace: Bool? = nil) async {
         guard let copy, var database = store.state?.db, !busy else { return }
-        let asked = replace ?? sendReplace
+        let asked = replace ?? last.command.replace
         // Replace it with the copy is a new command each time: from .holdsWork, also when `replace` was on already
         // (a resend with replace that got command_reused), or the same 409 would come back (the reader's round 7).
-        if asked != sendReplace || (replace == true && phase == .holdsWork) {
-            sendID = UUID(); sendReplace = asked; outcomeUnknown = false
+        if asked != last.command.replace || (replace == true && phase == .holdsWork) {
+            last.command = Command(replace: asked); last.outcome = .known
         }
         let hub = store.hub
         if hubMoved(store: store) {
             return      // the app reads another hub now: this press sends nothing, and he chooses again there (R8-1)
         }
-        sendHub = hub
+        last.hub = hub
         let mine = attempt          // after each wait below: a change of hub meanwhile ends this send (R9-2)
-        phase = .sending            // busy from here: a second press while the look below waits sends nothing
-        if outcomeUnknown, let watch {
+        move(to: .sending)          // busy from here: a second press while the look below waits sends nothing
+        if case .unknown(let watch) = last.outcome {
             // Send it again, of a send that may have landed (the second reader's R6-1, 22 November 2026). A hub that
             // came back after the wait gave up holds the restored fleet, whose records hold no record of this id: a
             // second send would be a new command, and with `replace` a second restore, which loses the records that
@@ -209,14 +276,14 @@ final class RestoreModel {
                 return
             }
         }
-        phase = .sending; failure = nil; hubSaid = nil
-        sendDatabase = database
+        move(to: .sending); failure = nil
+        last.database = database
         do {
             // A hub that is busy writes nothing and says when to come back (`RestoreBusy`): the same send goes again
             // then, by itself, a few times, while this stays .sending; a change of hub cancels that wait as the upload.
             // Before each send again, one read of the hub: a generation that moved meanwhile ends it (`Moved`), as the
             // look of Send it again above does, and no copy goes up for the hub's 409.
-            let id = sendID, client = store.installation, file = copy.file, named = database
+            let id = last.command.id, client = store.installation, file = copy.file, named = database
             let sending = Task {
                 try await RestoreBusy.again(before: {
                     if let now = try? await HubClient().state(at: hub), !now.db.isEmpty, now.db != named {
@@ -228,9 +295,11 @@ final class RestoreModel {
                 }
             }
             upload = sending
-            let answer = try await sending.value
+            let result = await sending.result
+            // Let go of the upload however it ended: a refusal or a lost answer left a finished task here before.
+            if upload == sending { upload = nil }
+            let answer = try result.get()
             guard attempt == mine else { return }
-            upload = nil
             receipt = answer
             await waitForIt(store: store, hub: hub, before: database, restarts: answer.restarting)
         } catch where attempt != mine {
@@ -251,7 +320,7 @@ final class RestoreModel {
             // was written" or in Replace over a restore that landed (the validator's G1, 22 November 2026).
             let now = try? await HubClient().state(at: hub)
             guard attempt == mine else { return }
-            if let watch, let now, !now.db.isEmpty, now.db == watch.before {
+            if case .unknown(let watch) = last.outcome, let now, !now.db.isEmpty, now.db == watch.before {
                 await readTheConflict(store: store, hub: hub, database: database, said: HubError.said(error), now: now)
             } else {
                 failure = HubError.said(error) ?? error.errorDescription
@@ -269,7 +338,7 @@ final class RestoreModel {
             // at once, and the copy stays chosen (`RestoreRefusal`), as a new command: a Replace that was refused asks
             // again (the validator's list on R12-2). So too a hub that stayed busy through each send again.
             newCommand()
-            phase = .chosen
+            move(to: .chosen)
             failure = RestoreRefusal.wroteNothing(error)
         } catch {
             // The hub restarts about two seconds after it answers, so a send can fail in transport with the
@@ -296,17 +365,13 @@ final class RestoreModel {
             // the generation that moved holds work, and never sends this send's `replace=yes` with another
             // generation (the reader's round 10, 22 November 2026).
             newCommand()
-            phase = .chosen
+            move(to: .chosen)
             failure = String(l10n: "Your hub moved on while that was being sent. Nothing was written. Press Restore this copy again.")
             await store.refresh()
         case .holdsWork(let found):
-            holds = found
-            hubSaid = said
-            phase = .holdsWork
+            move(to: .holdsWork(holds: found, said: said))
         case .unknown:
-            holds = nil
-            hubSaid = said
-            phase = .holdsWork
+            move(to: .holdsWork(holds: nil, said: said))
         }
     }
 
@@ -322,12 +387,12 @@ final class RestoreModel {
     /// store calls it at each of its changes of hub, and the rows when they appear; `send` and the watch call it too.
     @discardableResult
     func hubMoved(store: FleetStore) -> Bool {
-        guard phase != .idle, let sendHub, store.hub != sendHub, copy != nil else { return false }
+        guard phase != .idle, let sendHub = last.hub, store.hub != sendHub, copy != nil else { return false }
         if phase == .landed {
             forget()
         } else {
             dropSend()
-            phase = .chosen
+            move(to: .chosen)
         }
         return true
     }
@@ -341,44 +406,47 @@ final class RestoreModel {
     /// ends for a chosen copy, as `.staleGeneration`, because Replace names the generation that the store reads now
     /// and so would replace a fleet that the question did not show (the validator's list on R12-2).
     func hubRead(_ database: String, at hub: URL) {
-        guard hub == sendHub, !database.isEmpty else { return }
-        if outcomeUnknown, let watch {
+        guard hub == last.hub, !database.isEmpty else { return }
+        if case .unknown(let watch) = last.outcome {
             guard database != watch.before else { return }
-            attempt = UUID()
+            attempt = UUID(); watching = nil
             upload?.cancel(); upload = nil
             land()
-        } else if phase == .holdsWork, database != sendDatabase {
+        } else if phase == .holdsWork, database != last.database {
             newCommand()
-            holds = nil; hubSaid = nil
-            phase = .chosen
+            move(to: .chosen)
         }
     }
 
     /// The generation moved: his fleet is back.
     private func land() {
-        phase = .landed
-        failure = nil; hubSaid = nil; holds = nil
-        outcomeUnknown = false
+        move(to: .landed)
+        failure = nil
+        last.outcome = .known
     }
 
     /// The hub goes away and comes back with a new `db`, and that is the only thing that says the restore landed.
     private func waitForIt(store: FleetStore, hub: URL, before: String, restarts: Bool) async {
-        let watch = RestoreWatch(before: before, restarts: restarts, waitsAtMost: patience)
-        self.watch = watch
-        sendHub = hub
-        outcomeUnknown = true
-        began = Date()
-        phase = restarts ? .restarting : .staged
+        last.outcome = .unknown(RestoreWatch(before: before, restarts: restarts, waitsAtMost: patience))
+        last.hub = hub
+        move(to: restarts ? .restarting : .staged)
         guard restarts else { return }
         await keepWatching(store: store)
     }
 
-    /// Looks again. It is also the Check again button of a wait that gave up: nothing is sent, the hub is asked.
+    /// Looks again. It is also the Check again button of a wait that gave up: nothing is sent, the hub is asked, and
+    /// **the wait has its own patience again** (it gave up again at its first look that found the hub away, because its
+    /// clock was the first wait's). One watch at a time: a second one ends the first at its next look.
     func keepWatching(store: FleetStore) async {
-        guard let watch else { return }
+        guard case .unknown(let watch) = last.outcome else { return }
         if hubMoved(store: store) { return }      // the app reads another hub now (G3)
-        let hub = sendHub ?? store.hub, mine = attempt
-        phase = .restarting
+        let hub = last.hub ?? store.hub, mine = attempt, run = UUID()
+        watching = run
+        defer { if watching == run { watching = nil } }
+        began = Date()
+        move(to: .restarting)
+        // A change of hub, a landing or a newer watch ended this one: it writes no more (R9-2).
+        func ours() -> Bool { attempt == mine && watching == run }
         while !Task.isCancelled {
             let look: RestoreWatch.Look
             if let answer = try? await HubClient().state(at: hub) {
@@ -386,7 +454,7 @@ final class RestoreModel {
             } else {
                 look = .unreachable
             }
-            guard attempt == mine else { return }   // a change of hub or a landing ended this watch: it writes no more (R9-2)
+            guard ours() else { return }
             if hubMoved(store: store) { return }      // the hub changed during the watch: never "restarting" for ever
             switch watch.read(look, waited: Date().timeIntervalSince(began)) {
             case .landed:
@@ -397,14 +465,14 @@ final class RestoreModel {
                 await store.refresh()
                 return
             case .lost:
-                phase = .lost
+                move(to: .lost)
                 return
             case .staged:
-                phase = .staged
+                move(to: .staged)
                 return
             case .restarting:
-                try? await Task.sleep(for: .seconds(2))
-                guard attempt == mine else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard ours() else { return }
             }
         }
     }

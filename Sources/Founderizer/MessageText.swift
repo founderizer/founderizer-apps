@@ -68,7 +68,7 @@ struct MessageText: View, Equatable {
     /// Without a selection, every block keeps its fields, and the file paid it once.
     private static let keepsFields = 2_000
     /// Code in a line of a step's words: a little under the words' 15 points, as the chat's code is under its 14.
-    private static let stepCode = Font.system(size: 13.5, design: .monospaced)
+    nonisolated private static let stepCode = Font.system(size: 13.5, design: .monospaced)
 
     /// One block as the text draws it (not private: its test reads the blocks).
     struct Block {
@@ -84,37 +84,145 @@ struct MessageText: View, Equatable {
         var links = false
     }
 
-    private final class Parsed: NSObject {
+    /// A text's blocks in the cache. Its blocks never change, so a read ahead hands it to the main thread (`Prewarmed`).
+    fileprivate final class Parsed: NSObject, @unchecked Sendable {
         let blocks: [Block]
         init(_ blocks: [Block]) { self.blocks = blocks }
     }
-    private static let cache: NSCache<NSString, Parsed> = {
-        let cache = NSCache<NSString, Parsed>()
-        cache.countLimit = 256
-        cache.totalCostLimit = 2 * 1024 * 1024
-        return cache
-    }()
+    /// Room for the texts of several long chats and their cards: a chat that he opens again, and the rows that a
+    /// scroll brings back, read their blocks from here and not from their Markdown again. NSCache takes reads from any
+    /// thread: a read ahead looks in it away from the main thread (`prewarm`), and only the main thread writes in it
+    /// and empties it (`blocks`, `install`, `clearCache`).
+    private final class Kept: @unchecked Sendable {
+        let cache: NSCache<NSString, Parsed> = {
+            let cache = NSCache<NSString, Parsed>()
+            cache.countLimit = 1024
+            cache.totalCostLimit = 16 * 1024 * 1024
+            return cache
+        }()
+        private let lock = NSLock()
+        /// One more at each `clear`: a read of a text that began before it keeps nothing after it (`blocks`).
+        private var generation: UInt64 = 0
+        /// The words of a test's own texts, and how many of those were read from their Markdown (`readsWatched`).
+        private var watched: (words: String, reads: Int)?
+
+        var now: UInt64 { lock.withLock { generation } }
+        /// Empties the cache, unless `since` is a generation that another clear came after: a caller that saw an older
+        /// generation never empties the blocks of a newer one.
+        func clear(since: UInt64?) {
+            lock.withLock {
+                guard since == nil || since == generation else { return }
+                generation &+= 1
+                cache.removeAllObjects()
+            }
+        }
+        /// Keeps `parsed` under `key`; with `since`, only while no clear came after that generation.
+        func keep(_ parsed: Parsed, key: NSString, cost: Int, since: UInt64?) {
+            guard let since else { return cache.setObject(parsed, forKey: key, cost: cost) }
+            lock.withLock { if since == generation { cache.setObject(parsed, forKey: key, cost: cost) } }
+        }
+        func read(_ text: String) {
+            lock.withLock { if let words = watched?.words, text.contains(words) { watched?.reads += 1 } }
+        }
+        func watch(_ words: String?) -> Int {
+            lock.withLock {
+                defer { watched = words.map { (words: $0, reads: 0) } }
+                return watched?.reads ?? 0
+            }
+        }
+    }
+    nonisolated private static let kept = Kept()
+    /// **For a test: how many texts that hold the words it watched were read from their Markdown**, since it began to
+    /// watch them; `words` begins the count again for those words, and nil ends it. Its own words only: another test's
+    /// texts, which the main run loop can draw meanwhile, never count. Nothing watches in the app.
+    nonisolated static func readsWatched(_ words: String?) -> Int { kept.watch(words) }
+    /// **The blocks of every text leave memory** (the reviews of 6 December 2026), on the main thread: at a snapshot of
+    /// other logins, which masks words that stood in them, and when the store leaves a fleet or its database
+    /// (`FleetStore.settleWords`, `state`, `hub`). A draw that began before this keeps nothing after it (`blocks`).
+    /// `since`: the generation that the caller saw (`cacheGeneration`); with another clear after it, this one empties
+    /// nothing, so a caller that came late never empties the blocks of a newer generation.
+    static func clearCache(since expected: UInt64? = nil) { kept.clear(since: expected) }
+    /// One more at each `clearCache` that emptied the cache.
+    static var cacheGeneration: UInt64 { kept.now }
     /// The text's blocks, read once for each form of it: the cache keys his own words apart (`asWritten`), so that
     /// his bubble and an agent's reply with the same words never share a reading.
     var blocks: [Block] {
-        // his tags, only where the chat draws badges: the text with a mark for each (`AgentTags.marked`); a list,
-        // also an empty one, says that only its entries are tags (`AgentTags.Given`)
-        let given = chatNames != nil && mentions != nil
+        // his tags, only where the chat draws badges; a list, also an empty one, says that only its entries are tags
+        // (`AgentTags.Given`)
+        Self.blocks(of: text, step: step, chat: chat, given: chatNames != nil && mentions != nil, mentions: mentions,
+                    asWritten: asWritten)
+    }
+    /// The blocks of `text` in one form, from the cache or read now and kept.
+    nonisolated private static func blocks(of text: String, step: Bool, chat: Bool, given: Bool,
+                                           mentions: [AgentTags.Mention]?, asWritten: Bool) -> [Block] {
+        let form = Self.form(of: text, step: step, chat: chat, given: given, mentions: mentions, asWritten: asWritten)
+        if let cached = kept.cache.object(forKey: form.key) { return cached.blocks }
+        // the generation before the read: a clear that comes meanwhile keeps the blocks of the words before it out
+        let since = kept.now
+        let parsed = form.read()
+        kept.keep(Parsed(parsed), key: form.key, cost: text.utf8.count * 4, since: since)
+        return parsed
+    }
+    /// **One form of a text as the cache keys it, and its read from its Markdown**: the one place that makes the cache's
+    /// key, for a draw (`blocks`) and for a read ahead (`prewarm`) alike, so that a text read ahead is the entry that its
+    /// draw asks for.
+    nonisolated private static func form(of text: String, step: Bool, chat: Bool, given: Bool,
+                                         mentions: [AgentTags.Mention]?, asWritten: Bool) -> (key: NSString, read: () -> [Block]) {
+        // his tags: the text with a mark for each (`AgentTags.marked`)
         let marked = given ? mentions.flatMap { AgentTags.marked(text, mentions: $0) } : nil
         // The inline code of the chat is larger, so the two forms of one text have their own entries.
         let key = ((step ? "step\u{0}" : chat ? "chat\u{0}" : "form\u{0}") + (given ? "given\u{0}" : "")
                    + (asWritten ? "written\u{0}" : "") + (marked?.key ?? text)) as NSString
-        if let cached = Self.cache.object(forKey: key) { return cached.blocks }
-        let parsed = Self.parse(text, code: step ? Self.stepCode : chat ? ChatStyle.code : FormMetrics.code, marked: marked,
-                                given: given, asWritten: asWritten)
-        Self.cache.setObject(Parsed(parsed), forKey: key, cost: text.utf8.count * 4)
-        return parsed
+        return (key, {
+            Self.kept.read(text)
+            return Self.parse(text, code: step ? Self.stepCode : chat ? ChatStyle.code : FormMetrics.code, marked: marked,
+                              given: given, asWritten: asWritten)
+        })
     }
+
+    /// **The blocks of a chat's newest entries, read ahead away from the main thread** (`ReadingPrep.chats`), in the
+    /// forms that the chat draws them: his bubble with the chat's book, his tags where the hub gave a list of them and
+    /// his words as written (`SentMessageView`, `OwnerBubble`), and an agent's reply with the chat's book (`AgentReply`).
+    /// A chat that he opens then finds them read, and reads no Markdown on the main thread for its first rows. A text
+    /// that the cache holds already is taken from it, with no read of its Markdown; one longer than `aheadMost` bytes is
+    /// read at its draw, as before. **It writes nothing in the cache** (the reviews of 6 December 2026): the store puts
+    /// the batch in, on the main thread, once the reading whose words they are stands and the words of other logins
+    /// left (`install`, `FleetStore.settleWords`), so a read that a mask or another fleet overtook leaves none of its
+    /// words in memory, and a clear never comes after the blocks of the reading that it makes way for.
+    nonisolated static func prewarm(_ entries: [ChatEntry]) -> Prewarmed {
+        var items: [(key: String, parsed: Parsed, cost: Int)] = []
+        for entry in entries {
+            let text = switch entry { case .message(let message): message.text; case .report(let report): report.text }
+            guard !text.isEmpty, text.utf8.count <= aheadMost else { continue }
+            let form = switch entry {
+            case .message(let message):
+                Self.form(of: text, step: false, chat: true, given: message.mentions != nil, mentions: message.mentions?.tags,
+                          asWritten: true)
+            case .report: Self.form(of: text, step: false, chat: true, given: false, mentions: nil, asWritten: false)
+            }
+            items.append((form.key as String, kept.cache.object(forKey: form.key) ?? Parsed(form.read()), text.utf8.count * 4))
+        }
+        return Prewarmed(items: items)
+    }
+    /// **The blocks that a read made ahead** (`prewarm`): each text's key, its blocks and its cost in the cache. Only
+    /// `install` puts them there.
+    struct Prewarmed: Sendable {
+        fileprivate let items: [(key: String, parsed: Parsed, cost: Int)]
+    }
+    /// **Puts the blocks that a read made ahead in the cache**, on the main thread, after the reading and its timeline
+    /// stand and after the clear that they make (`FleetStore.settleWords`): no draw comes between, so none can find the
+    /// words before, and no clear comes after them.
+    static func install(_ batch: Prewarmed) {
+        for item in batch.items { kept.keep(item.parsed, key: item.key as NSString, cost: item.cost, since: nil) }
+    }
+    /// The longest text that `prewarm` reads, in bytes (UTF-8): a longer one is rare, and its blocks would take a large
+    /// share of the cache's room for a chat that he may never open.
+    nonisolated static let aheadMost = 64 * 1024
     /// The blocks of a text by the rules both apps share (`MessageBlock`, FleetCore), with their inline marks drawn in
     /// this app's fonts. `marked`: the text with the marks of its tags, which each block's words give back as "@" and
     /// as the tag's words (`AgentTags.unmarked`).
-    private static func parse(_ text: String, code: Font, marked: AgentTags.Marked? = nil, given: Bool = false,
-                              asWritten: Bool = false) -> [Block] {
+    nonisolated private static func parse(_ text: String, code: Font, marked: AgentTags.Marked? = nil, given: Bool = false,
+                                          asWritten: Bool = false) -> [Block] {
         MessageBlock.parse(marked?.text ?? text).map { block in
             let words = marked.map { AgentTags.unmarked(block.text, by: $0) } ?? block.text
             var drawn = Block(kind: block.kind, text: words, marker: block.marker, level: block.level)
@@ -140,8 +248,12 @@ struct MessageText: View, Equatable {
         }
     }
 
-    private static func inline(_ value: String, code: Font) -> AttributedString {
-        var result = MessageBlock.inline(value)
+    /// A block's words with their inline marks. A link that the app does not open (`CardNames.linksThatOpen`, the Door
+    /// area's finding of 1 December 2026) is cut here, where the words are read, so that their links, their values and
+    /// what VoiceOver reads all come from the same words; the cuts where they are drawn (`CardBadgeText.text`,
+    /// `ChatBadgeText.drawn`) stay as a second guard.
+    nonisolated private static func inline(_ value: String, code: Font) -> AttributedString {
+        var result = CardNames.linksThatOpen(MessageBlock.inline(value))
         for run in result.runs {
             if run.inlinePresentationIntent?.contains(.code) == true {
                 result[run.range].font = code
@@ -520,6 +632,13 @@ extension View {
     /// goes on. A code block of a message and the first run's prompt block (a 960-point window cut both at their edge
     /// with no sign that they scroll). Put it on the scroll view itself, before its background.
     func sidewaysFade() -> some View { modifier(SidewaysFade()) }
+
+    /// **Words folded at rest fade out in their last line** (`OwnerBubble`, `TaskResult`), by a mask only while they are
+    /// folded: words that are not folded, nearly every message, draw with no mask, which drew each of them into a
+    /// picture of its own at each frame of a chat's scroll. `bleed`: how far past the words the mask reaches.
+    func foldFade(_ folded: Bool, bleed: EdgeInsets = EdgeInsets()) -> some View {
+        modifier(FoldFade(folded: folded, bleed: bleed))
+    }
 }
 
 private struct SidewaysFade: ViewModifier {
@@ -536,7 +655,20 @@ private struct SidewaysFade: ViewModifier {
             } action: { _, edges in
                 hidden = edges
             }
-            .mask {
+            .modifier(SidewaysMask(hidden: hidden))
+    }
+}
+
+/// The mask of `SidewaysFade`, only while an edge has words past it: a block whose words all show, as most do, draws
+/// with no mask, which drew it into a picture of its own at each frame of a chat's scroll.
+private struct SidewaysMask: ViewModifier {
+    let hidden: Edge.Set
+
+    func body(content: Content) -> some View {
+        if hidden.isEmpty {
+            content
+        } else {
+            content.mask {
                 HStack(spacing: 0) {
                     LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
                         .frame(width: hidden.contains(.leading) ? 16 : 0)
@@ -545,6 +677,27 @@ private struct SidewaysFade: ViewModifier {
                         .frame(width: hidden.contains(.trailing) ? 16 : 0)
                 }
             }
+        }
+    }
+}
+
+/// The mask of folded words (`foldFade`): whole, and its last line from whole to clear.
+private struct FoldFade: ViewModifier {
+    let folded: Bool
+    let bleed: EdgeInsets
+
+    func body(content: Content) -> some View {
+        if folded {
+            content.mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: ChatStyle.line)
+                }
+                .padding(bleed)
+            }
+        } else {
+            content
+        }
     }
 }
 
@@ -577,7 +730,9 @@ struct OwnerBubble: View {
     /// His @ tags in these words, each its agent's badge (`MessageText.mentions`).
     var mentions: [AgentTags.Mention]? = nil
     @State private var expanded = false
-    private var canCollapse: Bool { text.count > 420 || text.filter { $0 == "\n" }.count > 5 }
+    private var canCollapse: Bool { Self.folds(text) }
+    /// Words of more than 420 characters or six lines stand folded at rest, at their first six lines and Show more.
+    static func folds(_ text: String) -> Bool { text.count > 420 || text.filter { $0 == "\n" }.count > 5 }
     /// A long message at rest: the height of its first six lines, the last of them fading into the bubble.
     private static let foldedHeight = ChatStyle.line * 6 + ChatStyle.lineSpacing * 5
     /// The widest that the gifts' badges stand on the line of his words.
@@ -611,19 +766,10 @@ struct OwnerBubble: View {
                             inBubble: true, fold: folded ? Self.foldedHeight : nil, lead: room ?? 0)
                     .equatable()
                     .frame(maxHeight: folded ? Self.foldedHeight : nil, alignment: .top)
-                    .mask {
-                        VStack(spacing: 0) {
-                            Color.black
-                            if folded {
-                                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: ChatStyle.line)
-                            }
-                        }
-                        // A badge's edge reaches over the first line and under the last (`CardBadge.bleed`): the mask cut
-                        // it. Not under a fold, which still ends where it fades.
-                        .padding(names == nil ? EdgeInsets()
-                                 : EdgeInsets(top: -CardBadge.bleed, leading: -CardBadge.bleed,
-                                              bottom: folded ? 0 : -CardBadge.bleed, trailing: -CardBadge.bleed))
-                    }
+                    // A badge's edge reaches over the first line (`CardBadge.bleed`): the fold's mask would cut it. Not
+                    // under the fold, which still ends where it fades.
+                    .foldFade(folded, bleed: names == nil ? EdgeInsets()
+                              : EdgeInsets(top: -CardBadge.bleed, leading: -CardBadge.bleed, bottom: 0, trailing: -CardBadge.bleed))
                     // the gifts' badges in the room before his words, their middle on the middle of the first line
                     .overlay(alignment: .topLeading) {
                         if room != nil {

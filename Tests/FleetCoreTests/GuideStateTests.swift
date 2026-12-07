@@ -74,6 +74,9 @@ struct GuideStateTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.places.root.path).sorted() == ["state.json", "work"])
         store.end()
         #expect(!FileManager.default.fileExists(atPath: scratch.places.root.path))
+        // No change comes after the end: none writes into the folder that went.
+        #expect(throws: GuideStore.Ended()) { try store.change { $0.guide(says: "After the end.") } }
+        #expect(!FileManager.default.fileExists(atPath: scratch.places.root.path))
     }
 
     @Test func aChangeThatTheFileCannotTakeIsNotMade() throws {
@@ -161,22 +164,25 @@ struct GuideStateTests {
         _ = state.press(first)
         let second = state.show(team: Self.team)
         // Until the owner presses the revised card, the pressed one is the card that the app carries out.
-        #expect(state.card(first)?.state == .pressed && state.pressed(.team)?.id == first)
-        #expect(state.press(second) == .team(card: second))
-        #expect(state.card(first)?.state == .replaced && state.pressed(.team)?.id == second)
-        #expect(state.begin(step: "add_agent:iris", of: first) == nil)
+        #expect(state.card(first)?.stage == .pressed(carriedOut: false) && state.pressed(.team)?.id == first)
+        let pressedSecond = state.press(second)
+        #expect(pressedSecond == .team(card: second))
+        #expect(state.card(first)?.stage == .replaced && state.pressed(.team)?.id == second)
+        let blocked = state.begin(step: "add_agent:iris", of: first)
+        #expect(blocked == nil)
         #expect(GuideAppEvent.resumed(from: state).pressed == [GuideAppEvent.CardNote(card: second, kind: .team)])
         let made = state.show(servers: [.init(name: "build-1", role: .hub)])
         _ = state.press(made)
         state.carriedOut(made)
-        _ = state.press(state.show(servers: [.init(name: "build-1", role: .agents)]))
-        #expect(state.card(made)?.state == .pressed && state.card(made)?.carriedOut == true)
+        let later = state.show(servers: [.init(name: "build-1", role: .agents)])
+        _ = state.press(later)
+        #expect(state.card(made)?.stage == .pressed(carriedOut: true) && state.card(made)?.carriedOut == true)
+        #expect(state.cards.filter { $0.stage == .pressed(carriedOut: false) }.map(\.id) == [second, later])
         let one = state.show(repair: "build-1")
         _ = state.press(one)
         _ = state.press(state.show(repair: "build-2"))
-        #expect(state.card(one)?.state == .pressed)
+        #expect(state.card(one)?.stage == .pressed(carriedOut: false))
     }
-
     @Test func aRepairsCardIsPressedOrLeftOut() {
         var state = Self.newState()
         state.note(.installStopped(server: "build-3", kind: .heldLock))

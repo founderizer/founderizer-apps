@@ -20,7 +20,8 @@ own code; each is optional, and a file name has one maker.
 
 Each vector is made with the code that checks it on the hub's side: the canonical text with `vault.canonical`, the
 owner's signature with the P-256 arithmetic and the strict DER reading of `vault.py` (`owner_signed`), the release
-manifests with the Ed25519 of `releases.py` and the line formats of `releases.signed_text` and `autopublish.app_text`,
+manifests with the Ed25519 of `releases.py` and the line formats of `releases.signed_text`, `autopublish.app_text` and
+`autopublish.windows_text`,
 the device binding with the shape check of `hub.device_signing`, and the refusal codes with the table of
 `refusal_words.py` (`refusal-codes.json`: each code of a refusal with the hub's English, which an app holds to the case
 of its own table). Each vector is checked with that code before it is written, so a file here is never something that
@@ -30,8 +31,9 @@ Nothing is random: every key comes from a fixed label, and the P-256 signature t
 writes the same bytes each time, and `--check` proves that the committed files are what the hub's code makes now.
 
 The keys here are test keys of this file and sign nothing else. The values are examples (example.com, `app-1`).
-This script needs the hub's checkout (`hub.py`, `vault.py`, `releases.py`, `autopublish.py` two folders up), so it runs
-in the private repository and not in the public copy of the apps, which carries only the files that it wrote.
+This script needs the hub's checkout (`hub/` or an older `hub.py`, `vault.py`, `releases.py`, `autopublish.py` two
+folders up), so it runs in the private repository and not in the public copy of the apps, which carries only the files
+that it wrote.
 """
 
 import argparse
@@ -54,9 +56,11 @@ MAKERS = os.path.join(HERE, "makers")
 
 def hub_code():
     """The hub's modules, from the checkout two folders up."""
-    if not all(os.path.isfile(os.path.join(ROOT, name)) for name in ("hub.py", "vault.py", "releases.py",
-                                                                      "autopublish.py")):
-        sys.exit(f"{MADE_BY} makes the vectors with the hub's own code, and {ROOT} has no hub.py, vault.py, "
+    # the hub: its package hub/ (R16), or the one hub.py of a checkout from before it
+    hub_there = any(os.path.isfile(os.path.join(ROOT, name)) for name in ("hub/__init__.py", "hub.py"))
+    if not hub_there or not all(os.path.isfile(os.path.join(ROOT, name)) for name in ("vault.py", "releases.py",
+                                                                                      "autopublish.py")):
+        sys.exit(f"{MADE_BY} makes the vectors with the hub's own code, and {ROOT} has no hub/, vault.py, "
                  "releases.py and autopublish.py: run it in the private repository")
     sys.path.insert(0, ROOT)
     import autopublish  # noqa: E402
@@ -263,15 +267,6 @@ def device_binding(hub, vault):
 
 # ---------------------------------------------------------------- the release manifests
 
-def windows_text(build):
-    """The bytes that a Windows build's signature covers (windows-app-release-design.md, section 2): ten lines, each
-    ended by a newline. It is here until the release job has its own copy in the hub's code; then the vectors take that
-    one."""
-    return "\n".join(["founderizer-windows-1", build["version"], str(build["build"]), build["arch"], build["url"],
-                      build["sha256"], str(build["size"]), build.get("minimum") or "", build.get("notes") or "",
-                      "true" if build["hold"] else "false"]) + "\n"
-
-
 def release_host():
     """The web host's forced command (app/release-host.py), whose read_changes checks the list of changes of a build."""
     spec = importlib.util.spec_from_file_location("release_host_of_the_vectors",
@@ -405,7 +400,7 @@ def release_manifests(releases, autopublish):
                      "url": channel + "/downloads/Founderizer-Windows-0.2.3-arm64.zip",
                      "sha256": hashlib.sha256(b"founderizer vectors: windows build").hexdigest(), "size": 98765432,
                      "minimum": "10.0.22621", "notes": channel + "/notes/windows-0.2.3", "hold": False}
-    win_text = windows_text(windows_build)
+    win_text = autopublish.windows_text(windows_build)
     windows_manifest = dict(windows_build, signature=b64(releases.sign(seed, win_text.encode())))
     if not releases.verify_signature(public, win_text.encode(), base64.b64decode(windows_manifest["signature"])):
         raise SystemExit("releases.verify_signature refuses the Windows build's signature")
@@ -429,7 +424,7 @@ def release_manifests(releases, autopublish):
     ]
     windows_refused = []
     for name, manifest in windows_signature_refused:
-        if releases.verify_signature(public, windows_text(manifest).encode(), base64.b64decode(manifest["signature"])):
+        if releases.verify_signature(public, autopublish.windows_text(manifest).encode(), base64.b64decode(manifest["signature"])):
             raise SystemExit(f"releases.verify_signature takes {name}")
         windows_refused.append({"name": name, "refused_by": "signature", "manifest": manifest})
     windows_shape_refused = [

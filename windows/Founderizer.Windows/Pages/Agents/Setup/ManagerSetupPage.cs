@@ -31,7 +31,7 @@ namespace Founderizer.Windows.Pages.Agents.Setup;
 /// <list type="bullet">
 /// <item>**"Name your manager"** of a hub whose first run did not ask (piece U3b): <see cref="ManagerNamePage"/>, in the
 /// first run's look; its Continue renames the manager on the hub.</item>
-/// <item>**The provider's page**: the manager's mark, "&lt;Manager&gt;'s AI provider" with its line, the cards; under them
+/// <item>**The provider's page**: the manager's mark, "&lt;Manager&gt;’s AI provider" with its line, the cards; under them
 /// in orange why the setup stopped, over Try again for a failed install.</item>
 /// <item>**The install** (picture 18): the provider's own logo at 48, the moving "Installing &lt;provider&gt; on
 /// &lt;server&gt;", and the job's steps as a bar of 240 (the Mac's <c>SetupStepsBar</c>): a done part in the words'

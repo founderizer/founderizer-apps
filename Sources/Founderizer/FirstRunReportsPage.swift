@@ -66,23 +66,36 @@ struct FirstRunReportsPage: View {
 /// November 2026): a restore of a copy in Settings › Backup, which opens while the setup fills the window too, puts
 /// back a whole hub, the switch too, and would undo an answer that went before it.
 @MainActor enum FirstRunReportsSender {
-    private static var working = false
-    private static var notBefore: Date?
+    /// **The sender's one state**: at rest, with the time before which no call starts (nil: at once), or a delivery
+    /// on its way, from its call to the hub to the read of the switch after it. A tick finds a delivery on its way
+    /// until its last read ended, so no second one starts beside it (the review of 3 December 2026: the state went
+    /// back to rest before the switch's read, and the next tick could start a second delivery in that read).
+    enum Phase: Equatable {
+        case resting(notBefore: Date?)
+        case delivering
+    }
+    private(set) static var phase = Phase.resting(notBefore: nil)
+
+    /// A tick may start a delivery now: at rest, and past its minute after a call that failed.
+    static func due(at now: Date = Date()) -> Bool {
+        guard case .resting(let notBefore) = phase else { return false }
+        return notBefore.map { now >= $0 } ?? true
+    }
 
     static func tick(store: FleetStore) {
-        guard !working, FirstRunReports.waiting() != nil, notBefore.map({ Date() >= $0 }) ?? true, store.isFresh,
+        guard due(), FirstRunReports.waiting() != nil, store.isFresh,
               store.canWrite, !store.firstRunHolds, let database = store.state?.db,
               store.state?.ui_features?.contains(ErrorReportsState.feature) == true else { return }
         let hub = store.hub, client = store.installation
-        working = true
+        phase = .delivering
         Task {
             var tookSend = false
             let took = await FirstRunReports.deliver(offered: true) { send in
                 let receipt = try await HubClient().errorReports(send, hub: hub, database: database, client: client)
                 tookSend = send && receipt.send != false
             }
-            working = false
-            notBefore = took ? nil : Date().addingTimeInterval(60)
+            // At rest again only once this delivery's last read ended, whatever way it ends.
+            defer { phase = .resting(notBefore: took ? nil : Date().addingTimeInterval(60)) }
             // The hub took his "Send", and no newer press waits: his error reports start at that press, so the stops of
             // the first run after it go (`ErrorReportsDay.pressedOn`).
             if took, tookSend, FirstRunReports.waiting() == nil, store.hub == hub, let press = FirstRunReports.pressed() {

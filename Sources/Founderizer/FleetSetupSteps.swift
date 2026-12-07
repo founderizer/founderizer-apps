@@ -116,17 +116,58 @@ struct NetworkMark: View {
 @MainActor @Observable
 final class FleetNetworkModel {
     private(set) var mac: MacNetwork.Standing?
-    private(set) var busy = false
-    private(set) var failure: String?
+
+    /// **Connect Tailscale's one state, of the network's page alone** (the review of 3 December 2026: one failure and
+    /// one busy for two pages let a stop of Connect show on the key's page, and a Connect whose installer failed
+    /// said "Waiting for Tailscale" for good). `idle`: before the press. `opening`: Tailscale's installer, or Tailscale
+    /// itself, is being opened. `waiting`: it opened, and the step waits for this Mac on the network. The title moves
+    /// in `opening` and in `waiting` (`pressed`). `failed`: it could not open, with why; the press is his again.
+    enum Connect: Equatable {
+        case idle
+        case opening
+        case waiting
+        case failed(String)
+    }
+    private(set) var connecting = Connect.idle
+
+    /// **The fleet's key's one state, of the key's page alone.** `idle`: before a paste. `sending`: the pasted token
+    /// makes the key. `policy`: the owner adds one line to a policy file which this app does not write: the words over
+    /// it, which say what the file misses and where it is kept, the line, and whether he copied it
+    /// (`FleetKeySetup.asks`). `failed`: the token made no key, with why.
+    enum Key: Equatable {
+        case idle
+        case sending
+        case policy(asks: String, lines: String, copied: Bool)
+        case failed(String)
+    }
+    private(set) var key = Key.idle
+
     /// The access token as it is pasted: memory only, and emptied the moment it is sent.
     var keyText = ""
-    /// The one line that the owner adds to a policy file which this app does not write, and the words over it, which
-    /// say what the file misses and where it is kept; nil while nothing is needed (`FleetKeySetup.asks`).
-    private(set) var linesToAdd: String?
-    private(set) var asks: String?
-    private(set) var copied = false
-    /// Connect was pressed: the step waits for Tailscale, and its title moves.
-    private(set) var pressed = false
+
+    /// A page starts `idle`; a test gives another state, to read `pressed` in it.
+    init(connecting: Connect = .idle) { self.connecting = connecting }
+
+    var busy: Bool { connecting == .opening || key == .sending }
+    /// **The step waits for Tailscale from the press of Connect on**, and its title moves (setup_state's `works`):
+    /// while Tailscale's installer comes and is checked (minutes on a Mac with no Tailscale) and while Tailscale opens,
+    /// and then until this Mac is on the network; never before the press, and never after a Connect that failed, where
+    /// the press is the owner's again. Before T13's closed state, `pressed` was set at the press; a `pressed` of
+    /// `waiting` alone showed a still "Connect Tailscale" with no button for the whole download (T13's reads,
+    /// 3 December 2026).
+    var pressed: Bool {
+        switch connecting {
+        case .opening, .waiting: true
+        case .idle, .failed: false
+        }
+    }
+    var networkFailure: String? { if case .failed(let words) = connecting { words } else { nil } }
+    var keyFailure: String? { if case .failed(let words) = key { words } else { nil } }
+    /// The key page's line of why (Add server's key page reads it); the network's own is `networkFailure`.
+    var failure: String? { keyFailure }
+    var linesToAdd: String? { if case .policy(_, let lines, _) = key { lines } else { nil } }
+    var asks: String? { if case .policy(let asks, _, _) = key { asks } else { nil } }
+    var copied: Bool { if case .policy(_, _, let copied) = key { copied } else { false } }
 
     /// Whether this Mac holds the fleet's own Tailscale key, from which every server's join key is made.
     var holdsKey: Bool { TailscaleFleetKey().isHeld }
@@ -137,14 +178,17 @@ final class FleetNetworkModel {
     /// step then reads this Mac every two seconds and goes on by itself once it is on the network.
     func connect() async {
         guard !busy else { return }
-        busy = true; failure = nil; pressed = true
-        defer { busy = false }
+        connecting = .opening
         if mac?.step == .notInstalled {
-            do { _ = try await MacNetwork.install() } catch {
-                failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            do {
+                _ = try await MacNetwork.install()
+                connecting = .waiting
+            } catch {
+                connecting = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             }
         } else {
             _ = await MacNetwork.openTailscale()
+            connecting = .waiting
         }
         await read()
     }
@@ -154,26 +198,29 @@ final class FleetNetworkModel {
         let token = keyText.trimmingCharacters(in: .whitespacesAndNewlines)
         keyText = ""
         guard !busy, !token.isEmpty else { return false }
-        busy = true; failure = nil; linesToAdd = nil; asks = nil; copied = false
-        defer { busy = false }
+        key = .sending
         do {
             let setup = try await TailscaleFleetKey().connect(accessToken: token)
             // Where the policy file of this Mac's fleet key is kept, for the line of an install that the policy stops
             // (`FleetReach`). A token that made no key says nothing of the tailnet that this Mac's key is of.
             if setup.keyMade { setup.place.keep() }
-            linesToAdd = setup.linesToAdd; asks = setup.asks
+            if let lines = setup.linesToAdd, let asks = setup.asks {
+                key = .policy(asks: asks, lines: lines, copied: false)
+            } else {
+                key = .idle
+            }
             return setup.keyMade && setup.linesToAdd == nil
         } catch {
-            failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            key = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             return false
         }
     }
 
     func copyLines() {
-        guard let linesToAdd else { return }
+        guard case .policy(let asks, let lines, _) = key else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(linesToAdd, forType: .string)
-        copied = true
+        NSPasteboard.general.setString(lines, forType: .string)
+        key = .policy(asks: asks, lines: lines, copied: true)
     }
 }
 
@@ -192,17 +239,57 @@ final class FleetCloudModel {
     /// `choosing`: the provider's own servers and the new one, of which the owner chooses one before anything is made
     /// (the owner's yes of 5 November 2026: "we need to ASK the user before these actions to confirm").
     enum Stage: Equatable { case token, choosing, making, joining }
-    private(set) var stage: Stage = .token { didSet { tell() } }
-    private(set) var failure: String?
+    /// **The model's one state** (the review of 3 December 2026: four stages and sixteen fields beside them held eight
+    /// states, and a press could act in a state whose stage looked like another). `idle`: the token's field, or a page
+    /// at rest with the line of a stop. `checkingToken`: the provider checks the token that went. `reading`: the offer
+    /// and the account's servers are read. `readsAgain`: that read failed, and the next of its rounds waits a minute
+    /// (`readsAgain`); a press on the provider's card reads at once (`open`). `choosing`: the offer shows, and only here
+    /// may the owner choose, a press make the server, or a caller put its line over the press. `making`: the provider
+    /// makes the server. `joining`: it was made, and the build waits for it on the private network. The stage that
+    /// `onState` and the pages read is one name for each of them (`stage`).
+    enum Phase: Equatable {
+        case idle
+        case checkingToken
+        case reading
+        case readsAgain(round: Int)
+        case choosing
+        case making
+        case joining
+    }
+    private(set) var phase = Phase.idle
+    /// The page's stage: the token's field (`idle`), the choice with its wait (the token's check and each read show
+    /// the choice's moving title), the build, the join.
+    var stage: Stage {
+        switch phase {
+        case .idle: .token
+        case .checkingToken, .reading, .readsAgain, .choosing: .choosing
+        case .making: .making
+        case .joining: .joining
+        }
+    }
+    /// **The line of the last stop, with the stage that it stopped at**: one value, so a line never stands with no
+    /// stage or a stage with no line. `mark`: the caller's own kind of a line that it put over the press (`stop`), so
+    /// that the caller tells its own line from the provider's with no comparison of words, and NoNetworkReading for a
+    /// build's line that had no reading of the network (`build`); nil for every other line.
+    struct Stop: Equatable {
+        let stage: Stage
+        let words: String
+        var mark: AnyHashable?
+    }
+    private(set) var stopLine: Stop?
+    var failure: String? { stopLine?.words }
+    /// The caller's own kind of the line over the press (`stop(_:as:)`), or NoNetworkReading for a build's line that
+    /// had no reading of the network, while that line stands; nil for any other.
+    var pressLine: AnyHashable? { stopLine?.mark }
     /// **The stage that the last try had reached when it stopped**, or nil: a fixed name beside `failure`, whose words
     /// are for the owner's eyes only, so that the app's own program can say where a setup stands without them
     /// (`setup_state`, the lane "Agent install"). `token`: the provider did not take the token. `choosing`: the offer
     /// could not be read, or the press made nothing (`stop`). `making`: the server was not made. `joining`: it was
-    /// made, and this Mac never saw it on the private network. It is set with `failure` and before `stage` moves, and
-    /// it is nil exactly when `failure` is: each try that starts, and `cancel`, take both away.
-    private(set) var stopped: Stage? { didSet { tell() } }
+    /// made, and this Mac never saw it on the private network. One value with `failure` (`stopLine`), set in the same
+    /// change as the stage: each try that starts, and `cancel`, take both away.
+    var stopped: Stage? { stopLine?.stage }
     /// The provider of the server being made, or of the last try: a page left while it is made opens on it again.
-    private(set) var provider: CloudProvider? { didSet { tell() } }
+    private(set) var provider: CloudProvider?
     /// The token as it is pasted: memory only, and emptied the moment it is sent.
     var tokenText = ""
     /// **Contabo's four API values as they are typed** (`ContaboKeys`): memory only. The secret and the password are
@@ -228,21 +315,93 @@ final class FleetCloudModel {
     /// **The owner's type in the list under a server** (slice 2b): the press then makes it or nothing (`createServer`
     /// takes the offer that the owner said yes to, and only that one). Only one of `choices`, and only while the choice shows.
     func choose(_ chosen: CloudOffer) {
-        guard stage == .choosing, choices.contains(chosen) else { return }
+        guard phase == .choosing, choices.contains(chosen) else { return }
         offer = chosen
         wanted = chosen.kind
     }
     /// What the server is for, from the press that opened the choice.
-    private(set) var use: CloudServerUse = .hub { didSet { tell() } }
+    private(set) var use: CloudServerUse = .hub
     /// The page shows the account's servers, so each read of this choice reads them too (`open`); false for the
     /// manager's own server on "Your fleet", also in the read after a build's stop.
     private(set) var lists = true
     /// **Who hears of each change of `stage`, `stopped`, `use` and `provider`**: the owner of this model sets it once
     /// (the first run's page, or `AddServerEngine`), and the store keeps the facts for `setup_diagnosis`
-    /// (`SetupChannel.reports`), also while the page is closed. One change of the page calls it more than once; the last
-    /// call is the settled one.
+    /// (`SetupChannel.reports`), also while the page is closed. **One change of the model calls it once, with its
+    /// settled facts, and only when one of them changed** (`change`): it heard each field of one change, with the torn
+    /// facts between them.
     @ObservationIgnored var onState: ((Stage, Stage?, CloudServerUse, CloudProvider?) -> Void)?
-    private func tell() { onState?(stage, stopped, use, provider) }
+    /// **Who hears that a change of the model settled**: the first run's work (`FirstRunWork`), which opens the manager's
+    /// own server's choice with the hub's and follows its stops in the same change, also while Settings has the window.
+    @ObservationIgnored var onSettled: (() -> Void)?
+    private struct Told: Equatable {
+        let stage: Stage
+        let stopped: Stage?
+        let use: CloudServerUse
+        let provider: CloudProvider?
+    }
+    @ObservationIgnored private var told: Told?
+    @ObservationIgnored private var holding = 0
+    @ObservationIgnored private var settling = false
+    @ObservationIgnored private var settledAgain = false
+
+    /// **Every write of the facts that the model tells** (`phase`, `stopLine`, `provider`, `use`, `tokenTaken`) is one
+    /// change: its fields are set together, and who hears the model hears it once, at its end.
+    private func change(_ body: () -> Void) {
+        holding += 1
+        body()
+        holding -= 1
+        settled()
+    }
+
+    /// The end of the outermost change: `onState` with its facts when they changed, then `onSettled`. A change that an
+    /// `onSettled` makes is heard once that pass has ended, in a pass of its own, never inside it.
+    private func settled() {
+        guard holding == 0 else { return }
+        let now = Told(stage: stage, stopped: stopped, use: use, provider: provider)
+        if now != told {
+            told = now
+            onState?(now.stage, now.stopped, now.use, now.provider)
+        }
+        guard !settling else { settledAgain = true; return }
+        settling = true
+        defer { settling = false }
+        repeat {
+            settledAgain = false
+            onSettled?()
+        } while settledAgain
+    }
+
+    private static func words(_ error: any Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    /// What a list showed goes: its offer, its types, the account's servers and the choice among them.
+    private func forgetList() {
+        offer = nil; choices = []; existing = []; chosen = nil
+    }
+
+    /// **A new list begins** (a token sent, a list opened): every fact of the try before goes with it, in one change.
+    private func beginList(_ provider: CloudProvider, use: CloudServerUse, lists: Bool, tokenTaken: Bool?, phase: Phase) {
+        change {
+            listing += 1
+            stopLine = nil; self.provider = provider; self.use = use; anotherProject = false; self.lists = lists
+            wanted = nil; accountFull = false; taken = []
+            if let tokenTaken { self.tokenTaken = tokenTaken }
+            forgetList()
+            self.phase = phase
+        }
+    }
+
+    /// **Whether a new list may begin now**: with nothing running, or over a read that waits for its next round, which
+    /// it ends (a press on the provider's card, or another project, reads at once and is no longer lost in that
+    /// wait). Never over a token's check or a build.
+    private func takeOver() -> Bool {
+        guard let work else { return true }
+        guard case .readsAgain = phase else { return false }
+        work.cancel()
+        self.work = nil
+        return true
+    }
     /// "Servers in another project?": the next token replaces the one this Mac holds for Hetzner.
     private(set) var anotherProject = false
     /// **The provider took this Mac's token in this run of the page** (`sendToken`, or `open` with the token that this
@@ -265,6 +424,8 @@ final class FleetCloudModel {
         var publicKey: @Sendable () async throws -> String = { try await AppSSHKey.make() }
         var joinKey: @Sendable (String) async throws -> String = { try await CloudServers.joinKey(for: $0) }
         var network: @Sendable () async -> String? = { await MacNetwork.status() }
+        /// The pause between the reads of the network that name a new server (`CloudServers.newName`).
+        var pause: CloudServers.Pause = { try await Task.sleep(for: $0) }
         /// The tailnet's own list of a device of this name that joined since that time, for a new key of a server that
         /// Contabo made late (`rekey`); the join's own wait reads the list itself.
         var listed: @Sendable (String, Date) async throws -> JoinedDevice? = {
@@ -299,18 +460,17 @@ final class FleetCloudModel {
     func sendToken(_ provider: CloudProvider, use: CloudServerUse, lists: Bool = true) {
         let token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
         tokenText = ""
-        guard work == nil, !token.isEmpty else { return }
+        guard !token.isEmpty, takeOver() else { return }
         send(provider, use: use, lists: lists) { try await CloudServers(provider: provider).connect(token: token) }
     }
 
     /// **Contabo's Connect**: its four values go once, as a token does, and once Contabo took them the choice opens.
     /// Values of the wrong form never leave this Mac: the line says so, and the fields keep what was typed.
     func sendContaboKeys(use: CloudServerUse, lists: Bool = true) {
-        guard work == nil else { return }
+        guard takeOver() else { return }
         guard let keys = ContaboKeys(clientID: contabo.id, clientSecret: contabo.secret, user: contabo.user,
                                      password: contabo.password) else {
-            failure = CloudError.notAToken(.contabo).errorDescription
-            stopped = .token
+            change { stopLine = CloudError.notAToken(.contabo).errorDescription.map { Stop(stage: .token, words: $0) } }
             return
         }
         contabo.secret = ""; contabo.password = ""
@@ -318,24 +478,21 @@ final class FleetCloudModel {
     }
 
     /// A provider's token, or Contabo's values, go once (`connect`); once the provider took them the choice opens.
+    /// **The token is checked before any choice**: the page's title moves from the press on (`checkingToken`, whose
+    /// stage is the choice's), and no press of a choice acts until the provider took it and the offer came.
     private func send(_ provider: CloudProvider, use: CloudServerUse, lists: Bool,
                       connect: @escaping @Sendable () async throws -> Void) {
-        listing += 1
-        failure = nil; stopped = nil; self.provider = provider; self.use = use; anotherProject = false; self.lists = lists
-        wanted = nil; accountFull = false
-        offer = nil; choices = []; existing = []; chosen = nil; taken = []; stage = .choosing
+        beginList(provider, use: use, lists: lists, tokenTaken: nil, phase: .checkingToken)
         work = Task { [weak self] in
             guard let self else { return }
             defer { if !Task.isCancelled { work = nil } }
             do { try await connect() } catch {
                 guard !Task.isCancelled else { return }
-                failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                stopped = .token
-                stage = .token
+                change { stopLine = Stop(stage: .token, words: Self.words(error)); phase = .idle }
                 return
             }
             guard !Task.isCancelled else { return }
-            tokenTaken = true
+            change { tokenTaken = true; phase = .reading }
             if provider == .contabo { contabo = ContaboFields() }
             await read(provider, use: use, lists: lists)
         }
@@ -345,11 +502,8 @@ final class FleetCloudModel {
     /// November 2026). Nothing is made until the owner presses Make the server. A model whose page shows no list (the
     /// manager's own server on "Your fleet") reads none (`lists`), so no list's failure holds its press.
     func open(_ provider: CloudProvider, use: CloudServerUse, lists: Bool = true) {
-        guard work == nil else { return }
-        listing += 1
-        failure = nil; stopped = nil; self.provider = provider; self.use = use; tokenTaken = true; self.lists = lists
-        wanted = nil; accountFull = false
-        offer = nil; choices = []; existing = []; chosen = nil; taken = []; stage = .choosing
+        guard takeOver() else { return }
+        beginList(provider, use: use, lists: lists, tokenTaken: true, phase: .reading)
         work = Task { [weak self] in
             guard let self else { return }
             defer { if !Task.isCancelled { work = nil } }
@@ -372,8 +526,12 @@ final class FleetCloudModel {
     private func read(_ provider: CloudProvider, use: CloudServerUse, lists: Bool = true) async {
         let servers = outside.servers(provider)
         for round in 0...Self.readsAgain {
-            if round > 0 { try? await Task.sleep(for: Self.readAgainAfter) }
+            if round > 0 {
+                change { phase = .readsAgain(round: round) }
+                try? await Task.sleep(for: Self.readAgainAfter)
+            }
             guard !Task.isCancelled else { return }
+            change { phase = .reading }
             async let listed = Self.list(servers, lists: lists)
             do {
                 let offers = try await servers.offers(use: use, except: taken)
@@ -385,32 +543,32 @@ final class FleetCloudModel {
                 // failure is the read's, with its words and the next round, as the offer's is.
                 let existing = try await listed.get()
                 guard !Task.isCancelled else { return }
-                // A line of this read's own earlier round says nothing true any more.
-                if round > 0 { failure = nil; stopped = nil }
-                let kept = offers.first { $0.kind == wanted }
-                // A type that is gone is no longer the owner's choice: a later read never brings it back by itself.
-                if kept == nil { wanted = nil }
-                self.offer = kept ?? offers[0]
-                self.choices = offers
-                self.existing = existing
+                change {
+                    // A line of this read's own earlier round says nothing true any more.
+                    if round > 0 { stopLine = nil }
+                    let kept = offers.first { $0.kind == wanted }
+                    // A type that is gone is no longer the owner's choice: a later read never brings it back by itself.
+                    if kept == nil { wanted = nil }
+                    self.offer = kept ?? offers[0]
+                    self.choices = offers
+                    self.existing = existing
+                    phase = .choosing
+                }
                 return
             } catch {
                 _ = await listed
                 guard !Task.isCancelled else { return }
-                failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 // The token's own refusal is the stop of the token, as a refusal of the paste is.
                 if CloudStop.refusesToken(error) {
-                    stopped = .token
-                    tokenTaken = false
-                    stage = .token
+                    change { stopLine = Stop(stage: .token, words: Self.words(error)); tokenTaken = false; phase = .idle }
                     return
                 }
-                stopped = .choosing
+                change { stopLine = Stop(stage: .choosing, words: Self.words(error)) }
             }
         }
         // Read again as often as it may: the page stops looking, with its line and no moving title, until the next
         // press on the provider's card opens the list again.
-        stage = .token
+        change { phase = .idle }
     }
 
     /// The account's servers, or why they could not be read (`read`); none for a page that shows no list.
@@ -429,8 +587,8 @@ final class FleetCloudModel {
     /// run, which makes the server before any hub exists.
     func makeNew(for hub: URL? = nil, made: ((String, String?) -> Void)? = nil,
                  then install: @escaping (InstallTarget) -> Void) {
-        guard work == nil, let provider, let offer, stage == .choosing else { return }
-        failure = nil; stopped = nil; stage = .making
+        guard work == nil, phase == .choosing, let provider, let offer else { return }
+        change { stopLine = nil; phase = .making }
         work = Task { [weak self] in
             guard let self else { return }
             // A build that `cancel` ended leaves `work` to the next try, which can start before this one returns: a
@@ -441,11 +599,12 @@ final class FleetCloudModel {
     }
 
     /// **Why the press made nothing**, over the press of the choice, which stays (Add server asks the hub before a
-    /// server is made, and the first run reads this Mac's network before one); nil takes the line away.
-    func stop(_ why: String?) {
-        guard work == nil, stage == .choosing else { return }
-        failure = why
-        stopped = why == nil ? nil : .choosing
+    /// server is made, and the first run reads this Mac's network before one); nil takes the line away. `mark`: the
+    /// caller's own kind of that line, which `pressLine` gives back while the line stands. Only while the choice shows:
+    /// a token's check, a read and a build have no press to say it over.
+    func stop(_ why: String?, as mark: AnyHashable? = nil) {
+        guard work == nil, phase == .choosing else { return }
+        change { stopLine = why.map { Stop(stage: .choosing, words: $0, mark: mark) } }
     }
 
     /// **How many times a list began to open** (a token sent, a list opened, another project asked for, a choice
@@ -455,10 +614,12 @@ final class FleetCloudModel {
     /// "Servers in another project?": back to the token's field, for a token of that project, which then replaces the
     /// one this Mac holds (a Hetzner token sees its own project only).
     func askAnotherProject() {
-        guard work == nil else { return }
-        listing += 1
-        anotherProject = true; tokenTaken = false; taken = []
-        failure = nil; stopped = nil; offer = nil; choices = []; existing = []; chosen = nil; stage = .token
+        guard takeOver() else { return }
+        change {
+            listing += 1
+            anotherProject = true; tokenTaken = false; taken = []; wanted = nil
+            stopLine = nil; forgetList(); phase = .idle
+        }
     }
 
     /// **The server, made with nothing typed**: a name no device of the network has, this Mac's own SSH key, a join key
@@ -472,17 +633,19 @@ final class FleetCloudModel {
     /// made and never joined stands at its provider, and the record is what still says so afterwards.
     private func build(_ provider: CloudProvider, use: CloudServerUse, offer: CloudOffer, hub: URL? = nil,
                        made: ((String, String?) -> Void)? = nil, then install: @escaping (InstallTarget) -> Void) async {
-        stage = .making
         let started = Date()
         // The stage that this build reached, for `stopped`: `stage` itself is `token` again once `cancel` ended its page.
         var reached = Stage.making
         var kept: BuildRecord?
-        // What stopped the build, when a step of it failed (not a server that did not join).
+        // What stopped the build, when a step of it failed (not a server that did not join), and its line.
         var stoppedBy: Error?
+        var why: String?
         func keep() { if let kept { BuildRecords.shared.write(kept) } }
         do {
-            let name = FleetOnTailscale.freeName(in: await outside.network() ?? "{}",
-                                                 also: BuildRecord.namesInUse(BuildRecords.shared.all()))
+            // A name only from a reading of this Mac's network: with none, the build stops here, before any key or call.
+            let (name, before) = try await CloudServers.newName(network: outside.network,
+                                                                also: BuildRecord.namesInUse(BuildRecords.shared.all()),
+                                                                pause: outside.pause)
             let publicKey = try await outside.publicKey()
             let authKey = try await outside.joinKey(name)
             // Before the call: a call that fails can leave the server at its provider (`CloudError.leftBehind`).
@@ -510,13 +673,35 @@ final class FleetCloudModel {
                 ServerMade.Fresh.add(record, hub: hub)
             }
             made?(name, server.id)
-            stage = .joining
+            change { phase = .joining }
             reached = .joining
-            let joinEnd = try await CloudServers.joined(name, since: Date(), status: outside.network,
+            let joinEnd = try await CloudServers.joined(name, since: Date(), status: outside.network, except: before,
                                                         listed: { try? await TailscaleFleetKey().joined(hostname: name,
                                                                                                         since: started) })
             try Task.checkCancellation()            // Back on the way back to this actor: no install, no line
-            if case .online(let address) = joinEnd {
+            var online: String?
+            if case .online(let address) = joinEnd { online = address }
+            // The server is at its provider, and this Mac's Tailscale never showed it online by its name or by the
+            // name that it gave. The tailnet's own list says whether it joined: the wait read it from five minutes on
+            // (`listed`), and after a wait that ran to its end it is read once more here. Only when it did, and this
+            // Mac's Tailscale runs in that tailnet and shows no such device, is it the policy that keeps the server
+            // from this Mac (`FleetReach.keeps`), and the line names that. The list is read first, and this Mac's
+            // Tailscale after it: a server that joined between the two reads is then in both.
+            var listed: JoinedDevice?
+            var status = ""
+            if online == nil {
+                if case .listed(let device) = joinEnd { listed = device } else {
+                    listed = try? await TailscaleFleetKey().joined(hostname: name, since: started)
+                    try Task.checkCancellation()
+                }
+                if let device = listed {
+                    status = await MacNetwork.status() ?? ""
+                    try Task.checkCancellation()
+                    // This Mac sees it online by another name, at an address of the list's device: the install goes on.
+                    online = Self.seen(device, in: status)
+                }
+            }
+            if let address = online {
                 // **A first run's own server is kept for the hub that it becomes** ("Start again" deletes a
                 // server only by this Mac's own record of it for its hub): no hub exists yet, and its address
                 // is known now, the server's own on the private network at the hub's port, which is what the
@@ -526,38 +711,29 @@ final class FleetCloudModel {
                 kept?.joined(hub: future?.absoluteString)
                 keep()
                 install(InstallTarget(host: address, user: "root", port: 22, identityFile: AppSSHKey.path()))
-                stage = .token
+                change { phase = .idle }
                 return
             }
-            // The server is at its provider, and this Mac's Tailscale never showed it online. The tailnet's own list
-            // says whether it joined: the wait read it from five minutes on (`listed`), and after a wait that ran to its
-            // end it is read once more here. Only when it did, and this Mac's Tailscale runs in that tailnet and shows
-            // no such device, is it the policy that keeps the server from this Mac (`FleetReach.keeps`), and the line
-            // names that. The list is read first, and this Mac's Tailscale after it: a server that joined between
-            // the two reads is then in both.
-            var listed: JoinedDevice?
-            if case .listed(let device) = joinEnd { listed = device } else {
-                listed = try? await TailscaleFleetKey().joined(hostname: name, since: started)
-                try Task.checkCancellation()
-            }
             if let device = listed {
-                let status = await MacNetwork.status() ?? ""
-                try Task.checkCancellation()
-                failure = FleetReach.keeps(device, from: status) ? FleetReach.hidden(name, hub: use == .hub)
+                let words = FleetReach.keeps(device, from: status) ? FleetReach.hidden(name, hub: use == .hub)
                     : FleetReach.unseen(name)
                 // The private network's own list has the server, and this Mac did not see it.
                 kept?.end(cancelled: Task.isCancelled, onNetwork: true)
                 keep()
-                stopped = reached
-                stage = .token
+                change { stopLine = Stop(stage: reached, words: words); phase = .idle }
                 return
             }
-            failure = CloudServers.notJoined(name, at: provider)
+            why = CloudServers.notJoined(name, at: provider)
         } catch {
             // Back ended the build (`cancel`), which set the step back already: what the end threw is no failure.
-            if !Task.isCancelled { failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
+            if !Task.isCancelled { why = Self.words(error) }
             // What the call for the server left at the provider, when it is the call that failed.
             kept?.callEnded(with: error)
+            // **A call that left nothing at the provider leaves no name with no id among the hub's kept servers**: such
+            // an entry holds every server of the account with that name (`MadeServers.holds`), another fleet's too.
+            if let hub, let record = kept, record.atProvider == .nothing, record.serverID == nil {
+                MadeServers.forget(record.name, emptyOnly: true, hub: hub)
+            }
             stoppedBy = error
             if !Task.isCancelled, case CloudError.full = error { accountFull = true }
         }
@@ -568,7 +744,9 @@ final class FleetCloudModel {
         // server began.
         kept?.end(cancelled: Task.isCancelled)
         keep()
-        stopped = reached
+        // The line of a build that had no reading of the network keeps that as its kind, as a caller's own line does.
+        let mark: AnyHashable? = stoppedBy is NoNetworkReading ? AnyHashable(NoNetworkReading()) : nil
+        let line = why.map { Stop(stage: reached, words: $0, mark: mark) }
         // **A stop after the provider took the token never asks for it again** (the owner, 15 November 2026). When this
         // try left nothing at the provider, the page is the choice again, read anew, with this stop's line over its
         // press: the next free server, with its price, when the one shown was taken meanwhile. A server that was made,
@@ -577,14 +755,22 @@ final class FleetCloudModel {
         // (`CloudStop.readsListAgain`).
         if !Task.isCancelled, reached == .making, let error = stoppedBy, CloudStop.readsListAgain(after: error, called: kept != nil) {
             if case CloudError.taken = error { taken.insert(offer.key) }
-            listing += 1
-            self.offer = nil; choices = []; existing = []; chosen = nil
-            stage = .choosing
+            change { listing += 1; stopLine = line; forgetList(); phase = .reading }
             await read(provider, use: use, lists: lists)
             return
         }
-        if let error = stoppedBy, CloudStop.refusesToken(error) { tokenTaken = false }
-        stage = .token
+        change {
+            stopLine = line
+            if let error = stoppedBy, CloudStop.refusesToken(error) { tokenTaken = false }
+            phase = .idle
+        }
+    }
+
+    /// **The address at which this Mac sees online a server that the tailnet's own list has**, by an address of the
+    /// list's device and under any name: Tailscale calls it `<name>-1` beside an older device of its name, and the
+    /// host name that it gave can be another one too. nil when this Mac sees it at none.
+    nonisolated static func seen(_ device: JoinedDevice, in status: String) -> String? {
+        FleetOnTailscale.devices(in: status).first { $0.online && device.addresses.contains($0.address) }?.address
     }
 
     /// **A new network key for a server that Contabo made late** (`CloudServers.contabo`), or nil: never for a server
@@ -610,12 +796,17 @@ final class FleetCloudModel {
         }
     }
 
-    /// Ends a build or a choice, and forgets a paste that was never sent.
+    /// Ends a build or a choice, and forgets a paste that was never sent: every fact of the try goes, in one change
+    /// (the review of 3 December 2026: the owner's type in the list, and a page's "no list", outlived it).
     func cancel() {
-        listing += 1
-        work?.cancel(); work = nil; failure = nil; stopped = nil; stage = .token; provider = nil; tokenText = ""; accountFull = false
+        work?.cancel(); work = nil
+        change {
+            listing += 1
+            stopLine = nil; phase = .idle; provider = nil; accountFull = false
+            forgetList(); anotherProject = false; tokenTaken = false; taken = []; wanted = nil; lists = true
+        }
+        tokenText = ""
         contabo = ContaboFields()
-        offer = nil; choices = []; existing = []; chosen = nil; anotherProject = false; tokenTaken = false; taken = []
     }
 }
 
@@ -641,28 +832,45 @@ final class FleetVPSModel {
     /// The name of this Mac's own network, for the stop of a server that is on another one.
     var tailnet: String?
     private var work: Task<Void, Never>?
+    /// **Each run of a check is counted** (the review of 3 December 2026): a run that `reset` ended, or that a newer
+    /// one replaced, writes nothing after its next wait: no phase, no target, and never the `work` of the run after it.
+    @ObservationIgnored private var runs = 0
 
     var host: String { target?.host ?? addressText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// One run at a time: `body` gets whether it is still the model's current run, to ask after each of its waits.
+    private func start(_ body: @escaping @MainActor (FleetVPSModel, _ current: @escaping @MainActor () -> Bool) async -> Void) {
+        runs += 1
+        let mine = runs
+        work = Task { [weak self] in
+            guard let self else { return }
+            let current: @MainActor () -> Bool = { [weak self] in self?.runs == mine && !Task.isCancelled }
+            defer { if self.runs == mine { self.work = nil } }
+            await body(self, current)
+        }
+    }
 
     func check(job: InstallJob) {
         let typed = addressText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty, work == nil else { return }
+        target = nil
         phase = .checking
-        work = Task { [weak self] in
-            guard let self else { return }
-            defer { work = nil }
+        start { model, current in
             let named = await InstallTarget.named(typed)
-            target = named
-            await read(named, job: job)
+            guard current() else { return }
+            if let problem = named.problem { model.phase = .stopped(problem); return }
+            model.target = named
+            await model.read(named, job: job, current: current)
         }
     }
 
     /// One check, and a busy server read again every fifteen seconds until it says something else. The key file that
     /// let the check in is the server's key from then on: for the password's step and for the install (`ServerCheck.run`).
-    private func read(_ target: InstallTarget, job: InstallJob) async {
+    private func read(_ target: InstallTarget, job: InstallJob, current: @MainActor () -> Bool) async {
         var target = target
-        while !Task.isCancelled {
+        while current() {
             let result = await ServerCheck.run(target, job: job, holdsSudoPassword: sudoPassword != nil, tailnet: tailnet)
+            guard current() else { return }
             target = result.target
             self.target = target
             switch result.verdict {
@@ -681,16 +889,17 @@ final class FleetVPSModel {
         let password = PasswordOnce.Password(passwordText)
         passwordText = ""
         phase = .checking
-        work = Task { [weak self] in
-            guard let self else { return }
-            defer { work = nil }
-            switch await PasswordOnce.run(target, need: need, password: password) {
+        start { model, current in
+            let answer = await PasswordOnce.run(target, need: need, password: password)
+            guard current() else { password.clear(); return }
+            switch answer {
             case .ready(let keyed, let keeps):
-                self.target = keyed
-                sudoPassword = keeps ? password : nil
-                await read(keyed, job: job)
+                model.target = keyed
+                if keeps { model.sudoPassword = password } else { password.clear(); model.sudoPassword = nil }
+                await model.read(keyed, job: job, current: current)
             case .refused(let why):
-                phase = .stopped(why)
+                password.clear()
+                model.phase = .stopped(why)
             }
         }
     }
@@ -698,16 +907,16 @@ final class FleetVPSModel {
     func again(job: InstallJob) {
         guard let target, work == nil else { reset(); return }
         phase = .checking
-        work = Task { [weak self] in
-            guard let self else { return }
-            defer { work = nil }
-            await read(target, job: job)
-        }
+        start { model, current in await model.read(target, job: job, current: current) }
     }
 
+    /// Back to the address's field, with nothing of the server before: its run ends, and its target and its
+    /// password go, so no later title names that server.
     func reset() {
+        runs += 1
         work?.cancel(); work = nil
         phase = .address
+        target = nil
         sudoPassword?.clear(); sudoPassword = nil
     }
 }

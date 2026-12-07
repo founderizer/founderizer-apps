@@ -80,13 +80,22 @@ extension CloudExisting {
     /// takes the join of a server that it knows by its key as a repeat. `servers` is the hub's own list, read now: with
     /// none (nil) nothing can be said. `finished` and `made` hold names in lower case. A server that has an agent, the
     /// hub's own server, a server that reported before and is offline now, and one whose job runs are never taken here.
+    ///
+    /// **`madeIDs`, the provider's ids of the servers that this Mac made for this hub** (`MadeServers.kept`), say it by
+    /// the server's own id where they are given: DigitalOcean, Vultr and Akamai let two servers of an account have one
+    /// name, in two fleets or two projects, and a name alone would take the other one too. nil: by its name (`made`).
+    ///
+    /// **A device carries the server's name by its name in Tailscale, else by the name that it gave Tailscale itself**
+    /// (`Device.host`): Tailscale calls a second worker-2 "worker-2-1", and that machine is still worker-2.
     public func reuse(for job: InstallJob, servers: [ServerEntry]?, devices: [FleetOnTailscale.Device],
-                      finished: Set<String>, made: Set<String>, placing: Bool) -> CloudReuse? {
+                      finished: Set<String>, made: Set<String>, placing: Bool, madeIDs: Set<String>? = nil) -> CloudReuse? {
         guard job == .join, running, let servers else { return nil }
         let name = name.lowercased()
+        func byName(_ device: FleetOnTailscale.Device) -> Bool { device.name == name }
+        func byHost(_ device: FleetOnTailscale.Device) -> Bool { device.host == name }
         if let entry = servers.first(where: { $0.name.lowercased() == name }) {
             guard !entry.hub, entry.agents.isEmpty, !entry.why.contains("busy") else { return nil }
-            let address = entry.address ?? devices.first(where: { $0.name == name })?.address
+            let address = entry.address ?? (devices.first(where: byName) ?? devices.first(where: byHost))?.address
             if AgentSetupFlow.isFree(entry) {
                 guard finished.contains(name) else { return address.map { .install(address: $0) } }
                 return placing ? .place(server: entry.name) : nil
@@ -95,8 +104,10 @@ extension CloudExisting {
             return .install(address: address)
         }
         // The fleet's own VPS is never a server for agents, whatever name it has.
-        guard made.contains(name), madeFor != CloudServerUse.hub.rawValue,
-              let device = devices.first(where: { $0.name == name && $0.online }),
+        let ours = madeIDs.map { !id.isEmpty && $0.contains(id) } ?? made.contains(name)
+        let online = devices.filter(\.online)
+        guard ours, madeFor != CloudServerUse.hub.rawValue,
+              let device = online.first(where: byName) ?? online.first(where: byHost),
               !servers.contains(where: { $0.address == device.address }) else { return nil }
         return .install(address: device.address)
     }
@@ -219,13 +230,20 @@ public enum MadeServers {
     /// Keeps a server made for this hub: by its name right before its provider is asked for it (a call that fails can
     /// leave the server there), and with the provider's id once the provider gave one. A mark of an earlier server of
     /// that name goes, and one of this very entry stays.
+    ///
+    /// **A name with no id never takes the place of a kept id** (the hole of 3 December 2026): an entry with an empty
+    /// id holds every server of that name (`holds`), another fleet's or project's too, and the id of the server made
+    /// before would be lost. So a server of a name that is kept with an id gets its own entry once its provider gives
+    /// its id, and a provider that made nothing leaves the kept entry as it was.
     public static func note(_ name: String, id: String? = nil, hub: URL, in defaults: UserDefaults = AppDefaults.store) {
         let name = name.lowercased(), start = "\(prefix(hub))\(name)", entry = id.map { "\(start)|\($0)" } ?? start
         func others(_ all: [String]) -> [String] { all.filter { $0 != start && !$0.hasPrefix(start + "|") } }
+        let all = defaults.stringArray(forKey: key) ?? []
+        if id == nil, all.contains(where: { $0.hasPrefix(start + "|") && $0.count > start.count + 1 }) { return }
         if let marks = defaults.stringArray(forKey: sweptKey) {
             defaults.set(others(marks) + (marks.contains(entry) ? [entry] : []), forKey: sweptKey)
         }
-        defaults.set(others(defaults.stringArray(forKey: key) ?? []) + [entry], forKey: key)
+        defaults.set(others(all) + [entry], forKey: key)
     }
 
     /// The servers made for this hub: each name in lower case with the provider's id, or an empty id where the provider
@@ -257,6 +275,18 @@ public enum MadeServers {
             kept[String(name)] = parts.count > 1 ? String(parts[1]) : ""
         }
         return kept
+    }
+
+    /// **Forgets the entry of one name of this hub**, with its marks: with `emptyOnly`, only the entry with no id, which
+    /// `note` kept before a provider's call that then made no server; an entry with the id of a server that the
+    /// provider made stays.
+    public static func forget(_ name: String, emptyOnly: Bool = true, hub: URL, in defaults: UserDefaults = AppDefaults.store) {
+        let start = "\(prefix(hub))\(name.lowercased())"
+        func goes(_ entry: String) -> Bool { entry == start || (!emptyOnly && entry.hasPrefix(start + "|")) }
+        for list in [key, sweptKey] {
+            guard let all = defaults.stringArray(forKey: list), all.contains(where: goes) else { continue }
+            defaults.set(all.filter { !goes($0) }, forKey: list)
+        }
     }
 
     /// Forgets the servers made for this hub, and their marks: the app forgets that fleet ("Start again").

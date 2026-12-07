@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Founderizer.Owner.Agents;
 
 namespace Founderizer.Owner.Reads;
 
@@ -17,7 +19,9 @@ public sealed partial record TeamReading(
     string Sha256,
     IReadOnlyList<TeamLine> Lines,
     IReadOnlyDictionary<string, long> OpenTasks,
-    JsonElement? Accounts = null)
+    JsonElement? Accounts = null,
+    [property: JsonConverter(typeof(LenientMachinesConverter))] IReadOnlyDictionary<string, TeamMachine>? Machines = null,
+    [property: JsonConverter(typeof(LenientDefaultModelsConverter))] IReadOnlyDictionary<string, ModelDefault>? DefaultModels = null)
 {
     public TeamLine? LineOf(string agent) => Lines.FirstOrDefault(l => l.Agent == agent);
 
@@ -30,16 +34,44 @@ public sealed partial record TeamReading(
             ? ModelAccount.Of(id, entry)
             : null;
 
+    /// <summary>Typed entries of team.json <c>accounts</c>, read leniently so an entry of another shape never hides the
+    /// team.</summary>
+    public IReadOnlyDictionary<string, TeamAccount> TeamAccounts()
+    {
+        var result = new Dictionary<string, TeamAccount>(StringComparer.Ordinal);
+        if (Accounts is not { ValueKind: JsonValueKind.Object } accounts) return result;
+        foreach (var entry in accounts.EnumerateObject())
+        {
+            if (TeamAccount.Read(entry.Value) is { } account) result[entry.Name] = account;
+        }
+        return result;
+    }
+
+    /// <summary>One typed entry of team.json <c>accounts</c> by id, or null.</summary>
+    public TeamAccount? AccountOf(string id) =>
+        Accounts is { ValueKind: JsonValueKind.Object } accounts && accounts.TryGetProperty(id, out var entry)
+            ? TeamAccount.Read(entry)
+            : null;
+
+    /// <summary>The owner's default model and reasoning for <paramref name="runtime"/>, or null.</summary>
+    public ModelDefault? DefaultModelOf(string runtime) =>
+        DefaultModels is { } map && map.TryGetValue(runtime, out var value) ? value : null;
+
     /// <summary>The Mac's <c>validate(database:)</c>: this generation, a revision of 40 and a SHA-256 of 64 small hex
-    /// digits, lines that are a team (<see cref="LinesProblem"/>), accounts of an object, open tasks of no negative count
-    /// and of agents of the lines only.</summary>
+    /// digits, lines that are a team (<see cref="LinesProblem"/>), accounts of an object with valid ids, open tasks of
+    /// no negative count and of agents of the lines only.</summary>
     internal string? Problem(string database)
     {
         if (Db != database) return "the team is of another generation";
         if (!RevisionShape().IsMatch(Revision)) return "the revision is not a commit";
         if (!ShaShape().IsMatch(Sha256)) return "the SHA-256 is not one";
         if (LinesProblem(Lines) is { } lines) return lines;
-        if (Accounts is { } accounts && accounts.ValueKind is not (JsonValueKind.Object or JsonValueKind.Null)) return "the accounts are not an object";
+        if (Accounts is { } accounts)
+        {
+            if (accounts.ValueKind is not (JsonValueKind.Object or JsonValueKind.Null)) return "the accounts are not an object";
+            if (accounts.ValueKind == JsonValueKind.Object && !accounts.EnumerateObject().All(p => AgentPatterns.IsEntryId(p.Name)))
+                return "an account id is of no valid shape";
+        }
         if (OpenTasks.Values.Any(v => v < 0)) return "an open count is negative";
         if (!OpenTasks.Keys.All(k => Lines.Any(l => l.Agent == k))) return "an open count is of an agent with no line";
         return null;
@@ -96,11 +128,32 @@ public sealed record TeamLine(
     bool? SettingsPending = null,
     string? Title = null,
     TeamPlacement? Placement = null,
-    JsonElement? Account = null)
+    JsonElement? Account = null,
+    string? Model = null,
+    string? Effort = null,
+    ScreenSettingsInput? Screen = null,
+    ReportedModel? ReportedModel = null,
+    ReportedModel? ReportedScreenModel = null,
+    string? Vault = null,
+    VaultGrant? VaultGrant = null,
+    bool? VaultCreate = null,
+    VaultGrant? VaultCreateGrant = null,
+    RuntimeSwitch? RuntimeSwitch = null,
+    AgentBoxes? Boxes = null,
+    IReadOnlyList<string>? Expertise = null,
+    string? Spelling = null)
 {
     /// <summary>The id of its account, or null.</summary>
-    [System.Text.Json.Serialization.JsonIgnore]
+    [JsonIgnore]
     public string? AccountId => Lenient.Text(Account);
+
+    /// <summary>The agent's logical identity fields (the Mac's <c>TeamMember.identity</c>).</summary>
+    [JsonIgnore]
+    public AgentIdentityInput Identity => new(Title, Expertise ?? [], AccountId);
+
+    /// <summary>True when other agents run on the same server (the Mac's <c>TeamMember.sharesMachine</c>).</summary>
+    [JsonIgnore]
+    public bool SharesMachine => Placement?.SharedWith is { Count: > 0 };
 }
 
 /// <summary>Where an agent runs (owner API 1.12): its machine, that machine's address, its runtime, and the other agents
@@ -178,4 +231,5 @@ public sealed record RespellAsk(string BaseSha256, string Name, string Spelling)
 
 /// <summary>The answer of the rename (the Mac's ManagerNameReceipt): <c>Agent</c> is the new name, <c>Was</c> the name
 /// that the manager had. A new spelling of the same name has the same answer, with both the agent's name.</summary>
-public sealed record RenameReceipt(bool Ok, string RequestId, string Agent, string Was, string Revision, string Sha256);
+public sealed record RenameReceipt(bool Ok, string RequestId, string Agent, string Was, string Revision, string Sha256,
+                                   string? Server = null, long? Job = null, string? Spelling = null);

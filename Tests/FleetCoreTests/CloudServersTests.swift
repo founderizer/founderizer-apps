@@ -154,6 +154,27 @@ struct CloudServersTests {
             Self.network(slept.now.timeIntervalSince(made) > 3600)
         }, now: { slept.now }, pause: { _ in slept.pass(.seconds(3601)) })
         #expect(woke == .online("100.64.0.31"))
+        // Tailscale calls the new server worker-3-1 beside a worker-3 that was there before: the server is the device
+        // that gave itself the name, and a device that Tailscale calls worker-3 comes first while it is online.
+        let second = #"{"Peer": {"a": {"DNSName": "worker-3.tail1234.ts.net.", "TailscaleIPs": ["100.64.0.40"], "Online": false}, "#
+            + #""b": {"DNSName": "worker-3-1.tail1234.ts.net.", "HostName": "worker-3", "TailscaleIPs": ["100.64.0.32"], "Online": true}}}"#
+        #expect(try await CloudServers.joined("worker-3", since: made, status: { second }, now: { made }, pause: { _ in })
+                == .online("100.64.0.32"))
+        let both = second.replacingOccurrences(of: "\"Online\": false", with: "\"Online\": true")
+        #expect(try await CloudServers.joined("worker-3", since: made, status: { both }, now: { made }, pause: { _ in })
+                == .online("100.64.0.40"))
+        // **A device of that name that was there before the server was made is not the new server** (`before`, the
+        // build's own reading): Tailscale calls the new one worker-3-1, and the old worker-3 must not take its install.
+        let old = Clock(made)
+        let other = try await CloudServers.joined("worker-3", since: made, status: { Self.network(true) },
+                                                  except: ["100.64.0.31"], now: { old.now }, pause: { old.pass($0) })
+        #expect(other == .ended)
+        // The device that gave itself the name is not the new server either when it was there before: the search by
+        // host name (`Device.host`) takes no device of `before`, as the search by name does not.
+        let gone = Clock(made)
+        let stayed = try await CloudServers.joined("worker-3", since: made, status: { second }, except: ["100.64.0.32"],
+                                                   now: { gone.now }, pause: { gone.pass($0) })
+        #expect(stayed == .ended)
     }
 
     /// **A server that joined and that this Mac does not see is told after six minutes, not after the hour**: the
@@ -452,6 +473,15 @@ struct CloudServersTests {
             Self.hetznerType("other", free: ["fsn1"], architecture: "riscv", monthly: "3.0000"),
             Self.hetznerType("ccx13", free: ["nbg1"], memory: 8, monthly: "36.4900", cpuType: "dedicated")))
         let servers = Self.servers(.hetzner, hetzner)
+        // A list of more than one page is read page by page: the one type that fits is on the second page.
+        let paged = Self.hetzner()
+        paged.clear("GET", "/v1/server_types")
+        paged.answer("GET", "/v1/server_types", 200, "{\"server_types\":[\(Self.hetznerType("cx23", free: [], taken: ["fsn1", "nbg1", "hel1"]))],"
+                     + "\"meta\":{\"pagination\":{\"page\":1,\"next_page\":2}}}")
+        paged.answer("GET", "/v1/server_types", 200, Self.hetznerTypes(Self.hetznerType("cpx22", free: ["nbg1"], monthly: "19.4900")))
+        let later = try await Self.servers(.hetzner, paged).offer(use: .hub)
+        #expect(later.type == "cpx22" && later.location == "nbg1")
+        #expect(paged.calls("GET", "/v1/server_types").map(\.query) == ["per_page=50", "per_page=50&page=2"])
         // A hub takes 2 GB: the cheapest type with that much, and at one price the nearest place (Nuremberg for Berlin).
         // Not the cheaper type of 1 GB, on which a release's checks beside the live hub do not fit. Its price has the
         // type, its IPv4 address and its IPv6 address.
@@ -923,6 +953,26 @@ struct CloudServersTests {
             try await Self.make(.hetzner, locked)
         }
         #expect(deleted(locked) == ["/v1/servers/1001", "/v1/servers/1001", "/v1/firewalls/77"])
+        // The server came with its id, and the wait for its create action failed: a server that Hetzner still holds
+        // locked through every deletion of the undo is read for and deleted in the hour after, as one that came late.
+        // Bug: no reads for it, and a billed server ran on with no record that finds it.
+        let locking = Self.hetzner(), lockingReads = Follows()
+        locking.clear("GET", "/v1/actions/501")
+        locking.answer("GET", "/v1/actions/501", 200, "{\"action\":{\"id\":501,\"status\":\"error\","
+                    + "\"error\":{\"code\":\"action_failed\",\"message\":\"image failed\"}}}")
+        locking.answer("GET", "/v1/firewalls/77", 200, "{\"firewall\":{\"id\":77,\"applied_to\":[{\"type\":\"server\","
+                    + "\"server\":{\"id\":1001}}]}}")
+        locking.answer("GET", "/v1/servers", 200, "{\"servers\":[{\"id\":1001,\"name\":\"hub-1\"}]}")
+        locking.clear("DELETE", "/v1/servers/1001")
+        for _ in 0..<CloudServers.removeReads {
+            locking.answer("DELETE", "/v1/servers/1001", 423, "{\"error\":{\"code\":\"locked\",\"message\":\"server is locked\"}}")
+        }
+        locking.answer("DELETE", "/v1/servers/1001", 200, "{\"action\":{\"id\":601,\"command\":\"delete_server\",\"status\":\"running\"}}")
+        let stuck = await #expect(throws: CloudError.self) { try await Self.make(.hetzner, locking, follows: lockingReads) }
+        guard case .leftBehind(.hetzner, _, _)? = stuck else { Issue.record("not left behind: \(String(describing: stuck))"); return }
+        await lockingReads.done()
+        #expect(locking.calls("DELETE", "/v1/servers/1001").count == CloudServers.removeReads + 1)
+        #expect(deleted(locking).last == "/v1/firewalls/77")
     }
 
     /// **A server of another name behind the call's mark is never deleted** (the Door area's SHOULD 1 of 26 November

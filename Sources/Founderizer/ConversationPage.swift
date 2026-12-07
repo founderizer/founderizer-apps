@@ -1,6 +1,75 @@
 import FleetCore
 import SwiftUI
 
+/// **A page's own reads that fail in a row, in one value**: none, or the words of the newest failure with the moment
+/// that the first of them failed, from which one break of them says nothing (`FleetStore.pageReadingIsOld`). They were
+/// two values on each page that reads for itself, the words and the moment, and one could stand without the other.
+enum FailingReads: Equatable {
+    case none
+    case since(ContinuousClock.Instant, words: String)
+
+    /// One more read failed with `words`: a read that fails after another one keeps the moment of the first.
+    mutating func failed(_ words: String, at now: ContinuousClock.Instant = .now) {
+        self = .since(since ?? now, words: words)
+    }
+
+    /// A read answered, or a new visit of the page begins.
+    mutating func answered() { self = .none }
+
+    var since: ContinuousClock.Instant? { if case .since(let since, _) = self { since } else { nil } }
+    var words: String? { if case .since(_, let words) = self { words } else { nil } }
+
+    /// The words of the reads that failed, once they have failed one whole break; nil before that.
+    @MainActor func said(_ store: FleetStore) -> String? {
+        words.flatMap { store.pageReadingIsOld(failedSince: since) ? $0 : nil }
+    }
+}
+
+/// **What the place of a conversation's record shows, in its one order**, for a person's conversation
+/// (`ConversationPage`) and for two agents' (`AgentConversationPage`): the record as a chat once it is read and holds
+/// something; before the first read the loading line, or, once the reads have failed one whole break or the hub does
+/// not answer, the row that says so; and the empty card for a record that is read and holds nothing.
+enum ConversationShows: Equatable {
+    case chat
+    case loading
+    /// The record was never read and cannot be now: the failed row, with the words of the reads that failed.
+    case unavailable(String?)
+    case empty
+
+    static func of(read: Bool, items: Bool, said: String?, hubAnswers: Bool) -> ConversationShows {
+        if read, items { return .chat }
+        if !read { return said == nil && hubAnswers ? .loading : .unavailable(said) }
+        return .empty
+    }
+}
+
+/// **The Pause or the Let it run of one conversation on its way, in one value** (`ConversationPage`): nothing, the
+/// write that runs, or the hub's words for the one that did not go. Each write has a number: an answer that comes after
+/// the page went to another conversation, hub or fleet is that write's own, and changes nothing here.
+enum PauseWrite: Equatable {
+    case idle
+    case sending(Int)
+    case refused(String)
+
+    var busy: Bool { if case .sending = self { true } else { false } }
+    var problem: String? { if case .refused(let words) = self { words } else { nil } }
+
+    /// A press: the number of the write that begins, or nil while one runs.
+    mutating func begin(_ number: Int) -> Bool {
+        guard !busy else { return false }
+        self = .sending(number)
+        return true
+    }
+
+    /// The write `number` ended, with the hub's words where it did not go. False when it is not this page's write any
+    /// more: nothing of its answer is kept then.
+    mutating func ended(_ number: Int, refused words: String? = nil) -> Bool {
+        guard self == .sending(number) else { return false }
+        self = words.map(PauseWrite.refused) ?? .idle
+        return true
+    }
+}
+
 /// One conversation (UI-API.md 1.17): the whole record, oldest first — what the person wrote, what the agent
 /// answered and how it was delivered, what the agent asked the owner, and what the owner answered. The owner only
 /// reads here; the four tools of the locked window are the agent's, and this page sends no message.
@@ -29,18 +98,22 @@ struct ConversationPage: View {
     private var readAt: Date? {
         get { store.reading("conversation.read_at.\(id)") } nonmutating set { store.keep(newValue, as: "conversation.read_at.\(id)") }
     }
-    @State private var readError: String?
-    /// When the first of the reads that failed in a row failed: one break of them says nothing
-    /// (`FleetStore.pageReadingIsOld`).
-    @State private var failedSince: ContinuousClock.Instant?
+    /// The reads of this visit that failed in a row (`FailingReads`): one break of them says nothing.
+    @State private var reads = FailingReads.none
     /// The words of the reads that failed, once they have failed one whole break.
-    private var saidError: String? { readError.flatMap { store.pageReadingIsOld(failedSince: failedSince) ? $0 : nil } }
-    @State private var busy = false
-    @State private var problem: String?
+    private var saidError: String? { reads.said(store) }
+    /// His Pause or Let it run on its way, or the words of the one that did not go (`PauseWrite`).
+    @State private var write = PauseWrite.idle
+    /// The writes that this page began, so that each one has a number of its own.
+    @State private var writes = 0
     private let client = PeopleClient()
 
     private var now: Double { store.state?.time ?? Date().timeIntervalSince1970 }
-    private var canWrite: Bool { store.writesNow && store.state?.db != nil && !busy }
+    private var canWrite: Bool { store.writesNow && store.state?.db != nil && !write.busy }
+    /// What the record's place shows (`ConversationShows`).
+    private var shows: ConversationShows {
+        .of(read: readAt != nil, items: !items.isEmpty, said: saidError, hubAnswers: store.connectionError == nil)
+    }
     /// The head of one conversation, which the Conversations list keeps too when a row opens it.
     static func headName(_ id: Int) -> String { "conversation.head.\(id)" }
 
@@ -55,26 +128,27 @@ struct ConversationPage: View {
                     .accessibilityIdentifier("conversation-pause")
             }
         } chat: {
-            if readAt != nil, !items.isEmpty {
+            if shows == .chat {
                 ReadChat(entries: entries, footer: AnyView(status.padding(.top, 12)), store: store)
             } else {
                 // The first visit, a read that failed, or a conversation with nothing in it yet: a page's blocks under
                 // its name.
                 VStack(alignment: .leading, spacing: FleetSpace.block) {
-                    if readAt == nil, saidError == nil, store.connectionError == nil {
+                    switch shows {
+                    case .loading:
                         // The first visit: nothing of the record until it is read, then all of it in one frame. While
                         // the hub does not answer nothing is read, and the failed row stands in its place.
                         LoadingLine(String(l10n: "Reading the conversation…"))
-                    } else if readAt == nil {
+                    case .unavailable(let said):
                         // Not while the window's notice says the outage (`FleetStore.hubNoticeShows`; fix round 3,
                         // item 33).
                         if !store.hubNoticeShows {
                             FormSection {
-                                FormRow("The conversation is unavailable", symbol: "exclamationmark.circle", warning: saidError)
+                                FormRow("The conversation is unavailable", symbol: "exclamationmark.circle", warning: said)
                                     .accessibilityIdentifier("conversation-failed")
                             }
                         }
-                    } else {
+                    case .chat, .empty:
                         FormSection { FormEmpty("No messages yet", symbol: "bubble.left") }
                     }
                     status
@@ -86,7 +160,9 @@ struct ConversationPage: View {
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
         .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(id)") {
-            readError = nil; failedSince = nil; problem = nil
+            // A new visit: the reads of the one before say nothing to it, and a write of it that still runs is not
+            // this visit's (`PauseWrite.ended`).
+            reads.answered(); write = .idle
             let start = ContinuousClock.now
             while !Task.isCancelled {
                 await read(since: start)
@@ -155,7 +231,7 @@ struct ConversationPage: View {
     }
 
     @ViewBuilder private var status: some View {
-        if let problem {
+        if let problem = write.problem {
             Text(problem).font(FormMetrics.detail).foregroundStyle(.orange).textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("conversation-problem")
         } else if let saidError, readAt != nil, !store.hubNoticeShows {
@@ -188,24 +264,37 @@ struct ConversationPage: View {
             if first, let start { await store.settle(since: start) }
             guard store.hub == hub, store.state?.db == db else { return }
             if let record { head = record }
-            items = fresh; readAt = Date(); readError = nil; failedSince = nil
+            items = fresh; readAt = Date()
+            // The words of this visit's reads are the visit's own: a read that the page's next visit ended says
+            // nothing to that visit (the record itself is kept under its own number, whoever shows it).
+            if !Task.isCancelled { reads.answered() }
         } catch {
+            // A read that the visit's end stopped did not fail.
+            guard !Task.isCancelled else { return }
             if first, let start { await store.settle(since: start) }
-            guard store.hub == hub, store.state?.db == db else { return }
+            guard !Task.isCancelled, store.hub == hub, store.state?.db == db else { return }
             if let record { head = record }
-            readError = People.reason(error); failedSince = failedSince ?? .now
+            reads.failed(People.reason(error))
         }
     }
 
+    /// His Pause or Let it run: one at a time (`PauseWrite`). **Its answer is kept only while the page still shows
+    /// that conversation on that hub and fleet**: the store keeps a conversation's head by its number in the fleet
+    /// that it reads now, so the answer of a write that outlived its page would stand under another fleet's
+    /// conversation of the same number.
     private func pause(_ pause: Bool) async {
         guard canWrite, let db = store.state?.db else { return }
-        busy = true; problem = nil
-        defer { busy = false }
+        let hub = store.hub, shown = id
+        writes += 1
+        let number = writes
+        guard write.begin(number) else { return }
+        var refusal: String?, receipt: Conversation?
         do {
-            let receipt = try await client.conversation(hub: store.hub, database: db, client: store.installation,
-                                                        id: id, pause: pause)
-            if let conversation = receipt.conversation { head = conversation }
-        } catch { problem = People.reason(error) }
+            receipt = try await client.conversation(hub: hub, database: db, client: store.installation,
+                                                    id: shown, pause: pause).conversation
+        } catch { refusal = People.reason(error) }
+        guard store.hub == hub, store.state?.db == db, id == shown, write.ended(number, refused: refusal) else { return }
+        if let receipt { head = receipt }
         await read()
     }
 }
@@ -220,11 +309,10 @@ struct AgentConversationPage: View {
     let agent: String
     let other: String
     let back: () -> Void
-    @State private var failure: String?
-    /// When the first of the reads that failed in a row failed: "Reading the conversation…" stays until they have
-    /// failed one whole break (`FleetStore.pageReadingIsOld`; 17 November 2026).
-    @State private var failedSince: ContinuousClock.Instant?
-    private var saidFailure: String? { failure.flatMap { store.pageReadingIsOld(failedSince: failedSince) ? $0 : nil } }
+    /// The reads of this visit that failed in a row (`FailingReads`): "Reading the conversation…" stays until they
+    /// have failed one whole break (`FleetStore.pageReadingIsOld`; 17 November 2026).
+    @State private var reads = FailingReads.none
+    private var saidFailure: String? { reads.said(store) }
 
     private var kept: [AgentMessage]? { store.reading(AgentMessagesReading.name(agent)) }
     private var messages: [AgentMessage] {
@@ -235,23 +323,26 @@ struct AgentConversationPage: View {
         ReadChatPage(title: People.agentWord(other), back: FleetBack("People", action: back)) {
             EmptyView()
         } chat: {
-            if !messages.isEmpty {
+            let shows = ConversationShows.of(read: kept != nil, items: !messages.isEmpty, said: saidFailure,
+                                             hubAnswers: store.connectionError == nil)
+            if shows == .chat {
                 ReadChat(entries: messages.map { message in
                     .message(ReadChatMessage(id: message.label, ours: message.sender == agent, who: .agent(message.sender),
                                              text: message.text, markdown: true, created: message.created))
                 }, store: store)
             } else {
                 VStack(alignment: .leading, spacing: FleetSpace.block) {
-                    if kept == nil, saidFailure == nil, store.connectionError == nil {
+                    switch shows {
+                    case .loading:
                         LoadingLine(String(l10n: "Reading the conversation…"))
-                    } else if kept == nil {
+                    case .unavailable(let said):
                         if !store.hubNoticeShows {
                             FormSection {
-                                FormRow("The conversation is unavailable", symbol: "exclamationmark.circle", warning: saidFailure)
+                                FormRow("The conversation is unavailable", symbol: "exclamationmark.circle", warning: said)
                                     .accessibilityIdentifier("conversation-failed")
                             }
                         }
-                    } else {
+                    case .chat, .empty:
                         FormSection { FormEmpty("No messages yet", symbol: "bubble.left") }
                     }
                 }
@@ -262,11 +353,14 @@ struct AgentConversationPage: View {
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
         .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent)") {
-            failure = nil; failedSince = nil
+            reads.answered()
             while !Task.isCancelled {
-                switch await AgentMessagesReading.read(store, agent: agent) {
-                case .read: failure = nil; failedSince = nil
-                case .failed(let reason): failure = reason; failedSince = failedSince ?? .now
+                let outcome = await AgentMessagesReading.read(store, agent: agent)
+                // A read that the visit's end stopped did not fail.
+                guard !Task.isCancelled else { return }
+                switch outcome {
+                case .read: reads.answered()
+                case .failed(let reason): reads.failed(reason)
                 case .notAsked: break
                 }
                 do { try await store.nap(3) } catch { return }

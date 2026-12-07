@@ -28,23 +28,23 @@ final class AppAutoUpdate {
     private(set) var failure: String?
     /// The last read that reached the channel.
     private(set) var known: AppUpdateReading?
-    /// Since when every read has failed, or nil while they reach the channel; General says so only after long.
-    private(set) var failingSince: Date?
-    @ObservationIgnored private var failures = 0
-    @ObservationIgnored private var askedAt: Date?
+    /// The reads of the channel in a row (`Reads`): General says that they fail only after long.
+    private(set) var reads = Reads.reaching
+    /// Since when every read has failed, or nil while they reach the channel.
+    var failingSince: Date? { reads.since }
     @ObservationIgnored private var awaySince: Date?
-    /// **He came back to the app since the last read began** (`AppUpdatePolicy.back`; the owner, 16 November 2026: "I
-    /// always have to go to the topbar to check for updates!"): the next read comes at once, so the sidebar's Update
-    /// stands for a build that came while he was away.
-    @ObservationIgnored private var cameBack = false
-    /// **A signal of a new build came since the last read began** (`AppUpdatePolicy.signal`): the Mac that publishes
-    /// the app posts it when a build has ended, and the next read comes at once, so the sidebar's Update stands within
-    /// seconds of the build. Registered once, at `start`.
-    @ObservationIgnored private var signalled = false
-    @ObservationIgnored private var listens = false
-    @ObservationIgnored private var signalToken: Int32 = 0
+    /// **What asks for the next read at once** (`Nudge`), since the last read began.
+    @ObservationIgnored private var nudges: Set<Nudge> = []
+    /// When the last timed read began, and the place that it asked (`Schedule`).
+    @ObservationIgnored private(set) var schedule = Schedule()
+    /// What runs now (`Work`): one read or one install at a time.
+    @ObservationIgnored private(set) var work = Work.idle
+    /// The presses and reads that wait for their turn (`take`), resumed when the work that runs ends (`give`).
+    @ObservationIgnored private var turns: [CheckedContinuation<Void, Never>] = []
+    /// How many of them have not begun yet: the timed path begins nothing before them (`tick`).
+    @ObservationIgnored private var takers = 0
+    @ObservationIgnored private let signal = Signal()
     @ObservationIgnored private var automatic = false
-    @ObservationIgnored private var working = false
     @ObservationIgnored private let running = AppVersion.running
     @ObservationIgnored private let installer = AppUpdateInstaller()
     /// **The build that waited when the app last quit** (`WaitingBuild`, kept with the fleet's reading; review B, round 3
@@ -56,19 +56,77 @@ final class AppAutoUpdate {
     /// **The setup's first page shows, and no install of it began** (`FirstRunView`, `AppUpdatePolicy.setupHolds`): before
     /// any hub answered, the only time a build goes in by itself.
     @ObservationIgnored var setupAtRest = false
-    /// The last read was made before any hub answered: our channel, with no fleet and no switch of a fleet.
-    @ObservationIgnored private var readBeforeHub = false
     /// **Each read of our channel, for the day's error report** (W17, `AppHealth.update`): what the last one that reached
     /// it said, and since when reads fail. A failed install is kept apart, with its build (`AppUpdateTries`).
     @ObservationIgnored private(set) var facts = AppUpdateFacts()
+
+    /// **The reads of the channel in a row**: they reach it, or they fail since the first failure of the row, so many
+    /// times (the next one comes sooner, `AppUpdatePolicy.shouldAsk`). One value: a count never stands without its time.
+    enum Reads: Equatable {
+        case reaching
+        case failing(since: Date, count: Int)
+
+        var since: Date? { if case .failing(let since, _) = self { since } else { nil } }
+        var failures: Int { if case .failing(_, let count) = self { count } else { 0 } }
+
+        mutating func failed(now: Date = Date()) { self = .failing(since: since ?? now, count: failures + 1) }
+    }
+
+    /// **What asks for the next read at once.** `cameBack`: he came back to the app (`AppUpdatePolicy.back`; the owner,
+    /// 16 November 2026: "I always have to go to the topbar to check for updates!"), so the sidebar's Update stands for a
+    /// build that came while he was away. `signal`: the Mac that publishes the app posted that a build has ended
+    /// (`AppUpdatePolicy.signal`), so the sidebar's Update stands within seconds of the build.
+    enum Nudge: Hashable { case cameBack, signal }
+
+    /// **The place that a read of the channel asks**: our channel before any hub answered this Mac, or one hub's records,
+    /// with its fleet's channel, track and switch.
+    enum Source: Equatable {
+        case beforeHub
+        case hub(URL, database: String)
+
+        /// Where `store` reads now, or nil while a hub that answered before does not answer.
+        @MainActor static func of(_ store: FleetStore) -> Source? {
+            if let database = store.state?.db { return .hub(store.hub, database: database) }
+            return store.hubAnsweredBefore ? nil : .beforeHub
+        }
+    }
+
+    /// **When the last timed read began, and the place that it asked.** A read of another place makes what the last one
+    /// found meaningless (`moved`): two hubs, or a hub's records rebuilt, have two fleets' channels, tracks and switches.
+    struct Schedule: Equatable {
+        private(set) var askedAt: Date?
+        private(set) var source: Source?
+
+        mutating func asked(_ source: Source, at now: Date) { askedAt = now; self.source = source }
+
+        /// The store reads `now`: true when the last read asked another place, whose findings then go; the next read
+        /// comes at once.
+        mutating func moved(to now: Source) -> Bool {
+            guard let source, source != now else { return false }
+            self = Schedule()
+            return true
+        }
+    }
+
+    /// **What runs now, one at a time**: a read of our channel (the timed one, or Founderizer › Check for Updates…), or
+    /// an install (by itself, or his press). A press that comes while one runs waits for its turn (`take`): it polled
+    /// every 250 ms, and Check for Updates… read beside a timed read.
+    enum Work: Equatable { case idle, reading, installing }
+
+    /// The registration of the signal of a new build, cancelled with this model: each store of a test makes one.
+    private final class Signal: @unchecked Sendable {
+        var token: Int32 = 0
+        var listens = false
+        deinit { if listens { notify_cancel(token) } }
+    }
 
     /// The build kept with the fleet's last reading, as the store starts. Only a build that reads the channel draws
     /// from it: a development build never asks, so nothing would ever replace it.
     func start(kept: WaitingBuild?) {
         keptWaiting = KeptReading(installer.team != nil ? kept : nil)
-        guard !listens else { return }
-        listens = notify_register_dispatch(AppUpdatePolicy.signal, &signalToken, .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.signalled = true }
+        guard !signal.listens else { return }
+        signal.listens = notify_register_dispatch(AppUpdatePolicy.signal, &signal.token, .main) { [weak self] _ in
+            MainActor.assumeIsolated { _ = self?.nudges.insert(.signal) }
         } == NOTIFY_STATUS_OK
     }
 
@@ -79,12 +137,20 @@ final class AppAutoUpdate {
     /// one the channel offers, or the one that waited when the app last quit, while it is newer than this one.
     var buildWaits: Bool { waiting != nil || known?.offered == true || keptWaiting.reading?.waits(over: running) == true }
 
+    /// **His press of Update and Restart** (`pressInstall`): at rest, going with the step that it is at, or stopped with
+    /// why. One value: the sidebar's Update never says a step and Try again at once.
+    enum Press: Equatable {
+        case atRest
+        case going(AppUpdateInstaller.Step)
+        case stopped(String)
+    }
+    private(set) var press = Press.atRest
     /// **What his press of Update and Restart does now** (`pressInstall`), or nil at rest: the download, then its check
     /// and swap. The sidebar's Update says it.
-    private(set) var pressed: AppUpdateInstaller.Step?
+    var pressed: AppUpdateInstaller.Step? { if case .going(let step) = press { step } else { nil } }
     /// Why his last press of Update and Restart stopped. The sidebar's Update then says Try again, with this under the
     /// pointer.
-    private(set) var pressFailure: String?
+    var pressFailure: String? { if case .stopped(let words) = press { words } else { nil } }
 
     /// **Update and Restart of the window that the sidebar's Update opens** (`UpdateDialog`; the owner, 15 November 2026:
     /// "a small confirmation modal to update, and be able to do it from there"): the build that the window named goes in
@@ -93,53 +159,52 @@ final class AppAutoUpdate {
     /// under the pointer. Until that day one press of the banner did this with no question.
     func pressInstall(_ build: AppManifest) async {
         guard pressed == nil else { return }
-        pressFailure = nil
-        pressed = .downloading(-1)
-        // A step that arrives after a failure was said must not bring the steps back.
+        press = .going(.downloading(-1))
         let failure = await installNow(build) { step in
-            Task { @MainActor [weak self] in
-                if let self, self.pressed != nil { self.pressed = step }
-            }
+            Task { @MainActor [weak self] in self?.stepped(step) }
         }
         guard let failure else { return }
-        pressed = nil
-        pressFailure = failure
+        press = .stopped(failure)
+    }
+
+    /// A step that arrives after a failure was said must not bring the steps back.
+    private func stepped(_ step: AppUpdateInstaller.Step) {
+        if case .going = press { press = .going(step) }
     }
 
     func tick(store: FleetStore) {
         let now = Date()
         let active = NSApplication.shared.isActive
-        if active, awaySince != nil { cameBack = true }
+        if active, awaySince != nil { nudges.insert(.cameBack) }
         awaySince = active ? nil : (awaySince ?? now)
         let published = installer.team != nil
-        guard !working, published, !AppFolders.build.isolated else { return }
+        // A press or a read of Check for Updates… that waits for its turn goes first.
+        guard work == .idle, takers == 0, published, !AppFolders.build.isolated else { return }
         // **Before any hub answered this Mac** (the first run): the read goes to our channel, as for a Mac that has just
         // downloaded the app (the owner's yes of 14 November 2026). When a hub answers, what that read found waits for the
         // hub's own read, which has the fleet's channel, its track and its switch.
-        let beforeHub = store.state == nil && !store.hubAnsweredBefore
-        if readBeforeHub, !beforeHub {
-            readBeforeHub = false
-            askedAt = nil
+        let source = Source.of(store)
+        let beforeHub = source == .beforeHub
+        // **Another place than the last read asked** (a hub after the first run's read, another hub, or a hub's records
+        // rebuilt): what that read found was that place's, so it goes, and the next read comes at once. Nothing installs
+        // until the new place's read answered.
+        if let source, schedule.moved(to: source) {
             waiting = nil
+            automatic = false
         }
-        if AppUpdatePolicy.shouldAsk(lastAsked: askedAt, failures: failures, cameBack: cameBack, signalled: signalled,
-                                     now: now) {
-            if beforeHub {
-                askedAt = now
-                cameBack = false
-                signalled = false
-                working = true
+        if AppUpdatePolicy.shouldAsk(lastAsked: schedule.askedAt, failures: reads.failures,
+                                     cameBack: nudges.contains(.cameBack), signalled: nudges.contains(.signal), now: now) {
+            switch source {
+            case .beforeHub?:
+                read(.beforeHub, at: now)
                 Task { await askBeforeHub(store: store) }
+            case .hub(let hub, let database)?:
+                guard store.isFresh, store.state?.ui_features?.contains(ReleaseState.feature) == true else { return }
+                read(.hub(hub, database: database), at: now)
+                Task { await ask(hub: hub, database: database, store: store) }
+            case nil:
                 return
             }
-            guard store.isFresh, let database = store.state?.db,
-                  store.state?.ui_features?.contains(ReleaseState.feature) == true else { return }
-            askedAt = now
-            cameBack = false
-            signalled = false
-            working = true
-            let hub = store.hub
-            Task { await ask(hub: hub, database: database, store: store) }
             return
         }
         let setup = AppUpdatePolicy.setupHolds(beforeHub: beforeHub, setupAtRest: setupAtRest,
@@ -148,8 +213,31 @@ final class AppAutoUpdate {
               AppUpdatePolicy.shouldInstall(automatic: automatic, published: published, offered: true,
                                             awaySince: awaySince,
                                             busy: Self.busy(store: store, setup: setup), now: now) else { return }
-        working = true
+        work = .installing
         Task { await install(build) }
+    }
+
+    /// A timed read of `source` begins: what asked for it at once is answered.
+    private func read(_ source: Source, at now: Date) {
+        schedule.asked(source, at: now)
+        nudges = []
+        work = .reading
+    }
+
+    /// **Waits for the turn, then begins `next`**: the read or the install that runs ends first (`give`). No naps.
+    func take(_ next: Work) async {
+        takers += 1
+        defer { takers -= 1 }
+        while work != .idle { await withCheckedContinuation { turns.append($0) } }
+        work = next
+    }
+
+    /// The work that ran ends: the next that waits for its turn begins.
+    func give() {
+        work = .idle
+        let waiting = turns
+        turns = []
+        for turn in waiting { turn.resume() }
     }
 
     /// **What holds the app's own restart** (`tick`): a request of his that is on its way or waits, the setup, and what
@@ -167,16 +255,27 @@ final class AppAutoUpdate {
             || store.restore.running
     }
 
+    /// The store still reads the place that a read asked, so its answer is that place's: a hub that does not answer for
+    /// a moment is still that place.
+    private func still(_ source: Source, _ store: FleetStore) -> Bool {
+        guard let now = Source.of(store) else {
+            if case .hub(let hub, _) = source { return store.hub == hub }
+            return false
+        }
+        return now == source
+    }
+
     /// The read before any hub answered: our channel, with no fleet id and not the early track. There is no fleet yet,
     /// so no switch of one: a new fleet takes its releases by itself until he turns that off (`releases_automatic` of the
     /// hub), and so does this app until then.
     private func askBeforeHub(store: FleetStore) async {
-        defer { working = false }
+        defer { give() }
         let reading = await AppUpdateChannel().read(installed: running, earlier: listed)
         facts.read(reading)
+        // A hub that answered meanwhile decides with its own read (`tick`).
+        guard still(.beforeHub, store) else { return }
         guard !reading.unreachable else { failed(); return }
         automatic = true
-        readBeforeHub = true
         reached(reading)
         waiting = reading.offered ? reading.manifest : nil
         decided(store, reading)
@@ -184,8 +283,11 @@ final class AppAutoUpdate {
 
     /// **Founderizer › Check for Updates…** (`UpdateCheck`): one read of our channel now, as the timed read asks it —
     /// with the fleet's channel, id and track from the hub, or from its last reading when the hub does not answer, and
-    /// our channel's defaults before any hub answered. It decides nothing about what installs by itself.
+    /// our channel's defaults before any hub answered. It decides nothing about what installs by itself. It takes its
+    /// turn (`take`): never beside a timed read, whose answer it would cross.
     func readNow(store: FleetStore) async -> AppUpdateReading {
+        await take(.reading)
+        defer { give() }
         var releases: ReleaseState?
         if let database = store.state?.db {
             releases = try? await HubClient().releases(hub: store.hub, database: database)
@@ -200,35 +302,40 @@ final class AppAutoUpdate {
     }
 
     /// **Update and Restart** of that window: the build goes in as the path with no press puts it in, and the app
-    /// starts again at once, because he pressed it. One install at a time: it waits for a read or an install of that
-    /// path that runs. The words of a failure, or nil when the app restarts.
+    /// starts again at once, because he pressed it. One install at a time: it takes its turn after a read or an install
+    /// of that path that runs (`take`). The words of a failure, or nil when the app restarts.
     func installNow(_ build: AppManifest,
                     progress: @escaping @Sendable (AppUpdateInstaller.Step) -> Void) async -> String? {
-        while working {
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return nil }
-        }
-        working = true
-        defer { working = false }
+        await take(.installing)
+        defer { give() }
+        // A press whose task ended while it waited puts nothing in, and says so: nil is the restart.
+        guard !Task.isCancelled else { return Self.stopped }
         do {
             try await installer.install(build, progress: progress)
             AppAutoUpdate.relaunch(installer.bundle)
             return nil
         } catch {
             AppUpdateTries.failed(build: build.build, error: error)
-            return (error as? LocalizedError)?.errorDescription
-                ?? String(l10n: "The update stopped, and nothing on this Mac changed.")
+            return (error as? LocalizedError)?.errorDescription ?? Self.stopped
         }
     }
 
+    private static var stopped: String { String(l10n: "The update stopped, and nothing on this Mac changed.") }
+
     private func ask(hub: URL, database: String, store: FleetStore) async {
-        defer { working = false }
-        guard let releases = try? await HubClient().releases(hub: hub, database: database) else { failed(); return }
+        defer { give() }
+        let source = Source.hub(hub, database: database)
+        let releases = try? await HubClient().releases(hub: hub, database: database)
+        // The answer of a hub that the app left is not this hub's (`tick` asks the new one at once).
+        guard still(source, store) else { return }
+        guard let releases else { failed(); return }
         automatic = releases.automatic
         guard automatic else { waiting = nil; reached(nil); decided(store, nil); return }
         let reading = await AppUpdateChannel(channel: releases.channel, fleet: releases.entitlement.fleet,
                                              early: releases.early ?? false)
             .read(installed: running, earlier: listed)
         facts.read(reading)
+        guard still(source, store) else { return }
         guard !reading.unreachable else { failed(); return }
         reached(reading)
         waiting = reading.offered ? reading.manifest : nil
@@ -250,20 +357,18 @@ final class AppAutoUpdate {
     /// A read that failed: the next one comes sooner, nothing this launch knows changes, and the build kept from the last
     /// launch goes (`keptWaiting`).
     private func failed() {
-        failures += 1
-        failingSince = failingSince ?? Date()
+        reads.failed()
         keptWaiting.readFailed()
     }
 
     /// A read that answered: the usual pace again, and the channel's answer kept.
     private func reached(_ reading: AppUpdateReading?) {
-        failures = 0
-        failingSince = nil
+        reads = .reaching
         if let reading { known = reading }
     }
 
     private func install(_ build: AppManifest) async {
-        defer { working = false }
+        defer { give() }
         do {
             try await installer.install(build)
             failure = nil
@@ -272,8 +377,7 @@ final class AppAutoUpdate {
             AppAutoUpdate.relaunch(installer.bundle, front: NSApp.isActive)
         } catch {
             AppUpdateTries.failed(build: build.build, error: error)
-            failure = (error as? LocalizedError)?.errorDescription
-                ?? String(l10n: "The update stopped, and nothing on this Mac changed.")
+            failure = (error as? LocalizedError)?.errorDescription ?? Self.stopped
             waiting = nil
         }
     }

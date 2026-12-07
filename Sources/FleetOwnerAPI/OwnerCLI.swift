@@ -90,6 +90,24 @@ public enum ProgramPlace {
         guard let target = realPath(link(home: home).path) else { return nil }
         return bundle(of: URL(fileURLWithPath: target)).flatMap(build(of:))
     }
+
+    /// **Whether a macOS sandbox (Seatbelt) keeps this process from the network**: the one in which Codex runs each
+    /// command with no network, or one like Claude Code's, whose network goes only to its proxy (which this program's
+    /// URLSession does not take). `sandbox_check` of libsystem_sandbox for the operation `network-outbound` with no
+    /// filter answers 1 there, and 0 in a plain shell, in Codex's sandbox with network access, and in a sandbox that
+    /// allows everything, where this program works (read on macOS 27 with a probe, 3 December 2026). Its symbol is
+    /// looked up, so a macOS without it, or no answer (-1, also for a wrong name of the operation), gives false. The C
+    /// function is variadic: called with no filter it reads no further argument, so this three-argument form is safe;
+    /// a filter argument must not be passed through it (on arm64 a variadic argument goes on the stack). A profile that
+    /// denies the network only by a filter (`(deny network-outbound (remote ip "*:*"))`) is not found: those of Codex
+    /// and of Claude Code are; nor is one that allows the network but denies the lookup of `com.apple.trustd.agent`,
+    /// where the signature check still fails (no client is known to do that). `pid`: this process, or another one,
+    /// which a test reads from outside.
+    public static func sandboxBlocksNetwork(pid: pid_t = getpid()) -> Bool {
+        typealias Check = @convention(c) (pid_t, UnsafePointer<CChar>?, Int32) -> Int32
+        guard let symbol = dlsym(dlopen(nil, RTLD_NOW), "sandbox_check") else { return false }
+        return unsafeBitCast(symbol, to: Check.self)(pid, "network-outbound", 0) == 1
+    }
 }
 
 /// **The program's calls**: `call`, `write`, `mcp --set owner`, `tools [name]`, `connect` and `guide`. `main` gives it this Mac;
@@ -108,6 +126,23 @@ public enum OwnerCLI {
     /// Exit statuses: a refusal is 1, a wrong use of the program is 2.
     public static let refused: Int32 = 1
     public static let wrongUse: Int32 = 2
+
+    /// **The words in a sandbox of the agent's client that blocks the network** (`ProgramPlace.sandboxBlocksNetwork`).
+    /// In Codex's sandbox with no network the check of this program's Developer ID signature fails too, because that
+    /// profile also denies the lookup of `com.apple.trustd.agent`, which the check needs (a reader's probe: a profile
+    /// that denies only that lookup fails the check, one that denies only the network does not; Codex's sandbox with
+    /// network passes it). So there the program takes itself for a development build and reads the development copy's
+    /// setting of the hub and its folder: `call fleet_overview` said that a Mac with a fleet had no
+    /// fleet yet, `call setup_state` that the app did not run while it ran, and `connect` named the bundle's path in
+    /// place of `~/.founderizer/cli`. The install page's `curl` said "Could not resolve host" there, which an agent told
+    /// the owner was a fault of their DNS (3 December 2026). So `call`, `write`, `guide` and `connect` refuse there with
+    /// these words, before they read, send or print anything.
+    public static let inSandbox = "This command ran in a sandbox of your client that blocks the network (Codex runs "
+        + "each command in one), where this program cannot reach the Founderizer app or the fleet and would give false "
+        + "answers, so it did nothing. Run the same command again outside the sandbox (in Codex: with escalated "
+        + "permissions, which the owner approves), and every other command of this program too. The tools of the "
+        + "founderizer MCP server, when this session has them, run outside the sandbox already. In such a sandbox, an "
+        + "error such as \"Could not resolve host\" is no fault of the owner's Mac or network."
 
     /// The page of `fleet_read` that `call` leaves out: its QR links a WhatsApp account to the fleet, and the owner reads
     /// it in the app. The MCP form passes it with the other pages (plan 3.3, one accepted difference).
@@ -145,16 +180,27 @@ public enum OwnerCLI {
     /// One run of the program. `input`: the next line of standard input, or nil at its end. `announce`: tells the
     /// running app that an agent started the guide (`OwnerGuide.announce` in `main`; a test's own, which posts
     /// nothing). `front`: then asks macOS to bring the app of this bundle to the front (`AppLink.front` in `main`).
+    /// `sandboxed`: whether a sandbox keeps the process from the network, read by default here and not in `main`, so
+    /// that no caller can leave it out (a test gives its own): then `call`, `write`, `guide` and `connect` refuse with
+    /// `inSandbox`, after a wrong use (exit status 2) and before anything else. `tools` and `help` read only the bundle,
+    /// and the MCP form is a server that the client starts outside its sandbox. A test that leaves `sandboxed` out gets
+    /// the real check: run in such a sandbox it gets the refusal, where most such tests, whose stand-in hub is on
+    /// loopback, would fail anyway (Codex's sandbox denies loopback too).
     /// Returns the exit status.
     public static func run(arguments: [String], executable: URL, context: @autoclosure () -> OwnerContext,
                            version: String, input: () -> String?, output: @escaping @Sendable (String) -> Void,
-                           errors: (String) -> Void, announce: () -> Void = {}, front: () -> Void = {}) -> Int32 {
+                           errors: (String) -> Void, announce: () -> Void = {}, front: () -> Void = {},
+                           sandboxed: () -> Bool = { ProgramPlace.sandboxBlocksNetwork() }) -> Int32 {
         guard let verb = arguments.first else {
             errors(usage)
             return 2
         }
         switch verb {
         case "connect":
+            if sandboxed() {
+                errors(inSandbox)
+                return refused
+            }
             let path = connectPath(executable: executable, home: context().home)
             output("Claude Code:")
             output("  " + connectLines(path: path)[0])
@@ -168,6 +214,10 @@ public enum OwnerCLI {
             guard arguments.count == 1 else {
                 errors("founderizer-cli guide takes no other word.")
                 return wrongUse
+            }
+            if sandboxed() {
+                errors(inSandbox)
+                return refused
             }
             // An agent following a development copy's guide must run that same program for each call.
             let guide = FleetClientBuild.current.isolated
@@ -202,6 +252,10 @@ public enum OwnerCLI {
                     return wrongUse
                 }
                 callArguments = given
+            }
+            if sandboxed() {
+                errors(inSandbox)
+                return refused
             }
         }
         if verb == "mcp" {

@@ -170,6 +170,40 @@ private func names(_ text: String, given: [String] = []) -> [String: CardNames.T
     #expect(CardNames.Target(url: try #require(URL(string: "https://github.com/acme/web"))) == nil)
 }
 
+/// **A link that is not one of the app's own opens outside the app only as a public web page of https** (the Door area's
+/// finding of 1 December 2026, one rule for the three apps): words of the hub or an agent that link `vnc://` would open
+/// Screen Sharing at an address of their choice, which asks for the owner's name and password; `ssh://` Terminal;
+/// `file://` a file of the Mac; `https://name@host` passes a sign-in; https to an address or a name of the owner's LAN
+/// or tailnet can act on a service there (2 December 2026). Such a link is plain words, and the app's own links stay.
+/// The bugs: a scheme of another app, or a host of the owner's network, that opens or looks like a link, or a public
+/// web page that no longer opens.
+@Test func onlyAWebPageOfHttpsOpensOutsideTheApp() throws {
+    let shut = ["vnc://203.0.113.5", "ssh://root@203.0.113.5", "file:///etc/hosts", "made-up-scheme://anything",
+                "x-apple.systempreferences:com.apple.preference.security", "mailto:someone@example.com",
+                "javascript:alert(1)", "http://example.com/", "https://someone@example.com/",
+                "https://someone:secret@example.com/", "https://%FF:%FF@example.com/", "https://%FF@example.com/",
+                "https:no-host", "page/two", "founderizer-card://agent/nova",
+                // the owner's own network (the Door area, 2 December 2026): an address, a single label, a local name
+                "https://192.168.1.1/", "https://100.64.0.1/", "https://[fe80::1]/", "https://0x7f.1/",
+                "https://router.local/", "https://ROUTER.LOCAL./", "https://hub.tail1234.ts.net/", "https://localhost/",
+                "https://localhost:8443/", "https://intranet/", "https://nas/", "https://box.internal/",
+                "https://nas.home.arpa/", "https://pi.lan/", "https://dev.localhost/", "https://example..com/",
+                "https://nas.localdomain/", "https://wiki.intranet/", "https://mail.corp/"]
+    for link in shut {
+        #expect(!CardNames.opensOutside(try #require(URL(string: link))), "\(link)")
+    }
+    for link in ["https://github.com/acme/web", "HTTPS://example.com/a?b=c", "https://docs.example.com:8443/guide",
+                 "https://example.com./", "https://xn--bcher-kva.example/"] {
+        #expect(CardNames.opensOutside(try #require(URL(string: link))), "\(link)")
+    }
+    let words = MessageBlock.inline("[the screen](vnc://203.0.113.5), [the page](https://example.com/) and "
+                                    + "[Nova](founderizer-card://agent/nova)")
+    let kept = CardNames.linksThatOpen(words)
+    #expect(String(kept.characters) == String(words.characters))
+    #expect(kept.runs[\.link].compactMap { $0.0?.absoluteString }
+            == ["https://example.com/", "founderizer-card://agent/nova"])
+}
+
 /// A knowledge file of the owner's is its path (the owner, 20 November 2026: "referencing knowledge files would be very
 /// nice too", and "Yes, as drawn"): in words, or as the whole of an inline code, as agents write a path. A path that the
 /// book does not hold, or one inside a longer code, stays words: a badge that opens no file is worse than none.

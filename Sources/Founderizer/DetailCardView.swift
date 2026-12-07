@@ -91,6 +91,8 @@ struct TaskDetail: View {
                 // His feedback on the task stands at the thread's end, after its result, from the frame he sends it
                 // (`FeedbackRows`), and the thread follows each new row of it to its end.
                 let feedbackRows = state.messages(aboutTask: task.id)
+                // each message's replies, read once for the count and the rows (`FeedbackRows.repliesByMessage`)
+                let replies = FeedbackRows.repliesByMessage(feedbackRows, in: state)
                 let going = feedback.flatMap { store.feedbackOnItsWay($0, kept: feedbackSent) }.map { !$0.text.isEmpty } == true
                 let quoteComposer = guides ? FleetStore.stageKey(task: task.id, database: state.db)
                     : feedback.map { FleetStore.stageKey(about: $0.about, database: state.db) }
@@ -98,9 +100,10 @@ struct TaskDetail: View {
                          top: back == nil ? Self.top : FleetSpace.underBand,
                          after: { selection in
                              FeedbackRows(store: store, messages: feedbackRows, state: state, feedback: feedback,
-                                          sent: feedbackSent, selection: selection)
+                                          sent: feedbackSent, selection: selection, replies: replies)
                          },
-                         afterCount: feedbackRows.count + feedbackRows.reduce(0) { $0 + state.replies(to: $1).count } + (going ? 1 : 0))
+                         afterCount: feedbackRows.count + feedbackRows.reduce(0) { $0 + (replies[$1.id]?.count ?? 0) }
+                             + (going ? 1 : 0))
                     .id("\(store.hub)/\(task.id)")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .quotableMessages(composer: quoteComposer ?? "", store: store, enabled: quoteComposer != nil)

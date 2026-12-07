@@ -47,7 +47,9 @@ struct ChatWaitingTests {
         #expect(unknown?.detail == "Worker4 is at its usage limit.")
         #expect(unknown?.moving == false)
         // Its mark is the board's hourglass, as on every screen that shows a usage limit (fix round 3).
-        #expect(waiting?.symbol == "hourglass")
+        #expect(waiting?.symbol == "hourglass" && waiting?.reason == .limited)
+        // The mark reads why it waits, never its words: in another language a usage limit keeps its hourglass.
+        #expect(ChatWaiting(says: "Límite de uso", moving: false, reason: .limited).symbol == "hourglass")
     }
 
     @Test func aMachineThatHasGoneQuietSaysSoAndSaysTheMessageIsKept() {

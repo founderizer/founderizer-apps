@@ -325,7 +325,7 @@ public sealed class SetupStore : IDisposable
         Go(SetupPage.AiProvider);
     }
 
-    /// <summary>A press on a card of the manager's AI provider: on to "Your fleet's servers".</summary>
+    /// <summary>A press on a card of the manager's AI provider: on to "Your team’s servers".</summary>
     public void ChooseAi(string provider)
     {
         if (!AiChoices.Contains(provider)) return;
@@ -337,7 +337,7 @@ public sealed class SetupStore : IDisposable
     /// <summary>The slider's step.</summary>
     public void MoveSlider(ServersStep step) => Set(s => s with { ServersStep = step });
 
-    /// <summary>Continue of "Your fleet's servers": on to the VPS page, with this PC's network and the fleet's key first
+    /// <summary>Continue of "Your team’s servers": on to the VPS page, with this PC's network and the fleet's key first
     /// when they are missing.</summary>
     public void ChooseServers()
     {

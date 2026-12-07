@@ -201,7 +201,7 @@ public enum OwnerGuide {
 
         - **"Your own team of AI agents"**. This is the app's first page, so the app did not go on by itself. The owner
           presses "Set it up yourself", and you lead them through the pages that follow.
-        - **"Paste this in ..."**. This is the page that gave the owner your prompt. The owner presses "Back" and then
+        - **"Your setup prompt"**. This is the page that gave the owner your prompt. The owner presses "Back" and then
           "Set it up yourself".
         - **"Help improve Founderizer"**. This is the first page of the setup. The owner chooses whether the app sends
           anonymous usage data to Founderizer: error codes, versions and counts, never their work, names or keys. "Send
@@ -212,15 +212,15 @@ public enum OwnerGuide {
           leads the team and is the owner's main assistant. The owner types the name that they want for it, or keeps
           the name that the page suggests, and presses "Continue". The name is the owner's choice: do not choose it
           for them.
-        - **"Manager's AI provider"** (with the manager's own name, when it has another one). The owner chooses the
+        - **"Manager’s AI provider"** (with the manager's own name, when it has another one). The owner chooses the
           subscription that the manager uses: Codex for a ChatGPT plan, Claude Code for a Claude plan. The owner signs
-          in later, when the manager's server runs. A press on a card is the owner's choice and opens the next page, so
-          you press nothing on this page and do not choose for them. After it, `setup_state` gives the choice as
+          in later, when the manager's server runs. A press on a provider is the owner's choice and opens the next page,
+          so you press nothing on this page and do not choose for them. After it, `setup_state` gives the choice as
           `ai_provider` in `first_run`: `claude` or `codex`.
-        - **"Your fleet's servers"**. The owner chooses how many servers the fleet has, on a slider with three steps.
+        - **"Your team’s servers"**. The owner chooses how many servers the fleet has, from three steps.
           Fewer servers cost less at the provider, and more servers keep the agents apart. One server: everything
           runs on it, and an agent that breaks out of its account can reach every key of the fleet. Two servers: the
-          hub and its keys have a server of their own, so such an agent reaches the other agents and not those keys.
+          hub and its keys have a server of their own, and such an agent can reach the other agents on its server.
           One for each agent: such an agent finds nothing else on its server. The page shows no price: the
           provider's page after it does. The choice is the owner's. Say what each step means for them when they ask,
           and do not choose a step for them. The owner presses "Continue". After it, `setup_state` gives the choice
@@ -233,13 +233,14 @@ public enum OwnerGuide {
           choice is the owner's. When they ask which one to take, do not send the question back: say what the cards' lines
           mean for them (the lowest price, the easiest start, a place near them). You may say which card fits what the
           owner told you, as a suggestion, and then you wait for the owner's own choice.
-        - **"Connect Tailscale"** or **"Waiting for Tailscale"**. Tailscale must run on this Mac and be signed in. The page
-          opens it. The owner signs in to Tailscale in the browser, with a new account if they have none.
+        - **"Connect your Mac"** or **"Waiting for Tailscale"**. Tailscale must run on this Mac and be signed in. The
+          owner presses "Connect Tailscale", which opens it. The owner signs in to Tailscale in the browser, with a new
+          account if they have none.
         - **"Your Tailscale key"**. The page lists the steps and a link to Tailscale's own Keys page. The owner makes the
           key there and pastes it into the app's field. You never see it.
         - **"Your Hetzner token"** (or DigitalOcean, Vultr, Akamai). The page lists the steps and the link. The owner makes
           the token at the provider and pastes it into the app's field. You never see it.
-        - **"Your fleet"**. The page shows the fleet as "Your fleet's servers" drew it, with the size and the price for a
+        - **"Your fleet"**. The page shows the fleet as "Your team’s servers" drew it, with the size and the price for a
           month under each server that the press makes. Say each price, and say what the press rents: "Make the server"
           rents the one server; "Make 2 servers" rents the hub's server and the manager's own server, which joins the
           fleet while the hub installs. Under each server, its provider, type and price open a list: that provider's
@@ -278,7 +279,7 @@ public enum OwnerGuide {
           server already.
         - **"Sign in to Codex"** or **"Sign in to Claude Code"**. The page shows the steps of the sign-in, with a link.
           The owner signs in on the provider's own page, and copies one code between that page and the app, as the steps
-          say. You never see the code. When the setup shows "Manager's AI provider" again (the owner went back, or the
+          say. You never see the code. When the setup shows "Manager’s AI provider" again (the owner went back, or the
           first run did not ask), the owner chooses there as on the first run's page.
         - After the sign-in the manager writes its first message to the owner in the app. The setup is done.
 
@@ -801,7 +802,8 @@ public enum OwnerGuide {
             this Mac is not on its private network, the app cannot see that server. With the row of that hub's
             server in the list that shows, the press on "Make the server" then makes nothing, and the line over
             it says "This Mac is not on your private network. Open Tailscale, then press again." In the list of
-            another provider or of another project, and on "Your fleet", that press rents a server also then.
+            another provider or of another project, and on "Your fleet", that press rents nothing then either, and
+            the same line shows: a new server gets its name only from a reading of this Mac's network.
             The owner opens Tailscale on this Mac and connects it. Do not ask for the second press at once: after
             some seconds the owner reads that row to you, and the rule above for a row that says "Made for your
             hub" holds. While that row does not say "Made for your hub" with Tailscale connected, the first press

@@ -228,4 +228,50 @@ struct HubShareMoveTests {
         #expect(AgentSetupView.moveStop(error: nil, agent: "nova", mover: "nova", moving: true, words: "Stopped.") == nil)
         #expect(AgentSetupView.moveStop(error: nil, agent: "nova", mover: "juno", moving: false, words: "Stopped.") == nil)
     }
+
+    /// The root step of a test, held until the test lets it end.
+    @MainActor final class Gate { var open = false }
+
+    /// **The step's one state** (`HubShareModel.Phase`): no read of the page's wait stops a step that runs, a Continue
+    /// that the hub took ends the wait of a step that ended well, the slider's own move takes the words of a stop and
+    /// leaves the step stopped, and words stand only over a stop. Flags that let a read stop a running step (the slider
+    /// showed over a step that went on), a `taken` that kept the wait before it, or words with no stop fail here.
+    @Test func noReadStopsAStepThatRunsAndWordsStandOnlyOverAStop() async throws {
+        struct Seen: Sendable {
+            var runsAfterReads = false; var done = false; var doneAfterTaken = true; var idleWords: String?
+            var stoppedWithoutWords = false; var stoppedByCount = false
+        }
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 30) { () -> Seen in
+            var seen = Seen()
+            let store = ViewHost.store(try ViewHost.reading(needs: [], features: []))
+            let share = HubShareModel(hub: store.hub, database: store.state?.db ?? "")
+            let gate = Gate()
+            share.rootStep = { _, _ in
+                while !gate.open { try await Task.sleep(for: .milliseconds(10)) }
+                return (true, #"{"ok":true}"#)
+            }
+            Task { await share.run(store: store, server: "main-box") }
+            ViewHost.turn(5) { share.running }
+            for _ in 0...HubShareModel.readsMost { share.countRead() }
+            seen.runsAfterReads = share.running && !share.stopped
+            gate.open = true
+            ViewHost.turn(5) { !share.running }
+            seen.done = share.done
+            share.taken()
+            seen.doneAfterTaken = share.done
+            share.words = "Not a stop."
+            seen.idleWords = share.words
+            share.stop("The install on main-box stopped.")
+            share.words = nil
+            seen.stoppedWithoutWords = share.stopped && share.words == nil
+            share.taken()
+            for _ in 0...HubShareModel.readsMost { share.countRead() }
+            seen.stoppedByCount = share.stopped && share.words != nil
+            return seen
+        }
+        #expect(seen.runsAfterReads, "a read stopped a step that runs")
+        #expect(seen.done && !seen.doneAfterTaken, "the hub's Continue kept the wait of the step before it")
+        #expect(seen.idleWords == nil && seen.stoppedWithoutWords)
+        #expect(seen.stoppedByCount)
+    }
 }

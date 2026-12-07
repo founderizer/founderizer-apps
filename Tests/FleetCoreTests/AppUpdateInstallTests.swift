@@ -67,6 +67,16 @@ struct AppUpdateInstallTests {
 
     // ------------------------------------------------------------ what the new bundle must satisfy
 
+    /// A body larger than the manifest promised is the watcher's own stop, told apart from the owner's cancel of the
+    /// task (both end the task with `URLError.cancelled`), and the task is cancelled once. Bug: the stop read as the
+    /// owner's cancel, so a channel that sends too much was never named.
+    @Test func aBodyLargerThanPromisedIsTheWatchersOwnStop() {
+        let watcher = AppUpdateInstaller.DownloadWatcher(expected: 100) { _ in }
+        #expect(!watcher.wrote(100) && !watcher.tooLarge)
+        #expect(watcher.wrote(101) && watcher.tooLarge)
+        #expect(!watcher.wrote(500), "the task is cancelled once")
+    }
+
     @Test func theRequirementNamesTheTeamWhenThereIsOne() {
         #expect(AppUpdateInstaller.requirement(identifier: "com.founderizer.app", team: "AB12CD34EF")
                 == "anchor apple generic and identifier \"com.founderizer.app\" "

@@ -21,15 +21,26 @@ struct RolePage: View {
 
     @State private var typedName = ""
     @State private var prompt = ""
-    @State private var saving: [String: SaveState] = [:]
+    @State private var saving = SaveMarks()
     @State private var problem: String?
-    /// The role's name in the hub after a rename, before the page follows it (`renamed`).
-    @State private var key: String?
+    /// **Where the role is, for its saves** (`RoleHome`): its hub and generation from the moment that the page opened,
+    /// its name in the hub (which a rename moves before the page follows it), and whether the page still shows. A save
+    /// that the page's going away queued goes to that hub under that name, and moves no page.
+    @State private var home: RoleHome?
     /// The save on its way. The next one waits for it, so a rename and a change of the words reach the hub in order,
     /// each with the role's name of that moment.
     @State private var sending: Task<Void, Never>?
     @FocusState private var focus: Field?
     private let client = PeopleClient()
+
+    /// The role's place: its hub and generation, its name there, and whether its page shows.
+    struct RoleHome: Equatable {
+        let at: PageHub
+        /// The role's name in the hub: the page's name, or the new one of a rename that the page did not follow yet.
+        var key: String
+        /// The page shows: a rename's answer moves the page to the new name only then (`renamed`).
+        var shown = true
+    }
 
     private var role: RoleList.Role? { roles?.role(name) }
     private var canWrite: Bool { store.writesNow && store.state?.db != nil }
@@ -79,6 +90,8 @@ struct RolePage: View {
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
         .task(id: name) {
+            // The page follows the role's name, or opens on another role: its name in the hub is the page's now.
+            if let at = home?.at ?? PageHub(store) { home = RoleHome(at: at, key: name) }
             // A rename moves the page while the owner may already type in the other field: that field keeps his words.
             if focus != .name { typedName = People.roleWord(name) }
             if focus != .prompt { prompt = role?.prompt ?? "" }
@@ -89,7 +102,8 @@ struct RolePage: View {
             if old == .prompt { keepPrompt() }
         }
         // Back, Esc or another page: what was typed and not saved yet goes with it.
-        .onDisappear { keepName(); keepPrompt() }
+        .onDisappear { keepName(); keepPrompt(); home?.shown = false }
+        .onAppear { home?.shown = true }
     }
 
     /// Renames the role to what the owner typed, made into the name the hub keeps. It is read here, before anything
@@ -97,10 +111,10 @@ struct RolePage: View {
     private func keepName() {
         guard role != nil else { return }
         guard let made = RoleList.name(from: typedName) else {
-            saving["name"] = .failed(RoleList.nameRule); problem = RoleList.nameRule
+            saving.set("name", .failed(RoleList.nameRule)); problem = RoleList.nameRule
             return
         }
-        guard made != (key ?? name) else { return }
+        guard made != (home?.key ?? name) else { return }
         save("name", rename: made)
     }
 
@@ -113,7 +127,7 @@ struct RolePage: View {
         if said.isEmpty || said.count > RoleList.promptMax {
             let why = said.isEmpty ? String(l10n: "Write what the agent is told about such a person.")
                                    : String(l10n: "That is too long: at most \(RoleList.promptMax.formatted()) characters.")
-            saving["prompt"] = .failed(why); problem = why
+            saving.set("prompt", .failed(why)); problem = why
             return
         }
         save("prompt", prompt: said)
@@ -122,33 +136,38 @@ struct RolePage: View {
     /// One change of one field of this role, after the save before it.
     private func save(_ field: String, prompt: String? = nil, tools: Bool? = nil, rename: String? = nil) {
         let before = sending
-        saving[field] = .saving; problem = nil
+        let number = saving.begin(field); problem = nil
         sending = Task {
             await before?.value
-            await send(field, prompt: prompt, tools: tools, rename: rename)
+            await send(field, number, prompt: prompt, tools: tools, rename: rename)
         }
     }
 
     /// After a rename the hub's new reading comes first, and then the page follows the role to its new name, so it
-    /// never shows the role as gone.
-    private func send(_ field: String, prompt: String?, tools: Bool?, rename: String?) async {
-        let current = key ?? name
-        guard canWrite, let db = store.state?.db, rename != current else { saving[field] = nil; return }
+    /// never shows the role as gone. **A save goes to the role's own hub and generation** (`home`): one that the
+    /// page's going away queued after the app moved to another hub goes there, never to a role of the same name on the
+    /// new one; it reads nothing again there, and moves no page.
+    private func send(_ field: String, _ number: Int, prompt: String?, tools: Bool?, rename: String?) async {
+        guard let place = home else { saving.end(field, number, nil); return }
+        let here = place.at.isCurrent(in: store)
+        guard !here || canWrite, rename != place.key else { saving.end(field, number, nil); return }
         do {
-            _ = try await client.role(hub: store.hub, database: db, client: store.installation, name: current,
+            _ = try await client.role(hub: place.at.hub, database: place.at.db, client: store.installation, name: place.key,
                                       prompt: prompt, tools: tools, rename: rename)
-            if let rename { key = rename }
-            saving[field] = .saved
+            if let rename, home?.at == place.at { home?.key = rename }
+            saving.end(field, number, .saved)
+            guard place.at.isCurrent(in: store) else { return }
             await changed()
-            if let rename { renamed(rename) }
+            if let rename, home?.shown == true, home?.key == rename { renamed(rename) }
             Task {
                 try? await Task.sleep(for: .seconds(2))
-                if saving[field] == .saved { saving[field] = nil }
+                saving.fade(field, number)
             }
         } catch {
-            saving[field] = .failed(People.reason(error))
-            problem = People.reason(error)
-            await changed()
+            if saving.end(field, number, .failed(People.reason(error))), place.at.isCurrent(in: store) {
+                problem = People.reason(error)
+            }
+            if place.at.isCurrent(in: store) { await changed() }
         }
     }
 }

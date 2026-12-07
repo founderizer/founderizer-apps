@@ -69,20 +69,20 @@ extension FleetStore {
 
     /// "Set it up yourself" on that welcome page, and the sign that the owner's own agent started the guide: the
     /// window goes on to the manager's setup, where the setup stands.
-    func passWelcome() { welcomePassed = true }
+    func passWelcome() { welcomeGate.pass() }
     /// **An install or a build of a server that runs passes the welcome page for this start of the app**, at the
     /// moment it starts, with the window open or closed: the page never stands in front of work (`coversSetup`), and
     /// it must not come in front of the manager's setup when that work ends, or when the owner opens the manager
     /// after work that they did in this start. It watches the install of this hub and Add server's build until one of
     /// them runs; another hub's address passes the page by itself (`connect`).
     func watchWork() {
-        guard startedWithFleet, !welcomePassed else { return }
+        guard welcomeGate == .stands else { return }
         withObservationTracking {
             _ = (installModel().running, AddServerView.builds)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, !self.welcomePassed else { return }
-                if self.installModel().running || AddServerView.builds { self.welcomePassed = true } else { self.watchWork() }
+                guard let self, self.welcomeGate == .stands else { return }
+                if self.installModel().running || AddServerView.builds { self.passWelcome() } else { self.watchWork() }
             }
         }
     }
@@ -100,7 +100,7 @@ extension FleetStore {
     var welcomeCovers: Bool {
         // The common cases first, with no other read: a start with no fleet, a page that was passed, and a manager
         // that has its server.
-        guard startedWithFleet, !welcomePassed, let state,
+        guard welcomeGate == .stands, let state,
               let manager = state.agents.first(where: { $0.role == "manager" }), !manager.placed else { return false }
         let asked = FleetStore.asked != nil || FirstRunModel.asked != nil
         func covers(runs: Bool) -> Bool {
@@ -115,10 +115,16 @@ extension FleetStore {
     /// **Opens the detail card at `place`** (`DetailCard.showing`). `inCard`: the press is a row of the card itself (a
     /// task's row of the job level, Follow-up to, Parent task, a subtask), so a task from the job level stands over that
     /// job, and a task from the task level takes its place with the same job under it; every other opener opens the
-    /// card fresh. A place that the reading does not list opens nothing: the card would have nothing to show.
+    /// card fresh. A place that the reading does not list opens nothing: the card would have nothing to show. **The
+    /// card's levels are worked out once, here** (`keepDetail`), so the card's first draw finds them (`detailLevels`): a
+    /// level lists what it shows by the level that shows alone, whatever stands under it (`HubState.levels`), as
+    /// `HubState.has` reads it.
     func show(_ place: DetailPlace, inCard: Bool = false) {
-        guard let state, state.has(place, board: levelsBoard(state)) else { return }
-        detail = DetailCard.showing(place, over: detail, inCard: inCard)
+        guard let state else { return }
+        let card = DetailCard.showing(place, over: detail, inCard: inCard)
+        let levels = state.levels(of: card, board: levelsBoard(state))
+        guard levels.listed else { return }
+        keepDetail((card, levels))
     }
     /// The back link of the task level, and Esc: the job level it came from, else the card closes.
     func detailBack() { detail = detail?.back }
@@ -163,7 +169,7 @@ extension FleetStore {
     func goBack() {
         if detail != nil { closeDetail(); return }
         guard let page = history.goBack(from: destination, canOpen: canOpen) else { return }
-        stepping = true; destination = page; stepping = false
+        go(to: page, as: .stepped)
     }
 
     /// **A place that shows as another page**: the window goes to `page`, and the history takes no step for it. An agent
@@ -172,7 +178,7 @@ extension FleetStore {
     /// nothing (review N1). With this, Back goes to the page before the chat place.
     func standIn(_ page: Destination) {
         guard page != destination else { return }
-        stepping = true; destination = page; stepping = false
+        go(to: page, as: .stepped)
     }
 
     /// One page forward, ⌘], after a step back. The card over the window closes with it, as it does for every page
@@ -180,7 +186,17 @@ extension FleetStore {
     func goForward() {
         guard let page = history.goForward(from: destination, canOpen: canOpen) else { return }
         closeDetail()
-        stepping = true; destination = page; stepping = false
+        go(to: page, as: .stepped)
+    }
+
+    /// **The one way a page changes for another cause than his own open** (`PageCause`): the cause holds for this one
+    /// write of `destination` and its side effects, and the cause before it comes back after it, also when a side
+    /// effect writes the page again.
+    func go(to page: Destination, as change: PageCause) {
+        let before = pageCause
+        pageCause = change
+        defer { pageCause = before }
+        destination = page
     }
 
     /// **Adding a server or an agent fills the window** (the owner, 12 November 2026: "while we're adding a server or an
@@ -228,9 +244,7 @@ extension FleetStore {
         let wizard = destination
         let page = history.leave(from: wizard) { self.canOpen($0) && !self.fillsWindow($0) }
         let home = FleetStore.home(state)
-        stepping = true
-        destination = page ?? (wizard == .addServer ? .settings(.servers) : fillsWindow(home) ? .agents : home)
-        stepping = false
+        go(to: page ?? (wizard == .addServer ? .settings(.servers) : fillsWindow(home) ? .agents : home), as: .stepped)
     }
 
     /// A page of an agent the hub no longer lists cannot open again: Back passes over it.

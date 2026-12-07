@@ -43,12 +43,21 @@ final class InstallerModel {
     private(set) var laptop = false
     /// The owner came to this page with Back: it waits for him, with a Next, and opens nothing by itself.
     private(set) var cameBack = false
-    /// The last press is on its way to the hub: no Back and no second press.
-    private(set) var finishing = false
-    /// This Mac is at it, and the owner has nothing to do: a spinner takes the button's place, as on the setup page.
-    private(set) var working = false
-    /// A later opening leads only what is missing: the pages left, nil in a first sitting.
-    private(set) var missing: [MacSittingPage]?
+    /// **Whether this Mac is at it**, in one state: `idle`, `working` (a spinner takes the button's place, as on the
+    /// setup page, and the owner has nothing to do) or `finishing` (the last press is on its way to the hub: no Back and
+    /// no second press). Finishing is working too, so the two can never disagree.
+    enum Busy: Equatable { case idle, working, finishing }
+    private(set) var busy = Busy.idle
+    var working: Bool { busy != .idle }
+    var finishing: Bool { busy == .finishing }
+    /// **Which sitting this is.** `first`: the whole sitting, page after page, with Back. `later`: an opening on a Mac
+    /// that has joined, which leads only the pages that are missing, and `left` holds the ones still to come.
+    enum Sitting: Equatable {
+        case first
+        case later(left: [MacSittingPage])
+    }
+    private(set) var sitting = Sitting.first
+    var isLater: Bool { sitting != .first }
     /// The AI that this Mac runs without: the buttons of "Nothing is missing".
     private(set) var addable: [ServerAI] = []
     /// A later opening's reading has just asked for a screenshot, so the page does not ask a second time.
@@ -58,21 +67,65 @@ final class InstallerModel {
     @ObservationIgnored private var plan = MacSittingPlan.both
     @ObservationIgnored private var adding: Set<ServerAI> = []
     @ObservationIgnored private var placed = false
-    @ObservationIgnored private var opening = false
-    /// Chrome has had its one start for the extension: it fetches the extension from there.
-    @ObservationIgnored private var chromeStarted = false
-    /// Once Claude Code is signed in or the proof has failed, the extension here is what the button goes to.
-    @ObservationIgnored private var toExtension = false
-    @ObservationIgnored private var state = MacInstallState(state: "waiting", says: "Waiting for your app.")
+    /// The one reading of Chrome that the Claude page's button or arrival runs now: nil when none runs.
+    @ObservationIgnored private var chromeOpening: Task<Void, Never>?
+    private var opening: Bool { chromeOpening != nil }
+    /// **What the Claude page has done in Chrome so far**, with its own resets (`arrived`, `again`).
+    private struct ClaudePage {
+        /// Chrome has had its one start for the extension: it fetches the extension from there. Add Claude and Try
+        /// again give it one more.
+        var chromeStarted = false
+        /// Once Claude Code is signed in or the proof has failed, the extension here is what the button goes to. It is
+        /// a fact of this Mac, so no arrival takes it back.
+        var toExtension = false
+        /// The extension's own Authorize has come forward once at this arrival.
+        var reconnected = false
+        /// The browser tasks that proved nothing at this arrival.
+        var tries = 0
+
+        /// A new arrival at the page (no Back): its Authorize comes forward again, and its tries count from 0.
+        mutating func arrived() {
+            reconnected = false
+            tries = 0
+        }
+
+        /// Try again: an arrival, and one more start of Chrome for an extension that it has not fetched.
+        mutating func again() {
+            arrived()
+            chromeStarted = false
+        }
+    }
+    @ObservationIgnored private var claudePage = ClaudePage()
+    /// **What this Mac says at `/state`** to the owner's app, in one closed state: `report(_:)` is the one change of
+    /// it, and it tells the listener.
+    private enum Report {
+        case waiting
+        case running
+        case done(verify: [VerifyCheck]?)
+        case failed(String)
+
+        var state: MacInstallState {
+            switch self {
+            case .waiting: MacInstallState(state: "waiting", says: "Waiting for your app.")
+            case .running: MacInstallState(state: "running", says: "Setting up this Mac")
+            case .done(let verify): MacInstallState(state: "done", says: "This Mac is in your fleet.", verify: verify)
+            case .failed(let says): MacInstallState(state: "failed", says: says)
+            }
+        }
+    }
+    @ObservationIgnored private var reported = Report.waiting
     @ObservationIgnored private var listener: MacInstallerListener?
     @ObservationIgnored private var watch: Task<Void, Never>?
     @ObservationIgnored private var order: MacInstallOrder?
+    /// The read of this Mac's own checks after the join, for the owner's app: a second join cancels the first one's.
+    @ObservationIgnored private var checks: Task<Void, Never>?
     /// The path of a Mac with FileVault on: no restart and no page for automatic login. Until `fdesetup` says Off.
     private(set) var fileVault = true
     @ObservationIgnored private var run = ""
-    @ObservationIgnored private var signingIn = false
-    @ObservationIgnored private var reconnected = false
-    @ObservationIgnored private var tries = 0
+    /// Claude Code's own sign-in, which runs until the owner signs in: nil when none runs. Its id tells its own end from
+    /// the end of one that came after it.
+    @ObservationIgnored private var signIn: (id: UUID, task: Task<Void, Never>)?
+    private var signingIn: Bool { signIn != nil }
 
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     /// The root step's input. Only this Mac's user can open it.
@@ -138,7 +191,7 @@ final class InstallerModel {
     private var user: String { NSUserName() }
 
     /// Back stands in a first sitting: a later opening shows only what is missing, and goes on by itself.
-    var canGoBack: Bool { !finishing && missing == nil && page.previous(fileVault: fileVault, plan: plan) != nil }
+    var canGoBack: Bool { !finishing && !isLater && page.previous(fileVault: fileVault, plan: plan) != nil }
 
     /// The page's logo: the app's own icon on this Mac. Claude Code has no app here, so Founderizer carries its logo.
     var logo: Image? {
@@ -162,8 +215,8 @@ final class InstallerModel {
         laptop = InstallerModel.modelName().localizedCaseInsensitiveContains("book")
         code = (0..<12).map { _ in String(ClaimCode.alphabet.randomElement() ?? "A") }.joined()
         addresses = InstallerModel.ownAddresses()
-        state = MacInstallState(state: "waiting", says: "Waiting for your app.")
-        let listener = MacInstallerListener(code: code, state: state) { [weak self] order in
+        reported = .waiting
+        let listener = MacInstallerListener(code: code, state: reported.state) { [weak self] order in
             Task { @MainActor in self?.take(order) }
         }
         do { port = try listener.start() } catch {
@@ -189,10 +242,10 @@ final class InstallerModel {
         }
         guard joinedBefore else { return }
         if kept?.page == .setup { return startRootStep() }  // a power cut in its last part: it goes on, with no order
-        Task {
-            await readFileVault()
-            guard page == .link else { return }             // an order came meanwhile
-            await goOn(from: kept?.page)
+        watching { model in                                 // an order cancels it
+            await model.readFileVault()
+            guard !Task.isCancelled, model.page == .link else { return }   // an order came meanwhile
+            await model.goOn(from: kept?.page)
         }
     }
 
@@ -200,7 +253,7 @@ final class InstallerModel {
     /// be what a later opening left.
     private func goOn(from kept: MacSittingPage?) async {
         let reading = await readNeeds()
-        guard order == nil else { return }                  // an order came meanwhile
+        guard order == nil, !Task.isCancelled else { return }   // an order or another page came meanwhile
         switch reading {
         case .left: break                                   // the link code stands: this Mac left its fleet
         case .older:
@@ -264,11 +317,15 @@ final class InstallerModel {
         guard !rootStepRuns else { return }     // the app's Try again: this Mac is at it already, and says so at /state
         self.order = order
         addLoginItem()
-        Task {
-            if order.authKey == nil, !(await InstallerModel.onTheNetwork()) {
-                return stop("This Mac is not on your private network.")     // the app's answer is a key, in a new order
+        // The watch's own task: a second order cancels the first one's, so one root step starts, for the last order.
+        watching { model in
+            var reached = order.authKey != nil
+            if !reached { reached = await InstallerModel.onTheNetwork() }
+            guard !Task.isCancelled else { return }
+            guard reached else {
+                return model.stop("This Mac is not on your private network.")   // the app's answer is a key, in a new order
             }
-            startRootStep()
+            model.startRootStep()
         }
     }
 
@@ -285,8 +342,7 @@ final class InstallerModel {
         word = nil
         run = UUID().uuidString
         show(.setup)
-        state = MacInstallState(state: "running", says: "Setting up this Mac")
-        listener?.workAgain(state)
+        report(.running)
         let manager = FileManager.default
         do {
             try manager.createDirectory(at: Self.work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -300,17 +356,21 @@ final class InstallerModel {
                 try? manager.removeItem(at: Self.work.appendingPathComponent(Self.firstSitting))
             }
         } catch { return stop("This Mac could not save the order: \(error.localizedDescription)") }
-        // In a moment, so that the page shows behind macOS's dialog: the dialog holds the main thread.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self else { return }
+        // In a moment, so that the page shows behind macOS's dialog: the dialog holds the main thread. The moment is the
+        // watch's own task, so a second order or start in it cancels this one before its dialog, and no two root steps
+        // start.
+        let run = run
+        watching { model in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
             // Not nohup: as root behind this dialog it stops at once, with its one line of why in /dev/null.
             let command = "/bin/sh " + InstallerModel.quoted(script) + " " + InstallerModel.quoted(Self.work.path) + " "
-                + self.run + " >/dev/null 2>&1 </dev/null &"
+                + run + " >/dev/null 2>&1 </dev/null &"
             guard InstallerModel.asAdministrator(command, prompt: Self.prompt) else {
-                for name in ["line", "authkey"] { try? manager.removeItem(at: Self.work.appendingPathComponent(name)) }
-                return self.stop("This Mac needs your password to go on.")
+                for name in ["line", "authkey"] { try? FileManager.default.removeItem(at: Self.work.appendingPathComponent(name)) }
+                return model.stop("This Mac needs your password to go on.")
             }
-            self.watchRootStep()
+            model.watchRootStep()
         }
     }
 
@@ -347,11 +407,14 @@ final class InstallerModel {
     private func joined() async {
         await readFileVault()
         order = nil
-        Task { await reportChecks() }
+        checks?.cancel()
+        checks = Task { await reportChecks() }
         // The hub says what comes now: a first sitting, or a later opening whose root step brought an app. A hub from
         // before the choice has nothing to read, and has both.
         for _ in 0..<30 {       // a question of macOS can hold this Mac's first call for as long as nobody answers it
-            switch await readNeeds() {
+            let reading = await readNeeds()
+            guard !Task.isCancelled else { return }
+            switch reading {
             case .needs(let needs):
                 self.needs = needs
                 plan = needs.plan
@@ -371,26 +434,30 @@ final class InstallerModel {
 
     /// The owner's app takes this Mac's own checks and goes on: the rest of the sitting needs it no more.
     private func reportChecks() async {
-        let done = MacInstallState(state: "done", says: "This Mac is in your fleet.")
-        guard let checked = try? await LocalShell.sh(InstallPlan.verifyCommand(.macWorker), timeout: 600),
-              let checklist = VerifyChecklist.read(output: checked.output, readAt: Date().timeIntervalSince1970) else {
-            return update(done)
-        }
-        update(MacInstallState(state: "done", says: done.says, verify: checklist.checks))
+        let checked = try? await LocalShell.sh(InstallPlan.verifyCommand(.macWorker), timeout: 600)
+        guard !Task.isCancelled else { return }             // a later join reports its own
+        let checklist = checked.flatMap { VerifyChecklist.read(output: $0.output, readAt: Date().timeIntervalSince1970) }
+        report(.done(verify: checklist?.checks))
     }
 
-    private func update(_ new: MacInstallState) {
-        state = new
-        listener?.update(new)
+    /// **The one change of what this Mac says at `/state`**, and the listener's call for it: a wait or a stop lets the
+    /// owner's app send a new order, the root step's start keeps that order, and the end is an update.
+    private func report(_ new: Report) {
+        reported = new
+        switch new {
+        case .waiting, .failed: listener?.takeAgain(new.state)
+        case .running: listener?.workAgain(new.state)
+        case .done: listener?.update(new.state)
+        }
     }
 
     // MARK: One page at a time
 
     private func advance() {
-        if var left = missing {
+        if case .later(var left) = sitting {
             guard !left.isEmpty else { return show(needs?.state == "stopped" ? .finish : .nothingMissing) }
             let next = left.removeFirst()
-            missing = left
+            sitting = .later(left: left)
             return show(next)
         }
         if let next = page.next(fileVault: fileVault, plan: plan) { show(next) }
@@ -399,9 +466,15 @@ final class InstallerModel {
     private func show(_ next: MacSittingPage, cameBack: Bool = false) {
         page = next
         failure = nil
-        working = false
+        setWorking(false)
         self.cameBack = cameBack
         watch?.cancel()
+        // The sitting has left the Claude page for good: Claude Code's sign-in ends with it. Back keeps it, for Next.
+        if next != .claude, !cameBack { endSignIn() }
+        if next == .claude, !cameBack { claudePage.arrived() }
+        // A screenshot that the later opening's reading has just asked for serves this arrival only.
+        let shotAsked = next == .computerUse && screenAsked
+        if next == .computerUse { screenAsked = false }
         // The owner was in Chrome or in Settings: the next step comes to him. macOS no longer lets an app take the
         // keyboard from another one, so the window comes over them.
         NSApplication.shared.activate()
@@ -415,14 +488,14 @@ final class InstallerModel {
         case .claude: watchClaude()
         case .appleEvents: watchAppleEvents()
         case .chatGPT: watchChatGPT()
-        case .computerUse: watchComputerUse()
+        case .computerUse: watchComputerUse(shotAsked: shotAsked)
         case .checking: check()
         case .nothingMissing:
             addable = ServerAI.linuxChoices.filter { !adding.contains($0) && ($0 == .claude ? needs?.browser : needs?.chatgpt) != true }
         case .lockScreen, .finish, .link, .setup: break
         }
         // A Chrome that an agent may work in restarts only at his press, in a later opening.
-        if missing == nil || next != .claude || adding.contains(.claude) { open() }
+        if !isLater || next != .claude || adding.contains(.claude) { open() }
     }
 
     /// From the first page of the sitting the window is small and stays above Chrome and System Settings, so the owner
@@ -440,6 +513,14 @@ final class InstallerModel {
         }
     }
 
+    /// The spinner, for what this Mac does now. The last press keeps its own state until it ends.
+    private func setWorking(_ on: Bool) {
+        guard busy != .finishing else { return }
+        busy = on ? .working : .idle
+    }
+
+    /// **The one task that works for the page now.** A new one cancels the one before it, and every task of the sitting
+    /// that changes the page runs here: an order, the root step's start, a page's readings.
     private func watching(_ work: @escaping @MainActor (InstallerModel) async -> Void) {
         watch?.cancel()
         watch = Task { [weak self] in
@@ -481,9 +562,10 @@ final class InstallerModel {
                 guard !Task.isCancelled else { return }
                 // After the one restart of Chrome that the page's arrival makes for a hidden extension too (openChrome),
                 // so that its tab stays: also when that restart has not run yet, because its reading failed.
-                let restarting = model.opening || desktop?.hidden == true && model.arrivalRestarts && !model.chromeStarted
+                let restarting = model.opening
+                    || desktop?.hidden == true && model.arrivalRestarts && !model.claudePage.chromeStarted
                 if desktop?.extensionReady == true, !restarting, !signedIn { model.signInClaudeCode() }
-                if signedIn { model.toExtension = true }
+                if signedIn { model.claudePage.toExtension = true }
                 if signedIn, desktop?.browser != true {
                     await model.bringExtensionSignIn()
                     unanswered += 1
@@ -491,12 +573,12 @@ final class InstallerModel {
                 }
                 if signedIn, desktop?.browser == true {
                     // A later opening pays for no model of its own: Chrome was closed, and it answers again.
-                    if model.missing != nil, !model.adding.contains(.claude) { return model.advance() }
+                    if model.isLater, !model.adding.contains(.claude) { return model.advance() }
                     let passed = await model.browserTaskPassed()
                     guard !Task.isCancelled else { return }
                     if passed { return model.advance() }
-                    model.tries += 1
-                    if model.tries >= 3 { return model.stop(MacDesktop.noAnswer(desktop)) }
+                    model.claudePage.tries += 1
+                    if model.claudePage.tries >= 3 { return model.stop(MacDesktop.noAnswer(desktop)) }
                 }
                 try? await Task.sleep(for: .seconds(signedIn ? 1 : 3))
             }
@@ -509,8 +591,8 @@ final class InstallerModel {
 
     /// The extension's own Authorize comes forward, once.
     private func bringExtensionSignIn() async {
-        guard !reconnected else { return }
-        reconnected = true
+        guard !claudePage.reconnected else { return }
+        claudePage.reconnected = true
         openInChrome([Self.reconnect, await extensionSignIn() ?? Self.extensionLogin])
     }
 
@@ -520,7 +602,7 @@ final class InstallerModel {
     /// leads those pages alone. Nothing here pays for a model or restarts Chrome, and a reading that fails says so: it
     /// never reads as nothing missing.
     private func check() {
-        working = true
+        setWorking(true)
         watching { model in
             let reading = await model.readNeeds()
             guard !Task.isCancelled else { return }
@@ -537,7 +619,7 @@ final class InstallerModel {
                 }
                 let pages = await model.missingPages(needs)
                 guard !Task.isCancelled else { return }
-                model.missing = pages
+                model.sitting = .later(left: pages)
                 model.advance()
             }
         }
@@ -545,6 +627,7 @@ final class InstallerModel {
 
     private func missingPages(_ needs: MacNeeds) async -> [MacSittingPage] {
         var pages: [MacSittingPage] = []
+        screenAsked = false                                 // only this reading's own screenshot counts
         if !fileVault {
             let said = try? await LocalShell.run("/usr/bin/defaults", ["read", "/Library/Preferences/com.apple.loginwindow",
                                                                        "autoLoginUser"], timeout: 20)
@@ -574,7 +657,7 @@ final class InstallerModel {
     /// Add ChatGPT or Add Claude, at this Mac: that AI's pages, and the hub reads the rest from this Mac's next report.
     func add(_ ai: ServerAI) {
         guard !secondClick else { return }
-        working = true
+        setWorking(true)
         adding.insert(ai)
         watching { model in
             if ai == .claude {
@@ -584,12 +667,12 @@ final class InstallerModel {
                     model.adding.remove(ai)
                     return model.stop(said?.lines.last ?? "Claude Code did not install. Try again.")
                 }
-                model.chromeStarted = false
-                model.missing = [.claude]
+                model.claudePage.chromeStarted = false
+                model.sitting = .later(left: [.claude])
                 return model.advance()
             }
             guard FileManager.default.fileExists(atPath: Self.chatGPTApp) else { return model.startRootStep(laterOpening: true) }
-            model.missing = [.chatGPT, .computerUse]
+            model.sitting = .later(left: [.chatGPT, .computerUse])
             model.advance()
         }
     }
@@ -601,10 +684,9 @@ final class InstallerModel {
     /// owner removed gets its page in the Web Store: Chrome does not take its file again. A reading that did not
     /// answer, or a page he has left, never closes his Chrome.
     private func openChrome() {
-        guard !opening else { return }
-        opening = true
-        Task {
-            defer { opening = false }
+        guard chromeOpening == nil else { return }
+        chromeOpening = Task {
+            defer { chromeOpening = nil }
             let desktop = await readDesktop()
             guard page == .claude else { return }
             // Null: no profile has the extension yet, which also holds while Chrome fetches it after its start. One that
@@ -612,8 +694,8 @@ final class InstallerModel {
             // Claude), before Claude Code's sign-in: in a later opening that sign-in can run already, an agent works in
             // that Chrome, and the Mac's service opens it again at once, without the tabs that a restart brings back
             // (server.py keep_chrome).
-            if let desktop, desktop.extension == nil, !chromeStarted, desktop.hidden != true || arrivalRestarts {
-                chromeStarted = true
+            if let desktop, desktop.extension == nil, !claudePage.chromeStarted, desktop.hidden != true || arrivalRestarts {
+                claudePage.chromeStarted = true
                 return await restartChrome()
             }
             var tabs: [String] = []
@@ -623,7 +705,7 @@ final class InstallerModel {
                 // Hidden: no reading says whether it is on, and a prompt that went leaves it off. Chrome's own page of
                 // it shows that, with its switch.
                 if desktop?.hidden == true { tabs.append(Self.extensionPage) }
-                if toExtension {
+                if claudePage.toExtension {
                     tabs.append(Self.extensionLogin)
                 } else {
                     if desktop?.browser != true, let address = await extensionSignIn() { tabs.append(address) }
@@ -636,7 +718,7 @@ final class InstallerModel {
 
     /// The Claude page's arrival opens Chrome (a first sitting, Add Claude), and only there does an extension that macOS
     /// hides restart it (openChrome).
-    private var arrivalRestarts: Bool { missing == nil || adding.contains(.claude) }
+    private var arrivalRestarts: Bool { !isLater || adding.contains(.claude) }
 
     private func restartChrome() async {
         let chrome = InstallerModel.quoted(Self.chromeApp)
@@ -684,23 +766,32 @@ final class InstallerModel {
 
     private func signInClaudeCode() {
         guard !signingIn else { return }
-        signingIn = true
         try? FileManager.default.removeItem(at: Self.signInAddress)
         let command = inChrome(), hold = InstallerModel.quoted(Self.work.appendingPathComponent("hold").path)
-        Task {
+        let id = UUID()
+        signIn = (id, Task {
             // Its standing input stays open, in a pipe that this shell holds: it also waits there for a code that
             // nobody types, and it ends when the runtime ends. No clock ends it: each new sign-in would be one more
-            // tab, and this one stays good for as long as the owner is away.
-            _ = try? await LocalShell.sh("rm -f \(hold); mkfifo \(hold); exec 3<>\(hold); rm -f \(hold); "
-                                         + "exec env " + command + " auth login <&3", timeout: .infinity)
+            // tab, and this one stays good for as long as the owner is away. The sitting's end of the page ends it
+            // (`endSignIn`).
+            _ = await InstallerModel.owned("rm -f \(hold); mkfifo \(hold); exec 3<>\(hold); rm -f \(hold); "
+                                           + "exec env " + command + " auth login <&3")
+            guard !Task.isCancelled else { return }         // `endSignIn` took it away already
             // After the reading: the loop must not start a second sign-in on what it read just before this one ended.
             let signedIn = await claudeCodeSignedIn()
-            signingIn = false
+            guard signIn?.id == id else { return }
+            signIn = nil
             // He has just pressed Authorize, so the next one comes to him now and not at the next reading.
             guard signedIn, page == .claude, !cameBack else { return }
-            toExtension = true
+            claudePage.toExtension = true
             await bringExtensionSignIn()
-        }
+        })
+    }
+
+    /// Ends Claude Code's sign-in, and its process with it.
+    private func endSignIn() {
+        signIn?.task.cancel()
+        signIn = nil
     }
 
     private func openInChrome(_ addresses: [String]) {
@@ -713,16 +804,23 @@ final class InstallerModel {
         let page = LocalProofPage()
         guard let address = try? page.start() else { return false }
         defer { page.stop() }
-        working = true
-        defer { working = false }
-        let task = inChrome() + " -p --chrome --model haiku --permission-mode dontAsk "
+        setWorking(true)
+        // A cancel is a new page or a new watch, which has set its own spinner: this one leaves it as it is.
+        defer { if !Task.isCancelled { setWorking(false) } }
+        let task = "exec env " + inChrome() + " -p --chrome --model haiku --permission-mode dontAsk "
             + "--allowedTools 'mcp__claude-in-chrome__*'"
+        let proof = Data(Self.proof(address).utf8)
         var ended = false
-        Task {
-            _ = try? await LocalShell.sh(task, stdin: Data(Self.proof(address).utf8), timeout: 180)
+        // After a pass the task ends by itself, in its 180 seconds. A cancel of the watch ends it at once.
+        let runs = Task {
+            _ = await InstallerModel.owned(task, stdin: proof, timeout: 180)
             ended = true
         }
-        while !ended, !page.seen, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(200)) }
+        await withTaskCancellationHandler {
+            while !ended, !page.seen, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(200)) }
+        } onCancel: {
+            runs.cancel()
+        }
         return page.seen
     }
 
@@ -758,7 +856,7 @@ final class InstallerModel {
                     guard model.needs?.own_copy == true else { return model.advance() }
                     if await model.chatGPTSignedIn(model.agentCodex) { return model.advance() }
                     guard !Task.isCancelled else { return }
-                    model.working = true
+                    model.setWorking(true)
                     absent += 1
                     if absent >= Self.codexWaits { return model.stop("Codex did not install. Look at this server in Founderizer.") }
                 }
@@ -780,9 +878,9 @@ final class InstallerModel {
     /// seconds opened no window (4 November 2026), so a call that ends with no window comes again. No call comes while
     /// the window stands: it would take the keyboard from a password that the owner types there. The spinner stands
     /// until the window does, and the line and Next come with it.
-    private func watchComputerUse() {
-        guard !screenAsked else { return screenAsked = false }
-        working = true
+    private func watchComputerUse(shotAsked: Bool) {
+        guard !shotAsked else { return }
+        setWorking(true)
         watching { model in
             await model.waitForChatGPTHelper()
             for _ in 0..<Self.windowCalls {
@@ -792,7 +890,7 @@ final class InstallerModel {
                 if passed { return model.advance() }
                 if !model.working { return }        // the window came: its steps are the owner's, and so is Next
             }
-            model.working = false
+            model.setWorking(false)
         }
     }
 
@@ -807,7 +905,7 @@ final class InstallerModel {
             }
             for await answer in group {
                 guard let answer else {
-                    if !Task.isCancelled { working = false }   // a page that came meanwhile keeps its own spinner
+                    if !Task.isCancelled { setWorking(false) }  // a page that came meanwhile keeps its own spinner
                     continue
                 }
                 group.cancelAll()
@@ -831,13 +929,13 @@ final class InstallerModel {
     /// the owner is at that window's steps (his words of 4 November 2026: "it showed this while I was doing the
     /// accessibility steps").
     private func proveComputerUse() {
-        working = true
+        setWorking(true)
         watching { model in
             await model.waitForChatGPTHelper()
             let passed = await ComputerUseProof.screenshot(codex: Self.chatGPT)
             guard !Task.isCancelled else { return }
             if passed { return model.advance() }
-            if ComputerUseProof.windowShows() { model.working = false } else { model.stop(Self.noScreen) }
+            if ComputerUseProof.windowShows() { model.setWorking(false) } else { model.stop(Self.noScreen) }
         }
     }
 
@@ -866,6 +964,7 @@ final class InstallerModel {
 
     /// The end of a later opening: nothing stays of it.
     private func done() {
+        endWork()
         try? FileManager.default.removeItem(at: Self.record)
         NSApplication.shared.terminate(nil)
     }
@@ -890,12 +989,12 @@ final class InstallerModel {
 
     func tryAgain() {
         failure = nil
-        tries = 0
+        claudePage.again()
         if page == .setup, order != nil || joinedBefore {
             startRootStep()
         } else if page == .setup {
             show(.link)         // no order is left after a restart of this app: the owner's app sends a new one
-            listener?.takeAgain(MacInstallState(state: "waiting", says: "Waiting for your app."))
+            report(.waiting)
         } else {
             show(page)
         }
@@ -906,12 +1005,12 @@ final class InstallerModel {
     /// with nobody here.
     private func finish() {
         guard !finishing else { return }
-        finishing = true
-        working = true
+        busy = .finishing
         Task {
-            defer { finishing = false }
+            // A stop has made it idle already; after a hub that took it, the spinner stands until the app quits.
+            defer { if busy == .finishing { busy = .working } }
             // A later opening never restarts a Mac that works, and the hub waits for no restart that nothing armed.
-            let restart = !fileVault && missing == nil && FileManager.default.fileExists(atPath: Self.restartDaemon)
+            let restart = !fileVault && !isLater && FileManager.default.fileExists(atPath: Self.restartDaemon)
             let said = try? await LocalShell.sh("python3 \"$HOME/fleet-server/server.py\" finish" + (restart ? "" : " --no-restart"),
                                                 timeout: 60)
             guard said?.ok == true else { return stop(said?.lines.last ?? "Your hub did not answer. Try again.") }
@@ -919,6 +1018,7 @@ final class InstallerModel {
             try? FileManager.default.removeItem(at: Self.record)
             try? FileManager.default.removeItem(at: Self.work)
             if restart { FileManager.default.createFile(atPath: Self.restartMark, contents: nil) }
+            endWork()
             NSApplication.shared.terminate(nil)
         }
     }
@@ -927,16 +1027,108 @@ final class InstallerModel {
     /// code, so the order that this Mac holds may be dead.
     private func stop(_ says: String) {
         failure = says
-        working = false
-        guard state.state != "done" else { return }
-        state = MacInstallState(state: "failed", says: says)
-        listener?.takeAgain(state)
+        busy = .idle
+        if case .done = reported { return }
+        report(.failed(says))
+    }
+
+    /// Before the app quits: no watch, no sign-in and no read of checks outlives it.
+    private func endWork() {
+        watch?.cancel()
+        watch = nil
+        endSignIn()
+        checks?.cancel()
     }
 
     // MARK: What this Mac is
 
     /// One shell word, for a command inside another one.
     nonisolated private static func quoted(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    /// **One shell program that a task owns**: a cancel of the task that waits for it ends it (SIGTERM, then SIGKILL 5
+    /// seconds later), and so does `timeout`, in seconds, when there is one. `LocalShell` keeps its program to its
+    /// timeout alone, and these two programs (a sign-in that waits for the owner, and a browser task) must end with
+    /// their page. Its output goes nowhere: neither one is read. The status, or nil for a program that did not start.
+    nonisolated private static func owned(_ program: String, stdin: Data? = nil, timeout: Double? = nil) async -> Int32? {
+        let child = OwnedChild(program)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (done: CheckedContinuation<Int32?, Never>) in
+                guard child.start(stdin: stdin, ended: { done.resume(returning: $0) }) else {
+                    return done.resume(returning: nil)
+                }
+                if let timeout { DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { child.end() } }
+            }
+        } onCancel: {
+            child.end()
+        }
+    }
+
+    /// The process of `owned`, with its four states: waiting, running, stopping, ended. An end that comes before the
+    /// start keeps it from starting, SIGTERM goes once, and SIGKILL only while the same child is still stopping and
+    /// running, so no signal reaches another process that took its number.
+    private final class OwnedChild: @unchecked Sendable {
+        private enum Phase { case waiting, running, stopping, ended }
+        private let lock = NSLock()
+        private var phase = Phase.waiting
+        private let child = Process()
+
+        init(_ program: String) {
+            child.executableURL = URL(fileURLWithPath: "/bin/sh")
+            child.arguments = ["-c", "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; export PATH; " + program]
+            child.standardOutput = FileHandle.nullDevice
+            child.standardError = FileHandle.nullDevice
+            var environment = ProcessInfo.processInfo.environment
+            environment["SSH_ASKPASS"] = "/usr/bin/false"
+            environment["DISPLAY"] = nil
+            child.environment = environment
+        }
+
+        /// False when an end came first or the process cannot start: `ended` is then never called.
+        func start(stdin: Data?, ended: @escaping @Sendable (Int32) -> Void) -> Bool {
+            let input = Pipe()
+            child.standardInput = stdin == nil ? FileHandle.nullDevice : input
+            child.terminationHandler = { [weak self] process in
+                self?.lock.withLock { self?.phase = .ended }
+                ended(process.terminationStatus)
+            }
+            let started: Bool = lock.withLock {
+                guard phase == .waiting, (try? child.run()) != nil else {
+                    phase = .ended
+                    return false
+                }
+                phase = .running
+                return true
+            }
+            guard started else { return false }
+            if let stdin {
+                // As `LocalShell`: a program that does not read its input gives EPIPE here, and no SIGPIPE.
+                _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? input.fileHandleForWriting.write(contentsOf: stdin)
+            }
+            try? input.fileHandleForWriting.close()
+            return true
+        }
+
+        func end() {
+            let pid: pid_t? = lock.withLock {
+                switch phase {
+                case .waiting:
+                    phase = .ended
+                    return nil
+                case .running:
+                    phase = .stopping
+                    child.terminate()
+                    return child.processIdentifier
+                case .stopping, .ended:
+                    return nil
+                }
+            }
+            guard let pid else { return }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [self] in
+                lock.withLock { if phase == .stopping, child.isRunning { _ = kill(pid, SIGKILL) } }
+            }
+        }
+    }
 
     /// Runs one command as root behind macOS's own password dialog. The password goes to macOS alone. This blocks the
     /// main thread while the dialog stands, and the command leaves itself in the background, so it ends at once.

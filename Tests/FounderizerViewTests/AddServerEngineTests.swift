@@ -12,6 +12,10 @@ import Testing
     private final class ProviderCalls: @unchecked Sendable {
         private let lock = NSLock()
         private var kept: [String] = []
+        /// Akamai refuses the Linode itself, in its own words, after the firewall was made.
+        let refuses: Bool
+
+        init(refuses: Bool = false) { self.refuses = refuses }
 
         func count(_ call: String) -> Int { lock.withLock { kept.filter { $0 == call }.count } }
 
@@ -20,8 +24,9 @@ import Testing
                 let url = request.url!
                 let call = "\(request.httpMethod ?? "GET") \(url.path)"
                 lock.withLock { kept.append(call) }
-                return (Data(Self.answer(call).utf8),
-                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                let refused = refuses && call == "POST /v4/linode/instances"
+                return (Data((refused ? #"{"errors":[{"reason":"The region has no room."}]}"# : Self.answer(call)).utf8),
+                        HTTPURLResponse(url: url, statusCode: refused ? 400 : 200, httpVersion: nil, headerFields: nil)!)
             }
         }
 
@@ -68,12 +73,23 @@ import Testing
         let makes: Bool
         let words: String?
         let kept: [String: String]
+        /// The line over the press has the kind of a build with no reading of the network (`NoNetworkReading`).
+        var noReading = false
     }
 
+    /// This Mac's network as a reading of it now gives it: Tailscale runs, this Mac is online, and no other device is
+    /// there (`FleetOnTailscale.live`). Synthetic data only.
+    private static let live = #"{"BackendState":"Running","Self":{"DNSName":"macbook.tail1234.ts.net.","Online":true},"Peer":{}}"#
+
     /// One press, with a hub that answers or one that nobody runs (port 9 of this Mac). `heard` runs as the hub's list
-    /// comes, and `goesOn` is the page's answer.
-    private static func press(hubAnswers: Bool, goesOn: Bool = true,
-                              heard: @escaping @MainActor @Sendable (FleetCloudModel) -> Void = { _ in }) async throws -> Pressed {
+    /// comes, `goesOn` is the page's answer, `refuses` makes the provider refuse the server, and `network` is this
+    /// Mac's network at each read.
+    private static func press(hubAnswers: Bool, goesOn: Bool = true, refuses: Bool = false,
+                              heard: @escaping @MainActor @Sendable (FleetCloudModel) -> Void = { _ in },
+                              network: @escaping @Sendable () async -> String? = { AddServerEngineTests.live },
+                              joinKey: @escaping @Sendable (String) async throws -> String = { _ in
+                                  "tskey-auth-kAUTH1234CNTRL-notarealkey" })
+        async throws -> Pressed {
         let (seen, screen) = try await ViewHost.onMainLoop(limit: 60) { () -> Pressed in
             let state = try ViewHost.reading(needs: [], features: [])
             var store = ViewHost.store(state)
@@ -85,12 +101,11 @@ import Testing
                 store = FleetStore()
                 store.state = state
             }
-            let calls = ProviderCalls()
+            let calls = ProviderCalls(refuses: refuses)
             let model = FleetCloudModel(outside: .init(
                 servers: { CloudServers(provider: $0, exchange: calls.exchange, shelf: TestToken(), pause: { _ in }) },
                 publicKey: { "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAo/DN+NoNbdAzU3DYGLTD7ne5vXT9bm+oEyoiacxwWg founderizer-test" },
-                joinKey: { _ in "tskey-auth-kAUTH1234CNTRL-notarealkey" },
-                network: { "{}" }))
+                joinKey: joinKey, network: network, pause: { _ in }))
             let engine = AddServerEngine(store: store, model: model)
             defer { model.cancel() }                                // the build's wait for the server ends with the test
             model.open(.akamai, use: .agent, lists: false)
@@ -107,9 +122,9 @@ import Testing
             }
             // A press that makes a server began its build before it ended: the build goes on to the provider's answer.
             let makes = model.stage != .choosing
-            if makes { ViewHost.turn(15) { model.stage == .joining } }
+            if makes { ViewHost.turn(15) { model.stage == .joining || model.stopped != nil } }
             return Pressed(posts: calls.count("POST /v4/linode/instances"), makes: makes, words: model.failure,
-                           kept: MadeServers.kept(hub: store.hub))
+                           kept: MadeServers.kept(hub: store.hub), noReading: model.pressLine?.base is NoNetworkReading)
         }
         #expect(screen.stayedHis)
         return seen
@@ -225,7 +240,7 @@ import Testing
                                         now: { calls.now }) },
                 publicKey: { "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAo/DN+NoNbdAzU3DYGLTD7ne5vXT9bm+oEyoiacxwWg founderizer-test" },
                 joinKey: { mints.add($0); return "tskey-auth-kAUTH1234CNTRL-notarealkey" },
-                network: { "{}" }, listed: { _, _ in nil }))
+                network: { Self.live }, listed: { _, _ in nil }))
             defer { model.cancel() }                                // the build's wait for the server ends with the test
             model.open(.contabo, use: .agent, lists: false)
             guard ViewHost.turn(15, until: { model.offer != nil }) else {
@@ -258,6 +273,73 @@ import Testing
         #expect(pressed.posts == 1 && pressed.makes)
         #expect(Array(pressed.kept.values) == ["4711"], "\(pressed.kept)")
         #expect(pressed.words == nil)
+        // **With no reading of this Mac's network the press names no server and asks the provider for none**: "not
+        // known" is never "free", and a worker-1 that is there would take the new server's install while it costs money.
+        let blind = try await Self.press(hubAnswers: true, network: { nil })
+        #expect(blind.posts == 0 && blind.words == FleetOnTailscale.offNetwork, "\(String(describing: blind.words))")
+        // Its line has that kind, by which the first run's page takes it away at a reading and at the next choice. A
+        // build that stopped for another cause has a line of no kind: the page keeps that one until the next press.
+        struct NoKey: Error {}
+        let keyless = try await Self.press(hubAnswers: true, joinKey: { _ in throw NoKey() })
+        #expect(blind.noReading && keyless.posts == 0 && keyless.words != nil && !keyless.noReading)
+        // A Tailscale that is still starting: its third read names the server.
+        let reads = Mints()
+        let late = try await Self.press(hubAnswers: true, network: { reads.add("read"); return reads.all.count < 3 ? nil : Self.live })
+        #expect(late.posts == 1 && late.words == nil)
+    }
+
+    /// **A server that its provider refused leaves no name with no id among the servers that this Mac made**
+    /// (`MadeServers`): the press keeps the name before the call, and an entry with no id holds every server of that
+    /// name in the account (`MadeServers.holds`), another fleet's too, which "Use this server" would then install as
+    /// this fleet's. A build that keeps the entry after a call that left nothing at the provider fails here.
+    @Test func aServerThatItsProviderRefusedLeavesNoNameBehind() async throws {
+        let refused = try await Self.press(hubAnswers: true, refuses: true)
+        #expect(refused.posts == 1 && refused.makes)
+        #expect(refused.kept.isEmpty, "\(refused.kept)")
+    }
+
+    /// **"Use this server" takes a server that this Mac made by its id, never another of its name**
+    /// (`AddServerEngine.madeIDs`, `CloudExisting.reuse`): DigitalOcean, Vultr and Akamai let two servers of an account
+    /// have one name, and the other one can be another fleet's, online on the same network. A bug here: the press
+    /// installs this fleet's join on the other fleet's server.
+    @Test func aServerOfTheSameNameThatThisMacDidNotMakeIsNotTakenAgain() async throws {
+        struct Seen: Sendable { let ids: Set<String>; let names: Set<String>; let ours: CloudReuse?; let theirs: CloudReuse? }
+        let (seen, _) = try await ViewHost.onMainLoop { () -> Seen in
+            let hub = try #require(URL(string: "http://100.64.0.99:8765/"))
+            func listed(_ id: String) -> CloudExisting {
+                CloudExisting(id: id, name: "worker-3", ipv4: "203.0.113.7", type: "g6-standard-2", memoryMB: 4096,
+                              system: "ubuntu", version: "24.04", place: "x", running: true, project: nil,
+                              madeFor: CloudServerUse.agent.rawValue)
+            }
+            let existing = [listed("4711"), listed("4712")], kept = ["worker-3": "4711"]
+            let ids = AddServerEngine.madeIDs(existing, kept: kept, hub: hub)
+            let names = AddServerEngine.made(existing, kept: kept, hub: hub)
+            let devices = FleetOnTailscale.devices(in: #"{"Peer":{"a":{"DNSName":"worker-3.example.ts.net.","#
+                + #""TailscaleIPs":["100.64.0.31"],"Online":true,"HostName":"worker-3"}}}"#)
+            let list = try JSONDecoder().decode(ServerList.self, from: Data(#"{"db":"x","time":0,"servers":[]}"#.utf8))
+            func reuse(_ server: CloudExisting) -> CloudReuse? {
+                server.reuse(for: .join, servers: list.servers, devices: devices, finished: [], made: names, placing: false,
+                             madeIDs: ids)
+            }
+            return Seen(ids: ids, names: names, ours: reuse(existing[0]), theirs: reuse(existing[1]))
+        }
+        #expect(seen.ids == ["4711"] && seen.names == ["worker-3"])
+        #expect(seen.ours == .install(address: "100.64.0.31") && seen.theirs == nil)
+    }
+
+    /// **A server that the tailnet's own list has, and that this Mac sees online under another name, is installed**
+    /// (`FleetCloudModel.seen`): Tailscale calls it `worker-3-1` beside an older device of its name, the host name that
+    /// it gave can be another one too, and the build stopped with the line of a server that the policy keeps from this
+    /// Mac. Only at an address of the list's device, and only online. A bug here: a match by a name.
+    @Test func aJoinedServerThatThisMacSeesUnderAnotherNameIsInstalled() {
+        let device = JoinedDevice(name: "worker-3-1.example.ts.net", addresses: ["100.64.0.31", "fd7a:115c:a1e0::31"])
+        func status(_ address: String, online: Bool) -> String {
+            #"{"Peer":{"a":{"DNSName":"worker-3-1.example.ts.net.","TailscaleIPs":["\#(address)"],"Online":\#(online),"#
+                + #""HostName":"localhost"}}}"#
+        }
+        #expect(FleetCloudModel.seen(device, in: status("100.64.0.31", online: true)) == "100.64.0.31")
+        #expect(FleetCloudModel.seen(device, in: status("100.64.0.31", online: false)) == nil)
+        #expect(FleetCloudModel.seen(device, in: status("100.64.0.32", online: true)) == nil)
     }
 
     /// **A hub that does not answer makes none**, and its words stand over the press (the owner's report of 14 November
@@ -291,5 +373,114 @@ import Testing
             if model.choices.count > 1 { model.choose(model.choices[1]) }
         }
         #expect(other.posts == 0 && !other.makes)
+    }
+
+    /// **The network's page waits for Tailscale from the press of Connect on** (the title "Waiting for Tailscale"
+    /// moves, and `setup_state` says `works`): while Tailscale's installer comes and is checked, which takes minutes on
+    /// a Mac with no Tailscale, and while Tailscale opens; never before the press, and never after a failed Connect.
+    /// The page reads `pressed`, so the test reads it in each state. Bug: a still "Connect Tailscale" with no button
+    /// for the whole download (T13's first copy, `pressed` in `waiting` alone), or "Waiting for Tailscale" for good
+    /// after a failed installer (`pressed` for each state but `idle`).
+    @Test @MainActor func theNetworksPageWaitsForTailscaleFromThePressOnAndNotAfterAFailure() {
+        let states: [(FleetNetworkModel.Connect, Bool)] = [
+            (.idle, false), (.opening, true), (.waiting, true),
+            (.failed("Tailscale's installer could not be checked."), false),
+        ]
+        for (state, waits) in states {
+            #expect(FleetNetworkModel(connecting: state).pressed == waits, "\(state)")
+        }
+        #expect(!FleetNetworkModel().pressed, "a new page waits for no press")
+    }
+
+    /// A build model on Akamai's stand-in, with its provider down while `down` holds (503 to each call).
+    @MainActor private static func model(down: (@Sendable () -> Bool)? = nil) -> FleetCloudModel {
+        let calls = ProviderCalls()
+        let exchange: ProviderExchange = { request in
+            if down?() == true {
+                return (Data("{}".utf8), HTTPURLResponse(url: request.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!)
+            }
+            return try await calls.exchange(request)
+        }
+        return FleetCloudModel(outside: .init(
+            servers: { CloudServers(provider: $0, exchange: exchange, shelf: TestToken(), pause: { _ in }) },
+            publicKey: { "" }, joinKey: { _ in "" }, network: { Self.live }, pause: { _ in }))
+    }
+
+    /// **One change of the build model is one settled report** (`FleetCloudModel.change`): who hears the model
+    /// (`onState`, which `setup_diagnosis` keeps) hears an open as the choice at its provider, once, and Back as the
+    /// token's stage, once, never the torn facts between their fields (the token's stage with the new provider); and a
+    /// caller's own line over the press comes back by its kind (`pressLine`), which the first run's page reads in place
+    /// of its words. A model that tells each field as it is set, or whose lines are known only by their words, fails here.
+    @Test func oneChangeOfTheBuildModelIsOneSettledReport() async throws {
+        struct Seen: Sendable { var open: [String] = []; var line: [String] = []; var back: [String] = []; var mark: String?; var gone = false }
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 30) { () -> Seen in
+            var seen = Seen()
+            let model = Self.model()
+            defer { model.cancel() }
+            var told: [String] = []
+            model.onState = { stage, stopped, _, provider in
+                told.append("\(stage) \(stopped.map { "\($0)" } ?? "-") \(provider?.rawValue ?? "-")")
+            }
+            model.open(.akamai, use: .agent, lists: false)
+            seen.open = told
+            guard ViewHost.turn(15, until: { model.offer != nil }) else {
+                throw ViewHost.Missing(description: "the provider's offer did not come")
+            }
+            told = []
+            model.stop("Nothing new was made.", as: AnyHashable("the page's own line"))
+            seen.line = told
+            seen.mark = model.pressLine?.base as? String
+            model.stop(nil)
+            seen.gone = model.pressLine == nil && model.failure == nil
+            told = []
+            model.cancel()
+            seen.back = told
+            return seen
+        }
+        #expect(seen.open == ["choosing - akamai"], "\(seen.open)")
+        #expect(seen.line == ["choosing choosing akamai"] && seen.mark == "the page's own line" && seen.gone)
+        #expect(seen.back == ["token - -"], "\(seen.back)")
+    }
+
+    /// **A press on the provider's card reads at once while a failed read waits for its next round**
+    /// (`FleetCloudModel.Phase.readsAgain`): the read again a minute later is the model's own, and a press is never lost
+    /// in that wait. A model that drops the press while its wait runs shows the old line for up to a minute, and fails here.
+    @Test func aPressOnTheCardReadsAtOnceDuringTheWaitForTheNextRound() async throws {
+        final class Down: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = true
+            var now: Bool { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
+        }
+        struct Seen: Sendable { var waits = false; var offered = false; var lineGone = false }
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 30) { () -> Seen in
+            var seen = Seen()
+            let down = Down()
+            let model = Self.model(down: { down.now })
+            defer { model.cancel() }
+            model.open(.akamai, use: .agent, lists: false)
+            seen.waits = ViewHost.turn(10) { model.phase == .readsAgain(round: 1) } && model.failure != nil
+            down.now = false
+            model.open(.akamai, use: .agent, lists: false)
+            seen.offered = ViewHost.turn(10) { model.offer != nil }
+            seen.lineGone = model.failure == nil && model.stage == .choosing
+            return seen
+        }
+        #expect(seen.waits, "the read that failed did not wait for its next round")
+        #expect(seen.offered && seen.lineGone, "the press on the card was lost in the wait")
+    }
+
+    /// **Back from a VPS's check leaves nothing of that server** (`FleetVPSModel.reset`): the check that Back ended writes
+    /// no target after its read of the address (`ssh -G`, no connection), so the next check's title never names the
+    /// server before it. A run that writes after Back fails here.
+    @Test func backFromAVPSCheckLeavesNothingOfThatServer() async throws {
+        let (clean, _) = try await ViewHost.onMainLoop(limit: 30) { () -> Bool in
+            let vps = FleetVPSModel()
+            vps.addressText = "203.0.113.9"
+            vps.check(job: .join)
+            vps.reset()
+            _ = ViewHost.turn(5) { vps.target != nil }
+            return vps.target == nil && vps.phase == .address
+        }
+        #expect(clean, "the check that Back ended wrote its server after Back")
     }
 }

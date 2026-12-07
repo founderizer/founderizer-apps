@@ -30,17 +30,10 @@ struct DevicesSection: View {
     }
     /// When this visit began: a kept reading that its read has not answered for a second is marked as the last one.
     @State private var opened = ContinuousClock.now
-    /// The new device, while the form is open.
-    @State private var draft: OwnerDeviceInput?
-    /// The code that this page made, in the page's own state only. A nil `code` means that the hub made one and Fleet
-    /// did not get it.
-    @State private var made: MadeCode?
-    /// The device whose removal waits for the second click.
-    @State private var confirming: String?
+    /// What the group has open, and its one write on its way (`DevicesFlow`): the form, a code, a confirmation. A code
+    /// is in the page's own state only.
+    @State private var flow = DevicesFlow.idle
     @State private var problem: String?
-    @State private var busy = false
-    /// The device a code is being made for or that is being removed, and the words of that wait.
-    @State private var working: (device: String, words: String)?
     /// The system's own words for the last read that failed: behind the row that says so, never in it.
     @State private var cause: String?
 
@@ -54,20 +47,20 @@ struct DevicesSection: View {
         DeviceReading.current(try await HubClient().ownerDevices(hub: hub, database: database), at: Date().timeIntervalSince1970)
     }
 
-    private struct MadeCode: Equatable {
-        /// Empty for a code for a new phone (`device_by_code`).
-        let device: String
-        let code: String?
-        let expires: Double
-        /// The devices when a code for a new phone was made: a device that is not one of them is that phone, and so is
-        /// one of them whose key is newer than the code (`OwnerDevices.codeTaken`).
-        var known: [String] = []
-        /// The QR's one-time value (owner feature `door_calls`), which this Mac keeps to certify the phone's key.
-        var bind = DeviceBinding.newBind()
-    }
+    private typealias MadeCode = DevicesFlow.Code
 
     /// The code for a new phone that this page made, while it shows.
-    private var newCode: MadeCode? { made.flatMap { $0.device.isEmpty ? $0 : nil } }
+    private var newCode: MadeCode? { flow.newPhone }
+    /// The new device, while the form is open.
+    private var draft: OwnerDeviceInput? { flow.draft }
+    /// A write of the group is on its way: its buttons go until it is answered.
+    private var busy: Bool { flow.busy }
+    /// The device a code is being made for or that is being removed, and the words of that wait.
+    private var working: (device: String, words: String)? {
+        if case .makingCode(let device) = flow { return (device: device, words: String(l10n: "Making a code…")) }
+        guard let device = flow.removingDevice else { return nil }
+        return (device: device, words: String(l10n: "Removing \(devices.first { $0.device == device }?.label ?? device)…"))
+    }
     /// The hub adds a phone that brings a code alone, so Add device needs no fields.
     private var codeAlone: Bool { store.state?.ui_features?.contains(OwnerDevices.codeAlone) == true }
 
@@ -105,9 +98,10 @@ struct DevicesSection: View {
                 // With its plus, as Add server, Add agent and Add secret have theirs, and on the group's heading as an
                 // outline capsule: the page's one white button is Add server. Only while it can act, never grey: not
                 // while its form is open, not with every place taken, not while the hub cannot take a write.
-                if store.canWrite && sameHub && !full && draft == nil && newCode == nil {
+                // Not while a write of the group is on its way (`canWrite`): a second press made a second code.
+                if canWrite && !full && draft == nil && newCode == nil {
                     Button {
-                        if codeAlone { Task { await makeNewCode() } } else { draft = OwnerDeviceInput(); problem = nil; confirming = nil }
+                        if codeAlone { Task { await makeNewCode() } } else if flow.openForm() { problem = nil }
                     } label: {
                         Label("Add device", systemImage: "plus")
                     }
@@ -122,10 +116,15 @@ struct DevicesSection: View {
             statusLine
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
-        .task { await loop() }
-        .onChange(of: store.addDeviceAsked, initial: true) { _, asked in
+        // A new visit counts its own break; the loop reads this hub generation, and starts again with the next one: a
+        // loop of the generation before read nothing, for ever, once a write had given the fleet a new one.
+        .onAppear(perform: visited)
+        .onChange(of: store.hub) { flow = .idle; problem = nil }
+        .task(id: "\(store.hub)\n\(store.state?.db ?? "")") { await loop() }
+        // also when a write of the group ends, so that an ask during it is not lost
+        .onChange(of: store.addDeviceAsked && !busy, initial: true) { _, asked in
             // A Needs-you item for his phone asked for the picture: the same step as Add device, once.
-            guard asked, codeAlone, store.canWrite, sameHub, !full, draft == nil, newCode == nil else { return }
+            guard asked, codeAlone, canWrite, !full, draft == nil, newCode == nil else { return }
             store.addDeviceAsked = false
             Task { await makeNewCode() }
         }
@@ -148,7 +147,7 @@ struct DevicesSection: View {
                 Spacer(minLength: 12)
                 actions(device)
             }
-            if confirming == device.device { confirmation(device) } else if let code = shown(device) { codeBlock(code) }
+            if flow.confirming == device.device { confirmation(device) } else if let code = shown(device) { codeBlock(code) }
         }
         // The height of a server card's first line: its mark, its name and its actions (fix round 2).
         .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 10)
@@ -185,7 +184,7 @@ struct DevicesSection: View {
             // The quiet mark asks first, in the row; the confirmation carries the red button. Hidden as Make a code is.
             if canCode {
                 IconButton(symbol: "trash", words: String(l10n: "Remove \(device.label)")) {
-                    confirming = device.device; made = nil; problem = nil
+                    if flow.askRemove(device.device) { problem = nil }
                 }
                 .accessibilityIdentifier("device-remove-\(device.device)")
             }
@@ -199,7 +198,7 @@ struct DevicesSection: View {
             Text("Its key stops working at once. \(device.label) comes back only with a new code.")
                 .font(FormMetrics.detail).foregroundStyle(FleetStyle.muted).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 12)
-            Button("Cancel") { confirming = nil }.buttonStyle(FleetOutlineButtonStyle())
+            Button("Cancel") { flow.cancelRemove() }.buttonStyle(FleetOutlineButtonStyle())
                 .accessibilityIdentifier("device-remove-cancel")
             // Only while it can act: never grey (the owner: "dont show the send button if it's not clickable").
             if canWrite {
@@ -249,16 +248,14 @@ struct DevicesSection: View {
     private func newPhone(_ made: MadeCode) -> some View {
         VStack(alignment: .trailing, spacing: 9) {
             codeBlock(made, words: [String(l10n: "Scan with your phone."), OwnerDevices.left(made.expires, now: now)])
-            Button("Cancel") { self.made = nil }.buttonStyle(FleetOutlineButtonStyle())
+            Button("Cancel") { flow.cancelNewPhone() }.buttonStyle(FleetOutlineButtonStyle())
                 .accessibilityIdentifier("device-new-cancel")
         }
         .padding(.horizontal, FormMetrics.rowInset).padding(.vertical, 12)
     }
 
     /// The code that this page has for this device, or nil.
-    private func shown(_ device: OwnerDevice) -> MadeCode? {
-        made.flatMap { $0.device == device.device ? $0 : nil }
-    }
+    private func shown(_ device: OwnerDevice) -> MadeCode? { flow.code(for: device.device) }
 
     // MARK: add
 
@@ -271,17 +268,17 @@ struct DevicesSection: View {
         let fields = HStack(spacing: 8) {
             // Their placeholders in the muted words that read, with or without the cursor (`fieldPlaceholder`; fix
             // round 3, item 55): AppKit's own grey read 2.1–2.3:1.
-            TextField(text: Binding(get: { draft?.label ?? "" }, set: { draft?.label = $0 }), prompt: Text(verbatim: "")) { Text("iPhone") }
+            TextField(text: Binding(get: { draft?.label ?? "" }, set: { label in flow.editDraft { $0.label = label } }), prompt: Text(verbatim: "")) { Text("iPhone") }
                 .fieldPlaceholder("iPhone", shows: (draft?.label ?? "").isEmpty)
                 .fleetField().frame(width: 150).accessibilityIdentifier("device-new-label")
-            TextField(text: Binding(get: { draft?.address ?? "" }, set: { draft?.address = $0 }), prompt: Text(verbatim: "")) { Text("100.84.1.20") }
+            TextField(text: Binding(get: { draft?.address ?? "" }, set: { address in flow.editDraft { $0.address = address } }), prompt: Text(verbatim: "")) { Text("100.84.1.20") }
                 .fieldPlaceholder("100.84.1.20", shows: (draft?.address ?? "").isEmpty)
                 .fleetField().frame(width: 170).accessibilityIdentifier("device-new-address")
                 .onSubmit { Task { await add() } }
         }
         let buttons = HStack(spacing: 8) {
-            if busy { LoadingLine(String(l10n: "Adding \(value.label.isEmpty ? String(l10n: "the device") : value.label)…")).fixedSize() }
-            Button("Cancel") { draft = nil; problem = nil }.buttonStyle(FleetOutlineButtonStyle())
+            if flow.saving { LoadingLine(String(l10n: "Adding \(value.label.isEmpty ? String(l10n: "the device") : value.label)…")).fixedSize() }
+            Button("Cancel") { flow.cancelForm(); problem = nil }.buttonStyle(FleetOutlineButtonStyle())
             // Once the two fields make a device the hub takes: no grey button.
             if canWrite && reason == nil {
                 Button("Add device") { Task { await add() } }.buttonStyle(FleetPrimaryButtonStyle())
@@ -295,10 +292,10 @@ struct DevicesSection: View {
                 HStack(spacing: 8) { fields; Spacer(minLength: 8); buttons }
                 VStack(alignment: .trailing, spacing: 9) { fields.frame(maxWidth: .infinity, alignment: .leading); buttons }
                 VStack(alignment: .leading, spacing: 9) {
-                    TextField(text: Binding(get: { draft?.label ?? "" }, set: { draft?.label = $0 }), prompt: Text(verbatim: "")) { Text("iPhone") }
+                    TextField(text: Binding(get: { draft?.label ?? "" }, set: { label in flow.editDraft { $0.label = label } }), prompt: Text(verbatim: "")) { Text("iPhone") }
                         .fieldPlaceholder("iPhone", shows: (draft?.label ?? "").isEmpty)
                         .fleetField().accessibilityIdentifier("device-new-label")
-                    TextField(text: Binding(get: { draft?.address ?? "" }, set: { draft?.address = $0 }), prompt: Text(verbatim: "")) { Text("100.84.1.20") }
+                    TextField(text: Binding(get: { draft?.address ?? "" }, set: { address in flow.editDraft { $0.address = address } }), prompt: Text(verbatim: "")) { Text("100.84.1.20") }
                         .fieldPlaceholder("100.84.1.20", shows: (draft?.address ?? "").isEmpty)
                         .fleetField().accessibilityIdentifier("device-new-address")
                         .onSubmit { Task { await add() } }
@@ -348,10 +345,13 @@ struct DevicesSection: View {
 
     // MARK: the hub
 
-    private func loop() async {
-        // A failure was the last visit's: this visit reads again before it says so.
-        // An old reading counts its break from this visit (`PageReading.visited`).
+    /// A failure was the last visit's: this visit reads again before it says so. An old reading counts its break from
+    /// this visit (`PageReading.visited`).
+    private func visited() {
         if case .failed = kept { kept = .loading } else if kept.failedSince != nil { kept = kept.visited() }
+    }
+
+    private func loop() async {
         while !Task.isCancelled {
             await read()
             // Every three seconds while a new phone's code shows, so its row takes the code's place at once.
@@ -369,9 +369,7 @@ struct DevicesSection: View {
             if first { await store.settle(since: opened) }
             guard sameHub else { return }
             kept = .current(fresh, at: now)
-            if let newCode, OwnerDevices.codeTaken(by: fresh.devices, known: newCode.known, expires: newCode.expires) {
-                made = nil
-            }
+            flow.phoneAdded(fresh.devices)
             team = snapshot
             await DoorCallSigning.certify(fresh.devices, store: store, hub: hub, database: database)
         } catch {
@@ -384,59 +382,65 @@ struct DevicesSection: View {
         }
     }
 
+    /// Each write below starts only while the group can write and no other write of it is on its way, and its end
+    /// changes the group only while what it opened is still open (`DevicesFlow`). The group stays busy through the read
+    /// after the write, so the row that it changed comes with its end.
     private func add() async {
+        guard canWrite, flow.beginSave() else { return }
         if team == nil { await read() }
         let value = (draft ?? OwnerDeviceInput()).named(taken: devices.map(\.device))
         guard let sha = team?.sha256, let payload = try? value.payload(),
               value.problem(existing: devices, limit: limit) == nil else {
+            flow.endSave(saved: false)
             problem = String(l10n: "Check the name and the address before you save.")
             return
         }
-        busy = true
-        defer { busy = false }
         let saved = await store.submitCommand(.ownerDevice(device: value.device, sha256: sha, delete: false), note: payload)
-        if saved.confirmed { draft = nil; problem = nil } else { problem = refusal(saved, String(l10n: "Founderizer did not save the device.")) }
+        problem = saved.confirmed ? nil : refusal(saved, String(l10n: "Founderizer did not save the device."))
         await read()
+        flow.endSave(saved: saved.confirmed)
     }
 
     private func remove(_ device: OwnerDevice) async {
+        guard canWrite, flow.beginRemove(device.device) else { return }
         if team == nil { await read() }
-        guard let sha = team?.sha256 else { problem = String(l10n: "Founderizer has no current team.json. Try again."); return }
-        busy = true; working = (device.device, String(l10n: "Removing \(device.label)…"))
-        defer { busy = false; working = nil }
+        guard let sha = team?.sha256 else {
+            flow.endRemove(device.device, removed: false)
+            problem = String(l10n: "Founderizer has no current team.json. Try again.")
+            return
+        }
         let removed = await store.submitCommand(.ownerDevice(device: device.device, sha256: sha, delete: true), note: "")
-        if removed.confirmed { confirming = nil; made = nil; problem = nil } else { problem = refusal(removed, String(l10n: "Founderizer did not remove the device.")) }
+        problem = removed.confirmed ? nil : refusal(removed, String(l10n: "Founderizer did not remove the device."))
         await read()
+        flow.endRemove(device.device, removed: removed.confirmed)
     }
 
     /// Add device on a hub with `device_by_code`: one code for a new phone, shown at once in the card.
     private func makeNewCode() async {
-        busy = true
-        defer { busy = false }
-        confirming = nil
+        guard canWrite, flow.beginNewCode() else { return }
         let known = devices.map(\.device)
         // the receipt of this request, never another command's that went meanwhile (R23)
         let sent = await store.submitCommand(.newDeviceCode)
         if sent.confirmed {
             let receipt = sent.receipt
-            made = MadeCode(device: "", code: receipt?.code, expires: receipt?.expires ?? 0, known: known)
-            if let made { DeviceBinds.remember(made.bind, until: made.expires + 3600) }
+            let made = MadeCode(code: receipt?.code, expires: receipt?.expires ?? 0, known: known)
+            DeviceBinds.remember(made.bind, until: made.expires + 3600)
+            flow.endNewCode(made)
             problem = nil
         } else {
+            flow.endNewCode(nil)
             problem = refusal(sent, String(l10n: "The hub made no code."))
         }
     }
 
     private func makeCode(_ device: OwnerDevice) async {
-        busy = true; working = (device.device, String(l10n: "Making a code…"))
-        defer { busy = false; working = nil }
-        made = nil
-        confirming = nil
+        guard canWrite, flow.beginCode(device.device) else { return }
         let sent = await store.submitCommand(.ownerDeviceCode(device: device.device))
+        var made: MadeCode?
         if sent.confirmed {
             let receipt = sent.receipt
             if receipt?.device == device.device {
-                made = MadeCode(device: device.device, code: receipt?.code, expires: receipt?.expires ?? 0)
+                made = MadeCode(code: receipt?.code, expires: receipt?.expires ?? 0)
                 if let made { DeviceBinds.remember(made.bind, until: made.expires + 3600) }
             }
             problem = nil
@@ -444,6 +448,7 @@ struct DevicesSection: View {
             problem = refusal(sent, String(l10n: "The hub made no code."))
         }
         await read()
+        flow.endCode(device.device, made)
     }
 
     /// The hub's own words about a refused write, and the refused request leaves the outbox, so the window's request
@@ -454,6 +459,175 @@ struct DevicesSection: View {
         let words = request.refusalLine ?? fallback
         store.discard(request)
         return words
+    }
+}
+
+/// **What the group "Your devices" has open, and its one write on its way**: one case at a time, so a form, a code and a
+/// confirmation never stand together, and no second write starts beside the first (a second press of Add device made a
+/// second code). A write starts only from a case that offers it (`begin…`), and its end changes the group only while
+/// that write's case still stands (`end…`): a Cancel meanwhile keeps what he chose. A Cancel closes its form or its
+/// confirmation at once, also while its write is on its way: that write goes on, and the group stays busy until it ends
+/// (`adding`, `removing`), so no second write starts beside it and its end opens nothing.
+enum DevicesFlow: Equatable {
+    /// A code that the page made. A nil `code` means that the hub made one and Fleet did not get it.
+    struct Code: Equatable {
+        let code: String?
+        let expires: Double
+        /// The devices when a code for a new phone was made: a device that is not one of them is that phone, and so is
+        /// one of them whose key is newer than the code (`OwnerDevices.codeTaken`).
+        var known: [String] = []
+        /// The QR's one-time value (owner feature `door_calls`), which this Mac keeps to certify the phone's key.
+        var bind = DeviceBinding.newBind()
+    }
+
+    case idle
+    /// Add device's two fields (a hub without `device_by_code`), and the device on its way to the hub while `saving`.
+    case form(OwnerDeviceInput, saving: Bool)
+    /// Add device on a hub with `device_by_code`: the code for a new phone is on its way.
+    case makingNewCode
+    /// The code for a new phone, in the card where the form was.
+    case newPhone(Code)
+    /// A row's New code is on its way.
+    case makingCode(device: String)
+    /// A row's code.
+    case code(device: String, Code)
+    /// A row's Remove waits for its second click, and the removal is on its way while `removing`.
+    case confirming(device: String, removing: Bool)
+    /// Cancel closed the form while its device was on its way: nothing is open, and the group waits for that write.
+    case adding
+    /// Cancel closed the confirmation while its removal was on its way: the row still says "Removing…", and the group
+    /// waits for that removal.
+    case removing(device: String)
+
+    /// A write of the group is on its way.
+    var busy: Bool {
+        switch self {
+        case .form(_, let saving): saving
+        case .confirming(_, let removing): removing
+        case .makingNewCode, .makingCode, .adding, .removing: true
+        case .idle, .newPhone, .code: false
+        }
+    }
+
+    var draft: OwnerDeviceInput? { if case .form(let draft, _) = self { draft } else { nil } }
+    var saving: Bool { if case .form(_, true) = self { true } else { false } }
+    var newPhone: Code? { if case .newPhone(let code) = self { code } else { nil } }
+    var confirming: String? { if case .confirming(let device, _) = self { device } else { nil } }
+    /// The device whose removal is on its way, with its confirmation open or closed: its row says "Removing…".
+    var removingDevice: String? {
+        switch self {
+        case .confirming(let device, removing: true), .removing(let device): device
+        default: nil
+        }
+    }
+    func code(for device: String) -> Code? {
+        if case .code(let shown, let code) = self, shown == device { code } else { nil }
+    }
+
+    /// Add device on an older hub: the empty form. Not while a write is on its way or the form is open.
+    mutating func openForm() -> Bool {
+        guard !busy, draft == nil else { return false }
+        self = .form(OwnerDeviceInput(), saving: false)
+        return true
+    }
+
+    mutating func editDraft(_ change: (inout OwnerDeviceInput) -> Void) {
+        guard case .form(var draft, let saving) = self else { return }
+        change(&draft)
+        self = .form(draft, saving: saving)
+    }
+
+    /// Cancel of the form. While its device is on its way, that write goes on, and the group waits for it (`adding`).
+    mutating func cancelForm() {
+        switch self {
+        case .form(_, saving: false): self = .idle
+        case .form(_, saving: true): self = .adding
+        default: break
+        }
+    }
+
+    mutating func beginSave() -> Bool {
+        guard case .form(let draft, saving: false) = self else { return false }
+        self = .form(draft, saving: true)
+        return true
+    }
+
+    /// The device went (the form shuts) or did not (the form stays, with what he typed). After a Cancel, the group
+    /// is free again, and the form stays shut.
+    mutating func endSave(saved: Bool) {
+        switch self {
+        case .form(let draft, saving: true): self = saved ? .idle : .form(draft, saving: false)
+        case .adding: self = .idle
+        default: break
+        }
+    }
+
+    /// Add device on a hub with `device_by_code`. Not while a write is on its way or the form is open.
+    mutating func beginNewCode() -> Bool {
+        guard !busy, draft == nil else { return false }
+        self = .makingNewCode
+        return true
+    }
+
+    /// The hub's answer: its code, or none (a refusal, or a receipt with no code).
+    mutating func endNewCode(_ code: Code?) {
+        guard self == .makingNewCode else { return }
+        self = code.map { .newPhone($0) } ?? .idle
+    }
+
+    /// Cancel under a new phone's code.
+    mutating func cancelNewPhone() { if newPhone != nil { self = .idle } }
+
+    /// The phone that brought the new phone's code is in the list: its row takes the code's place.
+    mutating func phoneAdded(_ devices: [OwnerDevice]) {
+        guard let code = newPhone, OwnerDevices.codeTaken(by: devices, known: code.known, expires: code.expires) else { return }
+        self = .idle
+    }
+
+    /// A row's New code: the code of another row, a new phone's or a confirmation goes. Not while a write is on its way
+    /// or the form is open.
+    mutating func beginCode(_ device: String) -> Bool {
+        guard !busy, draft == nil else { return false }
+        self = .makingCode(device: device)
+        return true
+    }
+
+    mutating func endCode(_ device: String, _ code: Code?) {
+        guard self == .makingCode(device: device) else { return }
+        self = code.map { .code(device: device, $0) } ?? .idle
+    }
+
+    /// A row's Remove: its confirmation. Not while a write is on its way or the form is open.
+    mutating func askRemove(_ device: String) -> Bool {
+        guard !busy, draft == nil else { return false }
+        self = .confirming(device: device, removing: false)
+        return true
+    }
+
+    /// Cancel of a confirmation: it closes. A removal on its way cannot be called back: it goes on, its row keeps its
+    /// wait, and the group waits for it (`removing`).
+    mutating func cancelRemove() {
+        switch self {
+        case .confirming(_, removing: false): self = .idle
+        case .confirming(let device, removing: true): self = .removing(device: device)
+        default: break
+        }
+    }
+
+    mutating func beginRemove(_ device: String) -> Bool {
+        guard self == .confirming(device: device, removing: false) else { return false }
+        self = .confirming(device: device, removing: true)
+        return true
+    }
+
+    /// The device went (the confirmation goes with its row) or did not (the confirmation stays for another try). After
+    /// a Cancel, the group is free again, and the confirmation stays shut.
+    mutating func endRemove(_ device: String, removed: Bool) {
+        if self == .removing(device: device) {
+            self = .idle
+        } else if self == .confirming(device: device, removing: true) {
+            self = removed ? .idle : .confirming(device: device, removing: false)
+        }
     }
 }
 

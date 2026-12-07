@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import Network
+#endif
 import Testing
 @testable import FleetCore
 
@@ -158,8 +161,9 @@ import Testing
 /// answer with no length is refused, because an answer with no end could fill the disk, and a disk whose room the
 /// system does not say takes the copy. Near the bound the words never say that the Mac has what the copy needs: what
 /// is free is rounded down, the need up (the validator's finding W1, 22 November 2026). The bugs that it catches: a
-/// copy that fills the Mac, also to its last byte (the second reader's N2), a size that refuses a copy that fits, and
-/// "It needs 1.1 GB, and 1.1 GB is free".
+/// copy that fills the Mac, also to its last byte (the second reader's N2), a size that refuses a copy that fits,
+/// "It needs 1.1 GB, and 1.1 GB is free", and a length or a free size that no sum or difference holds, which stops the
+/// app (the second reader's R2-2, the reader A3's S2 of 4 December 2026).
 @Test func aCopyIsTakenWhenThisMacHasRoomForIt() {
     let gib: Int64 = 1 << 30, reserve: Int64 = 256 << 20
     #expect(FleetCopy.reserve == reserve)
@@ -168,8 +172,10 @@ import Testing
     #expect(FleetCopy.room(length: 5 * gib, free: nil) == nil)
     #expect(FleetCopy.room(length: 0, free: reserve) == nil)
     #expect(FleetCopy.room(length: -1, free: 100 * gib) == .noLength)
-    // A length that no sum with the reserve holds is refused, not a trap of the app (the second reader's R2-2).
+    // A length that no sum with the reserve holds is refused, not a trap of the app (the second reader's R2-2), and so
+    // is a free size that no difference with the reserve holds (the reader A3's S2).
     #expect(FleetCopy.room(length: .max, free: 100 * gib) == .noRoom(need: .max, free: 100 * gib))
+    #expect(FleetCopy.room(length: 0, free: .min) == .noRoom(need: reserve, free: .min))
     let refused = FleetCopy.room(length: gib + gib / 5, free: 2 * gib / 5)
     #expect(refused == .noRoom(need: gib + gib / 5 + reserve, free: 2 * gib / 5))
     #expect(refused?.errorDescription == "This Mac has no room for the copy. It needs "
@@ -229,6 +235,647 @@ import Testing
     let stays = try Set(manager.contentsOfDirectory(atPath: root.path))
     #expect(stays == [older, held, endedButNew, noNumber, arriving, notAUUID, another, file, link])
     #expect(manager.fileExists(atPath: elsewhere.path))
+}
+
+/// **A copy goes under its name in one step, and a step that fails leaves no file of the save and changes none of his**
+/// (`FleetCopy.put`; the audit's finding 2 of 24 November 2026, the validator's M1 and S1 to S3 of 26 November 2026). A
+/// put over a file replaces it. A rename that fails after the move (the name is a folder) leaves no file of the save,
+/// also none in the system's folder for a safe save, which goes (the reader A2's N5 of 3 December 2026). A folder on
+/// another disk with no room refuses before any write, with the system's words for a full disk, while room for the
+/// copy and no more is enough there: the reserve is for this Mac's own disk, and the free size that counts is the
+/// plain one where the system's size for important usage is 0, as it is on every disk but the boot disk (the reader
+/// B3's M1 of 4 December 2026; the two sizes come into `available` through its own parameter: the reader B4's N3).
+/// The automatic copy has that room check too, at a new name, where a negative free size counts as none known (the
+/// readers' B4 N6 and A4 N2). A copy whose size after the move is not the copy's is never put under the name (the
+/// readers' N6 and N7). A put with a new name over a name that is taken keeps that file and nothing else; one whose
+/// move fails leaves no empty file of the name. A hidden file of an ended process of this Mac goes at the next
+/// automatic copy into its folder; one of a process that runs stays, and so does one of another Mac (the readers' S3
+/// and S1 of 3 December 2026), whose process number says nothing here. A symbolic link at the name is replaced, and the
+/// file that it points to is not written.
+/// Save copy straight to the name on another disk (a stand-in; Hub core's fix rounds of 3 and 4 December 2026, the
+/// readers' B3 N6, A3 S1, B3 S1 and A3 S2): with no room for the copy even once his file is gone, his file stays; with
+/// room only then, the copy is saved, as main saved it, and so it is with a negative free size, which counts as none
+/// known, and with one near Int64.max. A moved file whose size is not the copy's goes, also where his file went before
+/// it, but a file that another program put at the name meanwhile stays (on FAT32 such a file can take the moved
+/// file's inode, and then it goes: `madeGone`'s limit, which this folder on APFS does not show). The bugs that it
+/// catches: a hidden whole copy left per failed rename; no room check, also none for the automatic copy, which then
+/// starts its move onto a full disk; the reserve or the 0 of a disk that is not the boot disk (also `important ??
+/// plain` back in `available`), which refuse every copy to a USB disk or a share; a negative free size that refuses
+/// every automatic copy; no size check; a short file left under a copy's name, which retention then counts;
+/// another program's file removed; a room check that refuses what main saved, or a sum that stops the app; a name of
+/// his replaced by the automatic copy; an empty file with a copy's name left behind; hidden copies that pile up; a part
+/// that another Mac writes into a shared folder removed while it is written; a copy written through a link into a file
+/// elsewhere.
+@Test func aCopyGoesUnderItsNameInOneStepAndAFailedStepLeavesNoFile() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appendingPathComponent("put-\(UUID().uuidString)")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: folder) }
+    let arriving = manager.temporaryDirectory.appendingPathComponent("put-arriving-\(UUID().uuidString)")
+    try manager.createDirectory(at: arriving, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: arriving) }
+    let bytes = Data("a copy of the fleet".utf8), his = Data("his own copy".utf8)
+    func copy() throws -> URL {
+        let file = arriving.appendingPathComponent(UUID().uuidString + ".zip")
+        try bytes.write(to: file)
+        return file
+    }
+    func names() throws -> [String] { try manager.contentsOfDirectory(atPath: folder.path).sorted() }
+    let name = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261126T080000Z.zip")
+    try his.write(to: name)
+    // A put replaces his file in one step.
+    try FleetCopy.put(try copy(), at: name)
+    #expect(try Data(contentsOf: name) == bytes)
+    try his.write(to: name)
+    // The rename fails after the move: the name is a folder. The copy goes, and so does the system's folder.
+    let taken = folder.appendingPathComponent("taken.zip")
+    try manager.createDirectory(at: taken, withIntermediateDirectories: false)
+    let spare = arriving.appendingPathComponent("spare")
+    try manager.createDirectory(at: spare, withIntermediateDirectories: false)
+    var spared = FleetCopy.Steps()
+    spared.spare = { _ in spare }
+    #expect(throws: FleetCopyError.self) {
+        try FleetCopy.put(try copy(), at: taken, new: false, free: FleetCopy.freeElsewhere, steps: spared)
+    }
+    #expect(try names() == [name.lastPathComponent, "taken.zip"] && !manager.fileExists(atPath: spare.path))
+    // No room on the other disk: nothing is written, and the copy that arrived stays where it is. Room for the copy
+    // and no more is enough. The plain free size counts where the size for important usage is 0.
+    let first = try copy()
+    let noRoom = FleetCopyError.cannotKeep(String(cString: strerror(ENOSPC)))
+    #expect(throws: noRoom) { try FleetCopy.put(first, at: name, free: { _, _ in Int64(bytes.count) - 1 }) }
+    #expect(try Data(contentsOf: name) == his && manager.fileExists(atPath: first.path))
+    #expect(throws: Never.self) { try FleetCopy.put(try copy(), at: name, free: { _, _ in Int64(bytes.count) }) }
+    #expect((try? Data(contentsOf: name)) == bytes)
+    try his.write(to: name)
+    func available(_ important: Int64?, _ plain: Int?) -> Int64? {
+        FleetCopy.available(at: folder, sizes: { _ in (important: important, plain: plain) })
+    }
+    #expect(available(0, 41_791_488) == 41_791_488 && available(nil, 41_791_488) == 41_791_488)
+    #expect(available(627_302_935_418, 556_784_631_808) == 627_302_935_418 && available(0, nil) == nil)
+    // The automatic copy's own room check, at a new name: no room refuses before any write, and the name stays free;
+    // room for the copy and no more is enough, and so is a negative free size, which counts as none known.
+    let fresh = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261126T070000Z.zip")
+    let waiting = try copy()
+    #expect(throws: noRoom) {
+        try FleetCopy.put(waiting, at: fresh, new: true, free: { _, _ in Int64(bytes.count) - 1 })
+    }
+    #expect(!manager.fileExists(atPath: fresh.path) && manager.fileExists(atPath: waiting.path))
+    for room in [Int64(bytes.count), -1] {
+        #expect(throws: Never.self) { try FleetCopy.put(try copy(), at: fresh, new: true, free: { _, _ in room }) }
+        #expect((try? Data(contentsOf: fresh)) == bytes)
+        try? manager.removeItem(at: fresh)
+    }
+    // A copy whose size after the move is not the copy's is not put under the name.
+    var short = FleetCopy.Steps()
+    short.moved = { part in try? Data("a cop".utf8).write(to: part) }
+    #expect(throws: FleetCopyError.cannotKeep(String(cString: strerror(EIO)))) {
+        try FleetCopy.put(try copy(), at: name, new: false, free: FleetCopy.freeElsewhere, steps: short)
+    }
+    #expect(try Data(contentsOf: name) == his && names() == [name.lastPathComponent, "taken.zip"])
+    // A new name that is taken keeps his file and nothing else.
+    #expect(throws: FleetCopyError.cannotKeep(String(cString: strerror(EEXIST)))) {
+        try FleetCopy.put(first, at: name, new: true)
+    }
+    #expect(try Data(contentsOf: name) == his && manager.fileExists(atPath: first.path))
+    // A new name whose move fails (the copy that arrived is gone) leaves no empty file of that name.
+    let other = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261126T090000Z.zip")
+    #expect(throws: FleetCopyError.self) {
+        try FleetCopy.put(arriving.appendingPathComponent("gone.zip"), at: other, new: true)
+    }
+    #expect(try names() == [name.lastPathComponent, "taken.zip"])
+    // A hidden file of an ended process of this Mac goes at the next automatic copy into that folder; one of this
+    // process stays, and one of another Mac with the ended process's number stays too.
+    let ended = Process()
+    ended.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try ended.run()
+    ended.waitUntilExit()
+    let elsewhere = FleetCopy.macMark == "00000000" ? "11111111" : "00000000"
+    let left = FleetCopy.partPrefix + "\(FleetCopy.macMark)-\(ended.processIdentifier)-\(UUID().uuidString).part"
+    let running = FleetCopy.partPrefix + "\(FleetCopy.macMark)-\(getpid())-\(UUID().uuidString).part"
+    let otherMac = FleetCopy.partPrefix + "\(elsewhere)-\(ended.processIdentifier)-\(UUID().uuidString).part"
+    for part in [left, running, otherMac] { try bytes.write(to: folder.appendingPathComponent(part)) }
+    #expect(kill(ended.processIdentifier, 0) == -1 && errno == ESRCH, "the ended process's number runs again")
+    try FleetCopy.put(first, at: other, new: true)
+    #expect(try Data(contentsOf: other) == bytes)
+    #expect(try names() == [running, otherMac, name.lastPathComponent, other.lastPathComponent, "taken.zip"].sorted())
+    // A link at the name is replaced by the copy, and the file that it pointed to stays as it was.
+    let target = arriving.appendingPathComponent("elsewhere.zip")
+    try his.write(to: target)
+    let link = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261126T100000Z.zip")
+    try manager.createSymbolicLink(at: link, withDestinationURL: target)
+    try FleetCopy.put(try copy(), at: link)
+    #expect(try manager.attributesOfItem(atPath: link.path)[.type] as? FileAttributeType == .typeRegular)
+    #expect(try Data(contentsOf: link) == bytes && Data(contentsOf: target) == his)
+    // Save copy straight to the name on another disk (a stand-in). A moved file whose size is not the copy's goes; a
+    // file that another program put at the name meanwhile stays.
+    var straight = FleetCopy.Steps(), cut = FleetCopy.Steps(), meanwhile = FleetCopy.Steps()
+    straight.onTemporaryDisk = { _ in false }
+    cut.onTemporaryDisk = { _ in false }
+    meanwhile.onTemporaryDisk = { _ in false }
+    cut.moved = { at in _ = truncate(at.path, 5) }
+    meanwhile.moved = { at in
+        unlink(at.path)
+        try? Data("another's".utf8).write(to: at)
+    }
+    let chosen = folder.appendingPathComponent("his-copy.zip")
+    let ioError = FleetCopyError.cannotKeep(String(cString: strerror(EIO)))
+    try his.write(to: chosen)
+    #expect(throws: ioError) {
+        try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: cut)
+    }
+    #expect(!manager.fileExists(atPath: chosen.path))
+    try his.write(to: chosen)
+    #expect(throws: ioError) {
+        try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: meanwhile)
+    }
+    #expect((try? Data(contentsOf: chosen)) == Data("another's".utf8))
+    // With no room for the copy even once his file is gone, his file stays; with room only then, the copy is saved, as
+    // main saved it, and so it is with a free size that is negative (none known) or near Int64.max.
+    try his.write(to: chosen)
+    let arrived = try copy()
+    #expect(throws: noRoom) {
+        try FleetCopy.put(arrived, at: chosen, new: false, free: { _, _ in 0 }, steps: straight)
+    }
+    #expect((try? Data(contentsOf: chosen)) == his && manager.fileExists(atPath: arrived.path))
+    for room in [Int64(bytes.count - his.count), -1, .max] {
+        try his.write(to: chosen)
+        #expect(throws: Never.self) {
+            try FleetCopy.put(try copy(), at: chosen, new: false, free: { _, _ in room }, steps: straight)
+        }
+        #expect((try? Data(contentsOf: chosen)) == bytes)
+    }
+}
+
+/// **Save copy writes nothing but the chosen file outside the temporary folder, and never worse than main did**
+/// (`FleetCopy.put` without `new`; Hub core's fix rounds of 3 December 2026, the readers' A S1, B M2, A2 S2 and B2 M1).
+/// The app has no sandbox, and the save panel opens only the file that it gave, so a list of that folder, a file beside
+/// the chosen one, or the system's folder for a safe save at the root of a removable or network disk can bring
+/// macOS's question for that disk (or for Desktop, Downloads, iCloud Drive) onto the owner's screen. Over a file on
+/// the temporary folder's disk the copy lands in the system's folder for a safe save: while it is written the chosen
+/// folder holds only his file, a hidden file that an ended process of this Mac left there stays (no list, no removal),
+/// the chosen file is flushed after the rename, and the system's folder goes. Where the system makes no such folder,
+/// the copy still goes over his file in one rename, through a folder of the app's own in the temporary folder, so his
+/// file stays at the name until then (the reader A3's N5 of 4 December 2026). A file on another disk (a disk
+/// stand-in) and a name with no file go as main went: no such folder is asked for, and nothing is written beside the
+/// chosen file. The check of the disk reads the name's own disk against the temporary folder's (the readers' A3 N1 and
+/// B3 N1; /dev/null, on the system's devfs, is not on it: the reader A4's N3), and a move that can be a rename, to a
+/// name with no file or over a file on the copy's own disk, gets the copy's bytes onto the disk before the name (the
+/// readers' A3 N2, B3 N5 and A4 N3). The bugs that it catches: the part made beside the chosen file; the chosen folder
+/// listed and cleaned; the rename not flushed before the hub is told; the system's folder left behind; the system's
+/// folder asked for on another disk, which makes it at that disk's root, or for a name with no file, which reads its
+/// folder; a hidden part beside his file where the system makes no such folder, or his file removed first there; a
+/// check of the disk that answers yes for every file, or reads the chosen file's own disk; a name that stands over
+/// bytes that are not on the disk.
+@Test func aSaveCopyWritesInTheChosenFoldersFolderNothingButTheChosenFile() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appendingPathComponent("save-\(UUID().uuidString)")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: folder) }
+    let arriving = manager.temporaryDirectory.appendingPathComponent("save-arriving-\(UUID().uuidString)")
+    try manager.createDirectory(at: arriving, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: arriving) }
+    let bytes = Data("a copy of the fleet".utf8), his = Data("his own copy".utf8)
+    func copy() throws -> URL {
+        let file = arriving.appendingPathComponent(UUID().uuidString + ".zip")
+        try bytes.write(to: file)
+        return file
+    }
+    func listed(_ at: URL) -> [String] { ((try? manager.contentsOfDirectory(atPath: at.path)) ?? []).sorted() }
+    func inode(_ path: String) -> ino_t? {
+        var info = stat()
+        return lstat(path, &info) == 0 ? info.st_ino : nil
+    }
+    let ended = Process()
+    ended.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try ended.run()
+    ended.waitUntilExit()
+    let stale = FleetCopy.partPrefix + "\(FleetCopy.macMark)-\(ended.processIdentifier)-\(UUID().uuidString).part"
+    try bytes.write(to: folder.appendingPathComponent(stale))
+    let chosen = folder.appendingPathComponent("his-copy.zip")
+    try his.write(to: chosen)
+    let spare = manager.temporaryDirectory.appendingPathComponent("save-spare-\(UUID().uuidString)")
+    try manager.createDirectory(at: spare, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: spare) }
+    var steps = FleetCopy.Steps()
+    steps.spare = { _ in spare }
+    var whileWritten: [String] = [], inSpare: [String] = [], renamed = false, flushedAfter: ino_t?, hisAtRename = false
+    steps.landed = { whileWritten = listed(folder); inSpare = listed(spare) }
+    steps.rename = { from, to in
+        renamed = true
+        hisAtRename = (try? Data(contentsOf: URL(fileURLWithPath: to))) == his
+        return Darwin.rename(from, to) == 0 ? 0 : errno
+    }
+    steps.flush = { descriptor in
+        var info = stat()
+        if renamed { flushedAfter = fstat(descriptor, &info) == 0 ? info.st_ino : nil }
+        return FleetCopy.fullFlush(descriptor)
+    }
+    try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: steps)
+    #expect(whileWritten == [stale, "his-copy.zip"].sorted() && inSpare == ["his-copy.zip"])
+    #expect(try Data(contentsOf: chosen) == bytes && flushedAfter == inode(chosen.path))
+    #expect(listed(folder) == [stale, "his-copy.zip"].sorted() && !manager.fileExists(atPath: spare.path))
+    // Another disk: as main went, a name with no file and his file alike. The temporary folder's disk where the
+    // system makes no such folder: his file stays at the name until the rename over it. Nothing is beside the chosen
+    // file at any step.
+    try manager.removeItem(at: folder.appendingPathComponent(stale))
+    try manager.createDirectory(at: spare, withIntermediateDirectories: false)
+    var asked = 0, sawMoved: [String] = [], movedYet = false, flushedBefore = false
+    steps.moved = { _ in sawMoved = listed(folder); movedYet = true }
+    steps.landed = { whileWritten = listed(folder) }
+    steps.flush = { descriptor in
+        if !movedYet { flushedBefore = true }
+        return FleetCopy.fullFlush(descriptor)
+    }
+    let fresh = folder.appendingPathComponent("new-copy.zip")
+    for (elsewhere, place, names) in [(true, fresh, ["his-copy.zip", "new-copy.zip"]),
+                                      (true, chosen, ["his-copy.zip", "new-copy.zip"]),
+                                      (false, chosen, ["his-copy.zip", "new-copy.zip"])] {
+        steps.onTemporaryDisk = { _ in !elsewhere }
+        steps.spare = { _ in asked += 1; return elsewhere ? spare : nil }
+        try his.write(to: chosen)
+        hisAtRename = false
+        movedYet = false
+        flushedBefore = false
+        try FleetCopy.put(try copy(), at: place, new: false, free: FleetCopy.freeElsewhere, steps: steps)
+        #expect(try Data(contentsOf: place) == bytes && sawMoved == names && whileWritten == names)
+        #expect(hisAtRename == !elsewhere && flushedBefore == elsewhere)
+    }
+    #expect(asked == 1 && listed(folder) == ["his-copy.zip", "new-copy.zip"] && listed(spare).isEmpty)
+    // The default check reads the name's own disk against the temporary folder's: a file on another disk (a disk
+    // stand-in, and /dev/null, whose disk is the system's devfs) is not on it, and neither is a name with no file.
+    let device = try #require(FleetCopy.disk(of: manager.temporaryDirectory))
+    #expect(FleetCopy.onDisk(chosen, device) && !FleetCopy.onDisk(chosen, device &+ 1))
+    #expect(!FleetCopy.onDisk(chosen, nil) && !FleetCopy.onDisk(folder.appendingPathComponent("no-copy.zip"), device))
+    let onTemporaryDisk = FleetCopy.Steps().onTemporaryDisk
+    #expect(onTemporaryDisk(chosen) && !onTemporaryDisk(URL(fileURLWithPath: "/dev/null")))
+    // A name with no file asks for no such folder on any disk: its folder is never read. The copy's bytes go onto the
+    // disk before the move gives them the name.
+    steps.onTemporaryDisk = onTemporaryDisk
+    movedYet = false
+    flushedBefore = false
+    let other = folder.appendingPathComponent("other-copy.zip")
+    try FleetCopy.put(try copy(), at: other, new: false, free: FleetCopy.freeElsewhere, steps: steps)
+    #expect(asked == 1 && (try? Data(contentsOf: other)) == bytes && flushedBefore)
+}
+
+/// **A step that fails never costs the copy that the folder had** (`FleetCopy.put`; the readers' M1 and M2 of 3
+/// December 2026, A2 M1, A2 S1, B2 S1 and B2 S2, A3 S1, B3 S1, B3 N3 and the readers' N7). A flush that fails refuses
+/// before the rename, in both ways of a put, and so does a `close` that reports a late write error: his file stays byte
+/// for byte, no file is left, and the new name stays free; `F_FULLFSYNC` that fails is the flush's failure, and only a
+/// disk that does not take it gets `fsync` (which flush lets the save go on: `aFlushIsLetBeOnlyWhereTheDiskTakesNone`).
+/// The refusal is in the system's short words, also for an error of Cocoa's. On another disk (a stand-in), where Save
+/// copy moves the copy straight to the name, a flush that fails after the move leaves no file at a name that had none,
+/// and keeps the copy at a name whose file went, since its bytes can be whole, and so does a size that cannot be read
+/// there (the readers' A4 S1 and B4 N1); an `unlink` that answers an error but took his file goes on. A rename that
+/// fails after the disk took his file away (an SMB share removes the old file before it asks the server for the rename)
+/// puts the copy back under the free name, also on a disk with no `RENAME_EXCL` (exFAT, a share); when that fails too,
+/// or when the name cannot be read (a share that stops answering), the copy stays whole where it is, and the refusal
+/// names it. The bugs that it catches: a failed flush or `close` that goes on to replace his file with bytes that never
+/// landed, which the hub then counts; an `fsync` after a failed `F_FULLFSYNC`, which reports no error that the first
+/// call took; Cocoa's sentence, or the wrong words, in the refusal; a doubtful copy left under a name that had no file,
+/// or the only copy removed after his file went, also for a size that one read missed; a refusal after an `unlink` that
+/// took his file, which costs both; the copy removed after the old one went, so the folder holds no copy at all; a step
+/// back with `RENAME_EXCL` only, which leaves the only copy at a hidden path on exFAT and shares.
+@Test func aStepThatFailsNeverCostsTheCopyThatTheFolderHad() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appendingPathComponent("fail-\(UUID().uuidString)")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: folder) }
+    let arriving = manager.temporaryDirectory.appendingPathComponent("fail-arriving-\(UUID().uuidString)")
+    try manager.createDirectory(at: arriving, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: arriving) }
+    let bytes = Data("a copy of the fleet".utf8), his = Data("his own copy".utf8)
+    func copy() throws -> URL {
+        let file = arriving.appendingPathComponent(UUID().uuidString + ".zip")
+        try bytes.write(to: file)
+        return file
+    }
+    func listed() -> [String] { ((try? manager.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+    let chosen = folder.appendingPathComponent("his-copy.zip")
+    let new = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261203T120000Z.zip")
+    try his.write(to: chosen)
+    let ioError = FleetCopyError.cannotKeep(String(cString: strerror(EIO)))
+    var failing = FleetCopy.Steps(), closing = FleetCopy.Steps()
+    failing.flush = { _ in EIO }
+    closing.close = { descriptor in
+        _ = Darwin.close(descriptor)
+        return EIO
+    }
+    for steps in [failing, closing] {
+        for (place, isNew) in [(chosen, false), (new, true)] {
+            #expect(throws: ioError) {
+                try FleetCopy.put(try copy(), at: place, new: isNew, free: FleetCopy.freeElsewhere, steps: steps)
+            }
+        }
+    }
+    #expect((try? Data(contentsOf: chosen)) == his && listed() == ["his-copy.zip"])
+    #expect(FleetCopy.fullFlush(-1, full: { _ in EIO }, plain: { _ in 0 }) == EIO)
+    #expect(FleetCopy.fullFlush(-1, full: { _ in ENOTSUP }, plain: { _ in 0 }) == 0)
+    #expect(FleetCopy.fullFlush(-1, full: { _ in ENOTSUP }, plain: { _ in EIO }) == EIO)
+    func words(_ code: Int32) -> String { String(cString: strerror(code)) }
+    func cocoa(_ code: Int, under: NSError? = nil) -> NSError {
+        NSError(domain: NSCocoaErrorDomain, code: code, userInfo: under.map { [NSUnderlyingErrorKey: $0 as Any] })
+    }
+    let quota = NSError(domain: NSPOSIXErrorDomain, code: Int(EDQUOT))
+    #expect(FleetCopy.reason(quota) == words(EDQUOT))
+    #expect(FleetCopy.reason(cocoa(NSFileWriteUnknownError, under: quota)) == words(EDQUOT))
+    #expect(FleetCopy.reason(cocoa(NSFileWriteOutOfSpaceError)) == words(ENOSPC))
+    #expect(FleetCopy.reason(cocoa(NSFileWriteVolumeReadOnlyError)) == words(EROFS))
+    #expect(FleetCopy.reason(cocoa(NSFileReadUnknownError)) == words(EIO))
+    #expect(FleetCopy.reason(URLError(.timedOut)) == words(EIO))
+    // On another disk (a stand-in), a flush that fails after the move: a name that had no file keeps none, and a name
+    // whose file went keeps the copy. An unlink that answers an error after it took his file goes on.
+    var late = FleetCopy.Steps(), lost = FleetCopy.Steps(), moved = false
+    late.onTemporaryDisk = { _ in false }
+    late.moved = { _ in moved = true }
+    late.flush = { descriptor in moved ? EIO : FleetCopy.fullFlush(descriptor) }
+    let fresh = folder.appendingPathComponent("new-copy.zip")
+    #expect(throws: ioError) {
+        try FleetCopy.put(try copy(), at: fresh, new: false, free: FleetCopy.freeElsewhere, steps: late)
+    }
+    #expect(!manager.fileExists(atPath: fresh.path))
+    try? manager.removeItem(at: fresh)
+    moved = false
+    #expect(throws: ioError) {
+        try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: late)
+    }
+    #expect((try? Data(contentsOf: chosen)) == bytes)
+    lost.onTemporaryDisk = { _ in false }
+    lost.remove = { path in
+        _ = unlink(path)
+        return ETIMEDOUT
+    }
+    try his.write(to: chosen)
+    #expect(throws: Never.self) {
+        try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: lost)
+    }
+    #expect((try? Data(contentsOf: chosen)) == bytes)
+    try his.write(to: chosen)
+    try? manager.removeItem(at: new)
+    // A size that cannot be read after the move (a share that misses one answer) refuses, and the copy stays at a
+    // name whose file went, since its bytes can be whole.
+    var unread = FleetCopy.Steps()
+    unread.onTemporaryDisk = { _ in false }
+    unread.size = { _ in nil }
+    #expect(throws: ioError) {
+        try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: unread)
+    }
+    #expect((try? Data(contentsOf: chosen)) == bytes)
+    try his.write(to: chosen)
+    // The disk takes his file away, then its rename fails: the copy goes back under the name.
+    var smb = FleetCopy.Steps()
+    smb.rename = { _, place in unlink(place); return EIO }
+    try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: smb)
+    #expect(try Data(contentsOf: chosen) == bytes)
+    // The same on a disk with no RENAME_EXCL, where the rename fails once (a share's blip).
+    var blip = smb, renames = 0
+    blip.exclusive = { _, _ in ENOTSUP }
+    blip.rename = { from, place in
+        renames += 1
+        if renames == 1 { unlink(place); return EIO }
+        return Darwin.rename(from, place) == 0 ? 0 : errno
+    }
+    try his.write(to: chosen)
+    try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: blip)
+    #expect(try Data(contentsOf: chosen) == bytes && renames == 2 && listed() == ["his-copy.zip"])
+    // And when the step back fails too, or the name cannot be read (ETIMEDOUT), the copy stays where it is, and the
+    // refusal names it.
+    var back = smb, silent = smb
+    back.exclusive = { _, _ in EIO }
+    silent.look = { _ in ETIMEDOUT }
+    for failing in [back, silent] {
+        try his.write(to: chosen)
+        var refusal = ""
+        do {
+            try FleetCopy.put(try copy(), at: chosen, new: false, free: FleetCopy.freeElsewhere, steps: failing)
+        } catch {
+            refusal = (error as? LocalizedError)?.errorDescription ?? ""
+        }
+        let said = refusal.range(of: #"\((/.+)\)$"#, options: .regularExpression)
+            .map { String(refusal[$0].dropFirst().dropLast()) }
+        #expect(refusal.hasPrefix("The copy could not be saved: Input/output error (") && said != nil)
+        #expect(said.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) } == bytes)
+        if let said { try? manager.removeItem(at: URL(fileURLWithPath: said).deletingLastPathComponent()) }
+    }
+}
+
+/// **A flush that fails lets the save go on only where the disk takes no flush** (`FleetCopy.flushed` and
+/// `folderFlushed`; the readers' B4 S1, B5 S1, A5 N1, A5 N3 and A5 N5 of 4 December 2026). A file opens for writing
+/// for its flush, so a share's server that flushes only a handle with write access (Samba, here a stand-in that
+/// answers EACCES through a descriptor for reading) takes it, in each way of a put. Where the open for writing is
+/// refused for its access (a file of mode 0400), the file opens for reading, its flush runs, and its EACCES is let be;
+/// so is a folder's, which opens only for reading, on a disk that is not mounted read-only. An EACCES or EPERM through
+/// a descriptor for writing refuses; an open for writing that says the disk is read-only (EROFS) refuses before any
+/// flush; a folder flush that fails refuses, also an EACCES where the folder's disk is mounted read-only (as a
+/// read-only FAT32 or exFAT disk answers), and the copy then stays under its name; a link that another program puts at
+/// the name is not followed. The bugs that it catches: a flush through a descriptor for reading only, which Samba
+/// refuses, so every copy to a NAS refuses; a file that does not open for writing refused, or let go with no flush; a
+/// disk that took no write, or a lost write that the server refused, told to the hub as a copy (an EACCES or EPERM let
+/// be through a descriptor for writing, a read-only disk's EROFS taken for a refused access, a folder's EACCES let be
+/// on a read-only disk, a failed folder flush let be); a mount check that never says read-only; a file opened for
+/// writing through a link.
+@Test func aFlushIsLetBeOnlyWhereTheDiskTakesNone() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appendingPathComponent("flush-\(UUID().uuidString)")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: folder) }
+    let arriving = manager.temporaryDirectory.appendingPathComponent("flush-arriving-\(UUID().uuidString)")
+    try manager.createDirectory(at: arriving, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: arriving) }
+    let bytes = Data("a copy of the fleet".utf8), his = Data("his own copy".utf8)
+    func copy() throws -> URL {
+        let file = arriving.appendingPathComponent(UUID().uuidString + ".zip")
+        try bytes.write(to: file)
+        return file
+    }
+    func put(_ place: URL, new: Bool = false, _ steps: FleetCopy.Steps) throws {
+        try FleetCopy.put(try copy(), at: place, new: new, free: FleetCopy.freeElsewhere, steps: steps)
+    }
+    func saved(_ place: URL, new: Bool = false, _ steps: FleetCopy.Steps) -> Bool {
+        (try? put(place, new: new, steps)) != nil && (try? Data(contentsOf: place)) == bytes
+    }
+    func refusal(_ code: Int32) -> FleetCopyError { .cannotKeep(String(cString: strerror(code))) }
+    func isFolder(_ descriptor: Int32) -> Bool {
+        var info = stat()
+        return fstat(descriptor, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+    }
+    func listed() -> [String] { ((try? manager.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+    let chosen = folder.appendingPathComponent("his-copy.zip")
+    let new = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261204T120000Z.zip")
+    try his.write(to: chosen)
+    // An EACCES or EPERM of a flush through a descriptor for writing refuses, in both ways of a put.
+    var refusing = FleetCopy.Steps(), answer = EACCES
+    refusing.flush = { _ in answer }
+    for (place, isNew) in [(chosen, false), (new, true)] {
+        answer = EACCES
+        #expect(throws: refusal(EACCES)) { try put(place, new: isNew, refusing) }
+        try? manager.removeItem(at: new)
+        answer = EPERM
+        #expect(throws: refusal(EPERM)) { try put(place, new: isNew, refusing) }
+        try? manager.removeItem(at: new)
+    }
+    #expect((try? Data(contentsOf: chosen)) == his && listed() == ["his-copy.zip"])
+    // A share's server that flushes no handle with no write access: each way of a put saves, a file that does not
+    // open for writing (mode 0400) is flushed through a descriptor for reading, and that flush's EACCES is let be, as
+    // is a folder's on a disk that is not mounted read-only.
+    var share = FleetCopy.Steps(), flushedForReading = 0
+    share.flush = { descriptor in
+        guard fcntl(descriptor, F_GETFL) & O_ACCMODE == O_RDONLY else { return FleetCopy.fullFlush(descriptor) }
+        if !isFolder(descriptor) { flushedForReading += 1 }
+        return EACCES
+    }
+    var shareStraight = share
+    shareStraight.onTemporaryDisk = { _ in false }
+    var shareLocked = shareStraight
+    shareLocked.moved = { at in _ = chmod(at.path, 0o400) }
+    let straight = folder.appendingPathComponent("straight-copy.zip")
+    let locked = folder.appendingPathComponent("locked-copy.zip")
+    #expect(saved(chosen, share))
+    #expect(saved(straight, shareStraight))
+    #expect(saved(new, new: true, share))
+    #expect(saved(locked, shareLocked))
+    #expect(flushedForReading == 1)
+    for place in [straight, locked, new] { try? manager.removeItem(at: place) }
+    // An open for writing that says the disk is read-only refuses, with no flush through a descriptor for reading,
+    // which a read-only FAT32 or exFAT disk answers with EACCES, and APFS or HFS+ with EROFS (here 0: the open's
+    // answer alone refuses).
+    try his.write(to: chosen)
+    var readOnly = FleetCopy.Steps()
+    readOnly.open = { path, flags in
+        flags & O_ACCMODE == O_WRONLY ? -EROFS : FleetCopy.Steps().open(path, flags)
+    }
+    for (place, isNew) in [(chosen, false), (new, true)] {
+        #expect(throws: refusal(EROFS)) { try put(place, new: isNew, readOnly) }
+    }
+    #expect((try? Data(contentsOf: chosen)) == his && listed() == ["his-copy.zip"])
+    // A folder flush that fails refuses, and the copy stays under its name; so does a folder's EACCES where the
+    // folder's disk is mounted read-only. The system says that this Mac's system volume ("/") is mounted read-only,
+    // and the temporary folder's disk is not.
+    var folderFails = FleetCopy.Steps(), folderAnswer = EIO
+    folderFails.flush = { descriptor in isFolder(descriptor) ? folderAnswer : FleetCopy.fullFlush(descriptor) }
+    #expect(throws: refusal(EIO)) { try put(new, new: true, folderFails) }
+    #expect((try? Data(contentsOf: new)) == bytes)
+    try? manager.removeItem(at: new)
+    folderAnswer = EACCES
+    folderFails.mountedReadOnly = { _ in true }
+    #expect(throws: refusal(EACCES)) { try put(new, new: true, folderFails) }
+    #expect((try? Data(contentsOf: new)) == bytes)
+    try? manager.removeItem(at: new)
+    let mounted = FleetCopy.Steps().mountedReadOnly
+    #expect(mounted(URL(fileURLWithPath: "/")) && !mounted(folder))
+    // A link that another program puts at the name before the flush is not followed: the put refuses, the file that
+    // it points to stays as it was, and no file is left at the name.
+    let target = arriving.appendingPathComponent("elsewhere.zip")
+    try his.write(to: target)
+    var linked = FleetCopy.Steps()
+    linked.moved = { at in
+        unlink(at.path)
+        _ = symlink(target.path, at.path)
+    }
+    linked.size = { _ in Int64(bytes.count) }
+    #expect(throws: refusal(ELOOP)) { try put(new, new: true, linked) }
+    #expect(!manager.fileExists(atPath: new.path) && (try? Data(contentsOf: target)) == his)
+    try? manager.removeItem(at: new)
+}
+
+/// **A new name that a file takes while the copy lands keeps that file** (`FleetCopy.put` with `new`, the automatic
+/// copy's; the Save path's open point 3, 3 December 2026). The part is written and flushed, and right before its
+/// rename a file of the owner's comes to the name. The rename refuses ("File exists"): that file stays byte for byte,
+/// the part goes, nothing else is kept, and while the part was written no file stood at the name. A put that works
+/// flushes the folder after its rename (the readers' S2 of 3 December 2026). The bugs that it catches: a plain
+/// rename, which replaces the file that came; an empty file that holds the name while the part is written, which an
+/// app that ends in the middle leaves with a copy's name; a new name that is not on the disk when the hub is told.
+@Test func aNewNameThatAFileTakesWhileTheCopyLandsKeepsThatFile() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appendingPathComponent("put-new-\(UUID().uuidString)")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: folder) }
+    let arriving = manager.temporaryDirectory.appendingPathComponent("put-new-arriving-\(UUID().uuidString)")
+    try manager.createDirectory(at: arriving, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: arriving) }
+    let copy = arriving.appendingPathComponent("copy.zip"), his = Data("his own copy".utf8)
+    try Data("a copy of the fleet".utf8).write(to: copy)
+    let name = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261203T080000Z.zip")
+    func listed() -> [String] { ((try? manager.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+    var whileWritten: [String] = []
+    var refusal: FleetCopyError?
+    var steps = FleetCopy.Steps()
+    steps.landed = {
+        whileWritten = listed()
+        try? his.write(to: name)
+    }
+    do {
+        try FleetCopy.put(copy, at: name, new: true, free: FleetCopy.freeElsewhere, steps: steps)
+    } catch {
+        refusal = error as? FleetCopyError
+    }
+    #expect(refusal == .cannotKeep(String(cString: strerror(EEXIST))))
+    #expect(whileWritten.count == 1 && whileWritten.first?.hasPrefix(FleetCopy.partPrefix) == true)
+    #expect(try Data(contentsOf: name) == his)
+    #expect(listed() == [name.lastPathComponent])
+    // A put that works flushes the folder after the rename.
+    try Data("a copy of the fleet".utf8).write(to: copy)
+    var lastFlushedAFolder = false
+    steps.landed = {}
+    steps.flush = { descriptor in
+        var info = stat()
+        lastFlushedAFolder = fstat(descriptor, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+        return FleetCopy.fullFlush(descriptor)
+    }
+    let later = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261203T090000Z.zip")
+    try FleetCopy.put(copy, at: later, new: true, free: FleetCopy.freeElsewhere, steps: steps)
+    #expect(lastFlushedAFolder && listed() == [name.lastPathComponent, later.lastPathComponent])
+}
+
+/// **On a disk with no `RENAME_EXCL` a new name still never replaces a file, and leaves no empty one**
+/// (`FleetCopy.renameNew`'s fallback, for an exFAT disk or a share that answers ENOTSUP, EOPNOTSUPP or ENOSYS). A free
+/// name gets the part; a taken name keeps its file; a rename that fails after the name was made new takes that empty
+/// file away again, and only that one: a file that another program put at the name before the failure stays (the
+/// reader A's S4 of 3 December 2026). The bugs that it catches: a fallback to a plain rename, which replaces his file;
+/// an empty file left at a copy's name; a cleanup that removes whatever stands at the name.
+@Test func aDiskWithNoExclusiveRenameNeverReplacesAFileAndLeavesNoEmptyOne() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appendingPathComponent("put-fallback-\(UUID().uuidString)")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: folder) }
+    func listed() throws -> [String] { try manager.contentsOfDirectory(atPath: folder.path).sorted() }
+    let bytes = Data("a copy of the fleet".utf8), his = Data("his own copy".utf8), another = Data("another's".utf8)
+    let part = folder.appendingPathComponent(FleetCopy.partName())
+    let free = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261203T090000Z.zip")
+    let taken = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261203T100000Z.zip")
+    let gone = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261203T110000Z.zip")
+    let came = folder.appendingPathComponent("founderizer-0f1e2d3c4b5a6978-20261203T120000Z.zip")
+    try his.write(to: taken)
+    for refusal in [ENOTSUP, EOPNOTSUPP, ENOSYS] {
+        var steps = FleetCopy.Steps()
+        steps.exclusive = { _, _ in refusal }
+        try bytes.write(to: part)
+        try? manager.removeItem(at: free)
+        try FleetCopy.renameNew(part, to: free, steps: steps)
+        #expect(try Data(contentsOf: free) == bytes)
+    }
+    var steps = FleetCopy.Steps()
+    steps.exclusive = { _, _ in ENOTSUP }
+    try bytes.write(to: part)
+    #expect(throws: FleetCopyError.cannotKeep(String(cString: strerror(EEXIST)))) {
+        try FleetCopy.renameNew(part, to: taken, steps: steps)
+    }
+    #expect(try Data(contentsOf: taken) == his)
+    try manager.removeItem(at: part)
+    #expect(throws: FleetCopyError.self) { try FleetCopy.renameNew(part, to: gone, steps: steps) }
+    // Another program puts its file at the name before the rename fails: that file stays.
+    try bytes.write(to: part)
+    steps.rename = { _, place in
+        unlink(place)
+        try? another.write(to: URL(fileURLWithPath: place))
+        return EIO
+    }
+    #expect(throws: FleetCopyError.cannotKeep(String(cString: strerror(EIO)))) {
+        try FleetCopy.renameNew(part, to: came, steps: steps)
+    }
+    #expect(try Data(contentsOf: came) == another)
+    try manager.removeItem(at: part)
+    #expect(try listed() == [free.lastPathComponent, taken.lastPathComponent, came.lastPathComponent])
 }
 
 /// "The manager is not signed in" does not stand over the manager's own setup or sign-in, which is that sign-in; it
@@ -471,3 +1118,42 @@ import Testing
         """#.utf8))
     #expect(throws: (any Error).self) { try negative.validate(database: "g") }
 }
+
+#if os(macOS)
+/// A copy can take hours and no clock ends it, so a hub that holds the request ends only with the owner's cancel: the
+/// download throws `CancellationError` at once (it used to wait out the 600 s read limit), and one download runs once.
+@Test(.timeLimit(.minutes(1))) func aCopyThatTheHubHoldsEndsWithACancelAndRunsOnce() async throws {
+    final class Held: @unchecked Sendable {
+        let lock = NSLock()
+        var connections: [NWConnection] = []
+        var count: Int { lock.withLock { connections.count } }
+    }
+    let held = Held()
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+    let listener = try NWListener(using: parameters)
+    let queue = DispatchQueue(label: "silent-hub")
+    listener.newConnectionHandler = { connection in
+        held.lock.withLock { held.connections.append(connection) }
+        connection.start(queue: queue)
+    }
+    listener.start(queue: queue)
+    defer {
+        listener.cancel()
+        held.lock.withLock { held.connections.forEach { $0.cancel() } }
+    }
+    while (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+    let port = try #require(listener.port?.rawValue)
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("copy-cancel-\(UUID().uuidString)")
+    #expect(FileManager.default.createFile(atPath: file.path, contents: nil))
+    defer { try? FileManager.default.removeItem(at: file) }
+    let download = CopyDownload(file: file)
+    let request = URLRequest(url: try #require(URL(string: "http://127.0.0.1:\(port)/ui/backup")))
+    let running = Task { try await download.run(request) }
+    while held.count == 0 { try await Task.sleep(for: .milliseconds(10)) }
+    running.cancel()
+    await #expect(throws: CancellationError.self) { _ = try await running.value }
+    await #expect(throws: (any Error).self) { _ = try await download.run(request) }
+    #expect(held.count == 1, "a second run of one download sent no second request")
+}
+#endif

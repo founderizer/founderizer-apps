@@ -456,6 +456,9 @@ struct PrivateNetworkTests {
         #expect(MacNetwork.device(of: "100.80.1.8", in: status) == nil)                     // a device with no name
         #expect(MacNetwork.device(of: "192.168.1.20", in: status) == nil)                   // a LAN address is no device
         #expect(MacNetwork.device(of: "100.80.1.4", in: "not json") == nil)
+        // The node of a host, after a warning that Tailscale gives on the same output before its answer.
+        #expect(MacNetwork.node(of: "100.80.1.4", in: status) != nil
+                && MacNetwork.node(of: "100.80.1.4", in: FleetOnTailscaleTests.warning + status) == MacNetwork.node(of: "100.80.1.4", in: status))
     }
 
     @Test func aMacWithNoTailscaleSaysSo() {

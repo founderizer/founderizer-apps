@@ -14,9 +14,11 @@ struct StatsPage: View {
     @Bindable var store: FleetStore
     @State private var period = 30
     @State private var split: TokenStats.Split = .agents
-    /// The words of the page's last read that failed, and when the reads began to fail.
-    @State private var failure: String?
-    @State private var failedSince: ContinuousClock.Instant?
+    /// The page's reads of this poll (`PageReadStreak`): the words of the last one that failed, and when they began to
+    /// fail.
+    @State private var reads = PageReadStreak.reaching
+    /// The page's numbers, once for each reading of the tokens, each period's days and each team (`StatsNumbers`).
+    @State private var numbers = StatsNumbers()
     @Environment(\.glyphTeam) private var team
 
     /// The name of the page's reading in the store (`PageReadings`): the last 90 days, read once for every period, so
@@ -36,7 +38,7 @@ struct StatsPage: View {
     private var time: Double { store.state?.time ?? Date().timeIntervalSince1970 }
     private var features: [String] { store.state?.ui_features ?? [] }
     /// The numbers are gray where they are the last ones known, as each page's reading is (`pageReadingIsOld`).
-    private var fresh: Bool { !store.pageReadingIsOld(failedSince: failedSince) }
+    private var fresh: Bool { !store.pageReadingIsOld(failedSince: reads.failedSince) }
 
     var body: some View {
         FleetPage(String(l10n: "Stats"), board: true) {
@@ -47,9 +49,7 @@ struct StatsPage: View {
                 let buckets = hourly
                     ? TokenStats.hours(count: 24, at: time, zone: zone(of: series))
                     : TokenStats.days(count: period, at: time, zone: zone(of: series))
-                let stats = TokenStats(series: series,
-                                       days: buckets,
-                                       team: Set(store.state?.agents.map(\.name) ?? []))
+                let stats = numbers.stats(series: series, days: buckets, team: Set(store.state?.agents.map(\.name) ?? []))
                 if stats.totals.tokens == 0 {
                     FormSection { FormEmpty(String(l10n: "No tokens"), symbol: "chart.bar.xaxis") }
                 } else {
@@ -59,7 +59,7 @@ struct StatsPage: View {
                     chart(stats, hourly: hourly)
                     table(stats, hourly: hourly).id(period)
                 }
-            } else if let failure {
+            } else if let failure = reads.words {
                 // said once, over the page, while the window's notice says that the hub does not answer
                 if !store.hubNoticeShows { FormSection { FormRow(failure, symbol: "exclamationmark.triangle") } }
             } else {
@@ -71,7 +71,8 @@ struct StatsPage: View {
                                FleetOption($0, $0 == 1 ? String(l10n: "24 hours") : String(l10n: "\($0) days"))
                            })
         }
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")") { await poll() }
+        // Another hub or generation: the failed reads of the last one say nothing to it, so its first frame is the wait.
+        .task(id: "\(store.hub)/\(store.state?.db ?? "")") { reads = .reaching; await poll() }
     }
 
     // MARK: the three cards
@@ -122,7 +123,7 @@ struct StatsPage: View {
     /// The list dollars of each day or hour, a column a bucket, its parts stacked from the bottom in the order of the
     /// series, under the series' names and over three labels: the first, the middle, and Today (or Now).
     private func perDay(_ stats: TokenStats, hourly: Bool) -> some View {
-        let (series, columns) = stats.chart(split)
+        let (series, columns) = numbers.chart(stats, split)
         let colors = tints(series, models: stats.models)
         let top = max(columns.map { $0.costs.reduce(0, +) }.max() ?? 0, 0.01)
         let middle = columns.count / 2
@@ -196,6 +197,7 @@ struct StatsPage: View {
         let parts = series.indices.filter { day.costs[$0] > 0 }
         let height = total <= 0 ? 0 : max(2, Self.chartHeight * CGFloat(total / top))
         let room = max(0, height - CGFloat(max(parts.count - 1, 0)) * 1.5)
+        let line = self.words(day, series: series, hourly: hourly)      // its hover and VoiceOver's, made once
         return VStack(spacing: 1.5) {
             Spacer(minLength: 0)
             ForEach(parts.reversed(), id: \.self) { at in
@@ -205,9 +207,9 @@ struct StatsPage: View {
         }
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
-        .help(words(day, series: series, hourly: hourly))
+        .help(line)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(words(day, series: series, hourly: hourly))
+        .accessibilityLabel(line)
     }
 
     /// A day's or hour's hover words: its label and its list price, then each part's, the most first, then its tokens.
@@ -229,8 +231,8 @@ struct StatsPage: View {
     /// the decimal marks of a column's short counts, and of its dollars, line up ("column units should be properly
     /// aligned ... like in excel"); a whole count under a million has none. A new reading rolls each number to its digits.
     private func table(_ stats: TokenStats, hourly: Bool) -> some View {
-        let groups = stats.groups(split)
-        let days = stats.dayCosts(split)
+        let groups = numbers.groups(stats, split)
+        let days = numbers.dayCosts(stats, split)
         let most = days.values.lazy.flatMap { $0 }.max() ?? 0
         let looks = modelLooks(stats.models)
         // one row height for the table: two lines for every row once an agent has its role under its name
@@ -444,12 +446,14 @@ struct StatsPage: View {
                         guard store.hub == hub, store.state?.db == database else { continue }
                         store.keep(hourlyAnswer, as: Self.hourlyName)
                     }
-                    failure = nil; failedSince = nil
+                    reads.reach()
                     if answer.zone != asked && TimeZone(identifier: answer.zone) != nil { continue }
                 } catch {
                     guard !Task.isCancelled else { return }
-                    failure = HubError.said(error) ?? String(l10n: "The tokens could not be read.")
-                    failedSince = failedSince ?? .now
+                    // the failure of a hub or of records that the app left is not this page's
+                    if store.hub == hub, store.state?.db == database {
+                        reads.fail(HubError.said(error) ?? String(l10n: "The tokens could not be read."))
+                    }
                 }
             } else {
                 wait = 3
@@ -467,4 +471,47 @@ struct StatsPage: View {
     private static let chartHeight: CGFloat = 140
     /// The scale's column: "$99.99" and "$10,000" fit in it.
     private static let scaleWidth: CGFloat = 56
+}
+
+/// **The page's numbers, worked out once for each reading of the tokens, each period's days and each team**
+/// (`TokenStats`), and the chart and the table of each grouping once for those: the hub's state comes every three
+/// seconds and moves its time, and each draw worked out the whole period's tokens, its groups and the days of each
+/// group again. In a box that SwiftUI does not observe.
+@MainActor private final class StatsNumbers {
+    private var made: (series: TokenSeries, days: [String], team: Set<String>, stats: TokenStats)?
+    private var chartBySplit: [TokenStats.Split: (series: [TokenStats.Series], columns: [TokenStats.Column])] = [:]
+    private var groupsBySplit: [TokenStats.Split: [TokenStats.Group]] = [:]
+    private var costsBySplit: [TokenStats.Split: [String: [Double]]] = [:]
+
+    func stats(series: TokenSeries, days: [String], team: Set<String>) -> TokenStats {
+        if let made, made.days == days, made.team == team, made.series == series { return made.stats }
+        let stats = TokenStats(series: series, days: days, team: team)
+        made = (series, days, team, stats)
+        chartBySplit = [:]; groupsBySplit = [:]; costsBySplit = [:]
+        return stats
+    }
+
+    /// The parts of the chart of the stats that `stats(series:days:team:)` gave last, by `split`.
+    func chart(_ stats: TokenStats, _ split: TokenStats.Split) -> (series: [TokenStats.Series], columns: [TokenStats.Column]) {
+        if let kept = chartBySplit[split] { return kept }
+        let chart = stats.chart(split)
+        chartBySplit[split] = chart
+        return chart
+    }
+
+    /// The rows of the table of those stats, by `split`.
+    func groups(_ stats: TokenStats, _ split: TokenStats.Split) -> [TokenStats.Group] {
+        if let kept = groupsBySplit[split] { return kept }
+        let rows = stats.groups(split)
+        groupsBySplit[split] = rows
+        return rows
+    }
+
+    /// Each row's list dollars of each day, by `split`.
+    func dayCosts(_ stats: TokenStats, _ split: TokenStats.Split) -> [String: [Double]] {
+        if let kept = costsBySplit[split] { return kept }
+        let costs = stats.dayCosts(split)
+        costsBySplit[split] = costs
+        return costs
+    }
 }

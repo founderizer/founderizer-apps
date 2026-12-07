@@ -371,13 +371,13 @@ struct OwnerShareSecretFieldTests {
     }
 
     /// **The audience, the levels and the id of a secret's resource are the hub's own**, where this repository has
-    /// the hub's file (the public copy of the apps has no root Python file), and the app's own (`ResourceList`).
+    /// the hub's files (the public copy of the apps has no root Python file), and the app's own (`ResourceList`).
     @Test func theAudienceTheLevelsAndTheIdAreTheHubsOwn() throws {
         #expect(ShareSecret.audience == ResourceList.everyone)
         #expect(ShareSecret.resourceID(key) == "secret:" + key)
         #expect(ResourceList.feature == "resource_grants")
         guard FileManager.default.fileExists(atPath: OwnerGrantSecretFieldTests.hub.path) else { return }
-        let source = try String(contentsOf: OwnerGrantSecretFieldTests.hub, encoding: .utf8)
+        let source = try OwnerGrantSecretFieldTests.hubSource()
         #expect(source.contains("RESOURCE_AUDIENCE = \"\(ShareSecret.audience)\""))
         #expect(source.contains(#"RESOURCE_LEVELS = {"secret": ("use", "read"),"#))
         #expect(source.contains(#"ids = {f"secret:{ref}" for ref in (team.get("logins") or {})}"#))

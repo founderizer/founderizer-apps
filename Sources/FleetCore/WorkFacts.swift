@@ -26,15 +26,20 @@ extension ReachFacts {
         public var provider: CloudProvider?
         /// When the model reached `stage`: for the seconds only, which are read when an answer is written.
         public var since: Date
+        /// **The model that wrote these facts**: one id for each chain of `build(after:)`, made at its first call and
+        /// carried on, so that `kept` knows whose value the store holds by who wrote it, and not by the equality of
+        /// two values (a date among them). nil for facts made by hand.
+        public var writer: UUID?
 
         public init(stage: BuildStage, stoppedAt: BuildStage?, stopShows: Bool, use: CloudServerUse,
-                    provider: CloudProvider?, since: Date) {
+                    provider: CloudProvider?, since: Date, writer: UUID? = nil) {
             self.stage = stage
             self.stoppedAt = stoppedAt
             self.stopShows = stopShows
             self.use = use
             self.provider = provider
             self.since = since
+            self.writer = writer
         }
     }
 
@@ -58,7 +63,7 @@ extension ReachFacts {
             stoppedAt = old?.stoppedAt
         }
         return BuildFacts(stage: stage, stoppedAt: stoppedAt, stopShows: stopped != nil, use: use, provider: provider,
-                          since: moved ? now : old?.since ?? now)
+                          since: moved ? now : old?.since ?? now, writer: old?.writer ?? UUID())
     }
 
     /// **What the store keeps of one writer's build, when more than one model writes it** (each first-run view has a
@@ -68,8 +73,14 @@ extension ReachFacts {
     /// other build runs (`making`, `joining`) and this model only waits for a token or shows its list (`token`,
     /// `choosing`): the other build still goes on; or that other model left a kept stop and this model is at `token`
     /// with none: a server of that stop can still be at the provider, and an idle page must not take that away.
+    ///
+    /// Whose value the store holds is read by its `writer`; facts with no writer (made by hand) fall back to the
+    /// equality of `stored` and `mine`.
     public static func kept(_ new: BuildFacts, over stored: BuildFacts?, mine: BuildFacts?) -> BuildFacts {
-        guard let stored, stored != mine, !new.stopShows else { return new }
+        guard let stored, !new.stopShows else { return new }
+        let others: Bool
+        if let theirs = stored.writer, let own = mine?.writer ?? new.writer { others = theirs != own } else { others = stored != mine }
+        guard others else { return new }
         let runs = stored.stage == .making || stored.stage == .joining
         if runs, new.stage == .token || new.stage == .choosing { return stored }
         if stored.stoppedAt != nil, new.stage == .token, new.stoppedAt == nil { return stored }
@@ -174,11 +185,14 @@ extension ReachFacts {
 
         /// A name of `MachineInstallModel.Way`: `linux`, `mac` or `line`.
         public var way: String
-        public var running: Bool
-        public var failed: Bool
+        /// **Where the install stands, as one closed value**: it runs, it stopped, it ended, or none of them. The
+        /// model's three marks come in at the init, which reads them in one order, so a later reader never weighs them.
+        public private(set) var state: InstallState
+        public var running: Bool { state == .running }
+        public var failed: Bool { state == .stopped }
         /// The install ran to its end: its checklist came, or its task ended with no stop (a Mac's installer that said
         /// done gives no checklist when it has none).
-        public var ended: Bool
+        public var ended: Bool { state == .done }
         /// A name of `InstallJob` from the install's start on (`hub`, `join`), or nil before any.
         public var job: String?
         public var steps: [Step]
@@ -198,9 +212,7 @@ extension ReachFacts {
                     steps: [InstallProgress], planned: [String], runningStep: String?, since: Date,
                     stop: InstallRecord.Stop?, waitsForNetwork: Bool, cause: InstallCause? = nil, tries: Int = 1) {
             self.way = way
-            self.running = running
-            self.failed = failed
-            self.ended = ended
+            state = running ? .running : failed ? .stopped : ended ? .done : .none
             self.job = job
             self.steps = steps.map { Step(id: $0.step, state: $0.state) }
             self.planned = planned
@@ -224,8 +236,8 @@ extension ReachFacts {
     ///   model gives one with each stop). An install that runs, that ended or that its page ended has none. The wait
     ///   for the network and the installer's own reason (`cause`) count only with a stop.
     public static func install(_ link: InstallLink) -> InstallFacts? {
-        guard link.running || link.failed || link.ended || !link.steps.isEmpty else { return nil }
-        let state: InstallState = link.running ? .running : link.failed ? .stopped : link.ended ? .done : .none
+        let state = link.state
+        guard state != .none || !link.steps.isEmpty else { return nil }
         let kind: InstallKind
         if link.way == "mac" {
             kind = .mac

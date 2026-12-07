@@ -27,6 +27,8 @@ public enum OwnerSigningJob: String, CaseIterable, Sendable {
     case access
     /// The records of the servers that this Mac made, signed with the owner key and sent to the hub (`ServerMadeModel`).
     case records
+    /// The Linux agents' browser parts on their servers (`BrowserProvisioning`).
+    case browser
 }
 
 /// **The facts of one reading of the hub that this Mac's owner-key work depends on** (R22). The store makes one at each
@@ -37,6 +39,8 @@ public struct OwnerSigningFacts: Equatable, Sendable {
     public var doorGrantWaits: Double?
     /// The agents' names, sorted: a new agent, a removed one and a rename change the door's file.
     public var agents: [String]
+    /// The agents that hold both `browser` and `shell`, sorted: a change starts Linux browser provisioning/removal.
+    public var browsers: [String]
     public var marks: OwnerWorkMarks?
     /// The hub's features that this work needs, sorted: a hub that takes a release with one of them starts it.
     public var features: [String]
@@ -44,14 +48,16 @@ public struct OwnerSigningFacts: Equatable, Sendable {
     static let featuresRead: Set<String> = ["server_access", "door_setup", "central_vault", "pool_default", "kept_pins",
                                             OwnerMacKey.feature]
 
-    public init(database: String, doorGrantWaits: Double? = nil, agents: [String] = [], marks: OwnerWorkMarks? = nil,
-                features: [String] = []) {
+    public init(database: String, doorGrantWaits: Double? = nil, agents: [String] = [], browsers: [String] = [],
+                marks: OwnerWorkMarks? = nil, features: [String] = []) {
         self.database = database; self.doorGrantWaits = doorGrantWaits; self.agents = agents.sorted()
+        self.browsers = browsers.sorted()
         self.marks = marks; self.features = features.filter(Self.featuresRead.contains).sorted()
     }
 
     public init(_ state: HubState) {
         self.init(database: state.db, doorGrantWaits: state.door_grant_waits, agents: state.agents.map(\.name),
+                  browsers: state.agents.filter { $0.can.contains("browser") && $0.can.contains("shell") }.map(\.name),
                   marks: state.owner_work, features: state.ui_features ?? [])
     }
 
@@ -92,8 +98,9 @@ public enum OwnerSigningTriggers {
         // nil after a value: the door holds every grant, and no round is owed for that
         if let waits = new.doorGrantWaits, waits != old.doorGrantWaits { jobs.insert(.door) }
         if old.agents != new.agents { jobs.insert(.door) }
+        if old.browsers != new.browsers { jobs.insert(.browser) }
         if let door = new.marks?.door, door != old.marks?.door { jobs.insert(.door) }
-        if old.marks?.servers != new.marks?.servers { jobs.formUnion([.access, .vault, .door, .records]) }
+        if old.marks?.servers != new.marks?.servers { jobs.formUnion([.access, .vault, .door, .records, .browser]) }
         if let vault = new.marks?.vault, vault != old.marks?.vault { jobs.insert(.vault) }
         return jobs
     }

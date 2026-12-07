@@ -92,6 +92,10 @@ struct JobCard: View {
     var body: some View {
         let counts = job.countWords
         let result = ended && job.failed == nil ? job.result : nil
+        // Once for each draw: the card's words and VoiceOver's read the same age, and an open card's rows and each of
+        // their actions for VoiceOver the same waits, which walk the job's tasks.
+        let age = self.age
+        let waits = isOpen ? self.waits : Set<Int>()
         VStack(alignment: .leading, spacing: 8) {
             let name = Text(job.title).font(read ? FormMetrics.text : FormMetrics.title)
                 .foregroundStyle(read ? FleetStyle.muted : FleetStyle.text).lineLimit(2).multilineTextAlignment(.leading)
@@ -132,7 +136,7 @@ struct JobCard: View {
                     }.monospacedDigit().padding(.vertical, IconMetrics.reach).contentShape(Rectangle())
                 }.buttonStyle(.plain).padding(.vertical, -IconMetrics.reach)
                     .help(isOpen ? Text("Hide the tasks") : Text("Show the tasks")).accessibilityIdentifier("job-tasks-\(job.id)")
-                if isOpen { tasks }
+                if isOpen { tasks(waits: waits) }
             }
             if showsAgent || why != nil || (ended && job.failed != nil) {
                 HStack(spacing: 6) {
@@ -191,9 +195,8 @@ struct JobCard: View {
     }
 
     /// Its tasks, under a hairline: the order that they began, with none that somebody canceled (`Job.lines`).
-    private var tasks: some View {
-        let waits = self.waits
-        return VStack(alignment: .leading, spacing: 0) {
+    private func tasks(waits: Set<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             Rectangle().fill(FleetStyle.line).frame(height: 1).padding(.bottom, 4)
             ForEach(job.lines) { task in row(task, waits: waits.contains(task.id)) }
         }

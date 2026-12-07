@@ -71,7 +71,7 @@ extension FleetStore {
         // A page of a server that took a new name: under its new name, in Back and Forward too, and no step of its own.
         history.rename { page in if case .server(let name) = page, let new = moves[name] { .server(new) } else { page } }
         if case .server(let shown) = destination, let new = moves[shown] {
-            stepping = true; destination = .server(new); stepping = false
+            go(to: .server(new), as: .stepped)
         }
     }
 

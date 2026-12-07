@@ -56,7 +56,8 @@ private struct PageReply: Sendable {
         reads = PageReads(center: center)
     }
 
-    /// The hub generation, and the agents of it, whose readings were read before their pages opened.
+    /// The hub generation, and the agents of it, whose readings were read before their pages opened: of the hub
+    /// generation that is read now only (`firstPrefetch`).
     private var prefetched: Set<String> = []
     /// When the live readings were last asked for, and whether that round is on its way (`FleetStore.keepLive`).
     fileprivate var liveAsked: ContinuousClock.Instant?
@@ -133,7 +134,18 @@ private struct PageReply: Sendable {
     }
 
     /// True the first time it is asked for this hub generation (or this agent of it), so its readings are read once.
-    fileprivate func firstPrefetch(_ key: String) -> Bool { prefetched.insert(key).inserted }
+    /// **The marks of another hub or generation go** when one of `context` is asked for, as the models do: they grew
+    /// with each connect and each new generation, and a hub that the store came back to was never read before its
+    /// pages again, though its readings had gone with the other hub's.
+    fileprivate func firstPrefetch(_ key: String, in context: String) -> Bool {
+        if prefetched.contains(where: { $0 != context && !$0.hasPrefix(context + "\n") }) {
+            prefetched = prefetched.filter { $0 == context || $0.hasPrefix(context + "\n") }
+        }
+        return prefetched.insert(key).inserted
+    }
+
+    /// The marks of the readings read before their pages, for the tests.
+    var prefetchMarks: Set<String> { prefetched }
 
     /// The model of a page that keeps its readings in a model of its own. The models of another hub or generation go
     /// when the first one of this generation is made.
@@ -284,12 +296,16 @@ extension FleetStore {
     /// second**, so the line never blinks: shown at one second, it stays until one and a half. A reading that comes
     /// inside the first second, when no line showed, goes at once. **The half second counts from the frame the line
     /// first drew** (fix round 3, item 14): it counted from the read's start, and a line that drew a few frames after the
-    /// second stood 476 and 491 ms.
+    /// second stood 476 and 491 ms. **Only a line that drew while this read was on its way counts**
+    /// (`LoadingLine.own`): the newest line of any page counted, so a line on another page, or in another window, that
+    /// drew while this read settled held it back for another half second, and a chain of them held it on and on.
     func settle(since start: ContinuousClock.Instant) async {
-        guard ContinuousClock.now - start > LoadingLine.quiet else { return }
+        let ended = ContinuousClock.now
+        guard ended - start > LoadingLine.quiet else { return }
+        let own = LoadingLine.own(after: start, through: ended)
         var until = start + LoadingLine.quiet + LoadingLine.stands
         while true {
-            if let shown = LoadingLine.shownAt, shown >= start { until = max(until, shown + LoadingLine.stands) }
+            if let shown = LoadingLine.lastShown(in: own) { until = max(until, shown + LoadingLine.stands) }
             guard ContinuousClock.now < until else { return }
             do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
         }
@@ -426,11 +442,11 @@ extension FleetStore {
         guard let state, isFresh, lastSuccess != nil else { return }
         let context = readingContext, hub = hub, database = state.db
         var due: [(PagePrefetch, String)] = []
-        if readings.firstPrefetch(context) {
+        if readings.firstPrefetch(context, in: context) {
             due += fleet.map { ($0, "") }
         }
         if let name = destination.agentName {
-            let first = readings.firstPrefetch(context + "\n" + name)
+            let first = readings.firstPrefetch(context + "\n" + name, in: context)
             if first || changedAgent {
                 let items = first ? agent : agent.filter(\.sharedAcrossAgents)
                 due = items.map { ($0, name) } + due
@@ -768,9 +784,29 @@ struct LoadingLine: View {
     /// How long a read goes without a word about it, and how long the words stand once they show.
     static let quiet: Duration = .seconds(1)
     static let stands: Duration = .milliseconds(500)
-    /// When a loading line last drew its words, a frame after their state changed: `settle` counts its half second
-    /// from there.
-    @MainActor static var shownAt: ContinuousClock.Instant?
+    /// When the loading lines last drew their words, a frame after their state changed, oldest first and at most
+    /// `keeps` of them: `settle` counts its half second from the one of its own read (`own`).
+    @MainActor private(set) static var shown: [ContinuousClock.Instant] = []
+    private static let keeps = 8
+    /// When a loading line last drew its words.
+    @MainActor static var shownAt: ContinuousClock.Instant? { shown.last }
+    /// A line drew its words at `moment`.
+    @MainActor static func drew(at moment: ContinuousClock.Instant) { shown = Array((shown + [moment]).suffix(keeps)) }
+    /// Restores the recorded draw moments (for tests that record synthetic moments).
+    @MainActor static func restoreShown(_ saved: [ContinuousClock.Instant]) { shown = saved }
+    /// The moments at which the line of a read that began at `start` and ended at `ended` can draw: its quiet second
+    /// over (give or take a frame before its read began) through `ended` (including a second line on the same page that
+    /// took the slot after an earlier read ended, or a slow main thread), and never a line drawn after `ended` while
+    /// this read settles.
+    static func own(after start: ContinuousClock.Instant,
+                    through ended: ContinuousClock.Instant) -> ClosedRange<ContinuousClock.Instant> {
+        let lower = start + quiet - .milliseconds(100)
+        return lower...max(lower, ended)
+    }
+    /// The newest line that drew in `moments`.
+    @MainActor static func lastShown(in moments: ClosedRange<ContinuousClock.Instant>) -> ContinuousClock.Instant? {
+        shown.last { moments.contains($0) }
+    }
 
     let words: String
     @State private var shows: Bool
@@ -796,7 +832,7 @@ struct LoadingLine: View {
                         ShimmeringWords(text: words)
                     }
                 }.transition(.opacity)
-                .onAppear { LoadingLine.shownAt = ContinuousClock.now + .milliseconds(17) }
+                .onAppear { LoadingLine.drew(at: ContinuousClock.now + .milliseconds(17)) }
             }
             Spacer(minLength: 0)
         }

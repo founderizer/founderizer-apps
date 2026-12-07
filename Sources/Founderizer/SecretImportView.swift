@@ -26,8 +26,12 @@ struct SecretImportView: View {
     /// The references that the import saved, or none: the Secrets page then reads its list again and marks them.
     let onDone: ([String]) -> Void
 
-    private enum Page: Equatable { case source, export, password, choose, importing, done }
-    @State private var page = Page.source
+    private typealias Page = SecretImportFlow.Page
+    /// The page and what runs on it (`SecretImportFlow`): one value, so Back and the end of a read or of an import never
+    /// meet on two pages.
+    @State private var flow = SecretImportFlow()
+    private var page: Page { flow.page }
+    private var busy: Bool { flow.busy }
     @State private var vendor = SecretImport.Vendor.bitwarden
     @State private var file: URL?
     /// The file's own password, until it has opened the file or the owner went back.
@@ -48,19 +52,13 @@ struct SecretImportView: View {
     @State private var comparing: Task<Void, Never>?
     @State private var catalogCount = 0
     @State private var message: String?
-    @State private var busy = false
     /// The central vault's key, read as the import starts and again at Import; nil while the vault does not answer.
     @State private var central: String?
-    /// One row on its way into the vault: its reference, its value sealed to the vault's key, and whether the hub has
-    /// registered it. A row that failed is sent again from here by Try again, under the same reference.
-    private struct Pending: Equatable {
-        let reference: String
-        let sealed: String
-        var registered = false
-    }
-    @State private var pending: [Int: Pending] = [:]
-    @State private var saved: [Int: String] = [:]
-    @State private var failed: [Int: String] = [:]
+    private typealias Pending = SecretImportRows.Pending
+    /// What came of each chosen row (`SecretImportRows`): on its way with its sealed copy, saved, or refused.
+    @State private var rows = SecretImportRows()
+    private var saved: [Int: String] { rows.saved }
+    private var failed: [Int: String] { rows.failed }
     /// The rows of this import that are done (in the vault, or refused), of `importTotal`: the count in the importing
     /// step's moving title (the owner, 13 November 2026: "show some sort of progress bar there, otherwise it looks
     /// stuck!", his yes to a mark of progress inside that step).
@@ -84,7 +82,7 @@ struct SecretImportView: View {
     private var room: Int { max(0, LoginSecret.maxCatalog - catalogCount) }
 
     var body: some View {
-        SetupPage(back: { if page != .importing && page != .done { SetupBack { back() }.keyboardShortcut(.cancelAction) } }) {
+        SetupPage(back: { if flow.showsBack { SetupBack { back() }.keyboardShortcut(.cancelAction) } }) {
             switch page {
             case .source: sourceStep
             case .export: exportStep
@@ -235,16 +233,21 @@ struct SecretImportView: View {
 
     // MARK: what the steps do
 
-    private func open(_ chosenVendor: SecretImport.Vendor) { vendor = chosenVendor; message = nil; page = .export }
+    private func open(_ chosenVendor: SecretImport.Vendor) {
+        guard flow.open() else { return }
+        vendor = chosenVendor; message = nil
+    }
 
+    /// Back, also while the file is read or an import gets ready: what runs then ends with nothing changed
+    /// (`SecretImportFlow.back`).
     private func back() {
+        guard let left = flow.back() else { return }
         message = nil
-        switch page {
+        switch left {
         case .source: clear(); onDone([])
-        case .export: page = .source
-        case .password: password = ""; page = .export
-        case .choose: comparing?.cancel(); reading = nil; chosen = []; changed = []; page = .export
-        case .importing, .done: break
+        case .password: password = ""
+        case .choose: comparing?.cancel(); reading = nil; chosen = []; changed = []
+        case .export, .importing, .done: break
         }
     }
 
@@ -265,25 +268,29 @@ struct SecretImportView: View {
 
     /// Reads the file away from the main thread, then the fleet's list, so that a row that the list has starts unticked.
     private func read(_ url: URL, password given: String?) async {
-        guard !busy else { return }
-        busy = true; message = nil
-        defer { busy = false }
+        guard let run = flow.startRead() else { return }
+        message = nil
         let chosenVendor = vendor
         let result = await Task.detached { () -> Result<SecretImport, SecretImport.Failure> in
             do { return .success(try SecretImport.read(url, vendor: chosenVendor, password: given)) }
             catch let failure as SecretImport.Failure { return .failure(failure) }
             catch { return .failure(.unreadable) }
         }.value
+        // a Back while the file was read: this read ends with nothing changed
+        guard flow.reads(run) else { return }
         switch result {
         case .failure(.password(let wrong)):
             message = wrong ? SecretImport.Failure.password(wrong: true).errorDescription : nil
-            page = .password
+            flow.endRead(run, at: .password)
         case .failure(let failure):
             message = failure.errorDescription
-            page = .export
+            flow.endRead(run, at: .export)
         case .success(let made):
+            var catalog: [String: TeamLogin]?
+            if let context { catalog = try? await HubClient().team(hub: context.hub, database: context.db).logins }
+            guard flow.endRead(run, at: .choose) else { return }
             password = ""
-            if let context, let team = try? await HubClient().team(hub: context.hub, database: context.db), let catalog = team.logins {
+            if let catalog {
                 known = Set(catalog.values.map(\.name)); catalogCount = catalog.count
                 knownKeys = Set(catalog.values.filter(\.isAPIKey).map(\.name))
                 references = Dictionary(grouping: catalog.keys.sorted()) { catalog[$0]?.name ?? "" }
@@ -294,7 +301,6 @@ struct SecretImportView: View {
             chosen = Set(made.rows.filter { $0.problem == nil && !known.contains($0.secret.title) }.map(\.id))
             message = nil
             changed = []
-            page = .choose
             comparing?.cancel()
             comparing = Task { await compare(made) }
         }
@@ -351,20 +357,26 @@ struct SecretImportView: View {
         guard !Self.running else {
             message = String(l10n: "An import runs already. Try again when it has ended."); return
         }
-        busy = true; message = nil; Self.running = true
-        defer { busy = false; Self.running = false }
+        guard let run = flow.startImport() else { return }
+        message = nil; Self.running = true
+        defer { Self.running = false; flow.importEnds(run) }
         await readVaultKey()
+        // a Back while the vault's key was read: nothing was sent, and nothing more is
+        guard flow.prepares(run) else { return }
         guard let central, let context else {
             message = String(l10n: "Founderizer Vault does not answer. Nothing was sent. Try again in a moment."); return
         }
         // The room that the list has now: a row that the hub registered before is in it already.
-        guard let team = try? await HubClient().team(hub: context.hub, database: context.db), let catalog = team.logins else {
+        let team = try? await HubClient().team(hub: context.hub, database: context.db)
+        guard flow.prepares(run) else { return }
+        guard let catalog = team?.logins else {
             message = String(l10n: "The hub did not answer. Nothing was sent. Try again in a moment."); return
         }
         let rows = reading.rows.filter { chosen.contains($0.id) && saved[$0.id] == nil }
-        failed = [:]
+        // From here the import goes on to its end, also when the page goes (`clear`): Back no longer shows.
+        flow.importBegins(run)
+        self.rows.newTry()
         importDone = 0; importTotal = rows.count
-        page = .importing
         catalogCount = catalog.count
         var left = room
         var steps: [ImportStep] = []
@@ -372,9 +384,9 @@ struct SecretImportView: View {
         // since (one of the same file, which ended while this page waited), and a login would go in a second time.
         let since = Set(catalog.values.map(\.name)).subtracting(known)
         for row in rows {
-            if var step = pending[row.id] {
+            if var step = self.rows.pending(row.id) {
                 // The hub took it in an earlier try whose answer was lost: it is in the list, and only its intake is left.
-                if !step.registered, catalog[step.reference] != nil { step.registered = true; pending[row.id] = step }
+                if !step.registered, catalog[step.reference] != nil { step.registered = true; self.rows.registered(row.id) }
                 if step.registered { steps.append(ImportStep(row: row, step: step)); continue }
             } else if since.contains(row.secret.title) {
                 refuse(row.id, String(l10n: "In Founderizer already")); continue
@@ -382,16 +394,16 @@ struct SecretImportView: View {
             guard left > 0 else {
                 refuse(row.id, String(l10n: "The list has \(LoginSecret.maxCatalog) secrets and takes no more.")); continue
             }
-            if pending[row.id] == nil {
+            if self.rows.pending(row.id) == nil {
                 do {
-                    pending[row.id] = Pending(reference: "bws://\(UUID().uuidString.lowercased())",
-                                              sealed: try AgeSeal.seal(try row.secret.value(), to: central))
+                    self.rows.seal(row.id, Pending(reference: "bws://\(UUID().uuidString.lowercased())",
+                                                   sealed: try AgeSeal.seal(try row.secret.value(), to: central)))
                 } catch {
                     refuse(row.id, String(l10n: "Founderizer could not seal it for the vault. Nothing was sent.")); continue
                 }
             }
             left -= 1
-            if let step = pending[row.id] { steps.append(ImportStep(row: row, step: step)) }
+            if let step = self.rows.pending(row.id) { steps.append(ImportStep(row: row, step: step)) }
         }
         if store.state?.ui_features?.contains(SecretCommand.importFeature) == true {
             let ready = await registerAll(steps.filter { !$0.step.registered }, hub: context.hub, database: context.db)
@@ -406,12 +418,11 @@ struct SecretImportView: View {
                                                            value: try item.row.secret.value(),
                                                            hub: context.hub, database: context.db, installation: store.installation)
                     } catch { refuse(item.row.id, Self.reason(error)); continue }
-                    item.step.registered = true; pending[item.row.id]?.registered = true
+                    item.step.registered = true; self.rows.registered(item.row.id)
                 }
                 await intakeAll([item], hub: context.hub, database: context.db)
             }
         }
-        page = .done
     }
 
     /// One row of an import on its way: the row, with its reference and its sealed copy, in a local value.
@@ -430,7 +441,7 @@ struct SecretImportView: View {
 
     /// One row that is done with no value in the vault: its reason, and one more in the step's count.
     private func refuse(_ row: Int, _ reason: String) {
-        failed[row] = reason; importDone += 1
+        rows.refuse(row, reason); importDone += 1
     }
 
     /// The hub step of these rows in one command (feature `secrets_import`): the salts of each reference, `lanes` at a
@@ -476,7 +487,7 @@ struct SecretImportView: View {
             for (item, answer) in zip(sent, answers) {
                 if let answer { refuse(item.row.id, answer); continue }
                 var done = item
-                done.step.registered = true; pending[item.row.id]?.registered = true
+                done.step.registered = true; rows.registered(item.row.id)
                 took.append(done)
             }
             return took
@@ -502,7 +513,7 @@ struct SecretImportView: View {
                 if let problem {
                     refuse(id, problem)
                 } else {
-                    saved[id] = reference; pending[id] = nil; importDone += 1
+                    rows.save(id, reference: reference); importDone += 1
                 }
                 if let (id, reference, sealed) = next.next() {
                     group.addTask {
@@ -550,7 +561,158 @@ struct SecretImportView: View {
     }
 
     /// No value stays when the import ends or goes: the rows, the password and the sealed copies.
-    private func clear() { comparing?.cancel(); reading = nil; password = ""; chosen = []; pending = [:]; changed = [] }
+    private func clear() { comparing?.cancel(); reading = nil; password = ""; chosen = []; rows.dropSealed(); changed = [] }
+}
+
+/// **The import's page and what runs on it, as one value** (`SecretImportView`): the page, and nothing, a read of the
+/// file, an import that gets ready (the vault's key and the list read again) or an import on its way, each read and
+/// each import with its own number. Back stands on every page before the import's own, also while a read or an import
+/// gets ready: it leaves the page and ends that work, whose end then changes nothing, where Back once wiped the read
+/// rows under a read or an import that went on and put its page over the one that Back showed. Once an import is on
+/// its way it goes on to its end, and Back does not stand.
+struct SecretImportFlow: Equatable {
+    enum Page: Equatable { case source, export, password, choose, importing, done }
+    enum Work: Equatable { case idle, reading(Int), preparing(Int), importing(Int) }
+    private(set) var page = Page.source
+    private(set) var work = Work.idle
+    private var count = 0
+
+    var busy: Bool { work != .idle }
+    var showsBack: Bool { page != .importing && page != .done }
+
+    /// A manager chosen on the first page.
+    mutating func open() -> Bool {
+        guard page == .source, !busy else { return false }
+        page = .export
+        return true
+    }
+
+    /// Back: the page that it left, or nil where Back does not stand. A read, or an import that gets ready, ends.
+    mutating func back() -> Page? {
+        guard showsBack else { return nil }
+        if case .importing = work { return nil }
+        let left = page
+        work = .idle
+        switch page {
+        case .source: break
+        case .export: page = .source
+        case .password, .choose: page = .export
+        case .importing, .done: return nil
+        }
+        return left
+    }
+
+    /// A read of the file starts: its number, or nil while something runs.
+    mutating func startRead() -> Int? {
+        guard !busy, page == .export || page == .password else { return nil }
+        count += 1
+        work = .reading(count)
+        return count
+    }
+
+    /// The read `run` is still the one that runs: no Back came.
+    func reads(_ run: Int) -> Bool { work == .reading(run) }
+
+    /// The read `run` ends on `next`; false when a Back ended it, and nothing changes then.
+    @discardableResult mutating func endRead(_ run: Int, at next: Page) -> Bool {
+        guard reads(run) else { return false }
+        work = .idle
+        page = next
+        return true
+    }
+
+    /// Import or Try again: its number, or nil while something runs.
+    mutating func startImport() -> Int? {
+        guard !busy, page == .choose || page == .done else { return nil }
+        count += 1
+        work = .preparing(count)
+        return count
+    }
+
+    /// The import `run` still gets ready: no Back came.
+    func prepares(_ run: Int) -> Bool { work == .preparing(run) }
+
+    /// The import `run` is on its way, on its own page.
+    mutating func importBegins(_ run: Int) {
+        guard prepares(run) else { return }
+        work = .importing(run)
+        page = .importing
+    }
+
+    /// The import `run` ended: on its last page when it was on its way, else where it got ready.
+    mutating func importEnds(_ run: Int) {
+        switch work {
+        case .importing(run): work = .idle; page = .done
+        case .preparing(run): work = .idle
+        default: break
+        }
+    }
+}
+
+/// **What came of each chosen row of an import**, by the row's number (`SecretImportView`): on its way, with its
+/// reference and its value sealed to the vault's key (and the reason of its last try, when it failed), saved under its
+/// reference, or refused with no sealed copy. One state for each row, so a row is never saved and on its way at once. A
+/// row on its way goes again from its sealed copy at Try again, under the same reference.
+struct SecretImportRows: Equatable {
+    struct Pending: Equatable {
+        let reference: String
+        let sealed: String
+        var registered = false
+    }
+    enum Outcome: Equatable { case sealed(Pending, refused: String?), saved(String), refused(String) }
+    private(set) var outcomes: [Int: Outcome] = [:]
+
+    func pending(_ row: Int) -> Pending? {
+        if case .sealed(let pending, _)? = outcomes[row] { return pending }
+        return nil
+    }
+    var saved: [Int: String] {
+        outcomes.compactMapValues { if case .saved(let reference) = $0 { reference } else { nil } }
+    }
+    var failed: [Int: String] {
+        outcomes.compactMapValues { outcome in
+            switch outcome {
+            case .sealed(_, let refused): refused
+            case .refused(let reason): reason
+            case .saved: nil
+            }
+        }
+    }
+
+    mutating func seal(_ row: Int, _ pending: Pending) { outcomes[row] = .sealed(pending, refused: nil) }
+
+    mutating func registered(_ row: Int) {
+        guard case .sealed(var pending, let refused)? = outcomes[row] else { return }
+        pending.registered = true
+        outcomes[row] = .sealed(pending, refused: refused)
+    }
+
+    /// The row did not get into the vault: it keeps its sealed copy, when it has one, for Try again.
+    mutating func refuse(_ row: Int, _ reason: String) {
+        if case .sealed(let pending, _)? = outcomes[row] {
+            outcomes[row] = .sealed(pending, refused: reason)
+        } else {
+            outcomes[row] = .refused(reason)
+        }
+    }
+
+    mutating func save(_ row: Int, reference: String) { outcomes[row] = .saved(reference) }
+
+    /// A new try: the reasons of the last one go, and the sealed copies stay.
+    mutating func newTry() {
+        outcomes = outcomes.compactMapValues { outcome in
+            switch outcome {
+            case .sealed(let pending, _): .sealed(pending, refused: nil)
+            case .refused: nil
+            case .saved: outcome
+            }
+        }
+    }
+
+    /// No sealed copy stays when the import ends or goes; the saved references do.
+    mutating func dropSealed() {
+        outcomes = outcomes.filter { if case .sealed = $0.value { false } else { true } }
+    }
 }
 
 /// One item of the file: the Secrets list's row (its kind's tile, its name, its kind) with a checkbox at its right.

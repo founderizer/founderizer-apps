@@ -141,9 +141,11 @@ enum ChatBadgeText {
     /// the name's link, as in a card's badge (`CardBadgeText`): one link for one name, for the keyboard and VoiceOver, and
     /// the role apart from the name as his approved picture has it. (A run with its own colour keeps that colour with or
     /// without a link: measured with ImageRenderer and in an NSHostingView, 24 November 2026.) The badge's press is its
-    /// own, by the badge's place (`chatBadgeLayer`), and the name keeps its link.
+    /// own, by the badge's place (`chatBadgeLayer`), and the name keeps its link. A link that is neither one of the
+    /// app's own nor a web page of https is plain words (`CardNames.linksThatOpen`, the Door area's finding of 1
+    /// December 2026): no press, and nothing for the keyboard or VoiceOver to open.
     static func drawn(_ text: AttributedString) -> AttributedString {
-        var text = text.mutedRole()
+        var text = CardNames.linksThatOpen(text).mutedRole()
         for (mark, range) in text.runs[RoleNames.RolePart.self] where mark == true { text[range].link = nil }
         return text
     }
@@ -472,21 +474,21 @@ private struct ChatBadges: ViewModifier {
     @Environment(\.cardServerSymbols) private var servers
     /// Where the renderer drew the badges last (`ChatBadgeFound`), kept while the pointer comes and goes.
     @State private var drawn = ChatBadgeFound()
-    /// The words' width changed while the row was under the pointer, where no renderer draws them: the places that it
-    /// found are not theirs any more.
-    @State private var moved = false
+    /// Whose places the live row's badges have (`BadgePlaces`): the renderer's, or, after the words' width changed
+    /// under the pointer, those of a hidden copy of the words.
+    @State private var places = BadgePlaces()
 
     func body(content: Content) -> some View {
         if badges.isEmpty {
             content
         } else if selectable {
-            content.background(alignment: .topLeading) { found(content) }.onDisappear { moved = false }
+            content.background(alignment: .topLeading) { found(content, redraws: false) }.onDisappear { places.left() }
         } else {
             let renderer = ChatBadgeRenderer(badges: badges, block: block, lead: lead, icons: ChatBadgeIcon.of(
                 badges.map(\.target), team: team, presences: presences, servers: servers), found: drawn)
             if rowLive && fold != nil {
-                content.textRenderer(renderer).background(alignment: .topLeading) { found(content) }
-                    .onDisappear { moved = false }
+                content.textRenderer(renderer).background(alignment: .topLeading) { found(content, redraws: true) }
+                    .onDisappear { places.left() }
             } else {
                 content.textRenderer(renderer)
             }
@@ -496,12 +498,15 @@ private struct ChatBadges: ViewModifier {
     /// **Where the block's badges stand, for the message's canvas and presses** (`ChatBadgeSpots`): the places that the
     /// renderer drew them in, which a frame of a scroll leaves as they are. Where there are none for these words (the
     /// row came under the pointer before its words were drawn, its words changed, or its width changed since), a hidden
-    /// copy of the words finds them in its layout.
-    @ViewBuilder private func found(_ words: Content) -> some View {
-        if !moved, let parts = drawn.parts(of: badges) {
+    /// copy of the words finds them in its layout. `redraws`: the renderer draws these words while the row is live (a
+    /// folded message's), so its places are those of its newest drawing, which may be of any width (`BadgePlaces`).
+    @ViewBuilder private func found(_ words: Content, redraws: Bool) -> some View {
+        if !places.moved, let parts = drawn.parts(of: badges) {
             Color.clear
                 .anchorPreference(key: ChatBadgeSpots.self, value: .topLeading) { [ChatBadgeSpots.Block(origin: $0, parts: parts)] }
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { old, new in if old != new { moved = true } }
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { old, new in
+                    places.stands(from: old, to: new, redraws: redraws)
+                }
         } else {
             words.environment(\.messageWordsSelectable, false).hidden()
                 .backgroundPreferenceValue(Text.LayoutKey.self) { layouts in
@@ -521,8 +526,37 @@ private struct ChatBadges: ViewModifier {
                 }
                 // the copy's layout is for these badges alone: a link's press (`linkPresses`) reads the words' own
                 .transformPreference(Text.LayoutKey.self) { $0 = [] }
+                // the copy is as wide as the words: back at the width of the renderer's places, those are theirs again
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { old, new in
+                    places.stands(from: old, to: new, redraws: redraws)
+                }
         }
     }
+}
+
+/// **Whose places a live row's badges have, in one value** (`ChatBadges`): the renderer's, found at one width of the
+/// words, or a hidden copy's, once the words stand at another width (`moved`). It was one flag that the first change of
+/// width set and nothing took back while the row stayed under the pointer: a window that he made wider and as wide as
+/// before again kept the hidden copy, a second layout of the words at each update, until the pointer left the row.
+/// **Back at the renderer's width the renderer's places are theirs again**, where no renderer draws meanwhile (the
+/// field draws the words of the row under the pointer). Where the renderer draws on while the row is live (`redraws`,
+/// a folded message), its places are those of its newest drawing, which SwiftUI may make on another thread than the
+/// views': the copy then stays until the row is live no more, as before.
+struct BadgePlaces: Equatable {
+    /// The width of the words that the renderer's places are for: the first one that the live row stood at.
+    private(set) var drawnAt: CGFloat?
+    /// The words stand at another width than the renderer's places: a hidden copy of the words finds them.
+    private(set) var moved = false
+
+    /// The words went from `old` points wide to `new` (the same number at the row's first layout).
+    mutating func stands(from old: CGFloat, to new: CGFloat, redraws: Bool) {
+        let drawn = drawnAt ?? old
+        if drawnAt == nil { drawnAt = old }
+        if new != drawn { moved = true } else if !redraws { moved = false }
+    }
+
+    /// The row is live no more: the renderer draws its words again, and its places are for whatever width it has then.
+    mutating func left() { self = BadgePlaces() }
 }
 
 /// **Where a block's renderer drew its badges last**, in its text's own places, for the row under the pointer, where

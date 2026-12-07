@@ -889,9 +889,6 @@ struct PageSidebar<Value: Hashable, Head: View>: View {
     private let identifier: String
     private let select: (Value) -> Void
     private let head: Head
-    /// Its rows, for the fill of the selected one, which moves between them as the main sidebar's does (`SidebarFill`).
-    @Namespace private var selectedRowSpace
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(items: [Item], selection: Value, identifier: String, select: @escaping (Value) -> Void, @ViewBuilder head: () -> Head) {
         self.items = items; self.selection = selection; self.identifier = identifier; self.select = select; self.head = head()
@@ -913,18 +910,15 @@ struct PageSidebar<Value: Hashable, Head: View>: View {
             }
             Spacer(minLength: 0)
         }
-        // The selected row's fill, behind the rows, which moves to the row that he opens (`selectionFill`).
-        .selectionFill(FleetStyle.pageSelection)
         // **It runs to the window's top edge, and its head begins where a page's back link begins** (margins rows 2 and
         // 4), 40 pt from the window's top: an agent's "Back to chat" stands on the line of the page's own "‹ Behaviour".
         .padding(.horizontal, 10).padding(.top, FleetSpace.lights + FleetSpace.back).padding(.bottom, 12)
         // Its own width, and down to 180 points in the narrowest window, where its rows end in "…" (T-17).
         .frame(minWidth: 180, idealWidth: FleetStyle.pageSidebarWidth, maxWidth: FleetStyle.pageSidebarWidth, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .top)
-        // Its selected row stands 16 levels over its own ground, as the main sidebar's does (fix round 2, item 23).
+        // Its selected row stands 16 levels over its own ground, as the main sidebar's does (fix round 2, item 23), and
+        // on the row that he opens in the frame he opens it, as the main sidebar's (`SidebarFill`).
         .environment(\.pageSidebar, true)
-        .animation(reduceMotion ? nil : FleetMotion.selection, value: selection)
-        .environment(\.selectionSpace, selectedRowSpace)
     }
 }
 
@@ -942,8 +936,8 @@ extension View {
 
     /// **The same modal, with a card of a fixed size for some items** (`sized`): such a card takes the size that it
     /// gives, or the window's room less 32 points at each edge where that is less, and is built once. The card of
-    /// today's form is built twice, as it is and inside a scroll, for the one that fits (`FleetModalCard`), which would
-    /// run the reads and the layout of a task's thread two times. When an item takes the other form, the card keeps
+    /// today's form is built once too, in a scroll that is as high as the card and scrolls only where the window has
+    /// less room (`ModalContentFit`). When an item takes the other form, the card keeps
     /// its window and changes its size over `FleetMotion.cardGrows`. `escape`: what Esc does, where it is not the
     /// close of the card (the detail card's one level back); a click on the dimmed window still closes it. `name`: the
     /// identifier of the card's window, for what reads the app's windows (`SetupChannel.over`). `keepsTop`: for an item
@@ -976,6 +970,8 @@ private struct FleetModalCard<Card: View>: View {
     @State private var arrived = false
     /// The top that the card keeps while it gets shorter (`CardTop`).
     @State private var tops = ModalTops()
+    /// The size of a card as high as its content, as its scroll measured it (`ModalContentFit`).
+    @State private var measured = ModalCardSize()
 
     var body: some View {
         ZStack {
@@ -987,15 +983,18 @@ private struct FleetModalCard<Card: View>: View {
                 .accessibilityElement().accessibilityLabel("Close").accessibilityAddTraits(.isButton)
                 .accessibilityAction { dismiss() }
             ZStack {
-                // **A card of its own size is built once**, and lays its content out in its frame; a card of today's
-                // form is the one of its two builds that fits. Its new form comes at once and the old one goes at once,
-                // while the card's edge and ground go from the old size to the new one (`cardGrows`).
+                // **A card of its own size is built once**, and lays its content out in its frame; **a card of today's
+                // form is built once too** (`ModalContentFit`): in a scroll as high as the card where the window has the
+                // room, and as high as the room where it has less. It was built twice, as it is and inside a scroll, and
+                // each update laid both out; a card that grew past the room changed build and lost its fields' state.
+                // Its new form comes at once and the old one goes at once, while the card's edge and ground go from the
+                // old size to the new one (`cardGrows`).
                 if let size {
                     card().frame(maxWidth: size.width, maxHeight: size.height).transition(.identity)
                 } else {
-                    ViewThatFits(in: .vertical) {
-                        card()
-                        ScrollView { card() }
+                    ModalContentFit(card: measured) {
+                        ScrollView { ModalCardProbe(card: measured) { card() } }
+                            .scrollBounceBehavior(.basedOnSize)
                     }.transition(.identity)
                 }
             }
@@ -1039,6 +1038,73 @@ private final class ModalTops {
     }
 }
 
+/// The size that a card as high as its content gives for each width that its scroll proposes it with no height
+/// (`ModalCardProbe`), in a box that SwiftUI does not observe: the layouts read and write it, and a change draws nothing.
+private final class ModalCardSize: @unchecked Sendable {
+    private var measured: [CGFloat: CGSize] = [:]
+    /// The size measured during the current `ModalContentFit.sizeThatFits` pass, when the scroll ran the probe now.
+    private var latest: CGSize?
+
+    func begin() { latest = nil }
+
+    func keep(_ size: CGSize, width: CGFloat?) {
+        let key = width ?? .infinity
+        // Content changed size at this width: measurements kept for other widths belong to the old content.
+        if let prior = measured[key], prior != size { measured.removeAll() }
+        else if measured.count > 16 { measured.removeAll() }        // a live resize of the window passes many widths
+        measured[key] = size
+        latest = size
+    }
+
+    /// The card's size in a scroll `width` points wide: the fresh measurement from this pass, else the one kept at the
+    /// widest width that is not wider (a scroll with a scroll bar of its own gives its content that much less).
+    func size(within width: CGFloat?) -> CGSize? {
+        if let latest { return latest }
+        let room = width ?? .infinity
+        return measured.filter { $0.key <= room + 0.5 }.max { $0.key < $1.key }?.value
+    }
+}
+
+/// **A card as high as its content, in one build** (`FleetModalCard`), at the size of the build of the two that fitted
+/// (`ViewThatFits`), which laid the card out twice at each update: where the room is high enough, the scroll that holds
+/// it takes the card's own width and height, as the card out of a scroll did; where it is not, the scroll takes the
+/// room, as the card in a scroll did, and scrolls. A scroll alone takes the whole room. The card's own size comes from
+/// the scroll's measure of its content, which the card's probe keeps (`ModalCardProbe`): the size that the card gives
+/// for the room's width with no height, as the build out of a scroll was measured.
+private struct ModalContentFit: Layout {
+    let card: ModalCardSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let scroll = subviews.first else { return .zero }
+        card.begin()
+        let whole = scroll.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let own = card.size(within: proposal.width)
+            ?? CGSize(width: scroll.sizeThatFits(.unspecified).width, height: whole.height)
+        if let room = proposal.height, own.height > room { return scroll.sizeThatFits(proposal) }
+        return own
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+/// The card inside its scroll, as it is: it keeps the size that the card gives for each width that the scroll
+/// measures it at with no height (`ModalContentFit`).
+private struct ModalCardProbe: Layout {
+    let card: ModalCardSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = subviews.first?.sizeThatFits(proposal) ?? .zero
+        if proposal.height == nil { card.keep(size, width: proposal.width) }
+        return size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 /// **The modal's card in the window's room**: in the middle, or, for a card that keeps its top (`showing`), at the top
 /// that it stood at while it gets shorter (`CardTop`). The room is the whole window, as the backdrop's.
 private struct ModalPlace: ViewModifier {
@@ -1073,7 +1139,7 @@ private struct ModalPlace: ViewModifier {
 }
 
 /// A view of no size that keeps the modal's window over the window it stands in.
-private struct FleetModalAnchor: NSViewRepresentable {
+struct FleetModalAnchor: NSViewRepresentable {
     let card: AnyView?
     let dismiss: () -> Void
     var name: String? = nil
@@ -1088,30 +1154,44 @@ private struct FleetModalAnchor: NSViewRepresentable {
     static func dismantleNSView(_ view: NSView, coordinator: ()) { (view as? ModalHolder)?.show(nil, dismiss: {}) }
 
     /// It makes the panel on the first showing and keeps it on the window of its own view, over the whole of it.
-    private final class ModalHolder: NSView {
+    ///
+    /// **What it holds, in its one order** (`panel`, `asked`): no card; a card that was asked for while the view stood in
+    /// no window, which shows once the view has one; or the card's panel on the window. A card that waits is the
+    /// holder's own value, and its close takes it away: the turn that tried again held the card itself, so a card that
+    /// was dismissed before the view had a window still came over the window, with nothing left that could close it.
+    /// A panel that fades out is the holder's no more, and says so itself (`ModalPanel.leaves`).
+    final class ModalHolder: NSView {
         private var panel: ModalPanel?
         private var watching: NSWindow?
+        /// The card that was asked for last while the view stood in no window, with its close: it shows when the view
+        /// has a window (`showAsked`). The newest one only, and none after a close.
+        private var asked: (card: AnyView, dismiss: () -> Void)?
         /// The identifier of the card's window (`fleetModal`'s `name`).
         var name: String?
         /// The app's coming to the front is watched while a card shows (`takeKeys`).
         private var watchesActivation = false
 
+        /// A card waits for the view's window, or its panel shows: what a test reads.
+        var holdsCard: Bool { asked != nil || panel != nil }
+
         func show(_ card: AnyView?, dismiss: @escaping () -> Void) {
             guard let card else { close(); return }
             guard let host = window else {
-                // The view is not in a window yet: try again once it is.
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.window != nil else { return }
-                    self.show(card, dismiss: dismiss)
-                }
+                // The view is not in a window yet: the card waits, and shows a turn after it is (`showAskedSoon`, here
+                // and when the view comes into a window).
+                asked = (card, dismiss)
+                showAskedSoon()
                 return
             }
+            asked = nil
             let panel = panel ?? makePanel()
             panel.identifier = name.map { NSUserInterfaceItemIdentifier($0) }
             panel.onCancel = dismiss
-            panel.content.rootView = card
+            panel.content.rootView = AnyView(card.checksLinks())
             follow(host)
-            panel.setFrame(host.frame, display: true)
+            // **Only a frame that moved is set**: this runs at each update of the page under the card, and each set drew
+            // the whole card again at once, also with the frame where it stood. The new card draws by itself.
+            if panel.frame != host.frame { panel.setFrame(host.frame, display: true) }
             // **The page's keyboard goes before the panel arrives.** Attaching a child window makes AppKit set up
             // the first responder of the window under it, and that chain can still name a view SwiftUI has already
             // torn down — a field of the page that this modal replaces. SwiftUI then reaches it through an unowned
@@ -1131,6 +1211,18 @@ private struct FleetModalAnchor: NSViewRepresentable {
                 if fades { panel.fade.run(panel, to: 1, over: FleetMotion.cardIn) }
                 watchActivation()
             }
+        }
+
+        /// The card that waited for the view's window shows, now that the view has one. Nothing after its close.
+        private func showAsked() {
+            guard let asked, window != nil else { return }
+            show(asked.card, dismiss: asked.dismiss)
+        }
+
+        /// A turn later, as the card of a view in no window always came: never inside the update that moves the view.
+        private func showAskedSoon() {
+            guard asked != nil else { return }
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.showAsked() } }
         }
 
         /// **A card that came while the app was not in front takes the keyboard when the app comes to the front**: the
@@ -1156,7 +1248,7 @@ private struct FleetModalAnchor: NSViewRepresentable {
 
         /// The card on top of a window: the newest card's window that hangs on it, shows, and is not leaving.
         static func topCard(of host: NSWindow, leaving: NSWindow?) -> NSWindow? {
-            host.childWindows?.last { $0 is ModalPanel && $0 !== leaving && $0.isVisible && !$0.ignoresMouseEvents }
+            host.childWindows?.last { ($0 as? ModalPanel)?.leaves == false && $0 !== leaving && $0.isVisible }
         }
 
         private func stopActivation() {
@@ -1219,11 +1311,14 @@ private struct FleetModalAnchor: NSViewRepresentable {
         /// gone**: a key that he presses while the card fades (the first letters of a message after a search, a page's
         /// key after Esc) is the page's, as it was when the card left in one frame.
         private func close() {
+            // a card that waited for the view's window shows no more
+            asked = nil
             let leaving = panel
             panel = nil
             stopWatching()
             stopActivation()
             guard let leaving else { return }
+            leaving.leaves = true
             guard !FleetMotion.reduced, leaving.isVisible else {
                 // No fade: a fade-in that still runs ends here, with the window.
                 leaving.fade.stop()
@@ -1249,11 +1344,14 @@ private struct FleetModalAnchor: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let host = window {
-                guard let panel, panel.parent !== host else { return }
-                panel.parent?.removeChildWindow(panel)
-                host.addChildWindow(panel, ordered: .above)
-                follow(host)
-                panel.setFrame(host.frame, display: true)
+                if let panel, panel.parent !== host {
+                    panel.parent?.removeChildWindow(panel)
+                    host.addChildWindow(panel, ordered: .above)
+                    follow(host)
+                    panel.setFrame(host.frame, display: true)
+                }
+                // the card that was asked for while the view stood in no window
+                showAskedSoon()
             } else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.window == nil else { return }
@@ -1271,6 +1369,9 @@ private struct FleetModalAnchor: NSViewRepresentable {
         let content = NSHostingView(rootView: AnyView(EmptyView()))
         /// Its fade in and out (`WindowFade`).
         let fade = WindowFade()
+        /// Its holder closed it: it fades out or is gone, takes no click, and is no card on top of its window
+        /// (`topCard`). It was read off `ignoresMouseEvents`, which a close with no fade never set.
+        var leaves = false
         var onCancel: () -> Void = {}
         override var canBecomeKey: Bool { true }
         override func cancelOperation(_ sender: Any?) { onCancel() }

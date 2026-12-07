@@ -36,15 +36,21 @@ struct SignInWizard: View {
     @State private var machine: MachineStatus?
     /// This view's own mark for the page that it tells the store (`WizardPages.tell`, `gone`).
     @State private var placeMark = UUID()
+    /// **The wizard's own presses, the sign-in that it drives and the code that went, as one value** (`SignInPress`).
+    @State private var press = SignInPress()
+    @State private var code = ""
+
     /// The sign-in this wizard is driving: the one it started, or the one already going when it opened. An older
     /// finished sign-in is history and no page of this wizard.
-    @State private var mine: Int?
-    @State private var code = ""
-    @State private var busy = false
-    /// The code went to the hub, so the page says "Signing in" until the machine's reading moves on.
-    @State private var sent = false
-    /// What the hub said when it would not start one. It stays until the next attempt.
-    @State private var refusal: String?
+    private var mine: Int? { press.mine }
+    /// A press of this page is on its way, or its start waits for the machine's new sign-in.
+    private var busy: Bool { press.starts }
+    /// The code went to the hub, so the page says "Signing in" until the machine's reading moves on: while its request
+    /// is on its way, and while the sign-in has not moved since (`MachineLogin.codeOnItsWay`). A sign-in that asks for a
+    /// code again lost that one, and its field comes back.
+    private var sent: Bool { press.sending || login?.codeOnItsWay(sentFrom: press.sentFrom) == true }
+    /// What the hub said when it would not start one, or would not take the code. It stays until the next attempt.
+    private var refusal: String? { press.refusal }
 
     private enum Page { case start, link, code, done, failed }
     /// The page by its fixed name (`AppPlace`, `setup_state`'s `place`), with no default: a new page needs a name.
@@ -116,7 +122,7 @@ struct SignInWizard: View {
             }.animation(.easeInOut(duration: 0.18), value: page)
         }
         .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent)") { await poll() }
-        .onChange(of: page) { _, _ in sent = false }
+        .onChange(of: page) { _, _ in press.pageChanged() }
         .onChange(of: page, initial: true) { _, now in
             store.wizardPages.tell(signIn: .init(agent: agent, page: Self.placeName(now)), by: placeMark)
         }
@@ -274,45 +280,45 @@ struct SignInWizard: View {
 
     // MARK: the hub
 
+    /// Sign in, Switch account or Try again: one at a time (`SignInPress.pressStart`). **The sign-in that it starts is
+    /// the one that the page follows**, also after Try again of one that failed: the failed one is never taken again.
     private func start() {
-        busy = true; refusal = nil; code = ""
+        // The provider and the sign-out are of the page as it was pressed.
+        let replace = replacing && !named, provider = runtime
+        guard press.pressStart(current: machine?.login?.id, asked: asked) else { return }
+        code = ""
         Task {
-            defer { busy = false }
             // Never a sign-out of a provider that is not the agent's own: each agent of that server's user has it.
-            switch await store.save(.machineSignin(agent: agent, runtime: runtime, replace: replacing && !named)) {
-            case .saved, .unconfirmed, .behind: break      // .behind: only with queue false
-            case .refused(let words), .conflict(let words): refusal = words
+            switch await store.save(.machineSignin(agent: agent, runtime: provider, replace: replace)) {
+            case .saved, .unconfirmed, .behind: press.started(refusal: nil)      // .behind: only with queue false
+            case .refused(let words), .conflict(let words): press.started(refusal: words)
             }
             await read()
-            mine = machine?.login?.isOpen == true ? machine?.login?.id : mine
         }
     }
 
     /// Send the code, then forget it here. It is in the one request body that carries it and nowhere else.
     private func send() {
-        guard !sent, let ready = MachineLogin.code(code) else { return }
-        busy = true; refusal = nil; sent = true
+        guard let login, let ready = MachineLogin.code(code), press.pressSend(login) else { return }
         Task {
-            defer { busy = false }
             // (the words of this code's own request, never another lane's: R23)
             let outcome = await store.commandOutcome(.machineSigninCode(agent: agent, code: ready))
-            if !outcome.confirmed {
-                sent = false
-                refusal = outcome.words ?? String(l10n: "The code did not reach the hub. Paste it again.")
-            }
+            press.codeWent(refusal: outcome.confirmed ? nil
+                           : outcome.words ?? String(l10n: "The code did not reach the hub. Paste it again."))
             code = ""
             await read()
         }
     }
 
     /// Reads this agent's machine on the rhythm of what it is doing: every two seconds while a sign-in is going
-    /// on, because it is answered in seconds, and every ten otherwise.
+    /// on, or while a start waits for it, because it is answered in seconds, and every ten otherwise.
     private func poll() async {
         machine = nil
+        // Another hub, generation or agent: no sign-in of the one before is this page's, nor a code typed for it.
+        press = SignInPress(); code = ""
         while !Task.isCancelled {
             await read()
-            if mine == nil, machine?.login?.isOpen == true { mine = machine?.login?.id }
-            do { try await store.nap(login?.isOpen == true ? 2 : 10) } catch { return }
+            do { try await store.nap(login?.isOpen == true || press.starts ? 2 : 10) } catch { return }
         }
     }
 
@@ -323,8 +329,137 @@ struct SignInWizard: View {
         guard let list = try? await HubClient().machines(hub: hub, database: database),
               !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
         machine = list.machines.first { $0.agent == agent }
+        press.read(machine?.login)
         // The store's own reading has it too: the row that sent him here (`RuntimeErrorLine`) and each other page read
         // that one, and after his sign-in they said "signed out" until their next read.
         store.keep(list, as: "machines")
+    }
+}
+
+/// **Where the sign-in wizard's own presses stand** (`SignInWizard`): the sign-in that it drives, the press that is on
+/// its way, the code that went and the hub's words, in one value with one way through, so that none of them is left
+/// behind by another (two faults of the loose fields before it: a code that the machine asked for again left the page
+/// on "Signing in" for good, because only a change of page cleared its mark; and Try again after a failed sign-in kept
+/// following the failed one, so the new one was never taken and the page fell back to its first step).
+struct SignInPress: Equatable {
+    enum Stage: Equatable {
+        /// Nothing of the page's own is on its way.
+        case idle
+        /// Sign in, Switch account or Try again is on its way to the hub.
+        case starting
+        /// The hub took the start: the page waits for the machine's new sign-in, for at most `awaitsMost` reads that
+        /// show none, and then shows what it has.
+        case awaiting(reads: Int)
+        /// The code is on its way to the hub.
+        case sending
+    }
+
+    private(set) var stage = Stage.idle
+    /// The sign-in that the page drives: the one it started, or the one already going when it opened.
+    private(set) var mine: Int?
+    /// **The page's own sign-in before the start that is on its way** (`mine` at the press), which a refused or an
+    /// unanswered start goes back to: never the new one, and never another sign-in of the machine (T15's read A, 3
+    /// December 2026: a page with no sign-in of its own went back to the machine's newest, an old one that had ended,
+    /// and said "signed in" with no refusal).
+    private(set) var before: Int?
+    /// The machine's newest sign-in at the press, of any provider (else the page's own). A read that shows another
+    /// one, or shows this one open (of the page's provider, on a page opened for one: `asked`), shows the start's own
+    /// sign-in. The page never goes back to it.
+    private(set) var newest: Int?
+    /// The provider that the page was opened for (`SignInWizard.asked`), or nil on the agent's own page. On a page
+    /// opened for a provider, an open sign-in of another provider is never the press's own; the agent's own page takes
+    /// any open one, as main did, also the one of a change of provider that is under way.
+    private(set) var asked: String?
+    /// The provider of the page's own sign-in, as the last read that showed it said: an open sign-in of that provider
+    /// that took its place is the page's own from then on (`read`).
+    private(set) var mineRuntime: String?
+    /// The sign-in's own time (`updated_at`) when the code went, until the page changes (`MachineLogin.codeOnItsWay`).
+    private(set) var sentFrom: Double?
+    /// What the hub said when it would not start one or would not take the code, until the next press.
+    private(set) var refusal: String?
+
+    /// The reads with no new sign-in after which a start that the hub took stops waiting for one.
+    static let awaitsMost = 5
+
+    /// A start is on its way, or waits for its sign-in.
+    var starts: Bool {
+        switch stage {
+        case .starting, .awaiting: true
+        case .idle, .sending: false
+        }
+    }
+    var sending: Bool { stage == .sending }
+
+    /// A press of Sign in, Switch account or Try again; false while another press is on its way. `current`: the
+    /// machine's newest sign-in now, which the start replaces; `asked`: the provider that the page was opened for.
+    mutating func pressStart(current: Int?, asked: String? = nil) -> Bool {
+        guard stage == .idle else { return false }
+        stage = .starting
+        before = mine; newest = current ?? mine; self.asked = asked
+        mine = nil; sentFrom = nil; refusal = nil
+        return true
+    }
+
+    /// The hub answered the start: with its words when it refused it, and the page stays with the sign-in before.
+    mutating func started(refusal words: String?) {
+        guard stage == .starting else { return }
+        if let words {
+            refusal = words
+            mine = before; before = nil; newest = nil; asked = nil
+            stage = .idle
+        } else {
+            stage = .awaiting(reads: 0)
+        }
+    }
+
+    /// The press of the code on the sign-in that waits for it; false while another press is on its way, or while the
+    /// code that went is still on its way.
+    mutating func pressSend(_ login: MachineLogin) -> Bool {
+        guard stage == .idle, login.id == mine, !login.codeOnItsWay(sentFrom: sentFrom) else { return false }
+        stage = .sending
+        sentFrom = login.updated_at; refusal = nil
+        return true
+    }
+
+    /// The hub answered the code: with the words of a code that did not reach it, whose field comes back.
+    mutating func codeWent(refusal words: String?) {
+        guard stage == .sending else { return }
+        stage = .idle
+        if let words { refusal = words; sentFrom = nil }
+    }
+
+    /// A read of the machine, with its newest sign-in.
+    mutating func read(_ login: MachineLogin?) {
+        switch stage {
+        case .awaiting(let reads):
+            if let login, login.id != newest || (login.isOpen && login.runtime == asked ?? login.runtime) {
+                // The sign-in of this start, open or already ended, or the open one that the hub gave this start (a
+                // provider starts no second sign-in while one is live): the page follows it.
+                mine = login.id; before = nil; newest = nil; asked = nil
+                stage = .idle
+            } else if reads + 1 >= Self.awaitsMost {
+                mine = before; before = nil; newest = nil; asked = nil
+                stage = .idle
+            } else {
+                stage = .awaiting(reads: reads + 1)
+            }
+        case .idle, .sending:
+            // A sign-in already going when the page opened, or one that another way started; and **an open one of the
+            // page's own provider that took the place of the page's own** (a server's job or the agent's setup started
+            // it again, or the hub gave it again under a new number): the page followed the one that went, and fell
+            // back to its first step while a sign-in waited for the owner. Never an open one of another provider.
+            if let login, login.isOpen, mine == nil || (login.id != mine && login.runtime == mineRuntime) {
+                if mine != login.id, stage == .idle { sentFrom = nil }
+                mine = login.id
+            }
+        case .starting:
+            break
+        }
+        if let login, login.id == mine { mineRuntime = login.runtime }
+    }
+
+    /// The page changed: a code that went is no longer on its page.
+    mutating func pageChanged() {
+        if stage != .sending { sentFrom = nil }
     }
 }

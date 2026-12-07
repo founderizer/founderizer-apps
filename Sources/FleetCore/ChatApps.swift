@@ -379,7 +379,9 @@ public enum DiscordProgress: Equatable, Sendable {
     case connected(String)
     case refused(String)
 
-    /// `sentAt` is the hub time of the send: an older report is about the old token.
+    /// `sentAt` is the hub time of the send: an older report is about the old token. A report of the very same time is
+    /// read as older too, since it can be the old token's: the bridge reports each account every 60 seconds, so the
+    /// next report ends the wait.
     public init(bot: ChatAppsSnapshot.Account?, sentAt: Double?) {
         guard let sentAt else { self = .paste; return }
         guard let bot, (bot.status_at ?? 0) > sentAt else { self = .connecting; return }
@@ -758,10 +760,21 @@ public enum ChatApps {
         max(0, expires - (serverTime + now.timeIntervalSince(readAt)))
     }
 
-    /// A Discord error in one or two words; the full text goes to the hover text. Close code 4004 is a refused token.
+    /// A bot's error in one or two words; the full text goes to the hover text (`refusal`).
     public static func shortReason(_ error: String?) -> String {
-        let text = (error ?? "").lowercased()
-        return text.contains("4004") || text.contains("authentication") || text.contains("token") ? String(l10n: "Token refused") : String(l10n: "Not connected")
+        refusal(error) == .token ? String(l10n: "Token refused") : String(l10n: "Not connected")
+    }
+
+    /// What a bot's error says, read once: the platform refused the token, or anything else.
+    public enum Refusal: Equatable, Sendable { case token, other }
+
+    /// **The bridge's error, read by whole words and numbers**: Discord's close code 4004 ("Discord closed the
+    /// connection with code 4004.", `channels.py` `FATAL_CLOSE`), Telegram's "does not take this token", and the words
+    /// "authentication" or "token" of an older bridge. A part of a word or of a number is none of them: close code
+    /// 40041, or a word like "tokens" in another sentence, is not a refused token.
+    public static func refusal(_ error: String?) -> Refusal {
+        let words = (error ?? "").lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        return words.contains { ["4004", "authentication", "token"].contains($0) } ? .token : .other
     }
 
     /// A reason from the bridge without spaces at its ends, and with an end mark; nil for none.

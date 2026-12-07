@@ -127,33 +127,106 @@ extension ServerMade {
     /// in memory, until a round signs them, which needs no hub (`sweep`). A server that no round signed by the app's
     /// end (no pin, no owner key) is in this Mac's own files alone.
     public enum Fresh {
-        private static let held = OSAllocatedUnfairLock<[String: [Fields]]>(initialState: [:])
+        /// The servers that wait, by hub, and how many times the app forgot each hub's fleet (`drop`): a round that
+        /// took servers before a forget puts none of them back after it.
+        private struct Held {
+            var waiting: [String: [Fields]] = [:]
+            var forgets: [String: Int] = [:]
+        }
+
+        /// **What one round took**, to sign now: it goes back (`putBack(_:)`) when the round could not sign it, unless
+        /// the app forgot that hub's fleet since the take.
+        struct Taken {
+            let hub: String
+            let servers: [Fields]
+            let forgets: Int
+        }
+
+        private static let held = OSAllocatedUnfairLock<Held>(initialState: Held())
 
         /// The build of a server for `hub` got the provider's answer, or the server goes to `hub` now (a first run's
         /// second try): it is no other hub's.
         public static func add(_ made: Fields, hub: URL) {
             held.withLock { all in
-                all = all.mapValues { servers in servers.filter { $0.server != made.server } }
-                all[hub.absoluteString, default: []].append(made)
+                all.waiting = all.waiting.mapValues { servers in servers.filter { $0.server != made.server } }
+                all.waiting[hub.absoluteString, default: []].append(made)
             }
         }
 
         /// The servers made for `hub` since the last take, which a round signs now.
-        public static func take(hub: URL) -> [Fields] {
-            held.withLock { $0.removeValue(forKey: hub.absoluteString) ?? [] }
+        public static func take(hub: URL) -> [Fields] { taken(hub: hub).servers }
+
+        static func taken(hub: URL) -> Taken {
+            held.withLock { all in
+                let name = hub.absoluteString
+                return Taken(hub: name, servers: all.waiting.removeValue(forKey: name) ?? [],
+                             forgets: all.forgets[name, default: 0])
+            }
         }
 
-        /// Servers that a round could not sign: they wait for the next one.
+        /// Servers that a round could not sign: they wait for the next one. A server that a build added again since
+        /// (for this hub or another) keeps that newer place, and is not held twice.
         public static func putBack(_ made: [Fields], hub: URL) {
-            guard !made.isEmpty else { return }
-            held.withLock { $0[hub.absoluteString, default: []].insert(contentsOf: made, at: 0) }
+            held.withLock { all in putBack(made, hub: hub.absoluteString, in: &all) }
+        }
+
+        /// What a round took and could not sign goes back, also from a round that the app cancelled, unless the app
+        /// forgot that hub's fleet since the take ("Start again"): a cancel alone lost those servers for good.
+        static func putBack(_ taken: Taken) {
+            held.withLock { all in
+                guard all.forgets[taken.hub, default: 0] == taken.forgets else { return }
+                putBack(taken.servers, hub: taken.hub, in: &all)
+            }
+        }
+
+        private static func putBack(_ made: [Fields], hub: String, in all: inout Held) {
+            let newer = Set(all.waiting.values.joined().map(\.server))
+            var seen = Set<String>()
+            let back = made.filter { !newer.contains($0.server) && seen.insert($0.server).inserted }
+            guard !back.isEmpty else { return }
+            all.waiting[hub, default: []].insert(contentsOf: back, at: 0)
         }
 
         /// Whether a server of `hub` waits to be signed.
-        public static func holds(hub: URL) -> Bool { held.withLock { !($0[hub.absoluteString] ?? []).isEmpty } }
+        public static func holds(hub: URL) -> Bool {
+            held.withLock { !($0.waiting[hub.absoluteString] ?? []).isEmpty }
+        }
 
         /// The app forgets the fleet of `hub`.
-        public static func drop(hub: URL) { held.withLock { _ = $0.removeValue(forKey: hub.absoluteString) } }
+        public static func drop(hub: URL) {
+            held.withLock { all in
+                all.waiting[hub.absoluteString] = nil
+                all.forgets[hub.absoluteString, default: 0] += 1
+            }
+        }
+    }
+
+    /// **The servers that this run made for `hub`, signed and kept on this Mac at once, with no hub** (`Fresh`): once
+    /// the hub said `swept` for this key, a round reads no file of this Mac again, so a server of this run that waits in
+    /// memory for a round that never comes (a hub that does not answer until the app quits, a quit before the next
+    /// round) would reach the hub never. Only for the one fleet that this Mac pinned at the hub's address
+    /// (`CentralVaultPins`): that is the only fleet that `pinnedFleet` can give there, so no word of the hub is needed
+    /// to choose the key, and a hub that names another fleet later gets none of it (`sweep`). A round then sends each
+    /// kept statement that the hub lacks. What cannot be signed now (no pin or two, no owner key, a clock that is off by
+    /// the last reading, a chip that refuses) stays in `Fresh` for the next round. The count of what it signed.
+    @discardableResult
+    public static func keepFresh(hub: URL, clock: String?, key: (String) -> (any OwnerKey)?, statements: Statements = .app,
+                                 defaults: UserDefaults = AppDefaults.store, now: Int = OwnerStatement.now()) -> Int {
+        let pins = CentralVaultPins.fleets(hub: hub, in: defaults)
+        guard clock == nil, pins.count == 1, let fleet = pins.first, Fresh.holds(hub: hub), let key = key(fleet) else { return 0 }
+        let fresh = Fresh.take(hub: hub)
+        var all = statements.all(fleet: fleet, key: key.publicKey)
+        let before = all.count
+        do {
+            for made in fresh where !all.contains(where: { $0.made.server == made.server }) {
+                all.append(Statement(signed: try Signed.sign(made, fleet: fleet, key: key, at: now), made: made))
+            }
+            if all.count > before { try statements.keep(all, fleet: fleet, key: key.publicKey) }
+        } catch {
+            Fresh.putBack(fresh, hub: hub)
+            return 0
+        }
+        return all.count - before
     }
 
     // MARK: - What this Mac signed
@@ -266,36 +339,63 @@ extension ServerMade {
     public struct Pace: Sendable {
         public static let every: TimeInterval = 60
         private var looked: Date?
-        private var waits: Date?
-        private var freshWaits = false
-        private var done: Set<String> = []
-        private var failed: [String: Int] = [:]
+        /// What the last round left to wait for.
+        private var wait: Wait = .none
+        /// Each name's files (`FileRead`): the rounds in a row that waited, or closed.
+        private var names: [String: Files] = [:]
         public init() {}
 
-        /// `fresh`: a server of this run waits to be signed.
-        public func due(_ now: Date, fresh: Bool) -> Bool {
-            if let looked, now.timeIntervalSince(looked) < Self.every { return false }
-            if !fresh || freshWaits, let waits, now.timeIntervalSince(waits) < VaultTries.wait { return false }
-            return true
+        /// **What the last round left**: nothing (it did all that it had, or none ran), the files since its end, or the
+        /// files and a server of this run that it could not sign since its end, which waits the ten minutes too.
+        private enum Wait: Equatable, Sendable {
+            case none
+            case files(since: Date)
+            case filesAndFresh(since: Date)
         }
+
+        private enum Files: Equatable, Sendable {
+            case waited(Int)
+            case closed
+        }
+
+        /// `fresh`: a server of this run waits to be signed. A time before the last look or the last wait (a clock that
+        /// went back) holds nothing: it would else hold the sweep until the clock came back to it.
+        public func due(_ now: Date, fresh: Bool) -> Bool {
+            if let looked, Self.within(Self.every, of: looked, now) { return false }
+            switch wait {
+            case .none: return true
+            case .files(let since): return fresh || !Self.within(VaultTries.wait, of: since, now)
+            case .filesAndFresh(let since): return !Self.within(VaultTries.wait, of: since, now)
+            }
+        }
+
+        private static func within(_ span: TimeInterval, of then: Date, _ now: Date) -> Bool {
+            let passed = now.timeIntervalSince(then)
+            return passed >= 0 && passed < span
+        }
+
         public mutating func look(at now: Date) { looked = now }
         /// `name`: the hub's generation and the fleet that it names.
         public func runs(_ name: String, fresh: Bool) -> Bool { fresh || files(name) == .read }
         /// Whether a round of this name reads the files: until a round that read them did all that it had, or gave up.
         public func files(_ name: String) -> FileRead {
-            if done.contains(name) { return .closed }
-            return failed[name, default: 0] < VaultTries.most ? .read : .givenUp
+            switch names[name] ?? .waited(0) {
+            case .closed: .closed
+            case .waited(let rounds): rounds < VaultTries.most ? .read : .givenUp
+            }
         }
         /// `files`: what the round had of the files (`files(_:)` at its start); one whose files were given up closes
         /// nothing, so a later round of this start does not take its end for the files' end. `freshLeft`: a server of
         /// this run waits still.
         public mutating func ended(_ name: String, done all: Bool, files: FileRead, freshLeft: Bool, at now: Date) {
-            if files != .givenUp {
-                if all { done.insert(name) }
-                failed[name] = all ? nil : failed[name, default: 0] + 1
+            if files != .givenUp, names[name] != .closed {
+                if all {
+                    names[name] = .closed
+                } else if case .waited(let rounds) = names[name] ?? .waited(0) {
+                    names[name] = .waited(rounds + 1)
+                }
             }
-            waits = all ? nil : now
-            freshWaits = !all && freshLeft
+            wait = all ? .none : freshLeft ? .filesAndFresh(since: now) : .files(since: now)
         }
     }
 
@@ -408,9 +508,10 @@ extension ServerMade {
         }
 
         guard !Task.isCancelled else { return waiting("the app left the fleet") }
-        let fresh = Fresh.take(hub: sweep.hub)
-        do { try sign(fresh) } catch {
-            if !Task.isCancelled { Fresh.putBack(fresh, hub: sweep.hub) }
+        let fresh = Fresh.taken(hub: sweep.hub)
+        do { try sign(fresh.servers) } catch {
+            // Nothing of them was kept: they wait for the next round, also after a cancel, but not after a forget.
+            Fresh.putBack(fresh)
             return waiting(error.localizedDescription)
         }
         let listing: Listing

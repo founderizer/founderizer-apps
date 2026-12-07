@@ -407,6 +407,13 @@ public sealed record StoreState
     /// <summary>**The talk of each card as the hub's receipt of his last message under it gave it**, by item, until a
     /// reading has as many lines (the iPhone's talkTaken): his message stands in the card from the receipt.</summary>
     public ImmutableDictionary<long, ValueList<NeedMessage>> TalkTaken { get; init; } = ImmutableDictionary<long, ValueList<NeedMessage>>.Empty;
+    /// <summary>**The time of each card that the hub's receipt of a Later set aside** (owner feature `need_later`), by
+    /// card, until a reading has the card's `later_until`, the card is no longer open, or the time passed: the card stays
+    /// in "N later" from the receipt (<see cref="LaterOnTheirWay"/>), also when the write's wait ended at the receipt
+    /// and its hold went before the reading after it (a write that could not take its card's line itself). A reading that
+    /// still has no `later_until` keeps it aside until its time, also when another device brought the card back between
+    /// the receipt and that reading: the next reading with the card's own `later_until`, or the time, ends it.</summary>
+    public ImmutableDictionary<long, double> LaterTaken { get; init; } = ImmutableDictionary<long, double>.Empty;
     /// <summary>The files picked for a composer ("agent:&lt;name&gt;", "need:&lt;id&gt;"), in the order he picked them,
     /// kept between starts.</summary>
     public ImmutableDictionary<string, ValueList<StagedFile>> Staged { get; init; } = ImmutableDictionary<string, ValueList<StagedFile>>.Empty;
@@ -545,7 +552,7 @@ public sealed record StoreState
     {
         var scope = OutboxScope.Need(need);
         return PendingIn(scope) is { } p && !IsSendingIn(scope) &&
-               (p.NeedId == need || p.TalkNeed == need) && p.Hub == Hub && p.Database == Fleet?.Db;
+               (p.NeedId == need || p.TalkNeed == need || p.LaterNeed == need) && p.Hub == Hub && p.Database == Fleet?.Db;
     }
 
     /// <summary>His answer that waits on <paramref name="need"/> (<see cref="HeldAnswers"/>), on the hub and generation
@@ -554,6 +561,39 @@ public sealed record StoreState
     public HeldAnswer? HeldOn(long need) =>
         HeldAnswers.TryGetValue(need, out var held) && held.Hub == Hub && Fleet is { } fleet && held.Database == fleet.Db &&
         fleet.Needs.Any(n => n.Id == need && n.IsOpen) ? held : null;
+
+    /// <summary>His answer that waits on <paramref name="need"/> (<see cref="HeldOn"/>), but not a card that he set aside
+    /// (<see cref="CardAnswerKind.Later"/>), which is no answer: its card stays open, at hand from the row "N later".</summary>
+    public HeldAnswer? AnswerHeldOn(long need) => HeldOn(need) is { Answer.Kind: not CardAnswerKind.Later } held ? held : null;
+
+    /// <summary>**The cards that he set aside a moment ago** (owner feature `need_later`; the Mac's AnswerHolds.laterPending):
+    /// each with Undo for 5 seconds, on its way to the hub, or taken by the hub before a reading has it
+    /// (<see cref="LaterTaken"/>), by its card, with the time that he chose. They are in the row "N later" with that time
+    /// from his press, and in no count of what waits for him. On its way is in the outbox with no refusal, of this hub and
+    /// generation, while the card is open here (<see cref="OwnerCommand.Later"/>): one that the hub refused brings its
+    /// card back to the lane, and the request line shows the refusal. Each one only while its time is after the reading's
+    /// (the verdict's should 1): after it the Mac and the iPhone show the card again, and so does the PC, also for one
+    /// that did not go (OwnerStore.DropPastLaters takes it out of the outbox). His newest time wins.</summary>
+    public IReadOnlyDictionary<long, double> LaterOnTheirWay()
+    {
+        var later = new Dictionary<long, double>();
+        if (Fleet is not { } fleet) return later;
+        foreach (var (card, until) in LaterTaken)
+            if (until > fleet.Time && fleet.Needs.Any(n => n.Id == card && n.IsOpen)) later[card] = until;
+        foreach (var request in OutboxRequests)
+            if (request is { Refusal: null, Command: { Kind: OwnerCommand.LaterKind } command } && request.Hub == Hub &&
+                request.Database == fleet.Db && command.Until > fleet.Time && fleet.Needs.Any(n => n.Id == command.Target && n.IsOpen))
+                later[command.Target] = command.Until;
+        foreach (var id in HeldAnswers.Keys)
+            if (HeldOn(id) is { Answer.Kind: CardAnswerKind.Later } held && held.Answer.Until > fleet.Time) later[id] = held.Answer.Until;
+        return later;
+    }
+
+    /// <summary>A card's title in the request line, from a reading of the hub and generation of <paramref name="p"/>
+    /// only: open or answered (<see cref="PendingSummary"/>, Screens.RequestName).</summary>
+    internal string? CardTitle(PendingRequest p, long card) =>
+        p.Hub == Hub && Fleet is { } fleet && fleet.Db == p.Database
+            ? fleet.Needs.Concat(fleet.AnsweredNeeds ?? []).FirstOrDefault(n => n.Id == card)?.Title : null;
 
     /// <summary>**The one answer that waits with Undo on a page of the window** (the Mac's AnswerHolds.onAnyPage; one held
     /// answer for the whole app, F12): its wait has not ended, it has a page, and <see cref="HeldOn"/> shows it; null where
@@ -576,7 +616,7 @@ public sealed record StoreState
                 if (item is { NeedId: { } n, Refusal: null }) sent.Add(n);
         if (OutboxLanes.IsEmpty && Pending is { NeedId: { } pending, Refusal: null }) sent.Add(pending);
         foreach (var id in AnswersTaken.Keys) sent.Add(id);
-        foreach (var id in HeldAnswers.Keys) if (HeldOn(id) is not null) sent.Add(id);
+        foreach (var id in HeldAnswers.Keys) if (AnswerHeldOn(id) is not null) sent.Add(id);
         return sent;
     }
 
@@ -757,6 +797,8 @@ public sealed record StoreState
         // names: another one's item of that number is another card
         { TalkNeed: { } talk } p => "Message to " + Names.Label(
             (p.Hub == Hub && p.Database == Fleet?.Db ? Fleet?.Needs.FirstOrDefault(n => n.Id == talk)?.By : null) ?? "manager"),
+        // a card set aside: the request line's name of it (NeedLater.RequestName)
+        { LaterNeed: { } card } p => NeedLater.RequestName(CardTitle(p, card), p.Text),
         { Command: { } command } => command.Kind switch
         {
             "steer" => "Guidance to a task",
@@ -950,6 +992,7 @@ public sealed record StoreChange
                      .Concat(after.WaitingPresses.Keys).Concat(before.WaitingPresses.Keys)
                      .Concat(after.ClarifyDrafts.Keys).Concat(before.ClarifyDrafts.Keys)
                      .Concat(after.TalkTaken.Keys).Concat(before.TalkTaken.Keys)
+                     .Concat(after.LaterTaken.Keys).Concat(before.LaterTaken.Keys)
                      .Concat(after.HeldAnswers.Keys).Concat(before.HeldAnswers.Keys)
                      .Concat(after.Undone.Keys).Concat(before.Undone.Keys)
                      .Concat(after.Presses.Keys).Concat(before.Presses.Keys))
@@ -961,7 +1004,9 @@ public sealed record StoreChange
                 after.WaitingPresses.GetValueOrDefault(id, -1) != before.WaitingPresses.GetValueOrDefault(id, -1) ||
                 after.ClarifyDrafts.GetValueOrDefault(id) != before.ClarifyDrafts.GetValueOrDefault(id) ||
                 after.ClarifyDrafts.ContainsKey(id) != before.ClarifyDrafts.ContainsKey(id) ||
-                !Equals(after.TalkTaken.GetValueOrDefault(id), before.TalkTaken.GetValueOrDefault(id)))
+                !Equals(after.TalkTaken.GetValueOrDefault(id), before.TalkTaken.GetValueOrDefault(id)) ||
+                after.LaterTaken.GetValueOrDefault(id) != before.LaterTaken.GetValueOrDefault(id) ||
+                after.LaterTaken.ContainsKey(id) != before.LaterTaken.ContainsKey(id))
                 needs.Add(id);
         var pages = new HashSet<long>();
         foreach (var (id, page) in after.TaskPages)
@@ -975,7 +1020,7 @@ public sealed record StoreChange
             {
                 if (request is null) continue;
                 if (request.NeedId is { } need) needs.Add(need);
-                else if (request.TalkNeed is { } card) needs.Add(card);
+                else if ((request.TalkNeed ?? request.LaterNeed) is { } card) needs.Add(card);
                 else if (request.Command is { } command) pages.Add(command.Target);
                 else chats.Add(request.Recipient ?? "manager");
             }

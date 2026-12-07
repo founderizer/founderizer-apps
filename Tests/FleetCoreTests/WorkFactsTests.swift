@@ -112,6 +112,13 @@ struct WorkFactsTests {
         // A stored value that does not run and holds no stop is replaced by an idle model.
         #expect(ReachFacts.kept(idle, over: listing, mine: nil) == idle)
         #expect(ReachFacts.kept(idle, over: nil, mine: nil) == idle)
+        // Whose value it is goes by who wrote it, not by equal values: another model's build that began at the same
+        // second as this model's is still another's, and this model at rest leaves it.
+        let mine = Self.told([(.making, nil)]).last!
+        let twin = Self.told([(.making, nil)]).last!
+        let resting = Self.told([(.token, nil)], from: mine).last!
+        #expect(ReachFacts.kept(resting, over: twin, mine: mine) == twin)
+        #expect(ReachFacts.kept(resting, over: mine, mine: mine) == resting)
     }
 
     #if os(macOS)
@@ -159,13 +166,13 @@ struct WorkFactsTests {
         let facts = try String(contentsOf: file.appendingPathComponent("Sources/FleetCore/WorkFacts.swift"), encoding: .utf8)
         let start = try #require(facts.range(of: "public struct InstallLink: Equatable, Sendable {"))
         let end = try #require(facts.range(of: "public init(way:", range: start.upperBound..<facts.endIndex))
-        let field = try NSRegularExpression(pattern: #"^        public var ([A-Za-z]+): ([^\n]+)$"#,
+        let field = try NSRegularExpression(pattern: #"^        public (?:private\(set\) )?var ([A-Za-z]+): ([^\n{]+?)(?: \{[^\n]*)?$"#,
                                             options: .anchorsMatchLines)
         let body = String(facts[start.upperBound..<end.lowerBound])
         let fields = field.matches(in: body, range: NSRange(body.startIndex..., in: body)).map {
             (body as NSString).substring(with: $0.range(at: 1)) + ": " + (body as NSString).substring(with: $0.range(at: 2))
         }
-        #expect(fields == ["way: String", "running: Bool", "failed: Bool", "ended: Bool", "job: String?",
+        #expect(fields == ["way: String", "state: InstallState", "running: Bool", "failed: Bool", "ended: Bool", "job: String?",
                            "steps: [Step]", "planned: [String]", "runningStep: String?", "since: Date",
                            "stop: InstallRecord.Stop?", "waitsForNetwork: Bool", "cause: InstallCause?",
                            "tries: Int"])

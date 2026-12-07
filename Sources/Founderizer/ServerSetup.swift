@@ -6,26 +6,65 @@ import SwiftUI
 
 @MainActor @Observable
 final class ServerSetupSession {
+    /// **What the local setup helper said of itself**, at its last answer (`check`).
+    enum Availability: Equatable {
+        case unchecked, unavailable, available
+    }
+
+    /// **Where one run of the helper stands, as one value**: no run, a start that waits for the helper's answer, a run
+    /// that this session reads, and an answer to the run's prompt that waits for the helper. A start and an answer are
+    /// the two waits (`busy`), and a run with an answer that waits still runs (`running`): no other mix of the two
+    /// exists.
+    enum Phase: Equatable {
+        case idle, starting, running, answering
+
+        var runs: Bool { self == .running || self == .answering }
+        var waits: Bool { self == .starting || self == .answering }
+
+        /// The helper's own word in a read of its events: a run that it says has ended ends here too, also while an
+        /// answer waits. A session with no run never takes one up again by itself.
+        mutating func helper(running: Bool) {
+            if !running, runs { self = .idle }
+        }
+
+        /// The helper took or refused an answer: the run goes on, unless it ended meanwhile.
+        mutating func answerEnded() {
+            if self == .answering { self = .running }
+        }
+    }
+
     var configuration = ServerConfiguration()
     private(set) var timeline = SetupTimeline()
-    private(set) var running = false
-    private(set) var busy = false
-    private(set) var available = false
+    private(set) var phase = Phase.idle
+    private(set) var availability = Availability.unchecked
+    var running: Bool { phase.runs }
+    var busy: Bool { phase.waits }
+    var available: Bool { availability == .available }
     private(set) var error: String?
     /// The bundled executor, from `onboard.py version`: whether it prepares a runtime (`ProviderView`).
     private(set) var executor: SetupExecutor?
     var hubReady = false
     private var connection: NSXPCConnection?
+    /// The read of the run's events (`follow`), and its number: a read that a newer one replaced, or that `cancel`
+    /// ended, changes nothing when it ends.
     private var poll: Task<Void, Never>?
+    private var polls = 0
 
     private func service(onError: @escaping @Sendable (Error) -> Void) -> FleetSetupServiceProtocol? {
         if connection == nil {
             let connection = NSXPCConnection(serviceName: SetupServiceID.name)
             connection.remoteObjectInterface = NSXPCInterface(with: FleetSetupServiceProtocol.self)
+            // A connection that ended takes no message again: the next call makes a new one.
+            let ended = ObjectIdentifier(connection)
+            connection.invalidationHandler = { @Sendable [weak self] in Task { @MainActor in self?.dropConnection(ended) } }
             connection.resume()
             self.connection = connection
         }
         return connection?.remoteObjectProxyWithErrorHandler(onError) as? FleetSetupServiceProtocol
+    }
+
+    private func dropConnection(_ ended: ObjectIdentifier) {
+        if let connection, ObjectIdentifier(connection) == ended { self.connection = nil }
     }
 
     func check() async {
@@ -35,7 +74,9 @@ final class ServerSetupSession {
             }
             service.availability { available, detail in continuation.resume(returning: (available, detail)) }
         }
-        available = status.0
+        availability = status.0 ? .available : .unavailable
+        // The words of a run that starts or goes on stand: the helper's word about itself is not the run's.
+        guard phase == .idle else { return }
         error = status.1.isEmpty ? nil : status.1
     }
 
@@ -56,17 +97,18 @@ final class ServerSetupSession {
     }
 
     func reset() {
-        guard !running, !busy else { return }
-        poll?.cancel(); poll = nil
+        guard phase == .idle else { return }
+        stopFollowing()
         let hub = configuration.hub
         configuration = ServerConfiguration(); configuration.hub = hub
         timeline = SetupTimeline(); error = nil
     }
 
     func start() async {
-        guard !busy, !running, available, hubReady else { return }
+        guard phase == .idle, available, hubReady else { return }
         do { try configuration.validate() } catch { self.error = error.localizedDescription; return }
-        busy = true; error = nil; timeline = SetupTimeline()
+        poll?.cancel(); poll = nil; polls += 1
+        phase = .starting; error = nil; timeline = SetupTimeline()
         let data = try! JSONEncoder().encode(configuration)
         let result: (Bool, String) = await withCheckedContinuation { continuation in
             guard let service = service(onError: { _ in continuation.resume(returning: (false, String(l10n: "The local setup helper disconnected."))) }) else {
@@ -74,8 +116,31 @@ final class ServerSetupSession {
             }
             service.start(configuration: data) { ok, message in continuation.resume(returning: (ok, message)) }
         }
-        busy = false; running = result.0; error = result.1.isEmpty ? nil : result.1
-        if running { poll = Task { await read() } }
+        phase = result.0 ? .running : .idle
+        error = result.1.isEmpty ? nil : result.1
+        if result.0 { follow() }
+    }
+
+    /// **The one read of a run's events**: a read before it ends first, so two never write one timeline. When the read
+    /// ends by itself (the helper said that the run ended, or it could not be read), the session runs no more: a run
+    /// whose helper went away no longer stands as running for good.
+    private func follow() {
+        poll?.cancel()
+        polls += 1
+        let mine = polls
+        poll = Task { [weak self] in
+            await self?.read()
+            guard let self, polls == mine else { return }
+            poll = nil
+            phase = .idle
+        }
+    }
+
+    /// No read goes on, and no run stands: the end of a run that nothing can read any more.
+    private func stopFollowing() {
+        poll?.cancel(); poll = nil
+        polls += 1
+        phase = .idle
     }
 
     private func read() async {
@@ -90,9 +155,9 @@ final class ServerSetupSession {
             do {
                 let events = try JSONDecoder().decode([SetupEvent].self, from: reply.0)
                 for event in events { try timeline.append(event) }
-                running = reply.1
+                phase.helper(running: reply.1)
                 if !reply.2.isEmpty { error = reply.2 }
-                if !running {
+                if !reply.1 {
                     // The helper returns at most 100 events. Drain its final batch before stopping.
                     if events.count == 100 { continue }
                     return
@@ -106,23 +171,28 @@ final class ServerSetupSession {
     }
 
     func answer(_ value: Any) async {
-        guard !busy, running, let id = timeline.prompt?.id,
+        guard phase == .running, let id = timeline.prompt?.id,
               let data = try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed) else { return }
-        busy = true
+        phase = .answering
         let ok: Bool = await withCheckedContinuation { continuation in
             guard let service = service(onError: { _ in continuation.resume(returning: false) }) else { continuation.resume(returning: false); return }
             service.answer(prompt: id, value: data) { continuation.resume(returning: $0) }
         }
-        busy = false
+        phase.answerEnded()
         if ok { timeline.answered(id); error = nil }
         else { error = String(l10n: "The answer was not accepted. Check the setup connection.") }
     }
 
+    /// Asks the helper to stop the run. A helper that took it says the run's end in its next events, which the read
+    /// takes in; one that cannot be reached sends none, so nothing reads it any more and the session runs no more.
     func cancel() async {
-        await withCheckedContinuation { continuation in
-            guard let service = service(onError: { _ in continuation.resume() }) else { continuation.resume(); return }
-            service.cancel { continuation.resume() }
+        let reached: Bool = await withCheckedContinuation { continuation in
+            guard let service = service(onError: { _ in continuation.resume(returning: false) }) else {
+                continuation.resume(returning: false); return
+            }
+            service.cancel { continuation.resume(returning: true) }
         }
+        if !reached || poll == nil { stopFollowing() }
     }
 }
 

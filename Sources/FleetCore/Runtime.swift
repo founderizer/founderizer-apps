@@ -754,26 +754,66 @@ public struct ActivityRow: Identifiable, Sendable {
         event.type == "tool_call" && !["completed", "failed"].contains(status ?? "") && (event.attempt < current || event.attempt == stopped)
     }
 }
+/// **A task's thread, built from its events in their order.** Each event is applied once, by its id: a page that comes
+/// again (a read that overlapped the one before it) adds no second row and no second update. What one event does is one
+/// closed value (`Step`), decided in one place.
 public struct ActivityTimeline: Sendable {
     public private(set) var rows: [ActivityRow] = []
     public private(set) var runtimes: [Int: Set<String>] = [:]
     public private(set) var models: [RuntimeModelUse] = []
     private var tools: [RuntimeToolKey: Int] = [:]
     public private(set) var plan: [RuntimeEvent.PlanEntry] = []
+    /// The ids of the events applied so far.
+    private var applied: Set<Int> = []
     public init() {}
+
+    /// What one event does to the timeline.
+    private enum Step {
+        /// A session of the thread's own level started with this runtime.
+        case session(String)
+        /// A model of the thread's own level answered.
+        case model
+        /// The thread's own plan, whole.
+        case plan
+        /// An update of the tool call of this row.
+        case update(Int)
+        /// A row of its own.
+        case row
+        /// Nothing that the thread shows.
+        case none
+    }
+
+    private static let rowTypes: Set<String> = ["agent_message", "agent_thought", "tool_call", "error", "truncated", "plan"]
+
+    private func step(_ event: RuntimeEvent) -> Step {
+        switch event.type {
+        case "session":
+            guard event.parent == nil, let runtime = event.runtime, !runtime.isEmpty else { return .none }
+            return .session(runtime)
+        case "model":
+            return event.parent == nil ? .model : .none
+        case "plan" where event.parent == nil:
+            return .plan
+        case "tool_call_update":
+            return event.toolKey.flatMap { tools[$0] }.map(Step.update) ?? .none
+        case let type where Self.rowTypes.contains(type):
+            return .row
+        default:
+            return .none
+        }
+    }
+
     public mutating func append(_ events: [RuntimeEvent]) {
-        for event in events {
-            if event.type == "session", event.parent == nil, let runtime = event.runtime, !runtime.isEmpty {
+        for event in events where applied.insert(event.id).inserted {
+            switch step(event) {
+            case .session(let runtime):
                 runtimes[event.attempt, default: []].insert(runtime)
-            }
-            if event.type == "model", event.parent == nil {
+            case .model:
                 let use = RuntimeModelUse(event: event)
                 if !models.contains(where: { $0.id == use.id }) { models.append(use) }
-            }
-            if event.type == "plan" {
-                if event.parent == nil { plan = event.entries ?? []; continue }
-            }
-            if event.type == "tool_call_update", let key = event.toolKey, let index = tools[key] {
+            case .plan:
+                plan = event.entries ?? []
+            case .update(let index):
                 rows[index].status = event.status ?? rows[index].status
                 rows[index].output = event.output ?? rows[index].output
                 rows[index].locations = event.locations ?? rows[index].locations
@@ -781,11 +821,13 @@ public struct ActivityTimeline: Sendable {
                 rows[index].subagent = event.subagent ?? rows[index].subagent
                 rows[index].updatedAt = event.ts ?? rows[index].updatedAt
                 rows[index].lastEventID = event.id
-            } else if ["agent_message", "agent_thought", "tool_call", "error", "truncated", "plan"].contains(event.type) {
+            case .row:
                 if let key = event.toolKey { tools[key] = rows.count }
                 rows.append(ActivityRow(event: event, status: event.status, output: event.output,
                                         locations: event.locations ?? [], changes: event.changes ?? [], subagent: event.subagent,
                                         updatedAt: event.ts, lastEventID: event.id))
+            case .none:
+                break
             }
         }
     }

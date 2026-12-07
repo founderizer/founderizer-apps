@@ -113,11 +113,14 @@ struct ShimmeringWords: NSViewRepresentable {
     /// (`SendingWords`). Nil: muted words and the text's light, as everywhere else.
     var base: NSColor? = nil
     var light: NSColor? = nil
+    /// The room between the letters, as a `Text`'s `tracking`: a Signal page's title at -1.6 (the preview's
+    /// `letter-spacing`), so the moving words are as wide as the still ones. 0 everywhere else.
+    var kern: CGFloat = 0
 
     func makeNSView(context: Context) -> ShimmerView { ShimmerView() }
     func updateNSView(_ view: ShimmerView, context: Context) {
         view.show(text, tail: tail, fits: fits, font: font, base: base ?? NSColor(FleetStyle.muted),
-                  light: light ?? NSColor(FleetStyle.text))
+                  light: light ?? NSColor(FleetStyle.text), kern: kern)
     }
     /// **SwiftUI has to be told, or it hands a representable the whole width it is offered.** The first build of
     /// this built the sweep out of `bounds.width`, got a view far wider than the word, and swept most of each
@@ -152,7 +155,8 @@ final class ShimmerView: NSView {
     private let lit = CALayer()             // holds the band and carries the fixed mask
     private let band = CAGradientLayer()
     private let glyphs = CALayer()          // the mask: the same word, not moving
-    private var look: (text: String, tail: String?, fits: Bool, font: NSFont, base: NSColor, light: NSColor)?
+    private var look: (text: String, tail: String?, fits: Bool, font: NSFont, base: NSColor, light: NSColor,
+                       kern: CGFloat)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -179,11 +183,23 @@ final class ShimmerView: NSView {
     override var intrinsicContentSize: NSSize { wordSize }
 
     /// The word's own size. Every layer and the sweep are built from this and never from `bounds`, so a view
-    /// that is handed more room than it asked for still shimmers across the word and not across the room.
+    /// that is handed more room than it asked for still shimmers across the word and not across the room. **A
+    /// negative kern also takes room after the last letter**, which the last letter's own shape still fills: the
+    /// size gives that room back, so the last letter is never cut.
     private var wordSize: NSSize {
         guard let look else { return NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric) }
-        let size = ((look.text + (look.tail ?? "")) as NSString).size(withAttributes: [.font: look.font])
-        return NSSize(width: ceil(size.width), height: ceil(size.height))
+        let size = ((look.text + (look.tail ?? "")) as NSString)
+            .size(withAttributes: Self.attributes(look.font, kern: look.kern))
+        return NSSize(width: ceil(size.width + max(0, -look.kern)), height: ceil(size.height))
+    }
+
+    /// The words' font and their kern, and their colour where they are drawn.
+    private static func attributes(_ font: NSFont, kern: CGFloat, color: NSColor? = nil)
+        -> [NSAttributedString.Key: Any] {
+        var attributes: [NSAttributedString.Key: Any] = [.font: font]
+        if kern != 0 { attributes[.kern] = kern }
+        if let color { attributes[.foregroundColor] = color }
+        return attributes
     }
 
     /// **What the view draws: its words whole, or cut to the room of a line that fits its room** (`fits`). A line is
@@ -195,10 +211,11 @@ final class ShimmerView: NSView {
         return NSSize(width: bounds.width, height: words.height)
     }
 
-    func show(_ text: String, tail: String? = nil, fits: Bool = false, font: NSFont, base: NSColor, light: NSColor) {
+    func show(_ text: String, tail: String? = nil, fits: Bool = false, font: NSFont, base: NSColor, light: NSColor,
+              kern: CGFloat = 0) {
         if let look, look.text == text, look.tail == tail, look.fits == fits, look.font == font, look.base == base,
-           look.light == light { return }
-        look = (text, tail, fits, font, base, light)
+           look.light == light, look.kern == kern { return }
+        look = (text, tail, fits, font, base, light, kern)
         invalidateIntrinsicContentSize()
         needsLayout = true
     }
@@ -219,14 +236,14 @@ final class ShimmerView: NSView {
         let cut = word_.width < wordSize.width
         word.frame = word_
         word.contentsScale = scale
-        word.contents = Self.drawn(look.text, tail: look.tail, cut: cut, font: look.font, color: look.base,
-                                   size: word_.size, scale: scale)
+        word.contents = Self.drawn(look.text, tail: look.tail, cut: cut, font: look.font, kern: look.kern,
+                                   color: look.base, size: word_.size, scale: scale)
         lit.frame = word_
         glyphs.frame = NSRect(origin: .zero, size: word_.size)
         glyphs.contentsScale = scale
         // The mask reads alpha, so the colour only has to be opaque where the glyphs are.
-        glyphs.contents = Self.drawn(look.text, tail: look.tail, cut: cut, font: look.font, color: .white,
-                                     size: word_.size, scale: scale)
+        glyphs.contents = Self.drawn(look.text, tail: look.tail, cut: cut, font: look.font, kern: look.kern,
+                                     color: .white, size: word_.size, scale: scale)
         band.frame = CGRect(x: 0, y: 0, width: word_.width * Self.box, height: word_.height)
         let clear = look.light.withAlphaComponent(0).cgColor     // the same colour, so the fade has no grey in it
         band.colors = [clear, clear, look.light.cgColor, clear, clear]
@@ -237,9 +254,9 @@ final class ShimmerView: NSView {
     /// One copy of the words, as layer contents. `flipped: true` so the text sits where AppKit would draw it. **A
     /// line that is cut ends in "…" in the room that its tail leaves, and its tail stands whole at its end**, as the
     /// sidebar's still line draws them: a row with two tasks never reads as one (`ChatRow.previewLine`).
-    private static func drawn(_ text: String, tail: String?, cut: Bool, font: NSFont, color: NSColor,
+    private static func drawn(_ text: String, tail: String?, cut: Bool, font: NSFont, kern: CGFloat, color: NSColor,
                               size: NSSize, scale: CGFloat) -> Any? {
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let attributes = Self.attributes(font, kern: kern, color: color)
         let image = NSImage(size: size, flipped: true) { _ in
             guard cut else {
                 ((text + (tail ?? "")) as NSString).draw(at: .zero, withAttributes: attributes)

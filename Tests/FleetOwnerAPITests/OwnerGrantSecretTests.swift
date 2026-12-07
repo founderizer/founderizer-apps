@@ -248,7 +248,17 @@ final class StandInGrantDesk {
 struct OwnerGrantSecretFieldTests {
     static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
-    static let hub = root.appendingPathComponent("hub.py")
+    /// The hub's code: its package folder `hub/` (R16, in place of the one `hub.py`), or the `hub.py` of a checkout
+    /// from before the package.
+    static let hub = FileManager.default.fileExists(atPath: root.appendingPathComponent("hub/__init__.py").path)
+        ? root.appendingPathComponent("hub") : root.appendingPathComponent("hub.py")
+    /// The hub's code as one text: each Python file of the folder `hub/`, joined, or the one `hub.py`.
+    static func hubSource() throws -> String {
+        guard hub.lastPathComponent == "hub" else { return try String(contentsOf: hub, encoding: .utf8) }
+        let names = try FileManager.default.contentsOfDirectory(atPath: hub.path).filter { $0.hasSuffix(".py") }.sorted()
+        return try names.map { try String(contentsOf: hub.appendingPathComponent($0), encoding: .utf8) }
+            .joined(separator: "\n")
+    }
 
     let key = GrantSecretSample.key
 
@@ -400,13 +410,13 @@ struct OwnerGrantSecretFieldTests {
         #expect(said(with(["agent": .string(marker)])) == nil && refusals > 40)
     }
 
-    /// **The forms and the door's name are the hub's own**, where this repository has the hub's file (the public
+    /// **The forms and the door's name are the hub's own**, where this repository has the hub's files (the public
     /// copy of the apps has no root Python file): the pattern of an agent's name, the name that the hub reads as
     /// the door's own grant, the levels, the roles that hold a secret of the central vault, and the rule of two
     /// keys of one name.
     @Test(.enabled(if: FileManager.default.fileExists(atPath: OwnerGrantSecretFieldTests.hub.path)))
     func theFormsAndTheDoorsNameAreTheHubsOwn() throws {
-        let source = try String(contentsOf: Self.hub, encoding: .utf8)
+        let source = try Self.hubSource()
         #expect(source.contains(#"AGENT_NAME = re.compile(r"^[a-z][a-z0-9-]{1,30}\Z")"#))
         #expect(source.contains("    if agent == \"\(GrantSecret.door)\":"))
         #expect(source.contains(#"if "grant" not in data or data["grant"] not in ("use", "read", None):"#))
@@ -797,11 +807,11 @@ struct OwnerGrantSecretVaultStateTests {
         #expect(read == .answers)
     }
 
-    /// The hub's own code for the three shapes, where this repository has the hub's file: a status is kept only
+    /// The hub's own code for the three shapes, where this repository has the hub's files: a status is kept only
     /// after an ok answer, a failed read keeps it and sets the error, and the page gives both as they are.
     @Test(.enabled(if: FileManager.default.fileExists(atPath: OwnerGrantSecretFieldTests.hub.path)))
     func theThreeShapesAreTheHubsOwn() throws {
-        let source = try String(contentsOf: OwnerGrantSecretFieldTests.hub, encoding: .utf8)
+        let source = try OwnerGrantSecretFieldTests.hubSource()
         #expect(source.contains("CENTRAL.update(tried_at=t0, error=str(e))"))
         #expect(source.contains("CENTRAL.update(status=answer, read_at=t0, tried_at=t0, error=None)"))
         #expect(source.contains(#"return {"fleet": fleet_id(), "central": status, "read_at": read_at, "error": error,"#))

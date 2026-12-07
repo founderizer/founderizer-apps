@@ -83,22 +83,18 @@ struct SavedTextRow: View {
     let save: @MainActor (_ value: String, _ hub: URL, _ db: String, _ client: String) async throws -> Void
 
     @State private var typed = ""
-    /// The value that the field showed when he began to type, until that edit ends.
-    @State private var base: String?
-    @State private var saving: SaveState?
+    /// His edit and his saves (`SavedTextEdit`): the value the field showed when he began, and the newest save's mark.
+    @State private var edit = SavedTextEdit()
     /// The save on its way: the next one waits for it, so two values reach the hub in the order he typed them.
     @State private var sending: Task<Void, Never>?
-    /// The number of his newest save, until it ends: only that save changes the row.
-    @State private var pending: Int?
-    @State private var saves = 0
     @FocusState private var focused: Bool
 
     private var canWrite: Bool { store.writesNow && store.state?.db != nil }
 
     var body: some View {
-        FormRow(title, symbol: symbol, warning: saving?.failure) {
+        FormRow(title, symbol: symbol, warning: edit.mark?.failure) {
             HStack(spacing: 8) {
-                SaveMark(state: saving, retry: keep)
+                SaveMark(state: edit.mark, retry: keep)
                 TextField(text: $typed, prompt: Text(verbatim: "")) { Text(title) }
                     .fieldPlaceholder(title, shows: typed.isEmpty).fleetField(focus: $focused)
                     .frame(width: 190)
@@ -108,7 +104,7 @@ struct SavedTextRow: View {
             }
         }
         // The hub's value, while he does not type: a value that the fleet got meanwhile shows at once.
-        .task(id: kept) { if base == nil { typed = kept } }
+        .task(id: kept) { if edit.base == nil { typed = kept } }
         // what he types or pastes takes the field's shape; the hub's own value shows as it is
         .onChange(of: typed) { was, now in
             guard now != kept else { return }
@@ -116,8 +112,14 @@ struct SavedTextRow: View {
             if shaped != now { typed = shaped }
         }
         .onChange(of: focused) { was, now in
-            if now, base == nil { base = typed }
+            if now { edit.begin(typed) }
             if was { keep() }
+        }
+        // Saved for 3 seconds, of that save alone: a later save's mark is its own, and the wait ends with the row.
+        .task(id: edit.save) {
+            guard case .saved(let number) = edit.save else { return }
+            try? await Task.sleep(for: .seconds(SavedTextEdit.markSeconds))
+            if !Task.isCancelled { edit.fade(number) }
         }
         .onDisappear(perform: keep)
     }
@@ -126,27 +128,22 @@ struct SavedTextRow: View {
     /// It is read here, with the hub and its generation, before anything waits: the page going away loses none of it,
     /// and a save that waits behind another goes to the hub where he typed it.
     private func keep() {
-        guard let began = base else { return }
+        guard let began = edit.base else { return }
         guard let value = check(typed) else {
-            saving = .failed(refused)
+            edit.refuse(refused)
             return
         }
         guard value != check(began) else {
             // nothing new of his: once no save of his is on its way, the hub's value shows again
-            if !focused, pending == nil { base = nil; typed = kept }
-            if saving?.failure != nil { saving = nil }
+            if edit.unchanged(focused: focused) { typed = kept }
             return
         }
         // the generation of this page's own reading too: a section that goes after a switch of hub saves nothing there
         guard canWrite, let db = store.state?.db, reading == db else {
-            saving = .failed(String(l10n: "This reading of your fleet is old. Refresh it before you send."))
+            edit.refuse(String(l10n: "This reading of your fleet is old. Refresh it before you send."))
             return
         }
-        base = value
-        saves += 1
-        let number = saves, hub = store.hub, client = store.installation, before = sending
-        pending = number
-        saving = .saving
+        let number = edit.send(value), hub = store.hub, client = store.installation, before = sending
         sending = Task {
             await before?.value
             await send(value, number: number, hub: hub, database: db, client: client)
@@ -157,21 +154,117 @@ struct SavedTextRow: View {
     private func send(_ value: String, number: Int, hub: URL, database: String, client: String) async {
         do {
             try await save(value, hub, database, client)
-            guard pending == number else { return }
-            pending = nil
-            if !focused { base = nil; typed = value }
-            saving = .saved
-            Task { try? await Task.sleep(for: .seconds(3)); if saving == .saved { saving = nil } }
+            if edit.succeeded(number, focused: focused) { typed = value }
         } catch {
-            guard pending == number else { return }
             // the hub keeps the value that it had: his stays in the field (what he types meanwhile stays as it is), and
             // Try again, or the field's next focus loss, sends it once more
-            pending = nil
-            if !focused { typed = value }
-            base = kept
-            saving = .failed(People.reason(error))
+            if edit.failed(number, People.reason(error), kept: kept, focused: focused) { typed = value }
         }
     }
+}
+
+/// **His edit of a `SavedTextRow` and its saves**: the value that the field showed when he began (`base`, until that
+/// edit ends), and one mark for the newest save: on its way, saved for a moment, or failed. Each save has a number, and
+/// only the newest one's end changes the row; a Saved mark goes after its 3 seconds only while it is still that save's.
+/// A check that refuses a newer value while a save is on its way keeps that save's number (`refusedWhileSending`): its
+/// failure still shows, and its success leaves his refused value and the check's words, with no Saved.
+struct SavedTextEdit: Equatable {
+    enum Save: Equatable {
+        case none
+        /// Save `number` is the newest, and on its way.
+        case sending(Int)
+        /// Save `number` was taken: Saved shows for `markSeconds`.
+        case saved(Int)
+        /// A save or a check failed, in these words: Try again sends his value once more.
+        case failed(String)
+        /// Save `number` is the newest, and on its way, and the check refused a newer value of his: the check's words
+        /// show (no mark once he typed back a value with nothing new). The failure of that save still shows; its
+        /// success leaves the check's words, and Saved shows only after he typed back a value with nothing new.
+        case refusedWhileSending(Int, words: String?)
+    }
+
+    static let markSeconds: Double = 3
+
+    /// The value that the field showed when he began to type, until that edit ends.
+    private(set) var base: String?
+    private(set) var save = Save.none
+    /// The number of the last save.
+    private(set) var count = 0
+
+    var mark: SaveState? {
+        switch save {
+        case .none: nil
+        case .sending: .saving
+        case .saved: .saved
+        case .failed(let words): .failed(words)
+        case .refusedWhileSending(_, let words): words.map { .failed($0) }
+        }
+    }
+
+    /// The newest save is on its way.
+    var pending: Bool { onItsWay != nil }
+    /// The number of the newest save while it is on its way.
+    private var onItsWay: Int? {
+        switch save {
+        case .sending(let number), .refusedWhileSending(let number, _): number
+        case .none, .saved, .failed: nil
+        }
+    }
+
+    /// The field took the cursor: his edit begins from what it shows, unless one is open.
+    mutating func begin(_ shown: String) { if base == nil { base = shown } }
+
+    /// The value cannot go (the check refused it, or the reading is old). A save on its way stays on its way.
+    mutating func refuse(_ words: String) {
+        if let number = onItsWay { save = .refusedWhileSending(number, words: words) } else { save = .failed(words) }
+    }
+
+    /// Nothing new of his. True when the field shows the hub's value again: no cursor, and no save of his on its way.
+    mutating func unchanged(focused: Bool) -> Bool {
+        switch save {
+        case .failed: save = .none
+        case .refusedWhileSending(let number, _?): save = .refusedWhileSending(number, words: nil)
+        case .none, .sending, .saved, .refusedWhileSending(_, nil): break
+        }
+        guard !focused, !pending else { return false }
+        base = nil
+        return true
+    }
+
+    /// A save of `value` goes: its number.
+    mutating func send(_ value: String) -> Int {
+        base = value
+        count += 1
+        save = .sending(count)
+        return count
+    }
+
+    /// Save `number` was taken. True when the row takes it (it is the newest) and the field, with no cursor, shows it.
+    /// A newer value of his that the check refused stays in the field, with the check's words and its edit: the saved
+    /// value does not write over it, and Saved does not show beside a value that cannot go.
+    mutating func succeeded(_ number: Int, focused: Bool) -> Bool {
+        guard onItsWay == number else { return false }
+        if case .refusedWhileSending(_, let words?) = save {
+            save = .failed(words)
+            return false
+        }
+        save = .saved(number)
+        guard !focused else { return false }
+        base = nil
+        return true
+    }
+
+    /// Save `number` failed: the newest one's words; the edit begins again from the hub's value, so the field's next
+    /// focus loss sends his once more. True when the field, with no cursor, shows his value.
+    mutating func failed(_ number: Int, _ words: String, kept: String, focused: Bool) -> Bool {
+        guard onItsWay == number else { return false }
+        save = .failed(words)
+        base = kept
+        return !focused
+    }
+
+    /// Save `number`'s Saved ends, while it is still that save's.
+    mutating func fade(_ number: Int) { if save == .saved(number) { save = .none } }
 }
 
 /// **The row Logo** (D88): the logo's tile while there is a logo (`LogoTile`), Choose…, which opens the Mac's file
@@ -254,6 +347,13 @@ struct CompanyLogoRow: View {
         }
         // a reading of the page after his write: the page keeps none that started before it (`CompanyWrites`)
         .onChange(of: page) { _, now in settle(now) }
+        // Saved for 3 seconds from its own moment: a later save that ends meanwhile starts its own 3 seconds, which the
+        // earlier one's end does not cut short.
+        .task(id: saving) {
+            guard saving == .saved else { return }
+            try? await Task.sleep(for: .seconds(SavedTextEdit.markSeconds))
+            if !Task.isCancelled, saving == .saved { saving = nil }
+        }
     }
 
     /// The file panel, then the logo that `make` makes of the file. A file that is no picture, or one that does not
@@ -326,7 +426,6 @@ struct CompanyLogoRow: View {
         awaited = nil
         choice = nil
         saving = saved ? .saved : nil
-        if saved { Task { try? await Task.sleep(for: .seconds(3)); if saving == .saved { saving = nil } } }
     }
 }
 

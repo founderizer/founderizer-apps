@@ -187,11 +187,24 @@ struct QRCodeView: View {
 struct DeliveryLine: View {
     @Bindable var store: FleetStore
     let delivery: ReportDelivery
-    @State private var sending = false
-    @State private var failure: String?
+    /// **Send again's one state**: nothing on its way, one send on its way (to the hub and generation that it went to),
+    /// or the hub's refusal of the last one. A second press while one is on its way sends nothing, and an answer that
+    /// comes after the app moved to another hub or generation changes nothing here.
+    enum Resend: Equatable {
+        case idle
+        case sending(PageHub)
+        case failed(String)
+
+        var isSending: Bool { if case .sending = self { true } else { false } }
+        var failure: String? { if case .failed(let why) = self { why } else { nil } }
+    }
+    @State private var resend = Resend.idle
     /// The outbound item that was sent again: its button stays away until the hub's next state.
     @State private var sentAgain: Int?
     private let client = ChatAppsClient()
+
+    private var sending: Bool { resend.isSending }
+    private var failure: String? { resend.failure }
 
     private var offered: Bool { store.state?.ui_features?.contains(ChatApps.feature) == true }
 
@@ -220,15 +233,39 @@ struct DeliveryLine: View {
     }
 
     private func sendAgain() async {
-        guard let outbound = delivery.outbound, let db = store.state?.db else { return }
-        sending = true; failure = nil
-        defer { sending = false }
+        guard !resend.isSending, let outbound = delivery.outbound, let here = PageHub(store) else { return }
+        resend = .sending(here)
         do {
-            _ = try await client.sendAgain(hub: store.hub, database: db, client: store.installation, outbound: outbound)
+            _ = try await client.sendAgain(hub: here.hub, database: here.db, client: store.installation, outbound: outbound)
+            guard resend == .sending(here) else { return }
+            resend = .idle
+            guard here.isCurrent(in: store) else { return }
             sentAgain = outbound
             await store.refresh()
-        } catch { failure = ChatAppWords.reason(error) }
+        } catch {
+            guard resend == .sending(here) else { return }
+            resend = here.isCurrent(in: store) ? .failed(ChatAppWords.reason(error)) : .idle
+        }
     }
+}
+
+/// **The hub and the generation of its database that a page's request went to.** An answer that comes back after the
+/// app moved to another hub or generation is not this page's any more: the pages compare with `isCurrent` after each
+/// wait, and change nothing of theirs when it is false.
+struct PageHub: Equatable, Sendable {
+    let hub: URL
+    let db: String
+
+    init(hub: URL, db: String) { self.hub = hub; self.db = db }
+
+    /// The hub and the generation that the app reads now, or nil before its first reading.
+    @MainActor init?(_ store: FleetStore) {
+        guard let db = store.state?.db else { return nil }
+        self.init(hub: store.hub, db: db)
+    }
+
+    /// The app still reads this hub and generation.
+    @MainActor func isCurrent(in store: FleetStore) -> Bool { store.hub == hub && store.state?.db == db }
 }
 
 /// A delivery state as an icon: a clock while it waits, one check when sent, two when delivered or read (its words on

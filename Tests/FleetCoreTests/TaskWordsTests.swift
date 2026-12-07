@@ -199,5 +199,10 @@ struct TaskWordsTests {
         #expect(try task("input-required", waitingOn: "Q-3").mark(holds: []) == ("questionmark.circle", "Waiting for Manager", true, false))
         #expect(try task("submitted", waitingOn: "juno").mark(holds: []) == ("hourglass", "Waiting on Juno", true, false))
         #expect(try task("submitted").mark(holds: []) == ("clock", "Queued", false, false))
+        // **A sign-in or a question comes before what the task waits on, in the word as in the mark**: the mark put them
+        // first and the word last, so a task that needed a sign-in and waited on Juno wore the key with "Waiting on Juno".
+        #expect(try task("auth-required", waitingOn: "juno").mark(holds: []) == ("key", "Sign-in needed", true, false))
+        #expect(TaskWords.state("auth-required", accepted: nil, requester: "manager", waitingOn: "juno") == "Sign-in needed")
+        #expect(try task("input-required", waitingOn: "juno").mark(holds: []) == ("questionmark.circle", "Waiting on Juno", true, false))
     }
 }

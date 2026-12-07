@@ -196,6 +196,22 @@ import Testing
         #expect(!first && !again)
     }
 
+    /// **Leaving the app after a dropped click's release ends its click series**: a release belonging to a dropped
+    /// mouse-down is still dropped across a leave (`leavingTheAppEndsTheHoldOfTheFirstClick`), but once that click's
+    /// button is up, leaving the app ends its click series so a fast double click after returning reaches the app.
+    @Test func leavingTheAppAfterReleaseEndsTheDroppedSeries() {
+        typealias Event = OutsideFront.Event
+        var front = OutsideFront()
+        front.came(appInFront: true, pageChanged: true)
+        let dropped = front.click(appInFront: true, event: Event(number: 1, time: 1))
+        #expect(!dropped)
+        let up = front.pointer(up: true)
+        #expect(!up)
+        front.leftFront()
+        let second = front.click(appInFront: true, event: Event(number: 2, time: 1.3, count: 2))
+        #expect(second)
+    }
+
     /// **A front that changed no page drops no click**, as before: the click that ends its hold reaches the app.
     @Test func aFrontWithNoPageChangeDropsNoClick() {
         var front = OutsideFront()

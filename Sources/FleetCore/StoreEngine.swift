@@ -64,6 +64,8 @@ public actor StoreEngine {
     private var lastOrder = 0
     /// The stream's frames that the next read applies, oldest first: every one, in its order.
     private var frames: [Data] = []
+    /// Sticky flag set once `frames` overflows `framesHeld` so subsequent deltas are dropped until `takeFrames`/`dropFrames`/`end` (CLI-06).
+    private var framesOverflowed = false
     private var cap = WakeCap()
     /// The wake that the cap holds for the end of its two seconds, while it waits.
     private var heldWake: Task<Void, Never>?
@@ -85,7 +87,10 @@ public actor StoreEngine {
     public func follow(hub: URL, database: String?, token: LiveToken?, stream: Bool, order: Int, links: Links) {
         guard order > lastOrder else { return }
         lastOrder = order
-        if let watch, watch.hub == hub, watch.database == database, watch.stream == stream, token != nil { return }
+        if let watch, watch.hub == hub, watch.database == database, watch.stream == stream, token != nil {
+            self.links = links
+            return
+        }
         guard watch != nil || token != nil else { return }
         end()
         guard let token, let database else { return }
@@ -111,15 +116,17 @@ public actor StoreEngine {
     public func takeFrames(hub: URL, database: String?) -> [Data] {
         let taken = frames
         frames = []
+        framesOverflowed = false
         guard let watch, watch.stream, watch.hub == hub, watch.database == database else { return [] }
         return taken
     }
 
     /// The frames that wait go: the cache that they would change went (`CursorCache.drop`).
-    public func dropFrames() { frames = [] }
+    public func dropFrames() { frames = []; framesOverflowed = false }
 
     private func end() {
         frames = []
+        framesOverflowed = false
         watcher?.cancel(); watcher = nil; watch = nil
         heldWake?.cancel(); heldWake = nil
         cap.reset(); wakeToken = nil
@@ -151,8 +158,14 @@ public actor StoreEngine {
         guard watch == watching, !Task.isCancelled, let links, await links.takesFrames(), watch == watching else {
             throw CancellationError()
         }
-        if frames.count >= Self.framesHeld { frames = [] }
-        frames.append(bytes)
+        if framesOverflowed || frames.count >= Self.framesHeld {
+            // Overflow: clear buffered frames and drop subsequent deltas until the next poll/takeFrames
+            // so the store never applies a gapped tail frame (CLI-06).
+            frames = []
+            framesOverflowed = true
+        } else {
+            frames.append(bytes)
+        }
         woke(nil)
     }
 

@@ -11,26 +11,30 @@ extension MobileStore {
 
     /// The app came to the front, or left it. It reads nothing in the background: a ping will bring it forward
     /// (MOBILE-APP.md 9). The key is taken once when it comes forward and dropped when it leaves.
-    func setForeground(_ value: Bool) {
+    /// `talkEnded`: the leave that waited for a talk runs now (`talkLeaveIfDone`), and the talk hears nothing more.
+    func setForeground(_ value: Bool, talkEnded: Bool = false) {
         // **His answers that wait with Undo go when the app leaves the front** (`releaseHeldAnswers`): it may end there,
         // and an answer that only waited in memory would be lost. Also in the app that hosts the unit tests, which
         // reads no hub for it.
         if !value { releaseHeldAnswers() }
         // a send that got no answer goes again by itself only while the app stays in front (F10, C1)
-        inFront = value
         if !value { forgetResends() }
+        let reads = presence.reads
         // **A talk keeps the reads and this phone's key while the screen is locked** (`talkKeeps`), and the talk knows
         // when the leave came and when it ended (its bounds while locked, `TalkSession.lockedMost`)
         if !value, talkKeeps {
-            if !leftWhileTalking { leftWhileTalking = true; talking?.behind(true) }
+            if !leftWhileTalking { presence = .behindTalking(reads: reads); talking?.behind(true) }
             return
         }
-        if leftWhileTalking { leftWhileTalking = false; talking?.behind(false) }
+        if leftWhileTalking, !talkEnded { talking?.behind(false) }
         // **The app that hosts the unit tests reads no hub** (fix round 2): it starts with no hub address of a check's
         // own, and the built-in one is the owner's real hub, which no test may reach.
-        guard !Self.hostsTests else { return }
-        guard value != isForeground else { return }
-        isForeground = value
+        guard !Self.hostsTests else {
+            presence = value ? .front(reads: false) : .behind
+            return
+        }
+        presence = value ? .front(reads: true) : .behind
+        guard value != reads else { return }
         if value {
             // a key that the leave kept for the sends of his held answers goes now: each return asks for him again
             if keyKeptForSends { lockKey() }
@@ -41,12 +45,7 @@ extension MobileStore {
             // "Last read" for the whole read, which answers in a moment. A reading whose read failed is not held: its
             // line stays.
             if Self.holdsOnReturn(hasReading: snapshot != nil, readFailed: readError != nil) { firstReadWaits = true }
-            if firstReadWaits {
-                Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(1))
-                    self?.firstReadWaits = false
-                }
-            }
+            if firstReadWaits { holdFirstRead() }
             reading = Task { [weak self] in
                 // No Face ID for a phone with no hub, or in the sample fleet: there is no hub to reach with the key.
                 if self?.hasNoHub == false, self?.sample == false { await self?.unlock() }
@@ -62,6 +61,7 @@ extension MobileStore {
         } else {
             reading?.cancel()
             reading = nil
+            endFirstReadHold()
             chatsReading?.cancel()
             chatsReading = nil
             picturesReading?.cancel()
@@ -73,11 +73,34 @@ extension MobileStore {
         }
     }
 
-    /// The key leaves memory, and the keychain must give it again: no write goes until it does (`canWrite`).
+    /// **The first read after a return holds the old reading's marks for one second at most** (`firstReadWaits`): one
+    /// hold at a time, so a hold of an earlier return never ends the second of a later one, and the read that answers
+    /// ends it at once (`endFirstReadHold`).
+    func holdFirstRead() {
+        ownTasks.replace(.firstRead, with: Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            // (a hold that the next return replaced after its sleep ended never ends the newer one's second)
+            guard !Task.isCancelled else { return }
+            self?.endFirstReadHold()
+        })
+    }
+
+    func endFirstReadHold() {
+        ownTasks.cancel(.firstRead)
+        if firstReadWaits { firstReadWaits = false }
+    }
+
+    /// The key leaves memory, and the keychain must give it again: no write goes until it does (`canWrite`). A leave
+    /// that kept the key for its sends keeps only iOS's time for their answers (`LeaveHold.awaitsReceipts`). **The
+    /// hub's changes are followed no more** (`stopWatching`): a wait or a stream would go on with no key; the next read
+    /// that works follows them again, with the key that it read with.
     func lockKey() {
-        keyKeptForSends = false
+        if case .keepsKey(let time, let mark, let watch) = leaveHold {
+            leaveHold = .awaitsReceipts(time: time, mark: mark, watch: watch)
+        }
         key = nil
         if keyState == .ready { keyState = .locked }
+        stopWatching()
     }
 
     /// **A talk runs** (`TalkSession`; the owner's yes of 25 November 2026 to the talk, which goes on when the screen
@@ -96,8 +119,7 @@ extension MobileStore {
     /// The leave that waited for a talk runs once no live talk keeps the key: the key goes and the reads stop.
     func talkLeaveIfDone() {
         guard !talkKeeps, leftWhileTalking else { return }
-        leftWhileTalking = false
-        setForeground(false)
+        setForeground(false, talkEnded: true)
     }
 
     /// **The key goes as the app leaves the front, once each answer that waits to go has started with it**
@@ -114,31 +136,40 @@ extension MobileStore {
     func lockKeyAtTheLeave() {
         guard !waitingPresses.isEmpty || answersWaitToGo else { return lockKey() }
         endLeaveTime()
+        let mark = UUID()
+        var time = UIBackgroundTaskIdentifier.invalid
         if !backgroundTimeRefused {
-            leaveTime = UIApplication.shared.beginBackgroundTask(withName: "Founderizer answer") { [weak self] in
+            time = UIApplication.shared.beginBackgroundTask(withName: "Founderizer answer") { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    // (only this leave's own hold: a later leave has its own time and its own end)
+                    guard let self, self.leaveHold.mark == mark else { return }
                     if !self.isForeground, self.keyKeptForSends { self.lockKey() }
-                    self.endLeaveTime()
+                    self.endLeaveTime(mark)
                 }
             }
         }
-        guard leaveTime != .invalid else {
+        guard time != .invalid else {
             keepFirstUnsent()
             return lockKey()
         }
-        keyKeptForSends = true
-        Task { [weak self] in
-            while let self, self.keyKeptForSends, !self.waitingPresses.isEmpty || self.answersWaitToGo,
-                  self.sending || self.canWrite {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            if let self, !self.isForeground, self.keyKeptForSends { self.lockKey() }
-            while let self, self.leaveTime != .invalid, self.sending {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            self?.endLeaveTime()
+        let watch: Task<Void, Never> = Task { [weak self] in await self?.watchLeave(mark) }
+        ownTasks.replace(.leave, with: watch)
+        leaveHold = .keepsKey(time: time, mark: mark, watch: watch)
+    }
+
+    /// **The watch of one leave's hold** (`lockKeyAtTheLeave`): the key goes once no answer that waits can still start
+    /// with it, and iOS's time once the last send has its answer. A return, the next leave or the time's end ends the
+    /// hold and this watch with it, so it never ends another leave's hold.
+    func watchLeave(_ mark: UUID) async {
+        while leaveHold.mark == mark, keyKeptForSends, !waitingPresses.isEmpty || answersWaitToGo, sending || canWrite {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
         }
+        guard leaveHold.mark == mark else { return }
+        if !isForeground, keyKeptForSends { lockKey() }
+        while leaveHold.mark == mark, sending {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+        }
+        endLeaveTime(mark)
     }
 
     /// **An answer of this hub and generation in the Outbox that goes by itself and whose send has not begun**: its
@@ -162,10 +193,17 @@ extension MobileStore {
 
     /// The app holds iOS's time in the background for the answers of a leave.
     var holdsBackgroundTime: Bool { leaveTime != .invalid }
-    func endLeaveTime() {
-        guard leaveTime != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(leaveTime)
-        leaveTime = .invalid
+    /// The leave's hold ends: its watch stops, and iOS's time goes back. `mark`: only the hold of that leave.
+    func endLeaveTime(_ mark: UUID? = nil) {
+        switch leaveHold {
+        case .none: return
+        case .keepsKey(let time, let held, let watch), .awaitsReceipts(let time, let held, let watch):
+            guard mark == nil || mark == held else { return }
+            leaveHold = .none
+            ownTasks.forget(.leave)
+            watch.cancel()
+            UIApplication.shared.endBackgroundTask(time)
+        }
     }
 
     /// **With no time in the background, the first answer that waits goes into the Outbox and is not sent** (the
@@ -176,8 +214,7 @@ extension MobileStore {
     func keepFirstUnsent() {
         guard let first = waitingPresses.keys.sorted().first, canWrite(in: .need(first)),
               let press = waitingPresses[first], stillMeant(press, for: first) else { return }
-        waitingPresses[first] = nil
-        pressWaits.removeValue(forKey: first)?.cancel()
+        endAnswerStage(first)
         _ = saved(needID: first, press)
     }
 
@@ -210,13 +247,15 @@ extension MobileStore {
     /// **A first reading that comes just after the loading line showed waits until the line has stood half a
     /// second** (the Mac's `settle`; fix round 2, items 84 and 104): shown at one second, the line stays until one and a
     /// half. A reading that comes inside the first second, when no line showed, goes at once.
-    static func settle(since start: ContinuousClock.Instant) async {
+    /// **Each page's own line** (`line`): the line of another page that drew meanwhile (the fleet's on Chats while a
+    /// chat waits) never holds this page's reading.
+    static func settle(since start: ContinuousClock.Instant, line: LoadingLine.Wait) async {
         // **From the frame the line's words first drew** (fix round 3, item 43, as the Mac's item 14): counted from the
         // read's start, a line that drew a few frames after its second stood 496 ms.
         guard ContinuousClock.now - start > .seconds(1) else { return }
         var until = start + .milliseconds(1500)
         while true {
-            if let shown = LoadingLine.shownAt, shown >= start { until = max(until, shown + .milliseconds(500)) }
+            if let shown = LoadingLine.shown(line), shown >= start { until = max(until, shown + .milliseconds(500)) }
             guard ContinuousClock.now < until else { return }
             do { try await Task.sleep(until: until, clock: .continuous) } catch { return }
         }
@@ -224,5 +263,7 @@ extension MobileStore {
 
     /// A chat or a task opened with nothing of it read: its loading line's second counts from now.
     func beginWait(chat agent: String) { if chatItems[agent] == nil, chatSince[agent] == nil { chatSince[agent] = .now } }
-    func beginWait(task id: Int) { if taskPages[id] == nil, taskSince[id] == nil { taskSince[id] = .now } }
+    func beginWait(task id: Int) {
+        if taskPages[id] == nil, taskReads[id] == nil { taskReads[id] = .awaited(since: .now) }
+    }
 }

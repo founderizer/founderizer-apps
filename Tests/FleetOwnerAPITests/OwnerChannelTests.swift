@@ -356,6 +356,25 @@ final class OwnerChannelTests {
         #expect(exchange() == .answer(.result(.object(["tool": .string("setup_state")]))))
     }
 
+    /// **A stop ends the wait of `startWhenFree`**: the copy that waits never takes the place after its stop. Bug: a
+    /// listener that was stopped while it waited took the link when the other copy ended, and nothing stopped it again.
+    @Test(.timeLimit(.minutes(1))) func aStopEndsTheWaitForTheOtherCopy() async {
+        let first = listener()
+        #expect(first.start() == .listening)
+        let second = listener()
+        let waited = Task.detached { () -> ChannelListener.Start in
+            await withCheckedContinuation { resume in
+                Thread.detachNewThread { resume.resume(returning: second.startWhenFree()) }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        second.stop()
+        first.stop()
+        #expect(await waited.value == .cannot(ChannelListener.stoppedWords))
+        #expect(exchange() == .nothingListens)
+        #expect(second.start() == .cannot(ChannelListener.stoppedWords))
+    }
+
     /// **The wait for the lock ends when its holder gives it back, and not before**: it has no clock of its own.
     @Test(.timeLimit(.minutes(1))) func theWaitForTheLockEndsWhenItsHolderEnds() async {
         let holder = listener()

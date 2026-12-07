@@ -126,10 +126,37 @@ public struct BuildRecord: Codable, Equatable, Sendable, Identifiable {
         outcome = .running
     }
 
+    /// **The build's one state**, from `stage` and `outcome` together. The file keeps the two fields (its shape stays
+    /// what every older record has), and every change goes through the mutators below, which follow this table only:
+    ///
+    ///     calling ──made──▶ waiting
+    ///     calling | waiting ──end / cutOff──▶ ended(stopped | cancelled | interrupted, reached:)
+    ///     calling | waiting | ended ──joined──▶ joined           (a joined record stays joined)
+    ///
+    /// `callEnded` records what the call left while the build is still at `calling`, or after it ended there: the
+    /// order of the two calls at a stop no longer drops what the provider holds.
+    public enum Phase: Equatable, Sendable {
+        /// The provider is asked for the server.
+        case calling
+        /// The provider made it, and this Mac waits for it on the private network.
+        case waiting
+        case joined
+        /// The build ended with no join that this Mac saw, at the stage that it reached.
+        case ended(Outcome, reached: Stage)
+    }
+
+    public var phase: Phase {
+        switch outcome {
+        case .running: stage == .making ? .calling : .waiting
+        case .joined: .joined
+        case .stopped, .cancelled, .interrupted: .ended(outcome, reached: stage)
+        }
+    }
+
     /// The provider answered with the server: it exists there, and this Mac waits for it on the private network.
     public mutating func made(id: String, type: String? = nil, monthlyPrice: Decimal? = nil, currency: String? = nil,
                               at time: Date = Date()) {
-        guard outcome == .running, stage == .making else { return }
+        guard phase == .calling else { return }
         serverID = id
         stage = .joining
         atProvider = .server
@@ -140,7 +167,10 @@ public struct BuildRecord: Codable, Equatable, Sendable, Identifiable {
     /// The call for the server ended with an error: what it left at the provider (`AtProvider.after`). Only for the
     /// call itself: a server that was made is there whatever fails after it.
     public mutating func callEnded(with error: Error) {
-        guard outcome == .running, stage == .making else { return }
+        switch phase {
+        case .calling, .ended(.stopped, reached: .making), .ended(.cancelled, reached: .making): break
+        case .waiting, .joined, .ended: return
+        }
         atProvider = .after(error)
         // A server that the account bought and that did not come up is at the provider by its id: a remove and Start
         // again end its renewal by that id.
@@ -157,9 +187,11 @@ public struct BuildRecord: Codable, Equatable, Sendable, Identifiable {
     /// `hub`: for a first run's server, the address that its hub will have (the record had none). A record that has
     /// its hub keeps it.
     public mutating func joined(at time: Date = Date(), hub: String? = nil) {
-        guard outcome != .joined else { return }
+        guard phase != .joined else { return }
         outcome = .joined
-        if atProvider != .server { atProvider = .server }
+        // A server that joined was made, whatever stage the build had reached when this Mac last saw it.
+        stage = .joining
+        atProvider = .server
         if self.hub == nil, let hub, !hub.isEmpty { self.hub = hub }
         ended = time
     }
@@ -167,7 +199,7 @@ public struct BuildRecord: Codable, Equatable, Sendable, Identifiable {
     /// The build ended with no join that this Mac saw: it stopped, or its page ended it (`cancelled`). `onNetwork`:
     /// the private network's own list had the server. A build that joined keeps its end.
     public mutating func end(cancelled: Bool = false, onNetwork: Bool = false, at time: Date = Date()) {
-        guard outcome == .running else { return }
+        guard phase == .calling || phase == .waiting else { return }
         outcome = cancelled ? .cancelled : .stopped
         self.onNetwork = onNetwork
         ended = time
@@ -206,6 +238,7 @@ extension BuildRecord: KeptRecord {
     public var runs: Bool { outcome == .running }
     public func cutOff() -> BuildRecord {
         var record = self
+        guard runs else { return record }
         record.outcome = .interrupted
         return record
     }

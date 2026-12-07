@@ -434,21 +434,37 @@ struct OwnerSetupBoardTests {
         #expect(SetupShow.changesPage(to: "welcome", from: Self.page(.vps)))
     }
 
-    /// One more waiting call than the bound answers "no change" at once; it takes no other caller's wait.
+    /// One more waiting call than the bound answers "no change" at once; it takes no other caller's wait. **One tool
+    /// never takes every place**: with `waitsMax - 1` waits of `setup_state`, one more of it answers at once, and a wait
+    /// of `setup_diagnosis` still gets the last place (a shared count let one tool starve the other).
     @Test func theWaitsHaveACountBound() async {
         let app = App(Self.facts())
         let board = board(app, waitMax: .seconds(1))
         var calls: [Task<OwnerChannel.Answer, Never>] = []
-        for _ in 0..<SetupBoard.waitsMax {
+        for _ in 0..<(SetupBoard.waitsMax - 1) {
             calls.append(Task { await ask(board, "setup_state", ["after": .int(1)]) })
         }
+        for _ in 0..<10_000 where board.waiting < SetupBoard.waitsMax - 1 { await Task.yield() }
+        #expect(board.waiting == SetupBoard.waitsMax - 1)
+        #expect(await ask(board, "setup_state", ["after": .int(1)]) == .result(app.facts.json(change: 1, noChange: true, map: true)))
+        #expect(board.waiting == SetupBoard.waitsMax - 1)
+        let diagnosis = Task { await ask(board, "setup_diagnosis", ["after": .int(1)]) }
         for _ in 0..<10_000 where board.waiting < SetupBoard.waitsMax { await Task.yield() }
         #expect(board.waiting == SetupBoard.waitsMax)
-        #expect(await ask(board, "setup_state", ["after": .int(1)]) == .result(app.facts.json(change: 1, noChange: true, map: true)))
+        guard case .result(let full) = await ask(board, "setup_diagnosis", ["after": .int(1)]) else {
+            Issue.record("setup_diagnosis gave no result")
+            return
+        }
+        #expect(full["no_change"] == .bool(true))
         #expect(board.waiting == SetupBoard.waitsMax)
         app.facts.hub = .set
         board.refresh()
         for call in calls { #expect(await call.value == .result(app.facts.json(change: 2, map: true))) }
+        // A change of the facts ends no wait of the diagnosis.
+        #expect(board.waiting == 1)
+        diagnosis.cancel()
+        _ = await diagnosis.value
+        #expect(board.waiting == 0)
         #expect(SetupBoard.waitsMax == 4)
     }
 
@@ -568,7 +584,7 @@ final class OwnerSetupProgramTests {
 
     @Test func theTwoToolsAreReadsOfTheSetOwner() throws {
         let listed = tools(Link([.nothingListens])).listed
-        #expect(listed.count == 75 + 3 + 6)                 // and the link's six write tools
+        #expect(listed.count == 77 + 3 + 6)                 // and the link's six write tools
         for name in OwnerSetupTools.names {
             let tool = try #require(listed.first { $0.name == name })
             #expect(tool.annotations == .object(["readOnlyHint": .bool(true)]))
@@ -589,7 +605,7 @@ final class OwnerSetupProgramTests {
     @Test func toolsAndCallTakeThemAndWriteDoesNot() throws {
         let link = Link([.answer(.result(Self.state))])
         let (status, out, _) = try run(["tools"], link: link)
-        #expect(status == 0 && out.count == 84)
+        #expect(status == 0 && out.count == 86)
         #expect(out.filter { $0.hasPrefix("call ") }.count == 7)
         #expect(out.contains { $0.hasPrefix("call setup_state: Setup: Where the setup of the fleet stands") })
         #expect(out.contains { $0.hasPrefix("call setup_show: Setup: Asks macOS to bring the Founderizer app to the front") })

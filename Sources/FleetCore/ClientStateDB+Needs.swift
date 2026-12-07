@@ -54,7 +54,8 @@ extension ClientStateDB {
                     SELECT id,at FROM ended ORDER BY at DESC,id DESC LIMIT ?2)))
             FROM meta WHERE db_id=?3 AND seq=?4
             """
-        guard let data = try readRows(sql, [.integer(Int64(now)), .integer(Int64(max(0, endedLimit))),
+        // CLI-06: bind Double `now` directly so fractional later_until agrees with Swift Double comparison.
+        guard let data = try readRows(sql, [.double(now), .integer(Int64(max(0, endedLimit))),
                                             .text(cursor.db), .integer(cursor.seq)]).first
         else { throw Failure.gap }
         return try JSONDecoder().decode(NeedListIndex.self, from: data)
@@ -100,10 +101,17 @@ extension ClientStateDB {
 
     public func needForCard(_ id: Int, at cursor: Cursor) throws -> OwnerNeed? {
         let sql = """
-            SELECT value FROM (SELECT value FROM needs WHERE kind='needs' AND key=?1 UNION ALL
-                               SELECT value FROM history WHERE kind='needs' AND key=?1 LIMIT 1)
-            WHERE EXISTS (SELECT 1 FROM meta WHERE db_id=?2 AND seq=?3)
+            SELECT value FROM needs WHERE kind='needs' AND key=?1 UNION ALL
+            SELECT value FROM history WHERE kind='needs' AND key=?1 LIMIT 1
             """
-        return try readRows(sql, [.text(String(id)), .text(cursor.db), .integer(cursor.seq)]).first.map { try JSONDecoder().decode(OwnerNeed.self, from: $0) }
+        return try reader.snapshot { connection in
+            // CLI-06: throw Failure.gap on cursor drift rather than conflating drift with deletion.
+            guard try connection.run("SELECT 1 FROM meta WHERE db_id=?1 AND seq=?2",
+                                     [.text(cursor.db), .integer(cursor.seq)]) == 1
+            else { throw Failure.gap }
+            return try connection.rows(sql, [.text(String(id))]).first.map {
+                try JSONDecoder().decode(OwnerNeed.self, from: $0)
+            }
+        }
     }
 }

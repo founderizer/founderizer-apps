@@ -54,8 +54,8 @@ struct FeedbackBox: View {
                 .focused($focused)
                 .accessibilityIdentifier("feedback-text")
                 // The same keys as the chat composer: Return sends, Shift+Return makes a new line.
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    if press.modifiers.contains(.shift) { return .ignored }
+                .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                    if let kept = ComposerReturn.keeps(press) { return kept }
                     guard canSend else { return .handled }
                     send()
                     return .handled
@@ -141,7 +141,16 @@ struct FeedbackRows: View {
     let sent: PendingRequest?
     /// The thread's selection, at the task level; nil at the job level.
     let selection: ChatSelection?
+    /// **The replies of each message, by its id, where the card read them already** (`repliesByMessage`): the task's
+    /// card counts them for the thread's end, and each read of a message's replies asks this Mac's cache. Nil: the rows
+    /// read them.
+    var replies: [String: [ManagerReport]]? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Each message's replies (`HubState.replies(to:)`), by the message's id: one read for each message.
+    static func repliesByMessage(_ messages: [OwnerMessage], in state: HubState) -> [String: [ManagerReport]] {
+        Dictionary(messages.map { ($0.id, state.replies(to: $0)) }, uniquingKeysWith: { first, _ in first })
+    }
 
     /// His message on its way, until the reading holds the hub's copy; words of files alone come with that copy, as
     /// in the chat (`ManagerView.drawn`).
@@ -171,7 +180,7 @@ struct FeedbackRows: View {
                         MessageFilesView(store: store, files: files).padding(.top, message.text.isEmpty ? 0 : 6)
                     }
                 }.selectable(in: selection, row: "feedback-message-\(message.id)")
-                ForEach(state.replies(to: message)) { report in
+                ForEach(replies?[message.id] ?? state.replies(to: message)) { report in
                     AgentReply(text: report.text, time: report.created, compact: true, detail: files(of: report))
                         .selectable(in: selection, row: "feedback-report-\(report.id)")
                 }

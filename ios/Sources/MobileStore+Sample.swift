@@ -14,10 +14,11 @@ extension MobileStore {
     func startSample() {
         guard !sample else { return }
         SampleHub.begin()
-        keyDraftsBeforeSample = drafts.filter { KeyInText.contains($0.value) }
-        stagedBeforeSample = staged
+        // what only memory holds, and the composers' files, wait with the sample for its end (`FleetSource.sample`)
+        source = .sample(FleetSource.BeforeSample(keyDrafts: drafts.filter { KeyInText.contains($0.value) },
+                                                  keyAnswers: answers.filter { KeyInText.contains($0.value) },
+                                                  staged: staged))
         staged = [:]
-        sample = true
         use(SampleHub.address)
         tab = .chats
         Task { await refresh() }
@@ -33,22 +34,23 @@ extension MobileStore {
     }
 
     /// Takes the sample off this phone: a write of it that waits or that was refused, and the drafts written in it,
-    /// which were never kept (`setDraft`), so the drafts of before it come back, those that look like a key too
-    /// (`keyDraftsBeforeSample`). Its voice notes go too, also one that plays, so no hub's composer ever holds one.
+    /// which were never kept (`setDraft`), so the drafts of before it come back, those that look like a key too, of a
+    /// chat and of an answer (`FleetSource.BeforeSample`): an answer's draft that looked like a key was lost at the
+    /// sample's end. Its voice notes go too, also one that plays, so no hub's composer ever holds one.
     func endSample() {
-        sample = false
+        guard case .sample(let before) = source else { return }
+        source = .own
         stagedQuotes = [:]
         dropRequests { $0.hub == SampleHub.address }
         sendError = nil
         fileFailed(nil)
         VoicePlayer.shared.stop()
         sampleSounds = [:]
-        staged = stagedBeforeSample
-        stagedBeforeSample = [:]
+        staged = before.staged
         drafts = (UserDefaults.standard.dictionary(forKey: "agentDrafts") as? [String: String] ?? [:])
-            .merging(keyDraftsBeforeSample) { _, kept in kept }
-        keyDraftsBeforeSample = [:]
-        answers = UserDefaults.standard.dictionary(forKey: "answerDrafts") as? [String: String] ?? [:]
+            .merging(before.keyDrafts) { _, kept in kept }
+        answers = (UserDefaults.standard.dictionary(forKey: "answerDrafts") as? [String: String] ?? [:])
+            .merging(before.keyAnswers) { _, kept in kept }
         let seen = seenDefaults.dictionary(forKey: "mobileRepliesSeen")
         seenContext = seen?["context"] as? String ?? ""
         seenReplies = seen?["seen"] as? [String: Double] ?? [:]

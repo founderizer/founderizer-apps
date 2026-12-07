@@ -244,7 +244,7 @@ no Tailscale running, or none with a hub on it, opens the welcome page. Take the
 (`tailscale down`), and up again after with the settings of "The owner's private network" below: a step-2 proof never
 uses the owner's network. `pictures/rest.ps1` brings the window to the front with one click on its title bar's empty
 middle and leaves the pointer there (`-NoClick`: only the pointer), and `pictures/click.ps1 -X <x> -Y <y>` clicks one
-point (the slider of "Your fleet's servers"); both take the screen's 96-DPI points (1440 by 900), so a point of a
+point (the slider of "Your team’s servers"); both take the screen's 96-DPI points (1440 by 900), so a point of a
 picture is half its pixel.
 
 ### Pictures
@@ -707,7 +707,7 @@ Server; Edge's first start on Server for Tailscale's sign-in link.
 | a copy of the base (`clean-pc.sh copy`) | clone, start, certificate, clean checks, hold | 30 to 54 s |
 | the watcher, shown a console on purpose | it logged Windows Terminal's window and its pseudo console: "consoles: 2" | start 11 s |
 | the setup, started as a double-click | installed in 13 s with no administrator's question; the welcome page showed | about 40 s |
-| the pages to Connect Tailscale | Welcome, "Don't send", the name, Codex, "2 servers" (and "1 server" at the slider's left end, `click.ps1 -X 488 -Y 398`) | 2.5 min |
+| the pages to Connect your PC (Connect Tailscale before 2 December 2026) | Welcome, "Don't send", the name, Codex, "2 servers" (and "1 server" at the slider's left end, `click.ps1 -X 488 -Y 398`) | 2.5 min |
 | Connect | the MSI from Tailscale, then Windows' administrator question for "Tailscale Inc." ("No" has the focus: `vm.sh keys left ret` is Yes), then `tailscale up` with its link; Edge opened over the app with its own first-start pages | 1.5 min to the question, 15 s to the link |
 | the hidden prompt | refused a field that was not empty, and the focus in Edge; typed a test value with "_" and "#" whole; with Enter, a token's field left and the page moved on | 15 s a value |
 | the window watcher, the whole run | no console: the app, Windows Installer's dialog, WebView2, Tailscale's own tray program, Edge | |

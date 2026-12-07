@@ -1,5 +1,5 @@
 {
-  "about": "Picture set 8 (the first run, pictures 1 to 20 with 13d and 14b) as elements: each picture's words of the table in ~/dev/founderizer-plans/windows-app-pictures-8/windows-app-pictures-8.md, and each control's measures in effective pixels of the 1440 by 900 window, from that table and the set's source (make.py: .back, .prog, .st, .cho, .pc, .fld, .pri, .sld, .ssteps, .grid3, .boxes, .combo, .form, .row, .btn, .bl). x and cx are the left edge and the middle; tol is how far a measure may be from it. A word is the whole name of a text, a button, a link or a field; a line with a link is listed whole, and its link as an element of its own. The steps on Back's line stand 92 to 96 apart: 96 is set 8's number, and 92 the Mac's rule (a step as wide as its longest name and 16, at least 92) with Windows' font (plan v2, 9.1). Words in braces are the picture's example data (data, below), which a proof's stand-in gives otherwise: elements.py takes the proof's as name=value. elements.py checks a dump of elements.ps1 against one picture. gaps: the room from the lower edge of one element to the upper edge of the next, in their UI Automation rectangles: set 8's 24 from a title to the first control and 18 between two controls (.st .cn), less 2.5 under a title (Look.TitleNudge: WinUI sets a title's line 2.5 higher than the pictures), and with the inset of an element in its control: a field's text box stands 7 within its frame of 34, a row's title 12 within a row of 44 and 7 within a row of 56 (two lines of 20 and 2), under the card's edge of 1. Set 8 drew a field with a placeholder 18 lower than these gaps, and the line under it 10 lower (pictures 8, 10, 12, 14, 14b and 13d): a rule of its source for another element, .ph (make.py:281, margin 18 over and 10 under), also takes the field (.fld.ph), so those drawn places are not the measures here. Pictures 18 to 20 are the manager's own setup (piece U3): its four steps on Back's line (step_names), no Back, and the provider's logo over the step, which is no element of UI Automation; the field of picture 19 has the gaps of the set's rule, as the fields of pictures 8 to 14 have.",
+  "about": "Picture set 8 (the first run, pictures 1 to 20 with 13d and 14b) as elements: each picture's words of the table in ~/dev/founderizer-plans/windows-app-pictures-8/windows-app-pictures-8.md, and each control's measures in effective pixels of the 1440 by 900 window, from that table and the set's source (make.py: .back, .prog, .st, .cho, .pc, .fld, .pri, .sld, .ssteps, .grid3, .boxes, .combo, .form, .row, .btn, .bl). x and cx are the left edge and the middle; tol is how far a measure may be from it. A word is the whole name of a text, a button, a link or a field; a line with a link is listed whole, and its link as an element of its own. The steps on Back's line stand 92 to 96 apart: 96 is set 8's number, and 92 the Mac's rule (a step as wide as its longest name and 16, at least 92) with Windows' font (plan v2, 9.1). Words in braces are the picture's example data (data, below), which a proof's stand-in gives otherwise: elements.py takes the proof's as name=value. elements.py checks a dump of elements.ps1 against one picture. gaps: the room from the lower edge of one element to the upper edge of the next, in their UI Automation rectangles: set 8's 24 from a title to the first control and 18 between two controls (.st .cn), less 2.5 under a title (Look.TitleNudge: WinUI sets a title's line 2.5 higher than the pictures), and with the inset of an element in its control: a field's text box stands 7 within its frame of 34, a row's title 12 within a row of 44 and 7 within a row of 56 (two lines of 20 and 2), under the card's edge of 1. Set 8 drew a field with a placeholder 18 lower than these gaps, and the line under it 10 lower (pictures 8, 10, 12, 14, 14b and 13d): a rule of its source for another element, .ph (make.py:281, margin 18 over and 10 under), also takes the field (.fld.ph), so those drawn places are not the measures here. Pictures 18 to 20 are the manager's own setup (piece U3): its four steps on Back's line (step_names), no Back, and the provider's logo over the step, which is no element of UI Automation; the field of picture 19 has the gaps of the set's rule, as the fields of pictures 8 to 14 have. Since 2 December 2026 the words of pictures 1 and 3 to 7 are the Mac's Signal first run's (its catalog's keys, with PC for Mac), not the table's.",
   "common": {
     "steps": {"names": ["Manager", "AI provider", "Servers", "Network", "VPS", "Build"], "top": 99, "step": [92, 96], "tol": 3},
     "back": {"match": {"id": "setup-back"}, "text": {"name": "Back", "x": 47, "y": 72, "h": 20, "tol": 3}}
@@ -22,7 +22,8 @@
   "pictures": {
     "01-welcome": {
       "back": false, "steps": false,
-      "words": ["Your own team of AI agents", "Set it up yourself", "Step by step", "Add this PC"],
+      "words": ["Your own team of AI agents.", "Start with a manager. Add agents to draft emails and prepare quotes.",
+                "Set it up yourself", "Step by step in this app", "Add this PC"],
       "boxes": [
         {"match": {"id": "first-run-set-up", "type": "Button"}, "w": 263, "h": 126, "cx": 720, "tol": 2},
         {"match": {"id": "first-run-add-this-pc", "type": "Button"}, "cx": 720, "tol": 2}
@@ -41,7 +42,7 @@
     },
     "03-name-your-manager": {
       "at": 0,
-      "words": ["Name your manager", "It leads your team and is your main assistant.", "Continue"],
+      "words": ["Name your manager", "Your manager leads the team and is your main assistant.", "Manager name", "Continue"],
       "boxes": [
         {"match": {"id": "first-run-name", "type": "Edit"}, "x": 541, "w": 358, "tol": 2},
         {"match": {"id": "first-run-name-continue", "type": "Button"}, "h": 32, "cx": 720, "tol": 1.5}
@@ -50,18 +51,19 @@
     },
     "04-ai-provider": {
       "at": 1,
-      "words": ["Juno's AI provider", "The AI that Juno works with. You sign in with your own account.", "Codex", "Claude Code"],
+      "words": ["Juno’s AI provider", "Choose the account Juno will use.", "Codex", "Use your ChatGPT account", "Claude Code",
+                "Use your Claude account"],
       "boxes": [
-        {"match": {"id": "first-run-ai-codex", "type": "Button"}, "x": 490, "w": 223, "h": 66, "tol": 1.5},
-        {"match": {"id": "first-run-ai-claude", "type": "Button"}, "x": 727, "w": 223, "h": 66, "tol": 1.5}
+        {"match": {"id": "first-run-ai-codex", "type": "Button"}, "x": 490, "w": 460, "h": 80, "tol": 1.5},
+        {"match": {"id": "first-run-ai-claude", "type": "Button"}, "x": 490, "w": 460, "h": 80, "tol": 1.5}
       ],
       "absent": [{"name": "Now"}]
     },
     "05-servers": {
       "at": 2,
-      "words": ["Your fleet's servers", "Fewer servers cost less. More servers keep your agents apart.", "Lower cost", "More secure",
+      "words": ["Your team’s servers", "Fewer servers cost less. More servers keep your agents apart.", "Lower cost", "More secure",
                 "1 server", "2 servers", "1 per agent", "The hub and its keys have a server of their own.", "Server", "Hub", "Juno",
-                "Agent", "An agent that breaks out of its account can reach the other agents, but not those keys.", "Continue"],
+                "Agent", "An agent that gets outside its account can reach the other agents on its server.", "Continue"],
       "boxes": [
         {"match": {"id": "first-run-servers-slider"}, "x": 450, "w": 540, "h": 84, "tol": 1.5},
         {"match": {"id": "first-run-servers-continue", "type": "Button"}, "h": 32, "cx": 720, "tol": 1.5}
@@ -69,14 +71,15 @@
     },
     "06-connect-tailscale": {
       "at": 3,
-      "words": ["Connect Tailscale", "Connect"],
+      "words": ["Connect your PC", "Tailscale gives this PC a private connection to your server.", "Connect Tailscale",
+                "Sign in to Tailscale to continue."],
       "boxes": [{"match": {"id": "first-run-network-connect", "type": "Button"}, "h": 32, "cx": 720, "tol": 1.5}]
     },
     "07-waiting-for-tailscale": {
       "at": 3,
-      "words": ["Waiting for Tailscale", "Open Tailscale again"],
+      "words": ["Waiting for Tailscale", "Tailscale gives this PC a private connection to your server.", "Open Tailscale again"],
       "boxes": [{"match": {"id": "first-run-network-again", "type": "Button"}, "cx": 720, "tol": 2}],
-      "absent": [{"id": "first-run-network-connect"}]
+      "absent": [{"id": "first-run-network-connect"}, {"name": "Sign in to Tailscale to continue."}]
     },
     "08-tailscale-key": {
       "at": 3,

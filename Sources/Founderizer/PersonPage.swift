@@ -23,14 +23,26 @@ struct PersonPage: View {
     @State private var name = ""
     @State private var note = ""
     @State private var daily = ""
-    @State private var editing: String?
-    @State private var saving: [String: SaveState] = [:]
-    @State private var confirming = false
+    @State private var saving = SaveMarks()
+    /// **Remove person's one state**: its button, its confirmation, or the removal on its way (one press removes once).
+    enum Removal: Equatable { case idle, confirming, removing }
+    @State private var removal = Removal.idle
     @State private var problem: String?
+    /// **The hub and the generation of the person on this page**, from the moment that it opened: a write goes there
+    /// only while the app still reads them, and an answer after a move to another hub changes nothing here.
+    @State private var home: PageHub?
+    /// **The writes of this page, one after the other** (`enqueue`): each builds its change from the person as the hub
+    /// has them after the write before it, so two fields saved at once never write over each other from one old reading.
+    @State private var writes: Task<Void, Never>?
     @FocusState private var focus: String?
     private let client = PeopleClient()
 
     private var person: PeopleSnapshot.Person? { snapshot?.person(id) }
+    /// The person as the store holds them now: a write that waited for the one before it reads them here, not from the
+    /// snapshot that this view was made with.
+    private var latest: PeopleSnapshot.Person? {
+        (store.reading(PeoplePage.peopleName) as PeopleReading<PeopleSnapshot>?)?.value?.person(id) ?? person
+    }
     private var roles: [PeopleSnapshot.Role] { snapshot?.roleList ?? [] }
     private var now: Double { store.state?.time ?? Date().timeIntervalSince1970 }
     private var canWrite: Bool { store.writesNow && store.state?.db != nil }
@@ -48,7 +60,7 @@ struct PersonPage: View {
                                          Task { await save("agents") { $0.agents = names } }
                                      }), saving: saving["agents"], disabled: !canWrite,
                                      access: access,
-                                     accessSaving: saving.reduce(into: [:]) { mine, entry in
+                                     accessSaving: saving.states.reduce(into: [:]) { mine, entry in
                                          if entry.key.hasPrefix("access.") { mine[String(entry.key.dropFirst(7))] = entry.value }
                                      },
                                      chooseAccess: { agent, all in
@@ -69,10 +81,15 @@ struct PersonPage: View {
             }
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
-        .task(id: id) { fill() }
-        .onChange(of: person?.name) { if focus != "name" { fill() } }
-        .onChange(of: person?.note) { if focus != "note" { fill() } }
-        .onChange(of: person?.daily_set) { if focus != "daily" { fill() } }
+        // Another person, hub or generation: the marks, the confirmation and the line of the one before go.
+        .task(id: "\(id) \(store.hub) \(store.state?.db ?? "")") {
+            saving.reset(); removal = .idle; problem = nil
+            home = PageHub(store)
+            fill()
+        }
+        .onChange(of: person?.name) { if rests("name") { fill("name") } }
+        .onChange(of: person?.note) { if rests("note") { fill("note") } }
+        .onChange(of: person?.daily_set) { if rests("daily") { fill("daily") } }
     }
 
     /// What this person may use of each agent of their list, where the hub gives it (feature `person_scope`): the select
@@ -95,12 +112,12 @@ struct PersonPage: View {
         FormSection {
             FormRow("Name") {
                 HStack(spacing: 8) {
-                    SaveMark(state: saving["name"], retry: { Task { await save("name") { $0.name = name } } })
+                    SaveMark(state: saving["name"], retry: { Task { await saveName() } })
                     TextField(text: $name, prompt: Text(verbatim: "")) { Text("Name") }
                         .fieldPlaceholder(String(l10n: "Name"), shows: name.isEmpty).fleetField(focus: $focus, equals: "name").frame(width: 190)
                         .disabled(!canWrite)
-                        .onSubmit { Task { await save("name") { $0.name = name } } }
-                        .onChange(of: focus) { old, _ in if old == "name" { Task { await save("name") { $0.name = name } } } }
+                        .onSubmit { Task { await saveName() } }
+                        .onChange(of: focus) { old, _ in if old == "name" { Task { await saveName() } } }
                         .accessibilityIdentifier("person-name")
                 }
             }
@@ -128,10 +145,10 @@ struct PersonPage: View {
                 // The one field look of a box of several lines (`fleetTextBox`; fix round 3, item 56).
                 TextEditor(text: $note).font(FleetStyle.body).fleetTextBox(focus: $focus, equals: "note").frame(height: 72)
                     .disabled(!canWrite)
-                    .onChange(of: focus) { old, _ in if old == "note" { Task { await save("note") { $0.note = note } } } }
+                    .onChange(of: focus) { old, _ in if old == "note" { Task { await saveNote() } } }
                     .accessibilityIdentifier("person-note")
             } accessory: {
-                SaveMark(state: saving["note"], retry: { Task { await save("note") { $0.note = note } } })
+                SaveMark(state: saving["note"], retry: { Task { await saveNote() } })
             }
             FormRow("Blocked", detail: person.isBlocked ? String(l10n: "Their messages are dropped.") : nil) {
                 HStack(spacing: 8) {
@@ -199,7 +216,7 @@ struct PersonPage: View {
     // MARK: remove
 
     @ViewBuilder private func remove(_ person: PeopleSnapshot.Person) -> some View {
-        if confirming {
+        if removal != .idle {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle").font(IconMetrics.symbol(13)).foregroundStyle(.orange)
                 Text(person.conversations.isEmpty
@@ -207,12 +224,13 @@ struct PersonPage: View {
                      : "Their \(person.conversations.count) conversations and every message go. There is no undo.")
                     .font(FormMetrics.detail).foregroundStyle(FleetStyle.muted).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 12)
-                Button("Cancel") { confirming = false }.buttonStyle(FleetOutlineButtonStyle())
-                Button("Remove person") { Task { await removePerson(person) } }.buttonStyle(FleetDangerButtonStyle())
-                    .disabled(!canWrite).accessibilityIdentifier("person-remove-confirm")
+                Button("Cancel") { if removal == .confirming { removal = .idle } }.buttonStyle(FleetOutlineButtonStyle())
+                    .disabled(removal == .removing)
+                Button("Remove person") { removePerson(person) }.buttonStyle(FleetDangerButtonStyle())
+                    .disabled(!canWrite || removal == .removing).accessibilityIdentifier("person-remove-confirm")
             }
         } else {
-            Button("Remove person") { confirming = true; problem = nil }.buttonStyle(FleetDangerButtonStyle())
+            Button("Remove person") { removal = .confirming; problem = nil }.buttonStyle(FleetDangerButtonStyle())
                 .disabled(!canWrite).help("Removes them, their conversations and every message of them.")
                 .accessibilityIdentifier("person-remove")
         }
@@ -220,111 +238,221 @@ struct PersonPage: View {
 
     // MARK: saving
 
-    private func fill() {
+    /// The hub's words in this field, or in all three.
+    private func fill(_ field: String? = nil) {
         guard let person else { return }
-        name = person.name
-        note = person.note ?? ""
-        daily = person.daily_set.map(String.init) ?? ""
+        if field == nil || field == "name" { name = person.name }
+        if field == nil || field == "note" { note = person.note ?? "" }
+        if field == nil || field == "daily" { daily = person.daily_set.map(String.init) ?? "" }
     }
 
-    /// One change of one field, against the person as the hub has them. Nothing to change writes nothing.
-    private func save(_ field: String, _ change: (inout PersonInput) -> Void) async {
-        guard let person, canWrite, let db = store.state?.db else { return }
-        var input = PersonInput(person)
-        change(&input)
-        if let why = input.problem(adding: false) {
-            saving[field] = .failed(why); problem = why
+    /// A new reading may change this field: it has not the cursor, and no save of it waits, is on its way or failed.
+    /// Else it keeps the owner's words, which Try again still needs.
+    private func rests(_ field: String) -> Bool {
+        switch saving[field] {
+        case nil, .saved: focus != field
+        default: false
+        }
+    }
+
+    /// **One write of this page, after the write before it.** It goes only to the page's own hub and generation: a
+    /// waiting write still tries when its turn comes so a stalled hub shows its refusal and Try again rather than
+    /// dropping silently.
+    private func enqueue(_ mark: (field: String, number: Int)?,
+                         _ work: @escaping @MainActor (PageHub, PeopleSnapshot.Person, String) async -> Void) {
+        guard let place = home ?? PageHub(store), place.isCurrent(in: store) else {
+            if let mark { saving.end(mark.field, mark.number, nil) }
             return
         }
-        saving[field] = .saving; problem = nil
-        do {
-            let receipt = try await client.change(hub: store.hub, database: db, client: store.installation,
-                                                  person: person, to: input)
-            saving[field] = receipt == nil ? nil : .saved
-            await changed()
-            if receipt != nil { markSaved(field) }
-        } catch {
-            saving[field] = .failed(People.reason(error))
-            problem = People.reason(error)
-            await changed()
+        let before = writes
+        writes = Task {
+            await before?.value
+            guard place.isCurrent(in: store), let person = latest else {
+                if let mark { saving.end(mark.field, mark.number, nil) }
+                return
+            }
+            await work(place, person, store.installation)
+        }
+    }
+
+    /// Reads the typed name at the press so a reading landing before the save's turn cannot overwrite it via `fill()`.
+    private func saveName() async {
+        let typed = name
+        await save("name") { $0.name = typed }
+    }
+
+    /// Reads the typed note at the press so a reading landing before the save's turn cannot overwrite it via `fill()`.
+    private func saveNote() async {
+        let typed = note
+        await save("note") { $0.note = typed }
+    }
+
+    /// One change of one field, against the person as the hub has them when its turn comes. Nothing to change writes
+    /// nothing.
+    private func save(_ field: String, _ change: @escaping @MainActor (inout PersonInput) -> Void) async {
+        guard person != nil, canWrite else { return }
+        let number = saving.begin(field); problem = nil
+        enqueue((field, number)) { home, person, installation in
+            var input = PersonInput(person)
+            change(&input)
+            if let why = input.problem(adding: false) {
+                if saving.end(field, number, .failed(why)) { problem = why }
+                return
+            }
+            do {
+                let receipt = try await client.change(hub: home.hub, database: home.db, client: installation,
+                                                      person: person, to: input)
+                guard home.isCurrent(in: store) else { return }
+                saving.end(field, number, receipt == nil ? nil : .saved)
+                await changed()
+                if receipt != nil { markSaved(field, number) }
+            } catch {
+                guard home.isCurrent(in: store) else { return }
+                if saving.end(field, number, .failed(People.reason(error))) { problem = People.reason(error) }
+                await changed()
+            }
         }
     }
 
     private func saveDaily() async {
         let said = daily.trimmingCharacters(in: .whitespacesAndNewlines)
         guard said.isEmpty || Int(said) != nil else {
-            saving["daily"] = .failed(String(l10n: "Write a number, or nothing for the role's own number."))
+            saving.set("daily", .failed(String(l10n: "Write a number, or nothing for the role's own number.")))
             problem = String(l10n: "Write a number, or nothing for the role's own number.")
             return
         }
         await save("daily") { $0.daily = said.isEmpty ? nil : Int(said) }
     }
 
-    /// **All access with one agent of their list**, chosen in its row's select: one write of that agent alone, as the
-    /// page's other fields save themselves. Try again sends All again.
+    /// **All access with one agent of their list**, chosen in its row's select: goes at once to this page's hub and
+    /// generation (never queued behind a slower field save, so a later narrowing on the access page cannot be
+    /// overwritten). Try again sends All again.
     private func setAll(_ agent: String) async {
-        guard let person, canWrite, let db = store.state?.db else { return }
+        guard let person, canWrite, let place = home ?? PageHub(store), place.isCurrent(in: store) else { return }
         let field = "access.\(agent)"
-        saving[field] = .saving; problem = nil
+        let number = saving.begin(field); problem = nil
+        let installation = store.installation
         do {
-            _ = try await client.scope(hub: store.hub, database: db, client: store.installation, person: person.id,
+            _ = try await client.scope(hub: place.hub, database: place.db, client: installation, person: person.id,
                                        agent: agent, list: nil)
-            saving[field] = .saved
+            guard place.isCurrent(in: store) else { return }
+            saving.end(field, number, .saved)
             await changed()
-            markSaved(field)
+            markSaved(field, number)
         } catch {
-            saving[field] = .failed(People.reason(error))
-            problem = People.reason(error)
+            guard place.isCurrent(in: store) else { return }
+            if saving.end(field, number, .failed(People.reason(error))) { problem = People.reason(error) }
             await changed()
         }
     }
 
+    /// Block or unblock goes at once (never queued behind a slower field save).
     private func block(_ blocked: Bool) async {
-        guard let person, canWrite, let db = store.state?.db else { return }
-        saving["blocked"] = .saving; problem = nil
+        guard let person, canWrite, let place = home ?? PageHub(store), place.isCurrent(in: store) else { return }
+        let number = saving.begin("blocked"); problem = nil
+        let installation = store.installation
         do {
-            _ = try await client.block(hub: store.hub, database: db, client: store.installation,
+            _ = try await client.block(hub: place.hub, database: place.db, client: installation,
                                        person: person.id, blocked: blocked)
-            saving["blocked"] = .saved
+            guard place.isCurrent(in: store) else { return }
+            saving.end("blocked", number, .saved)
             await changed()
-            markSaved("blocked")
+            markSaved("blocked", number)
         } catch {
-            saving["blocked"] = .failed(People.reason(error))
-            problem = People.reason(error)
+            guard place.isCurrent(in: store) else { return }
+            if saving.end("blocked", number, .failed(People.reason(error))) { problem = People.reason(error) }
         }
     }
 
+    /// Remove handle goes at once (never queued behind a slower field save).
     private func removeHandle(_ handle: PersonInput.HandleInput) async {
-        guard let person, canWrite, let db = store.state?.db else { return }
+        guard let person, canWrite, let place = home ?? PageHub(store), place.isCurrent(in: store) else { return }
         problem = nil
+        let installation = store.installation
         do {
-            _ = try await client.handle(hub: store.hub, database: db, client: store.installation,
+            _ = try await client.handle(hub: place.hub, database: place.db, client: installation,
                                         person: person.id, handle: handle, delete: true)
-            await changed()
         } catch {
+            guard place.isCurrent(in: store) else { return }
             problem = People.reason(error)
-            await changed()
+        }
+        guard place.isCurrent(in: store) else { return }
+        await changed()
+    }
+
+    /// Remove person, once: the confirmation's press removes after the writes before it, and a second press sends
+    /// nothing.
+    private func removePerson(_ person: PeopleSnapshot.Person) {
+        guard canWrite, removal == .confirming else { return }
+        removal = .removing; problem = nil
+        let before = writes
+        guard let place = home ?? PageHub(store), place.isCurrent(in: store) else { removal = .confirming; return }
+        writes = Task {
+            await before?.value
+            guard removal == .removing else { return }
+            guard place.isCurrent(in: store), store.writesNow else { removal = .confirming; return }
+            do {
+                _ = try await client.remove(hub: place.hub, database: place.db, client: store.installation, person: person.id)
+                guard removal == .removing, place.isCurrent(in: store) else { return }
+                removal = .idle
+                removed()
+            } catch {
+                guard removal == .removing, place.isCurrent(in: store) else { return }
+                problem = People.reason(error)
+                removal = .idle
+            }
         }
     }
 
-    private func removePerson(_ person: PeopleSnapshot.Person) async {
-        guard canWrite, let db = store.state?.db else { return }
-        problem = nil
-        do {
-            _ = try await client.remove(hub: store.hub, database: db, client: store.installation, person: person.id)
-            confirming = false
-            removed()
-        } catch {
-            problem = People.reason(error)
-            confirming = false
-        }
-    }
-
-    /// "Saved" stays for a moment, as every other control that saves itself.
-    private func markSaved(_ field: String) {
+    /// "Saved" stays for a moment, as every other control that saves itself, and goes only while it is still the mark
+    /// of this save.
+    private func markSaved(_ field: String, _ number: Int) {
         Task {
             try? await Task.sleep(for: .seconds(2))
-            if saving[field] == .saved { saving[field] = nil }
+            saving.fade(field, number)
         }
+    }
+}
+
+/// **The save marks of a page's fields** (Saving…, Saved, a refusal), each with the number of the save that set it.
+/// A save's answer, and the end of its "Saved" a moment later, change a field's mark only while the mark is still that
+/// save's: the 2-second end of an older save's "Saved" cleared the mark of a newer one, and an answer that came after the
+/// page was made again for another person or hub set a mark there.
+struct SaveMarks: Equatable {
+    private(set) var states: [String: SaveState] = [:]
+    private var owners: [String: Int] = [:]
+    private var last = 0
+
+    subscript(field: String) -> SaveState? { states[field] }
+
+    /// A save of this field starts: its mark is Saving…, and the number that this gives names the save.
+    mutating func begin(_ field: String) -> Int { set(field, .saving) }
+
+    /// The field's mark says this, as a save of its own (a refusal before anything went, or nothing): every save
+    /// before it is no longer the mark's.
+    @discardableResult mutating func set(_ field: String, _ state: SaveState?) -> Int {
+        last += 1
+        owners[field] = last
+        states[field] = state
+        return last
+    }
+
+    /// The save `number` of this field ended with `state`: the mark changes only while it is still that save's. True
+    /// when it changed.
+    @discardableResult mutating func end(_ field: String, _ number: Int, _ state: SaveState?) -> Bool {
+        guard owners[field] == number else { return false }
+        states[field] = state
+        return true
+    }
+
+    /// The moment after "Saved": the mark goes, only while it is still that save's "Saved".
+    mutating func fade(_ field: String, _ number: Int) {
+        if owners[field] == number, states[field] == .saved { states[field] = nil }
+    }
+
+    /// Every mark goes, and no save that is on its way changes one any more: their numbers never come again.
+    mutating func reset() {
+        states = [:]
+        owners = [:]
     }
 }

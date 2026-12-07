@@ -1,5 +1,6 @@
 import AppKit
 import FleetCore
+import Observation
 import SwiftUI
 
 /// The measures of a centered setup step. **Two sizes of one typeface on every page of a setup** (the owner, 26
@@ -26,32 +27,9 @@ enum SetupMetrics {
     /// The width of a step whose cards stand three in a row with a line under each name, the VPS page's: each line on
     /// one line at the step's one size.
     static let cardsWidth: CGFloat = 540
-    /// **The first run's welcome page** (`WelcomeView`; the owner's yes of 14 November 2026 to its moving mock, "I
-    /// like it!!", then "Yes, build it"): its title at 30 pt, the one size of the app over 26, because the page has
-    /// nothing else to say; the manager's mark at 100 pt and its six agents at 56 pt; the room from the team to the
-    /// title and from the title to the two ways; the cards' line marks at 18 pt in their 34-pt tile, and the prompt's
-    /// mark at 24 pt in the 48-pt tile of the page after the press.
-    static let welcomeTitleFont = Font.system(size: 30, weight: .semibold)
-    static let welcomeManager: CGFloat = 100, welcomeAgent: CGFloat = 56
-    static let welcomeTeamGap: CGFloat = 48, welcomeTitleGap: CGFloat = 32
-    static let wayTile: CGFloat = 34, wayMark: CGFloat = 18, promptMark: CGFloat = 24
-    /// The gap between the welcome page's two cards, as between the VPS page's (`CloudCards`).
-    static let wayGap: CGFloat = 14
-    /// The hairlines from the manager to its agents: the hairline of the approved fleet graph, white 0.22 at 1.5 pt.
-    static let teamLine = Color.white.opacity(0.22), teamLineWidth: CGFloat = 1.5
-    /// The small white dot that the manager sends down a line, once.
-    static let workDot: CGFloat = 5
-    /// The dot in the middle of a welcome mark (white 0.94) and its soft ring (white 0.2).
-    static let markDot = Color.white.opacity(0.94), markDotRing = Color.white.opacity(0.2)
-    /// How the marks' dots move toward the card under the pointer, and back: the mock's 0.28 s.
-    static let lookCurve = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.28)
-    /// **The least room a short window leaves the welcome page** (the smallest window, 960 × 560): the team, its lines and
-    /// their places take one scale down to this one, and the two gaps with them, so the page fits with no scroll.
-    static let welcomeLeastScale: CGFloat = 0.4
-    /// The box of the prompt on the page after the press: a field's look on the canvas (`FleetFieldBox`: white 0.05,
-    /// 14 pt at its sides on a setup step), 12 pt over and under its lines, and the canvas's hairline as its edge.
+    /// The box of a sign-in code (`SetupCode`): a field's look on the canvas (`FleetFieldBox`: white 0.05), and the
+    /// canvas's hairline as its edge.
     static let promptFill = Color.white.opacity(0.05)
-    static let promptPadding = EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)
     /// The height of a step's field: the app's field (`FleetFieldLook`) with the step's larger words.
     static let fieldHeight: CGFloat = 34
     /// The space between the mark, the title and what is under them.
@@ -101,7 +79,7 @@ struct SetupPage<Back: View, Step: View>: View {
                     .frame(maxWidth: .infinity, minHeight: window.size.height, alignment: .center)
             }
             .overlayPreferenceValue(SetupActionKey.self, alignment: .bottom) { action in
-                if scrolls, let action { SetupActionBar(action: action.view) }
+                if scrolls, let action { SetupActionBar(action: action) }
             }
         }
         // The wizard's steps on the page's own ground, so that a step that scrolls goes under them and not through them.
@@ -139,26 +117,37 @@ extension SetupPage where Back == EmptyView {
 struct SetupAction<Content: View>: View {
     @ViewBuilder var content: () -> Content
     @Environment(\.setupScrolls) private var scrolls
-    /// Its height under the content, which the step keeps for it while it stands at the bottom.
-    @State private var height: CGFloat = 34
+    /// Its height as it is drawn, under the content or in the bar, which the step keeps for it while it stands at the
+    /// bottom.
+    @State private var height = SetupActionHeight()
 
     init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
 
     var body: some View {
         if scrolls {
-            // Content that draws nothing (a button that only shows while it can be pressed) leaves no bar.
-            Color.clear.frame(height: height)
+            // The one copy is the bar's, which measures it (`SetupActionBar`): content that draws nothing (a button that
+            // only shows while it can be pressed) keeps no room and leaves no bar, and the button that comes later
+            // shows at once. Before, a step that began to scroll with nothing in it never showed its button.
+            Color.clear.frame(height: height.value)
                 .preference(key: SetupActionKey.self,
-                            value: height > 0 ? SetupActionView(view: AnyView(VStack(spacing: SetupMetrics.gap) { content() })) : nil)
+                            value: SetupActionView(view: AnyView(VStack(spacing: SetupMetrics.gap) { content() }), height: height))
         } else {
             VStack(spacing: SetupMetrics.gap) { content() }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height.value = $0 }
         }
     }
 }
 
-/// The way on that a step gives its page while it scrolls.
-struct SetupActionView { let view: AnyView }
+/// The height of a step's way on, as it was drawn last (`SetupAction`).
+@MainActor @Observable final class SetupActionHeight {
+    var value: CGFloat = 34
+}
+
+/// The way on that a step gives its page while it scrolls, and where its drawn height goes.
+struct SetupActionView {
+    let view: AnyView
+    let height: SetupActionHeight
+}
 
 struct SetupActionKey: PreferenceKey {
     static var defaultValue: SetupActionView? { nil }
@@ -166,22 +155,28 @@ struct SetupActionKey: PreferenceKey {
 }
 
 /// The way on at the window's bottom: on the page's own ground, with the list fading out under it, at the step's sizes.
+/// It measures what it draws for the room that its step keeps (`SetupAction`): a way on that draws nothing has no fade
+/// and no ground.
 private struct SetupActionBar: View {
-    let action: AnyView
+    let action: SetupActionView
 
     var body: some View {
+        let drawn = action.height.value > 0
         VStack(spacing: 0) {
-            LinearGradient(colors: [FleetStyle.canvas.opacity(0), FleetStyle.canvas], startPoint: .top, endPoint: .bottom)
-                .frame(height: 28).allowsHitTesting(false)
-            action
+            if drawn {
+                LinearGradient(colors: [FleetStyle.canvas.opacity(0), FleetStyle.canvas], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 28).allowsHitTesting(false)
+            }
+            action.view
                 .font(SetupMetrics.textFont)
                 .environment(\.fleetButtonText, SetupMetrics.text)
                 .environment(\.stepText, SetupMetrics.text)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: SetupMetrics.width)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { action.height.value = $0 }
                 .frame(maxWidth: .infinity)
-                .padding(.bottom, 24)
-                .background(FleetStyle.canvas)
+                .padding(.bottom, drawn ? 24 : 0)
+                .background(drawn ? FleetStyle.canvas : Color.clear)
         }
     }
 }
@@ -493,6 +488,43 @@ struct SetupBackShows: PreferenceKey {
 struct SetupFirstPage: PreferenceKey {
     static let defaultValue = false
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+/// The page leaves the wizard by its own Back and shows no × ("Adding <agent>", `SignalAddingPage`; the owner's "Back,
+/// as designed" of 2 December 2026): the × and its Esc are gone while it shows, and Esc is that Back's alone.
+struct SetupCloseHides: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
+/// **The × over the page of a wizard that fills the window** (`FleetView.addingWizard`): at the top right of the page's
+/// column, on Back's line. Esc is Back's where a Back stands (`SetupBackShows`), and ×'s on a first page
+/// (`SetupFirstPage`); a page that leaves by its own Back shows none (`SetupCloseHides`).
+struct SetupCloseOverlay: ViewModifier {
+    let close: () -> Void
+    /// Whose Esc is on the page (`WizardEsc`). It lives as long as the wizard's page in the window, so what a wizard's
+    /// last page said goes with the wizard: the next one begins with its own first page's words.
+    @State private var esc = WizardEsc()
+    @State private var hides = false
+
+    init(close: @escaping () -> Void) { self.close = close }
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) {
+                if !hides {
+                    SetupClose(action: close)
+                        .keyboardShortcut(esc.closes ? .cancelAction : nil)
+                        .frame(height: SetupMetrics.backLine)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.top, FleetSpace.lights + FleetSpace.top)
+                        .fleetColumn()
+                }
+            }
+            .onPreferenceChange(SetupBackShows.self) { shows in esc.back = shows }
+            .onPreferenceChange(SetupFirstPage.self) { isFirst in esc.first = isFirst }
+            .onPreferenceChange(SetupCloseHides.self) { hidden in hides = hidden }
+    }
 }
 
 /// **× at the top right of a wizard that fills the window** (the owner's yes of 12 November 2026 to its two pictures):

@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
 using Founderizer.Install;
 using Founderizer.Windows.Fleet;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -100,5 +102,146 @@ public sealed class PublisherTests
         Assert.IsTrue(new WindowsTailscale().IsTailscales());
         var notepad = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "notepad.exe");
         if (File.Exists(notepad)) Assert.IsFalse(Publisher.SignedBy(notepad, Signer.Organisation, Signer.Country));
+    }
+
+    /// <summary>The bug: <see cref="Publisher.ValidSignature"/> misreads <c>CRYPT_PROVIDER_SGNR</c> field alignment
+    /// (missing the verified timestamp countersigner), fails to walk <c>WTHelperGetProvCertFromChain</c> to the root,
+    /// or accepts an unsigned or one-byte-tampered file.</summary>
+    [TestMethod]
+    public void ValidSignatureExtractsChainRootAndTimestampFromStateDataAndRefusesUnsignedOrTamperedFiles()
+    {
+        using var signature = Publisher.ValidSignature(Microsofts);
+        Assert.IsNotNull(signature, "Microsoft's .NET runtime library carries a valid signature");
+        Assert.IsNotNull(signature.Root, "a CA-issued chain includes its root certificate");
+        Assert.IsGreaterThanOrEqualTo(2, signature.ChainLength);
+        Assert.IsTrue(signature.HasValidTimestamp, "Microsoft's .NET runtime library carries a verified timestamp countersignature");
+        Assert.IsTrue(signature.RevocationChecked, "whole-chain revocation succeeded on the reference file");
+        Assert.IsTrue(Publisher.Names(signature.Leaf, "Microsoft Corporation", "US"));
+        Assert.IsFalse(PublisherPolicy.IsArtifactSigning(signature));
+        Assert.IsTrue(PublisherPolicy.CanRunAsReference(signature));
+        Assert.IsFalse(Publisher.NeedsOnlineVerification(Microsofts), "non-Artifact-Signing DLL does not require online Artifact Signing retry");
+
+        using var withoutRevocation = Publisher.VerifySignature(Microsofts, wholeChainRevocation: false);
+        Assert.IsNotNull(withoutRevocation);
+        Assert.IsFalse(withoutRevocation.RevocationChecked, "VerifySignature(..., false) must report RevocationChecked == false");
+        Assert.IsNotNull(withoutRevocation.Root);
+        Assert.IsGreaterThanOrEqualTo(2, withoutRevocation.ChainLength);
+        Assert.IsTrue(withoutRevocation.HasValidTimestamp);
+        Assert.IsTrue(withoutRevocation.Leaf.RawDataMemory.Span.SequenceEqual(signature.Leaf.RawDataMemory.Span));
+
+        var unsigned = Path.Combine(scratch, "unsigned.dll");
+        File.WriteAllBytes(unsigned, RandomNumberGenerator.GetBytes(4096));
+        using var unsignedSig = Publisher.ValidSignature(unsigned);
+        Assert.IsNull(unsignedSig);
+        Assert.IsFalse(Publisher.NeedsOnlineVerification(unsigned));
+
+        var tampered = Path.Combine(scratch, "tampered.dll");
+        var bytes = File.ReadAllBytes(Microsofts);
+        bytes[bytes.Length / 3] ^= 0x01;
+        File.WriteAllBytes(tampered, bytes);
+        using var tamperedSig = Publisher.ValidSignature(tampered);
+        Assert.IsNull(tamperedSig);
+
+        using var missingSig = Publisher.ValidSignature(Path.Combine(scratch, "does-not-exist.dll"));
+        Assert.IsNull(missingSig);
+    }
+
+    /// <summary>The bug: <see cref="Publisher.Refusal"/> refuses a build whose <c>.exe</c> and nested <c>.dll</c> files
+    /// match the running signature, or accepts an unsigned binary, a one-byte-tampered binary, a different signer's
+    /// binary, or an invalid Artifact Signing reference.</summary>
+    [TestMethod]
+    public void RefusalPassesMatchingSignedBuildAndRefusesUnsignedTamperedDifferentSignerOrInvalidReference()
+    {
+        using var running = Publisher.ValidSignature(Microsofts);
+        Assert.IsNotNull(running);
+
+        var build = Path.Combine(scratch, "build");
+        var nested = Path.Combine(build, "nested");
+        Directory.CreateDirectory(nested);
+        File.Copy(Microsofts, Path.Combine(build, InstallFolder.AppName));
+        File.Copy(Microsofts, Path.Combine(nested, "Founderizer.Core.dll"));
+        File.WriteAllText(Path.Combine(build, "notes.txt"), "not a binary");
+
+        Assert.IsNull(Publisher.Refusal(build, running, out var checkedCount));
+        Assert.AreEqual(2, checkedCount, "every .exe and .dll at any depth is checked, and non-binaries are ignored");
+
+        var tampered = Path.Combine(nested, "tampered.dll");
+        var bytes = File.ReadAllBytes(Microsofts);
+        bytes[bytes.Length / 3] ^= 0x01;
+        File.WriteAllBytes(tampered, bytes);
+        var tamperedRefusal = Publisher.Refusal(build, running, out _);
+        Assert.IsNotNull(tamperedRefusal);
+        StringAssert.Contains(tamperedRefusal, "tampered.dll");
+        StringAssert.Contains(tamperedRefusal, "carries no signature");
+        File.Delete(tampered);
+
+        var unsigned = Path.Combine(build, "extra.exe");
+        File.WriteAllBytes(unsigned, RandomNumberGenerator.GetBytes(4096));
+        var unsignedRefusal = Publisher.Refusal(build, running, out _);
+        Assert.IsNotNull(unsignedRefusal);
+        StringAssert.Contains(unsignedRefusal, "extra.exe");
+        StringAssert.Contains(unsignedRefusal, "carries no signature");
+        File.Delete(unsigned);
+
+        // An Artifact-Signing-EKU reference that fails CanRunAsReference must be refused immediately without checking files.
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=Example Corp, O=Example Corp, C=US", key, HashAlgorithmName.SHA256);
+        var oids = new OidCollection
+        {
+            new Oid(PublisherPolicy.CodeSigningEku, null),
+            new Oid(PublisherPolicy.ArtifactSigningPublicTrustEku, null),
+            new Oid(string.Join('.', 1, 3, 6, 1, 4, 1, 311, 97, 999, 42), null),
+        };
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(oids, critical: false));
+        using var invalidArtifactLeaf = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        using var invalidReference = new VerifiedSignature(X509CertificateLoader.LoadCertificate(invalidArtifactLeaf.RawDataMemory.Span),
+                                                           root: null, chainLength: 1, hasValidTimestamp: false, revocationChecked: false);
+        var badRefusal = Publisher.Refusal(build, invalidReference, out var none);
+        Assert.IsNotNull(badRefusal);
+        Assert.AreEqual(0, none);
+
+        // Find a second validly-signed assembly with a distinct leaf certificate so different-signer refusal is always exercised.
+        var otherPath = FindDistinctSignedBinary(running);
+        if (otherPath is null)
+        {
+            Assert.Inconclusive("No second validly-signed assembly with a distinct leaf certificate was found beside the test host.");
+        }
+        else
+        {
+            var otherCopy = Path.Combine(build, "other.dll");
+            File.Copy(otherPath, otherCopy);
+            var differentRefusal = Publisher.Refusal(build, running, out _);
+            Assert.IsNotNull(differentRefusal);
+            StringAssert.Contains(differentRefusal, "other.dll");
+            StringAssert.Contains(differentRefusal, "not by the signer of this build");
+            File.Delete(otherCopy);
+        }
+    }
+
+    private static string? FindDistinctSignedBinary(VerifiedSignature reference)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var candidates = new List<string>
+        {
+            typeof(Assert).Assembly.Location,
+            typeof(JsonSerializer).Assembly.Location,
+        };
+        if (Environment.ProcessPath is { Length: > 0 } host) candidates.Add(host);
+        if (Directory.Exists(AppContext.BaseDirectory))
+        {
+            foreach (var dll in Directory.EnumerateFiles(AppContext.BaseDirectory, "*.dll"))
+            {
+                if (Path.GetFileName(dll).StartsWith("Founderizer.", StringComparison.OrdinalIgnoreCase)) continue;
+                candidates.Add(dll);
+            }
+        }
+        foreach (var path in candidates)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path) || !seen.Add(path)) continue;
+            using var candidate = Publisher.ValidSignature(path);
+            if (candidate is not null && !candidate.Leaf.RawDataMemory.Span.SequenceEqual(reference.Leaf.RawDataMemory.Span))
+                return path;
+        }
+        return null;
     }
 }

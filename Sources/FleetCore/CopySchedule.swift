@@ -72,23 +72,49 @@ public struct CopySchedule: Equatable, Sendable {
         case notUntil(Date)
     }
 
-    public func next(now: Date) -> Next {
+    /// **The schedule's one state now**, with the reason for each wait: only a wait that a failure holds back is a
+    /// retry, and a daily (or weekly) wait stays one when an old failure's hour is over. A time in the record that lies
+    /// further ahead of `now` than `clockSlack` (this Mac's clock went back) holds nothing back: a wait on it would
+    /// last as long as the clock was set back.
+    enum State: Equatable, Sendable {
+        case off, noFolder, due
+        /// A failure holds the next try back until then.
+        case retry(after: Date)
+        /// The last copy is still fresh until then.
+        case fresh(until: Date)
+    }
+
+    /// How far ahead of this Mac's clock a recorded time can be and still count (a small step back of the clock).
+    static let clockSlack: TimeInterval = 5 * 60
+
+    func state(now: Date) -> State {
         guard on else { return .off }
         guard hasFolder else { return .noFolder }
-        if let failedAt {
-            let again = failedAt.addingTimeInterval(Self.afterAFailure)
-            if now < again { return .notUntil(again) }
+        if let failedAt, failedAt <= now.addingTimeInterval(Self.clockSlack) {
+            let again = min(failedAt, now).addingTimeInterval(Self.afterAFailure)
+            if now < again { return .retry(after: again) }
         }
-        guard let keptAt else { return .due }
-        let again = keptAt.addingTimeInterval(every.seconds)
-        return now < again ? .notUntil(again) : .due
+        guard let keptAt, keptAt <= now.addingTimeInterval(Self.clockSlack) else { return .due }
+        let again = min(keptAt, now).addingTimeInterval(every.seconds)
+        return now < again ? .fresh(until: again) : .due
+    }
+
+    public func next(now: Date) -> Next {
+        switch state(now: now) {
+        case .off: .off
+        case .noFolder: .noFolder
+        case .due: .due
+        case .retry(let time), .fresh(let time): .notUntil(time)
+        }
     }
 
     public func isDue(now: Date) -> Bool { next(now: now) == .due }
 
     /// The one line a screen shows, in the owner's own terms, and never a promise this Mac cannot keep.
     public func says(now: Date, folder: String? = nil) -> String {
-        switch next(now: now) {
+        let where_ = folder.map { ", in \($0)" } ?? ""
+        let kept = keptAt.map { "Last kept \(CopySchedule.day.string(from: $0))\(where_)." } ?? "Nothing kept yet."
+        switch state(now: now) {
         case .off:
             return "Founderizer takes one by itself and puts it in a folder you choose."
         case .noFolder:
@@ -96,14 +122,10 @@ public struct CopySchedule: Equatable, Sendable {
         case .due:
             return keptAt == nil ? "The first copy is taken as soon as your hub answers."
                 : "A copy is due now, and Founderizer takes it as soon as your hub answers."
-        case .notUntil(let time):
-            let where_ = folder.map { ", in \($0)" } ?? ""
-            let kept = keptAt.map { "Last kept \(CopySchedule.day.string(from: $0))\(where_)." }
-                ?? "Nothing kept yet."
-            if failure != nil {
-                return kept + " The last one did not work, and Founderizer tries again after "
-                    + CopySchedule.clock.string(from: time) + "."
-            }
+        case .retry(let time):
+            return kept + " The last one did not work, and Founderizer tries again after "
+                + CopySchedule.clock.string(from: time) + "."
+        case .fresh(let time):
             // The day and never a time of day: nothing wakes this app up, so an hour here would be a promise
             // that only holds if he happens to be at his Mac.
             return kept + " The next is due \(CopySchedule.onlyTheDay.string(from: time)), and Founderizer takes "

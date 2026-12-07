@@ -79,13 +79,13 @@ struct CompanyRowsTests {
         func end() { print(String(format: "CompanyRowsTests held: %@ %.1f", name, Date().timeIntervalSince(began))) }
     }
 
-    /// A reading of a hub that knows the owner's name, and lists `company` while the fleet has Teams.
-    static func reading(db: String, teams: Bool) throws -> Data {
+    /// A reading of a hub that knows the owner's name, and lists `company` while the fleet has Teams, and `more`.
+    static func reading(db: String, teams: Bool, more: [String] = []) throws -> Data {
         let state: [String: Any] = [
             "schema_version": 1, "db": db, "time": Int(Date().timeIntervalSince1970),
             "agents": [["name": "manager", "role": "manager", "runtime": "claude", "can": [], "placed": true]],
             "tasks": [], "holds": [], "outcomes": [], "notes": [], "needs": [], "permissions": [], "messages": [],
-            "reports": [], "ui_features": teams ? [OwnerProfile.feature, CompanyProfile.feature] : [OwnerProfile.feature]]
+            "reports": [], "ui_features": (teams ? [OwnerProfile.feature, CompanyProfile.feature] : [OwnerProfile.feature]) + more]
         return try JSONSerialization.data(withJSONObject: state)
     }
 
@@ -669,15 +669,17 @@ struct CompanyRowsTests {
 
     /// **Name keeps its rules through the row type that it shares with Company** (the area's condition: no change of
     /// its behaviour), in one walk of its field: a click into it and out of it sends nothing, and a name that he typed
-    /// goes as the cursor leaves (so the click had SwiftUI's cursor); a name that the hub would refuse is the row's own
-    /// warning and goes nowhere; a good one goes on Return to `POST /ui/settings` as `owner.name`, and the row reads
-    /// `/ui/settings` again at once; nothing goes to the company. The bugs that it catches: each focus loss sends the
-    /// name that the field shows, which takes back a name that the Mac or his agent gave the fleet meanwhile; the shared
-    /// row takes Company's rule for Name (a name with a digit goes to the hub), or sends a name to the other route; the
-    /// row keeps the reading from before the save until General's next read.
+    /// goes as the cursor leaves (so the click had SwiftUI's cursor); a reading that the hub begins to offer while he types
+    /// (`default_models`) keeps his words and the cursor in the field and sends nothing; a name that the hub would refuse
+    /// is the row's own warning and goes nowhere; a good one goes on Return to `POST /ui/settings` as `owner.name`, and
+    /// the row reads `/ui/settings` again at once; nothing goes to the company. The bugs that it catches: each focus loss
+    /// sends the name that the field shows, which takes back a name that the Mac or his agent gave the fleet meanwhile;
+    /// a new reading of the hub blanks General and builds its sections again, so a half-typed name goes and the field
+    /// loses the cursor; the shared row takes Company's rule for Name (a name with a digit goes to the hub), or sends a
+    /// name to the other route; the row keeps the reading from before the save until General's next read.
     @Test func nameKeepsItsRulesThroughTheSharedRow() async throws {
         struct Seen: Sendable {
-            let first: String?, warned: Bool, refused: Int, saved: String?, readAgain: Bool, shown: String?,
+            let typing: Bool, first: String?, warned: Bool, refused: Int, saved: String?, readAgain: Bool, shown: String?,
                 companyPosts: Int
         }
         let (seen, screen) = try await ViewHost.onMainLoop(limit: 30) { () -> Seen in
@@ -698,6 +700,17 @@ struct CompanyRowsTests {
             try Self.focus("company-name", showing: "Example Labs", in: room)
             try Self.focus("owner-name", showing: "Alex", in: room)
             try Self.put("Ana", shown: "Ana", in: window)
+            // while he types, the hub offers the default models, which General reads from `/ui/settings` too: the round
+            // that reads them ends with his words and the cursor still in the field, and nothing sent
+            let name = Self.frame(of: "owner-name", in: window)
+            room.hub.give(try Self.reading(db: room.db, teams: true, more: [DefaultModels.feature]))
+            Self.fresh(room.store)
+            ViewHost.turn(5) { (room.store.reading("defaults.page") as DefaultModelsPage?) != nil }
+            let kept = Self.waitFor(2) {
+                ViewHost.fieldWords(in: window) == "Ana" && name.map { Self.ring(around: $0, in: window) } == true
+            }
+            let typing = kept && names().isEmpty
+            room.hub.give(try Self.reading(db: room.db, teams: true))
             try Self.focus("company-name", showing: "Example Labs", in: room)
             ViewHost.turn(5) { !names().isEmpty }
             let first = names().first ?? nil
@@ -718,9 +731,10 @@ struct CompanyRowsTests {
             }
             let shown = { (room.store.reading("profile.page") as OwnerProfilePage?)?.name?.value }
             ViewHost.turn(5) { readsAgain() && shown() == "Sam" }
-            return Seen(first: first, warned: warned, refused: refused, saved: names().last ?? nil,
+            return Seen(typing: typing, first: first, warned: warned, refused: refused, saved: names().last ?? nil,
                         readAgain: readsAgain(), shown: shown(), companyPosts: room.posts("/ui/company").count)
         }
+        #expect(seen.typing, "a reading that the hub begins to offer keeps his words and the cursor, and sends nothing")
         #expect(seen.first == "Ana", "a click in and out sent nothing, and a typed name went as the cursor left")
         #expect(seen.warned, "Name's own words for a name that the hub would refuse")
         #expect(seen.refused == 0, "and nothing goes")

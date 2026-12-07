@@ -78,7 +78,11 @@ public static partial class Screens
         // FleetView.needsWaiting, F12): the request left Needs you at his answer, so the count is one less from then, and
         // back after Undo; the hub's own count goes down once its reading has the answer.
         var sent = s.AnswersOnTheirWay();
-        var answering = fleet is null ? 0 : fleet.Needs.Count(n => n.IsOpen && sent.Contains(n.Id));
+        // a card that he set aside (need_later) is not in the hub's count, so his answer to it takes nothing off; one that
+        // he sets aside now leaves the count at his press, as an answer does (the Mac's needsWaiting)
+        var later = s.LaterOnTheirWay();
+        var answering = fleet is null ? 0
+            : fleet.Needs.Count(n => n.IsActiveOpen(fleet.Time) && (sent.Contains(n.Id) || later.ContainsKey(n.Id)));
         var relevant = s.ScreenDB?.TasksForNeeds(s);
         var needFleet = fleet is not null && relevant is not null ? fleet with { Tasks = relevant, Recent = [] } : fleet;
         var count = needFleet is null ? 0 : Math.Max(0, Activity.NeedsYouCount(needFleet, relevant is null ? s.EndedTasks : null) - answering);
@@ -345,7 +349,7 @@ public static partial class Screens
     {
         var taken = s.AnswersTaken.GetValueOrDefault(need.Id);
         // his answer that waits with Undo shows as an answer on its way (OwnerStore.Hold)
-        var held = s.HeldOn(need.Id);
+        var held = s.AnswerHeldOn(need.Id);
         var onItsWay = held?.Shown ?? s.AnswerOnItsWay(need.Id) ?? taken;
         var inWords = onItsWay?.AnswersInWords ?? need.AnsweredInWords;
         var ended = !need.IsOpen || onItsWay is not null;
@@ -770,10 +774,15 @@ public static partial class Screens
         // that waits with Undo leaves the lane as an answer on its way does, and the next request comes to hand; the
         // badge under it holds the Undo (AnswerBadgeModel). The Mac of 0.1.435 kept it at hand for its 5 seconds.
         var sent = s.AnswersOnTheirWay();
-        var window = s.ScreenDB?.VisibleNeeds(s, sent, chosen, order, limit);
+        // owner feature need_later: a card that he set aside is in the row "N later" until its time, not in the lane, and
+        // one that he sets aside now goes there at his press with the time that he chose
+        var setAside = s.LaterOnTheirWay();
+        var asleep = (fleet?.Needs ?? []).Where(n => (n.IsLater(hubNow) || n.IsOpen && setAside.ContainsKey(n.Id)) && !sent.Contains(n.Id))
+            .Select(n => n.Id).ToHashSet();
+        var window = s.ScreenDB?.VisibleNeeds(s, sent, asleep, chosen, order, limit);
         var needs = window?.Rows ?? fleet?.Needs ?? [];
         var all = needs.Concat((fleet?.AnsweredNeeds ?? []).Where(a => needs.All(n => n.Id != a.Id))).ToList();
-        var lane = new NeedsLane(all, hubNow, context, sent);
+        var lane = new NeedsLane(all, hubNow, context, sent, later: setAside);
         var openIds = window?.Order ?? lane.Open.Select(n => n.Id).ToList();
         var hand = NeedsLane.AtHand(chosen, order ?? openIds, openIds);
         var slice = s.ScreenDB?.TasksForNeeds(s);
@@ -825,10 +834,20 @@ public static partial class Screens
         // A request that he chose and that ended in another way (the agent took it back, he answered it on his phone, or he
         // opened it from the answered ones) stays at hand with the check of its answer until he chooses another
         // (NeedStep.answers). **One that his answer here sent away is no such request** (the Mac's NeedsBoard.settle): the
-        // one that stood under it comes to hand, and the page keeps that one as its choice (NeedsModel.Choice).
-        var sentAway = chosen is { } gone && sent.Contains(gone) && !openIds.Contains(gone);
+        // one that stood under it comes to hand, and the page keeps that one as its choice (NeedsModel.Choice). **Nor is one
+        // that he set aside here** (owner feature `need_later`; picture 2-after-later.png): it stood in the lane as it was
+        // (<paramref name="order"/>) and is in "N later" now, so the one under it comes to hand. One that he picks from "N
+        // later" was not in the lane before, and stands at hand.
+        var sentAway = chosen is { } gone && !openIds.Contains(gone) &&
+                       (sent.Contains(gone) || setAside.ContainsKey(gone) && order?.Contains(gone) == true);
         var endedChoice = chosen is { } c && !openIds.Contains(c) && !sentAway ? all.FirstOrDefault(n => n.Id == c) : null;
         var atHand = endedChoice ?? (hand is { } h ? lane.Open.FirstOrDefault(n => n.Id == h) : null);
+        // the list of "N later" (picture 2-after-later.png): each card's title, and its agent with its time, the time of
+        // his press before the reading's; the card in view has the light fill
+        var later = lane.Later.Select(n => new LaterRowModel("later-" + n.Id, n.Id, n.Title,
+            $"{s.Names.Label(n.By)} · {NeedLater.BackAt(setAside.TryGetValue(n.Id, out var until) ? until : n.LaterUntil ?? hubNow, hubNow, context)}",
+            waits.GetValueOrDefault(n.Id) is { Count: > 0 } agents ? NeedsLane.WaitWords(agents, s.Names) : null,
+            atHand?.Id == n.Id)).ToList();
         // the badge of his held answer under the request at hand, where he gave it on this page (the owner, 26 November
         // 2026: "it should be somewhere in the same area where I just clicked the card")
         var badge = s.HeldOnAPage() is { Place.Kind: PageKind.Needs } held ? AnswerBadgeModel.Of(s, held) : null;
@@ -839,6 +858,8 @@ public static partial class Screens
             OpenCount = openIds.Count + ownerTasks.Count,
             Cards = ValueList.Of(cards),
             Order = ValueList.Of(openIds),
+            LaterWords = later.Count == 0 ? null : $"{later.Count} later",
+            Later = ValueList.Of(later),
             EndedCount = lane.EndedCount,
             EndedWords = $"{lane.EndedCount} answered",
             Ended = ValueList.Of(ended),
@@ -852,7 +873,7 @@ public static partial class Screens
     {
         var hubNow = s.Fleet?.Time ?? s.HubNow(now);
         var taken = s.AnswersTaken.GetValueOrDefault(need.Id);
-        var held = s.HeldOn(need.Id);
+        var held = s.AnswerHeldOn(need.Id);
         var onItsWay = held?.Shown ?? s.AnswerOnItsWay(need.Id) ?? taken;
         var ended = !need.IsOpen || onItsWay is not null;
         var todo = need.AsksForSecret || need.Gives ? "" : need.Todo;
@@ -863,11 +884,16 @@ public static partial class Screens
         var answer = (onItsWay?.Text ?? need.Answer ?? "").Trim();
         var (questions, at) = Asked(s, need, ended);
         var later = at > 0;
+        // a card set aside in view (owner feature `need_later`, brief M4): "· back at 18:00" after who asks, with the time
+        // of his press that waits or goes before the reading's
+        var back = !need.IsOpen ? null : s.LaterOnTheirWay().TryGetValue(need.Id, out var pressed) ? pressed
+            : need.IsLater(hubNow) ? need.LaterUntil : null;
         return new RequestStep
         {
             Id = need.Id,
             Mark = MarkLook.Of(s.MarkOf(need.By), s.StatusOf(need.By, now).MarkState, moves: false),
-            From = $"{s.Names.Label(need.By)} · {TimeWords.Age(need.Raised, hubNow, context)}",
+            From = $"{s.Names.Label(need.By)} · {TimeWords.Age(need.Raised, hubNow, context)}" +
+                   (back is { } time ? " · " + NeedLater.BackAt(time, hubNow, context) : ""),
             Waits = waits.Count > 0,
             WaitWords = NeedsLane.WaitWords(waits, s.Names),
             Title = later ? questions[at].Question : need.Title,
@@ -885,6 +911,11 @@ public static partial class Screens
             Todo = todo.Length > 0 && !later ? todo : null,
             TodoLabel = "What it needs from you",
             Ended = ended,
+            // owner feature need_later: the clock at the end of the line of who asks, while the request is open and no
+            // answer of his is on its way (the Mac's NeedsBoard.tools), and while no request of the card waits unsent
+            // (refused, stopped, or saved at a start), where its rows would do nothing (AnswerHolds.HoldLater): only
+            // Try again or Discard moves that one (the verdict's should 2)
+            LaterShows = !ended && s.Offers(NeedLater.Feature) && !s.WaitsUnsent(need.Id),
             AnswerWords = answer.Length == 0 ? "Answered" : answer,
             AnsweredInWords = inWords,
             AnswerMark = AnsweredMark(s, need, inWords, now),
@@ -2150,6 +2181,16 @@ public sealed record NeedCardRow
 
 public sealed record EndedRowModel(string Key, long Id, string Title, string Agent, string AgentLabel, MarkLook Mark, string? Badge);
 
+/// <summary>A card of the list of "N later" (owner feature `need_later`; picture 2-after-later.png and the brief's M3): its
+/// title on line 1, and on line 2 its agent and its time, "Fleet Manager · back at 18:00" (<see cref="NeedLater.BackAt"/>),
+/// with the orange hourglass at the end while an agent's work waits on it (<see cref="WaitWords"/>, null for none).
+/// <see cref="InView"/>: it is the request at hand, which has the light fill. A press puts the card at hand.</summary>
+public sealed record LaterRowModel(string Key, long Id, string Title, string Line, string? WaitWords, bool InView)
+{
+    /// <summary>What Narrator reads of the card: its two lines.</summary>
+    public string Spoken => $"{Title}, {Line}";
+}
+
 public sealed record EndedDayModel(string Day, ValueList<EndedRowModel> Rows);
 
 public sealed record NeedsModel
@@ -2160,6 +2201,11 @@ public sealed record NeedsModel
     public ValueList<NeedCardRow> Cards { get; init; } = ValueList<NeedCardRow>.Empty;
     /// <summary>The lane's order of the open requests: give it back as the order when the next model is built.</summary>
     public ValueList<long> Order { get; init; } = ValueList<long>.Empty;
+    /// <summary>The row under the lane that opens the cards that he set aside ("2 later"), null while there is none
+    /// (owner feature `need_later`).</summary>
+    public string? LaterWords { get; init; }
+    /// <summary>The cards that he set aside, the soonest first.</summary>
+    public ValueList<LaterRowModel> Later { get; init; } = ValueList<LaterRowModel>.Empty;
     public int EndedCount { get; init; }
     public string EndedWords { get; init; } = "";
     public ValueList<EndedDayModel> Ended { get; init; } = ValueList<EndedDayModel>.Empty;
@@ -2192,15 +2238,19 @@ public sealed record AnswerBadgeModel
     public string Title { get; init; } = "";
     /// <summary>An option that he pressed or ticked: a check before the words. His own words have none.</summary>
     public bool Check { get; init; }
+    /// <summary>A card that he set aside (owner feature `need_later`): a clock before the words, "Back at 18:00".</summary>
+    public bool Clock { get; init; }
     /// <summary>The words of the folded card's answer line, or "Answered" for files alone.</summary>
     public string Words { get; init; } = "";
     public bool FilesAlone { get; init; }
     public string UndoWords => "Undo";
-    /// <summary>What an assistive app reads of the badge (the Mac's accessibility label).</summary>
-    public string Spoken => $"{Title}, answered: {Words}";
+    /// <summary>What an assistive app reads of the badge (the Mac's accessibility label): "&lt;title&gt;, Back at 18:00" for a
+    /// card set aside, which is no answer.</summary>
+    public string Spoken => Clock ? $"{Title}, {Words}" : $"{Title}, answered: {Words}";
     /// <summary>What an assistive app hears as the request leaves Needs you (the Mac's Look.announced): "Answered" alone
-    /// only for files alone, also where his own words are "Answered".</summary>
-    public string Announced => FilesAlone ? Words : $"Answered: {Words}";
+    /// only for files alone, also where his own words are "Answered"; the words alone for a card set aside ("Back at
+    /// 18:00").</summary>
+    public string Announced => FilesAlone || Clock ? Words : $"Answered: {Words}";
 
     /// <summary>The badge of <paramref name="held"/>, or null where its request is not in the reading.</summary>
     public static AnswerBadgeModel? Of(StoreState s, HeldAnswer held)
@@ -2212,7 +2262,8 @@ public sealed record AnswerBadgeModel
             Need = held.Need,
             Place = place,
             Title = need.Title,
-            Check = !held.Shown.AnswersInWords,
+            Check = !held.Shown.AnswersInWords && held.Answer.Kind != CardAnswerKind.Later,
+            Clock = held.Answer.Kind == CardAnswerKind.Later,
             Words = words.Length == 0 ? "Answered" : words,
             FilesAlone = words.Length == 0,
         };
@@ -2245,6 +2296,17 @@ public sealed record RequestStep
     public string? Todo { get; init; }
     public string TodoLabel { get; init; } = "";
     public bool Ended { get; init; }
+    /// <summary>The clock at the end of the line of who asks, which opens the menu of Later (owner feature `need_later`;
+    /// the Mac's NeedLaterButton): only on a hub that names the feature, while the request is open and no answer of his is
+    /// on its way.</summary>
+    public bool LaterShows { get; init; }
+    /// <summary>The clock's words: its hover and its name for Narrator.</summary>
+    public string LaterWords => NeedLater.ButtonWords;
+    /// <summary>**The key L opens the clock's menu** only where the clock shows (<see cref="LaterShows"/>), on the request
+    /// that is on the screen now (<paramref name="shown"/>), and never while the focus is in a text box, whose letter it is
+    /// (<paramref name="inText"/>). A card that shows no clock, such as one whose answer of his is on its way, opens no
+    /// menu, now or when the clock comes back (the brief's B5).</summary>
+    public bool LaterKey(bool shown, bool inText) => shown && !inText && LaterShows;
     public string AnswerWords { get; init; } = "";
     /// <summary>He answered in his own words: the answer under it has no check (NeedAnswered), as a press has.</summary>
     public bool AnsweredInWords { get; init; }

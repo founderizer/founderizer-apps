@@ -480,6 +480,16 @@ struct GoogleTests {
         }
     }
 
+    /// A Connect that the owner cancels while the listener opens ends with the cancel: it neither hangs on the
+    /// listener's state nor hands back a listener that nobody stops.
+    @Test func aCancelledOpenEndsWithTheCancel() async throws {
+        let opening = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await GoogleLoopback.open()
+        }
+        await #expect(throws: CancellationError.self) { _ = try await opening.value }
+    }
+
     @Test func theLoopbackStopsAtTheTimeLimit() async throws {
         let loopback = try await GoogleLoopback.open()
         await #expect(throws: GoogleConnectError.timeLimit) { try await loopback.code(state: "abc", limit: .milliseconds(50)) }

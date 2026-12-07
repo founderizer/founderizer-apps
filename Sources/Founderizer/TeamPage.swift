@@ -1,6 +1,71 @@
 import FleetCore
 import SwiftUI
 
+/// **The queue of the rules' saves and deletes** (`TeamModel`), one request of each rule in it at a time, in the order
+/// in which they came. Each rule in the queue has one intent, a save or a delete, and the version of its newest request.
+/// **A save never takes the place of a delete that waits or goes**: Delete rule leaves the editor, and the editor's
+/// own save on leaving (`RuleEditor.onDisappear`, of a rule with a change) took the rule out of the set of deletes, so
+/// the queue saved the rule that he had deleted. A delete that failed is kept (`retriesDelete`), so that Try again
+/// deletes again; a later save of the rule takes its place. Generic over the key, so its steps are read alone.
+struct RuleWriteQueue<Key: Hashable> {
+    enum Intent: Equatable { case save, delete }
+
+    /// The head of the queue: its rule, what it does and the version of the request that it sends.
+    struct Turn: Equatable {
+        let key: Key
+        let intent: Intent
+        let version: Int
+    }
+
+    private(set) var order: [Key] = []
+    private var intents: [Key: Intent] = [:]
+    private var versions: [Key: Int] = [:]
+    private var failedDeletes: Set<Key> = []
+
+    var next: Turn? {
+        guard let key = order.first, let intent = intents[key], let version = versions[key] else { return nil }
+        return Turn(key: key, intent: intent, version: version)
+    }
+
+    func contains(_ key: Key) -> Bool { intents[key] != nil }
+    /// A delete of the rule waits or goes.
+    func deletes(_ key: Key) -> Bool { intents[key] == .delete }
+    /// The last delete of the rule failed: Try again deletes again.
+    func retriesDelete(_ key: Key) -> Bool { failedDeletes.contains(key) }
+    func version(of key: Key) -> Int? { versions[key] }
+    /// The request of `turn` is still the rule's newest.
+    func isNewest(_ turn: Turn) -> Bool { versions[turn.key] == turn.version }
+
+    /// A request of the rule comes in, at the end of the queue or in the place of the rule's older one. False for a save
+    /// while a delete of the rule waits or goes: nothing changes.
+    @discardableResult mutating func enqueue(_ key: Key, _ intent: Intent) -> Bool {
+        if intent == .save, intents[key] == .delete { return false }
+        versions[key, default: 0] += 1
+        intents[key] = intent
+        failedDeletes.remove(key)
+        if !order.contains(key) { order.append(key) }
+        return true
+    }
+
+    /// The turn was sent, and was its rule's newest request: it leaves the queue, and a delete whose outcome lets him try
+    /// again stays for Try again. False, with no change, when a newer request of the rule came meanwhile: it goes next.
+    @discardableResult mutating func finish(_ turn: Turn, retries: Bool) -> Bool {
+        guard isNewest(turn), order.first == turn.key else { return false }
+        drop(turn.key)
+        if turn.intent == .delete && retries { failedDeletes.insert(turn.key) }
+        return true
+    }
+
+    /// The rule leaves the queue with nothing sent (its edit is gone).
+    mutating func drop(_ key: Key) {
+        order.removeAll { $0 == key }
+        intents[key] = nil
+        failedDeletes.remove(key)
+    }
+
+    mutating func removeAll() { self = RuleWriteQueue() }
+}
+
 /// The agent pages' reading of the profiles, and the edits of their rules. Each rule saves itself: after 2 seconds
 /// without typing, and on Done or Back. Saves go one at a time through the store; a newer text of a rule that still
 /// waits replaces the older one. A save sends every section of the version that the edit knows, with only this rule
@@ -20,11 +85,12 @@ final class TeamModel {
     private(set) var reading: ProfileReading = .loading
     private(set) var edits: [EditKey: ProfileSectionEdit] = [:]
     private(set) var states: [EditKey: SaveState] = [:]
-    private var order: [EditKey] = []
-    private var versions: [EditKey: Int] = [:]
-    /// Rules to delete. A failed delete stays here, so that Retry deletes again.
-    private var deleting: Set<EditKey> = []
-    private var draining = false
+    /// The saves and deletes that wait or go, one of each rule (`RuleWriteQueue`).
+    private var queue = RuleWriteQueue<EditKey>()
+    /// The one drain of the queue that goes on, and the generation of the edits that it works for: `clear` cancels it,
+    /// and an answer that comes after a clear changes no edit of the new generation.
+    @ObservationIgnored private var drainer: Task<Void, Never>?
+    @ObservationIgnored private var generation = 0
     /// The save that waits for the hub's answer: its Retry sends the same request again.
     private var unanswered: (key: EditKey, id: UUID)?
     private var context = ""
@@ -87,7 +153,7 @@ final class TeamModel {
 
     /// The edit of a rule for its editor: the one with the owner's unsaved text, else a new one from the profile.
     func begin(_ key: EditKey) {
-        if let edit = edits[key], edit.isChanged || order.contains(key) || states[key]?.retries == true { return }
+        if let edit = edits[key], edit.isChanged || queue.contains(key) || states[key]?.retries == true { return }
         guard let profile = profile(key.agent), let edit = ProfileSectionEdit(profile: profile, id: key.id) else { return }
         if edits[key] != edit { edits[key] = edit }
     }
@@ -107,7 +173,10 @@ final class TeamModel {
 
     /// Saves a rule: at once when nothing else is sent, else after the requests before it. **Not while its words hold a
     /// key that waits for the owner's choice** (`holdsKey`): the question stands over its editor, and false comes back.
+    /// **Nothing while the rule's delete waits or goes** (`RuleWriteQueue`): the editor's save as it closes after Delete
+    /// rule is no save.
     @discardableResult func save(_ key: EditKey, store: FleetStore) -> Bool {
+        if queue.deletes(key) { return true }
         if holdsKey(key, store: store) {
             store.heldKey = HeldKey(composer: Self.guardKey(key), hold: .text)
             return false
@@ -123,19 +192,21 @@ final class TeamModel {
     /// in the rule's words, as `save`.
     @discardableResult func retry(_ key: EditKey, store: FleetStore) -> Bool {
         if let unanswered, unanswered.key == key { Task { await store.retry(request: unanswered.id) }; return true }
-        if deleting.contains(key) { enqueue(key, deleting: true, store: store); return true }
+        if queue.deletes(key) || queue.retriesDelete(key) { enqueue(key, deleting: true, store: store); return true }
         return save(key, store: store)
     }
 
     /// Drops a new rule that the owner did not add.
     func discard(_ key: EditKey) {
-        guard edits[key]?.isNew == true, !order.contains(key) else { return }
+        guard edits[key]?.isNew == true, !queue.contains(key) else { return }
         edits[key] = nil; states[key] = nil; keyKept.remove(key)
     }
 
-    /// Removes every edit: after a refused login text, and on another hub or hub generation.
+    /// Removes every edit: after a refused login text, and on another hub or hub generation. The drain that goes on
+    /// stops: what its request gets back changes nothing here.
     func clear() {
-        edits = [:]; states = [:]; order = []; deleting = []; versions = [:]; unanswered = nil; keyKept = []
+        drainer?.cancel(); drainer = nil; generation += 1
+        edits = [:]; states = [:]; queue.removeAll(); unanswered = nil; keyKept = []
     }
 
     // MARK: A key in a rule's words
@@ -172,12 +243,12 @@ final class TeamModel {
     }
 
     private func enqueue(_ key: EditKey, deleting removing: Bool, store: FleetStore) {
-        guard edits[key] != nil else { return }
-        versions[key, default: 0] += 1
-        if removing { deleting.insert(key) } else { deleting.remove(key) }
+        guard edits[key] != nil, queue.enqueue(key, removing ? .delete : .save) else { return }
         set(.saving, for: key)
-        if !order.contains(key) { order.append(key) }
-        if !draining { Task { await drain(store: store) } }
+        if drainer == nil {
+            let generation = generation
+            drainer = Task { await drain(store: store, generation: generation) }
+        }
     }
 
     /// A rule's save state, **with the motion of its line** (`SaveState.motion`): a failure's line and Try again come
@@ -186,25 +257,30 @@ final class TeamModel {
         withAnimation(SaveState.motion(from: states[key], to: state)) { states[key] = state }
     }
 
-    private func drain(store: FleetStore) async {
-        guard !draining else { return }
-        draining = true; defer { draining = false }
+    /// The edits of `generation` are still the model's: no clear came since.
+    private func live(_ generation: Int) -> Bool { !Task.isCancelled && self.generation == generation }
+
+    private func drain(store: FleetStore, generation: Int) async {
+        defer { if self.generation == generation { drainer = nil } }
         // The outcome of a save that a newer request of the same rule followed: it stays when there is nothing more to send.
         var earlier: [EditKey: SaveState] = [:]
-        while let key = order.first {
-            guard let edit = edits[key] else { order.removeFirst(); deleting.remove(key); set(nil, for: key); continue }
-            let version = versions[key], removing = deleting.contains(key)
+        while live(generation), let turn = queue.next {
+            let key = turn.key, removing = turn.intent == .delete
+            guard let edit = edits[key] else { queue.drop(key); set(nil, for: key); continue }
             let state: SaveState?
             if !removing && !edit.isChanged { state = earlier[key] }
             else if let problem = edit.problem(deleting: removing) { state = .failed(problem) }
-            else { state = await send(edit, key: key, deleting: removing, store: store) }
-            // A newer text of this rule waits: it goes next.
-            guard versions[key] == version else { earlier[key] = state; continue }
-            order.removeFirst()
-            if state?.retries != true { deleting.remove(key) }
+            else { state = await send(edit, key: key, deleting: removing, store: store, generation: generation) }
+            guard live(generation) else { return }
+            // A newer request of this rule waits: it goes next.
+            guard queue.finish(turn, retries: state?.retries == true) else { earlier[key] = state; continue }
             set(state, for: key)
             if state == .saved {
-                Task { try? await Task.sleep(for: .seconds(3)); if states[key] == .saved, versions[key] == version { states[key] = nil } }
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(3))
+                    guard let self, self.generation == generation else { return }
+                    if self.states[key] == .saved, self.queue.version(of: key) == turn.version { self.states[key] = nil }
+                }
             }
         }
     }
@@ -212,13 +288,15 @@ final class TeamModel {
     /// One save or delete of a rule, again on the newer version after each 409 that a change elsewhere caused. nil when
     /// the words to send hold a key that waits for the owner's choice (`holdsKey`): words that he wrote after the save
     /// came into the queue, while the requests before it or a 409 waited. Nothing goes, and his editor asks him.
-    private func send(_ first: ProfileSectionEdit, key: EditKey, deleting removing: Bool, store: FleetStore) async -> SaveState? {
+    private func send(_ first: ProfileSectionEdit, key: EditKey, deleting removing: Bool, store: FleetStore,
+                      generation: Int) async -> SaveState? {
         var edit = first
         var words = String(l10n: "Not saved.")
         for _ in 0..<3 {
             if !removing && holdsKey(edit, key: key, store: store) { return nil }
             guard let payload = try? edit.payload(deleting: removing) else { return .failed(String(l10n: "The hub cannot take this profile. Check the rule.")) }
             var result = await store.save(edit.command, note: payload, queue: false)
+            guard live(generation) else { return nil }
             if case .unconfirmed(let id) = result {
                 unanswered = (key, id)
                 // Its row and the rule's editor say it, so the window's request line leaves it out on Behaviour
@@ -226,8 +304,9 @@ final class TeamModel {
                 store.pendingInItsRow = (id, key.agent, .behaviour)
                 set(.failed(String(l10n: "The hub has not answered. Try again sends the same request.")), for: key)
                 result = await store.answer(to: id)
-                unanswered = nil
                 if store.pendingInItsRow?.id == id { store.pendingInItsRow = nil }
+                guard live(generation) else { return nil }
+                unanswered = nil
                 set(.saving, for: key)
             }
             switch result {
@@ -238,7 +317,9 @@ final class TeamModel {
             case .conflict(let reason):
                 words = reason
                 // The same version: the 409 was for another reason.
-                guard let list = await read(store), let profile = list.profiles.first(where: { $0.agent == key.agent }),
+                let list = await read(store)
+                guard live(generation) else { return nil }
+                guard let list, let profile = list.profiles.first(where: { $0.agent == key.agent }),
                       profile.sha256 != edit.baseSHA256 else { return .failed(words) }
                 var current = edits[key] ?? edit
                 switch current.rebase(on: profile) {

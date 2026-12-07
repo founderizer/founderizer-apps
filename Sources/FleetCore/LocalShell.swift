@@ -4,9 +4,9 @@ import Foundation
 /// One program on this Mac, its whole output and its status.
 ///
 /// The install of a machine of a fleet runs `ssh` here, and the installer on an always-on Mac runs the join line
-/// and `verify` there. Both need the same three things: the input written and then closed (which is how a Tailscale
-/// key reaches a machine without ever standing in an argument), output that is bounded, and a program that is stopped
-/// when it takes too long.
+/// and `verify` there. Both need the same three things: the input written beside the read and then closed (which is how
+/// a Tailscale key reaches a machine without ever standing in an argument, without deadlocking full pipes), output that
+/// is bounded, and a program that is stopped when it takes too long.
 public enum LocalShell {
     /// The most output that an answer keeps whole, unless a run asks for more. More output than this gives a cut
     /// answer, which keeps the first half and the last half, so that the last lines, where a program prints its result,
@@ -51,48 +51,64 @@ public enum LocalShell {
         }
     }
 
-    /// `limit`: the most output that the answer keeps (`outputLimit`). A run that needs more says so, because more
-    /// output than the limit gives a cut answer.
+    /// **One run.** `limit`: the most output that the answer keeps (`outputLimit`); more output than the limit gives a
+    /// cut answer. When `stopsOnCancel` is true, cancelling the awaiting task stops the program (SIGTERM, and SIGKILL
+    /// five seconds later) and throws `CancellationError`, and an already-cancelled task starts nothing. When false
+    /// (the default, for root steps and gates that must finish once started), cancellation lets the run complete up to
+    /// `timeout`.
     public static func run(_ executable: String, _ arguments: [String], stdin: Data? = nil,
-                           timeout: Double = 600, limit: Int = outputLimit) async throws -> Answer {
+                           timeout: Double = 600, limit: Int = outputLimit,
+                           stopsOnCancel: Bool = false) async throws -> Answer {
+        let child = Child()
         // A thread of its own, never a shared pool: the run waits for its program as long as `timeout`, and a pool that
         // is full (30 November 2026: with the display off, each thread of the global pool stood in AppKit's
         // animations) held back the start of the run, and the read of its output, for as long.
-        try await withCheckedThrowingContinuation { continuation in
-            let thread = Thread {
-                do {
-                    continuation.resume(returning: try blocking(executable, arguments, stdin: stdin, timeout: timeout,
-                                                                limit: limit))
-                } catch { continuation.resume(throwing: error) }
+        let start: @Sendable () async throws -> Answer = {
+            try await withCheckedThrowingContinuation { continuation in
+                let thread = Thread {
+                    do {
+                        continuation.resume(returning: try blocking(executable, arguments, stdin: stdin,
+                                                                    timeout: timeout, limit: limit, child: child))
+                    } catch { continuation.resume(throwing: error) }
+                }
+                thread.name = "LocalShell run"
+                thread.start()
             }
-            thread.name = "LocalShell run"
-            thread.start()
+        }
+        guard stopsOnCancel else { return try await start() }
+        return try await withTaskCancellationHandler {
+            try await start()
+        } onCancel: {
+            child.stop(.cancelled)
         }
     }
 
     /// One shell program, with the Homebrew folders in PATH: a Mac's own Python, git and tmux are there, and a
     /// non-interactive session does not have them otherwise.
     public static func sh(_ program: String, stdin: Data? = nil, timeout: Double = 600,
-                          limit: Int = outputLimit) async throws -> Answer {
+                          limit: Int = outputLimit, stopsOnCancel: Bool = false) async throws -> Answer {
         try await run("/bin/sh", ["-c", "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; export PATH; " + program],
-                      stdin: stdin, timeout: timeout, limit: limit)
+                      stdin: stdin, timeout: timeout, limit: limit, stopsOnCancel: stopsOnCancel)
     }
 
     private static func blocking(_ executable: String, _ arguments: [String], stdin: Data?,
-                                 timeout: Double, limit: Int) throws -> Answer {
-        let child = Process(), output = Pipe(), input = Pipe()
-        child.executableURL = URL(fileURLWithPath: executable)
-        child.arguments = arguments
-        child.standardOutput = output
-        child.standardError = output
-        child.standardInput = stdin == nil ? FileHandle.nullDevice : input
+                                 timeout: Double, limit: Int, child: Child) throws -> Answer {
+        let process = Process(), output = Pipe(), input = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardOutput = output
+        process.standardError = output
+        process.standardInput = stdin == nil ? FileHandle.nullDevice : input
         var environment = ProcessInfo.processInfo.environment
         environment["SSH_ASKPASS"] = "/usr/bin/false"      // nothing asks the owner for a password, ever
         environment["DISPLAY"] = nil
-        child.environment = environment
-        let exited = DispatchSemaphore(value: 0)
-        child.terminationHandler = { _ in exited.signal() }
-        do { try child.run() } catch {
+        process.environment = environment
+        process.terminationHandler = { _ in child.exited() }
+        do {
+            guard try child.start(process) else { throw CancellationError() }
+        } catch let error as CancellationError {
+            throw error
+        } catch {
             throw Failure.cannotStart(String(l10n: "This Mac could not start \(executable): \(error.localizedDescription)"))
         }
         // The read starts before the input is written, and the input is written beside it, inside the limit: a program
@@ -103,15 +119,133 @@ public enum LocalShell {
         let reader = Thread { reading.run() }
         reader.name = "LocalShell output"
         reader.start()
-        var killed = false
-        if !ended(child, exited, by: Date().addingTimeInterval(timeout)) {
-            killed = true
-            child.terminate()
-            if !ended(child, exited, by: Date().addingTimeInterval(5)) { kill(child.processIdentifier, SIGKILL) }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !child.isEnded && child.stopReason == nil && process.isRunning {
+            let left = deadline.timeIntervalSinceNow
+            if left <= 0 {
+                child.stop(.timedOut)
+                break
+            }
+            _ = child.wake.wait(wallTimeout: .now() + min(1, left))
         }
-        child.waitUntilExit()
-        let read = reading.answer(within: 5)
-        return Answer(status: child.terminationStatus, output: read.output, cut: !read.whole, killed: killed)
+        if child.stopReason != nil {
+            if !ended(process, child.ended, by: Date().addingTimeInterval(5)) {
+                child.killIfStopping()
+            }
+        }
+        process.waitUntilExit()
+        child.reaped()
+        let read = reading.answer(within: child.cancelled ? 0 : 5)
+        if child.cancelled { throw CancellationError() }
+        return Answer(status: process.terminationStatus, output: read.output, cut: !read.whole, killed: child.timedOut)
+    }
+
+    /// **The one program of a run, as one closed state**: not started, running, stopping (for its time limit or a
+    /// cancel), or ended, with the reason of a stop. A SIGKILL goes only to the very program that still stops: once it
+    /// ended, its number can be another process's.
+    private final class Child: @unchecked Sendable {
+        enum Stop: Equatable { case timedOut, cancelled }
+
+        private enum Phase {
+            case ready
+            case cancelledBeforeStart
+            case running(Process)
+            case stopping(Process, Stop)
+            case ended(Stop?)
+        }
+
+        private let lock = NSLock()
+        private var phase: Phase = .ready
+        /// Signalled once, when the program ended.
+        let ended = DispatchSemaphore(value: 0)
+        /// Signalled when the program ended or a stop was asked, to wake the run's wait.
+        let wake = DispatchSemaphore(value: 0)
+
+        /// Starts the program, unless a cancel came first: then false, and nothing starts.
+        func start(_ process: Process) throws -> Bool {
+            try lock.withLock {
+                guard case .ready = phase else { return false }
+                do { try process.run() } catch {
+                    phase = .ended(nil)
+                    throw error
+                }
+                phase = .running(process)
+                return true
+            }
+        }
+
+        func stop(_ reason: Stop) {
+            let (process, shouldWake): (Process?, Bool) = lock.withLock {
+                switch phase {
+                case .ready:
+                    phase = reason == .cancelled ? .cancelledBeforeStart : phase
+                    return (nil, reason == .cancelled)
+                case .running(let process):
+                    phase = .stopping(process, reason)
+                    return (process, true)
+                case .stopping(let process, _) where reason == .cancelled:
+                    phase = .stopping(process, .cancelled)      // a cancel after the time limit is a cancel
+                    return (nil, false)
+                case .stopping, .cancelledBeforeStart, .ended:
+                    return (nil, false)
+                }
+            }
+            if let process { process.terminate() }
+            if shouldWake { wake.signal() }
+        }
+
+        /// Sends SIGKILL only if the very program that entered `.stopping` is still running: once it ended, its pid
+        /// could belong to another process.
+        func killIfStopping() {
+            lock.withLock {
+                guard case .stopping(let process, _) = phase, process.isRunning else { return }
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+
+        /// The program ended (its termination handler): the run's wait wakes, once.
+        func exited() {
+            if end() {
+                ended.signal()
+                wake.signal()
+            }
+        }
+
+        /// `waitUntilExit` came back: the program was reaped, whether or not its termination handler ran yet, so no
+        /// later SIGKILL can reach its number.
+        func reaped() { _ = end() }
+
+        /// Running or stopping becomes ended, keeping the reason of a stop. true only for the call that ended it.
+        private func end() -> Bool {
+            lock.withLock {
+                switch phase {
+                case .running: phase = .ended(nil); return true
+                case .stopping(_, let reason): phase = .ended(reason); return true
+                case .ready, .cancelledBeforeStart, .ended: return false
+                }
+            }
+        }
+
+        var isEnded: Bool {
+            lock.withLock {
+                if case .ended = phase { return true }
+                return false
+            }
+        }
+
+        var stopReason: Stop? {
+            lock.withLock {
+                switch phase {
+                case .stopping(_, let reason): reason
+                case .ended(let reason): reason
+                case .cancelledBeforeStart: .cancelled
+                case .ready, .running: nil
+                }
+            }
+        }
+
+        var cancelled: Bool { stopReason == .cancelled }
+        var timedOut: Bool { stopReason == .timedOut }
     }
 
     /// Whether the program ended before `deadline`, which is wall-clock time (a Mac that sleeps does not move it). The

@@ -11,14 +11,16 @@ using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Founderizer.Windows.Pages.FirstRun;
 
-/// <summary>**"&lt;Name&gt;'s AI provider"** (set 8, picture 4; the Mac's <c>ManagerAIPage</c>): the manager's mark at 48,
-/// the title and its line, and two cards, Codex first, each with the provider's own logo at 28, its name, and the check
-/// mark on the card chosen the last time on this PC (none before the first choice). A press on a card is the way on.</summary>
+/// <summary>**"&lt;Name&gt;’s AI provider"** (set 8, picture 4; the Mac's <c>ManagerAIPage</c>): the manager's mark at 48,
+/// the title and its line, and two cards, Codex first, one over the other as the Mac's Signal page lists them (each line
+/// then stands on one line, "Use your ChatGPT account"), each with the provider's own logo at 28, its name, its line,
+/// and the check mark on the card chosen the last time on this PC (none before the first choice). A press on a card is
+/// the way on.</summary>
 internal sealed class ProviderPage : IStepView
 {
     private readonly StepHost host;
     private readonly StepColumn column = new(StepLook.Width);
-    private readonly Grid cards = new() { ColumnSpacing = 14 };
+    private readonly Grid cards = new() { RowSpacing = 8 };
     private string? shownFor;
     private string? markFor;
 
@@ -43,15 +45,15 @@ internal sealed class ProviderPage : IStepView
         if (key == shownFor) return;
         shownFor = key;
         cards.Children.Clear();
-        cards.ColumnDefinitions.Clear();
+        cards.RowDefinitions.Clear();
         int at = 0;
         foreach (var control in screen.Controls.Where(c => c.Kind == SetupControlKind.Card))
         {
             var provider = control.Id["first-run-ai-".Length..];
-            cards.ColumnDefinitions.Add(new ColumnDefinition());
-            var card = StepControls.Card(StepControls.CardLine(Logo(provider), control.Words, control.Marked), control.Words, control.Id);
+            cards.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var card = StepControls.Card(StepControls.CardLine(Logo(provider), control.Words, control.Marked, control.Line), control.Words, control.Id);
             card.Click += (_, _) => host.Store.ChooseAi(provider);
-            Grid.SetColumn(card, at++);
+            Grid.SetRow(card, at++);
             cards.Children.Add(card);
         }
     }

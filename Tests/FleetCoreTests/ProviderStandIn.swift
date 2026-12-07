@@ -86,4 +86,5 @@ final class MemoryShelf: CredentialShelf, @unchecked Sendable {
             self.data = data
         }
     }
+    func forget() throws { lock.withLock { data = nil } }
 }

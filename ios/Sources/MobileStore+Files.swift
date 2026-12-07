@@ -144,9 +144,9 @@ extension MobileStore {
         }
     }
 
-    /// The file is not on the hub, did not fail, and does not go up now.
+    /// The file is not on the hub, did not fail, and does not go up now (nor waits for the key to go up: `uploads`).
     func waitsToGoUp(_ file: StagedFile) -> Bool {
-        !file.isOnHub && file.failure == nil && !uploading.contains(file.requestID)
+        !file.isOnHub && file.failure == nil && uploads[file.requestID] == nil
     }
 
     /// **A file that waits goes up after a read** (`sendStaged`): one that the app left when it stopped in the middle
@@ -201,7 +201,7 @@ extension MobileStore {
     /// goes up from the sample fleet.
     func upload(_ file: StagedFile, for composer: String) async {
         // (the sample fleet takes no file: a run of `sendStaged` that a move to the sample overtook sends it nothing)
-        guard snapshot != nil, !sample, !file.isOnHub, !uploading.contains(file.requestID) else { return }
+        guard snapshot != nil, !sample, !file.isOnHub, uploads[file.requestID] == nil else { return }
         // **A locked phone reads no staged file** (complete protection; the readers of 26 November 2026): the file
         // waits with no failure, and goes at the unlock (`resumeStaged`). Its chip said that its bytes were gone.
         guard protectedData() else { return }
@@ -209,40 +209,60 @@ extension MobileStore {
             change(file, in: composer) { $0.failure = String(l10n: "The bytes of this file are gone from the phone. Pick it again.") }
             return
         }
-        uploading.insert(file.requestID)
-        defer { uploading.remove(file.requestID) }
+        let id = file.requestID
+        uploads[id] = .waitsForKey
+        defer { uploads[id] = nil }
         change(file, in: composer) { $0.failure = nil }
         // **It waits for this phone's key**, as every write does (`canWrite`; the review of 21 November 2026): an upload
         // with none is refused for good, and the file's row said "Add this phone again with a new code". It goes once
-        // the key is in hand, while the file is still in its composer.
-        let requested = hub
-        while keyIsHeldBack {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard hub == requested, stagedFiles(for: composer).contains(where: { $0.requestID == file.requestID }) else { return }
+        // the key is in hand, while the file is still in its composer, on the hub and generation of its pick. **No
+        // poll** (#184): the key's change, the file's X and a move to another hub wake it (`wait(on:while:)`).
+        let requested = hub, place = composersPlace
+        func fileStillWaits() -> Bool {
+            hub == requested && composersPlace == place && !Task.isCancelled
+                && stagedFiles(for: composer).contains(where: { $0.requestID == id })
         }
+        await wait(on: keySignal) { keyIsHeldBack && fileStillWaits() }
+        guard fileStillWaits() else { return }
         guard let snapshot else { return }
         let uploader = client, label = installation, address = hub, phoneKey = key, database = snapshot.db
-        let name = file.name, mime = file.mime, id = file.uploadID ?? file.requestID
+        let name = file.name, mime = file.mime, uploadID = file.uploadID ?? file.requestID
         let sending = Task {
-            try await uploader.upload(data, name: name, mime: mime, requestID: id, client: label, hub: address,
+            try await uploader.upload(data, name: name, mime: mime, requestID: uploadID, client: label, hub: address,
                                       key: phoneKey, database: database)
         }
-        uploadSends[file.requestID] = sending
-        holdFileTime(file.requestID)
-        defer {
-            uploadSends[file.requestID] = nil
-            releaseFileTime(file.requestID)
-        }
+        uploads[id] = .sending(sending)
+        holdFileTime(id)
+        defer { releaseFileTime(id) }
         do {
             let sent = try await withTaskCancellationHandler { try await sending.value } onCancel: { sending.cancel() }
+            // **Its number is of the hub and generation that it went to** (#184): a move meanwhile keeps nothing of it
+            guard hub == address, composersPlace == place else { return }
             change(file, in: composer) { $0.attachmentID = sent.id; $0.hubCreated = sent.created; $0.failure = nil }
         } catch {
-            // He took the file out while it went up (`removeStaged`): its send stopped, and no row is left to mark.
-            guard stagedFiles(for: composer).contains(where: { $0.requestID == file.requestID }) else { return }
-            if let error = error as? MobileError { authProblem = error.auth }
+            // He took the file out while it went up (`removeStaged`): its send stopped, and no row is left to mark. A
+            // move to another hub or generation stopped it too: nothing of the old one is marked.
+            guard hub == address, composersPlace == place,
+                  stagedFiles(for: composer).contains(where: { $0.requestID == id }) else { return }
+            learnAuth(from: error)
             change(file, in: composer) {
                 $0.failure = (error as? LocalizedError)?.errorDescription ?? String(l10n: "The file did not go up.")
             }
+        }
+    }
+
+    /// **This phone's key changed, a staged file left, or the phone moved to another hub** (`keyState`, `removeStaged`,
+    /// `forgetComposers`, `use`): each upload that waits for the key looks again (`wait(on:while:)`).
+    func keyMoved() { keySignal.fireAll() }
+
+    /// **Waits while `busy` holds, and looks again at each event of `signal`** (`WaitSignal`): the mark is taken here,
+    /// on the main actor, before each look, so an event that comes between the look and the wait — also while the
+    /// wait hops off the main actor — wakes it at once. It ends at once when this task is cancelled.
+    func wait(on signal: WaitSignal<Int>, while busy: () -> Bool) async {
+        while !Task.isCancelled {
+            let mark = signal.mark()
+            guard busy() else { return }
+            await signal.wait(for: 0, since: mark)
         }
     }
 
@@ -277,6 +297,8 @@ extension MobileStore {
         staged[composer] = stagedFiles(for: composer).filter { $0.requestID != file.requestID }
         if staged[composer]?.isEmpty == true { staged[composer] = nil }
         keepStaged()
+        // an upload of it that waits for the key ends now, and its mark with it
+        keyMoved()
     }
 
     /// Every file of this composer, after the hub took the message that carried them.
@@ -317,6 +339,7 @@ extension MobileStore {
         staged = [:]
         stagedThumbs = [:]
         keepStaged()
+        keyMoved()
     }
 
     /// (The sample's files are never kept, as its drafts.)
@@ -374,8 +397,14 @@ extension MobileStore {
         guard let snapshot, !fileReads.contains(read) else { return }
         let generation = filesGeneration
         fileReads.insert(read)
-        // The end of a read that a new generation overtook does not take away the mark of that generation's read.
-        defer { if generation == filesGeneration { fileReads.remove(read) } }
+        // The end of a read that a new generation overtook does not take away the mark of that generation's read. Who
+        // waits for this read hears its end either way (`untilReadEnds`).
+        defer {
+            if generation == filesGeneration {
+                fileReads.remove(read)
+                readEnded(read)
+            }
+        }
         do {
             let data = try await client.attachment(file, hub: hub, key: key, database: snapshot.db)
             // A read that a new hub or generation overtook keeps nothing: its number names another file now.
@@ -398,13 +427,28 @@ extension MobileStore {
             // Each mark names this file, so a file that took its number after it is not marked with it.
             if file.isImage { notLoaded.insert(read) }
             if quietly { picturesFailed.insert(read); return }
-            if let error = error as? MobileError { authProblem = error.auth }
+            learnAuth(from: error)
             if !file.isImage { fileFailed((error as? LocalizedError)?.errorDescription ?? String(l10n: "This file did not come.")) }
         }
     }
 
     /// A read of this file runs now (`load`): a second `load` returns at once, before its bytes are here.
     func reads(_ file: MessageAttachment) -> Bool { fileReads.contains(FileKey(file)) }
+
+    /// **Waits for the end of the read of this file that runs**, with its bytes or its failure, or returns at once when
+    /// none runs or this task is cancelled (`AttachmentGallery.place`): no poll of `reads`.
+    /// (The mark comes before each look at the read, so a read's end between the look and the wait wakes it at once,
+    /// `WaitSignal`; the end of another file's read wakes it too, and it looks again.)
+    func untilReadEnds(_ file: MessageAttachment) async {
+        let read = FileKey(file)
+        while !Task.isCancelled {
+            let mark = fileReadSignal.mark()
+            guard fileReads.contains(read) else { return }
+            await fileReadSignal.wait(for: read, since: mark)
+        }
+    }
+
+    func readEnded(_ read: FileKey) { fileReadSignal.fire(read) }
 
     /// The owner pressed ↻ on a picture that did not come: its tile reads it again at once.
     func readAgain(_ file: MessageAttachment) async {

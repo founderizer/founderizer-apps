@@ -23,9 +23,8 @@ final class OwnerKeyModel {
     let hub: URL
     @ObservationIgnored private var working = false
     private var tries: VaultTries?
-    @ObservationIgnored private var remembered = false
-    /// A page of the hub did not answer the read that keeps the connection: not before this time again.
-    @ObservationIgnored private var rememberAfter = 0.0
+    /// Where the keeping of the connection to the hub's server stands in this run of the app (`Remembering`).
+    @ObservationIgnored private var remembering = Remembering.due
     @ObservationIgnored private var registered: Double?
     /// This Mac could not register its key by itself, and the hub knows it by its address alone.
     private(set) var cannot = false
@@ -34,6 +33,30 @@ final class OwnerKeyModel {
     private static let log = Logger(subsystem: "com.founderizer.app", category: "owner-key")
 
     init(hub: URL) { self.hub = hub }
+
+    /// **The keeping of the connection to the hub's server** (`OwnerKeyPlan.Step.remember`), once in each run of the
+    /// app, as one value: due, kept, or a read that failed and its time to come again. A failed read and a kept
+    /// connection are never both true, and the plan's `remembered` and the retry's time come from the same value.
+    enum Remembering: Equatable {
+        case due
+        /// A page of the hub did not answer the read that keeps the connection: not before this time again.
+        case after(Double)
+        case kept
+
+        var remembered: Bool { self == .kept }
+
+        /// The read is not due at `now`: a failed one waits its ten minutes.
+        func waits(at now: Double) -> Bool {
+            if case .after(let time) = self { return now < time }
+            return false
+        }
+
+        /// When the read comes again after a failed one, while that time is still ahead of `now`; else nil.
+        func retry(after now: Double) -> Double? {
+            if case .after(let time) = self, time > now { return time }
+            return nil
+        }
+    }
 
     /// One pass, from `OwnerSigningCoordinator`: at the app's start, on Connect, when the hub refused this Mac's key,
     /// at the retry that a failed try set, and once an hour; never on the window's poll. While the hub takes this Mac's
@@ -48,7 +71,7 @@ final class OwnerKeyModel {
         guard store.hub == hub else { return nil }
         let holding = await OwnerMacKey.holding(hub: hub), after = Date().timeIntervalSince1970
         let refused = OwnerMacKey.refused(hub: hub) != nil, held = holding == .key
-        let remember = held && !refused && !remembered && rememberAfter > after ? rememberAfter : nil
+        let remember = held && !refused ? remembering.retry(after: after) : nil
         let register = OwnerKeyPlan.retry(held: held, known: holding != .unknown, refused: refused,
                                           takesKeys: store.state?.ui_features?.contains(OwnerMacKey.feature) == true,
                                           fresh: store.isFresh, tries: tries, registered: registered, now: after)
@@ -64,18 +87,14 @@ final class OwnerKeyModel {
         }
         switch OwnerKeyPlan.step(held: held, known: holding != .unknown, refused: refused,
                                  takesKeys: store.state?.ui_features?.contains(OwnerMacKey.feature) == true,
-                                 fresh: store.isFresh, remembered: remembered, tries: tries, registered: registered,
+                                 fresh: store.isFresh, remembered: remembering.remembered, tries: tries, registered: registered,
                                  now: now.timeIntervalSince1970) {
         case .nothing: return
         case .remember:
             // Once in each run: the connection to the hub's server, kept for a day on which this Mac has lost its
             // key and so reads no list of servers. A read that failed is tried again ten minutes later.
-            guard now.timeIntervalSince1970 >= rememberAfter else { return }
-            if await hubServer(store) == .unknown {
-                rememberAfter = Date().timeIntervalSince1970 + VaultTries.wait
-            } else {
-                remembered = true
-            }
+            guard !remembering.waits(at: now.timeIntervalSince1970) else { return }
+            remembering = await hubServer(store) == .unknown ? .after(Date().timeIntervalSince1970 + VaultTries.wait) : .kept
         case .register:
             await round(store)
         }
@@ -84,6 +103,9 @@ final class OwnerKeyModel {
     private func round(_ store: FleetStore) async {
         let hub = hub, now = Date().timeIntervalSince1970
         let reach = await hubServer(store)
+        // The window went to another hub while its server was read: no SSH for a hub that it does not show, and no try
+        // counts. The coordinator starts the job again when this hub is the store's again.
+        guard store.hub == hub, !Task.isCancelled else { return }
         do {
             guard case .target(let target) = reach else { throw OwnerMacKeyRegistration.Failure.noValue }
             try await OwnerMacKeyRegistration.run(hub: hub, post: { target, body in
@@ -102,13 +124,13 @@ final class OwnerKeyModel {
             cannot = false
             registered = now
             Self.log.notice("this Mac registered its key for the hub")
-            await store.refresh()
+            if store.hub == hub { await store.refresh() }
         } catch OwnerMacKeyRegistration.Failure.noAnswer {
             // The hub can have registered the key, which waits in its file: the next read carries it, and the hub's
             // answer to that read decides. No second registration follows before ten minutes.
             registered = now
             Self.log.notice("no answer came to this Mac's key registration: its key waits for the hub's next answer")
-            await store.refresh()
+            if store.hub == hub { await store.refresh() }
         } catch {
             let failed = VaultTries.failed(after: tries, at: now, reason: String(describing: error))
             tries = failed

@@ -59,6 +59,20 @@ public static class ModelProviders
         _ => "Model server",
     };
 
+    /// <summary>**The provider's key site** (the Mac's <c>keySite</c>, <c>lifecycle.KEY_PROVIDERS[...]["site"]</c>, the central
+    /// vault's <c>MODEL_SITES</c>): the site that a <c>model_grant</c> of its key names, from this table and never from the
+    /// hub (owner API 1.430). Empty for the owner's own model server, which has no provider site: its key gets no
+    /// <c>model_grant</c>.</summary>
+    public static string KeySite(this ModelProvider provider) => provider switch
+    {
+        ModelProvider.Gemini => "https://generativelanguage.googleapis.com",
+        ModelProvider.Grok => "https://api.x.ai",
+        ModelProvider.OpenCodeGo => "https://opencode.ai",
+        ModelProvider.OpenRouter => "https://openrouter.ai",
+        ModelProvider.OllamaCloud => "https://ollama.com",
+        _ => "",
+    };
+
     /// <summary>The program that runs an agent of this provider (<c>lifecycle.ACCOUNT_PROGRAMS</c>): Grok Build for Grok,
     /// OpenCode for each other one. Never shown where the agent's AI is named.</summary>
     public static string Runtime(this ModelProvider provider) => provider == ModelProvider.Grok ? "grok" : "opencode";

@@ -320,6 +320,10 @@ public enum AgentTaskTable {
         public let duration: TaskDuration.Measure?
         public let whenTime: Double?
         public let totals: TaskCostTotals
+        /// The agent's own spend in this row: `totals` without the spend of its workers' tasks that a job row of the
+        /// `Tasks` tab adds (`includeJobSubtaskSpend`). The tab's strip sums these, so its list price is the agent's own
+        /// task spend, and a worker's spend counts on the worker's page alone.
+        public let ownTotals: TaskCostTotals
 
         public var taskCount: Int { subtasks.isEmpty ? 1 : subtasks.count }
         public var isExpandable: Bool { subtasks.count > 1 }
@@ -445,7 +449,8 @@ public enum AgentTaskTable {
                     failedWords: failedWords,
                     duration: TaskDuration.of(job, now: now),
                     whenTime: job.isOver ? job.endedAt : job.activityTime,
-                    totals: jobTotals
+                    totals: jobTotals,
+                    ownTotals: ownTotals
                 ))
             }
         }
@@ -467,7 +472,8 @@ public enum AgentTaskTable {
                     failedWords: nil,
                     duration: nil,
                     whenTime: nil,
-                    totals: totals
+                    totals: totals,
+                    ownTotals: totals
                 ))
             }
         }

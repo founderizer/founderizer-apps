@@ -177,6 +177,50 @@ public sealed partial class ClientStateDB : IDisposable
         finally { sqlite3_reset(s); }
     }
 
+    // Transaction-staged cache invalidations: mutated inside BEGIN..COMMIT and applied to in-memory caches ONLY after
+    // SQLite COMMIT succeeds, so a ROLLBACK never poisons cached state (CLI-06).
+    private bool inTx;
+    private bool txSkipTracking;
+    private bool txForgetSlices;
+    private bool txClearOpenIds;
+    private HashSet<long>? txChangedHeads;
+
+    private void BeginTxCache(bool track)
+    {
+        inTx = true;
+        txSkipTracking = !track;
+        txForgetSlices = false;
+        txClearOpenIds = false;
+        txChangedHeads = track && boardReady ? [] : null;
+    }
+
+    private void EndTxCache()
+    {
+        inTx = false;
+        txSkipTracking = false;
+        txForgetSlices = false;
+        txClearOpenIds = false;
+        txChangedHeads = null;
+    }
+
+    private void MarkSlicesDirty()
+    {
+        if (inTx) { if (!txSkipTracking) txForgetSlices = true; }
+        else ForgetSlices();
+    }
+
+    private void MarkOpenIdsDirty()
+    {
+        if (inTx) { if (!txSkipTracking) txClearOpenIds = true; }
+        else openIds = null;
+    }
+
+    private void MarkHeadChanged(long id)
+    {
+        if (inTx) { if (!txSkipTracking) txChangedHeads?.Add(id); }
+        else if (boardReady) changedHeads.Add(id);
+    }
+
     /// <summary>A snapshot of the window. The rows that it does not carry (the chat rows and the ended heads) stay only
     /// while the database and the snapshot's `mask` are the ones that they were read under: a new `mask` means new
     /// registered logins, which the hub masks in every row. secure_delete zeroes what a delete frees, and the checkpoint
@@ -196,7 +240,10 @@ public sealed partial class ClientStateDB : IDisposable
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(db == 0, this);
+            var resetHistory = false;
+            var committed = false;
             Exec("BEGIN IMMEDIATE");
+            BeginTxCache(track: false);
             try
             {
                 var held = Cursor?.Database;
@@ -210,8 +257,7 @@ public sealed partial class ClientStateDB : IDisposable
                 if (held != named || kept != KeptRows.Kept)
                 {
                     Exec("DELETE FROM history; DELETE FROM rows; DELETE FROM chats;");
-                    indexedHistory = null;
-                    historyLoaded = true;
+                    resetHistory = true;
                 }
                 else
                 {
@@ -219,9 +265,6 @@ public sealed partial class ClientStateDB : IDisposable
                     if (opened) Exec("DELETE FROM chats");
                 }
                 Exec("DELETE FROM tasks; DELETE FROM needs; DELETE FROM agents; DELETE FROM extra;");
-                boardReady = false;
-                openIds = null;
-                ForgetSlices();
                 var reader = new Utf8JsonReader(snapshot);
                 if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new JsonException();
                 string? database = null;
@@ -259,10 +302,31 @@ public sealed partial class ClientStateDB : IDisposable
                     throw new JsonException();
                 Mark(database, seq);
                 Exec("COMMIT");
+                committed = true;
             }
-            catch { Exec("ROLLBACK"); throw; }
-            unsettled = true;
-            Settle();
+            catch
+            {
+                try { Exec("ROLLBACK"); } catch (IOException) { }
+                throw;
+            }
+            finally { EndTxCache(); }
+            if (committed)
+            {
+                if (resetHistory)
+                {
+                    indexedHistory = null;
+                    historyLoaded = true;
+                }
+                boardReady = false;
+                boardSnapshot = null;
+                changedHeads.Clear();
+                lastBoard = null;
+                agentSlices.Clear();
+                openIds = null;
+                ForgetSlices();
+                unsettled = true;
+                Settle();
+            }
         }
         return kept;
     }
@@ -325,7 +389,13 @@ public sealed partial class ClientStateDB : IDisposable
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(db == 0, this);
+            var maskChanged = false;
+            var committed = false;
+            var forgetSlices = false;
+            var clearOpenIds = false;
+            HashSet<long>? changed = null;
             Exec("BEGIN IMMEDIATE");
+            BeginTxCache(track: true);
             try
             {
                 string generation = delta.GetProperty("db").GetString()!;
@@ -338,18 +408,56 @@ public sealed partial class ClientStateDB : IDisposable
                     throw new InvalidDataException("The state snapshot and delta have different cursors.");
                 if (seq > current.Seq)
                 {
-                    foreach (var item in delta.GetProperty("changes").EnumerateArray())
-                        Put(item.GetProperty("kind").GetString()!, item.GetProperty("key").GetString()!, item.GetProperty("value"));
+                    var priorMask = Header("mask");
+                    // Process tombstones before changes (matching Swift ClientStateDB.swift) so a key in both stays present.
                     foreach (var item in delta.GetProperty("tombstones").EnumerateArray())
                         Delete(item.GetProperty("kind").GetString()!, item.GetProperty("key").GetString()!);
+                    foreach (var item in delta.GetProperty("changes").EnumerateArray())
+                        Put(item.GetProperty("kind").GetString()!, item.GetProperty("key").GetString()!, item.GetProperty("value"));
                     foreach (var name in MobileSections)
                         if (delta.TryGetProperty(name, out var section)) MobileSection(name, section);
+                    if (Header("mask") != priorMask)
+                    {
+                        Exec("DELETE FROM history; DELETE FROM rows; DELETE FROM chats;");
+                        maskChanged = true;
+                    }
                     Mark(generation, seq);
                 }
                 Exec("COMMIT");
+                committed = true;
+                forgetSlices = txForgetSlices;
+                clearOpenIds = txClearOpenIds;
+                changed = txChangedHeads;
             }
-            catch { Exec("ROLLBACK"); throw; }
-            Settle();
+            catch
+            {
+                try { Exec("ROLLBACK"); } catch (IOException) { }
+                throw;
+            }
+            finally { EndTxCache(); }
+            if (committed)
+            {
+                if (maskChanged)
+                {
+                    indexedHistory = null;
+                    historyLoaded = true;
+                    boardReady = false;
+                    boardSnapshot = null;
+                    changedHeads.Clear();
+                    lastBoard = null;
+                    agentSlices.Clear();
+                    openIds = null;
+                    ForgetSlices();
+                    unsettled = true;
+                }
+                else
+                {
+                    if (forgetSlices) ForgetSlices();
+                    if (clearOpenIds) openIds = null;
+                    if (changed is not null && changed.Count > 0) changedHeads.UnionWith(changed);
+                }
+                Settle();
+            }
         }
     }
 
@@ -480,8 +588,8 @@ public sealed partial class ClientStateDB : IDisposable
 
     private void Put(string kind, string key, JsonElement value)
     {
-        if (kind is "tasks" or "holds" or "outcomes") ForgetSlices();
-        if (kind == "needs") openIds = null;
+        if (kind is "tasks" or "holds" or "outcomes") MarkSlicesDirty();
+        if (kind == "needs") MarkOpenIdsDirty();
         TrackDependency(kind, key, value);
         nint s;
         switch (kind)
@@ -526,8 +634,8 @@ public sealed partial class ClientStateDB : IDisposable
 
     private void Delete(string kind, string key)
     {
-        if (kind is "tasks" or "holds" or "outcomes") ForgetSlices();
-        if (kind == "needs") openIds = null;
+        if (kind is "tasks" or "holds" or "outcomes") MarkSlicesDirty();
+        if (kind == "needs") MarkOpenIdsDirty();
         TrackDependency(kind, key, null);
         if (kind == "tasks") TrackTask(key, null, "tasks");
         var sql = kind switch

@@ -332,18 +332,35 @@ public enum MacVaultChrome: Equatable, Sendable {
 /// a check that is not quiet answers.
 public struct MacAppleEventsWatch: Equatable, Sendable {
     /// Whether the next check is not quiet (`server.py chrome-script`, with no `--quiet`).
-    public private(set) var loud = true
-    /// A check that was not quiet got as far as macOS's question: asked once, it is never asked again.
-    private var asked = false
-    private var older = false
-    /// Checks in a row with no word that a step of the person answers.
-    private var unclear = 0
-    /// The most of those before the page stops: about half a minute.
+    public var loud: Bool { question != .asked }
+    /// Where macOS's one question for the vault stands.
+    private var question: Question = .notAsked
+    /// The checks in a row whose answer no step of the person answers (`Streak`).
+    private var streak = Streak()
+    /// The most of those with a word (or none at all) before the page stops: about half a minute.
     public static let most = 15
-    /// Checks in a row whose answer has no word, and the most of them: about three minutes, as the person may still be
-    /// in Chrome's menu.
-    private var olderInRow = 0
+    /// The most checks in a row with no step of the person, of which those whose answer has no word may be all: about
+    /// three minutes, as the person may still be in Chrome's menu.
     public static let olderMost = 90
+
+    /// **macOS's question, as one closed state.** A check that was not quiet got as far as it: asked once, it is never
+    /// asked again, until macOS says that it has not asked it (`not_asked`). An answer with no word (an older vault or
+    /// `server.py`) holds every check after it loud, for good: only a check that is not quiet answers it.
+    private enum Question: Equatable, Sendable {
+        case notAsked
+        case asked
+        case olderVault
+    }
+
+    /// **The checks in a row that no step of the person answers**: all of them (`checks`), and of those the ones with
+    /// an unclear word or no answer (`unclear`). An answer with no word does not start the count of unclear ones
+    /// again, and an unclear one does not start the count of all again: with two counts that each started the other
+    /// again, answers with and without a word in turn never stopped the page. Only a step of the person (`waiting`) or
+    /// the script that ran ends the streak.
+    private struct Streak: Equatable, Sendable {
+        var checks = 0
+        var unclear = 0
+    }
 
     public enum Step: Equatable, Sendable {
         case next, wait
@@ -353,28 +370,33 @@ public struct MacAppleEventsWatch: Equatable, Sendable {
     public init() {}
 
     public mutating func take(_ read: MacVaultChrome) -> Step {
-        if loud {
-            switch read {
-            case .unclear("not_running", _), .unclear("launching", _), .older, .silent: break
-            default: asked = true
-            }
-        }
-        if read == .waiting("not_asked") { asked = false }      // the next check asks macOS again
-        if read == .older { older = true }
-        defer { loud = older || !asked }
-        olderInRow = read == .older ? olderInRow + 1 : 0
+        question = Self.next(question, loud: loud, read: read)
         switch read {
-        case .ok: return .next
-        case .refused: return .stop(read.stop)
+        case .ok:
+            streak = Streak()
+            return .next
+        case .refused:
+            return .stop(read.stop)
         case .waiting:
-            unclear = 0
+            streak = Streak()
             return .wait
         case .older:
-            unclear = 0
-            return olderInRow >= Self.olderMost ? .stop(read.stop) : .wait
+            streak.checks += 1
         case .unclear, .silent:
-            unclear += 1
-            return unclear >= Self.most ? .stop(read.stop) : .wait
+            streak.checks += 1
+            streak.unclear += 1
+        }
+        return streak.unclear >= Self.most || streak.checks >= Self.olderMost ? .stop(read.stop) : .wait
+    }
+
+    private static func next(_ question: Question, loud: Bool, read: MacVaultChrome) -> Question {
+        if question == .olderVault || read == .older { return .olderVault }
+        if read == .waiting("not_asked") { return .notAsked }       // the next check asks macOS again
+        guard loud else { return question }
+        switch read {
+        // No check got as far as macOS's question: Chrome did not run, the vault was starting, or no answer came.
+        case .unclear("not_running", _), .unclear("launching", _), .silent: return question
+        default: return .asked
         }
     }
 }

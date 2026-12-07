@@ -355,7 +355,8 @@ internal static class OneCopyGate
             return FrontOf((int)other.ProcessId);
         }
         // the copy that runs may take the foreground itself, as its window comes to the front
-        WindowsEntries.LetComeToFront((int)other.ProcessId);
+        if (!WindowsEntries.LetComeToFront((int)other.ProcessId, out var refused))
+            Readings.Note($"one copy: Windows did not give the copy that runs the right to come to the front (error {refused})");
         // not disposed: a call that outlives the wait sets it after this process went on
         var done = new EventWaitHandle(false, EventResetMode.ManualReset);
         _ = Task.Run(() =>

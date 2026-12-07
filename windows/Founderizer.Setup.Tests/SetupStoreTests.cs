@@ -46,7 +46,9 @@ public sealed class SetupStoreTests
     /// <summary>**A PC on no tailnet gets Connect Tailscale first, and the key's page next while its box holds no fleet
     /// key; each goes on by itself to the card that was pressed.** Bug: a VPS page that a PC off the network reaches,
     /// whose install then cannot claim the hub at its private address; or a key page that ends on the VPS page when the
-    /// owner had pressed a provider's card.</summary>
+    /// owner had pressed a provider's card. The network page has the Mac's Signal title, line and note: the bug, a title
+    /// that goes back to the button's "Connect Tailscale", or the note that stays after the press, which the catalog's
+    /// test does not see (each word is a key).</summary>
     [TestMethod]
     public async Task A_PC_off_the_network_gets_the_network_page_then_the_key_page_then_the_card_it_pressed()
     {
@@ -56,8 +58,17 @@ public sealed class SetupStoreTests
         rig.ThroughTheFirstPages();
         Assert.AreEqual(SetupPage.Network, rig.Store.State.Page);
         Assert.AreEqual(3, rig.Store.State.Progress!.Current, "the network page is the step Network");
+        static string[] Controls(SetupScreen screen) => screen.Controls.Select(c => c.Id + ": " + c.Words).ToArray();
+        var before = SetupScreens.Of(rig.Store.State);
+        Assert.AreEqual((Vectors.Pc("Connect your Mac"), Vectors.Pc("Tailscale gives this Mac a private connection to your server.")),
+                        (before.Title, before.Detail), "the Mac's Signal title and line, with PC");
+        CollectionAssert.AreEqual(new[] { "first-run-network-connect: Connect Tailscale", "first-run-network-sign-in: Sign in to Tailscale to continue." },
+                                  Controls(before), "the button, and the note under it before the press");
         rig.Store.PressConnect();
-        Assert.AreEqual(SetupScreens.WaitingForTailscale, SetupScreens.Of(rig.Store.State).Title);
+        var after = SetupScreens.Of(rig.Store.State);
+        Assert.AreEqual((SetupScreens.WaitingForTailscale, Vectors.Pc("Tailscale gives this Mac a private connection to your server.")),
+                        (after.Title, after.Detail));
+        CollectionAssert.AreEqual(new[] { "first-run-network-again: Open Tailscale again" }, Controls(after), "after the press: no button and no note");
         rig.Status.Connected = true;
         rig.Store.ReadPc(rig.Status.Json());
         Assert.AreEqual(SetupPage.Key, rig.Store.State.Page, "no fleet key: the key's page comes after the network");

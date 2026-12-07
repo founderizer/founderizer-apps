@@ -251,7 +251,7 @@ public sealed class ScreensTests
         CollectionAssert.AreEqual(new long[] { 1, 2 }, Cards(replaced), "the new item's card stands in the chat, and the old one is gone");
         var needs = Screens.Needs(replaced, null, null, Now, Utc);
         Assert.AreEqual((0, 0), (needs.EndedCount, needs.Ended.Count), "no row and no count among the answered ones");
-        var answer = PendingRequest.New(replaced.Hub!, "gen1", "founderizer-windows/1", "Not now", needId: 3) with { CreatedAt = Now };
+        var answer = PendingRequest.New(replaced.Hub!, "gen1", "founderizer-windows/1", "Skip", needId: 3) with { CreatedAt = Now };
         CollectionAssert.AreEqual(new long[] { 1, 3, 2 }, Cards(replaced with { Pending = answer with { Refusal = "Not sent: No." } }));
         Assert.AreEqual(1, Screens.Needs(replaced with { Pending = answer }, null, null, Now, Utc).EndedCount);
         // From a hub before the field, the same words are a card and a row, as before.

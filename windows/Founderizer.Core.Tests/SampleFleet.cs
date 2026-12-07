@@ -273,6 +273,18 @@ internal sealed class FakeHub : IDisposable
             if (path.EndsWith("/talk", StringComparison.Ordinal))
                 return Talk(long.Parse(path.Split('/')[3]), body.GetProperty("text").GetString()!, id, seen.Header("X-Fleet-Client"));
             var replayed = !RequestIds.TryAdd(id, path);
+            if (path.EndsWith("/later", StringComparison.Ordinal))
+            {
+                // owner feature need_later (hub.py need_later_set): the card's later_until in the reading, and the receipt
+                var need = long.Parse(path.Split('/')[3]);
+                JsonNode? until = body.GetProperty("until").ValueKind == JsonValueKind.Null ? null : body.GetProperty("until").GetDouble();
+                lock (talks) Snapshot["needs"]!.AsArray().Single(n => n!["id"]!.GetValue<long>() == need)!["later_until"] = until?.DeepClone();
+                return LoopbackHub.Json(200, new JsonObject
+                {
+                    ["ok"] = true, ["request_id"] = id, ["client"] = seen.Header("X-Fleet-Client"), ["replayed"] = replayed,
+                    ["need"] = need, ["later_until"] = until,
+                }.ToJsonString());
+            }
             var recipient = body.TryGetProperty("recipient", out var r) ? $"\"{r.GetString()}\"" : "null";
             var files = body.TryGetProperty("attachments", out var a) ? a.GetRawText() : "[]";
             if (path.EndsWith("/control", StringComparison.Ordinal))

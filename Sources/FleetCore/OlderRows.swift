@@ -139,10 +139,9 @@ public struct OlderRows: Sendable {
         /// The number of keys of the blocks here, once a list or a block named it; nil for blocks that this Mac kept on
         /// its disk. A list of another size is another set of blocks.
         var size: Int?
-        /// The mark of the state at which every block here is the hub's own, or nil: not known.
-        var current: String?
-        /// The mark at which the read of the blocks rests although a block is not the hub's own (`OlderTasks.rested`).
-        var rested: String?
+        /// Where the blocks stand against the hub's marks: current at one, rested at one, or not known
+        /// (`OlderTasks.sync`).
+        var sync = OlderSync.unknown
         var failed: [Int: Failure] = [:]
 
         func sized(_ size: Int) -> Bool { self.size == nil || self.size == size }
@@ -175,7 +174,7 @@ public struct OlderRows: Sendable {
         return OlderRowsList.allCases.filter { list in
             guard let head = heads[list] else { return false }
             let part = parts[list]
-            return db != window.db || (part?.current != head.mark && part?.rested != head.mark)
+            return db != window.db || !(part?.sync.settled(at: head.mark) ?? false)
         }
     }
 
@@ -186,7 +185,7 @@ public struct OlderRows: Sendable {
         guard index.db == db, let list = OlderRowsList(rawValue: index.list) else { return [] }
         let part = parts[list] ?? Part()
         let held = part.sized(index.block) ? part.blocks : [:]
-        let again = part.rested != nil && part.rested != index.mark
+        let again = part.sync.asksAgain(at: index.mark)
         return index.blocks.filter { held[$0.from]?.mark != $0.mark && (again || !Self.gaveUp($0, part)) }
             .sorted { $0.from > $1.from }
     }
@@ -214,8 +213,10 @@ public struct OlderRows: Sendable {
     }
 
     /// The answer of one block could not be read (`OlderTasks.blockFailed`): it is asked for again at the next reads,
-    /// `tries` times in all at its mark.
-    public mutating func fail(_ entry: OlderRowsIndex.Entry, of list: OlderRowsList) {
+    /// `tries` times in all at its mark. `db`: the generation of the index that named the block; a failure of another
+    /// generation's read counts nothing.
+    public mutating func fail(_ entry: OlderRowsIndex.Entry, of list: OlderRowsList, db: String? = nil) {
+        guard db == nil || db == self.db else { return }
         var part = parts[list] ?? Part()
         let times = part.failed[entry.from].map { $0.mark == entry.mark ? $0.times + 1 : 1 } ?? 1
         part.failed[entry.from] = Failure(mark: entry.mark, times: times)
@@ -235,12 +236,8 @@ public struct OlderRows: Sendable {
         for from in part.blocks.keys where !named.contains(from) { part.blocks[from] = nil }
         part.failed = part.failed.filter { named.contains($0.key) }
         let behind = index.blocks.filter { part.blocks[$0.from]?.mark != $0.mark }
-        if behind.isEmpty {
-            part.current = index.mark
-            part.rested = nil
-        } else if behind.allSatisfy({ Self.gaveUp($0, part) }) {
-            part.rested = index.mark
-        }
+        part.sync = part.sync.finished(at: index.mark, behind: !behind.isEmpty,
+                                       gaveUp: behind.allSatisfy { Self.gaveUp($0, part) })
         parts[list] = part
         return before.subtracting(part.blocks.keys).sorted()
     }
@@ -300,7 +297,7 @@ public struct OlderRows: Sendable {
 
     /// Whether the rows of a list that the pages showed and that no answer holds wait for their block: only while
     /// the list's blocks are not the hub's own of this window.
-    private func waits(_ list: OlderRowsList, _ head: OlderRowsHead) -> Bool { parts[list]?.current != head.mark }
+    private func waits(_ list: OlderRowsList, _ head: OlderRowsHead) -> Bool { parts[list]?.sync != .current(head.mark) }
 
     /// The rows in their first place, each id once: a row of the window stands for a row of the same id in a block.
     private static func unique<Row, ID: Hashable>(_ rows: [Row], id: KeyPath<Row, ID>) -> [Row] {

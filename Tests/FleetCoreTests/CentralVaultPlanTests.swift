@@ -122,6 +122,11 @@ struct CentralVaultPlanTests {
         #expect(VaultPlan.of(set, facts: Self.mine(pin: nil)) == takeOver)
         #expect(VaultPlan.of(set, facts: Self.mine(keyHeld: false, pin: nil)) == takeOver)
         #expect(VaultPlan.of(try Self.reading(central: Self.vaultKey, recovery: true), facts: Self.mine(pin: nil)) == takeOver)
+        // Two reads of the keychain that said "held" and "another Mac's" (its look ended between them): the key is
+        // another Mac's, which never acts on the vault by itself. Bug: the plan read "held" and trusted servers.
+        let both = VaultFacts(keyHeld: true, pin: Self.vaultKey, hubOnRecord: true, keyOtherMac: true, now: Self.now)
+        #expect(both.ownerKey == .otherMac && !both.keyHeld)
+        #expect(VaultPlan.of(set, facts: both) == takeOver)
         // A pin of another key: the hub names a vault that this Mac did not pin.
         #expect(VaultPlan.of(set, facts: Self.mine(pin: Self.serverKey)) == VaultPlan(step: .takeOver, vault: .setUp(VaultPlan.otherKey)))
         // The hub reads no vault, and the app's own install found one that another Mac's key holds: no install again.
@@ -347,6 +352,8 @@ struct CentralVaultPlanTests {
         #expect(first.failures == 1 && !first.givenUp && !first.isDue(at: 699) && first.isDue(at: 700))
         let sixth = (2...6).reduce(first) { tries, n in VaultTries.failed(after: tries, at: 100 + Double(n) * 600, reason: "\(n)") }
         #expect(sixth.failures == 6 && sixth.givenUp && !sixth.isDue(at: 1e12) && sixth.reason == "6")
+        // A clock set back a day stops no retry for a day.
+        #expect(first.isDue(at: 100 - 86_400) && !first.isDue(at: 100 - 500))
         #expect(VaultTries.most == 6 && VaultTries.wait == 600)
     }
 }

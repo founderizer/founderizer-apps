@@ -31,27 +31,27 @@ struct ConversationsPage: View {
     /// The other agent whose chat with this one is open, kept by the part around this group, as `openBinding` is.
     var openAgentBinding: Binding<String?>? = nil
     /// All of this agent's conversations, as the page read them last: the store's (`FleetStore.reading`), so they show
-    /// in the first frame when he comes back. A reading of one person's is this visit's own (`narrowed`).
+    /// in the first frame when he comes back. A reading of one person's is this visit's own (`Shown.one`).
     private var all: PeopleReading<[Conversation]> {
         get { store.reading(listName) ?? .loading } nonmutating set { store.keep(newValue, as: listName) }
     }
-    @State private var narrowed: PeopleReading<[Conversation]>?
+    /// **Whose conversations the list shows** (`Shown`): everybody's, or one person's with this visit's own reading of
+    /// them. It was a number (0 for everybody) and a reading beside it, which could be the reading of the person
+    /// chosen before.
+    @State private var shown = Shown.everybody
+    /// The person chosen in the filter, 0 for everybody: the filter's own value, and what the reads ask for.
+    private var person: Int { shown.person }
     /// The people, for the dropdown: the store's too.
     private var peopleList: PeopleSnapshot? {
         get { store.reading("conversations.people.\(scope)") } nonmutating set { store.keep(newValue, as: "conversations.people.\(scope)") }
     }
     /// The agent's messages with the other agents, as the store keeps them (`AgentMessagesReading`).
     private var agentMessages: [AgentMessage]? { store.reading(AgentMessagesReading.name(scope)) }
-    /// The words of this visit's failed read of them, while the store keeps none.
-    @State private var agentsFailure: String?
-    /// When the first of the reads of them that failed in a row failed: one break of them says nothing.
-    @State private var agentsFailedSince: ContinuousClock.Instant?
+    /// This visit's reads of them that failed in a row (`FailingReads`), while the store keeps none: one break of
+    /// them says nothing.
+    @State private var agentReads = FailingReads.none
     /// The words of the failed reads of them, once they have failed one whole break (`FleetStore.pageReadingIsOld`).
-    private var agentsSaid: String? {
-        agentsFailure.flatMap { store.pageReadingIsOld(failedSince: agentsFailedSince) ? $0 : nil }
-    }
-    @State private var agent = ""
-    @State private var person = 0
+    private var agentsSaid: String? { agentReads.said(store) }
     @State private var ownOpen: Int?
     private var open: Int? {
         get { openBinding?.wrappedValue ?? ownOpen }
@@ -74,15 +74,38 @@ struct ConversationsPage: View {
         self.people = people
         self.openBinding = open
         self.openAgentBinding = openAgent
-        // This page's agent from the first frame, so a kept reading draws for it at once.
-        _agent = State(initialValue: scope)
+    }
+
+    /// Whose conversations the list shows.
+    enum Shown {
+        case everybody
+        /// One person's, as this visit read them: loading from the choice until its own read comes.
+        case one(Int, PeopleReading<[Conversation]>)
+
+        var person: Int { if case .one(let person, _) = self { person } else { 0 } }
+
+        /// The filter's choice: a person chosen again keeps the reading, another one begins with none.
+        mutating func choose(_ person: Int) {
+            guard person != self.person else { return }
+            self = person == 0 ? .everybody : .one(person, .loading)
+        }
+
+        /// The reading of `person`'s conversations came: kept only while that person is still the one chosen.
+        mutating func read(_ reading: PeopleReading<[Conversation]>, of person: Int) {
+            if case .one(person, _) = self { self = .one(person, reading) }
+        }
     }
 
     private var listName: String { "conversations.list.\(scope)" }
     /// **One person's list only once it is read** (review of 3 November 2026): the list of the person chosen before, or
     /// everybody's, stood under a new choice until its read came, and an empty one said "No conversations" over a person
     /// who has some.
-    private var kept: PeopleReading<[Conversation]> { person == 0 ? all : narrowed ?? .loading }
+    private var kept: PeopleReading<[Conversation]> {
+        switch shown {
+        case .everybody: all
+        case .one(_, let reading): reading
+        }
+    }
     /// The reading as the page draws it: one break of failed reads says nothing (`PeopleReading.shown`).
     private var reading: PeopleReading<[Conversation]> { kept.shown(store) }
     private var now: Double { store.state?.time ?? Date().timeIntervalSince1970 }
@@ -103,11 +126,17 @@ struct ConversationsPage: View {
             }
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")") {
-            narrowed = nil; agent = scope; person = 0; agentsFailure = nil; agentsFailedSince = nil
+        // **A visit begins**, with the page and with each hub, fleet and agent that it shows: everybody's
+        // conversations and no row of another fleet open.
+        .task(id: visit) {
+            shown = .everybody; agentReads.answered()
             if openBinding == nil { ownOpen = nil }
             // Reads that failed in an earlier visit say nothing to this one before its own break (`PageReading.visited`).
             if all.failedSince != nil { all = all.visited() }
+        }
+        // **One reader**: every 5 seconds, and from its start again at each choice of the filter, which ends the read
+        // of the choice before it. The filter's change started a read of its own beside this one, which nothing ended.
+        .task(id: "\(visit)/\(person)") {
             let start = ContinuousClock.now
             while !Task.isCancelled {
                 await read(since: start)
@@ -115,7 +144,13 @@ struct ConversationsPage: View {
                 do { try await store.nap(5) } catch { return }
             }
         }
+        // A visit that follows another one in this view has its own clock for the lines that wait a second (`held`):
+        // on the first visit's clock, a line about the next fleet's kept reading did not wait for the read on its way.
+        .onChange(of: visit) { _, _ in opened = .now }
     }
+
+    /// The visit's hub, fleet and agent: another one of them is another visit.
+    private var visit: String { "\(store.hub)/\(store.state?.db ?? "")/\(scope)" }
 
     @ViewBuilder private var list: some View {
         if grouped { group } else { page }
@@ -216,12 +251,10 @@ struct ConversationsPage: View {
 
     /// The person whose conversations show: on the page's own line, or on the group's heading.
     private var personSelect: some View {
-        FleetSelect("Person", selection: $person, options:
+        FleetSelect("Person", selection: Binding(get: { shown.person }, set: { shown.choose($0) }), options:
             [FleetOption(0, "All people", mark: .symbol("person.2"))]
             + (peopleList?.peopleList ?? []).map { FleetOption($0.id, $0.name, detail: $0.roleWord, mark: .symbol("person.crop.circle")) })
             .accessibilityIdentifier("conversations-person")
-            .onChange(of: agent) { Task { await read() } }
-            .onChange(of: person) { narrowed = nil; Task { await read() } }
     }
 
     /// The agents that hold a conversation, from the conversations themselves and the people's lists.
@@ -346,27 +379,36 @@ struct ConversationsPage: View {
         }
     }
 
-    /// One reading of the conversations of the person chosen, or of all of them, which the store keeps.
+    /// One reading of the conversations of the person chosen, or of all of them, which the store keeps. A read that
+    /// its reader's end stopped (another choice, another visit, the page's end) keeps nothing and did not fail.
     private func read(since start: ContinuousClock.Instant? = nil) async {
         guard offered, let db = store.state?.db else { return }
-        let hub = store.hub, who = agent, which = person
+        let hub = store.hub, who = scope, which = person
         var first = false
         if case .loading = kept { first = true }
+        /// The answer is this list's to keep: the same hub, fleet and choice, and a reader that still runs (another
+        /// agent's page ends it).
+        func here() -> Bool {
+            !Task.isCancelled && store.hub == hub && store.state?.db == db && person == which
+        }
         do {
             let list = try await client.conversations(hub: hub, database: db, agent: who.isEmpty ? nil : who,
                                                       person: which == 0 ? nil : which)
             if first, let start { await store.settle(since: start) }
-            guard store.hub == hub, store.state?.db == db, agent == who, person == which else { return }
-            if which == 0 { all = .current(list.conversations, at: now) } else { narrowed = .current(list.conversations, at: now) }
+            guard here() else { return }
+            let reading = PeopleReading.current(list.conversations, at: now)
+            if which == 0 { all = reading } else { shown.read(reading, of: which) }
         } catch {
+            guard !Task.isCancelled else { return }
             if first, let start { await store.settle(since: start) }
-            guard store.hub == hub, store.state?.db == db, agent == who, person == which else { return }
+            guard here() else { return }
             let failed = kept.failed(People.reason(error))
-            if which == 0 { all = failed } else { narrowed = failed }
+            if which == 0 { all = failed } else { shown.read(failed, of: which) }
         }
         // The people are only for the dropdown: a hub without them keeps the page working.
         if store.state?.ui_features?.contains(People.feature) == true,
-           let fresh = try? await client.people(hub: hub, database: db), store.state?.db == db {
+           let fresh = try? await client.people(hub: hub, database: db), !Task.isCancelled, store.hub == hub,
+           store.state?.db == db {
             peopleList = fresh
         }
     }
@@ -375,9 +417,12 @@ struct ConversationsPage: View {
     /// since.
     private func readAgents() async {
         guard agentsOffered else { return }
-        switch await AgentMessagesReading.read(store, agent: scope) {
-        case .read: agentsFailure = nil; agentsFailedSince = nil
-        case .failed(let reason): agentsFailure = reason; agentsFailedSince = agentsFailedSince ?? .now
+        let outcome = await AgentMessagesReading.read(store, agent: scope)
+        // A read that its reader's end stopped did not fail.
+        guard !Task.isCancelled else { return }
+        switch outcome {
+        case .read: agentReads.answered()
+        case .failed(let reason): agentReads.failed(reason)
         case .notAsked: break
         }
     }

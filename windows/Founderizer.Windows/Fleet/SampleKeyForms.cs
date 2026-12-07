@@ -61,7 +61,8 @@ public sealed partial class SampleSource : IKeyForms
     public KeyClarifyDrafts Drafts => keyDrafts;
 
     /// <summary>The sample fleet gives no grant (PC piece U5f): its agents have no setup of a key.</summary>
-    public Task<bool> GrantReadAsync(string reference, string agent, CancellationToken cancel = default) => Task.FromResult(false);
+    public Task<bool> GrantReadAsync(Founderizer.Owner.Reads.ModelAccount account, string agent, CancellationToken cancel = default) =>
+        Task.FromResult(false);
 
     /// <summary>A form of the sample's vault. A state of a save presses Save by itself once the form has read the vault.</summary>
     public SecretForm? Make(SecretPreset preset)

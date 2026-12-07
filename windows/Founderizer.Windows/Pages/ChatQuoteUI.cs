@@ -176,9 +176,8 @@ internal sealed class QuoteOverlay
             PlaceholderForeground = Look.Muted,
             FontSize = 13.5,
             FontFamily = Look.TextFont,
-            AcceptsReturn = false,
+            AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
-            MaxHeight = 96,
             Background = Look.Brush(Look.ComposerFill),
             BorderBrush = Look.Brush(Look.Accent),
             BorderThickness = new Thickness(1),
@@ -199,7 +198,7 @@ internal sealed class QuoteOverlay
 
         void Commit()
         {
-            var reply = input.Text.Trim();
+            var reply = BoxDraft.Lines(input.Text).Trim();
             replyPopup.IsOpen = false;
             if (ChatQuote.Make(excerpt, reply) is { } created)
             {
@@ -209,14 +208,22 @@ internal sealed class QuoteOverlay
         }
 
         add.Click += (_, _) => Commit();
+        // **Shift+Enter makes a new line in the reply, up to 4 lines, then they scroll; Enter adds it** (the owner, 3
+        // December 2026; the Mac's reply box, `.lineLimit(1...4)`), and an input method's Enter is the method's: before the
+        // box's own Enter, which writes a new line in a box that takes them (Field.Enter).
+        var composing = false;
+        input.TextCompositionStarted += (_, _) => composing = true;
+        input.TextCompositionEnded += (_, _) => composing = false;
+        input.LostFocus += (_, _) => composing = false;
+        input.Loaded += (_, _) => input.MaxHeight = ComposerKeys.BoxMost(ComposerKeys.Line(input.FontSize), 4)
+            + input.Padding.Top + input.Padding.Bottom + input.BorderThickness.Top + input.BorderThickness.Bottom;
+        input.PreviewKeyDown += (_, e) =>
+        {
+            if (Field.Enter(input, lines: true, composing, e)) Commit();
+        };
         input.KeyDown += (_, e) =>
         {
-            if (e.Key == VirtualKey.Enter)
-            {
-                e.Handled = true;
-                Commit();
-            }
-            else if (e.Key == VirtualKey.Escape)
+            if (e.Key == VirtualKey.Escape)
             {
                 e.Handled = true;
                 replyPopup.IsOpen = false;
@@ -264,12 +271,17 @@ internal sealed class QuoteOverlay
 
         replyPopup.XamlRoot = root;
         replyPopup.Child = card;
-        const double estHeight = 132;
+        // The card's height with a reply of one line (before this piece, the one height of the card), and with its most
+        // lines (4): it stands under the quoted words where it fits there with its most lines, and else over them, its
+        // foot 8 over the words as the reply gets lines (ComposerKeys.ReplyCardTop), so it stays in the window and off
+        // the quoted words.
+        const double oneLine = 132;
+        var most = oneLine + 3 * ComposerKeys.Line(input.FontSize);
+        double Top(double height) => ComposerKeys.ReplyCardTop(rect.Y, rect.Bottom, rootSize.Height, height, most);
         var x = Math.Clamp(rect.X + rect.Width / 2 - popWidth / 2, 12, Math.Max(12, rootSize.Width - popWidth - 12));
-        var below = rect.Bottom + 8;
-        var y = below + estHeight <= rootSize.Height - 12 ? below : Math.Max(12, rect.Y - estHeight - 8);
         replyPopup.HorizontalOffset = x;
-        replyPopup.VerticalOffset = y;
+        replyPopup.VerticalOffset = Top(oneLine);
+        card.SizeChanged += (_, e) => replyPopup.VerticalOffset = Top(e.NewSize.Height);
         replyPopup.IsOpen = true;
         input.Focus(FocusState.Programmatic);
     }
@@ -345,33 +357,56 @@ internal sealed class QuoteChipView
         TextBox? editor = null;
         if (editing)
         {
-            editor = new TextBox
+            var box = new TextBox
             {
-                Text = item.Reply,
                 PlaceholderText = "Add your reply…",
                 PlaceholderForeground = Look.Muted,
                 FontSize = 13,
                 FontFamily = Look.TextFont,
                 MinWidth = 180,
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
                 Background = Look.Brush(Look.ComposerFill),
                 BorderBrush = Look.Brush(Look.Accent),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(6),
             };
+            // The reply's words go in only now: a box of one line (WinUI's default, until AcceptsReturn) keeps only the
+            // first line of the words that it gets, and the lost focus then saves that (measured on a lane: a reply of 4
+            // lines opened as "Check this" alone).
+            box.Text = item.Reply;
+            editor = box;
+            // The chip closes its editor itself: a reply that did not change leaves the quote as it was, and the page's
+            // next draw keeps this view (QuoteChipKeeper), so no new chip closes it.
             void Finish(bool save)
             {
                 if (!editing) return;
                 editing = false;
-                if (save) onSave(item.Id, editor.Text);
-                else Render();
+                if (save) onSave(item.Id, BoxDraft.Lines(box.Text));
+                Render();
             }
-            editor.KeyDown += (_, e) =>
+            // **The chip's reply keeps its lines** (the readers of composer-newline, round 2, MUST 1): the reply box's rules,
+            // so a reply that he wrote in lines comes back whole, Shift+Enter makes a new line, up to 4 lines, then they
+            // scroll, Enter saves, and an input method's Enter is the method's (Field.Enter).
+            var composing = false;
+            box.TextCompositionStarted += (_, _) => composing = true;
+            box.TextCompositionEnded += (_, _) => composing = false;
+            box.Loaded += (_, _) => box.MaxHeight = ComposerKeys.BoxMost(ComposerKeys.Line(box.FontSize), 4)
+                + box.Padding.Top + box.Padding.Bottom + box.BorderThickness.Top + box.BorderThickness.Bottom;
+            box.PreviewKeyDown += (_, e) =>
             {
-                if (e.Key == VirtualKey.Enter) { e.Handled = true; Finish(true); }
-                else if (e.Key == VirtualKey.Escape) { e.Handled = true; Finish(false); }
+                if (Field.Enter(box, lines: true, composing, e)) Finish(true);
             };
-            editor.LostFocus += (_, _) => Finish(true);
-            body.Children.Add(editor);
+            box.KeyDown += (_, e) =>
+            {
+                if (e.Key == VirtualKey.Escape) { e.Handled = true; Finish(false); }
+            };
+            box.LostFocus += (_, _) =>
+            {
+                composing = false;
+                Finish(true);
+            };
+            body.Children.Add(box);
         }
         else if (item.Reply.Length > 0)
         {

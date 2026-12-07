@@ -68,7 +68,15 @@ struct OutboxRefusalTests {
         #expect(own.refusedByHub == nil)
         #expect(own.refusalLine == "The hub refused registered login text (422). Saved text and drafts were removed.")
         let none = request()
-        #expect(none.refusalLine == nil)
+        #expect(none.refusalLine == nil && none.delivery == .waiting)
+        // **A 422's scrub over a request that the hub refused before**: the app's words end the fields of that refusal,
+        // which stood in front of them (the Discard line said the 409).
+        var refused = request()
+        refused.refuse(HubRefusal(status: 409, hubWords: "team.json changed meanwhile; reload it"))
+        #expect(refused.delivery == .refusedByHub(HubRefusal(status: 409, hubWords: "team.json changed meanwhile; reload it")))
+        let scrubbed = try #require(Outbox.scrubbing([refused], rejecting: refused.requestID)).rejected
+        #expect(scrubbed.hubRefusal == nil && scrubbed.refusedByHub == nil)
+        #expect(scrubbed.refusalLine == "The hub refused registered login text (422). Saved text and drafts were removed.")
     }
 
     // MARK: the words, in the language of the day they are read
@@ -526,5 +534,69 @@ struct OutboxRefusalTests {
         #expect(!(try String(contentsOf: outbox.file, encoding: .utf8)).contains("secret-token-value"))
         #expect(try outbox.loadAll() == refusal.remaining)
         #expect(Outbox.scrubbing([stalledNeed], rejecting: nova1.requestID) == nil)
+    }
+
+    /// CLI-03: proposalText participates in immutable identity checks and is scrubbed on 422 secret refusal.
+    @Test func proposalTextIsImmutableAndScrubbedOnSecretRejection() throws {
+        let outbox = file()
+        defer { try? FileManager.default.removeItem(at: outbox.file.deletingLastPathComponent()) }
+        let secret = "Example-Proposal-Secret-9981"
+        let original = PendingRequest(hub: hub, database: "db", client: "local", needID: 7, choice: 0,
+                                      proposalText: "Body with \(secret)", text: "Send")
+        try outbox.enqueue(original)
+        var raw = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        raw["proposalText"] = "Mutated body"
+        let mutated = try JSONDecoder().decode(PendingRequest.self, from: JSONSerialization.data(withJSONObject: raw))
+        #expect(throws: Error.self) { try outbox.save(mutated) }
+        let defaults = TestDefaults("outbox-cli03-\(UUID().uuidString)")
+        let refusal = try outbox.rejectSecret(matching: original.requestID, drafts: defaults)
+        #expect(refusal.rejected.proposalText == nil && refusal.rejected.text.isEmpty)
+        #expect(!(try String(contentsOf: outbox.file, encoding: .utf8)).contains(secret))
+    }
+
+    /// CLI-05: Stale readyHeads never lock out a scope when refused, replaced, cleared on early drain exit, or cleared on storage error.
+    @Test func readyHeadsNeverPoisonScopeOnRefusalReplaceOrEarlyDrainExit() throws {
+        func msg(_ to: String, _ text: String) -> PendingRequest {
+            PendingRequest(hub: hub, database: "db", client: "local", recipient: to, text: text)
+        }
+        let first = msg("nova", "first"), second = msg("nova", "second")
+        let others = (1...4).map { msg("worker-\($0)", "busy") }
+        var queue = OutboxQueue(loaded: [first, second] + others)
+        var claims: [UUID] = []
+        for other in others {
+            let claim = queue.beginSending(other.scope)
+            claims.append(try #require(claim))
+        }
+        queue.remove(matching: first.requestID)
+        queue.markSuccessorReady(in: first.scope)
+        #expect(queue.isSending(in: first.scope))
+
+        // Refusing a ready head via update removes it from readyHeads so it appears stalled and can be discarded.
+        var refused = second
+        refused.refusal = "Hub refused the request (400): bad"
+        queue.update(refused)
+        #expect(!queue.isSending(in: first.scope) && queue.stalledRequests.contains(refused))
+
+        // Replacing a ready head removes the old requestID from readyHeads.
+        var queue2 = OutboxQueue(loaded: [second] + others)
+        queue2.markSuccessorReady(in: second.scope)
+        let replacement = msg("nova", "rebased")
+        queue2.replace(matching: second.requestID, with: replacement)
+        #expect(!queue2.isSending(in: second.scope))
+
+        // Clearing ready head on early drain exit (before willTransmit) prevents permanent lockout.
+        var queue3 = OutboxQueue(loaded: [second])
+        queue3.markSuccessorReady(in: second.scope)
+        let claimed = queue3.claimReadyLanes()
+        try #require(claimed.count == 1)
+        queue3.endSending(second.scope, claim: claimed[0].1)
+        queue3.clearReadyHead(in: second.scope)
+        #expect(!queue3.isSending(in: second.scope) && queue3.stalledRequests == [second])
+
+        // Clearing all ready heads on storage error releases every waiting lane.
+        queue3.markSuccessorReady(in: second.scope)
+        #expect(queue3.isSending(in: second.scope))
+        queue3.clearReadyHeads()
+        #expect(!queue3.isSending(in: second.scope))
     }
 }

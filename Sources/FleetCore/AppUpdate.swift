@@ -439,15 +439,31 @@ public struct AppUpdateReading: Equatable, Sendable {
     /// The build the channel offers, when its signature verified. Present even when it is not offered — a held
     /// build and an up-to-date build both have a manifest and neither is installed.
     public let manifest: AppManifest?
-    /// This build can be installed now: checked, newer than the one running, not held, and this Mac is new enough.
-    public let offered: Bool
-    /// Our channel refused this fleet (`401` or `402`). Nothing on the Mac stopped.
-    public let refused: Bool
-    /// This Mac runs the newest build the channel offers.
-    public let current: Bool
-    /// The channel did not answer, or answered with a server error (as while our site deploys), so this read knows
-    /// nothing new: the last state known stands.
-    public let unreachable: Bool
+    /// **What the read came to, as one closed value**: at most one of offered, refused, current and unreachable. Two of
+    /// them at once (an offered build from a channel that refused) cannot be written down.
+    public enum Outcome: Equatable, Sendable {
+        /// This build can be installed now: checked, newer than the one running, not held, and this Mac is new enough.
+        case offered
+        /// Our channel refused this fleet (`401` or `402`). Nothing on the Mac stopped.
+        case refused
+        /// This Mac runs the newest build the channel offers.
+        case current
+        /// The channel did not answer, or answered with a server error (as while our site deploys), so this read knows
+        /// nothing new: the last state known stands.
+        case unreachable
+        /// Any other end: a held build, a build this Mac is too old for, a manifest that did not check.
+        case other
+    }
+
+    public let outcome: Outcome
+    /// This build can be installed now (`outcome`).
+    public var offered: Bool { outcome == .offered }
+    /// Our channel refused this fleet (`outcome`).
+    public var refused: Bool { outcome == .refused }
+    /// This Mac runs the newest build the channel offers (`outcome`).
+    public var current: Bool { outcome == .current }
+    /// The channel did not answer, or had a server error (`outcome`).
+    public var unreachable: Bool { outcome == .unreachable }
     /// **The `URLError` code of a read that got no answer** (status 0), for the day's error report, which names the
     /// network's cause by its fixed word (`AppHealth.update`, W17); nil for every other read and every other error.
     public let urlError: Int?
@@ -467,18 +483,17 @@ public struct AppUpdateReading: Equatable, Sendable {
         self.status = status
         self.says = says
         self.manifest = manifest
-        self.offered = offered
-        self.refused = refused
-        self.current = current
-        self.unreachable = unreachable
+        // One of them at most: a read that knows nothing new, or that was refused, never offers a build.
+        outcome = unreachable ? .unreachable : refused ? .refused : offered ? .offered : current ? .current : .other
         self.urlError = urlError
         self.changes = changes
     }
 
     /// This reading with the list of changes of its build.
     func with(changes: AppUpdateChanges?) -> AppUpdateReading {
-        AppUpdateReading(status: status, says: says, manifest: manifest, offered: offered, refused: refused,
-                         current: current, unreachable: unreachable, urlError: urlError, changes: changes)
+        AppUpdateReading(status: status, says: says, manifest: manifest, offered: outcome == .offered,
+                         refused: outcome == .refused, current: outcome == .current, unreachable: outcome == .unreachable,
+                         urlError: urlError, changes: changes)
     }
 }
 

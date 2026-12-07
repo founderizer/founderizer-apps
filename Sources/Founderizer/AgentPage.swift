@@ -154,8 +154,8 @@ struct AgentPage: View {
                         .id("\(store.hub)/\(agent)/\(tab.rawValue)")
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            // The part that he opens fades in beside the sidebar, which stays (`arrives`).
-            .arrives(with: destination.part)
+            // The part that he opens stands beside the sidebar, which stays, in the frame he opens it (the owner's
+            // decision A1, 6 December 2026): it faded in over 0.15 s.
             .pageNotices(store)
             // The title and the header's button stand where every page has them (`columnPull`).
             .environment(\.columnPull, (FleetStyle.pageSidebarWidth + 1) / 2)
@@ -244,39 +244,86 @@ struct AgentPage: View {
 struct AgentPeoplePart: View {
     @Bindable var store: FleetStore
     let agent: String
-    @State private var channelSteps: ChannelSetup?
-    @State private var route: [PeoplePage.Route] = []
-    @State private var conversation: Int?
-    /// The other agent whose chat with this one is open.
-    @State private var agentChat: String?
+    /// **The one sub-page that takes the part's place**, or none: a channel's steps, a person (with the pages under
+    /// them), a conversation, or a chat with another agent. They were four states that nothing kept apart, and none
+    /// of them closed when the app moved to another hub, generation or agent.
+    @State private var sub = SubPage.none
+
+    /// What takes the part's place (`AgentPeoplePart`).
+    enum SubPage: Equatable {
+        case none
+        case channel(ChannelSetup)
+        case people([PeoplePage.Route])
+        case conversation(Int)
+        /// The other agent whose chat with this one is open.
+        case agentChat(String)
+
+        var channel: ChannelSetup? { if case .channel(let steps) = self { steps } else { nil } }
+        var route: [PeoplePage.Route] { if case .people(let route) = self { route } else { [] } }
+        var conversation: Int? { if case .conversation(let id) = self { id } else { nil } }
+        var agentChat: String? { if case .agentChat(let other) = self { other } else { nil } }
+
+        /// The state after a group sets one sub-page: a value opens it in place of any other, and nil (or an empty
+        /// route) closes it only while it is the one that shows, so a group that closes its own never closes another's.
+        func setting<Value>(_ value: Value?, _ make: (Value) -> SubPage, isOwn: (SubPage) -> Bool) -> SubPage {
+            if let value { return make(value) }
+            return isOwn(self) ? .none : self
+        }
+    }
 
     private var features: [String] { store.state?.ui_features ?? [] }
     private var worker: Bool { ["worker", "lead"].contains(store.state?.agents.first { $0.name == agent }?.role ?? "") }
 
+    private var channelSteps: Binding<ChannelSetup?> {
+        Binding(get: { sub.channel }, set: { steps in
+            sub = sub.setting(steps, SubPage.channel) { $0.channel != nil }
+        })
+    }
+    private var route: Binding<[PeoplePage.Route]> {
+        Binding(get: { sub.route }, set: { route in
+            sub = sub.setting(route.isEmpty ? nil : route, SubPage.people) { !$0.route.isEmpty }
+        })
+    }
+    private var conversation: Binding<Int?> {
+        Binding(get: { sub.conversation }, set: { id in
+            sub = sub.setting(id, SubPage.conversation) { $0.conversation != nil }
+        })
+    }
+    private var agentChat: Binding<String?> {
+        Binding(get: { sub.agentChat }, set: { other in
+            sub = sub.setting(other, SubPage.agentChat) { $0.agentChat != nil }
+        })
+    }
+
     var body: some View {
-        if channelSteps != nil {
-            ChannelsPage(store: store, agent: agent, grouped: true, setup: $channelSteps)
-        } else if !route.isEmpty {
-            PeoplePage(store: store, agent: agent, grouped: true, route: $route)
-        } else if let id = conversation {
-            ConversationPage(store: store, id: id, backTitle: String(l10n: "People"), back: { conversation = nil })
-        } else if let other = agentChat {
-            AgentConversationPage(store: store, agent: agent, other: other, back: { agentChat = nil })
-        } else {
-            FleetPage(AgentTab.people.heading) {
-                if features.contains(ChatApps.feature) {
-                    ChannelsPage(store: store, agent: agent, grouped: true, setup: $channelSteps)
-                }
-                if worker && features.contains(People.feature) {
-                    PeoplePage(store: store, agent: agent, grouped: true, route: $route)
-                }
-                let people = worker && features.contains(People.conversationsFeature)
-                if people || features.contains(AgentMessages.feature) {
-                    ConversationsPage(store: store, scope: agent, grouped: true, people: people, open: $conversation,
-                                      openAgent: $agentChat)
+        Group {
+            switch sub {
+            case .channel:
+                ChannelsPage(store: store, agent: agent, grouped: true, setup: channelSteps)
+            case .people:
+                PeoplePage(store: store, agent: agent, grouped: true, route: route)
+            case .conversation(let id):
+                ConversationPage(store: store, id: id, backTitle: String(l10n: "People"), back: { conversation.wrappedValue = nil })
+            case .agentChat(let other):
+                AgentConversationPage(store: store, agent: agent, other: other, back: { agentChat.wrappedValue = nil })
+            case .none:
+                FleetPage(AgentTab.people.heading) {
+                    if features.contains(ChatApps.feature) {
+                        ChannelsPage(store: store, agent: agent, grouped: true, setup: channelSteps)
+                    }
+                    if worker && features.contains(People.feature) {
+                        PeoplePage(store: store, agent: agent, grouped: true, route: route)
+                    }
+                    let people = worker && features.contains(People.conversationsFeature)
+                    if people || features.contains(AgentMessages.feature) {
+                        ConversationsPage(store: store, scope: agent, grouped: true, people: people, open: conversation,
+                                          openAgent: agentChat)
+                    }
                 }
             }
         }
+        // Another hub, generation or agent: no sub-page of the last one stays open.
+        .onChange(of: "\(store.hub)/\(store.state?.db ?? "")/\(agent)") { sub = .none }
     }
 }
 
@@ -307,9 +354,13 @@ struct AgentCanUsePart: View {
 }
 
 /// **The agent's menu is the right-click of its row in the sidebar** (the owner's yes of 28 October 2026 to D-5): Pin to
-/// top · Mark as unread · Rename… · Deactivate · Agent details · Server, in three groups. Rename was four clicks deep,
-/// behind the details' "…", and the right-click had the other four. **Delete… ends it, in a group of its own** (the
-/// owner's yes of 7 November 2026 to the mockup), then a confirmation over the window (`AgentDeleteCard`).
+/// top · Mark as unread · Deactivate · Agent details · Server, in three groups. **Delete… ends it, in a group of its
+/// own** (the owner's yes of 7 November 2026 to the mockup), then a confirmation over the window (`AgentDeleteCard`).
+///
+/// **The right-click has no Rename…** (the owner, 25 November 2026: "why is changing name and role of an agent HIDDEN in
+/// the agent menu? it should be always available! remove it from the right click context menu only!"): the agent's name
+/// and role are the first two rows of its Runs on at all times, each with its pencil (`AgentSetupView`), and the
+/// Rename… of that page's "…" opens its Name field.
 ///
 /// **The "…" of its Runs on has only Rename…, Deactivate and Delete…** (`pageItems`; the owner's "Yes, build both" of 17
 /// November 2026 to "remove Pin to top, Mark as unread, Agent details and Server from the '…'; they stay on the
@@ -332,11 +383,11 @@ enum AgentMenu {
         var enabled = true
     }
 
-    /// The items of the right-click of its row, in the menu's order. Rename and Deactivate only where the hub takes them,
-    /// and never for the manager, which keeps its name and its activity; Deactivate only for an active agent.
+    /// The items of the right-click of its row, in the menu's order, with no Rename… (above). Deactivate only for an
+    /// active agent, and never for the manager, which keeps its activity.
     ///
-    /// **Only the items that can act** (T-05, fix round 2): Mark as unread for an agent with no reply, and Rename… and
-    /// Deactivate while the hub cannot take a write, were grey in the right-click and did nothing in Runs on's "…".
+    /// **Only the items that can act** (T-05, fix round 2): Mark as unread for an agent with no reply, and Deactivate
+    /// while the hub cannot take a write, were grey in the right-click and did nothing in Runs on's "…".
     @MainActor static func items(_ agent: String, store: FleetStore) -> [Item] {
         all(agent, store: store, row: true).filter(\.enabled)
     }
@@ -349,7 +400,8 @@ enum AgentMenu {
     }
 
     /// `row`: the right-click of its row, with the items that act on that row (Pin to top, Mark as read or unread) and
-    /// open a page (Agent details, Server); else the "…" of its Runs on, without them.
+    /// open a page (Agent details, Server), and no Rename…; else the "…" of its Runs on, with Rename… and without them.
+    /// Rename… only where the hub renames agents, and never for the manager, which keeps its name.
     @MainActor private static func all(_ agent: String, store: FleetStore, row: Bool) -> [Item] {
         let features = store.state?.ui_features ?? []
         let state = store.state?.agents.first { $0.name == agent }
@@ -364,7 +416,7 @@ enum AgentMenu {
                                   enabled: store.hasReply(from: agent)))
             }
         }
-        if features.contains(AgentRename.feature) && state?.role != "manager" {
+        if !row && features.contains(AgentRename.feature) && state?.role != "manager" {
             items.append(Item(action: .rename, title: String(l10n: "Rename…"), symbol: "pencil", group: 1, enabled: store.canWrite))
         }
         if state?.active == true && state?.role != "manager" {
@@ -382,8 +434,8 @@ enum AgentMenu {
         return items
     }
 
-    /// What an item does where the menu does not stand on its Runs on: Rename and Deactivate open it and act there,
-    /// where the name's field and a refusal's words are.
+    /// What an item does where the menu does not stand on its Runs on: Deactivate opens it and acts there, where a
+    /// refusal's words are (and so would a Rename…, at its Name field, which no row offers).
     @MainActor static func perform(_ action: Action, agent: String, store: FleetStore) {
         switch action {
         case .pin: store.togglePin(agent)
@@ -399,7 +451,7 @@ enum AgentMenu {
     }
 }
 
-/// Rename… or Deactivate, asked from the agent's row: its Runs on takes it when it opens (`AgentSetupView`).
+/// Deactivate, asked from the agent's row: its Runs on takes it when it opens (`AgentSetupView`).
 struct AgentActionRequest: Equatable {
     let agent: String
     let action: AgentMenu.Action

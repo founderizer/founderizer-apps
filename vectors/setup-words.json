@@ -1533,8 +1533,8 @@
       "fact" : "The hub and its keys have a server of their own.",
       "first_press" : "Make 2 servers",
       "managers_own_server" : true,
-      "means" : "The hub and its keys have a server of their own. An agent that breaks out of its account can reach the other agents, but not those keys.",
-      "risk" : "An agent that breaks out of its account can reach the other agents, but not those keys.",
+      "means" : "The hub and its keys have a server of their own. An agent that gets outside its account can reach the other agents on its server.",
+      "risk" : "An agent that gets outside its account can reach the other agents on its server.",
       "step" : "two",
       "words" : "2 servers"
     },

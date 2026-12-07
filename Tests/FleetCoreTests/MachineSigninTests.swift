@@ -58,6 +58,9 @@ struct MachineSigninTests {
         #expect(try !at("signing_in", updated: 3).codeOnItsWay(sentFrom: 2))       // the hub took it: its state says so
         #expect(try !at("needs_owner", updated: 4).codeOnItsWay(sentFrom: 2))      // waiting for a code again: ask again
         #expect(try !at("needs_owner", updated: 2).codeOnItsWay(sentFrom: nil))    // nothing went
+        // The same instant written again in another form is no move: the code is still on its way.
+        #expect(try at("needs_owner", updated: 2.0000001).codeOnItsWay(sentFrom: 2))
+        #expect(MachineLogin.Phase("needs_owner") == .needsOwner && !MachineLogin.Phase("paused").isOpen)
     }
 
     @Test func onlyACodeShapedCodeIsSent() {

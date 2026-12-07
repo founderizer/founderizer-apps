@@ -20,6 +20,16 @@ enum AgentTaskCostsReader {
     static func name(for agent: String) -> String { "costs.tasks.\(agent)" }
     static func hourlyName(for agent: String) -> String { "costs.tasks.24h.\(agent)" }
 
+    /// **How old the fleet's cost reading may be before an open task's card reads it again** (`TaskPanel`, which looks
+    /// when it opens and then every minute): the cost pages' own poll reads every 60 seconds (`poll`). A test sets it to
+    /// zero, so that a reading kept a moment ago counts as old.
+    @MainActor static var panelAge: Duration = .seconds(60)
+
+    /// A task's card reads the costs again: the store holds no reading of them, or one older than `panelAge`.
+    @MainActor static func panelReadsAgain(store: FleetStore) -> Bool {
+        store.readingKept(fleetName).map { ContinuousClock.now - $0 >= panelAge } ?? true
+    }
+
     /// Prefetched before any agent modal, Agent › Tasks, or TaskPanel opens (`PagePrefetch.fleet`).
     static let prefetch = PagePrefetch(fleetName, feature: TaskTokenSeries.feature) {
         try await HubClient().fleetTaskTokenSeries(hub: $0, database: $1, from: StatsPage.from(zone: .current))
@@ -227,14 +237,14 @@ enum TaskTableRow: Identifiable, Equatable, Sendable {
 }
 
 /// One pre-computed, pre-formatted entry kept in memory so status filtering, sorting, and expanding take microseconds.
-private struct PreparedEntry: Sendable {
+struct PreparedEntry: Sendable {
     let entry: AgentTaskTable.Entry
     let display: EntryDisplay
     let subtasks: [SubtaskDisplay]
 }
 
 /// Background-built snapshot for one `(agent, period, state, series)` combination.
-private struct PreparedTable: Sendable {
+struct PreparedTable: Sendable {
     let entries: [PreparedEntry]
     let standingTotals: TaskCostTotals?
     let standingHasRows: StandingDisplay?
@@ -332,7 +342,9 @@ private struct PreparedTable: Sendable {
         var totals = TaskCostTotals()
         for item in sorted {
             taskCount += item.entry.taskCount
-            totals.add(item.entry.totals)
+            // the agent's own spend (`Entry.ownTotals`): a job row of the Tasks tab also shows its workers' spend, and
+            // a strip of those rows gave a lead its workers' spend too, which also counted on each worker's page
+            totals.add(item.entry.ownTotals)
             let isOpen = item.display.isExpandable && expanded.contains(item.display.id)
             rows.append(.entry(isOpen ? item.display.withExpanded(true) : item.display))
             if isOpen {
@@ -469,11 +481,23 @@ private struct PreparedTable: Sendable {
     }
 }
 
-/// Fast fingerprint for task series so `.task(id:)` recomputes only when cost rows actually change.
-private func seriesFingerprint(_ daily: TaskTokenSeries?, _ hourly: TaskTokenSeries?) -> String {
-    let d = daily.map { "\($0.rows.count):\($0.rows.last?.calls ?? 0):\($0.rows.last?.input ?? 0)" } ?? "-"
-    let h = hourly.map { "\($0.rows.count):\($0.rows.last?.calls ?? 0):\($0.rows.last?.input ?? 0)" } ?? "-"
-    return "\(d)|\(h)"
+/// A key of the task series, so that `.task(id:)` builds the table again only when a cost row changes.
+func seriesFingerprint(_ daily: TaskTokenSeries?, _ hourly: TaskTokenSeries?) -> String {
+    "\(seriesCounts(daily))|\(seriesCounts(hourly))"
+}
+
+/// **Every row's counts and list dollars, summed in one pass**: the hub sorts the rows by day, agent, task and model,
+/// so the last row is the standing row of the last agent of the newest day. A key of the row count and the last row
+/// alone missed the tokens that a running task adds to its own row, and the table and the modal kept a lower cost than
+/// Stats and the task's card until another update of the hub came.
+private func seriesCounts(_ series: TaskTokenSeries?) -> String {
+    guard let series else { return "-" }
+    var counts = 0, cost = 0.0
+    for row in series.rows {
+        counts &+= row.input &+ row.cache_read &+ row.cache_write &+ row.output &+ row.calls
+        cost += row.cost ?? 0
+    }
+    return "\(series.zone):\(series.rows.count):\(counts):\(cost)"
 }
 
 /// Fast state key avoiding any direct `.tasks` list scan (compliant with `HistoryReadRuleTests`) and immune to 1s clock ticks.

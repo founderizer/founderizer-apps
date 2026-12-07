@@ -6,12 +6,13 @@ import Foundation
 public enum AgentRename {
     public static let feature = "agent_rename"
 
-    /// Why `agent` cannot take this name, in the words of Add agent's name rule, or nil. The name it has is no
-    /// problem: Rename simply does nothing then.
+    /// Why `agent` cannot take this name, or nil: Add agent's name rule, in words that fit on one line under the Name
+    /// row of its Runs on in English and in Spanish down to the narrowest window (960 points). The name it has
+    /// is no problem: Rename simply does nothing then.
     public static func problem(_ name: String, agent: String, existing: [String]) -> String? {
         if name == agent { return nil }
         guard name.range(of: AgentPlacement.namePattern, options: .regularExpression) != nil, !["owner", "hub"].contains(name)
-        else { return String(l10n: "Use a name of 2 to 31 characters: a-z, 0-9 and -, starting with a letter.") }
+        else { return String(l10n: "Use 2 to 31 characters: a-z, 0-9 and -, a letter first.") }
         return existing.contains(name) ? String(l10n: "An agent with this name exists.") : nil
     }
 

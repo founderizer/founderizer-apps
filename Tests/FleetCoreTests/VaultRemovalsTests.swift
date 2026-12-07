@@ -34,6 +34,8 @@ struct VaultRemovalsTests {
         let failed = VaultTries.failed(after: nil, at: 200, reason: "The hub has not answered.")
         #expect(record.unpinsDue(fleet: fleet, tries: ["worker-1": failed], now: 799) == ["worker-2"])
         #expect(record.unpinsDue(fleet: fleet, tries: ["worker-1": failed], now: 800) == ["worker-1", "worker-2"])
+        // A clock set back a day holds no unpin back for a day.
+        #expect(record.unpinsDue(fleet: fleet, tries: ["worker-1": failed], now: 200 - 86_400) == ["worker-1", "worker-2"])
         let sixth = (2...6).reduce(failed) { tries, n in VaultTries.failed(after: tries, at: 200 + Double(n) * 600, reason: "\(n)") }
         #expect(sixth.givenUp && record.unpinsDue(fleet: fleet, tries: ["worker-1": sixth], now: sixth.last + 600).contains("worker-1"))
         record.unpinned("worker-1", fleet: fleet)

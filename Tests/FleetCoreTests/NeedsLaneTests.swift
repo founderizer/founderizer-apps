@@ -237,4 +237,30 @@ struct NeedsLaneTests {
         #expect(presets.map(\.id) == ["1h", "evening", "tomorrow", "monday"])
         #expect(presets.allSatisfy { $0.until > Self.at(10, 10) })
     }
+
+    /// CLI-06: ClientStateDB.needListIndex uses Double `now` (agreeing with Swift NeedListIndex) and needForCard throws gap on drift.
+    @Test("ClientStateDB needs index matches fractional now and needForCard throws gap on cursor drift")
+    func clientStateDBNeedsFractionalNowAndCursorGap() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cli06-needs-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cache = try ClientStateDB(file: folder.appendingPathComponent("state.sqlite"))
+        var snoozed = row(1)
+        snoozed["later_until"] = 1000.4
+        let snapshot: [String: Any] = [
+            "schema_version": 1, "db": "one", "seq": 1, "time": 1000.8,
+            "agents": [], "tasks": [], "notes": [], "permissions": [],
+            "needs": [snoozed], "reports": [], "messages": [], "holds": []
+        ]
+        try cache.applySnapshot(try JSONSerialization.data(withJSONObject: snapshot))
+        let cursor = ClientStateDB.Cursor(db: "one", seq: 1)
+        let dbIndex = try cache.needListIndex(endedLimit: 10, now: 1000.8, at: cursor)
+        let swiftNeed = try JSONDecoder().decode(OwnerNeed.self, from: JSONSerialization.data(withJSONObject: snoozed))
+        let swiftIndex = NeedListIndex(needs: [swiftNeed], endedLimit: 10, now: 1000.8)
+        #expect(dbIndex.open == [1] && dbIndex.later.isEmpty)
+        #expect(dbIndex.open == swiftIndex.open && dbIndex.later == swiftIndex.later)
+        #expect(try cache.needForCard(1, at: cursor)?.id == 1)
+        #expect(throws: ClientStateDB.Failure.self) {
+            _ = try cache.needForCard(1, at: ClientStateDB.Cursor(db: "one", seq: 2))
+        }
+    }
 }

@@ -19,22 +19,64 @@ import SwiftUI
 /// Turn on cannot start beside the first. A turn that a quit cut off is kept in this Mac's settings and shows as its
 /// row with Try again at the next launch (`ConnectGate.kept`).
 @MainActor @Observable final class ConnectSwitchModel {
+    /// **What the run does now**, one case at a time: the key page holds its own lines, Copy, failure and the wait of
+    /// its token's calls, so none of them outlives the page; a stop knows whether a quit cut it off; a step that runs
+    /// holds its task, which ends with this model.
+    enum Phase: Equatable {
+        case idle
+        /// His Tailscale key page is open (`KeyPage`).
+        case keyPage(KeyPage)
+        /// A Turn on or Turn off runs its steps in `task`.
+        case turning(ConnectTurn, task: Task<Void, Never>)
+        /// A turn stopped; `cutOff` when a quit cut it off (`ConnectGate.kept`), which goes when he leaves the page.
+        case stopped(ConnectStop, ConnectTurn, cutOff: Bool)
+
+        /// One opening of the key page.
+        struct KeyPage: Equatable {
+            /// Counts the openings: the answer of a token that he pasted on an opening before starts nothing.
+            let opening: Int
+            /// The policy lines to add where another tool keeps the policy, and their Copy.
+            var linesToAdd: String?
+            var copied = false
+            /// The reason that the last paste failed.
+            var failure: String?
+            /// The token's calls run now: the page's title moves.
+            var preparing = false
+        }
+
+        /// The run as the group works it out (`ConnectGate.show`).
+        var run: ConnectGate.Run {
+            switch self {
+            case .idle: .idle
+            case .keyPage: .keyPage
+            case .turning(let turn, _): turn == .on ? .turningOn : .turningOff
+            case .stopped(let stop, let turn, _): .stopped(stop, turn)
+            }
+        }
+
+        var keyPage: KeyPage? { if case .keyPage(let page) = self { page } else { nil } }
+
+        /// Changes the key page of `opening`, while it is the one that is open.
+        mutating func onKeyPage(_ opening: Int, _ change: (inout KeyPage) -> Void) {
+            guard case .keyPage(var page) = self, page.opening == opening else { return }
+            change(&page)
+            self = .keyPage(page)
+        }
+    }
+
     private let hub: URL
-    /// What the run does now.
-    private(set) var run: ConnectGate.Run = .idle
-    /// The key page: the policy lines to add where another tool keeps the policy, their Copy, and the reason that the
-    /// last paste failed.
-    private(set) var linesToAdd: String?
-    private(set) var copied = false
-    private(set) var failure: String?
-    /// The token's calls run now: the key page's title moves.
-    private(set) var preparing = false
+    private(set) var phase = Phase.idle
+    /// What the run does now (`ConnectGate.Run`), as the pages read it.
+    var run: ConnectGate.Run { phase.run }
+    /// The key page's lines, Copy, failure and wait: nothing while it is not open.
+    var linesToAdd: String? { phase.keyPage?.linesToAdd }
+    var copied: Bool { phase.keyPage?.copied ?? false }
+    var failure: String? { phase.keyPage?.failure }
+    var preparing: Bool { phase.keyPage?.preparing ?? false }
     /// Counts each run that ended, so that the page reads `GET /ui/connect` again at once.
     private(set) var ended = 0
-    /// Counts each opening of the key page: the answer of a token that he pasted on an opening before starts nothing.
-    @ObservationIgnored private var opening = 0
-    /// The stop is one that a quit cut off (`ConnectGate.kept`), which goes when he leaves the page.
-    @ObservationIgnored private var cutOff = false
+    /// The last opening of the key page.
+    @ObservationIgnored private var openings = 0
     /// The calls of his Tailscale token (`TailscaleFleetKey.connectNetwork`): the two policy lines, the tag on the
     /// hub's device, MagicDNS and HTTPS certificates. A test gives a stand-in. The token is an argument only: it is kept
     /// in no file, no Keychain item, no log and no value of this model.
@@ -43,18 +85,25 @@ import SwiftUI
     init(hub: URL) {
         self.hub = hub
         // A turn that a quit cut off: its row with Try again (`ConnectGate.kept`).
-        if let turn = ConnectGate.kept(hub) { run = .stopped(ConnectGate.cutOff(turn), turn); cutOff = true }
+        if let turn = ConnectGate.kept(hub) { phase = .stopped(ConnectGate.cutOff(turn), turn, cutOff: true) }
         // The hub's device in his tailnet is found by the host of the address that this Mac calls the hub by.
         let host = hub.host ?? ""
         prepareNetwork = { token in try await TailscaleFleetKey().connectNetwork(accessToken: token, hub: host) }
     }
 
+    /// The store keeps one model for each hub and drops it with the hub (`FleetStore.connectSwitches`): a step that
+    /// still runs stops, and writes for that hub no more.
+    isolated deinit {
+        // the stored value itself (`_phase`), with no observation of an object that ends
+        if case .turning(_, let task) = _phase { task.cancel() }
+    }
+
     /// A step of the run is on its way.
-    var running: Bool { run == .turningOn || run == .turningOff }
+    var running: Bool { if case .turning = phase { true } else { false } }
 
     /// The stop of a Turn off, for the row in the card of the approved "Connect an app".
     var offStop: ConnectStop? {
-        if case .stopped(let stop, .off) = run { return stop }
+        if case .stopped(let stop, .off, _) = phase { return stop }
         return nil
     }
 
@@ -68,19 +117,18 @@ import SwiftUI
 
     /// One opening of the key page, from Turn on and from a Try again that needs the token again. The calls of a token
     /// that he pasted on an opening before may still run: this opening is not busy with them, and their answer is not
-    /// its answer (`send` compares `opening`).
+    /// its answer (`send` compares the opening).
     private func openKeyPage(store: FleetStore) {
-        run = .keyPage
-        opening += 1
-        linesToAdd = nil; copied = false; failure = nil; preparing = false
+        openings += 1
+        phase = .keyPage(Phase.KeyPage(opening: openings))
         store.destination = .connectKey
     }
 
     /// Back on the key page: Settings › Servers, with nothing started. While the token's calls run, Back ends the turn
     /// too: what they wrote in his network stays (the lines, the tag), and no step starts on the hub's machine (`send`).
+    /// The key page goes whole, with its wait: a Turn on again opens a new one.
     func back(store: FleetStore) {
-        if run == .keyPage { run = .idle }
-        linesToAdd = nil; copied = false; failure = nil
+        if case .keyPage = phase { phase = .idle }
         store.destination = .settings(.servers)
     }
 
@@ -88,17 +136,16 @@ import SwiftUI
     /// again after his agent put the server right. A stop with Try again stays.
     /// A turn that a quit cut off goes too, with its mark: he saw its row, and he may have changed his mind.
     func left() {
-        guard case .stopped(let stop, _) = run, !stop.retries || cutOff else { return }
-        run = .idle
-        if cutOff { ConnectGate.keep(nil, for: hub); cutOff = false }
+        guard case .stopped(let stop, _, let cutOff) = phase, !stop.retries || cutOff else { return }
+        phase = .idle
+        if cutOff { ConnectGate.keep(nil, for: hub) }
     }
 
     /// The hub serves connected apps: a Turn on that stopped, or that a quit cut off, has nothing left to do, so its
     /// stop goes (the page shows the two groups then, and no row of it).
     func served() {
-        if case .stopped(_, .on) = run {
-            run = .idle
-            cutOff = false
+        if case .stopped(_, .on, _) = phase {
+            phase = .idle
             ConnectGate.keep(nil, for: hub)
         }
     }
@@ -106,36 +153,34 @@ import SwiftUI
     /// The pasted token: its calls, then the page goes back and the steps go on by themselves. Lines to add stay on the
     /// page, with the field, for a paste of a key again.
     func send(_ token: String, store: FleetStore) async {
-        guard store.hub == hub, run == .keyPage, !preparing else { return }
-        preparing = true
-        failure = nil
-        linesToAdd = nil; copied = false
-        let opened = opening
+        guard store.hub == hub, let page = phase.keyPage, !page.preparing else { return }
+        let opened = page.opening
+        phase.onKeyPage(opened) { $0.preparing = true; $0.failure = nil; $0.linesToAdd = nil; $0.copied = false }
         // Only its own opening: after Back and Turn on again, a paste on the new opening is busy by itself.
-        defer { if opened == opening { preparing = false } }
+        defer { phase.onKeyPage(opened) { $0.preparing = false } }
         do {
             let answer = try await prepareNetwork(token)
             // He pressed Back meanwhile (also when he then pressed Turn on again), or the store moved to another hub:
             // nothing more starts.
-            guard store.hub == hub, run == .keyPage, opened == opening, store.destination == .connectKey else { return }
+            guard store.hub == hub, phase.keyPage?.opening == opened, store.destination == .connectKey else { return }
             switch answer {
             case .done:
-                linesToAdd = nil; copied = false
                 store.destination = .settings(.servers)
                 start(.on, store: store)
             case .addLines(let lines):
-                linesToAdd = lines; copied = false
+                phase.onKeyPage(opened) { $0.linesToAdd = lines; $0.copied = false }
             }
         } catch {
-            guard store.hub == hub, run == .keyPage, opened == opening else { return }
-            failure = HubError.said(error) ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            guard store.hub == hub else { return }
+            let words = HubError.said(error) ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            phase.onKeyPage(opened) { $0.failure = words }
         }
     }
 
     func copyLines() {
-        guard let linesToAdd else { return }
-        copyMessage(linesToAdd)
-        copied = true
+        guard let page = phase.keyPage, let lines = page.linesToAdd else { return }
+        copyMessage(lines)
+        phase.onKeyPage(page.opening) { $0.copied = true }
     }
 
     // MARK: Try again and Turn off
@@ -145,25 +190,21 @@ import SwiftUI
     /// run of this launch behind it (`ConnectGate.show`, `ConnectState.stopped`), is a Turn on that did not end: its
     /// Try again runs the steps of a Turn on.
     func tryAgain(store: FleetStore) {
-        guard store.hub == hub, !running else { return }
-        guard case .stopped(let stop, let turn) = run else {
-            if run == .idle { start(.on, store: store) }
+        guard store.hub == hub else { return }
+        switch phase {
+        case .idle:
+            start(.on, store: store)
+        case .stopped(let stop, let turn, _):
+            if turn == .on, stop.keyAgain { openKeyPage(store: store) } else { start(turn, store: store) }
+        case .keyPage, .turning:
             return
-        }
-        cutOff = false
-        if turn == .on, stop.keyAgain {
-            openKeyPage(store: store)
-        } else {
-            start(turn, store: store)
         }
     }
 
-    /// Turn off, after its confirmation in the card.
+    /// Turn off, after its confirmation in the card. A new turn: a stop of it is its own (a Turn off from the row of a
+    /// Turn on that a quit cut off would else lose its "did not turn off" row when he leaves the page, `left`).
     func turnOff(store: FleetStore) {
         guard store.hub == hub, !running else { return }
-        // As Try again does: this is a new turn, and a stop of it is its own (a Turn off from the row of a Turn on
-        // that a quit cut off would else lose its "did not turn off" row when he leaves the page, `left`).
-        cutOff = false
         start(.off, store: store)
     }
 
@@ -171,16 +212,24 @@ import SwiftUI
 
     private func start(_ turn: ConnectTurn, store: FleetStore) {
         guard !running else { return }
-        run = turn == .on ? .turningOn : .turningOff
         ConnectGate.keep(turn, for: hub)        // until it ends: a quit meanwhile shows its row at the next launch
         let steps = self.steps(store)
         let hub = hub
-        Task {
+        let task = Task { [weak self] in
             let stop = turn == .on ? await ConnectGate.turnOn(steps) : await ConnectGate.turnOff(steps)
-            run = stop.map { .stopped($0, turn) } ?? .idle
-            ConnectGate.keep(nil, for: hub)
-            ended += 1
+            // a model that the store dropped, or a run that is not this one, keeps what it has
+            guard let self, !Task.isCancelled else { return }
+            self.finish(turn, stop: stop, hub: hub)
         }
+        phase = .turning(turn, task: task)
+    }
+
+    /// The run of `turn` ended: its stop, or nothing.
+    private func finish(_ turn: ConnectTurn, stop: ConnectStop?, hub: URL) {
+        guard case .turning(turn, _) = phase else { return }
+        phase = stop.map { .stopped($0, turn, cutOff: false) } ?? .idle
+        ConnectGate.keep(nil, for: hub)
+        ended += 1
     }
 
     /// The steps on this hub, and on no other: a store that moved to another hub meanwhile stops them.

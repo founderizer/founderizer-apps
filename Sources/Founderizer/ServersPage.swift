@@ -27,13 +27,12 @@ struct ServersPage: View {
         get { store.reading("servers.health") } nonmutating set { store.keep(newValue, as: "servers.health") }
     }
     private var helpers: [FleetHealth.Helper] { health?.currentHelpers(at: time) ?? [] }
-    @State private var failed = false
-    /// When the first of the reads that failed in a row began to fail: one break of them says nothing
-    /// (`FleetStore.pageReadingIsOld`).
-    @State private var failedSince: ContinuousClock.Instant?
-    /// The hub's own line about the read it refused, when it wrote one. The row that says the servers cannot be
-    /// read says it, instead of leaving the owner with nothing about why.
-    @State private var reason: String?
+    /// How the page's reads stand (`ReadFailures`), for the hub and the database that its poll reads: when the first of
+    /// the reads that failed in a row began to fail, and the hub's own line about the read it refused, when it wrote
+    /// one. The row that says the servers cannot be read says it, instead of leaving the owner with nothing about why.
+    @State private var reads = ReadFailures()
+    private var failedSince: ContinuousClock.Instant? { reads.failedSince }
+    private var reason: String? { reads.reason }
     /// The connected apps' readings and the one-time code of this visit: the page's own state, which goes with it.
     @State private var connect = ConnectedAppsModel()
     @Environment(\.openWindow) private var openWindow
@@ -199,7 +198,7 @@ struct ServersPage: View {
     private var holdsDevices: Bool { offered && list == nil && !saysFailed && store.connectionError == nil }
     /// The page says that it cannot read the servers: its reads have failed one whole break, or the fleet's state is
     /// old. **One break of the hub says nothing** (17 November 2026): the line under the title stays until then.
-    private var saysFailed: Bool { failed && store.pageReadingIsOld(failedSince: failedSince) }
+    private var saysFailed: Bool { reads.failed && store.pageReadingIsOld(failedSince: failedSince) }
 
     /// **Add server, on the page's title** (the owner's yes of 13 November 2026 to the clean page), in the look of Add
     /// device on the heading of his devices: one kind of button, one look.
@@ -275,6 +274,8 @@ struct ServersPage: View {
     /// A failed read keeps the last reading.
     private func poll() async {
         let start = ContinuousClock.now
+        // The failures of another hub or database say nothing of this one's.
+        reads = ReadFailures()
         while !Task.isCancelled {
             if store.isFresh, let database = store.state?.db {
                 let hub = store.hub
@@ -284,11 +285,11 @@ struct ServersPage: View {
                         let read = try await HubClient().servers(hub: hub, database: database)
                         guard !Task.isCancelled else { return }
                         if first { await store.settle(since: start) }
-                        if store.hub == hub, store.state?.db == database { list = read; failed = false; failedSince = nil; reason = nil }
+                        if store.hub == hub, store.state?.db == database { list = read; reads.answered() }
                     } catch {
                         guard !Task.isCancelled else { return }
                         if first { await store.settle(since: start) }
-                        if store.hub == hub, store.state?.db == database { failed = true; failedSince = failedSince ?? .now; reason = HubError.said(error) }
+                        if store.hub == hub, store.state?.db == database { reads.fail(reason: HubError.said(error)) }
                     }
                     if let read = try? await HubClient().health(hub: hub, database: database),
                        store.hub == hub, store.state?.db == database { health = read }
@@ -298,17 +299,17 @@ struct ServersPage: View {
                         let read = try await HubClient().machines(hub: hub, database: database)
                         guard !Task.isCancelled else { return }
                         if first { await store.settle(since: start) }
-                        if store.hub == hub, store.state?.db == database { machines = read; failed = false; failedSince = nil; reason = nil }
+                        if store.hub == hub, store.state?.db == database { machines = read; reads.answered() }
                     } catch {
                         guard !Task.isCancelled else { return }
                         if first { await store.settle(since: start) }
-                        if store.hub == hub, store.state?.db == database { failed = true; failedSince = failedSince ?? .now; reason = HubError.said(error) }
+                        if store.hub == hub, store.state?.db == database { reads.fail(reason: HubError.said(error)) }
                     }
                 }
             }
             // Again in 3 s after a read that got no answer, as the other lists do: the line goes as soon as the hub is
             // back. A refusal in the hub's own words (`reason`) waits the 15 s: it says the same again.
-            do { try await store.nap(failed && reason == nil ? 3 : 15) } catch { return }
+            do { try await store.nap(reads.failed && reason == nil ? 3 : 15) } catch { return }
         }
     }
 }
@@ -352,21 +353,23 @@ struct ServerPage: View {
     private var health: FleetHealth? {
         get { store.reading("servers.health") } nonmutating set { store.keep(newValue, as: "servers.health") }
     }
-    @State private var failed = false
-    /// When the first of the reads that failed in a row failed: one break of them says nothing (`saysFailed`).
-    @State private var failedSince: ContinuousClock.Instant?
+    /// **The page's own state, of the server that it shows** (`ServerPageState`): its reads, its remove and the Try
+    /// again of a deleted agent's removal. The same view shows another server when `name` changes, and none of it
+    /// stands for that one.
+    @State private var page = ServerPageState()
     /// The page says that it cannot read the server: its reads have failed one whole break, or the fleet's state is
-    /// old (`FleetStore.pageReadingIsOld`; 17 November 2026). "Reading the server…" stays until then.
-    private var saysFailed: Bool { failed && store.pageReadingIsOld(failedSince: failedSince) }
-    @State private var removing = false
-    @State private var error: String?
+    /// old (`FleetStore.pageReadingIsOld`; 17 November 2026). "Reading the server…" stays until then. One break of
+    /// them says nothing.
+    private var saysFailed: Bool { page.reads.failed && store.pageReadingIsOld(failedSince: page.reads.failedSince) }
+    private var removing: Bool { page.removal.busy }
+    private var error: String? { page.removal.words }
     /// The question before the remove of a server that this Mac bought at a provider that bills by the month.
     @State private var bought: BoughtRemoval?
     /// The provider's ids of the servers whose renewal this page ended: a press after the hub's refusal asks the hub
     /// alone.
     @State private var renewalOff: Set<String> = []
     /// The hub's words when it refused Try again on a deleted agent's removal.
-    @State private var againRefused: String?
+    private var againRefused: String? { page.again.words }
     private var time: Double { store.state?.time ?? 0 }
     private var offered: Bool { store.state?.ui_features?.contains(Servers.feature) == true }
     private var signInOffered: Bool { store.state?.ui_features?.contains(MachineLogin.feature) == true }
@@ -387,12 +390,14 @@ struct ServerPage: View {
                     if let job = server.job, job.kind == "install", job.isOpen || job.state == "failed" && server.agents.contains(job.agent ?? "") {
                         ServerJobView(job: job, server: server.name,
                                       retry: job.state == "failed" ? { retry(server, job) } : nil,
-                                      onMac: server.isMac, openSignIn: { store.destination = .signIn($0) })
+                                      onMac: server.isMac, openSignIn: { store.destination = .signIn($0, job.runtime) })
                     }
                     // A provider's preparation shows while it goes on; after a failure, its agent's Change provider has
                     // Try again.
                     if let job = server.job, job.kind == "prepare", job.isOpen {
-                        ServerJobView(job: job, server: server.name, retry: nil, openSignIn: { store.destination = .signIn($0) })
+                        // The sign-in of the provider that the job prepares, which is not the agent's own yet.
+                        ServerJobView(job: job, server: server.name, retry: nil,
+                                      openSignIn: { store.destination = .signIn($0, job.runtime) })
                     }
                     // **A deleted agent's removal** (the owner's yes of 7 November 2026 to Delete…) shows while it goes
                     // on, and after a failure with Try again, which is the same Delete again: the agent has left the
@@ -437,7 +442,13 @@ struct ServerPage: View {
         } actions: {
             if let server { serverActions(server) }
         }
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(name)") { await poll() }
+        .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(name)") {
+            // Another server, or another hub: its remove's stop, its Try again and its question go; and the failures
+            // of another reading say nothing of this one's.
+            if page.show("\(store.hub)|\(name)") { bought = nil }
+            page.reads = ReadFailures()
+            await poll()
+        }
     }
 
     /// The hub's own answer about one server: are its helpers reporting? A reading of the hub that is not current
@@ -714,24 +725,25 @@ struct ServerPage: View {
     /// until which it is paid (the owner's "Remove ends the renewal" of 25 November 2026); any other goes at once.
     private func ask(_ server: ServerEntry) async {
         // The press waits while the provider is read: a second press would start a second remove.
-        removing = true
+        guard !page.removal.busy else { return }
+        let scope = page.scope
+        page.removal = .reading(kept: page.removal.words)
         let found: (CloudProvider, String)?
         do {
             found = try await Self.boughtAt(server.name, hub: store.hub)
         } catch {
             // A server that may be one that this Mac bought, at a provider that cannot be read now: no remove, so that
             // the fleet never loses a server whose renewal goes on.
-            removing = false
-            self.error = String(l10n: "This server may renew each month, and its provider cannot be read now: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription) Try again.")
+            page.set(.stopped(String(l10n: "This server may renew each month, and its provider cannot be read now: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription) Try again.")), of: scope)
             return
         }
-        removing = false
-        guard let (provider, id) = found else { return await remove(server) }
+        guard page.scope == scope else { return }
+        page.removal = page.removal.words.map(ServerPageState.Removal.stopped) ?? .idle
+        guard let (provider, id) = found else { await remove(server); return }
         bought = BoughtRemoval(name: server.name, provider: provider, serverID: id)
         let until = try? await CloudServers(provider: provider).paidUntil(id: id)
-        if bought?.serverID == id { bought?.until = until }
+        if page.scope == scope, bought?.serverID == id { bought?.until = until }
     }
-
     /// **Where a server of this name was bought monthly for this hub**: by its build's record and the id that the
     /// provider gave. A purchase of this hub whose provider gave no id (a payment that it still took, say) is found by
     /// its name at that record's provider alone: a name is no proof of a server that this Mac bought, so no other
@@ -751,6 +763,7 @@ struct ServerPage: View {
     /// The renewal ends at the provider first, then the hub removes the server: a provider that refuses leaves the
     /// server in the fleet, and nothing is paid for a server that is gone from it. nil, or the words of the stop.
     private func removeBought(_ server: ServerEntry, _ removal: BoughtRemoval) async -> String? {
+        let scope = page.scope, hub = store.hub, database = store.state?.db
         if !renewalOff.contains(removal.serverID) {
             do {
                 _ = try await CloudServers(provider: removal.provider).deleteServer(id: removal.serverID)
@@ -758,35 +771,54 @@ struct ServerPage: View {
             } catch {
                 let why = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 // The page's own line says it too: a card that was closed meanwhile shows nothing.
-                self.error = String(l10n: "\(removal.provider.name) did not end the renewal: \(why)")
-                return self.error
+                let words = String(l10n: "\(removal.provider.name) did not end the renewal: \(why)")
+                page.set(.stopped(words), of: scope)
+                return words
             }
         }
-        await remove(server)
-        guard let refused = self.error else { bought = nil; return nil }
-        self.error = String(l10n: "The renewal is off at \(removal.provider.name). \(refused)")
-        return self.error
+        guard page.scope == scope else { return nil }
+        guard let refused = await remove(server, scope: scope, hub: hub, database: database) else {
+            if page.scope == scope { bought = nil }; return nil
+        }
+        let words = String(l10n: "The renewal is off at \(removal.provider.name). \(refused)")
+        page.set(.stopped(words), of: scope)
+        return words
     }
 
-    /// Try again on a deleted agent's removal that stopped: the hub gives its server the job again.
+    /// Try again on a deleted agent's removal that stopped: the hub gives its server the job again. One at a time, and
+    /// the hub's refusal shows only on the page of the server that it was pressed on.
     private func removeAgain(_ agent: String) {
-        againRefused = nil
-        Task { againRefused = await AgentDeletion.send(store: store, agent: agent) }
+        guard page.again != .sending else { return }
+        let scope = page.scope
+        page.again = .sending
+        Task {
+            let refused = await AgentDeletion.send(store: store, agent: agent)
+            guard page.scope == scope else { return }
+            page.again = refused.map(ServerPageState.Again.refused) ?? .idle
+        }
     }
 
-    private func remove(_ server: ServerEntry) async {
-        guard let database = store.state?.db else { return }
-        removing = true; error = nil
-        defer { removing = false }
+    /// The hub removes the server: nil, or the words of its stop. The page goes to Servers only while it still shows
+    /// that server.
+    @discardableResult
+    private func remove(_ server: ServerEntry, scope: String? = nil, hub: URL? = nil, database: String? = nil) async -> String? {
+        guard let database = database ?? store.state?.db else { return page.removal.words }
+        let scope = scope ?? page.scope, hub = hub ?? store.hub
+        page.removal = .removing
+        let words: String?
         do {
-            let team = try await HubClient().team(hub: store.hub, database: database)
-            _ = try await HubClient().removeServer(hub: store.hub, database: database, client: store.installation,
+            let team = try await HubClient().team(hub: hub, database: database)
+            _ = try await HubClient().removeServer(hub: hub, database: database, client: store.installation,
                                                    server: server.name, sha256: team.sha256)
             // Package 4 of the vault's gates: this Mac signs no pin of that machine again, and sends its unpin by itself.
-            store.vaultModel().removed(server.name, store: store)
-            store.destination = .settings(.servers)
-        } catch let HubError.refusal(refused) { error = refused.words }
-        catch { self.error = String(l10n: "The hub has not answered. Try again.") }
+            if store.hub == hub { store.vaultModel().removed(server.name, store: store) }
+            words = nil
+        } catch let HubError.refusal(refused) { words = refused.words }
+        catch { words = String(l10n: "The hub has not answered. Try again.") }
+        guard page.scope == scope else { return words }
+        page.removal = words.map(ServerPageState.Removal.stopped) ?? .idle
+        if words == nil { store.destination = .settings(.servers) }
+        return words
     }
 
     private func value(_ text: String) -> some View {
@@ -821,7 +853,7 @@ struct ServerPage: View {
                     let read = try? await HubClient().servers(hub: hub, database: database)
                     guard !Task.isCancelled else { return }
                     if store.hub == hub, store.state?.db == database {
-                        if let read { list = read; failed = false; failedSince = nil } else { failed = true; failedSince = failedSince ?? .now }
+                        if let read { list = read; page.reads.answered() } else { page.reads.fail(reason: nil) }
                     }
                     await readMachines()
                     // The one word of each server's page comes from this reading. A read that fails keeps the
@@ -995,5 +1027,94 @@ struct BoughtRemovalCard: View {
         .multilineTextAlignment(.center)
         .padding(22).frame(width: 360)
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
+    }
+}
+
+/// **How a page's reads of the hub stand, as one value**: answered, or failing since the first of the reads that
+/// failed in a row, with the hub's own line about the read that it refused when it wrote one. One break of them says
+/// nothing (`FleetStore.pageReadingIsOld`), so the time of the first failure stays while they go on failing.
+struct ReadFailures: Equatable {
+    enum State: Equatable {
+        case answered
+        case failing(since: ContinuousClock.Instant, reason: String?)
+    }
+
+    private(set) var state = State.answered
+
+    var failed: Bool { state != .answered }
+    var failedSince: ContinuousClock.Instant? {
+        if case .failing(let since, _) = state { return since }
+        return nil
+    }
+    var reason: String? {
+        if case .failing(_, let reason) = state { return reason }
+        return nil
+    }
+
+    mutating func answered() { state = .answered }
+
+    /// A read failed, with the hub's own words or none.
+    mutating func fail(reason: String?, at now: ContinuousClock.Instant = .now) {
+        state = .failing(since: failedSince ?? now, reason: reason)
+    }
+}
+
+/// **A server page's own state, of the one server that it shows** (`ServerPage`): its reads, its remove and the Try
+/// again of a deleted agent's removal. Work that ends after the page went to another server or hub writes nothing
+/// here (`set(_:of:)`, `scope`).
+struct ServerPageState {
+    /// The remove of the server: none, the read of its provider (a stop before it stays on the screen meanwhile), the
+    /// hub's remove, or its stop. A press waits while one goes on.
+    enum Removal: Equatable {
+        case idle
+        case reading(kept: String?)
+        case removing
+        case stopped(String)
+
+        var busy: Bool {
+            switch self {
+            case .reading, .removing: true
+            case .idle, .stopped: false
+            }
+        }
+
+        var words: String? {
+            switch self {
+            case .reading(let kept): kept
+            case .stopped(let words): words
+            case .idle, .removing: nil
+            }
+        }
+    }
+
+    /// Try again on a deleted agent's removal: none, on its way to the hub, or refused in the hub's words.
+    enum Again: Equatable {
+        case idle
+        case sending
+        case refused(String)
+
+        var words: String? {
+            if case .refused(let words) = self { return words }
+            return nil
+        }
+    }
+
+    /// The hub and the server that this state is of.
+    private(set) var scope: String?
+    var reads = ReadFailures()
+    var removal = Removal.idle
+    var again = Again.idle
+
+    /// The page shows `scope` now: the state of another server goes. True when it went.
+    mutating func show(_ scope: String) -> Bool {
+        guard scope != self.scope else { return false }
+        self = ServerPageState()
+        self.scope = scope
+        return true
+    }
+
+    /// The end of a remove's step, for the server of `scope` only.
+    mutating func set(_ removal: Removal, of scope: String?) {
+        if scope == self.scope { self.removal = removal }
     }
 }

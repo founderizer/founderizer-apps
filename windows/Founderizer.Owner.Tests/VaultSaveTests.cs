@@ -9,6 +9,7 @@ using System.Text.Json.Serialization.Metadata;
 using System.Threading;
 using System.Threading.Tasks;
 using Founderizer.Core;
+using Founderizer.Owner.Reads;
 using Founderizer.Owner.Vault;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -57,6 +58,8 @@ public sealed partial class VaultSaveTests
         public IReadOnlyList<string> Holders { get; set; } = ["atlas", "nova"];
         public DateTimeOffset Now { get; set; } = DateTimeOffset.FromUnixTimeSeconds((long)HubTime + 1);
         public string VaultsKey { get; set; } = VaultKey;
+        public bool HasCentral { get; set; } = true;
+        public bool CentralOk { get; set; } = true;
         public bool HasRecovery { get; set; } = true;
         public string Logins { get; set; } = "{}";
         public int Refreshes { get; private set; }
@@ -72,9 +75,10 @@ public sealed partial class VaultSaveTests
             Log.Add(("GET " + route, default));
             if (Refuse.TryGetValue("GET " + route, out var refuse) && refuse(default) is { } refused) throw refused;
             var recovery = HasRecovery ? $", \"recovery\": \"{Recovery}\"" : "";
+            var centralJson = HasCentral ? $$"""{"ok": {{(CentralOk ? "true" : "false")}}, "recipient": "{{VaultsKey}}"{{recovery}} }""" : "null";
             var answer = route switch
             {
-                "ui/vault" => $$"""{"db": "{{Database}}", "fleet": "{{Fleet}}", "machines": [], "held": {}, "central": {"ok": true, "recipient": "{{VaultsKey}}"{{recovery}} } }""",
+                "ui/vault" => $$"""{"db": "{{Database}}", "fleet": "{{Fleet}}", "machines": [], "held": {}, "central": {{centralJson}} }""",
                 "ui/secrets/salts" => $$"""{"login": "{{query!.Single(q => q.Name == "login").Value}}", "password": "{{new string('a', 32)}}", "totp": "{{new string('b', 32)}}"}""",
                 "ui/state" => $$"""{"db": "{{Database}}", "time": {{HubTime}}, "head": true}""",
                 "ui/team" => $$"""
@@ -192,6 +196,7 @@ public sealed partial class VaultSaveTests
                      {
                          () => signing.GrantAsync(SecretGrant.Use, Held, "atlas", "Atlas"), () => signing.PoolAsync(true, Held),
                          () => signing.ReplaceAsync(Held, "a sealed copy"), () => SecretAccess.ChangeAsync(hub, signing, Held, "atlas", "Atlas", SecretGrant.Read),
+                         () => signing.ModelGrantAsync(Held, "atlas", "Atlas", ModelProvider.Gemini.KeySite()),
                      })
             {
                 var stop = await Assert.ThrowsExactlyAsync<SignStop>(act);
@@ -252,6 +257,8 @@ public sealed partial class VaultSaveTests
         Assert.AreEqual(VaultWords.NoOwnerKey, stop.Message);
         stop = await Assert.ThrowsExactlyAsync<SignStop>(() => SecretAccess.ChangeAsync(hub, signing, Held, "nova", "Nova", SecretGrant.Use));
         Assert.AreEqual(VaultWords.NoServer("Nova"), stop.Message);
+        stop = await Assert.ThrowsExactlyAsync<SignStop>(() => signing.ModelGrantAsync(Held, "nova", "Nova", ModelProvider.Gemini.KeySite()));
+        Assert.AreEqual(VaultWords.NoServer("Nova"), stop.Message, "a model_grant names a server as a grant does");
         Assert.AreEqual(0, hub.Writes.Count, "no give that is not signed reaches the hub's grant");
 
         hub.Refuse["POST ui/secrets/grant"] = _ => Busy;
@@ -790,7 +797,7 @@ public sealed partial class VaultSaveTests
         var hub = new Hub { Features = features };
         var key = new CountingKey(hub);
         var reads = 0;
-        var signing = new VaultSigning(hub, fleet => { reads++; return fleet == Fleet ? key : null; }, new MemoryClock());
+        var signing = new VaultSigning(hub, fleet => { reads++; return fleet == Fleet ? key : null; }, new MemoryClock(), _ => VaultKey);
         Assert.AreEqual(32, await signing.PoolsAsync(due));
         var steps = hub.Routes.ToList();
         CollectionAssert.AreEqual(Enumerable.Repeat("SIGN unpool", 5).Concat(Enumerable.Repeat("SIGN default_pool", 27)).ToList(),
@@ -802,7 +809,7 @@ public sealed partial class VaultSaveTests
 
         var off = new Hub { Features = features, Now = DateTimeOffset.FromUnixTimeSeconds((long)HubTime + 7200) };
         var offKey = new CountingKey(off);
-        Assert.AreEqual(5, await new VaultSigning(off, _ => offKey, new MemoryClock()).PoolsAsync(due));
+        Assert.AreEqual(5, await new VaultSigning(off, _ => offKey, new MemoryClock(), _ => VaultKey).PoolsAsync(due));
         Assert.IsFalse(off.Routes.Contains("SIGN default_pool"), "no default_pool while the clocks differ, and the ends go");
 
         var refusing = new Hub { Features = features };
@@ -814,30 +821,47 @@ public sealed partial class VaultSaveTests
         }
         refusing.Refuse["POST ui/vault/grant"] = body => LoginOf(body) == Ref(201) ? HubException.Refusal(400, null, "no value yet")
             : LoginOf(body) == Ref(203) ? HubException.NoAnswer() : null;
-        Assert.AreEqual(2, await new VaultSigning(refusing, _ => refusingKey, new MemoryClock()).PoolsAsync(due),
+        Assert.AreEqual(2, await new VaultSigning(refusing, _ => refusingKey, new MemoryClock(), _ => VaultKey).PoolsAsync(due),
                         "the ends of 200 and 202 went; the refusal of 201 went on, and no answer of 203 ended the batch");
         Assert.AreEqual(4, refusing.Writes.Count);
 
         // a clock's file that fails at the third statement: the signing ends there, and the two made before it go
         var failing = new Hub { Features = features };
         var failingKey = new CountingKey(failing);
-        Assert.AreEqual(2, await new VaultSigning(failing, _ => failingKey, new FailingClock(2)).PoolsAsync(due));
+        Assert.AreEqual(2, await new VaultSigning(failing, _ => failingKey, new FailingClock(2), _ => VaultKey).PoolsAsync(due));
         Assert.AreEqual(2, failing.Writes.Count);
         // a key that signs with nothing: the first send refuses its statement, the batch ends, and nothing throws
         var blank = new Hub { Features = features };
-        Assert.AreEqual(0, await new VaultSigning(blank, _ => new BlankKey(), new MemoryClock()).PoolsAsync(due));
+        Assert.AreEqual(0, await new VaultSigning(blank, _ => new BlankKey(), new MemoryClock(), _ => VaultKey).PoolsAsync(due));
         Assert.AreEqual(0, blank.Writes.Count);
         // a key store that fails in a way of its own: nothing is signed, and nothing throws
         var broken = new Hub { Features = features };
-        Assert.AreEqual(0, await new VaultSigning(broken, _ => throw new System.ComponentModel.Win32Exception(5), new MemoryClock()).PoolsAsync(due));
+        Assert.AreEqual(0, await new VaultSigning(broken, _ => throw new System.ComponentModel.Win32Exception(5), new MemoryClock(), _ => VaultKey).PoolsAsync(due));
         Assert.AreEqual(0, broken.Writes.Count);
 
         foreach (var without in new[] { "pool_default", "signed_grants" })
         {
             var hubWithout = new Hub { Features = features.Where(f => f != without).ToList() };
             var keyWithout = new CountingKey(hubWithout);
-            Assert.AreEqual(0, await new VaultSigning(hubWithout, _ => keyWithout, new MemoryClock()).PoolsAsync(due), without);
+            Assert.AreEqual(0, await new VaultSigning(hubWithout, _ => keyWithout, new MemoryClock(), _ => VaultKey).PoolsAsync(due), without);
             Assert.AreEqual(0, hubWithout.Writes.Count + keyWithout.Signed, without);
+        }
+
+        // CLI-01: PoolsAsync must fail closed when centralPin is omitted, missing, mismatched, unreadable, or central is untrusted.
+        var untrustedCases = new (string Name, Hub Target, Func<string, string?>? Pin)[]
+        {
+            ("omitted pin callback", new Hub { Features = features }, null),
+            ("missing pin", new Hub { Features = features }, _ => null),
+            ("mismatched pin", new Hub { Features = features }, _ => Other),
+            ("corrupt pins file", new Hub { Features = features }, _ => throw new InvalidDataException("corrupt")),
+            ("central null", new Hub { Features = features, HasCentral = false }, _ => VaultKey),
+            ("central.ok false", new Hub { Features = features, CentralOk = false }, _ => VaultKey),
+        };
+        foreach (var (name, target, pin) in untrustedCases)
+        {
+            var k = new CountingKey(target);
+            Assert.AreEqual(0, await new VaultSigning(target, _ => k, new MemoryClock(), pin).PoolsAsync(due), name);
+            Assert.AreEqual(0, target.Writes.Count + k.Signed, name);
         }
     }
 
@@ -1030,6 +1054,20 @@ public sealed partial class VaultSaveTests
                                            Directory.GetFiles(Path.GetDirectoryName(pins)!, "pins.json.unreadable*").Select(File.ReadAllText).ToList(),
                                            "each damage has its own copy");
             Assert.AreEqual(50, GrantClock.Next(Fleet, 50, new GrantClockFile(clock)));
+            // CLI-04 (Z3 INV-17B): no signed 64-bit overflow near long.MaxValue or across sign boundaries.
+            var edge = new MemoryClock();
+            edge.Keep(Fleet, long.MaxValue);
+            Assert.AreEqual(long.MaxValue, GrantClock.Next(Fleet, long.MaxValue, edge), "last == long.MaxValue never wraps to long.MinValue");
+            edge.Keep(Fleet, long.MaxValue - 1);
+            Assert.AreEqual(-10L, GrantClock.Next(Fleet, -10L, edge), "last - now across sign boundary never wraps");
+            edge.Keep(Fleet, long.MaxValue);
+            Assert.AreEqual(long.MaxValue - 10, GrantClock.Next(Fleet, long.MaxValue - 10, edge), "last == long.MaxValue falls back to now");
+            edge.Keep(Fleet, long.MinValue);
+            Assert.AreEqual(long.MinValue + 1, GrantClock.Next(Fleet, long.MinValue, edge), "last == long.MinValue increments cleanly");
+            edge.Keep(Fleet, long.MaxValue - 1);
+            Assert.AreEqual(long.MinValue, GrantClock.Next(Fleet, long.MinValue, edge), "extreme span falls back to now");
+            edge.Keep(Fleet, 10L);
+            Assert.AreEqual(11L, GrantClock.Next(Fleet, -10L, edge), "small span across zero stays monotonic");
             if (!OperatingSystem.IsWindows())
                 Assert.AreEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(clock));
         }

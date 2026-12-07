@@ -112,7 +112,7 @@ public sealed class ManagerSetupTests
         await setup.StepAsync();
         await setup.StepAsync();
         var screen = ManagerSetupScreens.Of(setup.View);
-        Assert.AreEqual(("provider", "Juno's AI provider", "worker-2 takes no agent now.", false),
+        Assert.AreEqual(("provider", "Juno’s AI provider", "worker-2 takes no agent now.", false),
                         (screen.Name, screen.Title, screen.Warning, screen.Back), "no Back: no name's page came first");
         CollectionAssert.AreEqual(new[] { "agent-setup-provider-codex", "agent-setup-provider-claude" }, screen.Controls.Select(c => c.Id).ToArray());
         Assert.IsTrue(screen.Controls.Single(c => c.Id == "agent-setup-provider-claude").Marked);

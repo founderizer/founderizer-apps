@@ -49,7 +49,7 @@ extension FleetStore {
             outboxQueue.remove(matching: target.requestID)
             takenWords[target.requestID] = nil
             sendError = pending?.refusalLine
-        } catch { storageError = error.localizedDescription }
+        } catch { storageFailed(error.localizedDescription, cause: nil) }
     }
 
     func resolvedID(for id: UUID) -> UUID {
@@ -161,6 +161,7 @@ extension FleetStore {
     /// lane that no send holds hears it, as at a send's end.
     func drainAllReadyLanes() {
         guard storageError == nil else {
+            outboxQueue.clearReadyHeads()
             for scope in laneWaiters.scopes where outboxQueue.claims[scope] == nil { wakeAllWaiters(in: scope) }
             return
         }
@@ -191,6 +192,9 @@ extension FleetStore {
         if yielded {
             drainAllReadyLanes()
         } else if outboxQueue.endSending(scope, claim: claim) {
+            // CLI-05: if drain exited without transmitting head (e.g. storageError, hub/db drift, refusal), clear its
+            // readyHeads mark so waitsForSlot / isSending never stay permanently wedged.
+            outboxQueue.clearReadyHead(in: scope)
             wakeAllWaiters(in: scope)
             drainAllReadyLanes()
         }
@@ -238,6 +242,8 @@ extension FleetStore {
             setDraft("", for: agent)
             stagedQuotes[box] = nil
             takenWords[request.requestID] = .chat(agent, words, quotes)
+            // the box is empty on the disk too, in the turn that saved its request (`noteDraft`)
+            flushDrafts()
         }
     }
 
@@ -250,6 +256,7 @@ extension FleetStore {
             if draft(for: agent).isEmpty && (stagedQuotes[box] ?? []).isEmpty {
                 setDraft(words, for: agent)
                 if !quotes.isEmpty { stagedQuotes[box] = quotes }
+                flushDrafts()
             }
         case .ask(let box, let words, let quotes):
             if (askDrafts[box] ?? "").isEmpty && (stagedQuotes[box] ?? []).isEmpty {
@@ -325,18 +332,24 @@ extension FleetStore {
                 draft = ""
                 answers = [:]
                 agentDrafts = [:]
+                // no draft write that waits (`noteDraft`) puts words back after the refusal takes them off the disk
+                dropDraftSaves()
                 guidanceDrafts = [:]
                 feedbackDrafts = [:]
                 askDrafts = [:]
                 stagedQuotes = [:]
                 clarifying = nil
                 cancelEdit()
+                // CLI-03: cancel any 5-second Undo holds and step-2+ typed drafts for this store so secrets do not
+                // survive HTTP 422 in memory or transmit 5 seconds later.
+                AnswerHolds.shared.cancelAll(in: self)
+                CardQuestions.shared.clearWords(in: self)
                 // no box gets words back that a request took from it before this refusal (`takeWords`)
                 takenWords = [:]
                 // The refused request stays with no words, and the requests behind it in its lane leave unsent: their
                 // callers learn it (`outcome(of:)`). The other lanes stay as they are (`OutboxQueue.rejectSecret`).
                 if !outboxQueue.rejectSecret(request.requestID, in: outbox, drafts: AppDefaults.store).persisted {
-                    storageError = String(l10n: "Cannot remove rejected text from local storage. Sending is blocked.")
+                    storageFailed(String(l10n: "Cannot remove rejected text from local storage. Sending is blocked."), cause: nil)
                 }
                 sendError = String(l10n: "The hub refused registered login text.")
             } else if let error = error as? HubError, case .refusal(let refusal) = error, error.definitiveRefusal || error.conflict {
@@ -344,7 +357,7 @@ extension FleetStore {
                 refused.refuse(refusal)
                 // (in its own place only: a request that is no longer in the file is never written back)
                 do { try outbox.replace(matching: request.requestID, with: refused); outboxQueue.update(refused) }
-                catch { storageError = String(l10n: "Cannot save the refusal. The original request is retained.") }
+                catch { storageFailed(String(l10n: "Cannot save the refusal. The original request is retained."), cause: error) }
                 giveBackWords(of: request)
                 sendError = error.localizedDescription
             } else {
@@ -406,6 +419,7 @@ extension FleetStore {
         } else if let id = request.needID {
             if answers[String(id)]?.trimmingCharacters(in: .whitespacesAndNewlines) == request.text {
                 answers[String(id)] = nil
+                flushDrafts()
             }
             clearStaged(Self.stageKey(need: id), sent: request.attachments)
         }

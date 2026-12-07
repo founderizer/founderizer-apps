@@ -60,6 +60,12 @@ import SwiftUI
         guard let key = Self.key(need.id, in: store) else { return }
         words[key] = now.isEmpty ? nil : now
     }
+
+    /// Clears all in-memory step-2+ answer words for `store`'s hub (CLI-03: HTTP 422 secret scrubbing).
+    func clearWords(in store: FleetStore) {
+        let prefix = "\(store.hub.absoluteString) "
+        words = words.filter { !$0.key.hasPrefix(prefix) }
+    }
 }
 
 /// The questions of one card with steps, and the indexes that he pressed (`CardQuestions`).

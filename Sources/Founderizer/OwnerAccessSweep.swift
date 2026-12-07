@@ -27,8 +27,9 @@ enum OwnerAccessModel {
     /// (`renew`), then each server that has not got this fleet's line yet, and whose try is due, gets it. Returns the
     /// tries after the pass, by `OwnerAccessMarks.name`, so a new server with the name of a removed one has tries of its
     /// own, and the rotation's by `renewalTries`; or nil when it did not run (the reading was not fresh, or a read of
-    /// the hub failed). It keeps the tries only of the servers of this pass's list that still lack their line: a try of
-    /// a server that went, or whose line another pass put in place, sets no retry.
+    /// the hub failed, or the window went to another hub during the pass, whose tries these are not). It keeps the tries
+    /// only of the servers of this pass's list that still lack their line: a try of a server that went, or whose line
+    /// another pass put in place, sets no retry.
     static func sweep(store: FleetStore, hub: URL, tries: [String: VaultTries]) async -> [String: VaultTries]? {
         guard store.hub == hub, store.isFresh, let database = store.state?.db else { return nil }
         let reading: VaultReading?          // nil: a hub with no vault (404), which a read that failed is not
@@ -48,7 +49,7 @@ enum OwnerAccessModel {
             owed[renewalTries] = await renew(fleet: fleet, servers: servers, hub: hub, records: records,
                                              tries: tries[renewalTries], now: now)
         }
-        guard let key = try? kept(fleet: fleet) else { return owed }
+        guard let key = try? kept(fleet: fleet) else { return store.hub == hub ? owed : nil }
         for server in servers {
             let mark = OwnerAccessMarks.name(server.name, address: server.address, hub: hub)
             let step = marks().step(server.name, address: server.address, hub: hub, fingerprint: key.fingerprint)
@@ -66,7 +67,7 @@ enum OwnerAccessModel {
                 owed[mark] = step.failed(after: tries[mark], at: now, reason: String(describing: error))
             }
         }
-        return owed
+        return store.hub == hub ? owed : nil
     }
 
     /// The program ran on the server, and its output does not say that the line is in the file.
@@ -198,6 +199,8 @@ enum OwnerAccessModel {
 @MainActor
 final class BrowserProvisioning {
     private var pending: Task<Void, Never>?
+    private var runID = 0
+    private var activeDigest: String?
     private var unreached: VaultTries?
     private static let log = Logger(subsystem: "com.founderizer.app", category: "server-hardening")
 
@@ -211,16 +214,50 @@ final class BrowserProvisioning {
         }
     }
 
-    static func apply(on machine: String, store: FleetStore, hub: URL, database: String, intent: Intent? = nil) {
+    /// One pass from `OwnerSigningCoordinator`: checks each joined Linux worker server and starts provisioning or
+    /// removal where its browser state differs from `team.json` (for example after a `change_team` Browser toggle or
+    /// the Linux default sweep). An in-flight wait for the same work digest stays undisturbed.
+    static func sweep(store: FleetStore, hub: URL, database: String) async -> OwnerSigningPass {
+        guard !AppFolders.build.isolated, store.hub == hub, store.isFresh, store.state?.db == database else { return .notRun }
+        guard let list = try? await HubClient().servers(hub: hub, database: database),
+              store.hub == hub, store.isFresh, let state = store.state, state.db == database else { return .notRun }
+        for server in list.servers where server.kind == "linux" && server.joined && !server.hub {
+            guard let digest = ServerBrowser.work(for: server, agents: state.agents, tasks: state.windowTasks,
+                                                  join: list.join, at: list.time)?.digest else { continue }
+            apply(on: server.name, store: store, hub: hub, database: database, digest: digest)
+        }
+        return .ran(retry: nil)
+    }
+
+    static func apply(on machine: String, store: FleetStore, hub: URL, database: String, intent: Intent? = nil,
+                      digest: String? = nil) {
         guard !AppFolders.build.isolated, !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
         let model = store.pageModel("browserProvision " + machine) { BrowserProvisioning() }
+        if intent == nil, let digest, model.pending != nil, model.activeDigest == digest { return }
         model.pending?.cancel()
+        model.runID += 1
+        let id = model.runID
+        model.activeDigest = digest
         let task = Task {
+            defer {
+                if model.runID == id {
+                    model.pending = nil
+                    model.activeDigest = nil
+                }
+            }
             await model.check(machine: machine, store: store, hub: hub, database: database, intent: intent)
         }
         model.pending = task
         // This changes on every switch, including one away from this fleet and back during the wait.
-        _ = withObservationTracking { store.filesGeneration } onChange: { task.cancel() }
+        _ = withObservationTracking { store.filesGeneration } onChange: {
+            Task { @MainActor in
+                if model.runID == id {
+                    model.pending = nil
+                    model.activeDigest = nil
+                }
+                task.cancel()
+            }
+        }
     }
 
     private func check(machine: String, store: FleetStore, hub: URL, database: String, intent: Intent?) async {
@@ -266,6 +303,7 @@ final class BrowserProvisioning {
             unreached = nil
             return
         }
+        activeDigest = digest
         do { try await Task.sleep(for: .seconds(300)) } catch { return }
         guard let next = await sample(), next.server.address == address,
               let nextReport = next.server.reading?.reported_at, nextReport > reported,

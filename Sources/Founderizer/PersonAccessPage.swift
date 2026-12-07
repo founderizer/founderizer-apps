@@ -31,8 +31,18 @@ struct PersonAccessPage: View {
     @State private var open: Set<String>?
     /// The list as the owner set it here, until the hub's reading holds it (`settle`).
     @State private var draft: [String: String]?
-    @State private var writing = false
+    /// **The writer's one state**: no write on its way, or the one line of writes (`send`) of one visit of one hub and
+    /// generation, by its number. A line that a newer one replaced (the app moved to another hub) changes nothing.
+    enum Writer: Equatable {
+        case idle
+        case writing(line: Int, at: PageHub)
+    }
+    @State private var writer = Writer.idle
+    /// The number of the last line of writes, so that an older line knows that it is no longer the page's.
+    @State private var lines = 0
     @State private var saving: SaveState?
+    /// The number of the save whose mark shows: the moment after "Saved" takes only its own mark away.
+    @State private var savedMark = 0
     /// The group of the last change, `repo` or `secret`: where its save mark and its refusal stand.
     @State private var group = "repo"
     /// The list that the hub refused, which Try again sends.
@@ -64,6 +74,7 @@ struct PersonAccessPage: View {
     private var scope: PersonScope? { person?.agents.first { $0.agent == agent }?.scope }
     private var offered: Bool { store.state?.ui_features?.contains(PersonScope.feature) == true }
     private var canWrite: Bool { store.writesNow && store.state?.db != nil }
+    private var writing: Bool { writer != .idle }
     /// Nothing to set here any more: the person, their row of this agent, or its access is gone. The page goes back to
     /// the person's, which shows what is there now.
     private var gone: Bool { !offered || scope == nil }
@@ -98,7 +109,13 @@ struct PersonAccessPage: View {
             }
         }
         .font(FleetStyle.body).foregroundStyle(FleetStyle.text)
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")") { await poll() }
+        .task(id: "\(store.hub)/\(store.state?.db ?? "")") {
+            // Another hub or generation: nothing of the last one's writes stays, and a write on its way changes nothing.
+            if writer != .idle || draft != nil || refused != nil || saving != nil {
+                writer = .idle; draft = nil; refused = nil; saving = nil; problem = nil
+            }
+            await poll()
+        }
         .onChange(of: gone, initial: true) { _, gone in if gone { back() } }
         .onChange(of: reading != nil && scope != nil, initial: true) { _, ready in
             guard ready, open == nil, let reading else { return }
@@ -313,28 +330,36 @@ struct PersonAccessPage: View {
     /// **The writes go one at a time, each with the newest list**: a change made while one is on its way goes after it.
     /// The hub sets the list of this agent alone. A refusal shows the hub's list again, and Try again sends the refused
     /// one.
+    ///
+    /// **A refusal keeps his newer clicks**: the ticks show the hub's list again, and Try again sends the newest list
+    /// that he set, the refused one with every click made while it was on its way (the catch dropped them). An answer
+    /// that comes after the app moved to another hub or generation ends the line and changes nothing here.
     private func send() async {
-        guard !writing else { return }
-        writing = true
-        defer { writing = false }
+        guard writer == .idle, let here = PageHub(store) else { return }
+        lines += 1
+        let line = Writer.writing(line: lines, at: here)
+        writer = line
+        defer { if writer == line { writer = .idle } }
         var took: [String: String]?
-        while let want = draft, want != took {
-            guard canWrite, let db = store.state?.db, let reading else { draft = nil; saving = nil; return }
+        while writer == line, let want = draft, want != took {
+            guard canWrite, here.isCurrent(in: store), let reading else { draft = nil; saving = nil; return }
             saving = .saving; problem = nil
             do {
-                _ = try await client.scope(hub: store.hub, database: db, client: store.installation, person: id, agent: agent,
-                                           list: PersonScope.written(want, holdings: reading.scopeHoldings(of: agent)))
+                _ = try await client.scope(hub: here.hub, database: here.db, client: store.installation, person: id,
+                                           agent: agent, list: PersonScope.written(want, holdings: reading.scopeHoldings(of: agent)))
+                guard writer == line, here.isCurrent(in: store) else { return }
                 took = want
             } catch {
+                guard writer == line, here.isCurrent(in: store) else { return }
                 let words = People.reason(error)
-                saving = .failed(words); problem = words; refused = want; draft = nil
+                saving = .failed(words); problem = words; refused = draft ?? want; draft = nil
                 await changed()
                 return
             }
             // The hub's own reading, so that the ticks show what it holds (`settle`), unless a newer change goes first.
             if draft == took { await changed() }
         }
-        if took != nil {
+        if writer == line, took != nil {
             saving = .saved
             markSaved()
         }
@@ -357,9 +382,11 @@ struct PersonAccessPage: View {
 
     /// "Saved" stays for a moment, as every other control that saves itself.
     private func markSaved() {
+        savedMark += 1
+        let mark = savedMark
         Task {
             try? await Task.sleep(for: .seconds(2))
-            if saving == .saved { saving = nil }
+            if savedMark == mark, saving == .saved { saving = nil }
         }
     }
 

@@ -10,69 +10,57 @@ import SwiftUI
 /// page. The page had 97 words.
 struct SettingsPage: View {
     @Bindable var store: MobileStore
-    /// The address's size, which stops at the second accessibility size's 33 points (fix round 3, HIG): the field
-    /// ignored the size limit and broke the address inside its port at AX5.
-    @ScaledMetric(relativeTo: .body) private var addressSize: CGFloat = 17
     @State private var forgetError: (words: String, detail: String)?
+    @State private var showingAddHub = false
 
     var body: some View {
         Form {
             Section {
-                if store.savedHubs.count >= 2 {
-                    ForEach(store.savedHubs, id: \.self) { address in
-                        let active = store.isActiveHub(address)
-                        Button {
-                            if !active { Task { await store.switchHub(address) } }
-                        } label: {
-                            HStack {
-                                Text(verbatim: address)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 8)
-                                if active {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(Brand.accent)
-                                }
+                ForEach(store.savedHubs, id: \.self) { address in
+                    let active = store.isActiveHub(address)
+                    Button {
+                        if !active { Task { await store.switchHub(address) } }
+                    } label: {
+                        HStack {
+                            Text(verbatim: store.hubDisplayName(for: address))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 8)
+                            if active {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Brand.accent)
                             }
-                            .contentShape(Rectangle())
                         }
-                        .accessibilityAddTraits(active ? .isSelected : [])
-                        .accessibilityIdentifier("saved-hub-\(address)")
+                        .contentShape(Rectangle())
                     }
-                    .onDelete { offsets in
-                        let targets = offsets.compactMap { store.savedHubs.indices.contains($0) ? store.savedHubs[$0] : nil }
-                        Task {
-                            for target in targets { await store.removeHub(target) }
-                        }
+                    .deleteDisabled(store.savedHubs.count < 2)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .accessibilityIdentifier("saved-hub-\(address)")
+                }
+                .onDelete { offsets in
+                    guard store.savedHubs.count >= 2 else { return }
+                    let targets = offsets.compactMap { store.savedHubs.indices.contains($0) ? store.savedHubs[$0] : nil }
+                    Task {
+                        for target in targets { await store.removeHub(target) }
                     }
                 }
-                // It wraps, so the whole address reads at every text size: it was cut to "http://127.0.0…". Its
-                // placeholder and its name are the Mac's example address (review B9i): they were the owner's own hub.
-                TextField(text: $store.addressText,
-                          prompt: Text(verbatim: "http://100.84.1.2:8765").foregroundStyle(Brand.placeholder),
-                          axis: .vertical) {
-                    Text(verbatim: "http://100.84.1.2:8765")
+
+                Button {
+                    showingAddHub = true
+                } label: {
+                    Label("Add hub", systemImage: "plus")
                 }
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                // **The address breaks only after "//"** (fix round 2, item 56): its host and port are one word to the
-                // line breaker, and at the largest text sizes it broke inside the port ("634" / "04"). Up to the second
-                // accessibility size the host and port fit one line under "http://".
-                .font(.system(size: min(addressSize, 33)))
-                Button("Connect") { Task { await store.connect() } }
+                .accessibilityIdentifier("add-hub")
             } header: {
                 GroupHeading(String(l10n: "Hub"))
-            } footer: {
-                if let error = store.addressError { Text(error).foregroundStyle(Brand.warning) }
             }
             .brandRows()
 
             // **"Last read" only while the reading is not current**: a row that says "just now" in green says only
             // that nothing is wrong. Current as the marks are (fix round 3d, D-1 rule 2): not in a read's first second.
             // None on a phone with no hub: there is no reading to be old.
-            if !store.showsCurrent && !store.hasNoHub {
+            if !store.showsCurrent && !store.hasNoHub && !store.hubStarting {
                 Section {
                     LabeledContent("Last reading") {
                         // (its age moves as the reads come: `ageClock`)
@@ -105,6 +93,9 @@ struct SettingsPage: View {
         }
         .brandPage()
         .task { await store.readDevice() }
+        .sheet(isPresented: $showingAddHub) {
+            AddHubSheet(store: store)
+        }
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
         .hubBanner(store, settings: false)
@@ -130,7 +121,9 @@ struct SettingsPage: View {
             }
             NavigationLink("Add this phone", value: ChatsRoute.enroll)
                 .accessibilityIdentifier("open-enroll")
-            if store.hasStoredKey {
+            // (by the key's own state, which every change of the key sets: a question to the keychain at each draw of
+            // the page could answer otherwise than the store, which acts on its state)
+            if store.holdsKey {
                 Button("Forget the key", role: .destructive) { forgetError = store.forgetKey() }
                     .accessibilityIdentifier("forget-key")
             }

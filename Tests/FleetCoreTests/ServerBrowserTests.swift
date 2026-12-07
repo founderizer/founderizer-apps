@@ -360,6 +360,10 @@ struct ServerBrowserTests {
         #expect(memory.failures == 0 && unreached?.failures == 1)
         _ = await turn(install, &memory, &unreached, seen: true, at: Self.time + 600, says: nil)
         #expect(memory.failures == 0 && unreached?.failures == 2)
+        // A step that started proves the connection: the passing faults before it are no longer counted.
+        _ = await turn(install, &memory, &unreached, seen: true, at: Self.time + 1200,
+                       says: begun + "founderizer-browser started\n")
+        #expect(memory.failures == 1 && unreached == nil)
     }
 
     @Test func theLastLineSaysWhatTheProgramDid() {

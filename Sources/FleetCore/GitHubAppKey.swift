@@ -39,7 +39,7 @@ public enum GitHubAppKey {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else { throw Failure.refused(status) }
         guard let app = try? JSONDecoder().decode(App.self, from: data),
-              app.owner.login.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$", options: .regularExpression) != nil else { throw Failure.answer }
+              GitHubManifest.isLogin(app.owner.login) else { throw Failure.answer }
         guard String(app.id) == appID else { throw Failure.otherApp(String(app.id)) }
         return app
     }
@@ -59,7 +59,7 @@ public enum GitHubAppKey {
             let account: Account
         }
         guard let list = try? JSONDecoder().decode([Installation].self, from: data) else { throw Failure.answer }
-        let logins = list.map(\.account.login).filter { $0.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$", options: .regularExpression) != nil }
+        let logins = list.map(\.account.login).filter(GitHubManifest.isLogin)
         return Array(Set(logins)).sorted()
     }
 

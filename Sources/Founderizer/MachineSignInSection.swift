@@ -10,9 +10,9 @@ import SwiftUI
 /// credential.
 ///
 /// What this view must never do, because the whole product rests on it: ask for a long-lived token, keep the code, or
-/// send the owner anywhere but the provider's own page. The code lives in `code` until it is sent and is cleared
-/// straight after; `MachineLogin.signInURL` is nil for any host that is not the provider's own, and then this view
-/// offers no link at all. Grok has no sign-in here or anywhere else in Fleet.
+/// send the owner anywhere but the provider's own page. It holds no code at all: the steps and the code are the
+/// wizard's (`SignInWizard`), and `MachineLogin.signInURL` is nil for any host that is not the provider's own, and then
+/// no link is offered at all. Grok has no sign-in here or anywhere else in Fleet.
 struct MachineSignInSection: View {
     @Bindable var store: FleetStore
     let agent: String
@@ -31,62 +31,42 @@ struct MachineSignInSection: View {
     /// agent on another provider, on the face of a Mac's page (`ScreenSignIn`; the owner's "Yes, both rows" of 19
     /// November 2026). nil: the server's own choice, as before.
     var provider: String? = nil
-    @State private var code = ""
-    @State private var working = false
-    /// The hub's own words after it refused to start a sign-in. It stays until the next attempt.
-    @State private var refusal: String?
-    /// He has opened the provider's page, so the step after it is the one in front of him.
-    @State private var opened = false
-    @FocusState private var typing: Bool
 
     /// The server's sign-in of this row's provider (`MachineStatus.ownLogin` for the server's own choice): one of
     /// another provider of the server is not this row's.
     private var login: MachineLogin? { runtime.flatMap { reading?.login(of: $0) } }
     private var runtime: String? { provider ?? reading?.signInRuntime }
     /// One line, or none: a sign-in that failed goes stale against the machine's own reading of it.
-    private var line: SignInLine? { reading?.signInLine(working: working, alreadySaid: alreadySaid, of: provider) }
+    private var line: SignInLine? { reading?.signInLine(working: false, alreadySaid: alreadySaid, of: provider) }
 
     var body: some View {
         if store.state?.ui_features?.contains(MachineLogin.feature) == true, let runtime {
             Group {
                 if card { FormSection(title) { rows(runtime) } } else { rows(runtime) }
             }
-            .animation(.easeInOut(duration: 0.18), value: step)
-            // A sign-in that starts again starts at its first step, with nothing typed.
-            .onChange(of: login?.id) { opened = false; code = "" }
+            .animation(.easeInOut(duration: 0.18), value: shown)
         }
     }
 
-    /// **Where the sign-in has got to, as one step.** The owner sees this one and no other: the card used to put
-    /// the whole sequence on the screen at once — a line explaining it, the link, the code field — and he read
-    /// three rows to find the one he was on (21 October 2026: "I want like a wizard, it has to be super smooth,
-    /// one step at a time!").
-    private enum Step: Equatable {
-        /// No sign-in is going on. A card of its own offers to start one; hosted, the account row above does.
+    /// **Where the sign-in has got to, as one value**, which the row's changes animate by. The steps themselves and the
+    /// code are the wizard's (`SignInWizard`; 21 October 2026: "I want like a wizard, it has to be super smooth, one step
+    /// at a time!"), so this card holds no step, no code and no press of its own: only what the machine's reading says.
+    private enum Shown: Equatable {
+        /// No sign-in is going on.
         case idle
-        /// It is going on by itself and says where it is. Nothing to press.
+        /// It goes on by itself and says where it is.
         case going(String)
-        /// His step: open the provider's own page, and the code to enter there when the provider printed one.
+        /// It waits on the provider's own page, with the code that the provider printed when it printed one.
         case open(URL, String?)
-        /// His step: paste back what that page gave him.
-        case paste(URL)
-        /// His step, where the provider takes no code back: finish on that page, with the code it printed still
-        /// in front of him, because that is what he types there.
-        case onThePage(URL, String?)
         case failed(String)
     }
 
-    private var step: Step {
-        if working { return .going("Working…") }
+    private var shown: Shown {
         guard let login, login.isOpen else {
             if let line, line.warn { return .failed(login?.reason ?? line.says) }
             return .idle
         }
-        if let link = login.signInURL {
-            if !opened { return .open(link, login.deviceCode) }
-            if login.wants_code { return .paste(link) }
-            return .onThePage(link, login.deviceCode)
-        }
+        if let link = login.signInURL { return .open(link, login.deviceCode) }
         return .going(login.summary)
     }
 
@@ -116,32 +96,4 @@ struct MachineSignInSection: View {
     }
     /// The end of this card's identifiers: an agent can have the card of its own provider and that of a named one.
     private var mark: String { provider.map { "-\($0)" } ?? "" }
-
-    /// **What the hub said when it would not start a sign-in**, in its own words, once. The refused request leaves
-    /// the outbox with it, so the window's request line does not repeat the warning.
-    private func start(_ runtime: String) {
-        working = true; refusal = nil
-        Task {
-            defer { working = false }
-            // This card is the one on a server's page, where the question is "sign this machine in", not "use
-            // another account": it never signs a live account out from under the agent.
-            switch await store.save(.machineSignin(agent: agent, runtime: runtime, replace: false)) {
-            case .saved, .unconfirmed, .behind: break      // .behind: only with queue false
-            case .refused(let words), .conflict(let words): refusal = words
-            }
-            await refresh()
-        }
-    }
-
-    /// Send the code, then forget it here. It is in the one request body that carries it and nowhere else.
-    private func send() {
-        guard let ready = MachineLogin.code(code) else { return }
-        working = true
-        Task {
-            defer { working = false }
-            await store.command(.machineSigninCode(agent: agent, code: ready))
-            code = ""
-            await refresh()
-        }
-    }
 }

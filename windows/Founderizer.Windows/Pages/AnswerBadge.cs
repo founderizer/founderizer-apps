@@ -13,11 +13,12 @@ namespace Founderizer.Windows.Pages;
 
 /// <summary>**The badge of his held answer** (the Mac's AnswerBadgeCapsule, F12 of 22 November 2026, F22 of 23 November and
 /// his words of 26 November: <see cref="AnswerBadgeModel"/>): one line in a capsule, the hover tag's look (the Mac's
-/// FleetStyle.lifted, #2E2E2E, with an edge of white at 12 %), a check for an option that he pressed or ticked, the folded
-/// card's words of his answer, cut with "…" where the room ends, and "Undo" in the link's colour with the hand, never cut;
-/// 12 on 16, 12 in from each side and 6 over and under the words. As wide as its words, at most as wide as it is given. No
-/// title, no count, no close button. It comes up 8 and fades in over 0.18 s, ease-out, fades out over 0.12 s, and a new
-/// answer's words fade in over 0.15 s in its place; with Windows' animation effects off it stands and goes in one frame.
+/// FleetStyle.lifted, #2E2E2E, with an edge of white at 12 %), a check for an option that he pressed or ticked (a clock
+/// for a card that he set aside, owner feature `need_later`), the folded card's words of his answer, cut with "…" where
+/// the room ends, and "Undo" in the link's colour with the hand, never cut; 12 on 16, 12 in from each side and 6 over and
+/// under the words. As wide as its words, at most as wide as it is given. No title, no count, no close button. It comes
+/// up 8 and fades in over 0.18 s, ease-out, fades out over 0.12 s, and a new answer's words fade in over 0.15 s in its
+/// place; with Windows' animation effects off it stands and goes in one frame.
 /// An assistive app reads one group, "&lt;title&gt;, answered: &lt;words&gt;", with its button Undo. Needs you puts it under
 /// the request at hand, and the pane at its foot.</summary>
 internal sealed class AnswerBadgeView : Grid
@@ -31,6 +32,8 @@ internal sealed class AnswerBadgeView : Grid
 
     private readonly Border capsule;
     private readonly FrameworkElement check;
+    /// <summary>The clock of a card set aside (owner feature `need_later`), in the check's place.</summary>
+    private readonly FrameworkElement clock;
     private readonly TextBlock words = Look.Words("", 12, 16, Look.Text, wrap: false);
     private readonly Button undo;
     private readonly TranslateTransform rise = new();
@@ -49,6 +52,10 @@ internal sealed class AnswerBadgeView : Grid
         check.VerticalAlignment = VerticalAlignment.Center;
         check.Margin = new Thickness(0, 0, 5, 0);
         AutomationProperties.SetAccessibilityView(check, AccessibilityView.Raw);
+        clock = Icons.Of(Icons.Clock, Look.Text, 12);
+        clock.VerticalAlignment = VerticalAlignment.Center;
+        clock.Margin = new Thickness(0, 0, 5, 0);
+        AutomationProperties.SetAccessibilityView(clock, AccessibilityView.Raw);
         words.MaxLines = 1;
         words.TextTrimming = TextTrimming.CharacterEllipsis;
         words.VerticalAlignment = VerticalAlignment.Center;
@@ -63,6 +70,7 @@ internal sealed class AnswerBadgeView : Grid
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         line.Children.Add(check);
+        line.Children.Add(clock);
         SetColumn(words, 1);
         line.Children.Add(words);
         SetColumn(undo, 2);
@@ -109,6 +117,7 @@ internal sealed class AnswerBadgeView : Grid
             return;
         }
         check.Visibility = next.Check ? Visibility.Visible : Visibility.Collapsed;
+        clock.Visibility = next.Clock ? Visibility.Visible : Visibility.Collapsed;
         words.Text = next.Words;
         AutomationProperties.SetName(capsule, next.Spoken);
         AutomationProperties.SetName(undo, next.UndoWords);

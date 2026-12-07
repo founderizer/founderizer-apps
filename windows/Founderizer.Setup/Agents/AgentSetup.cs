@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading;
 using System.Threading.Tasks;
 using Founderizer.Core;
+using Founderizer.Owner.Agents;
 using Founderizer.Owner.Reads;
 using Founderizer.Setup.FirstRun;
 
@@ -34,13 +36,15 @@ public sealed record ActivationStop(string? Why);
 /// **One lock for all its state** (<paramref name="gate"/>): <see cref="ManagerSetup"/> gives its own, so that its pages'
 /// reads and presses under that lock and the model's async steps, which run under the setup's turn, never see a half
 /// change of the other. Each step takes the lock for each change and never across a wait.</summary>
-public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool placing = true, object? gate = null)
+public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool placing = true, object? gate = null,
+                                    IAgentsCalls? agentsCalls = null)
 {
     private readonly object sync = gate ?? new object();
+    private readonly AgentsClient agents = new(agentsCalls ?? new OwnerAgentsCalls(calls));
 
     // The model's state: read and written under `sync` only, through the properties below.
     private string label = AgentBook.Empty.Label(agent);
-    private string? provider, joined, refusal;
+    private string? provider, joined, refusal, switchingTo;
     private bool placeRefused, askedSignIn, opened, askedActivation, activated;
     private double? sentFrom;
     private AgentReading? reading;
@@ -72,6 +76,10 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
 
     /// <summary>The words of the hub when it refused a step, in orange under it, until the next attempt.</summary>
     public string? Refusal { get { lock (sync) return refusal; } private set { lock (sync) refusal = value; } }
+
+    /// <summary>The other provider chosen on this visit for a runtime preparation or switch, until the agent runs it
+    /// (the Mac's <c>switchAsk</c>).</summary>
+    public string? SwitchingTo { get { lock (sync) return switchingTo; } private set { lock (sync) switchingTo = value; } }
 
     /// <summary>The hub refused the command that gives the agent its server: the provider's page shows again.</summary>
     public bool PlaceRefused { get { lock (sync) return placeRefused; } private set { lock (sync) placeRefused = value; } }
@@ -114,7 +122,21 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
             catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
         var read = new AgentReading(row is null ? null : SetupAgent.Of(row, servers, machines, team, accounts), features, fleet.Time, servers,
                                     machines, team);
-        Reading = read;
+        lock (sync)
+        {
+            reading = read;
+            // The agent runs the provider it was switched to with no settings pending: the switch is over
+            // (AgentSetupWizard.swift:825-827). Does not add any extra GET /ui/team for claude/codex agents.
+            if (switchingTo is { } target)
+            {
+                var machine = read.Machine(Agent);
+                var runtimeMatches = read.Agent?.Runtime == target;
+                var teamMatches = read.Team is null || read.Team.LineOf(Agent)?.Placement?.Runtime is not { } teamRuntime || teamRuntime == target;
+                if (runtimeMatches && teamMatches && machine is { Stale: not true } && machine.Runtime.Name == target &&
+                    machine.SettingsPending == false)
+                    switchingTo = null;
+            }
+        }
         return read;
     }
 
@@ -141,6 +163,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         lock (sync)
         {
             refusal = null;
+            switchingTo = null;
             placeRefused = false;
             sentFrom = null;
             opened = false;
@@ -186,7 +209,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         var job = AgentSetupFlow.Job(Agent, reading.Server(Agent), active: line?.Active == true && !Placing(reading));
         // An agent on a key or a model server: its install, then the activation (the Mac's `accountPage`).
         if (line is { OnAccount: true }) return AgentSetupFlow.AccountPage(job, line.Runtime);
-        return AgentSetupFlow.Page(line?.Runtime ?? "codex", job, reading.Machine(Agent), null);
+        return AgentSetupFlow.Page(line?.Runtime ?? "codex", job, reading.Machine(Agent), SwitchingTo);
     }
 
     /// <summary>It gets its first server: its own install counts as an agent's in setup, and nothing activates it.</summary>
@@ -268,7 +291,8 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
 
     /// <summary>**A press on a provider's card** (the Mac's <c>choose</c>): with no server yet the PC keeps the provider
     /// until the server is there; once placed, what the choice asks the hub to do now (<see
-    /// cref="AgentSetupFlow.StartOf"/>). A change to the other provider is a page of wave C.</summary>
+    /// cref="AgentSetupFlow.StartOf"/>), including preparing the other provider on the agent's server via
+    /// <see cref="AgentsClient.PrepareRuntimeAsync"/> (<c>POST /ui/servers/&lt;server&gt;/prepare</c>).</summary>
     public async Task ChooseAsync(AgentReading reading, string provider, bool named = true, CancellationToken cancel = default)
     {
         Refusal = null;
@@ -290,26 +314,139 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         var start = AgentSetupFlow.StartOf(provider, runtime, job, reading.Machine(Agent));
         switch (start)
         {
+            case AgentSetupFlow.Start.Activate:
+                SwitchingTo = null;
+                break;
             case AgentSetupFlow.Start.SignIn:
-                try { await OwnerReads.SignInAsync(calls, Agent, provider, cancel: cancel).ConfigureAwait(false); }
+                SwitchingTo = null;
+                try
+                {
+                    if ((await OwnerReads.SignInAsync(calls, Agent, provider, replace: false, cancel: cancel).ConfigureAwait(false)).Value is null)
+                        Refusal = NoAnswer;
+                }
                 catch (HubException refused) when (refused.Kind == HubErrorKind.Refusal) { Refusal = refused.HubWords ?? refused.Message; }
                 catch (Exception e) when (e is HubException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException) { Refusal = NoAnswer; }
                 break;
             case AgentSetupFlow.Start.InstallAgain when Placing(reading) && reading.Server(Agent) is { } server:
+                SwitchingTo = null;
                 await PlaceAsync(server.Name, provider, named, cancel).ConfigureAwait(false);
                 break;
             case AgentSetupFlow.Start.InstallAgain when reading.Server(Agent) is { } server:
+                SwitchingTo = null;
                 await InstallAgainAsync(server.Name, provider, cancel).ConfigureAwait(false);
                 break;
             case AgentSetupFlow.Start.InstallAgain:
+                SwitchingTo = null;
                 Refusal = CannotReadServer(Label);
                 break;
             case AgentSetupFlow.Start.Prepare:
-                // A change to the other provider is a page of wave C: no card offers it (Cards), and a press gets nothing.
-                return;
+                SwitchingTo = provider;
+                // Signed in to the target provider already: nothing to prepare, the switch goes now (AgentSetupWizard.swift).
+                // Callers that did not pre-populate reading.Team still discover ready runtime switches here.
+                var readyTeam = reading.Team;
+                if (readyTeam is null)
+                {
+                    try { readyTeam = (await OwnerReads.TeamAsync(calls, cancel).ConfigureAwait(false)).Value; }
+                    catch (OperationCanceledException)
+                    {
+                        SwitchingTo = null;
+                        throw;
+                    }
+                    catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { }
+                }
+                if (readyTeam?.LineOf(Agent)?.RuntimeSwitch is { Ready: true } readySwitch && readySwitch.To == provider)
+                    break;
+                if (reading.Server(Agent) is not { } prepareServer)
+                {
+                    SwitchingTo = null;
+                    Refusal = CannotReadServer(Label);
+                    break;
+                }
+                try
+                {
+                    var prepared = await agents.PrepareRuntimeAsync(prepareServer.Name, Agent, provider, cancel: cancel).ConfigureAwait(false);
+                    if (prepared.Value is null)
+                    {
+                        SwitchingTo = null;
+                        Refusal = NoAnswer;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    SwitchingTo = null;
+                    throw;
+                }
+                catch (HubException refused) when (refused.Kind == HubErrorKind.Refusal)
+                {
+                    SwitchingTo = null;
+                    Refusal = refused.HubWords ?? refused.Message;
+                }
+                catch (Exception e) when (e is HubException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
+                {
+                    SwitchingTo = null;
+                    Refusal = NoAnswer;
+                }
+                break;
         }
         lock (sync) askedSignIn = start.SignsIn() && refusal is null;
     }
+
+    /// <summary>**Starts a runtime sign-in on this agent's machine** (<c>POST /ui/machines/&lt;agent&gt;/signin</c>;
+    /// the Mac's <c>SignInWizard.start</c> and <c>MachineSignInSection</c>): with <paramref name="replace"/> true,
+    /// signs out the live account of <paramref name="provider"/> first so another account can take its place. Returns
+    /// true when the hub accepted the sign-in request.</summary>
+    public async Task<bool> SignInAsync(string provider, bool replace = false, CancellationToken cancel = default)
+    {
+        lock (sync)
+        {
+            refusal = null;
+            switchingTo = null;
+        }
+        try
+        {
+            var answer = await OwnerReads.SignInAsync(calls, Agent, provider, replace: replace, cancel: cancel).ConfigureAwait(false);
+            if (answer.Value is null)
+            {
+                lock (sync)
+                {
+                    refusal = NoAnswer;
+                    askedSignIn = false;
+                }
+                return false;
+            }
+            lock (sync)
+            {
+                askedSignIn = true;
+                opened = false;
+                sentFrom = null;
+            }
+            return true;
+        }
+        catch (HubException refused) when (refused.Kind == HubErrorKind.Refusal)
+        {
+            lock (sync)
+            {
+                refusal = refused.HubWords ?? refused.Message;
+                askedSignIn = false;
+            }
+            return false;
+        }
+        catch (Exception e) when (e is HubException or InvalidOperationException or ArgumentException or System.Text.Json.JsonException)
+        {
+            lock (sync)
+            {
+                refusal = NoAnswer;
+                askedSignIn = false;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>**Switches the live account of <paramref name="provider"/> on this agent's machine**
+    /// (<c>POST /ui/machines/&lt;agent&gt;/signin</c> with <c>replace: true</c>; the Mac's <c>SignInWizard</c>
+    /// "Switch account" / <c>MachineSignInSection</c>).</summary>
+    public Task<bool> ReplaceSignInAsync(string provider, CancellationToken cancel = default) =>
+        SignInAsync(provider, replace: true, cancel);
 
     /// <summary>**The install of an agent that is not placing, again** (the Mac's <c>choose</c> of <c>.installAgain</c>):
     /// the same command on the same server, with the provider it has and its role in the team, a lead as a lead and any
@@ -514,7 +651,7 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     /// <c>grantAgain</c>, whose reference comes from its poll's team; here read again at the press, as the install again
     /// reads it; the readers of U5f, round 2): nothing for a team that does not answer, or for an agent whose account has
     /// no key. A grant that does not go leaves the next check to say it, with no line of its own.</summary>
-    public async Task GrantAgainAsync(AgentReading reading, Func<string, string, CancellationToken, Task<bool>> grant,
+    public async Task GrantAgainAsync(AgentReading reading, Func<ModelAccount, string, CancellationToken, Task<bool>> grant,
                                       CancellationToken cancel = default)
     {
         // **One grant for one check that found no key** (the readers of U5f, round 3): a press that comes before a read
@@ -524,9 +661,11 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
         TeamReading? team;
         try { team = (await OwnerReads.TeamAsync(calls, cancel).ConfigureAwait(false)).Value; }
         catch (Exception e) when (e is HubException or InvalidOperationException or System.Text.Json.JsonException) { return; }
-        if (team?.ModelAccountOf(Agent)?.Secret is not { } key) return;
+        // the account as the team names it at the press: its key's reference and its provider, whose site the grant takes
+        // from this app's own table (owner API 1.430, ModelKeyGrant)
+        if (team?.ModelAccountOf(Agent) is not { Secret: not null } account) return;
         // only a grant that went counts: one that did not go is no write, and the next press may give it again
-        if (await grant(key, Agent, cancel).ConfigureAwait(false)) GrantedFor = check;
+        if (await grant(account, Agent, cancel).ConfigureAwait(false)) GrantedFor = check;
     }
 
     /// <summary>**The key of this agent's account, when its last check stopped on the account item's <c>no_key</c>** (the
@@ -611,5 +750,27 @@ public sealed class AgentSetupModel(OwnerReads.ICalls calls, string agent, bool 
     public bool OpensByItself(SignInPage page)
     {
         lock (sync) return AgentSetupFlow.OpensByItself(askedSignIn, opened, page.Link);
+    }
+
+    /// <summary>Adapts <see cref="OwnerReads.ICalls"/> to <see cref="IAgentsCalls"/> so callers that already supply
+    /// <see cref="OwnerReads.ICalls"/> can run <see cref="AgentsClient.PrepareRuntimeAsync"/> with zero constructor
+    /// churn.</summary>
+    private sealed class OwnerAgentsCalls(OwnerReads.ICalls inner) : IAgentsCalls
+    {
+        public string? Database => inner.Database;
+
+        public Task<OwnerAnswer<T>> GetAsync<T>(string route, JsonTypeInfo<T> type,
+                                                IReadOnlyList<(string Name, string Value)>? query, int limit,
+                                                CancellationToken cancel) where T : class =>
+            query is { Count: > 0 }
+                ? throw new NotSupportedException("OwnerReads.ICalls does not carry query parameters.")
+                : inner.GetAsync(route, type, limit, cancel);
+
+        public Task<OwnerAnswer<TAnswer>> PostAsync<TBody, TAnswer>(string route, TBody body,
+                                                                    JsonTypeInfo<TBody> bodyType,
+                                                                    JsonTypeInfo<TAnswer> answerType,
+                                                                    Guid? requestId,
+                                                                    CancellationToken cancel) where TAnswer : class =>
+            inner.PostAsync(route, body, bodyType, answerType, requestId, cancel);
     }
 }

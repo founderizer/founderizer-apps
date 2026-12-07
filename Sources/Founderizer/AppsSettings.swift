@@ -165,8 +165,6 @@ struct AppsSettings: View {
     private var resources: ResourceList? {
         store.reading(AccessSettings.readingName)
     }
-    /// Changes when an account is connected, so the item list reads again.
-    @State private var connects = 0
     /// When this visit began: the lists' reading is not old before this visit's read has had a second (`Held`).
     @State private var opened = ContinuousClock.now
     /// The width of a form page's cards, which every heading here takes too (`FormSection`).
@@ -179,13 +177,9 @@ struct AppsSettings: View {
     /// The list that gives an agent its repositories, whose + stands on the GitHub heading of its Can use and whose card
     /// opens under it (`RepositoryPicking`).
     @State private var repositories = RepositoryPicking()
-    /// This visit has read the GitHub App.
-    @State private var appRead = false
-    /// This visit's first read of the resources failed: the lists' own line says so once, in the place of the three.
-    @State private var unread = false
-    /// When that first read failed: the line waits until the reads have failed one whole break
-    /// (`FleetStore.pageReadingIsOld`).
-    @State private var unreadSince: ContinuousClock.Instant?
+    /// This visit's first reading of this hub generation (`AppsFirstRead`): the GitHub App read, and the resources
+    /// read or failing since a moment.
+    @State private var firstRead = AppsFirstRead()
     /// The GitHub App, read before the page first opens (`PagePrefetch`); the resources are `AccessSettings.prefetch`.
     static let prefetch = PagePrefetch("apps.integrations.fleet", feature: Integrations.feature) {
         try await IntegrationsClient().read(hub: $0, database: $1)
@@ -204,8 +198,10 @@ struct AppsSettings: View {
     /// The GitHub App's card is on this page: the fleet's page of every group, or GitHub's own.
     private var drawsApp: Bool { agent == nil && hasGitHub && (only == nil || only == .github) }
     private var waits: Bool {
-        (hasGitHub || hasGoogle || hasMCP) && (listsWait || drawsApp && integrations == nil && !appRead)
+        (hasGitHub || hasGoogle || hasMCP) && (listsWait || drawsApp && integrations == nil && !firstRead.appRead(readKey))
     }
+    /// The hub and generation that the first reading is of: a reading of another one says nothing here.
+    private var readKey: String { "\(store.hub)\n\(store.state?.db ?? "")" }
 
     var body: some View {
         Group {
@@ -244,19 +240,30 @@ struct AppsSettings: View {
         // generation, so the open card would wait for ever on the old one.
         .onChange(of: "\(store.hub)\n\(store.state?.db ?? "")\n\(agent ?? "")") {
             repositories.close()
+            mcp.close()
             // A notice that showed for another hub is no yes for this one (Google's policy: only its Continue is).
             drive.dismiss(); gmail.dismiss()
         }
         // The MCP servers' form keeps its state here, where the page always is (`MCPAdding`). Its servers are read
         // again on the lists' clock, so the mark and Sign in again of a row stay true while the page shows.
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")/mcp") {
-            guard agent == nil && hasMCP && (only == nil || only == .mcp) else { return }
+        .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent ?? "")/mcp") {
+            guard agentCanUseMCP && hasMCP && (only == nil || only == .mcp) else { return }
             await mcp.start(store: store)
             while !Task.isCancelled {
                 do { _ = try await store.nap(15) } catch { return }
                 await mcp.refresh(store: store)
             }
         }
+    }
+
+    /// True on the fleet's page and on any worker or lead agent's page (the manager never loads custom MCP servers).
+    private var agentCanUseMCP: Bool {
+        guard let agent else { return true }
+        return (store.state?.agents.first { $0.name == agent }?.role) != "manager"
+    }
+
+    private func mcpIsConnected(_ name: String) -> Bool {
+        (mcp.snapshot ?? integrations)?.tools?[name]?.connected == true
     }
 
     /// **Sign in again on the row of a server whose access ended** (the owner's "Yes, all three" and "Row and Needs
@@ -275,7 +282,8 @@ struct AppsSettings: View {
     /// page. **One break of the hub says nothing** (17 November 2026): "Reading…" stays until the first read's retries
     /// have failed one whole break.
     @ViewBuilder private var waiting: some View {
-        if unread && store.pageReadingIsOld(failedSince: unreadSince) || store.connectionError != nil {
+        let failed = firstRead.failingSince(readKey).map { store.pageReadingIsOld(failedSince: $0) } ?? false
+        if failed || store.connectionError != nil {
             if !store.hubNoticeShows {
                 FormSection { FormRow("Founderizer cannot read the resources now.", detail: String(l10n: "It reads again when the hub answers.")) }
             }
@@ -292,10 +300,10 @@ struct AppsSettings: View {
             AccessSettings(store: store, kinds: [group.kind], agent: nil)
         case .drive, .gmail:
             if let service = group.service, connecting(service).shows { connectStatus(service) }
-            AccessSettings(store: store, kinds: [group.kind], agent: nil).id("\(group.kind)/\(connects)")
+            AccessSettings(store: store, kinds: [group.kind], agent: nil)
         case .mcp:
             if mcp.shows { MCPAddSection(store: store, shared: mcp) }
-            AccessSettings(store: store, kinds: [group.kind], agent: nil, accessory: renewal)
+            AccessSettings(store: store, kinds: [group.kind], agent: nil, accessory: renewal, mcpConnected: mcpIsConnected)
         }
     }
 
@@ -337,12 +345,14 @@ struct AppsSettings: View {
     private func connectStatus(_ service: GoogleService) -> some View {
         let connect = connecting(service)
         return GoogleConnectStatus(model: connect, service: service, canContinue: connect.canContinue(store)) {
-            connect.start(store: store, service: service) { connects += 1 }
+            // The lists read the new account at once, into the store's reading that they draw: no list is built again,
+            // so an open card, a Disconnect that asks or an Add folder field stays as it was.
+            connect.start(store: store, service: service) { await AccessSettings.readOnce(store, agent: nil) }
         }
     }
 
     @ViewBuilder private var addMCPServer: some View {
-        if agent == nil && mcp.offered(store) {
+        if agentCanUseMCP && mcp.offered(store) {
             Button { mcp.open() } label: { Label("Add MCP server", systemImage: "plus") }
                 .buttonStyle(FleetOutlineButtonStyle())
                 .disabled(mcp.adding || !mcp.canOpen(store))
@@ -365,9 +375,10 @@ struct AppsSettings: View {
                     addMCPServer
                     if let agent { AccessGive(store: store, agent: agent, kind: "tool") }
                 }
-                if agent == nil && mcp.shows { MCPAddSection(store: store, shared: mcp) }
+                if agentCanUseMCP && mcp.shows { MCPAddSection(store: store, agent: agent, shared: mcp) }
             }
-            AccessSettings(store: store, kinds: ["tool"], agent: agent, lead: FleetSpace.inside, accessory: renewal)
+            AccessSettings(store: store, kinds: ["tool"], agent: agent, lead: FleetSpace.inside, accessory: renewal,
+                           mcpConnected: mcpIsConnected)
         }
     }
 
@@ -421,7 +432,6 @@ struct AppsSettings: View {
             }
             // The three lists draw one reading, and the first of them on the page says when it is the last one.
             AccessSettings(store: store, kinds: [service.rawValue], agent: agent, lead: FleetSpace.inside)
-                .id("\(service.rawValue)/\(connects)")
         }
     }
 
@@ -458,7 +468,8 @@ struct AppsSettings: View {
     /// reads for itself.
     private func readFirst() async {
         guard let database = store.state?.db else { return }
-        let hub = store.hub, start = ContinuousClock.now, first = waits
+        let hub = store.hub, start = ContinuousClock.now, first = waits, key = readKey
+        firstRead.begin(key)
         let app = drawsApp ? try? await IntegrationsClient().read(hub: hub, database: database) : nil
         let request = store.pageReadStart()
         let list = listsWait ? try? await AccessSettings.readResources(store, hub: hub, database: database, from: request) : nil
@@ -466,14 +477,56 @@ struct AppsSettings: View {
         guard !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
         if let app { integrations = app }
         if let list { store.keep(list, as: AccessSettings.readingName, from: request) }
-        appRead = true; unread = listsWait; unreadSince = unread ? .now : nil
-        while unread {
+        firstRead.answered(key, listsWait: listsWait)
+        while firstRead.failingSince(key) != nil {
             do { try await store.nap(3) } catch { return }
             let request = store.pageReadStart()
             let list = listsWait ? try? await AccessSettings.readResources(store, hub: hub, database: database, from: request) : nil
             guard !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
             if let list { store.keep(list, as: AccessSettings.readingName, from: request) }
-            unread = listsWait
+            firstRead.answered(key, listsWait: listsWait)
         }
+    }
+}
+
+/// **The first reading of Settings › Apps, for one hub generation** (`AppsSettings.readKey`): it waits for the GitHub
+/// App and the resources, then is read, or failing since the moment its first read failed (its retries keep that
+/// moment). A reading of another hub or generation is no reading of this one: the page of another hub waits for its own
+/// first read, and a failure of the hub before says nothing about it.
+struct AppsFirstRead: Equatable {
+    enum Phase: Equatable {
+        case waiting
+        case failing(since: ContinuousClock.Instant)
+        case read
+    }
+
+    private(set) var key: String?
+    private(set) var phase = Phase.waiting
+
+    /// The page's first read of `key` starts.
+    mutating func begin(_ key: String) {
+        guard key != self.key else { return }
+        self.key = key
+        phase = .waiting
+    }
+
+    /// A read of `key` answered: the resources are read, or still wait (the read failed).
+    mutating func answered(_ key: String, listsWait: Bool, now: ContinuousClock.Instant = .now) {
+        guard key == self.key else { return }
+        if !listsWait {
+            phase = .read
+        } else if case .failing = phase {
+            return
+        } else {
+            phase = .failing(since: now)
+        }
+    }
+
+    /// The GitHub App was read for `key`.
+    func appRead(_ key: String) -> Bool { key == self.key && phase != .waiting }
+
+    /// When the first read of `key` failed, while its retries fail.
+    func failingSince(_ key: String) -> ContinuousClock.Instant? {
+        if key == self.key, case .failing(let since) = phase { since } else { nil }
     }
 }

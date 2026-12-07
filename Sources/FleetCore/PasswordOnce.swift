@@ -38,6 +38,10 @@ public enum PasswordOnce {
         /// The password and a newline, for `sudo -S` and the askpass pipe: the caller clears its copy after use.
         func line() -> [UInt8] { lock.withLock { bytes + [0x0a] } }
 
+        /// The same line, or nil once the password was cleared: read and decided in one hold of the lock, so that a
+        /// `clear` from another thread never turns it into an empty password that a server counts as a failed login.
+        func lineIfKept() -> [UInt8]? { lock.withLock { bytes.isEmpty ? nil : bytes + [0x0a] } }
+
         /// The same text with the password taken out of it, done on bytes so that no `String` of it is ever made.
         func redact(_ text: String) -> String {
             lock.withLock {
@@ -200,9 +204,63 @@ final class AskpassChannel: @unchecked Sendable {
     /// The program `SSH_ASKPASS` names. It holds the pipe's path and nothing else.
     var helper: String { folder.appendingPathComponent("askpass").path }
     var pipe: String { folder.appendingPathComponent("pipe").path }
-    private let lock = NSLock()
-    private var ended = false
-    private var wasRead = false
+    /// The channel's one life, shared with the thread that serves the pipe. That thread holds this and not the
+    /// channel, so a channel that its owner lets go of without `end` still ends (`deinit`), and its thread with it.
+    private let state = State()
+
+    /// **Where the channel stands**: nobody served the password yet, a thread waits for the pipe's first reader, a
+    /// reader took the password, or the channel ended (and whether a reader took it before).
+    private enum Phase {
+        case ready
+        case serving
+        case given
+        case ended(given: Bool)
+    }
+
+    private final class State: @unchecked Sendable {
+        private let lock = NSLock()
+        private var phase: Phase = .ready
+
+        /// true once, for the first `serve`: a second one starts no second thread.
+        func beginServing() -> Bool {
+            lock.withLock {
+                guard case .ready = phase else { return false }
+                phase = .serving
+                return true
+            }
+        }
+
+        var serving: Bool { lock.withLock { if case .serving = phase { true } else { false } } }
+
+        func gave() {
+            lock.withLock {
+                switch phase {
+                case .serving: phase = .given
+                case .ended: phase = .ended(given: true)
+                case .ready, .given: break
+                }
+            }
+        }
+
+        var given: Bool {
+            lock.withLock {
+                switch phase {
+                case .given, .ended(given: true): true
+                case .ready, .serving, .ended(given: false): false
+                }
+            }
+        }
+
+        func end() {
+            lock.withLock {
+                switch phase {
+                case .ready, .serving: phase = .ended(given: false)
+                case .given: phase = .ended(given: true)
+                case .ended: break
+                }
+            }
+        }
+    }
 
     init(in base: URL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)) throws {
         folder = base.appendingPathComponent("founderizer-askpass-" + UUID().uuidString, isDirectory: true)
@@ -219,15 +277,18 @@ final class AskpassChannel: @unchecked Sendable {
         }
     }
 
+    deinit { end() }
+
     /// Whether a reader took the password.
-    var given: Bool { lock.withLock { wasRead } }
+    var given: Bool { state.given }
 
     /// Gives the password to the first reader of the pipe, on a thread of its own, until `end`. The pipe opens for
-    /// writing only once a reader holds it, so until then nothing is written anywhere.
+    /// writing only once a reader holds it, so until then nothing is written anywhere. A second call does nothing.
     func serve(_ password: PasswordOnce.Password) {
-        let pipe = self.pipe
-        Thread.detachNewThread { [self] in
-            while !lock.withLock({ ended }) {
+        guard state.beginServing() else { return }
+        let pipe = self.pipe, state = self.state
+        Thread.detachNewThread {
+            while state.serving {
                 let fd = Darwin.open(pipe, O_WRONLY | O_NONBLOCK)
                 guard fd >= 0 else {
                     guard errno == ENXIO else { return }        // no pipe any more
@@ -235,20 +296,22 @@ final class AskpassChannel: @unchecked Sendable {
                     continue
                 }
                 _ = fcntl(fd, F_SETNOSIGPIPE, 1)                // a reader that went away is no signal to this app
-                var line = password.line()
-                _ = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
-                PasswordOnce.wipe(&line)
+                // A password that was cleared meanwhile is no empty password: the reader gets nothing.
+                if var line = password.lineIfKept() {
+                    _ = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) }
+                    PasswordOnce.wipe(&line)
+                    state.gave()
+                }
                 Darwin.close(fd)
                 unlink(pipe)
-                lock.withLock { wasRead = true }
                 return
             }
         }
     }
 
-    /// Ends the channel: the pipe, the program and their folder are removed.
+    /// Ends the channel: the pipe, the program and their folder are removed, and the thread that serves stops.
     func end() {
-        lock.withLock { ended = true }
+        state.end()
         try? FileManager.default.removeItem(at: folder)
     }
 }

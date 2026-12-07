@@ -52,9 +52,10 @@ public enum NeedPrompt {
         return hasSteps(need.todo)
     }
 
-    /// The words have a step for the owner outside the app, as the card draws them (`MessageBlock`): an item of a
-    /// numbered list, or a link to a web page (an address that the words write out is one). A code block's lines are
-    /// no step and hold no link.
+    /// The words have a step for the owner outside the app (`MessageBlock`): an item of a numbered list, or a link of
+    /// http or https. An address that the words write out is one, also one that the card draws as plain words because
+    /// it does not open (`CardNames.opensOutside`): he still goes to that address himself. A code block's lines are no
+    /// step and hold no link.
     static func hasSteps(_ text: String) -> Bool {
         MessageBlock.parse(text).contains { block in
             switch block.kind {

@@ -132,6 +132,7 @@ struct HubRootRouteTests {
         }
         #expect(HubRootRoute.node(of: "twin", in: status) == nil)
         #expect(HubRootRoute.node(of: "100.80.1.8", in: status)?.address == "100.80.1.8")
+        #expect(HubRootRoute.node(of: "hub-box", in: FleetOnTailscaleTests.warning + status)?.address == "100.80.1.2")
         // the host key's line: the address's, else the whole name's, never a first label's (`hostKeyName`)
         let node = try #require(HubRootRoute.node(of: "hub-box", in: status))
         #expect(await HubRootRoute.hostKeyName(of: node, known: { ["100.80.1.2", "hub-box.tail1234.ts.net"].contains($0) }) == nil)

@@ -82,7 +82,8 @@ internal sealed class PasteGuard
     /// <summary>Words at the cursor, in the place of what is selected, as a paste puts them.</summary>
     internal static void Insert(TextBox box, string text)
     {
-        if (!box.AcceptsReturn) text = text.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
+        // A box that takes new lines (a composer) keeps one character for each line end, so the caret counts them so.
+        text = box.AcceptsReturn ? BoxDraft.Lines(text) : text.Replace("\r\n", " ").Replace('\n', ' ').Replace('\r', ' ');
         int start = box.SelectionStart;
         box.SelectedText = text;
         box.SelectionStart = start + text.Length;

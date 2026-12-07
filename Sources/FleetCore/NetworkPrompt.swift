@@ -47,6 +47,11 @@ machine to a hub; the owner's install prompt does that, afterwards, from their a
 Work only with the commands in this prompt. Do not add steps, do not replace a command with one you
 think is better, and do not go on past a step that failed.
 
+Run each command with network access, outside your sandbox if your client has one (in Codex: with
+escalated permissions, which the owner approves). In a sandbox, `ssh` and `curl` say such things as
+`Could not resolve host` or `Operation not permitted`: run the command again outside it. Only a
+failure outside the sandbox is a failed step.
+
 ## The two rules that have no exception
 
 **1. You never touch a model provider credential.** Not Anthropic, not OpenAI, not xAI. You do not

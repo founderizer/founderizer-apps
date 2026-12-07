@@ -428,4 +428,62 @@ public sealed class OutboxTests
                         "a store that starts with it holds no request and says nothing");
         Assert.IsFalse(File.Exists(path));
     }
+
+    [TestMethod]
+    public void ProposalTextPersistsAcrossRestartComparesInSameRequestAndScrubsOn422()
+    {
+        // CLI-02: ProposalText must survive disk persistence, participate in SameRequest, and be scrubbed on 422.
+        var path = Path.Combine(folder, "outbox.json");
+        var outbox = new Outbox(path);
+        var edited = PendingRequest.New(Hub, "db", "pc", "Send", needId: 7, choice: 0, proposalText: "Edited body");
+        outbox.Save(edited);
+        var reloaded = outbox.Load()!;
+        Assert.AreEqual("Edited body", reloaded.ProposalText);
+        CollectionAssert.AreEqual(edited.Body(), reloaded.Body());
+        Assert.IsTrue(edited.SameRequest(reloaded));
+        Assert.IsFalse(edited.SameRequest(edited with { ProposalText = "Other body" }));
+
+        var scrubbed = Outbox.WithoutSecret([reloaded], reloaded.RequestId, out var refused);
+        Assert.IsNull(refused.ProposalText);
+        Assert.AreEqual("", refused.Text);
+        Assert.IsNull(scrubbed.Single().ProposalText);
+
+        // Single-pass IEnumerable<long> steps must not be enumerated twice in PendingRequest.New.
+        var calls = 0;
+        System.Collections.Generic.IEnumerable<long> Once() { calls++; yield return 1; }
+        var stepped = PendingRequest.New(Hub, "db", "pc", "words", needId: 8, steps: Once(), stepsWithWords: true);
+        Assert.AreEqual(1, calls);
+        Assert.IsTrue(stepped.StepsWithWords);
+        CollectionAssert.AreEqual(new[] { 1L }, stepped.Steps!.ToArray());
+
+        // Empty proposalText normalizes to null so SameRequest aligns with Body().
+        var emptyProposal = PendingRequest.New(Hub, "db", "pc", "Send", needId: 7, choice: 0, proposalText: "");
+        Assert.IsNull(emptyProposal.ProposalText);
+
+        // Legacy outbox JSON without "proposal_text" loads cleanly with ProposalText == null.
+        var legacyPath = Path.Combine(folder, "legacy-outbox.json");
+        var legacyId = Guid.NewGuid().ToString("D");
+        File.WriteAllText(legacyPath, $$"""
+            {"request_id":"{{legacyId}}","hub":"{{Hub}}","database":"db","need_id":7,"choice":0,"choices":null,
+             "recipient":null,"command":null,"command_target":0,"command_attempt":0,"command_action":null,
+             "replaces_request_id":null,"attachments":[],"statement":null,"signature":null,"text":"Send",
+             "created_at":1000.0,"client":"pc"}
+            """);
+        var legacy = new Outbox(legacyPath).Load()!;
+        Assert.AreEqual(legacyId, legacy.RequestIdText);
+        Assert.IsNull(legacy.ProposalText);
+
+        // When command != null, PendingRequest.New clears all answer-only fields.
+        var cmd = PendingRequest.New(Hub, "db", "pc", "pause", needId: 7, choice: 0, proposalText: "x",
+                                     choices: [0], steps: [0], stepsWithWords: true, statement: "s", signature: "g",
+                                     command: OwnerCommand.Control(1, TaskControl.Pause));
+        Assert.IsNull(cmd.NeedId);
+        Assert.IsNull(cmd.Choice);
+        Assert.IsNull(cmd.ProposalText);
+        Assert.IsNull(cmd.Choices);
+        Assert.IsNull(cmd.Steps);
+        Assert.IsFalse(cmd.StepsWithWords);
+        Assert.IsNull(cmd.Statement);
+        Assert.IsNull(cmd.Signature);
+    }
 }

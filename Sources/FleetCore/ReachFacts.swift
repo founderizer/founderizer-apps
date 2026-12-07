@@ -162,13 +162,25 @@ public enum ReachFacts {
 /// for that key until `keep` seconds of `now` went by. So a caller in a loop starts one run in `keep` seconds at most.
 /// The run gives the finished value (for Tailscale: the two facts for the hub's host), so a read is parsed once, not
 /// once for each caller; a call for another key runs again. A caller whose task is cancelled gets nil: before a run,
-/// it starts none. `now` is the uptime in the app; a test gives its own clock.
+/// it starts none, and **during one it stops waiting at once**. `now` is the uptime in the app; a test gives its own
+/// clock.
+///
+/// **Each run on its way is one value with its callers** (`Flight`): a run for another key starts beside it and never
+/// takes its callers from it, and a run whose every caller left is cancelled. Only the newest run that started keeps
+/// its result.
 public actor KeptFlight<Key: Equatable & Sendable, Value: Sendable> {
+    private struct Flight {
+        let key: Key
+        let task: Task<Void, Never>
+        var callers: [Int: CheckedContinuation<Value?, Never>] = [:]
+    }
+
     private let run: @Sendable (Key) async -> Value
     private let now: @Sendable () -> TimeInterval
     private let keep: TimeInterval
     private var kept: (key: Key, value: Value, at: TimeInterval)?
-    private var running: (key: Key, task: Task<Value, Never>)?
+    private var flights: [Int: Flight] = [:]
+    private var lastCaller = 0
     /// The runs that started: for a test.
     public private(set) var runs = 0
 
@@ -183,21 +195,50 @@ public actor KeptFlight<Key: Equatable & Sendable, Value: Sendable> {
     public func value(for key: Key) async -> Value? {
         if Task.isCancelled { return nil }
         if let kept, kept.key == key, now() - kept.at < keep { return kept.value }
-        let task: Task<Value, Never>
-        if let running, running.key == key {
-            task = running.task
-        } else {
-            let run = self.run
-            task = Task.detached { await run(key) }
-            running = (key, task)
-            runs += 1
+        lastCaller += 1
+        let caller = lastCaller
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Value?, Never>) in
+                guard !Task.isCancelled else { return continuation.resume(returning: nil) }
+                if let kept, kept.key == key, now() - kept.at < keep {
+                    return continuation.resume(returning: kept.value)
+                }
+                let flight = flights.first { $0.value.key == key }?.key ?? start(key)
+                flights[flight]?.callers[caller] = continuation
+            }
+        } onCancel: {
+            Task { await self.leave(caller: caller) }
         }
-        let value = await task.value
-        if running?.task == task {
-            kept = (key, value, now())
-            running = nil
+    }
+
+    /// A run for `key`, by its number (`runs`).
+    private func start(_ key: Key) -> Int {
+        runs += 1
+        let number = runs
+        let run = self.run
+        let task = Task.detached { [weak self] in
+            let value = await run(key)
+            await self?.landed(number, value)
         }
-        return Task.isCancelled ? nil : value
+        flights[number] = Flight(key: key, task: task)
+        return number
+    }
+
+    /// A run ended: each of its callers gets its value, and the newest run keeps it.
+    private func landed(_ number: Int, _ value: Value) {
+        guard let flight = flights.removeValue(forKey: number) else { return }
+        if number == runs { kept = (flight.key, value, now()) }
+        for continuation in flight.callers.values { continuation.resume(returning: value) }
+    }
+
+    /// A caller's task was cancelled: it gets nil now, and a run that has no caller left is cancelled.
+    private func leave(caller: Int) {
+        guard let number = flights.first(where: { $0.value.callers[caller] != nil })?.key,
+              let continuation = flights[number]?.callers.removeValue(forKey: caller) else { return }
+        continuation.resume(returning: nil)
+        guard let flight = flights[number], flight.callers.isEmpty else { return }
+        flights[number] = nil
+        flight.task.cancel()
     }
 }
 

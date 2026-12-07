@@ -385,9 +385,14 @@ public sealed class CardQuestionsTests
         await store.RefreshAsync();
         Assert.AreEqual((1, words), (CardOf(store.State).QuestionAtHand, CardOf(store.State).Answer.Draft),
                         "the card opens again at the question where he stood, with his words there");
+        store.SetAnswerDraft(99, "Plain single-question draft");
+        Assert.AreEqual("Plain single-question draft", store.State.AnswerDrafts.GetValueOrDefault(99, ""));
         hub.Snapshot["db"] = "gen2";
         await store.RefreshAsync();
         Assert.AreEqual("", store.State.AnswerDrafts.GetValueOrDefault(Card, ""), "a new database takes them out with the presses");
+        Assert.AreEqual("", store.State.AnswerDrafts.GetValueOrDefault(99, ""), "CLI-10: a new database clears all AnswerDrafts");
+        Assert.IsFalse(File.Exists(drafts) && File.ReadAllText(drafts).Contains("Plain single-question draft"),
+                       "CLI-10: drafts.json no longer holds the old generation's answer draft");
     }
 
     /// <summary>Bugs that this catches: the build says `need_steps` while a place of the window that draws a request's

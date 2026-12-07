@@ -227,7 +227,9 @@ public struct AppUpdateInstaller: Sendable {
     }
 
     /// The download, straight to a file, with the progress the owner watches. It refuses a body bigger than the
-    /// manifest said before it has written it, so a channel that promises ten megabytes cannot send a gigabyte.
+    /// manifest said before it has written it, so a channel that promises ten megabytes cannot send a gigabyte; that
+    /// stop is `AppUpdateFailure.size`, never the cancel of the owner's own task. The session is invalidated when the
+    /// download ends, so no session of an earlier press stays in memory.
     private static let fetch: @Sendable (URL, Int, @Sendable @escaping (Double) -> Void) async throws -> URL = {
         url, size, progress in
         let configuration = URLSessionConfiguration.ephemeral
@@ -237,10 +239,21 @@ public struct AppUpdateInstaller: Sendable {
         configuration.timeoutIntervalForRequest = 120
         configuration.timeoutIntervalForResource = 3600
         let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
         var request = URLRequest(url: url)
         request.setValue("application/zip", forHTTPHeaderField: "Accept")
         let watcher = DownloadWatcher(expected: size, report: progress)
-        let (file, answer) = try await session.download(for: request, delegate: watcher)
+        let file: URL, answer: URLResponse
+        do {
+            (file, answer) = try await session.download(for: request, delegate: watcher)
+        } catch {
+            if watcher.tooLarge { throw AppUpdateFailure.size }
+            throw error
+        }
+        guard !watcher.tooLarge else {
+            try? FileManager.default.removeItem(at: file)
+            throw AppUpdateFailure.size
+        }
         guard let http = answer as? HTTPURLResponse, http.statusCode == 200 else {
             try? FileManager.default.removeItem(at: file)
             throw AppUpdateFailure.download((answer as? HTTPURLResponse)?.statusCode ?? 0)
@@ -249,19 +262,38 @@ public struct AppUpdateInstaller: Sendable {
     }
 
     /// The progress of one download, and the one rule the task itself enforces: a body larger than the manifest
-    /// promised is stopped while it is arriving.
-    private final class DownloadWatcher: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    /// promised is stopped while it is arriving. Its `State` says which of the two ends a cancel of the task is: its
+    /// own stop of a body that is too large, or any other (the owner's own task).
+    final class DownloadWatcher: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        enum State: Equatable { case receiving, tooLarge }
+
         private let expected: Int
         private let report: @Sendable (Double) -> Void
+        private let lock = NSLock()
+        private var state = State.receiving
 
         init(expected: Int, report: @escaping @Sendable (Double) -> Void) {
             self.expected = expected
             self.report = report
         }
 
+        /// The watcher stopped the task: the body passed what the manifest promised.
+        var tooLarge: Bool { lock.withLock { state == .tooLarge } }
+
+        /// One part written: `true` when it is the part that makes the body too large (the task is to be cancelled
+        /// once).
+        func wrote(_ done: Int64) -> Bool {
+            lock.withLock {
+                guard state == .receiving, done > Int64(expected) else { return false }
+                state = .tooLarge
+                return true
+            }
+        }
+
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData written: Int64,
                         totalBytesWritten done: Int64, totalBytesExpectedToWrite total: Int64) {
-            if done > Int64(expected) { downloadTask.cancel() }
+            if wrote(done) { downloadTask.cancel() }
+            guard !tooLarge else { return }
             report(total > 0 ? min(1, Double(done) / Double(total)) : -1)
         }
 

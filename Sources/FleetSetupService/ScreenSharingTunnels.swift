@@ -3,12 +3,6 @@ import FleetCore
 import Foundation
 
 final class ScreenSharingTunnels: @unchecked Sendable {
-    /// The tunnels' state, and nothing slow: a close never waits behind an open's 20 seconds of SSH and greetings.
-    private let queue = DispatchQueue(label: "fleet.screen-sharing")
-    /// The slow steps of an open, one open at a time as before: SSH's master, its forward and the greeting.
-    private let opening = DispatchQueue(label: "fleet.screen-sharing.open")
-    /// The slow steps of a close: the end of SSH and of the relay.
-    private let closing = DispatchQueue(label: "fleet.screen-sharing.close")
     // `port` is what Screen Sharing opens: the relay's for an agent's screen on a Linux server, which checks the line
     // on each of Screen Sharing's own connections (ScreenRelay), and the tunnel's own `inner` port for a Mac.
     private struct Connection {
@@ -16,97 +10,51 @@ final class ScreenSharingTunnels: @unchecked Sendable {
         func same(_ other: Connection) -> Bool { process === other.process }
     }
 
-    /// **The line of the service's calls, on `queue`.** Each `open` and `close` takes the next number of the line as
-    /// it arrives, before any slow step. An open counts (`wanted`) only while no `closeAll` came, and no `close` of its
-    /// machine came after it: so `closeAll` (the app went away) ends every open, also one that waits on `opening` or
-    /// comes later, and a `close` ends each open of its machine that came before it, while a later open may serve
-    /// again. `tunnels` holds only tunnels that serve, and a tunnel ends only at the hand that took it out of `tunnels`
-    /// (`close`, `closeAll` or `drop`), so no `Process` is ended twice. An open that is no longer wanted ends what it
-    /// made itself, and keeps nothing.
-    private var tunnels: [ScreenSharingConnection: Connection] = [:]
-    private var arrivals = 0
-    private var closedAt: [ScreenSharingConnection: Int] = [:]
-    private var closedAll = false
+    /// The order of the opens, closes and closeAll, with the state and the queues (`ScreenTunnelLine`): a close never
+    /// waits behind an open's 20 seconds of SSH and greetings, and it ends each open of its machine whose call came
+    /// before it, also one that still waits. This service gives the slow steps.
+    private let line = ScreenTunnelLine<ScreenSharingConnection, Connection>(
+        reuse: { request, existing in
+            if existing.relay?.refused == true { return .refused(ScreenGreeting.foreignDetail) }  // met another program
+            let answers = existing.process.isRunning
+                && ScreenSharingTunnels.greeting(port: existing.inner, request) == .expected
+            return answers ? .serves(existing.port) : .stale
+        },
+        make: { request, wanted in
+            var made: Connection?
+            let answer = ScreenSharingTunnels.make(request, made: &made, wanted: wanted)
+            return (made, answer.port, answer.detail)
+        },
+        stop: { ScreenSharingTunnels.stop($0) },
+        same: { $0.same($1) })
     /// The app's ledger of its SSH accounts (`SSHKeyLedger`), which this service only reads: a record with the app's
     /// own key gets the master in app mode once the app's gate got in to that account.
     private static let ledger = SSHKeyLedger(folder: SSHKeyLedger.folder)
 
-    // XPC reply blocks are delivered on these private queues only.
+    // XPC reply blocks are delivered on the line's private queues only.
     private struct Reply: @unchecked Sendable { let call: (Int, String) -> Void }
     private struct Closed: @unchecked Sendable { let call: () -> Void }
 
-    private static let notOpened = "A local Screen Sharing connection could not be opened."
+    private static let notOpened = ScreenTunnelLine<ScreenSharingConnection, Connection>.notOpened
 
     func open(_ data: Data, reply: @escaping (Int, String) -> Void) {
         let reply = Reply(call: reply)
-        queue.async {
-            guard let request = self.request(data) else { reply.call(0, "The machine connection is invalid."); return }
-            self.arrivals += 1
-            let ticket = self.arrivals
-            self.opening.async {
-                let answer = self.open(request, ticket: ticket)
-                reply.call(answer.port, answer.detail)
-            }
-        }
+        line.open(Self.request(data)) { reply.call($0, $1) }
     }
 
-    /// Whether the open of `request` with this place in the line still counts. On `queue`.
-    private func wanted(_ request: ScreenSharingConnection, _ ticket: Int) -> Bool {
-        !closedAll && ticket > closedAt[request, default: 0]
+    func close(_ data: Data, reply: @escaping () -> Void) {
+        let reply = Closed(call: reply)
+        line.close(Self.request(data)) { reply.call() }
     }
 
-    /// One open, on `opening`.
-    private func open(_ request: ScreenSharingConnection, ticket: Int) -> (port: Int, detail: String) {
-        let existing: Connection?? = queue.sync { wanted(request, ticket) ? .some(tunnels[request]) : .none }
-        guard let existing else { return (0, Self.notOpened) }
-        if let existing {
-            if existing.relay?.refused == true {       // a connection of Screen Sharing met another program
-                drop(existing, for: request)
-                return (0, ScreenGreeting.foreignDetail)
-            }
-            // The greeting reads the tunnel off the state queue; the tunnel counts only if it is still the one there.
-            let greets = existing.process.isRunning && greeting(port: existing.inner, request) == .expected
-            let serves: Bool? = queue.sync {
-                guard wanted(request, ticket) else { return nil }
-                return greets && tunnels[request]?.same(existing) == true
-            }
-            switch serves {
-            case nil: return (0, Self.notOpened)       // a close came meanwhile, and ended that tunnel itself
-            case true?: return (existing.port, "")
-            case false?: drop(existing, for: request)
-            }
-        }
-        var made: Connection?
-        let answer = make(request, made: &made, wanted: { [self] in queue.sync { wanted(request, ticket) } })
-        guard let connection = made else { return answer }
-        let kept: Bool = queue.sync {
-            guard wanted(request, ticket), tunnels[request] == nil else { return false }
-            tunnels[request] = connection
-            return true
-        }
-        guard kept else {
-            // A close came while this open ran: what it made ends, and nothing stays.
-            stop(connection)
-            return (0, Self.notOpened)
-        }
-        return answer
-    }
-
-    /// Ends `connection` only when this call takes it out of `tunnels`: a close that took it first ends it itself.
-    private func drop(_ connection: Connection, for request: ScreenSharingConnection) {
-        let taken: Bool = queue.sync {
-            guard tunnels[request]?.same(connection) == true else { return false }
-            tunnels.removeValue(forKey: request)
-            return true
-        }
-        if taken { stop(connection) }
-    }
+    /// The end of the service's connection: every open ends, also one that still waits or comes later.
+    func closeAll() { line.closeAll() }
 
     /// The slow steps of a new tunnel, off the state queue. `made`: the connection that serves, for the caller to keep;
     /// nil after a failure, which ended what it started.
     /// `wanted`: false once a close came for this open, which then stops waiting for SSH's master.
-    private func make(_ request: ScreenSharingConnection, made: inout Connection?,
-                      wanted: () -> Bool) -> (port: Int, detail: String) {
+    private static func make(_ request: ScreenSharingConnection, made: inout Connection?,
+                             wanted: () -> Bool) -> (port: Int, detail: String) {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("fleet-vnc-" + String(UUID().uuidString.prefix(8)))
         let control = folder.appendingPathComponent("c").path
         guard control.utf8.count < 104, let first = availablePort(),
@@ -160,42 +108,13 @@ final class ScreenSharingTunnels: @unchecked Sendable {
         }
     }
 
-    func close(_ data: Data, reply: @escaping () -> Void) {
-        let reply = Closed(call: reply)
-        queue.async {
-            // Each open of this machine that came before this close no longer counts, and ends what it makes.
-            var taken: Connection?
-            if let request = self.request(data) {
-                self.arrivals += 1
-                self.closedAt[request] = self.arrivals
-                taken = self.tunnels.removeValue(forKey: request)
-            }
-            self.closing.async {
-                if let taken { self.stop(taken) }
-                reply.call()
-            }
-        }
-    }
-
-    /// The app went away: every tunnel ends, and no open, also one that waits or comes later, keeps one.
-    func closeAll() {
-        queue.async {
-            self.closedAll = true
-            let all = Array(self.tunnels.values)
-            self.tunnels.removeAll()
-            self.closing.async {
-                for connection in all { self.stop(connection) }
-            }
-        }
-    }
-
-    private func request(_ data: Data) -> ScreenSharingConnection? {
+    private static func request(_ data: Data) -> ScreenSharingConnection? {
         guard data.count < 2048, let request = try? JSONDecoder().decode(ScreenSharingConnection.self, from: data),
               request.isValid else { return nil }
         return request
     }
 
-    private func ssh(_ arguments: [String]) -> Process {
+    private static func ssh(_ arguments: [String]) -> Process {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         child.arguments = arguments
@@ -205,7 +124,7 @@ final class ScreenSharingTunnels: @unchecked Sendable {
         return child
     }
 
-    private func runControl(_ child: Process) -> Bool {
+    private static func runControl(_ child: Process) -> Bool {
         do { try child.run() } catch { return false }
         let deadline = Date().addingTimeInterval(3)
         while child.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
@@ -213,13 +132,13 @@ final class ScreenSharingTunnels: @unchecked Sendable {
         return child.terminationStatus == 0
     }
 
-    private func stop(_ connection: Connection) {
+    private static func stop(_ connection: Connection) {
         connection.relay?.close()
         stop(connection.process)
         try? FileManager.default.removeItem(at: connection.folder)
     }
 
-    private func stop(_ child: Process) {
+    private static func stop(_ child: Process) {
         guard child.isRunning else { return }
         child.terminate()
         let deadline = Date().addingTimeInterval(2)
@@ -227,7 +146,7 @@ final class ScreenSharingTunnels: @unchecked Sendable {
         if child.isRunning { kill(child.processIdentifier, SIGKILL); child.waitUntilExit() }
     }
 
-    private func address(port: UInt16) -> sockaddr_in {
+    private static func address(port: UInt16) -> sockaddr_in {
         var value = sockaddr_in()
         value.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         value.sin_family = sa_family_t(AF_INET)
@@ -236,7 +155,7 @@ final class ScreenSharingTunnels: @unchecked Sendable {
         return value
     }
 
-    private func availablePort() -> Int? {
+    private static func availablePort() -> Int? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
@@ -251,7 +170,7 @@ final class ScreenSharingTunnels: @unchecked Sendable {
         return result ? Int(UInt16(bigEndian: value.sin_port)) : nil
     }
 
-    private func greeting(port: Int, _ request: ScreenSharingConnection) -> ScreenGreeting {
+    private static func greeting(port: Int, _ request: ScreenSharingConnection) -> ScreenGreeting {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return .none }
         defer { Darwin.close(fd) }

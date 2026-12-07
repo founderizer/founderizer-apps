@@ -49,6 +49,7 @@
     <Compile Include="../Founderizer.Windows/Pages/EndedRows.cs" Link="Linked/EndedRows.cs" />
     <Compile Include="../Founderizer.Windows/Pages/ThreadRows.cs" Link="Linked/ThreadRows.cs" />
     <Compile Include="../Founderizer.Windows/Pages/ThreadScroll.cs" Link="Linked/ThreadScroll.cs" />
+    <Compile Include="../Founderizer.Windows/Pages/ComposerKeys.cs" Link="Linked/ComposerKeys.cs" />
     <Compile Include="../Founderizer.Windows/Update/ReleaseChannel.cs" Link="Linked/ReleaseChannel.cs" />
     <Compile Include="../Founderizer.Windows/Update/UpdateSwap.cs" Link="Linked/UpdateSwap.cs" />
     <Compile Include="../Founderizer.Windows/Fleet/OwnedRun.cs" Link="Linked/OwnedRun.cs" />

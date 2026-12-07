@@ -44,7 +44,8 @@ struct ShareAgentsPage: View {
         .brandPage()
         .overlay {
             if model.agents.isEmpty {
-                if let problem = model.listProblem, !model.readingHub {
+                // (`ShareModel.Roster`: no problem stands while the sheet reads the hub)
+                if let problem = model.listProblem {
                     ContentUnavailableView(problem, systemImage: "message")
                 } else {
                     // As Chats: the mark stands until the list comes.
@@ -168,12 +169,12 @@ struct ShareComposePage: View {
                 .accessibilityIdentifier("share-send")
             }
             .padding(.leading, 3).padding(.trailing, 7)
-            if let note {
+            if let line = model.line(for: agent) {
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    ComposerNote(words: note.words, isWarning: note.isWarning)
+                    ComposerNote(words: Self.words(of: line), isWarning: Self.warns(line))
                     // **Keep it** on the line about a key, at its end, as in the app's chat: it sends the words that
                     // the line is about, and only while Send could send.
-                    if let hold = keyLine {
+                    if case .key(let hold) = line {
                         TextAction(title: String(l10n: "Keep it"), enabled: model.canSend, font: .caption) {
                             Task { await model.send(to: agent, keeping: hold) }
                         }
@@ -195,26 +196,23 @@ struct ShareComposePage: View {
         .onChange(of: model.text) { _, words in model.edited(words) }
     }
 
-    /// The hold that the line about a key stands for: of this agent and of the field's words now.
-    private var keyLine: ShareModel.KeyHold? {
-        guard let hold = model.keyHold, hold.agent == agent, hold.words == model.text, !model.sending else { return nil }
-        return hold
+    /// The words of the one line under the field (`ShareModel.Line`): "Sending…" while the message goes, then that the
+    /// words look like a key (the app's own line, with Keep it), then what went wrong, in the app's words.
+    private static func words(of line: ShareModel.Line) -> String {
+        switch line {
+        case .sending: String(l10n: "Sending…")
+        case .key: String(l10n: "That looks like a key. Never send a key in a message.")
+        case .note(let words): words
+        case .overLimit: String(l10n: "Use no more than \(ShareModel.textLimit.formatted()) characters.")
+        case .nearLimit(let count): String(l10n: "\(count.formatted()) of \(ShareModel.textLimit.formatted()) characters")
+        }
     }
 
-    /// The one line under the field: "Sending…" while the message goes, then that the words look like a key (the app's
-    /// own line, with Keep it), then what went wrong, in the app's words.
-    private var note: (words: String, isWarning: Bool)? {
-        if model.sending { return (String(l10n: "Sending…"), false) }
-        if keyLine != nil { return (String(l10n: "That looks like a key. Never send a key in a message."), true) }
-        if let note = model.note { return note }
-        let count = model.trimmed.count
-        if count > ShareModel.textLimit {
-            return (String(l10n: "Use no more than \(ShareModel.textLimit.formatted()) characters."), true)
+    private static func warns(_ line: ShareModel.Line) -> Bool {
+        switch line {
+        case .sending, .nearLimit: false
+        case .key, .note, .overLimit: true
         }
-        if count > ShareModel.textLimit - 500 {
-            return (String(l10n: "\(count.formatted()) of \(ShareModel.textLimit.formatted()) characters"), false)
-        }
-        return nil
     }
 }
 

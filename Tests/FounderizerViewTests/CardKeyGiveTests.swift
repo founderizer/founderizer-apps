@@ -9,6 +9,33 @@ import Testing
 @Suite struct CardKeyGiveTests {
     private static let key = "bws://21111111-2222-4333-8444-55555555555b"
 
+    /// The bug that this catches: the app signs a grant for the central vault before it checks the login and the agent
+    /// as the hub takes them (Door's `$` triage of 3 December 2026), so the owner key signs, and the app sends, a
+    /// statement that the hub's own step then refuses.
+    @MainActor @Test func aGrantIsCheckedAsTheHubTakesItBeforeTheOwnerKeySignsIt() async {
+        final class Counting: OwnerKey, @unchecked Sendable {
+            let inner = SoftwareOwnerKey()
+            var signed = 0
+            var publicKey: String { inner.publicKey }
+            func sign(_ statement: String) throws -> String {
+                signed += 1
+                return try inner.sign(statement)
+            }
+        }
+        let key = Counting()
+        let sign: GrantSigning.Sign = { _, make in try make(key) }
+        let hub = URL(string: "http://127.0.0.1:9")!
+        for (login, agent) in [(Self.key.uppercased(), "nova"), ("sealed:4", "nova"), (Self.key, "Nova"),
+                               (Self.key, "n"), (Self.key, "")] {
+            await #expect(throws: GrantSigning.NotSigned.self) {
+                try await GrantSigning.send(grantOn: "worker-1", login: login, agent: agent, fleet: "0f1e2d3c4b5a6978",
+                                            client: "test", hub: hub, database: "g", sign: sign)
+            }
+        }
+        #expect(key.signed == 0)
+        #expect(SecretCommand.isGrant(login: Self.key, agent: "nova") && SecretCommand.isGrant(login: Self.key, agent: "door"))
+    }
+
     private static func need(_ give: [String: Any]?) throws -> OwnerNeed {
         let row: [String: Any] = ["id": 7, "title": "Let Nova use STRIPE_KEY", "why": "It refunds orders.", "todo": "",
                                   "raised": 1_800_000_000, "by": "manager", "give": give ?? NSNull()]

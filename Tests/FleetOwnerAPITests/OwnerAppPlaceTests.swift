@@ -162,7 +162,7 @@ struct OwnerAppPlaceTests {
                 == AppPlace.SettingsPage.allCases.map(\.rawValue))
         #expect(try Self.cases("Sources/Founderizer/AppsSettings.swift", after: "enum AppsGroup")
                 == AppPlace.AppGroup.allCases.map(\.rawValue))
-        #expect(try Self.cases("Sources/Founderizer/AddMachineView.swift", after: "private enum Page")
+        #expect(try Self.cases("Sources/Founderizer/AddServerEngine.swift", after: "enum Page: Equatable {")
                 == AppPlace.AddServerPage.allCases.map(\.rawValue))
         #expect(try Self.cases("Sources/Founderizer/SignInWizard.swift", after: "private enum Page")
                 == AppPlace.SignInPage.allCases.map(\.rawValue))

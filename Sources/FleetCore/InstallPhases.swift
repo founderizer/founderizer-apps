@@ -68,11 +68,12 @@ public struct InstallPhases: Equatable, Sendable {
         let known = Set(reported.map(\.step))
         let steps = reported + planned.filter { !known.contains($0) }
             .map { InstallProgress(step: $0, title: $0, says: "", state: .waiting) }
-        guard let network = steps.firstIndex(where: { $0.step == "network" }) else { return nil }
+        let ids = steps.map { InstallRecord.StepID(named: $0.step) }
+        guard let network = ids.firstIndex(of: .network) else { return nil }
         func phase(_ index: Int) -> Int {
             if index < network { return 0 }
             if index == network { return 1 }
-            return steps[index].step == "verify" ? 3 : 2
+            return ids[index] == .verify ? 3 : 2
         }
         let open = steps.indices.filter { steps[$0].state != .done }
         current = open.first.map(phase) ?? Self.names.count
@@ -86,7 +87,7 @@ public struct InstallPhases: Equatable, Sendable {
             let ran = running.map { min(max(0, Int(runningFor)), max(0, $0 - 30)) } ?? 0
             minutesLeft = Int((Double(left - ran) / 60).rounded(.up))
         }
-        let join = steps.contains { $0.step == "join" }
+        let join = ids.contains(.join)
         status = open.first.flatMap { Self.status(steps[$0], join: join) }
         headingUnknown = open.first.map { Self.heading(of: steps[$0], join: join) == .unknown } ?? false
         var units = [Int](repeating: 0, count: Self.names.count)
@@ -116,14 +117,14 @@ public struct InstallPhases: Equatable, Sendable {
     /// that it installs Founderizer for the whole step. So the line never goes back to an earlier phrase inside one
     /// step: the hardening after the updates said "Starting your hub" again.
     static func status(_ step: InstallProgress, join: Bool) -> String? {
-        switch step.step {
-        case "read": return String(l10n: "Starting your server")
-        case "network": return String(l10n: "Joining your private network")
-        case "code", "plan": return String(l10n: "Copying the Founderizer code")
-        case "start": return String(l10n: "Starting your hub")
-        case "claim": return String(l10n: "Linking your hub to this Mac")
-        case "verify": return join ? String(l10n: "Checking your server") : String(l10n: "Checking your hub")
-        case "wait_claim", "wait_ready", "join":
+        switch InstallRecord.StepID(named: step.step) {
+        case .read: return String(l10n: "Starting your server")
+        case .network: return String(l10n: "Joining your private network")
+        case .code, .plan: return String(l10n: "Copying the Founderizer code")
+        case .start: return String(l10n: "Starting your hub")
+        case .claim: return String(l10n: "Linking your hub to this Mac")
+        case .verify: return join ? String(l10n: "Checking your server") : String(l10n: "Checking your hub")
+        case .waitClaim, .waitReady, .join:
             // No heading yet, or one that the table does not have: the step's own line.
             let known = heading(of: step, join: join).flatMap { $0 == .unknown ? nil : $0 }
             switch known ?? (join ? .installingFounderizer : .startingHub) {
@@ -136,9 +137,13 @@ public struct InstallPhases: Equatable, Sendable {
             case .checkingServer: return String(l10n: "Checking your server")
             case .unknown: return nil
             }
-        default: return nil
+        // A Mac's installer names its own steps: no line of the app's own table for them.
+        case .order, .other: return nil
         }
     }
+
+    /// The plan steps that read an installer's log, whose headings the line follows.
+    static let readsHeadings: Set<InstallRecord.StepID> = [.waitClaim, .waitReady, .join]
 
     /// The group of an installer's heading, for the line of what runs.
     enum HeadingLine: Equatable, Sendable {
@@ -178,7 +183,7 @@ public struct InstallPhases: Equatable, Sendable {
     /// The group of the heading that `step` reports now: the newest heading in its lines, read in its install's table;
     /// nil for a step that reads no installer's log, and before its first heading.
     static func heading(of step: InstallProgress, join: Bool) -> HeadingLine? {
-        guard ["wait_claim", "wait_ready", "join"].contains(step.step),
+        guard readsHeadings.contains(InstallRecord.StepID(named: step.step)),
               let words = step.lines.compactMap(installerStep).last?.lowercased() else { return nil }
         return (join ? joinHeadings : hubHeadings).first { words.hasPrefix($0.words.lowercased()) }?.line ?? .unknown
     }
@@ -220,7 +225,12 @@ public struct InstallHold: Equatable, Sendable {
     /// Keeps each part of what the install reports now where it is further than before, and the line of a heading that
     /// the table has.
     public mutating func keep(_ phases: InstallPhases) {
-        parts = parts.map { before in zip(before, phases.parts).map { max($0, $1) } } ?? phases.parts
+        // A hold of another count of parts is no hold of this bar: it starts again, never cut to the shorter one.
+        if let before = parts, before.count == phases.parts.count {
+            parts = zip(before, phases.parts).map { max($0, $1) }
+        } else {
+            parts = phases.parts
+        }
         if !phases.headingUnknown, let step = phases.step, let words = phases.status { line = (step, words) }
     }
 

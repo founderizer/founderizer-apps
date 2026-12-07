@@ -26,6 +26,7 @@ public sealed class BoxDraft
     /// the page put in the box, or a Send's give of words that went to the draft as he typed them).</summary>
     public void Give(string text, Func<string, long> give)
     {
+        text = Lines(text);
         if (Gone || text == given) return;
         var at = give(text);
         given = text;
@@ -36,7 +37,7 @@ public sealed class BoxDraft
     /// first draw): it counts as the box's last give.</summary>
     public void Showed(string text, long version)
     {
-        given = text;
+        given = Lines(text);
         givenAt = version;
     }
 
@@ -45,7 +46,7 @@ public sealed class BoxDraft
     /// as the box's last give.</summary>
     public string? Take(string box, string draft, long version)
     {
-        if (Gone || Shows(box, given, givenAt, draft, version) is not { } shown) return null;
+        if (Gone || Shows(Lines(box), given, givenAt, Lines(draft), version) is not { } shown) return null;
         Showed(shown, version);
         return shown;
     }
@@ -56,4 +57,11 @@ public sealed class BoxDraft
     /// and the box still holds what it gave (<paramref name="box"/>).</summary>
     public static string? Shows(string box, string given, long givenAt, string draft, long version) =>
         version > givenAt && draft != given && box == given ? draft : null;
+
+    /// <summary>**His words with each line ended by "\n"**, as the store keeps them and the hub gets them, as on the Mac and
+    /// the iPhone. A composer of the PC takes new lines (Shift+Enter, a paste), and WinUI's text box gives each one as
+    /// "\r"; a pasted line end can come as "\r\n". The hub's own change takes only "\r\n" (Outbox.NormalizedOwnerText).
+    /// Each text that the box gives, shows or holds goes through this, so a box's "\r" lines equal the store's "\n"
+    /// draft.</summary>
+    public static string Lines(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n');
 }

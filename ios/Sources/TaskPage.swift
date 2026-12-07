@@ -14,7 +14,30 @@ struct TaskPage: View {
 
     private var page: MobileTaskPage? { store.taskPage(id) }
 
+    /// **What the page draws** (#199): one value from the task's page, the read of it and whether a read can come, in
+    /// the place of a ladder over `page`, `head` and `readCanCome`, which had no word for "its read is on its way".
+    enum Mode: Equatable {
+        /// The task itself.
+        case page
+        /// Its read is on its way: the list's head when there is one, and the loading line.
+        case reading
+        /// No read can come now: the list's head when there is one. The line over the page says why.
+        case unread
+        /// The hub has no task of that number.
+        case missing
+    }
+
+    /// The page's mode. **A task with no head whose read is on its way is being read, not missing** (an older task that
+    /// ended, opened from a chat: the page drew "This task is not here" until its read answered); only the hub's own
+    /// word makes it missing (`TaskRead.missing`), and then no loading line stands under a head that the list still has.
+    nonisolated static func mode(hasPage: Bool, read: TaskRead?, readCanCome: Bool) -> Mode {
+        if hasPage { return .page }
+        guard readCanCome else { return .unread }
+        return read == .missing ? .missing : .reading
+    }
+
     var body: some View {
+        let mode = Self.mode(hasPage: page != nil, read: store.taskReads[id], readCanCome: store.readCanCome)
         List {
             if let page {
                 Section { head(page.task) }
@@ -34,7 +57,8 @@ struct TaskPage: View {
                 // page says it once** (polish pass): the page said it again under it, with another subject ("Your hub
                 // did not answer." over "Founderizer cannot read the task now."). The page's own words stand only
                 // where no line over the page says why.
-                if !store.readCanCome {
+                switch mode {
+                case .unread:
                     if store.unavailableWords == nil {
                         Section {
                             Text("Founderizer cannot read the task now.")
@@ -44,11 +68,13 @@ struct TaskPage: View {
                                 .accessibilityIdentifier("task-not-read")
                         }
                     }
-                } else if store.head(id) != nil {
+                case .reading:
                     Section {
                         LoadingLine(String(l10n: "Reading the task…"))
                             .listRowBackground(Color.clear)
                     }
+                case .page, .missing:
+                    EmptyView()
                 }
             }
         }
@@ -56,7 +82,7 @@ struct TaskPage: View {
         .brandPage()
         .overlay {
             // One title and no second line (D-2): a hub that does not answer says so once, over the page.
-            if page == nil, store.head(id) == nil, store.readCanCome {
+            if mode == .missing, store.head(id) == nil {
                 ContentUnavailableView("This task is not here", systemImage: "questionmark.circle")
             }
         }

@@ -28,8 +28,9 @@ import Security
 /// `cancelled` every `cancelStep` seconds; at the client's cancel it sends the child `notifications/cancelled` with the
 /// relay's own id of the call, and waits no more. The child stops as a new session's program stops (`OwnerMCP`: a
 /// cloud tool starts no other command), and it stays for the next call, which reads past the answer that it may still
-/// give. A call that the client cancelled before it was sent is not sent. Only a program of this release or later
-/// sends the cancel on: an older one is the session's own code.
+/// give: the next call first reads past each line of the cancelled one (`settle`), so that a late error with no id
+/// is never taken as its own. A call that the client cancelled before it was sent is not sent. Only a program of this
+/// release or later sends the cancel on: an older one is the session's own code.
 public final class ProgramRelay: @unchecked Sendable {
     /// One child program, as the relay speaks to it: a line out (false when it could not be written), the next line in
     /// (nil at the child's end, or when the deadline passed first), and its stop.
@@ -80,20 +81,44 @@ public final class ProgramRelay: @unchecked Sendable {
     private let version: String
     private let startWait: TimeInterval
     private let callWait: TimeInterval
+    /// Held for the whole of a call: the calls go one at a time, and only they change `state`.
     private let lock = NSLock()
-    private var running: Running?
-    /// The build behind the path whose program the check refused: it is not started again until that build changes,
-    /// as its own code runs before each check.
-    private var refusedBuild: Int??
+    private var state = State.idle
     private var lastID: Int64 = 0
+    /// Held for a moment only, so that `stop` never waits for a call: the child that runs now, and the stop.
+    private let lifeLock = NSLock()
+    private var life = Life.open(nil)
     /// How often the wait for a call's answer asks whether the client cancelled it.
     static let cancelStep: TimeInterval = 0.25
+
+    /// **Where the relay is**, in one value. `idle`: no child; the next call starts one. `refused`: the check refused
+    /// the program of this build behind the path, so it is not started again until that build changes, as its own
+    /// code runs before each check. A child that starts after it ends the refusal, so a refusal is never kept for a
+    /// build that comes again after another one ran. `running`: a child, with its build and its tools.
+    private enum State {
+        case idle
+        case refused(build: Int?)
+        case running(Running)
+    }
+
+    /// The relay's own life, apart from the calls: `open`, with the child that runs now, if any; or `stopped`, for
+    /// good: no child starts any more, and a call is not carried out.
+    private enum Life {
+        case open(Child?)
+        case stopped
+    }
 
     private struct Running {
         let child: Child
         let build: Int?
         let tools: [String: JSONValue]
+        /// **What the child's lines can be now.** `clean`: each line that comes is of a request on its way.
+        /// `afterCancel`: a call of it was cancelled after it was sent, so a line that it still gives can be of that
+        /// call, also an error with no id; the next request first reads up to the answer of a ping (`settle`).
+        var wire: Wire
     }
+
+    private enum Wire { case clean, afterCancel }
 
     /// `build`: the build behind `path` now. `launch`: a new child of the program behind `path` (`process(path:...)`).
     /// `version`: this program's own, for the child's `initialize`. `startWait`: the most that the child's whole start
@@ -107,6 +132,47 @@ public final class ProgramRelay: @unchecked Sendable {
         self.version = version
         self.startWait = startWait
         self.callWait = callWait
+    }
+
+    /// The child goes with the relay: it is stopped.
+    deinit { stop() }
+
+    /// **Stops the relay for good**: the child that runs is stopped now, also in the middle of a call (whose wait then
+    /// ends with no answer: the call may have been carried out, `lost`), and no child starts again. It never waits for
+    /// a call.
+    public func stop() {
+        lifeLock.lock()
+        let was = life
+        life = .stopped
+        lifeLock.unlock()
+        if case .open(let child?) = was { child.stop() }
+    }
+
+    /// Whether `stop()` has ended the relay for good.
+    private var isStopped: Bool {
+        lifeLock.lock()
+        defer { lifeLock.unlock() }
+        if case .stopped = life { return true }
+        return false
+    }
+
+    /// Keeps the child that runs now, for `stop`: false when the relay was stopped, and then the child is stopped here.
+    private func keep(_ child: Child?) -> Bool {
+        lifeLock.lock()
+        defer { lifeLock.unlock() }
+        guard case .open = life else {
+            child?.stop()
+            return false
+        }
+        life = .open(child)
+        return true
+    }
+
+    /// The end of a child of the relay: it is stopped, and the relay has none.
+    private func drop(_ child: Child) {
+        child.stop()
+        state = .idle
+        _ = keep(nil)
     }
 
     /// The parts of a tool's entry that the relay compares: whether it asks first (its marks), and for a tool that is
@@ -129,36 +195,59 @@ public final class ProgramRelay: @unchecked Sendable {
                      cancelled: @escaping @Sendable () -> Bool = { false }) -> Answer {
         lock.lock()
         defer { lock.unlock() }
-        if let running, running.build != build() {      // updated again: the program behind the path is another one
-            running.child.stop()
-            self.running = nil
+        if isStopped { return .silent }
+        if case .running(let running) = state, running.build != build() {
+            drop(running.child)                         // updated again: the program behind the path is another one
         }
         var params: [String: JSONValue] = ["name": .string(name)]
         if let arguments { params["arguments"] = arguments }
         for _ in 0..<2 {
-            if running == nil {
+            if isStopped { return .silent }
+            var current: Running
+            switch state {
+            case .running(let running):
+                current = running
+            case .idle, .refused:
                 let now = build()
-                if refusedBuild == .some(now) { return .untrusted }
+                if case .refused(let refusedBuild) = state, refusedBuild == now { return .untrusted }
+                if isStopped { return .silent }
                 switch launch() {
                 case .none: return .silent
                 case .refused:
-                    refusedBuild = .some(now)
+                    state = .refused(build: now)
                     return .untrusted
                 case let .child(child):
-                    guard let started = start(child, protocolVersion: protocolVersion) else { return .silent }
-                    running = started
+                    guard keep(child) else { return .silent }
+                    guard let started = start(child, protocolVersion: protocolVersion) else {
+                        drop(child)
+                        return .silent
+                    }
+                    current = started
+                    state = .running(started)
                 }
             }
-            guard let current = running else { return .silent }
             guard let theirs = current.tools[name] else { return .gone }
             guard theirs == entry else { return .changed }
             if cancelled() { return .cancelled }
+            if current.wire == .afterCancel {
+                // Nothing of this call was sent yet: a child that does not settle is replaced, and a new one takes it.
+                guard settle(current.child) else {
+                    drop(current.child)
+                    continue
+                }
+                current.wire = .clean
+                state = .running(current)
+                if cancelled() { return .cancelled }
+            }
             let reply = request(current.child, "tools/call", .object(params), until: Date().addingTimeInterval(callWait),
                                 cancelled: cancelled)
             if case let .result(result) = reply, result.object != nil { return .answered(result) }
-            if case .cancelled = reply { return .cancelled }   // the child has the cancel, and stays
-            current.child.stop()
-            running = nil
+            if case .cancelled = reply {                    // the child has the cancel, and stays
+                current.wire = .afterCancel
+                state = .running(current)
+                return .cancelled
+            }
+            drop(current.child)
             switch reply {
             case .unsent: continue
             case .refused: return .silent
@@ -167,6 +256,28 @@ public final class ProgramRelay: @unchecked Sendable {
             }
         }
         return .silent
+    }
+
+    /// **After a cancel, the lines of the cancelled call are read past** before the next request goes: a ping with an
+    /// id of its own, and each line up to its answer is dropped (a request of the child's is answered), so a late
+    /// answer of the cancelled call, or an error with no id for a line of it, is never taken as the next request's.
+    /// The child reads its lines in order, so all that it gives for the lines before the ping comes before the ping's
+    /// answer. False when the ping could not be written or got no answer within `startWait`.
+    private func settle(_ child: Child) -> Bool {
+        lastID += 1
+        let id = JSONValue.int(lastID)
+        guard child.send(JSONValue.object(["jsonrpc": .string("2.0"), "id": id, "method": .string("ping")]).dumps())
+        else { return false }
+        let deadline = Date().addingTimeInterval(startWait)
+        while let line = child.receive(deadline) {
+            guard let said = JSONValue.parse(line) else { continue }
+            if let asked = said["method"]?.string {
+                answerChild(child, asked, id: said["id"])
+                continue
+            }
+            if said["id"] == id { return true }
+        }
+        return false
     }
 
     /// A child with its build and its tools' entries, after the MCP start (`initialize`, `notifications/initialized` and
@@ -206,7 +317,7 @@ public final class ProgramRelay: @unchecked Sendable {
             child.stop()
             return nil
         }
-        return Running(child: child, build: build, tools: tools)
+        return Running(child: child, build: build, tools: tools, wire: .clean)
     }
 
     /// What one request got: its result; nothing, because it could not be written (the child had ended, and took none
@@ -282,28 +393,23 @@ public final class ProgramRelay: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.standardError
-        let writer = input.fileHandleForWriting
-        _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         do { try process.run() } catch { return .none }
+        let pipe = ChildInput(input.fileHandleForWriting)
+        let reader = LineReader(output.fileHandleForReading)
+        // The child is stopped first, so that a write to it that blocks (a child that reads nothing) ends, and then its
+        // input closes; each wait for its next line ends at once, also one that runs now on another thread, and the
+        // reader's thread ends at the child's end. A second stop does nothing more.
         let stop: @Sendable () -> Void = {
-            try? writer.close()
             if process.isRunning { process.terminate() }
+            pipe.close()
+            reader.close()
         }
         guard accepts(process.processIdentifier) else {
             stop()
             return .refused
         }
-        let reader = LineReader(output.fileHandleForReading)
-        return .child(Child(send: { line in
-                                do {
-                                    try writer.write(contentsOf: Data((line + "\n").utf8))
-                                    return true
-                                } catch {
-                                    return false
-                                }
-                            },
-                            receive: { reader.next(until: $0) },
-                            stop: stop))
+        return .child(Child(send: { pipe.send($0) }, receive: { reader.next(until: $0) }, stop: stop))
     }
 
     /// **The requirement of a child**, read once at the program's start (`main`), while its own executable is still in
@@ -339,7 +445,11 @@ final class LineReader: @unchecked Sendable {
     private var buffer = Data()
     /// The bytes at the buffer's start that hold no new line.
     private var scanned = 0
-    private var ended = false
+    /// `reading`; `ended`: the file's end came, and the lines before it are still given; `closed`: the owner stopped
+    /// the reader, so `next` gives nil at once and the bytes that still come are dropped. The thread ends at the
+    /// file's end, which the stop of the child brings.
+    private var phase = Phase.reading
+    private enum Phase { case reading, ended, closed }
 
     /// Reads `handle` until its end. Each read takes what has come (`read(2)`): `FileHandle.read(upToCount:)` waits
     /// for the whole count, and `availableData` stops the program on a read that fails, which here is the end.
@@ -352,7 +462,11 @@ final class LineReader: @unchecked Sendable {
                     count = chunk.withUnsafeMutableBytes { Darwin.read(handle.fileDescriptor, $0.baseAddress, $0.count) }
                 } while count < 0 && errno == EINTR
                 condition.lock()
-                if count > 0 { buffer.append(contentsOf: chunk[0..<count]) } else { ended = true }
+                switch (phase, count > 0) {
+                case (.reading, true): buffer.append(contentsOf: chunk[0..<count])
+                case (.reading, false): phase = .ended
+                case (.ended, _), (.closed, _): break
+                }
                 condition.broadcast()
                 condition.unlock()
                 if count <= 0 { return }
@@ -360,11 +474,22 @@ final class LineReader: @unchecked Sendable {
         }
     }
 
+    /// The owner's stop: each wait ends now with nil, and no later line is given.
+    func close() {
+        condition.lock()
+        phase = .closed
+        buffer = Data()
+        scanned = 0
+        condition.broadcast()
+        condition.unlock()
+    }
+
     /// The next line, without its new line; nil at the end, or when `deadline` passed first.
     func next(until deadline: Date) -> String? {
         condition.lock()
         defer { condition.unlock() }
         while true {
+            if phase == .closed { return nil }
             if let newline = buffer[(buffer.startIndex + scanned)...].firstIndex(of: 0x0A) {
                 let line = buffer[buffer.startIndex..<newline]
                 buffer.removeSubrange(buffer.startIndex...newline)
@@ -372,7 +497,35 @@ final class LineReader: @unchecked Sendable {
                 return String(decoding: line, as: UTF8.self)
             }
             scanned = buffer.count
-            if ended || !condition.wait(until: deadline) { return nil }
+            if phase != .reading || !condition.wait(until: deadline) { return nil }
         }
+    }
+}
+
+/// **The input of a child**, written by one call at a time and closed once: a write after the close fails, with no
+/// exception, and a write to a child that ended fails and never stops this program (`F_SETNOSIGPIPE`).
+final class ChildInput: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: FileHandle?
+
+    init(_ handle: FileHandle) { self.handle = handle }
+
+    func send(_ line: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { return false }
+        do {
+            try handle.write(contentsOf: Data((line + "\n").utf8))
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle?.close()
+        handle = nil
     }
 }

@@ -17,28 +17,37 @@ import FleetCore
 final class UpdateDialog: NSObject {
     static let shared = UpdateDialog()
 
-    private var alert: NSAlert?
-    /// What the open window offers.
-    private var ask: UpdateAsk?
+    /// **Where the window is**: nothing, the reads on their way (a second click waits for their window), or the window
+    /// open with what it offers.
+    private enum Phase {
+        case idle
+        case reading
+        case open(NSAlert, UpdateAsk)
+    }
+    private var phase = Phase.idle
     private weak var store: FleetStore?
-    /// The reads are on their way: a second click waits for their window.
-    private var reading = false
+
+    private var alert: NSAlert? { if case .open(let alert, _) = phase { alert } else { nil } }
 
     func press(store: FleetStore) {
         NSApp.activate()
-        if let window = alert?.window, window.isVisible {
-            window.makeKeyAndOrderFront(nil)
+        switch phase {
+        case .reading:
             return
+        case .open(let alert, _) where alert.window.isVisible:
+            alert.window.makeKeyAndOrderFront(nil)
+            return
+        case .open, .idle:
+            break
         }
-        guard !reading else { return }
-        reading = true
+        phase = .reading
         self.store = store
         Task {
             let fleet = UpdatesModel.of(store)
             async let fleetRead: Void = fleet.read(store: store)
             async let appRead = store.updates.readNow(store: store)
             let (_, answer) = await (fleetRead, appRead)
-            reading = false
+            guard case .reading = phase else { return }
             show(UpdateAsk.of(fleet: fleet.state, app: answer, running: AppVersion.running,
                               cannotReplace: store.updates.cannotReplace))
         }
@@ -61,8 +70,7 @@ final class UpdateDialog: NSObject {
         // screen on 15 November 2026, before the first build).
         alert.accessoryView = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 0))
         alert.layout()
-        self.alert = alert
-        self.ask = ask
+        phase = .open(alert, ask)
         NSApp.activate()
         alert.window.center()
         alert.window.makeKeyAndOrderFront(nil)
@@ -78,18 +86,23 @@ final class UpdateDialog: NSObject {
 
     @objc private func close() {
         alert?.window.orderOut(nil)
-        alert = nil
-        ask = nil
+        phase = .idle
     }
 
     /// **The press**: the window closes, and the sidebar's Update says what goes on. The fleet's release goes first,
-    /// because its run goes on in the hub whatever this app does; then this Mac's build, which starts the app again.
+    /// because its run goes on in the hub whatever this app does; then this Mac's build, which starts the app again,
+    /// **whatever the hub answered**: a press that the hub refuses (a 409), that finds the switch busy or that gets
+    /// no answer never holds this Mac's build back, because that build can be the fix of the refusal. Only a fleet
+    /// release that waits for the running work holds it, until that wait ends. The build is the one that the window
+    /// read for this hub: not after the app left that hub or its records while the fleet's press waited.
     @objc private func update() {
-        guard let ask, let store else { return }
+        guard case .open(_, let ask) = phase, let store else { return }
         close()
+        let hub = store.hub, database = store.state?.db
         Task {
             if ask.fleet != nil { await UpdatesModel.of(store).update(store: store) }
-            if let build = ask.app { await store.updates.pressInstall(build) }
+            guard let build = ask.app, store.hub == hub, (store.state?.db).map({ $0 == database }) ?? true else { return }
+            await store.updates.pressInstall(build)
         }
     }
 }

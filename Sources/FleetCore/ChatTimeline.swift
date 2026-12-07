@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum ChatEntry: Identifiable, Equatable, Sendable {
@@ -20,8 +21,22 @@ public struct ChatTimeline: Sendable {
     private var rows: [String: [ChatEntry]] = [:]
     private var database: ClientStateDB?
     private var kept = Kept()
+    /// **The logins' mark of the cache (`ClientStateDB.mask`) when this timeline was made of it**, read ahead or at its
+    /// draws: its pages and counts are the cache's rows under that mark while the cache holds it (`markHolds`). nil for a
+    /// timeline of a reading's own rows and for a cache that refused the read; `.some(nil)` for a hub that masks nothing.
+    /// The app makes a timeline again at each other mark (`FleetStore.timelineStands`), so no page of the mark before is
+    /// drawn, and empties what it read of their words (`FleetStore.settleWords`).
+    public private(set) var madeUnder: String??
+    /// The timeline read its chats ahead (`warmed`): their pages and counts are in memory, under `madeUnder`.
+    public private(set) var readAhead = false
     public init() {}
-    public init(database: ClientStateDB) { self.database = database }
+    public init(database: ClientStateDB) {
+        self.database = database
+        do {
+            let mask = try database.mask()
+            madeUnder = .some(mask)
+        } catch { madeUnder = nil }
+    }
 
     /// **The pages and counts that this timeline read from the cache** (Slice 1). A timeline of the cache is made for one
     /// reading (`FleetStore.updateTimeline`), and a chat and its row in the sidebar ask for the same page and count at
@@ -29,28 +44,91 @@ public struct ChatTimeline: Sendable {
     /// holds the whole chat, so its length is the count.
     final class Kept: @unchecked Sendable {
         private let lock = NSLock()
-        /// Each agent's largest page: how many rows it asked for, and its rows, the oldest first (nil: a row that is
-        /// neither a message nor a report).
-        private var pages: [String: (limit: Int, rows: [ChatEntry?])] = [:]
+        /// Each agent's largest page: how many rows it asked for, its rows, the oldest first (nil: a row that is neither
+        /// a message nor a report), and the digest of the cache's bytes that they were decoded from (`digest`).
+        private var pages: [String: (limit: Int, rows: [ChatEntry?], digest: SHA256.Digest)] = [:]
         private var counts: [String: Int] = [:]
 
         func page(_ agent: String, limit: Int) -> [ChatEntry?]? {
             lock.withLock { pages[agent].flatMap { $0.limit >= limit ? Array($0.rows.suffix(limit)) : nil } }
         }
-        func keep(_ agent: String, limit: Int, rows: [ChatEntry?]) {
+        /// The rows of the page of `limit` rows that the cache's bytes of `digest` decode to, when this kept them.
+        func rows(_ agent: String, limit: Int, digest: SHA256.Digest) -> [ChatEntry?]? {
+            lock.withLock { pages[agent].flatMap { $0.limit == limit && $0.digest == digest ? $0.rows : nil } }
+        }
+        func keep(_ agent: String, limit: Int, rows: [ChatEntry?], digest: SHA256.Digest) {
             lock.withLock {
-                if (pages[agent]?.limit ?? -1) < limit { pages[agent] = (limit, rows) }
+                if (pages[agent]?.limit ?? -1) < limit { pages[agent] = (limit, rows, digest) }
                 if rows.count < limit { counts[agent] = rows.count }
             }
         }
         func count(_ agent: String) -> Int? { lock.withLock { counts[agent] } }
         func keep(_ agent: String, count: Int) { lock.withLock { counts[agent] = count } }
+
+        /// What a page of the cache is, byte for byte: each row's kind and its JSON, in the page's order.
+        static func digest(_ page: [(kind: String, data: Data)]) -> SHA256.Digest {
+            var hash = SHA256()
+            for row in page {
+                withUnsafeBytes(of: row.kind.utf8.count) { hash.update(bufferPointer: $0) }
+                hash.update(data: Data(row.kind.utf8))
+                withUnsafeBytes(of: row.data.count) { hash.update(bufferPointer: $0) }
+                hash.update(data: row.data)
+            }
+            return hash.finalize()
+        }
     }
+
+    /// **A timeline of the cache whose chats are read already** (`ReadingPrep`, away from the main thread): the newest
+    /// page of `limit` rows of each of `agents`, and its count, so a chat that he opens and each row of the sidebar draw
+    /// with no read of the cache and no decode on the main thread. A cache that refused a read leaves that chat to its
+    /// draw, as before.
+    ///
+    /// **A chat whose page is the same bytes as in `previous` takes its decoded rows**, so only a chat that changed is
+    /// decoded: only from a timeline that read the same cache, the same file object, under the same logins' mark
+    /// (`ClientStateDB.mask`), ahead or at its draws. Its digest holds every byte of the page (`Kept.digest`): words
+    /// that were edited, or that a new snapshot masked, under the same ids and count, are other bytes, and so is every
+    /// row of another database; the caller gives no `previous` of another database or cache either
+    /// (`FleetStore.timelineCarries`).
+    ///
+    /// **Its rows are all of one mark** (`markHolds`): a snapshot of other logins that came in while it read gives a
+    /// timeline that reads each chat at its draw, with no row of the mark before.
+    public static func warmed(database: ClientStateDB, agents: [String], limit: Int,
+                              previous: ChatTimeline?) -> ChatTimeline {
+        var timeline = ChatTimeline(database: database)
+        // (nil is a mark too: a hub that masks nothing)
+        guard case .some(let mask) = timeline.madeUnder else { return timeline }
+        timeline.readAhead = true
+        let carried = previous.flatMap { $0.database === database && $0.madeUnder == .some(mask) ? $0.kept : nil }
+        let decoder = JSONDecoder()
+        for agent in Set(agents) {
+            guard let page = try? database.chatPageTyped(agent: agent, limit: limit) else { continue }
+            let digest = Kept.digest(page)
+            let rows = carried?.rows(agent, limit: limit, digest: digest)
+                ?? page.reversed().map { entry($0.kind, $0.data, decoder) }
+            timeline.kept.keep(agent, limit: limit, rows: rows, digest: digest)
+            if rows.count >= limit, let count = try? database.chatCount(agent: agent) {
+                timeline.kept.keep(agent, count: count)
+            }
+        }
+        return timeline.markHolds ? timeline : ChatTimeline(database: database)
+    }
+
+    /// The cache holds a snapshot of the mark that this timeline was made under (`madeUnder`): false after a snapshot or
+    /// a change of other logins, for a cache that refused the read and for a timeline of a reading's own rows. One read
+    /// of the cache's header (`ClientStateDB.mask`), which reads no chat.
+    public var markHolds: Bool {
+        guard case .some(let mask) = madeUnder, let database else { return false }
+        do { return try database.mask() == mask } catch { return false }
+    }
+
+    /// This timeline reads `cache`, the same file object: a warmed timeline of a reading is drawn only with its cache.
+    public func reads(_ cache: ClientStateDB) -> Bool { database === cache }
 
     public mutating func update(messages: [OwnerMessage], reports: [ManagerReport]) -> Bool {
         guard database != nil || self.messages != messages || self.reports != reports else { return false }
         database = nil
         kept = Kept()
+        madeUnder = nil; readAhead = false
         self.messages = messages; self.reports = reports
         let entries = messages.map(ChatEntry.message) + reports.map(ChatEntry.report)
         rows = Dictionary(grouping: entries, by: \.agent).mapValues { $0.sorted { ($0.created, $0.id) < ($1.created, $1.id) } }
@@ -63,7 +141,7 @@ public struct ChatTimeline: Sendable {
             if let page = try? database.chatPageTyped(agent: agent, limit: limit) {
                 let decoder = JSONDecoder()
                 let rows = page.reversed().map { Self.entry($0.kind, $0.data, decoder) }
-                kept.keep(agent, limit: limit, rows: rows)
+                kept.keep(agent, limit: limit, rows: rows, digest: Kept.digest(page))
                 return rows.compactMap { $0 }
             }
         }

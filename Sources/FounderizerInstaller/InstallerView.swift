@@ -61,7 +61,7 @@ struct InstallerView: View {
     /// A page's line says what the owner does, so it goes while this Mac works. The setup's one word says what it does.
     private var line: String? {
         if model.page == .setup { return model.word }
-        return waiting ? nil : model.page.line(fileVault: model.fileVault || model.missing != nil)
+        return waiting ? nil : model.page.line(fileVault: model.fileVault || model.isLater)
     }
 
     @ViewBuilder private var step: some View {

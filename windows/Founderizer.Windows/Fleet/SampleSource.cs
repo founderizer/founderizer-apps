@@ -166,6 +166,8 @@ public sealed partial class SampleSource : IFleetSource
 
     public string? Hold(long need, CardAnswer answer, Page place) => null;
 
+    public bool HoldLater(long need, double until, Page place) => false;
+
     public void Undo(long need) { }
 
     public HeldAnswer? UndoOnAPage() => null;

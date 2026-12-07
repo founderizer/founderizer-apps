@@ -31,6 +31,245 @@ enum ReadFreshness: Equatable, Sendable {
     case old
 }
 
+/// Why the last read of the hub failed (`MobileStore.readFailure`): it got no answer, or the hub answered and said no
+/// for good, in its own words.
+enum ReadFailure: Equatable {
+    case noAnswer(String)
+    case refused(String)
+
+    init(_ error: Error) {
+        let words = error.localizedDescription
+        self = (error as? MobileError)?.isDefinitive == true ? .refused(words) : .noAnswer(words)
+    }
+
+    var words: String {
+        switch self { case .noAnswer(let words), .refused(let words): words }
+    }
+
+    var refused: Bool { if case .refused = self { true } else { false } }
+}
+
+/// Where the app stands, as `MobileStore.setForeground` heard it. `reads`: the read loop runs, which it never does in
+/// the app that hosts the unit tests.
+enum AppPresence: Equatable {
+    /// In front.
+    case front(reads: Bool)
+    /// Behind, while a live talk keeps the key and the reads (`MobileStore.talkKeeps`).
+    case behindTalking(reads: Bool)
+    /// Behind: nothing reads, and the key goes (`lockKeyAtTheLeave`).
+    case behind
+
+    var inFront: Bool { if case .front = self { true } else { false } }
+    var behindTalking: Bool { if case .behindTalking = self { true } else { false } }
+    var reads: Bool {
+        switch self {
+        case .front(let reads), .behindTalking(let reads): reads
+        case .behind: false
+        }
+    }
+}
+
+/// What a leave of the front still holds for the answers that wait to go (`MobileStore.lockKeyAtTheLeave`). Each hold
+/// has iOS's time in the background, its own mark and the watch that ends it: a watch or an expiry of an earlier leave
+/// never ends a later one.
+enum LeaveHold {
+    case none
+    /// The key stays in memory until each answer that waits has started with it.
+    case keepsKey(time: UIBackgroundTaskIdentifier, mark: UUID, watch: Task<Void, Never>)
+    /// The key went; iOS's time lasts until the last send of the leave has its answer.
+    case awaitsReceipts(time: UIBackgroundTaskIdentifier, mark: UUID, watch: Task<Void, Never>)
+
+    var keepsKey: Bool { if case .keepsKey = self { true } else { false } }
+    var mark: UUID? {
+        switch self {
+        case .none: nil
+        case .keepsKey(_, let mark, _), .awaitsReceipts(_, let mark, _): mark
+        }
+    }
+    var time: UIBackgroundTaskIdentifier {
+        switch self {
+        case .none: .invalid
+        case .keepsKey(let time, _, _), .awaitsReceipts(let time, _, _): time
+        }
+    }
+}
+
+/// One staged file's upload (`MobileStore.uploads`): it waits for this phone's key, or its send is on its way.
+enum UploadPhase {
+    case waitsForKey
+    case sending(Task<MessageAttachment, Error>)
+}
+
+/// **The callers that wait for one kind of event** (`MobileStore.keySignal`, `fileReadSignal`, `laneSignal`), each until
+/// an event after its mark, its own cancellation, or the end of this holder. **No wake is ever lost**: each event moves
+/// the holder's version under its lock, and a caller takes its mark (`mark()`) on its own actor *before* it looks at
+/// its condition, then waits from that mark (`wait(for:since:)`); an event that came anywhere in between — while the
+/// call hops off the caller's actor, before its continuation is kept — moved the version, and the wait returns at once.
+/// A lock and not an actor: a cancellation resumes its caller at once, from any thread. Every event wakes the callers
+/// of its key, and a caller looks at its condition again after each wake (a mark is of the holder, not of a key).
+final class WaitSignal<Key: Hashable & Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var version: UInt64 = 0
+    private var waiters: [Key: [UUID: CheckedContinuation<Void, Never>]] = [:]
+
+    init() {}
+    /// (A caller's frame holds this holder while it waits, so none is left here at its end; this resumes any all the
+    /// same.)
+    deinit { fireAll() }
+
+    /// The version now: take it before the condition that decides whether to wait.
+    func mark() -> UInt64 { lock.withLock { version } }
+
+    /// Waits until an event after `mark` (`fire(key)` or `fireAll()`), or until this task is cancelled. It returns at
+    /// once when one came since the mark.
+    func wait(for key: Key, since mark: UInt64) async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                // (under the lock, so an event or a cancellation either finds this caller or came before it and is seen
+                // here)
+                let goesOn = lock.withLock { () -> Bool in
+                    guard version == mark, !Task.isCancelled else { return true }
+                    waiters[key, default: [:]][id] = continuation
+                    return false
+                }
+                if goesOn { continuation.resume() }
+            }
+        } onCancel: {
+            let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                let waiter = waiters[key]?.removeValue(forKey: id)
+                if waiters[key]?.isEmpty == true { waiters[key] = nil }
+                return waiter
+            }
+            waiter?.resume()
+        }
+    }
+
+    /// Every caller that waits for `key` goes on, and a wait from an earlier mark does not begin.
+    func fire(_ key: Key) {
+        let woken = lock.withLock { () -> [UUID: CheckedContinuation<Void, Never>]? in
+            version &+= 1
+            return waiters.removeValue(forKey: key)
+        }
+        guard let woken else { return }
+        for waiter in woken.values { waiter.resume() }
+    }
+
+    /// Every caller that waits goes on, and a wait from an earlier mark does not begin.
+    func fireAll() {
+        let woken = lock.withLock { () -> [Key: [UUID: CheckedContinuation<Void, Never>]] in
+            version &+= 1
+            let all = waiters
+            waiters = [:]
+            return all
+        }
+        for group in woken.values { for waiter in group.values { waiter.resume() } }
+    }
+}
+
+/// **The store's tasks that end with the store** (`MobileStore.ownTasks`): each in its slot, where a new task cancels the
+/// one before it, and the holder's end cancels every one that is left. They hold the store weakly while they sleep, so
+/// a store that a check lets go cancels its timers and watches (a timer of 60 seconds, a watch of 250 ms) through this
+/// holder; a send again holds the store while it waits for a lane, and ends at that wait's end or at the change of its
+/// generation (`cancelAll`). A task that removes itself from its slot names its own token (`start`, `forget(_:token:)`),
+/// so an old task that ends never removes the newer task of its slot.
+final class TaskSlots: @unchecked Sendable {
+    enum Slot: Hashable, Sendable {
+        /// The first read's one-second hold after a return (`holdFirstRead`).
+        case firstRead
+        /// The watch of a leave's hold (`lockKeyAtTheLeave`).
+        case leave
+        /// The timer or the watch of an item's answer (`AnswerStage`).
+        case answer(Int)
+        /// A send again of a message under a card or a Pause (`goesAgainWhenFree`).
+        case replay(UUID)
+        /// A send again by itself of an answer that got no answer (`resendUnanswered`).
+        case resend(UUID)
+    }
+
+    private let lock = NSLock()
+    private var tasks: [Slot: (token: UUID, task: Task<Void, Never>)] = [:]
+
+    init() {}
+    deinit { for held in tasks.values { held.task.cancel() } }
+
+    /// The task of this slot now; the one before it, if any, is cancelled.
+    func replace(_ slot: Slot, with task: Task<Void, Never>) { put(slot, UUID(), task) }
+
+    /// The task that `make` makes with its own token, in this slot now; the one before it, if any, is cancelled.
+    func start(_ slot: Slot, _ make: (UUID) -> Task<Void, Never>) {
+        let token = UUID()
+        put(slot, token, make(token))
+    }
+
+    private func put(_ slot: Slot, _ token: UUID, _ task: Task<Void, Never>) {
+        lock.withLock { tasks.updateValue((token, task), forKey: slot) }?.task.cancel()
+    }
+
+    /// The slot's task is cancelled and leaves it.
+    func cancel(_ slot: Slot) { lock.withLock { tasks.removeValue(forKey: slot) }?.task.cancel() }
+
+    /// The slot's task leaves it, not cancelled: its owner ended it, or its own end runs.
+    func forget(_ slot: Slot) { lock.withLock { _ = tasks.removeValue(forKey: slot) } }
+
+    /// The slot's task leaves it, only while it is the task of `token`: a task's own end.
+    func forget(_ slot: Slot, token: UUID) {
+        lock.withLock { if tasks[slot]?.token == token { tasks[slot] = nil } }
+    }
+
+    func contains(_ slot: Slot) -> Bool { lock.withLock { tasks[slot] != nil } }
+
+    /// Every task of the slots that `matches` names is cancelled and leaves its slot.
+    func cancelAll(where matches: (Slot) -> Bool) {
+        let gone = lock.withLock { () -> [Task<Void, Never>] in
+            let slots = tasks.keys.filter(matches)
+            return slots.compactMap { tasks.removeValue(forKey: $0)?.task }
+        }
+        for task in gone { task.cancel() }
+    }
+}
+
+/// Where the pages read their fleet from (`MobileStore.source`). The sample keeps what it set aside when it opened —
+/// the drafts that look like a key, which are in memory only, and the composers' files — and only its end gives them
+/// back; outside the sample there is nothing set aside to give back or to lose.
+enum FleetSource {
+    /// The phone's own hub, or none yet (`hasNoHub`).
+    case own
+    case sample(BeforeSample)
+
+    struct BeforeSample {
+        /// The chats' drafts and the answers' drafts that look like a key (`keepChatDrafts`, `keepAnswerDrafts`).
+        let keyDrafts: [String: String]
+        let keyAnswers: [String: String]
+        let staged: [String: [FleetCore.StagedFile]]
+    }
+
+    var isSample: Bool { if case .sample = self { true } else { false } }
+}
+
+/// **Where the read of one task's page stands, while the phone holds no page of it** (#199). The task's page drew
+/// "This task is not here" for a task with no head while its read was on its way, and a task that the hub does not have
+/// (404) failed the whole read of the fleet at each pass.
+enum TaskRead: Equatable, Sendable {
+    /// Its first read is awaited since then: the loading line's second counts from it (`MobileStore.settle`).
+    case awaited(since: ContinuousClock.Instant)
+    /// The hub has no task of that number.
+    case missing
+
+    /// Since when its first read is awaited, or nil.
+    var since: ContinuousClock.Instant? { if case .awaited(let since) = self { since } else { nil } }
+}
+
+/// **The correction that the chat's composer writes** (#188): the message of this phone that he corrects, the chat
+/// that it stands in, and the words of the correction. One value: the message and its words were two fields, and the
+/// chat was none, so the composer of every other chat with a message to correct wrote this correction too.
+struct ChatCorrection: Equatable, Sendable {
+    /// The chat of the message; nil only for one that the old two fields began (`MobileStore.correcting`).
+    let agent: String?
+    let item: MobileChatItem
+    var text: String
+}
+
 /// The one state of Fleet Mobile: where the owner is, what the hub last said, this phone's key, and the request that
 /// waits for its receipt.
 ///
@@ -52,16 +291,24 @@ final class MobileStore {
     var chatRoute: [ChatsRoute] = []
     /// The Tasks stack: the task whose page is open.
     var taskRoute: [Int] = []
-    /// The chat on screen: the last page of the Chats stack, when that page is a chat.
+    /// The chat on screen: the last page of the Chats stack, when that page is a chat **and Chats is the tab on
+    /// screen**. A chat left open under another tab is not on screen: its replies are not seen, and it reads at the
+    /// resting cadence.
     var openChat: String? {
-        if case .chat(let name) = chatRoute.last { return name }
-        return nil
+        guard tab == .chats, case .chat(let name) = chatRoute.last else { return nil }
+        return name
     }
-    /// The task whose page is on screen: the last page of the Chats stack, when a row of a chat opened a task
-    /// (`ChatsRoute.task`), else the Tasks stack's.
+    /// The task whose page is on screen, by the tab on screen: on Chats the last page of its stack, when a row of a
+    /// chat opened a task (`ChatsRoute.task`); on Tasks the last page of its stack; on Needs you none. A task left open
+    /// in the other stack is not on screen.
     var openTask: Int? {
-        if tab == .chats, case .task(let id) = chatRoute.last { return id }
-        return taskRoute.last
+        switch tab {
+        case .chats:
+            if case .task(let id) = chatRoute.last { return id }
+            return nil
+        case .tasks: return taskRoute.last
+        case .needs: return nil
+        }
     }
     /// A chat or a task is open, so the app reads more often.
     var detailIsOpen: Bool { openChat != nil || openTask != nil }
@@ -115,12 +362,17 @@ final class MobileStore {
     /// **The day of the times that name a day** (`hubNowOfTheDay`, a chat row's `ChatList.time`): it moves at the first
     /// read's end of a new day.
     var ageDay = Calendar.current.startOfDay(for: Date())
+    /// **Why the last read failed** (`ReadFailure`), or nil after a read that worked: one value, so a failure's words
+    /// and whether the hub itself refused it never disagree. `readError` and `readWasRefused` read it.
+    var readFailure: ReadFailure?
     /// Why the last read failed, in the hub's words or the system's; nil after a read that worked.
-    var readError: String?
+    var readError: String? { readFailure?.words }
     /// The hub itself refused the read, so reading again changes nothing until something else does. Then its own
     /// reason is what the owner needs: "unavailable" would be wrong, because the hub answered.
-    var readWasRefused = false
-    /// The hub's `auth` reason when it refused this device, so that Settings can offer the right next step.
+    var readWasRefused: Bool { readFailure?.refused == true }
+    /// The hub's `auth` reason when it refused this device, so that Settings can offer the right next step. A read sets
+    /// and clears it; any other route only sets it (`learnAuth`): a write that failed for another reason never takes
+    /// away what a read learned.
     var authProblem: String?
     var refreshing = false
     /// **The first read of this launch is on its way and younger than a second.** Until it answers, the pages show
@@ -183,13 +435,25 @@ final class MobileStore {
     var addressError: String?
     /// Saved hub addresses (normalized URL strings) in display order.
     var savedHubs: [String] = []
+    /// Friendly display names for saved hubs, keyed by normalized hub URL (`DeviceKey.normalizedHubKey`).
+    var savedHubNames: [String: String] = [:]
     /// Whether the active hub answered `GET /claim` with 200 (waiting for an initial owner claim).
     var hubUnclaimed = false
+    /// Whether a freshly claimed hub is currently booting (`hub.sh` starting `fleet-hub.service`), suppressing
+    /// false disconnect banners while polling `/ui/mobile`.
+    var hubStarting = false
+    /// Poll interval while waiting for a freshly claimed hub to come online (2 s in the app).
+    @ObservationIgnored var claimBootPollInterval: Duration = .seconds(2)
+    /// Maximum wait window for a freshly claimed hub to come online (60 s in the app).
+    @ObservationIgnored var claimBootTimeout: Duration = .seconds(60)
     /// Brief post-claim refresh retry while `hubsetup.py` finishes starting `fleet-hub.service`.
     @ObservationIgnored var claimRefreshTask: Task<Void, Never>?
+    /// **Where the pages read their fleet from** (`FleetSource`): the phone's own hub (or none yet), or the sample fleet
+    /// with what it set aside when it opened, which only its end gives back.
+    var source: FleetSource = .own
     /// **The sample fleet is open** (`SampleFleet.swift`): the pages read it in place of a hub, until the owner leaves
     /// it or adds this phone. It lasts one launch: at its next start, a phone with no hub offers it again.
-    var sample = false
+    var sample: Bool { source.isSample }
     /// The built-in address, which names no hub (`HubClient.defaultAddress`).
     static let noHub = try! MobileClient.address(defaultAddress)
     /// The client label of every write of this installation, as the plan asks (MOBILE-APP.md 6.3).
@@ -211,7 +475,10 @@ final class MobileStore {
     let signingKey: DeviceSigningKey
     let recoveryKey: DeviceRecoveryKey
     let recoveryCopy: RecoveryCodeCopy
-    var keyState: KeyState = .locked
+    var keyState: KeyState = .locked {
+        // a file that waits for the key goes up once it is in hand, or stops when it can never be (`wait(on:while:)`)
+        didSet { if keyState != oldValue { keyMoved() } }
+    }
     /// The key while the app is in front. The keychain gives it once, behind the owner's presence; it is dropped when
     /// the app leaves the front and it is written nowhere else.
     @ObservationIgnored var key: String?
@@ -254,6 +521,20 @@ final class MobileStore {
     var sendError: String?
     /// How often the hub refused registered login text (422). A view that holds text of its own watches it.
     var secretRefusals = 0
+    /// **The hold that the line of each card's box stands for** (`NeedKeyHold`, #194), by the item and the box: his Send
+    /// held back words that look like a key. Here and not in the card's view, so every card of a request (on Needs you
+    /// and in its agent's chat) shows the same line; a box shows it only for its words now, on the hub and generation
+    /// that the store reads (`isCurrent`).
+    var needKeyHolds: [NeedKeyBox: NeedKeyHold] = [:]
+    struct NeedKeyBox: Hashable, Sendable {
+        let need: Int
+        let box: NeedKeyHold.Box
+    }
+    func needKeyHold(_ need: Int, _ box: NeedKeyHold.Box) -> NeedKeyHold? { needKeyHolds[NeedKeyBox(need: need, box: box)] }
+    func setNeedKeyHold(_ hold: NeedKeyHold?, _ need: Int, _ box: NeedKeyHold.Box) {
+        let key = NeedKeyBox(need: need, box: box)
+        if needKeyHolds[key] != hold { needKeyHolds[key] = hold }
+    }
     /// One draft for each agent's chat, by its name (`drafts`), and one for the answer of each open item of Needs you,
     /// by its number (`answers`). Both are kept across a force quit, **but not a draft whose words look like a key**, a
     /// chat's (`keepChatDrafts`) or an answer's (`keepAnswerDrafts`): it stays in memory only, so a force quit loses
@@ -269,10 +550,29 @@ final class MobileStore {
     /// random for each database, so two hubs never share one, and the same fleet at another address (a new link, a
     /// restore to a new server, the address written another way) keeps its drafts.
     @ObservationIgnored var answersPlace: String?
-    /// The message of this phone that the owner corrects now, and the text of the correction. The correction is not a
-    /// draft: it stands for one message, so it ends with the send or with Cancel.
-    var correcting: MobileChatItem?
-    var correctionText = ""
+    /// **The correction that he writes now** (`ChatCorrection`), or nil. The correction is not a draft: it stands for one
+    /// message of one chat, so it ends with the send or with Cancel.
+    var correction: ChatCorrection?
+    /// The message of this phone that the owner corrects now, and the text of the correction: the two fields of
+    /// before, over `correction`.
+    var correcting: MobileChatItem? {
+        get { correction?.item }
+        set {
+            guard let newValue else { correction = nil; return }
+            if correction?.item.key != newValue.key { correction = ChatCorrection(agent: nil, item: newValue, text: "") }
+        }
+    }
+    var correctionText: String {
+        get { correction?.text ?? "" }
+        set { correction?.text = newValue }
+    }
+
+    /// **The correction that the composer of this chat writes**: the one that he opened in this chat, while its message
+    /// is still the one that the phone offers to correct there (`canCorrect`).
+    func correction(in name: String) -> ChatCorrection? {
+        guard let correction, correction.agent ?? name == name, canCorrect(correction.item, in: name) else { return nil }
+        return correction
+    }
     /// The hub takes 1 to 16,000 characters in a message or an answer. A message that carries a file may have none.
     nonisolated static let textLimit = 16_000
     /// Owner feature `attachments`: the files that the owner picked for each chat and each open item, by the key of
@@ -284,22 +584,24 @@ final class MobileStore {
     /// generation. The hub's address is not part of it: the same generation at another form of the address (a new code
     /// link, a restore to a new server that keeps the database, the address typed another way) is the same fleet.
     @ObservationIgnored var composersPlace: String?
-    /// The chats' drafts that look like a key, which stand in memory only (`keepChatDrafts`), as they were when he
-    /// opened the sample fleet: its end loads the drafts from the disk, and gives these back too.
-    @ObservationIgnored var keyDraftsBeforeSample: [String: String] = [:]
-    /// The files that stood in the composers when he opened the sample fleet: its end gives them back, as the drafts.
-    @ObservationIgnored var stagedBeforeSample: [String: [StagedFile]] = [:]
     /// **The voice notes of the sample fleet**, by number: once a recording ends, its sound is on this phone in memory
     /// only. It goes when nothing holds it any more (`dropLooseSampleSounds`), and all of them go with the sample
     /// (`stageInSample`).
     var sampleSounds: [Int: MessageAttachment] = [:]
     /// The number of the sample's newest sound. It only goes down, so no number is given twice.
     @ObservationIgnored var lastSampleSound = 0
-    /// The uploads that run now, by their own number.
-    var uploading: Set<UUID> = []
+    /// **Each upload that runs now, by the file's own number, and where it stands** (`UploadPhase`): it waits for this
+    /// phone's key, or its send is on its way. One entry for each file, so no file goes up twice at once.
+    var uploads: [UUID: UploadPhase] = [:]
+    /// The uploads that run now, by their own number: those that wait for the key too, whose chip shows the same mark.
+    var uploading: Set<UUID> { Set(uploads.keys) }
     /// The send of each upload that runs now, by the file's own number: the X of a file that goes up stops it
     /// (`removeStaged`).
-    @ObservationIgnored var uploadSends: [UUID: Task<MessageAttachment, Error>] = [:]
+    var uploadSends: [UUID: Task<MessageAttachment, Error>] {
+        uploads.compactMapValues { if case .sending(let send) = $0 { send } else { nil } }
+    }
+    /// The calls that wait for the key, a staged file's removal or a move to another hub (`wait(on:while:)`).
+    let keySignal = WaitSignal<Int>()
     /// iOS's time in the background for each upload that runs now, by the file's own number (`holdFileTime`).
     @ObservationIgnored var fileTime: [UUID: UIBackgroundTaskIdentifier] = [:]
     /// The composers whose files go up now, one after the other (`sendStaged`).
@@ -308,6 +610,8 @@ final class MobileStore {
     /// through `heldBytes(of:)`: a number can name another file.
     var fileBytes = AttachmentCache(limit: 12)
     var fileReads: Set<FileKey> = []
+    /// The callers that wait for the end of a read of a file that runs (`untilReadEnds`).
+    let fileReadSignal = WaitSignal<FileKey>()
     /// One more at each new hub or hub generation (`forgetGeneration`): a read that one overtook keeps nothing, and a
     /// picture's tile that SwiftUI kept reads its file again.
     var filesGeneration = 0
@@ -346,9 +650,14 @@ final class MobileStore {
     @ObservationIgnored var engineOrder = 0
     /// When the last read ended, on a clock that only goes forward. The read on the clock counts from it.
     @ObservationIgnored var lastReadUptime: TimeInterval?
-    /// One keychain read at a time. Asking twice puts two prompts on the screen and the owner answers neither.
-    @ObservationIgnored var unlocking = false
-    var isForeground = false
+    /// One keychain read at a time. Asking twice puts two prompts on the screen and the owner answers neither. The line
+    /// over the page reads it (`unavailableWords`), so a change draws it again.
+    var unlocking = false
+    /// **Where the app stands, as `setForeground` heard it** (`AppPresence`): in front, behind, or behind while a talk
+    /// keeps the key. `isForeground`, `inFront` and `leftWhileTalking` read it.
+    var presence: AppPresence = .front(reads: false)
+    /// The read loop runs: the app is in front, or behind while a talk keeps the reads (never in the test host).
+    var isForeground: Bool { presence.reads }
     /// The time of the newest reply that the owner has seen from each agent, for one hub and one hub generation.
     var seenReplies: [String: Double] = [:]
     @ObservationIgnored var seenContext = ""
@@ -372,6 +681,7 @@ final class MobileStore {
         addressText = savedAddress ?? ""
         hub = (try? MobileClient.address(address)) ?? (try! MobileClient.address(MobileStore.defaultAddress))
         savedHubs = Self.loadSavedHubs(activeAddress: savedAddress)
+        savedHubNames = Self.loadSavedHubNames()
         installation = Self.installationLabel()
         if let seen = seenDefaults.dictionary(forKey: "mobileRepliesSeen"), let context = seen["context"] as? String,
            let replies = seen["seen"] as? [String: Double] {
@@ -399,6 +709,7 @@ final class MobileStore {
             snapshotAt = kept.at
             features = Set(kept.snapshot.ui_features ?? [])
             keptDatabase = kept.snapshot.db
+            if !hasNoHub { updateFriendlyHubName(for: hub, snapshot: kept.snapshot) }
         }
         if let kept = Self.keptChats(chatsFile, hub: hub), keptDatabase == nil || kept.db == keptDatabase {
             chatItems = kept.chats
@@ -467,12 +778,12 @@ final class MobileStore {
     /// **The Mac's code link is joining this phone to its hub, so nothing reads the hub until the enrolment has
     /// answered** (`openLink`). A read before it goes with no key, and the hub refuses it: a recording on an iPhone 18
     /// Pro (11 November 2026) showed "The hub wants this phone's key and the phone sent none" over Chats for the
-    /// quarter second of the enrolment. The first read goes after it, with the key that it gave.
-    var joining: Bool { joinings > 0 }
-    /// **The code links that join now, and the number of the newest one** (`openLink`): a second scan while the first
-    /// one's enrolment waits joins too, and the first one's end let reads go while the second still joined, read the hub
-    /// with no key and put its own code on Add this phone over the second one.
-    @ObservationIgnored var joinings = 0
+    /// quarter second of the enrolment. The first read goes after it, with the key that it gave. **Each link's own
+    /// join, by its number** (`joins`), and the number of the newest link (`linkTurns`): a second link while the first
+    /// one joins keeps its own hold until its end, reads wait until no link still joins, and only the newest link opens
+    /// a page or sends a code after a hub move.
+    var joining: Bool { !joins.isEmpty }
+    @ObservationIgnored var joins: Set<UUID> = []
     @ObservationIgnored var linkTurns = 0
 
     /// The Mac draws a code as the link `fleet://enroll?hub=…&code=…` (`OwnerDevices.enrollPayload`), and the
@@ -492,12 +803,13 @@ final class MobileStore {
         guard let query = Self.enrollItems(url) else { return }
         let code = query.first { $0.name == "code" }?.value ?? ""
         let bind = query.first { $0.name == "bind" }?.value
-        // No read of the hub until the enrolment has answered (`joining`): the move to the hub reads nothing.
+        // No read of the hub until the enrolment has answered (`joining`): the move to the hub reads nothing. This
+        // link's own join, which only its own end lets go: a second link meanwhile keeps its hold.
         linkTurns += 1
         let turn = linkTurns
-        joinings += 1
-        var stillJoins = true
-        defer { if stillJoins { joinings -= 1 } }
+        let join = UUID()
+        joins.insert(join)
+        defer { joins.remove(join) }
         if let text = query.first(where: { $0.name == "hub" })?.value, let address = try? MobileClient.address(text),
            address != hub {
             if hasStoredKey {
@@ -522,8 +834,7 @@ final class MobileStore {
         let problem = await enroll(code: code, bind: bind, read: false)
         // The enrolment answered: the first read goes now, with the key that it gave, or after a refused code with
         // none, as it went before the enrolment. Not while another link still joins: the end of that one reads.
-        stillJoins = false
-        joinings -= 1
+        joins.remove(join)
         if !joining { await refresh() }
         // A newer link came while this one joined: its own end says what came of it, and opens its page.
         guard turn == linkTurns else { return }
@@ -557,27 +868,39 @@ final class MobileStore {
         return URLComponents(string: "fleet://enroll?" + fragment)?.queryItems
     }
 
+    /// **What the leave of the front still holds for the answers that wait to go** (`LeaveHold`, `lockKeyAtTheLeave`):
+    /// nothing, the key and iOS's time, or iOS's time alone until the last send has its answer. Each leave's own,
+    /// with its watch, which the return and the next leave end.
+    @ObservationIgnored var leaveHold: LeaveHold = .none
     /// The key stays in memory past the leave only for the answers that wait to go (`lockKeyAtTheLeave`).
-    @ObservationIgnored var keyKeptForSends = false
+    var keyKeptForSends: Bool { leaveHold.keepsKey }
 
     @ObservationIgnored weak var talking: TalkSession?
     /// The app is in the back while a talk keeps the key (the screen is locked, or another app is in front).
-    @ObservationIgnored var leftWhileTalking = false
+    var leftWhileTalking: Bool { presence.behindTalking }
 
     /// iOS's time in the background for the answers of a leave (`lockKeyAtTheLeave`), or `.invalid`.
-    @ObservationIgnored var leaveTime = UIBackgroundTaskIdentifier.invalid
+    var leaveTime: UIBackgroundTaskIdentifier { leaveHold.time }
+    /// **The press copy of this phone's key was not written** (`DeviceKey.KeyStays`): the key itself stayed, and the
+    /// copy for a press on a notification is written at the next read that worked or the next unlock.
+    @ObservationIgnored var pressCopyOwed = false
     /// iOS gives no time in the background: a check sets it, as iOS does when it has none to give.
     @ObservationIgnored var backgroundTimeRefused = false
 
-    /// When a page that had nothing to draw began to wait for its first reading: the fleet's, a chat's, a task's.
+    /// When a page that had nothing to draw began to wait for its first reading: the fleet's, a chat's, a task's. A new
+    /// generation starts them again (`forgetGeneration`).
     @ObservationIgnored var fleetSince: ContinuousClock.Instant?
     @ObservationIgnored var chatSince: [String: ContinuousClock.Instant] = [:]
-    @ObservationIgnored var taskSince: [Int: ContinuousClock.Instant] = [:]
+    /// **Where the read of each task whose page is not here stands** (`TaskRead`, #199): its first read is awaited, or
+    /// the hub said that it has no task of that number. A task's page reads it (`TaskPage.mode`), so it is observed.
+    var taskReads: [Int: TaskRead] = [:]
 
     /// The token that Apple gave this phone, and what the hub last took from it: the hub, its generation, this
     /// device and the token. The phone gives it once at each start, and again when one of them changes.
     @ObservationIgnored var pushToken: String?
     @ObservationIgnored var pushGiven: String?
+    /// The record of the token's send on its way: a second call meanwhile sends nothing (`givePushToken`).
+    @ObservationIgnored var pushGiving: String?
     @ObservationIgnored var pushAsked = false
 
     /// The phone's copy of the recovery code (owner feature `recovery_copy`, DevOps plan V12): after a read that worked,
@@ -601,11 +924,23 @@ final class MobileStore {
 
     var pauseRefusals: [Int: PauseRefusal] = [:]
 
-    /// **The tasks whose Pause the hub took**, until the read that the send makes after its receipt: the card's Pause
-    /// does not come back for that read's round trip, before the reading has the hold.
-    var pausesTaken: Set<Int> = []
+    /// **The tasks whose Pause the hub took**, with the count of reads begun at its receipt, until a read that began
+    /// after it worked (`decideTaken`): the card's Pause does not come back before the reading has the hold. A read
+    /// that failed left the card's Pause back on a task that the hub had paused.
+    var pausesTakenAt: [Int: Int] = [:]
+    var pausesTaken: Set<Int> { Set(pausesTakenAt.keys) }
 
     @ObservationIgnored var pauseReplayed: UUID?
+    /// The calls that wait for a lane's send to end (`wait(on:while:)`).
+    let laneSignal = WaitSignal<Int>()
+    /// **The store's own tasks, which end with it** (`TaskSlots`): the first read's hold (`holdFirstRead`), a leave's
+    /// watch, each item's answer timer or watch, the sends again of a message under a card or a Pause that the hub took
+    /// (`goesAgainWhenFree`), and the sends again by themselves (`resendUnanswered`). The change of hub or generation
+    /// ends the sends again.
+    let ownTasks = TaskSlots()
+    /// **The Outbox's disk still holds words that the hub refused as registered login text** (`rejectSecret` could not
+    /// write): it is never read again into memory (`recoverStorage`), and sending stays blocked.
+    @ObservationIgnored var storageKeepsRefusedText = false
 
     // MARK: A send that got no answer goes again by itself (F10, C1)
 
@@ -624,8 +959,7 @@ final class MobileStore {
     /// How many more times a send that got no answer goes by itself: two (his yes). A check sets it.
     @ObservationIgnored var resends = 2
     /// The app is in front (`setForeground`): also in the app that hosts the unit tests, which reads no hub for it.
-    @ObservationIgnored var inFront = true
-    @ObservationIgnored var resendWaits: [UUID: Task<Void, Never>] = [:]
+    var inFront: Bool { presence.inFront }
 
     /// **The words about a key request that stand in its field, in memory only.** They are the field's own words: the
     /// card on Needs you and the card in the agent's chat read and write the same ones, and the store empties them, so
@@ -658,9 +992,13 @@ final class MobileStore {
     /// complete protection, so a locked phone reads none. A check gives its own.
     @ObservationIgnored var protectedData: @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
 
-    /// **The presses on an item's answers that wait until the hub can take them**, by item: the newest press of an
-    /// item wins (fix round 2, item 51).
-    var waitingPresses: [Int: WaitingPress] = [:]
+    /// **Where each item's answer stands before it reaches the Outbox** (`AnswerStage`), by item: it waits its 5 seconds
+    /// with Undo, or it waits until the hub can take it. One stage for each item, with its one timer or watch, so a
+    /// press never stands in both, and an end of either stage ends its task. The newest press of an item wins (fix round
+    /// 2, item 51).
+    var answerStages: [Int: AnswerStage] = [:]
+    /// **The presses on an item's answers that wait until the hub can take them**, by item.
+    var waitingPresses: [Int: WaitingPress] { answerStages.compactMapValues(\.waitingPress) }
 
     /// **The answers that the hub took, by item, until the item folds away** (polish pass: the receipt's jump): from
     /// the receipt to the read that folds the item, it keeps its look — his words in its field and "Sending…" under
@@ -669,17 +1007,13 @@ final class MobileStore {
     /// and it leaves this list then; a folded item draws none of it.
     var answersTaken: [Int: TakenAnswer] = [:]
 
-    @ObservationIgnored var pressWaits: [Int: Task<Void, Never>] = [:]
-    /// The field's words before the agent's words of a press that waits for the hub (`HeldAnswer.draft`), which its
-    /// Undo gives back.
-    @ObservationIgnored var waitingDrafts: [Int: String] = [:]
-
     /// How long an answer waits: 5 seconds (his "Yes, 5 seconds"). A check shortens it.
     @ObservationIgnored var answerWait: Duration = .seconds(5)
-    var heldAnswers: [Int: HeldAnswer] = [:]
-    @ObservationIgnored var holdWaits: [Int: Task<Void, Never>] = [:]
-    /// The options to tick again on a card whose answer he took back, until its pictures took them (`restoredTicks`).
-    @ObservationIgnored var ticksBack: [Int: [Int]] = [:]
+    /// The answers that wait their 5 seconds with Undo, by item (`answerStages`).
+    var heldAnswers: [Int: HeldAnswer] { answerStages.compactMapValues(\.held) }
+    /// The options to tick again on a card whose answer he took back, with the tabs whose copy of the card took them
+    /// (`restoredTicks`): the copy of each tab takes them once, until his next answer to it or the end of its generation.
+    @ObservationIgnored var ticksBack: [Int: (indexes: [Int], takenOn: Set<MobileTab>)] = [:]
 
     /// The reads that began, and for each answer that the hub took the count at its receipt, until a read that began
     /// after it worked (`decideTaken`).

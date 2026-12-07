@@ -66,11 +66,9 @@ struct AddServerView: View {
         let place: (String) -> Void
     }
 
-    /// Where the wizard stands. The install itself lives in the store, so this screen can be left and opened again
-    /// while a ten-minute install goes on: `opened()` puts the wizard back on it. A VPS's `machine` is the first run's
-    /// three cards, and `key`, `token` and `vps` are the first run's pages after them. `again` is "Start again", from
-    /// the link under the two cards of the manager's server page (`StartAgainModel`).
-    private enum Page: Equatable { case ways, ai, opening, machine, install, key(CloudProvider), token(CloudProvider), vps, again }
+    /// Where the wizard stands (`AddServerFlow`). The install itself lives in the store, so this screen can be left and
+    /// opened again while a ten-minute install goes on: `opened()` puts the wizard back on it.
+    private typealias Page = AddServerFlow.Page
     /// The page by its fixed name (`AppPlace`, `setup_state`'s `place`), with no default: a new page needs a name.
     private static func placeName(_ page: Page) -> AppPlace.AddServerPage {
         switch page {
@@ -86,7 +84,10 @@ struct AddServerView: View {
         }
     }
 
-    @State private var page = Page.ways
+    /// The page, where Back from the install goes, and Install by hand's line (`AddServerFlow`): written only through
+    /// its transitions.
+    @State private var flow = AddServerFlow()
+    private var page: Page { flow.page }
     /// "Start again": what its page read, and its run (`StartAgainModel`). Nothing of it outlives this view.
     @State private var again = StartAgainModel()
     /// This view's own mark for the page that it tells the store (`WizardPages.tell`, `gone`).
@@ -119,6 +120,9 @@ struct AddServerView: View {
     @State private var reusedServer: (provider: CloudProvider, id: String, address: String)?
     /// The server that the first run made for this agent, once these pages looked at it (`installFirst`).
     @State private var firstTried: FleetStore.MadeServer?
+    /// **The check of a server of the account that "Use this server" took** (`useExisting`), which reads this Mac's
+    /// network first: Back, a closed page and the next press end it, so that it checks no server for a page that went.
+    @State private var reuseTask: Task<Void, Never>?
     /// The list that shows already had its one suggestion of a server to take again.
     @State private var suggested = false
     /// The hub is asked whether it answers, before a server is made (`makeServer`); `makeAsked` counts the presses, and
@@ -127,14 +131,16 @@ struct AddServerView: View {
     @State private var makeAsked = 0
     /// The last press that the task took: a run of the page's tasks with no new press makes nothing.
     @State private var makeTaken = 0
-    @State private var code: JoinCode?
+    /// Install by hand's line, while its install page shows (`AddServerFlow.line`).
+    private var code: JoinCode? { flow.line }
     @State private var finishedJoinID: String?
     @State private var list: ServerList?
     @State private var busy = false
     @State private var error: String?
-    @State private var copied = false
+    private var copied: Bool { flow.copied }
     /// Add agent's New server opened this wizard, so the new server goes on to Add agent by itself (`goesOn`). It is
-    /// read when the wizard opens: the page history is the store's, and it moves while an install runs.
+    /// read when the wizard opens (`AddServerEngine.fromAddAgent`): the page history is the store's, and it moves while
+    /// an install runs, so the install that the wizard started for that agent says it too.
     @State private var fromAddAgent = false
     /// The hub did not offer the new server to Add agent in time, so the page with Add agent stands.
     @State private var addAgentWaits = false
@@ -200,17 +206,17 @@ struct AddServerView: View {
         }
         .onAppear { opened() }
         .onChange(of: page, initial: true) { _, now in store.wizardPages.tell(addServer: Self.placeName(now), by: placeMark) }
-        .onDisappear { store.wizardPages.gone(placeMark); again.close() }
+        .onDisappear { store.wizardPages.gone(placeMark); again.close(); reuseTask?.cancel(); reuseTask = nil }
         // Its first page, also of the manager's setup: where it has no Back, Esc closes the wizard that fills the window.
         .preference(key: SetupFirstPage.self, value: page == .ways)
         .task(id: "\(store.hub)/\(store.state?.db ?? "")") { await poll() }
         // The install of a VPS that its provider made starts by itself once the server joined: also on this page opened
         // again during the build, which was not the page that pressed.
-        .onChange(of: model.running) { _, running in if running, !again.running { page = .install } }
+        .onChange(of: model.running) { _, running in if running, !again.running { flow.go(.install) } }
         // "Start again" is offered no more (another agent came, the manager got its server): its page goes, unless a
         // run began, whose steps and whose stop stay to be read.
         .onChange(of: offersStartAgain) { _, offers in
-            if !offers, page == .again, !again.started { again.close(); page = .ways }
+            if !offers, page == .again, !again.started { again.close(); flow.go(.ways) }
         }
         // What goes on by itself after an install runs from the page and not from a view under its title: a step
         // taller than its page takes that view out of the page (`SetupAction`), and its task would end with it.
@@ -223,9 +229,9 @@ struct AddServerView: View {
         .task(id: chooses) { if chooses { suggested = false; await readFleet() } }
         // One fleet's list and its network's devices say nothing of another fleet (`known`).
         .onChange(of: store.hub) { list = nil; live = nil }
-        // **In an agent's own setup, a server that the fleet can take again is the chosen one when its list opens**:
-        // "New server" stood chosen over the server of the install that stopped, so the press at hand made a second
-        // one. Once for each list: "New server" stays his to choose.
+        // **A server that the fleet can take again is the chosen one when its list opens**: "New server" stood chosen
+        // over the server of the install that stopped, so the press at hand made a second one. Once for each list:
+        // "New server" stays his to choose.
         .task(id: firstToReuse) {
             if let firstToReuse, chooses, !suggested, cloud.chosen == nil { cloud.chosen = firstToReuse; suggested = true }
         }
@@ -245,7 +251,7 @@ struct AddServerView: View {
         case .ways:
             ways
             if offersStartAgain {
-                SetupLink(StartAgain.Words.start) { again.open(hub: store.hub); page = .again }
+                SetupLink(StartAgain.Words.start) { again.open(hub: store.hub); flow.go(.again) }
                     .frame(maxWidth: .infinity).accessibilityIdentifier("start-again")
             }
         // The link's conditions hold at the press too: a fleet that got an agent meanwhile is not started again.
@@ -321,7 +327,10 @@ struct AddServerView: View {
 
     /// The server is in, and goes to the agent's setup once the hub offers it (`handOver`): only the server of an
     /// install that this agent's setup started (`MachineInstallModel.forAgent`; the review of 17 November 2026).
-    private var handsOver: Bool { placing != nil && model.checklist != nil && model.forAgent == placing?.agent }
+    /// A Mac's link that ended with no checklist ended too (`MachineInstallModel.finished`).
+    private var handsOver: Bool {
+        placing != nil && (model.checklist != nil || model.finished) && model.forAgent == placing?.agent
+    }
 
     /// **The agent that an install of these pages is for** (`MachineInstallModel.forAgent`): the agent whose setup shows
     /// them, or the new agent of Add agent's New server; nil for Add server alone.
@@ -376,11 +385,11 @@ struct AddServerView: View {
             // of a customer's page, 16 November 2026).
             case .linux: model.failure != nil && !model.running
                 ? installed.map { String(l10n: "\($0) did not install") } ?? String(l10n: "The server did not install")
-                : model.checklist != nil && !model.running ? String(l10n: "\(installed ?? String(l10n: "The server")) is installed")
+                : (model.checklist != nil || model.finished) && !model.running ? String(l10n: "\(installed ?? String(l10n: "The server")) is installed")
                 : String(l10n: "Installing \(installed ?? String(l10n: "the server"))")
             case .mac: model.failure != nil && !model.running
                 ? installed.map { String(l10n: "\($0) did not link") } ?? String(l10n: "The server did not link")
-                : model.checklist != nil && !model.running ? String(l10n: "\(installed ?? String(l10n: "The server")) is linked")
+                : (model.checklist != nil || model.finished) && !model.running ? String(l10n: "\(installed ?? String(l10n: "The server")) is linked")
                 : String(l10n: "Linking \(installed ?? String(l10n: "the server"))")
             // **The wait is the moving title** (T-36, fix round 2): "Waiting for server-2", where a row said "Waiting
             // for server-2 to join…" under a still "Your join line".
@@ -421,10 +430,10 @@ struct AddServerView: View {
                         model.again()
                     }
                 case .token: cloud.cancel()
-                case .vps: vps.reset()
+                case .vps: reuseTask?.cancel(); reuseTask = nil; vps.reset()
                 default: break
                 }
-                page = previous
+                flow.go(flow.previous(mac: model.way == .mac, asksAI: asksAI))
             }.keyboardShortcut(.cancelAction)
                 .accessibilityIdentifier("add-machine-back")
         }
@@ -434,17 +443,6 @@ struct AddServerView: View {
         switch page {
         case .token: cloud.stage == .making || cloud.stage == .joining
         default: false
-        }
-    }
-
-    /// The page before this one.
-    private var previous: Page {
-        switch page {
-        case .install: .machine
-        case .machine: model.way == .mac ? .opening : .ways
-        case .opening: asksAI ? .ai : .ways
-        case .key, .token, .vps: .machine
-        default: .ways
         }
     }
 
@@ -507,7 +505,7 @@ struct AddServerView: View {
         // The AI that he chose on Add agent, for a Mac that its New server adds: no AI page asks again.
         model.ai = way == .mac && Servers.choosesAI(store.state?.ui_features) ? macAgent?.ai : nil
         addAgentWaits = false
-        page = asksAI ? .ai : way == .mac ? .opening : .machine
+        flow.go(asksAI ? .ai : way == .mac ? .opening : .machine)
     }
 
     // MARK: two: which AI
@@ -519,7 +517,7 @@ struct AddServerView: View {
         VStack(spacing: 10) {
             ForEach(ServerAI.allCases, id: \.self) { ai in
                 let line = ai.macLine
-                Button { model.ai = ai; page = .opening } label: {
+                Button { model.ai = ai; flow.go(.opening) } label: {
                     HStack(spacing: 12) {
                         HStack(spacing: 6) {
                             ForEach(ai.logos, id: \.self) { name in
@@ -546,7 +544,7 @@ struct AddServerView: View {
             Text("Get it at platform.founderizer.com/download.").font(SetupMetrics.textFont).foregroundStyle(FleetStyle.muted)
                 .textSelection(.enabled)
             Text("In Apple's setup, say no to FileVault.").font(SetupMetrics.textFont).foregroundStyle(FleetStyle.muted)
-            Button("Next") { page = .machine }.buttonStyle(FleetPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+            Button("Next") { flow.go(.machine) }.buttonStyle(FleetPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("add-machine-opened")
         }.frame(maxWidth: .infinity)
     }
@@ -569,26 +567,27 @@ struct AddServerView: View {
     /// only have ssh access to that server.. with nothing else installed"). The old form of address, user, port and SSH
     /// key went with them: the address takes a name of `~/.ssh/config` with its user, port and key.
     private var providers: some View {
-        CloudCards(id: "add-server", providers: CloudProvider.addServer, choose: choose) { vps.reset(); page = .vps }
+        CloudCards(id: "add-server", providers: CloudProvider.addServer, choose: choose) { vps.reset(); flow.go(.vps) }
     }
 
     /// A provider whose token this Mac holds makes the server at once; else its token page asks for it. A Mac that holds
     /// no Tailscale key of the fleet's own (a fleet from before the onboarding of 4 November 2026) is asked for it once
     /// first: the new server joins the private network with a key made from it, and with no press.
     private func choose(_ provider: CloudProvider) {
-        if net.holdsKey { build(provider) } else { page = .key(provider) }
+        if net.holdsKey { build(provider) } else { flow.go(.key(provider)) }
     }
 
     /// A provider whose token this Mac holds opens its choice at once: the account's servers and a new one, of which
     /// nothing is made before Make the server (the owner, 5 November 2026).
     private func build(_ provider: CloudProvider) {
-        page = .token(provider)
+        flow.go(.token(provider))
         if cloud.holds(provider) { cloud.open(provider, use: .agent) }
     }
 
     /// **A server of the account, chosen in place of a new one**: the same check and the same Install press as Other
     /// VPS, at its public address.
     private func useExisting(_ server: CloudExisting) {
+        guard !pressRepeats else { return }
         var address = server.ipv4
         // Read before `cancel`, which forgets the provider.
         let provider = cloud.provider
@@ -603,7 +602,7 @@ struct AddServerView: View {
         // as root, on the private network: its install starts again as its build started it. Any other gets the check
         // first, at its address on the private network, for its user and its password.
         case .install(let onNetwork):
-            if made.contains(server.name.lowercased()) {
+            if madeIDs.contains(server.id) {
                 if let provider { reusedServer = (provider, server.id, onNetwork) }
                 cloud.cancel()
                 startInstall(InstallTarget(host: onNetwork, user: "root", port: 22, identityFile: AppSSHKey.path()))
@@ -616,13 +615,26 @@ struct AddServerView: View {
         }
         guard let address else { return }
         reusedServer = provider.map { ($0, server.id, address) }
+        reuseTask?.cancel()
         cloud.cancel(); vps.reset()
         vps.addressText = address
-        page = .vps
-        Task {
+        flow.go(.vps)
+        reuseTask = Task {
             if vps.tailnet == nil { vps.tailnet = await MacNetwork.read().tailnet }
+            guard !Task.isCancelled, page == .vps, vps.phase == .address else { return }
             vps.check(job: .join)
         }
+    }
+
+    /// **The second click of a double click and the repeats of a held Return are no press on the list's button**
+    /// (`SecondClick`), as in the first run's list (`FirstRunView.pressRepeats`): "Make the server" rents a server, and
+    /// "Use this server" starts an install on that row's server, so each must be the owner's own next press.
+    private var pressRepeats: Bool {
+        // A key event of this moment, as `SecondClick` asks of its click: a press that VoiceOver makes is no event,
+        // and the app's last event then is an older one, which must not count.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat,
+           ProcessInfo.processInfo.systemUptime - event.timestamp < NSEvent.doubleClickInterval { return true }
+        return SecondClick.isNow
     }
 
     /// What the fleet can do again with a server of the account's list (`CloudExisting.reuse`), from the hub's own list
@@ -632,7 +644,7 @@ struct AddServerView: View {
     private func reuse(_ server: CloudExisting) -> CloudReuse? {
         guard !asksName else { return nil }
         return server.reuse(for: .join, servers: list?.servers, devices: devices, finished: finished, made: made,
-                            placing: placing != nil)
+                            placing: placing != nil, madeIDs: madeIDs)
     }
 
     /// **The fleet's servers whose install this Mac saw end**, by name in lower case: the address that the install
@@ -643,6 +655,9 @@ struct AddServerView: View {
     /// The servers of the account's list that this Mac made for this hub, by name in lower case (`MadeServers.holds`).
     private var made: Set<String> { AddServerEngine.made(cloud.existing, kept: madeKept, hub: store.hub) }
 
+    /// The same servers by the provider's own id: another fleet's server of the same name in the account is none of them.
+    private var madeIDs: Set<String> { AddServerEngine.madeIDs(cloud.existing, kept: madeKept, hub: store.hub) }
+
     /// **What a row may say of a server that Founderizer made and that the hub's list does not have by its name**
     /// (`CloudExisting.unfit`): only while the hub answers, from its own list, from a hub that names its servers as
     /// Tailscale does, and from this Mac's network as it was when the list opened (`FleetKnown`).
@@ -651,9 +666,11 @@ struct AddServerView: View {
         return FleetKnown(servers: list.servers, hub: store.hub.host, devices: live)
     }
 
-    /// The first server of the list that the fleet can take again, by its id at the provider: only in an agent's own
-    /// setup, where a server is what the page is for. Add server makes no suggestion.
-    private var firstToReuse: String? { placing == nil ? nil : cloud.existing.first { reuse($0) != nil }?.id }
+    /// The first server of the list that the fleet can take again, by its id at the provider: in an agent's own setup,
+    /// and in Add server alone too, where only a server that its install can take again is one (`reuse` places a server
+    /// only for an agent that waits). "New server" stood chosen over a server whose install stopped, and the press at
+    /// hand rented a second one.
+    private var firstToReuse: String? { cloud.existing.first { reuse($0) != nil }?.id }
 
     /// **The server that the first run made for this agent** (`FleetStore.madeServer`; slice 2 of the one wizard, where
     /// one press made every server of the fleet).
@@ -670,8 +687,11 @@ struct AddServerView: View {
         guard let placing, firstTried != server, page == .ways, !model.running, cloud.stage == .token else { return }
         firstTried = server
         let devices = FleetOnTailscale.devices(in: await MacNetwork.status() ?? "{}")
+        // By its name in Tailscale, or by the name that it gave Tailscale itself: Tailscale calls it `<name>-1` beside
+        // an older device of its name.
+        let lower = server.name.lowercased()
         guard devices.contains(where: {
-            $0.name.lowercased() == server.name.lowercased() && $0.online && $0.address == server.address
+            $0.online && $0.address == server.address && ($0.name.lowercased() == lower || $0.host.lowercased() == lower)
         }) else { return }
         if let database = store.state?.db, let read = try? await HubClient().servers(hub: store.hub, database: database),
            read.servers.contains(where: { $0.name.lowercased() == server.name.lowercased() }) { return }
@@ -720,13 +740,17 @@ struct AddServerView: View {
     /// The install of a server that the check proved or that a provider made: its address, user, port and key, and the
     /// password of its `sudo` when that asks for one.
     private func startInstall(_ target: InstallTarget, sudo: PasswordOnce.Password? = nil) {
+        // Every install of these pages that has a target is a Linux server's over SSH (the first run's server, a build,
+        // "Use this server", any VPS): the page's way is that one, also after a Mac's link or a line stood in it. An
+        // install that runs keeps its own.
+        if !model.running { model.way = .linux }
         // The engine's install (`AddServerEngine.install`): a hub from before `server_names` takes a name that the
         // fleet does not have, and only a start that this press began names its agent (`forAgent`). The server of the
         // list that "Use this server" took, when the install goes to its address.
         store.addServer.install(target, sudo: sudo, taken: taken, forAgent: installFor,
                                 proven: reusedServer.flatMap { $0.address == target.host ? ($0.provider, $0.id) : nil })
         // The install page is the install: a start that the model refused (no hub to ask for a line) stays here.
-        if model.running { page = .install }
+        if model.running { flow.go(.install) }
     }
 
     /// **The fleet's own Tailscale key, once**, the first run's page: Tailscale's Keys page makes an access token, and
@@ -758,7 +782,7 @@ struct AddServerView: View {
             let again = Dictionary(cloud.existing.map { ($0.id, reuse($0)) }) { first, _ in first }
             CloudChoice(cloud: cloud, job: .join, fleet: Set(taken.map { $0.lowercased() }), known: known,
                         reuse: { again[$0.id] ?? nil },
-                        makeNew: { if !asksHub { makeAsked += 1 } }, use: useExisting)
+                        makeNew: { if !asksHub, !pressRepeats { makeAsked += 1 } }, use: useExisting)
         } else if !cloud.tokenTaken {
             // A token that the provider took is never asked for again on this page (`FleetCloudModel.tokenTaken`).
             SetupSteps.token(provider)
@@ -833,10 +857,8 @@ struct AddServerView: View {
             onwards(String(l10n: "Link this Mac"), identifier: "link-start", warning: model.failure,
                     disabled: model.running || nameProblem != nil
                     || MacInstallerClient.address(model.macHost) == nil || ClaimCode.read(model.linkCode) == nil) {
-                let ran = model.running
-                model.linkMac(store: store, withAgent: placing == nil, named: macAgent?.name)
-                if model.running, !ran { model.forAgent = installFor }
-                if model.running { page = .install }
+                if model.linkMac(store: store, withAgent: placing == nil, named: macAgent?.name) { model.forAgent = installFor }
+                if model.running { flow.go(.install) }
             }
         }
     }
@@ -931,7 +953,7 @@ struct AddServerView: View {
         let reopened = handsOverAgain
         handsOverAgain = false
         guard let server = installed, let database = store.state?.db else {
-            model.again(); page = .ways
+            model.again(); flow.go(.ways)
             return
         }
         var free = false
@@ -958,7 +980,7 @@ struct AddServerView: View {
     /// ways show.
     private func leaveHandOver() {
         model.again()
-        page = .ways
+        flow.go(.ways)
     }
 
     /// What is left after a machine reached its checklist: its agent, which only the owner adds.
@@ -1009,7 +1031,7 @@ struct AddServerView: View {
             } accessory: {
                 // Only while the line works: an expired or used line has New line under it, never a grey Copy.
                 if !expired && state == "open" {
-                    Button(copied ? "Copied" : "Copy") { copyMessage(line); copied = true }.buttonStyle(FleetOutlineButtonStyle())
+                    Button(copied ? "Copied" : "Copy") { copyMessage(line); flow.copied = true }.buttonStyle(FleetOutlineButtonStyle())
                         .accessibilityIdentifier("add-server-copy")
                 }
             }
@@ -1024,7 +1046,7 @@ struct AddServerView: View {
                         Button("Add agent") { openAddAgent(on: lineName) }.buttonStyle(FleetPrimaryButtonStyle()).accessibilityIdentifier("add-server-agent")
                     }
                 } else if expired || state == "canceled" {
-                    Button("New line") { self.code = nil; copied = false; page = .machine }.buttonStyle(FleetOutlineButtonStyle())
+                    Button("New line") { flow.newLine() }.buttonStyle(FleetOutlineButtonStyle())
                 }
             }
             }
@@ -1076,14 +1098,19 @@ struct AddServerView: View {
     /// address in the shared model, and the next machine is a new one, so that run is cleared instead of being offered
     /// as a form half filled in; a build that stopped is cleared the same way.
     private func opened() {
-        fromAddAgent = placing == nil && store.history.back.last == .addAgent
-        if model.running { page = .install; return }
-        if cloud.stage != .token, let provider = cloud.provider { page = .token(provider); return }
+        // Read last, after a cleared install took its agent away.
+        defer {
+            fromAddAgent = AddServerEngine.fromAddAgent(placing: placing != nil,
+                                                        cameFromAddAgent: store.history.back.last == .addAgent,
+                                                        installFor: model.forAgent, newAgent: newAgent?.name)
+        }
+        if model.running { flow.go(.install); return }
+        if cloud.stage != .token, let provider = cloud.provider { flow.go(.token(provider)); return }
         cloud.cancel()
-        guard model.checklist != nil || model.failure != nil else { return }
+        guard model.checklist != nil || model.finished || model.failure != nil else { return }
         // **This agent's own install that ended while another page showed it** goes on to its hand-over here
         // (`handOver`): cleared, it left the manager with no server, and its setup's press made a second one.
-        if handsOver { handsOverAgain = true; page = .install; return }
+        if handsOver { handsOverAgain = true; flow.go(.install); return }
         model.again()
         model.name = ""; model.host = ""; model.macHost = ""; model.linkCode = ""
         model.user = "root"; model.port = "22"; model.identityFile = nil
@@ -1097,8 +1124,7 @@ struct AddServerView: View {
             let answer = try await HubClient().joinCode(hub: store.hub, database: database, client: store.installation,
                                                         name: asksName ? model.name : nil, kind: kind)
             guard answer.line != nil else { error = String(l10n: "The hub gave no line. Make a new line."); return }
-            code = answer; copied = false
-            page = .install
+            flow.show(answer)
             list = try? await HubClient().servers(hub: store.hub, database: database)
         } catch let HubError.refusal(refused) { error = refused.words }
         catch { self.error = String(l10n: "The hub has not answered. Try again.") }
@@ -1113,10 +1139,10 @@ struct AddServerView: View {
                     guard !Task.isCancelled else { return }
                     list = read
                     // Add server for that machine on this Mac: the server that joined with this page's own line loses a
-                    // removal mark of its name (package 4 of the vault's gates).
-                    if let code, code.request_id != finishedJoinID, let joined = code.state(in: read),
+                    // removal mark of its name (package 4 of the vault's gates), even if the owner pressed Back first.
+                    if let watched = flow.watching, watched.request_id != finishedJoinID, let joined = watched.state(in: read),
                        joined.state == "joined", let server = joined.server {
-                        finishedJoinID = code.request_id
+                        finishedJoinID = watched.request_id
                         let vault = store.vaultModel()
                         Task { await vault.installedServer(server, store: store) }
                     }

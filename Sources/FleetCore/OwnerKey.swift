@@ -177,14 +177,20 @@ public enum GrantClock {
     /// (one day), so that a statement is not refused for its time while the two clocks are no more than an hour apart.
     /// So a last time from 23 to 24 hours ahead also starts again from now, where the vault would still take it.
     public static let ahead = 86400 - 3600
+    /// The read, the step and the write of `next` are one, so that two statements signed at one time in this program
+    /// never get one time.
+    private static let lock = Mutex(())
 
     public static func next(fleet: String, now: Int = OwnerStatement.now(), in defaults: UserDefaults = AppDefaults.store) -> Int {
-        var all = defaults.dictionary(forKey: key) as? [String: Int] ?? [:]
-        let last = all[fleet] ?? 0
-        let at = last >= now && last - now < ahead ? last + 1 : now     // no overflow, also for a damaged value
-        all[fleet] = at
-        defaults.set(all, forKey: key)
-        return at
+        lock.withLock { _ in
+            var all = defaults.dictionary(forKey: key) as? [String: Int] ?? [:]
+            let last = all[fleet] ?? 0
+            // Overflow-free unsigned difference + Int.max guard (CLI-04, Z3 INV-17B).
+            let at = last >= now && last < Int.max && UInt(bitPattern: last &- now) < UInt(ahead) ? last + 1 : now
+            all[fleet] = at
+            defaults.set(all, forKey: key)
+            return at
+        }
     }
 }
 
@@ -940,23 +946,65 @@ public enum OwnerKeychain {
     /// the vault's plan waits for it. So a Mac that Migration Assistant or a restore made from another Mac holds no key
     /// for the plan, whose row then says Set up, and no call of the main actor waits for the chip (the Door area's read
     /// of 25 November 2026: the four give paths of LinkTools call this on the main actor).
+    ///
+    /// A look that met a passing state (a locked Mac, a token daemon that is away) answers "held", as before the look,
+    /// and does not settle the run: a later call starts one more look after `Known.relook` (`Known.passing`).
     public static func isHeld(fleet: String) -> Bool {
         let there = item.isHeld(fleet: fleet), known = seen.withLock { $0.other[fleet] }
-        if there && known == nil { Task.detached { _ = await look(fleet: fleet) } }
-        return there && known != true
+        if there, Known.looksAgain(known, now: Date()), !looks.isRunning(fleet) {
+            Task.detached { _ = await look(fleet: fleet) }
+        }
+        return there && known != .otherMac
     }
 
+    /// What this run knows of the fleet's item now, for the tests.
+    static func known(fleet: String) -> Known? { seen.withLock { $0.other[fleet] } }
+
     /// Whether the run's look found that no chip of this Mac opens the fleet's item (`VaultFacts.keyOtherMac`).
-    public static func isOtherMac(fleet: String) -> Bool { seen.withLock { $0.other[fleet] } == true }
+    public static func isOtherMac(fleet: String) -> Bool { seen.withLock { $0.other[fleet] } == .otherMac }
+
+    /// **What this run knows of a fleet's item, for `isHeld`**: no entry before the first look; then a key that opens,
+    /// another Mac's, or a look that met a passing state (a lookup that was `notNow`): held as before, with the time
+    /// of that look and the count of such looks in a row, so that one more look comes later, never at each call.
+    enum Known: Equatable, Sendable {
+        case key
+        case otherMac
+        case passing(since: Date, looks: Int)
+
+        /// The wait after the first passing look; it doubles at each one more, to `relookMost`. A form that makes the
+        /// system's token daemon fail reaches it a few times in a run, never once a minute.
+        static let relook: TimeInterval = 60
+        static let relookMost: TimeInterval = 3600
+
+        /// Whether a look of the item is due: none ran in this run, or the last one met a passing state and its wait
+        /// is over (or the clock went back).
+        static func looksAgain(_ known: Known?, now: Date) -> Bool {
+            switch known {
+            case nil: return true
+            case .key?, .otherMac?: return false
+            case .passing(let since, let looks)?:
+                let wait = min(relookMost, relook * pow(2, Double(max(0, min(looks - 1, 16)))))
+                return now.timeIntervalSince(since) >= wait || now < since
+            }
+        }
+    }
 
     /// **`isHeld` off the main actor, one look at a time for each fleet** (the Door area's read of 24 November 2026): the
     /// first look of a run reads the item and signs once with the chip, and a chip or a token daemon that does not answer
     /// holds the thread that asks (one read waited 13 minutes on 24 November 2026). Each caller while a look runs waits
     /// for that same look, so a vault reading each minute holds one thread of the shared pool, never one more each minute.
+    ///
+    /// A caller that is cancelled stops waiting at once, with the item's presence as its answer: the look goes on for
+    /// the others, and the chip's own wait (13 minutes once) never holds a caller that left.
     public static func look(fleet: String) async -> Bool {
-        await look(fleet: fleet, in: looks) {
+        await look(fleet: fleet, in: looks, meanwhile: {
+            item.isHeld(fleet: fleet) && seen.withLock { $0.other[fleet] } != .otherMac
+        }) {
             migrateFleetStartup(fleet: fleet)
-            return isHeld(there: item.isHeld(fleet: fleet), known: seen.withLock { $0.other[fleet] }) { lookup(fleet: fleet) }
+            let known = seen.withLock { $0.other[fleet] }
+            return isHeld(there: item.isHeld(fleet: fleet), known: Known.looksAgain(known, now: Date()) ? nil : known) {
+                lookup(fleet: fleet)
+            }
         }
     }
 
@@ -1010,39 +1058,71 @@ public enum OwnerKeychain {
         return allSettled
     }
 
-    /// The looks that run now, for each fleet (`look`), and how many callers wait for each: one record, so that a
-    /// caller counts only once it waits for the look that runs.
+    /// The looks that run now, one for each fleet at most (`look`), each with the callers that wait for it: one record,
+    /// so that a look and its callers are made, joined, left and ended in one hold of its lock.
     final class Looks: Sendable {
+        struct Flight {
+            let id = UUID()
+            var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+        }
         struct Record {
-            var running: [String: Task<Bool, Never>] = [:]
-            var callers: [String: Int] = [:]
+            var running: [String: Flight] = [:]
         }
         let record = Mutex(Record())
+
+        /// The look of `flight` ended: each caller that still waits gets its answer.
+        func finish(_ fleet: String, flight: UUID, held: Bool) {
+            let waiters = record.withLock { record -> [CheckedContinuation<Bool, Never>] in
+                guard let running = record.running[fleet], running.id == flight else { return [] }
+                record.running[fleet] = nil
+                return Array(running.waiters.values)
+            }
+            for waiter in waiters { waiter.resume(returning: held) }
+        }
+
+        /// Whether a look of `fleet` is already in flight.
+        func isRunning(_ fleet: String) -> Bool { record.withLock { $0.running[fleet] != nil } }
+
+        /// The callers that wait for the look of `fleet` now, for the tests.
+        func waiting(_ fleet: String) -> Int { record.withLock { $0.running[fleet]?.waiters.count ?? 0 } }
     }
     private static let looks = Looks()
 
-    /// `look`'s rule, with the record of the looks that run and the look given.
-    static func look(fleet: String, in looks: Looks, _ body: @escaping @Sendable () -> Bool) async -> Bool {
-        let task = looks.record.withLock { record in
-            record.callers[fleet, default: 0] += 1
-            if let task = record.running[fleet] { return task }
-            let task = Task.detached(operation: body)
-            record.running[fleet] = task
-            return task
+    /// `look`'s rule, with the record of the looks that run and the look given. `meanwhile`: the answer of a caller that
+    /// is cancelled before the look ends.
+    static func look(fleet: String, in looks: Looks, meanwhile: @escaping @Sendable () -> Bool = { false },
+                     _ body: @escaping @Sendable () -> Bool) async -> Bool {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (waiter: CheckedContinuation<Bool, Never>) in
+                let joined = looks.record.withLock { record -> Bool in
+                    guard !Task.isCancelled else { return false }
+                    var flight = record.running[fleet] ?? {
+                        let made = Looks.Flight(), flightID = made.id
+                        // Its end takes the same lock, so it always meets its flight whole, with each waiter.
+                        Task.detached { looks.finish(fleet, flight: flightID, held: body()) }
+                        return made
+                    }()
+                    flight.waiters[id] = waiter
+                    record.running[fleet] = flight
+                    return true
+                }
+                if !joined { waiter.resume(returning: meanwhile()) }
+            }
+        } onCancel: {
+            let waiter = looks.record.withLock { $0.running[fleet]?.waiters.removeValue(forKey: id) }
+            waiter?.resume(returning: meanwhile())
         }
-        let held = await task.value
-        looks.record.withLock { record in
-            if record.running[fleet] == task { record.running[fleet] = nil }
-            let left = (record.callers[fleet] ?? 1) - 1
-            record.callers[fleet] = left > 0 ? left : nil
-        }
-        return held
     }
 
-    /// `isHeld`'s rule: whether the item is there, what this run knows of it, and the lookup for a first read.
-    static func isHeld(there: Bool, known other: Bool?, lookup: () -> Lookup) -> Bool {
+    /// `isHeld`'s rule: whether the item is there, what this run knows of it (nil: a look is due), and the lookup.
+    static func isHeld(there: Bool, known: Known?, lookup: () -> Lookup) -> Bool {
         guard there else { return false }
-        if let other { return !other }
+        switch known {
+        case .key?, .passing?: return true
+        case .otherMac?: return false
+        case nil: break
+        }
         if case .otherMac = lookup() { return false }
         return true
     }
@@ -1079,14 +1159,21 @@ public enum OwnerKeychain {
     static func settle(_ found: Lookup, digest: Data?, fleet: String) -> Lookup {
         let provedNow = seen.withLock { seen -> Bool in
             if case .otherMac = found, let digest, seen.proved.contains(digest) {
-                seen.other[fleet] = false
+                seen.other[fleet] = .key
                 return true
             }
             switch found {
-            case .key: seen.other[fleet] = false
-            case .otherMac: seen.other[fleet] = true
+            case .key: seen.other[fleet] = .key
+            case .otherMac: seen.other[fleet] = .otherMac
             case .none: seen.other[fleet] = nil
-            case .notNow: if seen.other[fleet] == nil { seen.other[fleet] = false }    // looked: held, as before
+            case .notNow:
+                // Looked: held, as before, and looked at again later; a passing state says nothing new of a form that
+                // a look of this run settled already.
+                switch seen.other[fleet] {
+                case .key?, .otherMac?: break
+                case nil: seen.other[fleet] = .passing(since: Date(), looks: 1)
+                case .passing(_, let looks)?: seen.other[fleet] = .passing(since: Date(), looks: looks + 1)
+                }
             }
             return false
         }
@@ -1127,7 +1214,7 @@ public enum OwnerKeychain {
     /// every Secure Enclave key of the Mac then waits. A lookup comes at the first `isHeld` of a run and at each step
     /// that signs, never at each vault reading.
     private struct Seen {
-        var other: [String: Bool] = [:]
+        var other: [String: Known] = [:]
         var proved: Set<Data> = []
         var refused: Set<Data> = []
     }
@@ -1291,7 +1378,7 @@ public enum OwnerKeychain {
             try SecureEnclave.P256.Signing.PrivateKey()
         }
         try item.keep(made.1, fleet: fleet)
-        seen.withLock { $0.other[fleet] = false }
+        seen.withLock { $0.other[fleet] = .key }
         return made.0
     }
 

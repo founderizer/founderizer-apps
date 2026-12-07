@@ -13,6 +13,7 @@ public enum ComputerUseProof {
     private static let code = "const app = await cua.getApp(\"com.apple.finder\"); await app.getScreenshot();"
 
     /// True when an image came back. The runtime ends the call by itself after 30 seconds, and `limit` ends the rest.
+    /// However it ends, the runtime is ended with it: SIGTERM, and SIGKILL five seconds later if it still runs.
     public static func screenshot(codex: String, limit: Double = 45) async -> Bool {
         let child = Process(), input = Pipe(), output = Pipe()
         child.executableURL = URL(fileURLWithPath: codex)
@@ -21,22 +22,81 @@ public enum ComputerUseProof {
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)     // a runtime that ended stops no installer
-        guard (try? child.run()) != nil else { return false }
+        let runtime = Runtime(child)
+        guard runtime.start() else { return false }
         let clock = Task {
             try? await Task.sleep(for: .seconds(limit))
             guard !Task.isCancelled else { return }
-            child.terminate()
-            try? await Task.sleep(for: .seconds(5))
-            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            runtime.end()
         }
         defer {
             clock.cancel()
-            if child.isRunning { child.terminate() }
+            runtime.end()
         }
         return await withTaskCancellationHandler {
             await answer(input.fileHandleForWriting, output.fileHandleForReading)
         } onCancel: {
-            child.terminate()       // the read ends at the end of the runtime's output, and at nothing else
+            runtime.end()           // the read ends at the end of the runtime's output, and at nothing else
+        }
+    }
+
+    /// **The runtime's one life**: it runs, it was told to end (SIGTERM, and one SIGKILL five seconds later), or it
+    /// ended. The limit, a cancel and the call's own end can each end it, at once: SIGTERM goes once, and the SIGKILL
+    /// only to a runtime that has not ended, so never to a number that another process has since.
+    private final class Runtime: @unchecked Sendable {
+        private enum Phase { case ready, running, ending, ended }
+        private let lock = NSLock()
+        private var phase: Phase = .ready
+        private let child: Process
+
+        init(_ child: Process) {
+            self.child = child
+            child.terminationHandler = { [weak self] _ in self?.exited() }
+        }
+
+        func start() -> Bool {
+            lock.withLock {
+                guard case .ready = phase, (try? child.run()) != nil else { phase = .ended; return false }
+                phase = .running
+                return true
+            }
+        }
+
+        func end() {
+            let sends: Bool = lock.withLock {
+                guard case .running = phase else { return false }
+                phase = .ending
+                return true
+            }
+            guard sends else { return }
+            child.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [self] in
+                lock.withLock {
+                    guard case .ending = phase, child.isRunning else { return }
+                    kill(child.processIdentifier, SIGKILL)
+                }
+            }
+        }
+
+        private func exited() { lock.withLock { phase = .ended } }
+    }
+
+    /// **The requests of the call, each by its fixed id**, and where the call stands between them.
+    enum Request: Int {
+        case initialize = 1, startThread = 2, screenshot = 3
+    }
+
+    /// **Where the call stands, as one closed state**: it waits for the answer of `initialize`, then for the thread
+    /// and for the readiness of `cua_repl` (which come in either order), then for the screenshot's answer.
+    enum Stage: Equatable {
+        case initializing(ready: Bool)
+        case starting(thread: String?, ready: Bool)
+        case asked
+
+        /// The screenshot is asked once, when the thread and the readiness are both there.
+        var asks: String? {
+            if case .starting(let thread?, true) = self { return thread }
+            return nil
         }
     }
 
@@ -45,17 +105,20 @@ public enum ComputerUseProof {
             guard let line = try? JSONSerialization.data(withJSONObject: message) else { return }
             try? input.write(contentsOf: line + Data("\n".utf8))
         }
-        var thread: String?, ready = false, asked = false
-        func ask() {
-            guard let thread, ready, !asked else { return }
-            asked = true
-            send(["id": 3, "method": "mcpServer/tool/call",
-                  "params": ["threadId": thread, "server": "cua_repl", "tool": "js",
-                             "arguments": ["code": code, "title": "Screenshot"]] as [String: Any]])
+        func request(_ id: Request, _ method: String, _ params: [String: Any]) {
+            send(["id": id.rawValue, "method": method, "params": params])
         }
-        send(["id": 1, "method": "initialize",
-              "params": ["clientInfo": ["name": "founderizer", "title": "Founderizer", "version": "1"],
-                         "capabilities": ["experimentalApi": true]] as [String: Any]])
+        var stage = Stage.initializing(ready: false)
+        func askWhenReady() {
+            guard let thread = stage.asks else { return }
+            stage = .asked
+            request(.screenshot, "mcpServer/tool/call",
+                    ["threadId": thread, "server": "cua_repl", "tool": "js",
+                     "arguments": ["code": code, "title": "Screenshot"]] as [String: Any])
+        }
+        request(.initialize, "initialize",
+                ["clientInfo": ["name": "founderizer", "title": "Founderizer", "version": "1"],
+                 "capabilities": ["experimentalApi": true]] as [String: Any])
         do {
             for try await line in output.bytes.lines {
                 guard let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
@@ -68,19 +131,33 @@ public enum ComputerUseProof {
                 } else if message["method"] as? String == "mcpServer/startupStatus/updated" {
                     guard params?["name"] as? String == "cua_repl" else { continue }
                     if params?["status"] as? String == "failed" { return false }
-                    ready = ready || params?["status"] as? String == "ready"
-                    ask()
-                } else if message["id"] as? Int == 1 {
-                    send(["method": "initialized"])
-                    send(["id": 2, "method": "thread/start",
-                          "params": ["cwd": FileManager.default.homeDirectoryForCurrentUser.path,
-                                     "approvalPolicy": "on-request", "sandbox": "read-only"]])
-                } else if message["id"] as? Int == 2 {
-                    thread = ((message["result"] as? [String: Any])?["thread"] as? [String: Any])?["id"] as? String
-                    guard thread != nil else { return false }
-                    ask()
-                } else if message["id"] as? Int == 3 {
-                    return shown(message["result"] as? [String: Any])
+                    let now = params?["status"] as? String == "ready"
+                    switch stage {
+                    case .initializing(let ready): stage = .initializing(ready: ready || now)
+                    case .starting(let thread, let ready): stage = .starting(thread: thread, ready: ready || now)
+                    case .asked: break
+                    }
+                    askWhenReady()
+                } else if let id = (message["id"] as? Int).flatMap(Request.init) {
+                    // An answer of one of the requests: its error ends the call, as no image can come after it.
+                    guard message["error"] == nil else { return false }
+                    switch (id, stage) {
+                    case (.initialize, .initializing(let ready)):
+                        stage = .starting(thread: nil, ready: ready)
+                        send(["method": "initialized"])
+                        request(.startThread, "thread/start",
+                                ["cwd": FileManager.default.homeDirectoryForCurrentUser.path,
+                                 "approvalPolicy": "on-request", "sandbox": "read-only"])
+                    case (.startThread, .starting(_, let ready)):
+                        guard let thread = ((message["result"] as? [String: Any])?["thread"] as? [String: Any])?["id"]
+                                as? String else { return false }
+                        stage = .starting(thread: thread, ready: ready)
+                        askWhenReady()
+                    case (.screenshot, .asked):
+                        return shown(message["result"] as? [String: Any])
+                    default:
+                        continue        // an answer out of its turn changes nothing
+                    }
                 }
             }
         } catch {}

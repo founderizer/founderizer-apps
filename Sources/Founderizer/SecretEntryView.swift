@@ -135,20 +135,101 @@ struct SecretProgress: Equatable {
 /// (`SecretPreset.kept`) and a key request in a job's card (`FleetStore.keptKeyForm`). It goes with the card: memory
 /// only, never on the disk, and the value is cleared once the hub has the reference, as the form's own is.
 @MainActor @Observable final class SecretValueKept {
-    fileprivate var phase: SecretEntryView.Phase?
-    fileprivate var login: LoginSecret?
-    fileprivate var message: String?
-    fileprivate var busy = false
-    fileprivate var saving = false
-    fileprivate var central: String?
-    fileprivate var mark = KeyValueMark()
+    /// The whole form (`SecretFormState`), from the first change of either build on; nil before, while both builds
+    /// show the form as its preset opens it.
+    fileprivate var state: SecretFormState?
     /// The rest of the form: who can use it, its open rows, the note, his words about the request (`SecretFormDraft`).
-    /// Not file-private, as the fields above are: it holds no value, and a view test sets a row in it as the row's
+    /// Not file-private, as the form's state is: it holds no value, and a view test sets a row in it as the row's
     /// control does, because the control's list is a window on his screen, which no test opens.
-    var draft: SecretFormDraft?
+    var draft: SecretFormDraft? {
+        get { state?.draft }
+        set { if let newValue { state?.draft = newValue } }
+    }
     /// **The rows of the agents under the lines of a key's sheet are open** (`SecretAccessFold` on the Secrets page's
     /// card of a secret): its card's own, so a sheet opens with its lines alone and its two builds show one state.
     var accessOpen = false
+}
+
+/// **What runs in a key's form now** (`SecretEntryView`): nothing, the read of the central vault's key as the form
+/// opens or at its Try again (`readingVault`), his save or his answer with a key of the list and its steps (`saving`;
+/// `ring` once it passed the checks that end with a line of their own, `KeySaveLook`), Decline, or his words of Needs
+/// clarification (`sending`). One value, so no two of them run at once: a read of the vault's key once ran beside a
+/// save and could put the form back to its fields, or to "does not answer", under the save.
+enum SecretFormRun: Equatable {
+    case idle
+    case readingVault
+    case saving(ring: Bool)
+    case declining
+    case sending
+
+    /// A press runs: the form's controls wait. The read of the vault's key is no press: it shows its own wait, and a
+    /// press takes the form from it (`SecretFormState.press`).
+    var busy: Bool {
+        switch self {
+        case .idle, .readingVault: false
+        case .saving, .declining, .sending: true
+        }
+    }
+    var ring: Bool { self == .saving(ring: true) }
+}
+
+/// **A key's form, as one value** (`SecretEntryView`): its step, the typed value, the orange line, what runs
+/// (`SecretFormRun`), the vault's key, the mark of the part "Value", the rest of the form (`SecretFormDraft`), the
+/// secrets of the list that fit its request, and the one command id of its Decline and of its words. A card that
+/// `fleetModal` builds two times keeps it in its item (`SecretValueKept`), so both builds show one form; every other
+/// form keeps it in its own state. Each part was a pair once (the form's own and the item's), and the secrets that fit,
+/// the two ids and the run were each build's own.
+struct SecretFormState {
+    var phase: SecretEntryView.Phase
+    var login: LoginSecret
+    var message: String?
+    var run = SecretFormRun.idle
+    var central: String?
+    var mark = KeyValueMark()
+    var draft: SecretFormDraft
+    var fitting: [SecretFormFit] = []
+    var declineID = UUID()
+    var clarifyID = UUID()
+    /// The number of the last read of the vault's key: only that read's key lands.
+    private(set) var vaultReads = 0
+
+    init(phase: SecretEntryView.Phase, login: LoginSecret, draft: SecretFormDraft) {
+        self.phase = phase; self.login = login; self.draft = draft
+    }
+
+    /// A read of the vault's key starts, with its number: only while nothing runs and no save has come.
+    mutating func startVaultRead() -> Int? {
+        guard run == .idle, !phase.isSaved else { return nil }
+        vaultReads += 1
+        run = .readingVault
+        return vaultReads
+    }
+
+    /// The key of read `number`: the form's step from it, but not from a read that a later one followed, under a save
+    /// that runs now, which seals to the key that it read before (a save starts only with a key), or after a save.
+    mutating func vaultRead(_ number: Int, _ recipient: String?) {
+        guard number == vaultReads else { return }
+        if run == .readingVault { run = .idle }
+        if case .saving = run { return }
+        guard !phase.isSaved else { return }
+        central = recipient
+        phase = recipient == nil ? .noVault : .form
+    }
+
+    /// A press that runs (`next`): false while another press runs. It takes the form from a read of the vault's key,
+    /// whose end then leaves a save's step as it is (`vaultRead`).
+    mutating func press(_ next: SecretFormRun) -> Bool {
+        guard !run.busy, next.busy else { return false }
+        run = next
+        return true
+    }
+}
+
+/// One secret of the catalog that fits a key request: an earlier save can answer it.
+struct SecretFormFit: Identifiable {
+    let login: String
+    let entry: TeamLogin
+    var id: String { login }
 }
 
 /// **The form's choices and words**, which a form keeps in its own state, or in its card's item (`SecretValueKept`):
@@ -168,7 +249,6 @@ struct SecretFormDraft {
     var centralLogin: String?
     var clarifying: Bool
     var clarifyText: String
-    var sendingWords = false
 }
 
 /// Add secret: the owner types one login or one API key, and the fleet's central vault keeps it (owner feature
@@ -216,7 +296,10 @@ struct SecretEntryView: View {
         return features.contains(feature) && features.contains("secret_grants")
     }
 
-    fileprivate enum Phase: Equatable { case form, noVault, saved(SecretProgress) }
+    enum Phase: Equatable {
+        case form, noVault, saved(SecretProgress)
+        var isSaved: Bool { if case .saved = self { true } else { false } }
+    }
 
     /// **The words of Add secret for a name that the list has**, each one once and in this one place. The owner said
     /// yes to `replaces`, and then to `twice`, `notYet`, `notInVault` and `told` in these exact forms ("Yes, all
@@ -246,27 +329,19 @@ struct SecretEntryView: View {
     /// The detail of the row "Founderizer Vault does not answer" while the central vault does not answer: new words
     /// in an existing row, which wait for the owner's yes (AGENTS.md).
     static let noVaultDetail: String? = String(l10n: "Nothing was sent. Try again in a moment.")
-    @State private var ownPhase: Phase
-    @State private var ownLogin: LoginSecret
-    /// **A card that `fleetModal` builds two times keeps these in its item** (`SecretValueKept`): the form's step, the
-    /// typed value, the orange line, the save's run, the vault's key, the mark and the rest of the form (`draft`).
-    /// Every other form keeps them in its own state.
+    /// **The form, as one value** (`SecretFormState`): a card that `fleetModal` builds two times keeps it in its item
+    /// (`SecretValueKept`), and every other form in its own state.
     private let kept: SecretValueKept?
-    @State private var ownDraft: SecretFormDraft
-    private var draft: SecretFormDraft {
-        get { kept?.draft ?? ownDraft }
-        nonmutating set { if let kept { kept.draft = newValue } else { ownDraft = newValue } }
+    @State private var ownState: SecretFormState
+    private var held: SecretFormState {
+        get { kept?.state ?? ownState }
+        nonmutating set { if let kept { kept.state = newValue } else { ownState = newValue } }
     }
-    private var phase: Phase {
-        get { kept?.phase ?? ownPhase }
-        nonmutating set { if let kept { kept.phase = newValue } else { ownPhase = newValue } }
-    }
-    private var login: LoginSecret {
-        get { kept?.login ?? ownLogin }
-        nonmutating set { if let kept { kept.login = newValue } else { ownLogin = newValue } }
-    }
-    /// The fields' binding of `login`.
-    private var loginField: Binding<LoginSecret> { Binding(get: { login }, set: { login = $0 }) }
+    private var draft: SecretFormDraft { get { held.draft } nonmutating set { held.draft = newValue } }
+    private var phase: Phase { get { held.phase } nonmutating set { held.phase = newValue } }
+    private var login: LoginSecret { get { held.login } nonmutating set { held.login = newValue } }
+    /// The fields' binding of `login`: each change of his goes through `edit`.
+    private var loginField: Binding<LoginSecret> { Binding(get: { login }, set: { edit($0) }) }
     /// The access that each agent gets, by name. An agent that is not in it gets none.
     private var access: [String: SecretGrant] { get { draft.access } nonmutating set { draft.access = newValue } }
     /// **The rows of the agents are open under the lines of Who can use it** (`SecretAccessFold`): what they give is in
@@ -287,35 +362,21 @@ struct SecretEntryView: View {
     /// The authenticator seed field shows.
     private var withSeed: Bool { get { draft.withSeed } nonmutating set { draft.withSeed = newValue } }
     /// The last problem or the next step, in orange.
-    @State private var ownMessage: String?
-    private var message: String? {
-        get { kept.map(\.message) ?? ownMessage }
-        nonmutating set { if let kept { kept.message = newValue } else { ownMessage = newValue } }
-    }
-    @State private var ownBusy = false
-    private var busy: Bool {
-        get { kept?.busy ?? ownBusy }
-        nonmutating set { if let kept { kept.busy = newValue } else { ownBusy = newValue } }
-    }
+    private var message: String? { get { held.message } nonmutating set { held.message = newValue } }
+    /// What runs now (`SecretFormRun`).
+    private var run: SecretFormRun { get { held.run } nonmutating set { held.run = newValue } }
+    /// A press runs: the form's controls wait.
+    private var busy: Bool { run.busy }
     /// His save, or his answer with a key of the list, passed the checks that end with a line of their own and has not
     /// ended (`KeySaveLook.of`).
-    @State private var ownSaving = false
-    private var saving: Bool {
-        get { kept?.saving ?? ownSaving }
-        nonmutating set { if let kept { kept.saving = newValue } else { ownSaving = newValue } }
-    }
+    private var saving: Bool { run.ring }
     /// The owner saw that the catalog has this name (the orange line of `SameName`) and pressed Save again.
     private var sameName: String? { get { draft.sameName } nonmutating set { draft.sameName = newValue } }
-    /// One secret of the catalog that fits the request: an earlier save can answer it.
-    private struct Fit: Identifiable {
-        let login: String
-        let entry: TeamLogin
-        var id: String { login }
-    }
-    @State private var fitting: [Fit] = []
+    /// The secrets of the catalog that fit the request: an earlier save can answer it.
+    private var fitting: [SecretFormFit] { get { held.fitting } nonmutating set { held.fitting = newValue } }
     /// The owner says no to the request with one press of Decline: no reason, no second step (the owner, 30 October
-    /// 2026: "remove the option, pressing decline should be enough").
-    @State private var declineID = UUID()
+    /// 2026: "remove the option, pressing decline should be enough"). One id for both builds of a card.
+    private var declineID: UUID { get { held.declineID } nonmutating set { held.declineID = newValue } }
     /// **The secret's note**, which the request gave: the field's words (`showsNote`).
     private var secretNote: String { get { draft.secretNote } nonmutating set { draft.secretNote = newValue } }
     private var noteWordsField: Binding<String> { Binding(get: { secretNote }, set: { secretNote = $0 }) }
@@ -325,13 +386,11 @@ struct SecretEntryView: View {
     /// They close the request and go to the agent that asked, which asks again.
     private var clarifying: Bool { get { draft.clarifying } nonmutating set { draft.clarifying = newValue } }
     private var clarifyText: String { get { draft.clarifyText } nonmutating set { draft.clarifyText = newValue } }
-    @State private var clarifyID = UUID()
+    private var clarifyID: UUID { get { held.clarifyID } nonmutating set { held.clarifyID = newValue } }
     @FocusState private var clarifyFocused: Bool
     /// He pressed the link now: the field takes the cursor once it stands. Words that come back from memory do not
     /// take it: a field that takes the cursor selects its words, and his next key would take their place.
     @State private var cursorToWords = false
-    /// His words go to the hub: the wait says "Sending…", where a save says "Saving…".
-    private var sendingWords: Bool { get { draft.sendingWords } nonmutating set { draft.sendingWords = newValue } }
     /// **The words that he wrote and did not send, by the request, in memory only**: the request at hand is a new view
     /// each time it comes to hand, and words that he wrote there were gone after a click on another card. They are
     /// never written to a file, as the drafts of an answer are (`FleetStore.answers`), because a key that he pasted
@@ -350,11 +409,7 @@ struct SecretEntryView: View {
     private let client = HubClient()
     /// The central vault's key, which the form seals to, read as it opens and at each Try again; nil while it is not
     /// known, and Save waits for it.
-    @State private var ownCentral: String?
-    private var central: String? {
-        get { kept.map(\.central) ?? ownCentral }
-        nonmutating set { if let kept { kept.central = newValue } else { ownCentral = newValue } }
-    }
+    private var central: String? { get { held.central } nonmutating set { held.central = newValue } }
     /// The reference of a central save that the hub did not confirm: the same Save again goes under it, so a save that
     /// did reach the catalog is not added twice. Any change of the fields drops it.
     private var centralLogin: String? { get { draft.centralLogin } nonmutating set { draft.centralLogin = newValue } }
@@ -375,11 +430,8 @@ struct SecretEntryView: View {
         self.store = store; self.preset = preset; self.compact = compact; self.onDone = onDone
         self.note = note; self.again = again; self.onLook = onLook; self.kept = kept
         _hub = State(initialValue: store.hub); _database = State(initialValue: store.state?.db)
-        // The form shows at once and waits for the central vault's key before Save; a hub without it shows the row.
-        _ownPhase = State(initialValue: store.state?.ui_features?.contains(CentralVault.feature) == true ? .form : .noVault)
         var login = Self.blank(preset)
         if let key = preset.key { login.password = key }
-        _ownLogin = State(initialValue: login)
         // The words of requests of this hub that are no longer open go: nothing shows them again. While the reading left
         // out an item that does not decode, a request that it does not show at all keeps them: it can be that one
         // (`leavesNeedsOut`).
@@ -390,9 +442,12 @@ struct SecretEntryView: View {
             !$0.key.hasPrefix(here) || open.contains($0.key) || leftOut && !shown.contains($0.key)
         }
         let words = preset.need.flatMap { Self.clarifyDrafts[Self.draftKey(hub: store.hub, database: store.state?.db, need: $0)] } ?? ""
-        _ownDraft = State(initialValue: SecretFormDraft(access: preset.give, proposed: Set(preset.give.keys),
-                                                        secretNote: NeedSecret.oneLine(preset.note, most: NeedSecret.noteMost),
-                                                        clarifying: !words.isEmpty, clarifyText: words))
+        let draft = SecretFormDraft(access: preset.give, proposed: Set(preset.give.keys),
+                                    secretNote: NeedSecret.oneLine(preset.note, most: NeedSecret.noteMost),
+                                    clarifying: !words.isEmpty, clarifyText: words)
+        // The form shows at once and waits for the central vault's key before Save; a hub without it shows the row.
+        _ownState = State(initialValue: SecretFormState(
+            phase: store.state?.ui_features?.contains(CentralVault.feature) == true ? .form : .noVault, login: login, draft: draft))
     }
 
     /// The hub and the generation of this view, while the store still shows them and its reading is current.
@@ -620,7 +675,7 @@ struct SecretEntryView: View {
     @ViewBuilder private var answerButtons: some View {
         if case .saved(let progress) = phase {
             if !progress.isDone {
-                Button("Try again") { Task { await proceed(progress) } }.buttonStyle(FleetOutlineButtonStyle())
+                Button("Try again") { Task { await retry(progress) } }.buttonStyle(FleetOutlineButtonStyle())
                     .disabled(busy || context == nil).accessibilityIdentifier("secret-retry")
             }
             Button("Done") {
@@ -664,13 +719,13 @@ struct SecretEntryView: View {
             // A key page has no Done and no Try again: Save again sends the same sealed key under the same reference,
             // and the page goes on by itself once the vault has it.
             if !busy && !progress.isDone {
-                Button(saveLabel) { if !SecondClick.isNow { Task { await proceed(progress) } } }.buttonStyle(FleetPrimaryButtonStyle())
+                Button(saveLabel) { if !SecondClick.isNow { Task { await retry(progress) } } }.buttonStyle(FleetPrimaryButtonStyle())
                     .accessibilityIdentifier("secret-save")
             }
         } else if case .saved(let progress) = phase {
             HStack(spacing: 8) {
                 if !progress.isDone {
-                    Button("Try again") { Task { await proceed(progress) } }.buttonStyle(FleetOutlineButtonStyle())
+                    Button("Try again") { Task { await retry(progress) } }.buttonStyle(FleetOutlineButtonStyle())
                         .disabled(busy || context == nil).accessibilityIdentifier("secret-retry")
                 }
                 Button("Done") { onDone(progress.login) }.buttonStyle(FleetPrimaryButtonStyle()).disabled(busy)
@@ -720,8 +775,8 @@ struct SecretEntryView: View {
             TextField(String(l10n: "Message to \(need?.by.agentLabel ?? String(l10n: "the agent"))"), text: Binding(get: { clarifyText }, set: { clarifyText = $0 }), axis: .vertical)
                 .focused($clarifyFocused)
                 .accessibilityIdentifier("secret-clarify-words")
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    if press.modifiers.contains(.shift) { return .ignored }
+                .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                    if let kept = ComposerReturn.keeps(press) { return kept }
                     if canClarify { Task { await clarify() } }
                     return .handled
                 }
@@ -777,19 +832,18 @@ struct SecretEntryView: View {
         return KeySaveLook.of(done: nil, busy: busy, saving: saving)
     }
 
-    @State private var ownMark = KeyValueMark()
-    /// The mark at the start of the part's row (`KeyValueMark`), in its card's item.
-    private var valueMark: KeySaveLook? { kept?.mark.look ?? ownMark.look }
+    /// The mark at the start of the part's row (`KeyValueMark`), in the form's state.
+    private var valueMark: KeySaveLook? { held.mark.look }
     /// A change of the mark, in the key save's one short motion. **VoiceOver says "Saved" as the check comes**, as on a
     /// key card (`NeedRequestCard.took`): Replace, which had the focus, is disabled while the save runs, and nothing
     /// else said that the save ended. Once for each Replace (`KeyValueMark`), also with the card's two builds, which
     /// share the mark (`SecretValueKept`).
     private func mark(_ change: (inout KeyValueMark) -> Void) {
-        let now = kept?.mark ?? ownMark
+        let now = held.mark
         var next = now
         change(&next)
         guard next != now else { return }
-        withAnimation(reduceMotion ? nil : FleetMotion.keySave) { if let kept { kept.mark = next } else { ownMark = next } }
+        withAnimation(reduceMotion ? nil : FleetMotion.keySave) { held.mark = next }
         if next.look == .saved && now.look != .saved { AccessibilityNotification.Announcement(String(l10n: "Saved")).post() }
     }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -809,7 +863,6 @@ struct SecretEntryView: View {
                 .frame(maxWidth: .infinity)
                 .disabled(busy)
                 .onSubmit { if canSave { Task { await save() } } }
-                .onChange(of: login.password) { _, now in if !now.isEmpty { mark { $0.rest() } } }
                 .accessibilityIdentifier("secret-value")
             HStack(spacing: 8) {
                 if let look = valueMark {
@@ -869,22 +922,43 @@ struct SecretEntryView: View {
     /// for a second, then the moving words, never a spinner. It stood in the actions row, straight in the card over the
     /// page, where moving words made each frame of a card take 241–325 ms (the 28 October rule).
     @ViewBuilder private var waitRow: some View {
-        if busy || (phase == .form && central == nil) {
-            Held { LoadingLine(busy ? (sendingWords ? String(l10n: "Sending…") : String(l10n: "Saving…")) : String(l10n: "Reading Founderizer Vault…"), waits: false).padding(.vertical, 12) }
+        if let words = waitWords {
+            Held { LoadingLine(words, waits: false).padding(.vertical, 12) }
+        }
+    }
+
+    /// The words of the wait: his words go, a save runs, or the vault's key is not known yet (also while it is read).
+    private var waitWords: String? {
+        switch run {
+        case .sending: String(l10n: "Sending…")
+        case .saving, .declining: String(l10n: "Saving…")
+        case .idle, .readingVault: phase == .form && central == nil ? String(l10n: "Reading Founderizer Vault…") : nil
         }
     }
 
     private var form: some View {
         Group { if fieldsAlone { stepFields } else { rows } }
             .disabled(busy)
-            .onChange(of: login.kind) { _, kind in
-                // The other kind's fields go: a password never becomes a key, and the reverse.
-                var fresh = LoginSecret(); fresh.kind = kind
-                login = fresh; withSeed = false; sameName = nil; message = nil
-                dropLevels()
-            }
-            .onChange(of: login.title) { _, _ in sameName = nil; dropLevels() }
-            .onChange(of: login) { _, _ in centralLogin = nil }
+    }
+
+    /// **A change of his in the fields**, in every mode of the form (the part "Value" draws none of `form`, whose
+    /// hooks once held these): another kind takes the other kind's fields away (a password never becomes a key, and the
+    /// reverse); another name ends the line about a name of the list and the levels of that key in the rows; and any
+    /// change drops the reference of a save that the hub did not confirm. A value typed in the part "Value" puts its
+    /// mark at rest.
+    private func edit(_ new: LoginSecret) {
+        let old = login
+        guard new != old else { return }
+        if new.kind != old.kind {
+            var fresh = LoginSecret(); fresh.kind = new.kind
+            login = fresh; withSeed = false; sameName = nil; message = nil
+            dropLevels()
+        } else {
+            login = new
+            if new.title != old.title { sameName = nil; dropLevels() }
+        }
+        centralLogin = nil
+        if preset.valuePart, !new.password.isEmpty { mark { $0.rest() } }
     }
 
     /// The rows of the form; in a request's card, with its values after one column of the titles where the widest value
@@ -1119,7 +1193,12 @@ struct SecretEntryView: View {
         return login
     }
 
-    private func clear() { login = Self.blank(preset); sameName = nil; withSeed = false }
+    /// The form's fields as the preset opens them: no value, no line about a name, no levels of a key in the rows, and
+    /// no reference of a save that the hub did not confirm.
+    private func clear() {
+        login = Self.blank(preset); sameName = nil; withSeed = false; centralLogin = nil
+        dropLevels()
+    }
 
     /// The Note field holds no more than the hub takes (`NeedSecret.noteMost`, by `NeedSecret.noteLength`), so what he
     /// reads there is what goes; and the line about a key in the note leaves once the note holds none.
@@ -1137,23 +1216,28 @@ struct SecretEntryView: View {
     /// The central vault's key, read as the form opens and at each Try again: while the hub serves the vault and names
     /// the very key this Mac pinned at Set up, the form saves there. Otherwise nothing can be saved, and the row says
     /// that the vault does not answer. What came of a save stays.
+    ///
+    /// One read at a time, and none while a press runs (`SecretFormState.startVaultRead`); a press that comes while it
+    /// reads takes the form, and the read's end then changes nothing. The read is a task of its own, so a build of the
+    /// card that goes (`fleetModal`) does not cancel it under the other one, which waits for its key.
     private func start() async {
-        if case .saved(_) = phase { return }
-        var recipient: String?
-        if features.contains(CentralVault.feature), let context,
-           let reading = try? await VaultClient().reading(hub: context.hub, database: context.db), let fleet = reading.fleetID {
-            recipient = reading.trusted(pin: CentralVaultPins.recipient(hub: context.hub, fleet: fleet))
+        guard let number = held.startVaultRead() else { return }
+        let features = features, context = context
+        let read = Task { () -> String? in
+            guard features.contains(CentralVault.feature), let context,
+                  let reading = try? await VaultClient().reading(hub: context.hub, database: context.db),
+                  let fleet = reading.fleetID else { return nil }
+            return reading.trusted(pin: CentralVaultPins.recipient(hub: context.hub, fleet: fleet))
         }
-        if case .saved(_) = phase { return }
-        central = recipient
-        phase = recipient == nil ? .noVault : .form
+        let recipient = await read.value
+        held.vaultRead(number, recipient)
     }
 
     /// The catalog's secrets that fit the request, read when a request's form opens.
     private func readFits() async {
         guard preset.replace == nil, let asked = need?.secret, let context, let team = try? await client.team(hub: context.hub, database: context.db) else { return }
         fitting = (team.logins ?? [:]).filter { $0.value.isAPIKey == (asked.kind == .apiKey) && asked.fits(title: $0.value.name) }
-            .sorted { $0.key < $1.key }.map { Fit(login: $0.key, entry: $0.value) }
+            .sorted { $0.key < $1.key }.map { SecretFormFit(login: $0.key, entry: $0.value) }
     }
 
     private func save() async {
@@ -1168,8 +1252,8 @@ struct SecretEntryView: View {
         if showsNote, holdsKey(noteWords) { message = Self.keyInNote; noteOpened = true; return }
         guard let context else { message = String(l10n: "No current status of this hub. Nothing was sent."); return }
         guard let central else { phase = .noVault; return }
-        busy = true
-        defer { busy = false; saving = false }
+        guard held.press(.saving(ring: false)) else { return }
+        defer { run = .idle }
         let title = login.title, kind = login.kind, variable = login.variable
         var grants = chosen
         // The key of the list whose value this save replaces: the one API key with this variable name.
@@ -1222,7 +1306,7 @@ struct SecretEntryView: View {
         } catch { message = String(l10n: "The hub did not answer for this save. Nothing was sent. \(text(error))"); return }
         // **The ring from here** (`KeySaveLook`): a line of its own above (a key of the same name, a full list, no
         // answer) ends the save with the form open, and a ring for that one round trip only made the card jump.
-        saving = true
+        run = .saving(ring: true)
         await saveCentral(to: central, context: context, title: title, kind: kind, variable: variable, grants: grants,
                           replacing: replacing)
     }
@@ -1281,9 +1365,9 @@ struct SecretEntryView: View {
 
     /// A secret of the catalog answers the request: the agents that the owner chose get it, then the request its answer.
     private func answerWith(_ reference: String, entry: TeamLogin) async {
-        guard !busy else { return }
-        busy = true         // the rows do not change while the levels are read again
-        defer { busy = false; saving = false }
+        // the rows do not change while the levels are read again
+        guard held.press(.saving(ring: false)) else { return }
+        defer { run = .idle }
         let kind: LoginSecret.Kind = entry.isAPIKey ? .apiKey : .login
         // While the rows show the levels of now of this very key (after a Save that found the name), the answer is
         // what the rows say against those levels, as for the Save that replaces: a row that he set to no access takes
@@ -1312,7 +1396,7 @@ struct SecretEntryView: View {
         let goes = showsNote && need?.secret?.noteGoes(to: entry) == true
         if goes, holdsKey(noteWords) { message = Self.keyInNote; noteOpened = true; return }
         let noted = goes ? noteWords : nil
-        saving = true       // the ring, past the line of a note that looks like a key
+        run = .saving(ring: true)       // the ring, past the line of a note that looks like a key
         clear()
         let progress = SecretProgress(login: reference, title: entry.name, kind: kind, grants: grants, need: preset.need, note: noted,
                                       tell: nil)
@@ -1323,13 +1407,11 @@ struct SecretEntryView: View {
     /// The steps after the registration, each once: the sealed value to the central vault, the grants, each signed with
     /// the owner key first (`GrantSigning`), the answer of the request and the message to the chat's agent. A step that
     /// is done is not done again; Try again runs the rest. Nothing follows a save before the vault has its value: an
-    /// agent told of a secret that is in no vault would ask for it in vain.
+    /// agent told of a secret that is in no vault would ask for it in vain. It runs in the save's own run (`save`,
+    /// `answerWith`, `retry`).
     private func proceed(_ start: SecretProgress) async {
         guard let context else { message = String(l10n: "No current status of this hub. Try again when it answers."); return }
         var progress = start
-        let wasBusy = busy
-        busy = true
-        defer { busy = wasBusy }
         message = nil
         let secrets = SecretsClient(), installation = store.installation
         if let sealed = progress.sealed {
@@ -1415,10 +1497,18 @@ struct SecretEntryView: View {
         // done before the read of the hub: a read that took longer than the check stands draws it no second time.
         if preset.valuePart && progress.isDone {
             mark { $0.take(.saved) }
-            saving = false
+            run = .saving(ring: false)
             phase = .form
             onDone(progress.login)
         }
+    }
+
+    /// **Try again after a save** (and a key page's Save again): the steps that are not done, as a save of its own run
+    /// with its ring, where it once ran inside whatever run stood and left the ring off.
+    private func retry(_ progress: SecretProgress) async {
+        guard held.press(.saving(ring: true)) else { return }
+        defer { run = .idle }
+        await proceed(progress)
     }
 
     /// The owner's message in the chat that Add secret was opened from: the secret's name and reference, who holds it
@@ -1451,9 +1541,8 @@ struct SecretEntryView: View {
 
     /// The owner says no to the request. The agent reads the hub's words: not given, and not to ask for it in words.
     private func decline() async {
-        guard let need = preset.need, let context else { return }
-        busy = true
-        defer { busy = false }
+        guard let need = preset.need, let context, held.press(.declining) else { return }
+        defer { run = .idle }
         message = nil
         do {
             _ = try await SecretsClient().decline(hub: context.hub, database: context.db, client: store.installation, need: need,
@@ -1475,8 +1564,8 @@ struct SecretEntryView: View {
         guard let need = preset.need, let context, canClarify else { return }
         let words = clarifyWords
         if holdsKey(words) { message = Self.keyInWords; return }
-        busy = true; sendingWords = true
-        defer { busy = false; sendingWords = false }
+        guard held.press(.sending) else { return }
+        defer { run = .idle }
         message = nil
         do {
             _ = try await SecretsClient().clarify(hub: context.hub, database: context.db, client: store.installation, need: need,

@@ -24,6 +24,10 @@ struct LocalProofPageTests {
         #expect(!page.seen)
         #expect(try await read(address, method: "POST").0 == 200)
         #expect(page.seen)
+        // One page, one listener: a second start gives the same address, and a page that stopped never listens again.
+        #expect(try page.start() == address)
+        page.stop()
+        #expect(throws: (any Error).self) { try page.start() }
     }
 
     @Test func aWrongAddressProvesNothing() async throws {

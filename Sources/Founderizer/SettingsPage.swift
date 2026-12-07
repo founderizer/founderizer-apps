@@ -107,11 +107,10 @@ struct SettingsPage: View {
     ///
     /// The store keeps it (`FleetStore.reading`), so both sections are there in the first frame when he comes back.
     private var channels: ChatAppsSnapshot? { store.reading(AgentPage.channelsName) }
-    /// When General first asked for the channels, and whether that read has answered. Until it has, General draws
-    /// neither of its sections, for at most a second, so the two come in one frame: Channels came 311 ms after
-    /// Notifications on the owner's Mac.
-    @State private var asked: ContinuousClock.Instant?
-    @State private var answered = false
+    /// When General first asked for the channels on this hub, and whether that read has answered (`GeneralReadGate`).
+    /// Until it has, General draws neither of its sections, for at most a second, so the two come in one frame:
+    /// Channels came 311 ms after Notifications on the owner's Mac.
+    @State private var gate = GeneralReadGate.idle
     /// Owner feature `default_models`: each provider's default and the models that its servers report, read by the
     /// page for the same reason as the channels, and kept by the store.
     private var defaults: DefaultModelsPage? {
@@ -178,8 +177,8 @@ struct SettingsPage: View {
             // keyboard, and the responder chain reached the view that had just gone (`swift_abortRetainUnowned`,
             // 22 October 2026). The reading below follows the generation; the view does not.
             .id("\(store.hub)/\(shown.rawValue)")
-            // The page of a section that he opens fades in beside the sidebar, which stays (`arrives`).
-            .arrives(with: store.destination.part)
+            // The page of a section that he opens stands beside the sidebar, which stays, in the frame he opens it (the
+            // owner's decision A1, 6 December 2026): it faded in over 0.15 s.
             .pageNotices(store)
             // The title and the header's button stand where every page has them (`columnPull`).
             .environment(\.columnPull, (FleetStyle.pageSidebarWidth + 1) / 2)
@@ -191,7 +190,8 @@ struct SettingsPage: View {
             // the company's rows stand in Your profile: no read while there is no section to hold them
             let teams = own && features.contains(CompanyProfile.feature)
             guard shown == .general, chat || models || own else { return }
-            asked = .now
+            let key = gateKey
+            gate.ask(key)
             while !Task.isCancelled {
                 if let db = store.state?.db {
                     let hub = store.hub, start = store.pageReadStart()
@@ -213,7 +213,7 @@ struct SettingsPage: View {
                         if let freshCompany, store.state?.db == db, companyWrites.accepts(companyMark) { company = freshCompany }
                     }
                 }
-                if !Task.isCancelled { answered = true }
+                if !Task.isCancelled { gate.answer(key) }
                 do { try await store.nap(15) } catch { return }
             }
         }
@@ -234,10 +234,18 @@ struct SettingsPage: View {
             + "\(features.contains(OwnerProfile.feature))/\(features.contains(CompanyProfile.feature))"
     }
 
+    /// The gate's key: the hub and the section. **Not the generation**: each write of his gives the fleet a new one, and
+    /// General held whole for a second after each save on it would blank the page he writes in. **Not the readings that
+    /// the hub offers** either: a reading that comes while General shows (`company`, when the fleet gets Teams) adds its
+    /// section to the ones there, and a wait would build them all again, with a half-typed Name sent, its cursor lost and
+    /// an open provider card closed.
+    private var gateKey: String { "\(store.hub)/\(shown.rawValue)" }
+    private var shown: SettingsTab { SettingsTab.available(features: store.state?.ui_features ?? []).contains(tab) ? tab : .general }
+
     /// The channels or the default models are offered and not read yet on this page.
     private var channelsWait: Bool {
         let features = store.state?.ui_features ?? []
-        return !answered && (features.contains(ChatApps.feature) && channels == nil ||
+        return !gate.answered(gateKey) && (features.contains(ChatApps.feature) && channels == nil ||
                              features.contains(DefaultModels.feature) && defaults == nil ||
                              features.contains(OwnerProfile.feature) && profile == nil ||
                              features.contains(OwnerProfile.feature) && features.contains(CompanyProfile.feature)
@@ -252,7 +260,7 @@ struct SettingsPage: View {
     /// the generation is this app's own concurrency token and is nowhere he reads, which is where a token belongs.
     @ViewBuilder private var general: some View {
         if channelsWait {
-            if let asked { Held(since: asked) { sections } }
+            if let asked = gate.since(gateKey) { Held(since: asked) { sections } }
         } else {
             sections
         }
@@ -314,6 +322,39 @@ struct SettingsPage: View {
     }
 }
 
+/// **General's wait for its first readings, on one key** (`SettingsPage.gateKey`: the hub and the section): asked when the
+/// page's loop starts on a key, answered when its first round ends. Another key is neither asked nor answered, so the page
+/// of another hub waits for its own first round, and its sections come in one frame as on a first visit; the answer of a
+/// round of the key before counts for nothing. A reading that the hub offers later on the same key gets no wait.
+enum GeneralReadGate: Equatable {
+    case idle
+    case asked(key: String, since: ContinuousClock.Instant)
+    case answered(key: String, since: ContinuousClock.Instant)
+
+    /// The loop starts on `key`: a new key waits again from now; the same key keeps what it had (the loop starts again
+    /// at each new generation and at each change of the readings that the hub offers, which is no new visit).
+    mutating func ask(_ key: String, at now: ContinuousClock.Instant = .now) {
+        if since(key) == nil { self = .asked(key: key, since: now) }
+    }
+
+    /// The first round on `key` ended.
+    mutating func answer(_ key: String) {
+        if case .asked(let asked, let since) = self, asked == key { self = .answered(key: key, since: since) }
+    }
+
+    /// When the page first asked on `key`, or nil while it has not.
+    func since(_ key: String) -> ContinuousClock.Instant? {
+        switch self {
+        case .asked(let asked, let since) where asked == key, .answered(let asked, let since) where asked == key: since
+        default: nil
+        }
+    }
+
+    func answered(_ key: String) -> Bool {
+        if case .answered(let answered, _) = self { answered == key } else { false }
+    }
+}
+
 /// The provider whose card shows over Settings › General, by its runtime.
 private struct ShownProvider: Identifiable { let id: String }
 
@@ -332,17 +373,8 @@ private struct DefaultModelsSection: View {
     @Bindable var store: FleetStore
     let page: DefaultModelsPage
     let reloaded: (DefaultModelsPage) -> Void
-    @State private var states: [String: SaveState] = [:]
-    /// The newest value of each row that the hub's page does not hold yet: on its way, waiting behind the one on its
-    /// way, or not saved (refused, or with no answer) and kept for Try again.
-    @State private var wanted: [String: ModelDefault] = [:]
-    /// The request of a save that got no answer, which Try again sends again as the same request.
-    @State private var unanswered: [String: String] = [:]
-    /// The rows with a save on its way: one at a time each, so two quick picks cannot pass each other.
-    @State private var sending: Set<String> = []
-    /// When each row's last save was answered: a page that still lacks that value well after it was changed elsewhere.
-    @State private var answered: [String: Date] = [:]
-    @State private var saves: [String: Int] = [:]
+    /// Each row's save, from his pick to a page that holds it (`DefaultModelSaves`).
+    @State private var saves = DefaultModelSaves()
     /// The provider whose card is open.
     @State private var open: ShownProvider?
     private static let client = DefaultModelsClient()
@@ -351,7 +383,23 @@ private struct DefaultModelsSection: View {
         FormSection("Default models") {
             ForEach(page.runtimes, id: \.self) { runtime in row(runtime) }
         }
-        .onChange(of: page.defaults) { _, defaults in settle(defaults) }
+        // Each page that the store keeps, also one with the values of the page before (the page's loop keeps an
+        // unchanged page with no change to watch): a saved value whose 10 seconds ended before a page read after its
+        // answer came waits for such a page.
+        .onChange(of: store.readingKept(DefaultModelsSection.pageName)) {
+            if let newest: DefaultModelsPage = store.reading(DefaultModelsSection.pageName) { saves.settle(newest.defaults) }
+        }
+        // The rows' clock: Saved goes after its 3 seconds, and a page that still lacks a saved value 10 seconds after
+        // its answer shows the hub's. It runs whether or not a new page came. It reads the store's page, the newest,
+        // with when the store kept it: a page read before the answer decides nothing. It ends with the view.
+        .task(id: saves.deadline) {
+            guard let deadline = saves.deadline else { return }
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            let newest: DefaultModelsPage? = store.reading(DefaultModelsSection.pageName)
+            saves.tick(now: max(.now, deadline), defaults: (newest ?? page).defaults,
+                       read: store.readingDate(DefaultModelsSection.pageName))
+        }
         .fleetModal(item: $open) { card($0.id) }
         // `-openProvider <runtime>` opens one provider's card, so that it can be looked at without a click to it, as
         // `-openResource` opens a repository's.
@@ -363,7 +411,7 @@ private struct DefaultModelsSection: View {
     private func row(_ runtime: String) -> some View {
         let words = summary(runtime)
         return Button { open = ShownProvider(id: runtime) } label: {
-            FormRow(providerName(runtime), mark: ProviderIcon(runtime: runtime, size: 18), warning: states[runtime]?.failure) {
+            FormRow(providerName(runtime), mark: ProviderIcon(runtime: runtime, size: 18), warning: saves.mark(runtime)?.failure) {
                 HStack(spacing: 8) {
                     Text(words).foregroundStyle(FleetStyle.muted).lineLimit(1)
                     Image(systemName: "chevron.right").font(IconMetrics.symbol(11, weight: .semibold)).foregroundStyle(FleetStyle.muted)
@@ -395,7 +443,7 @@ private struct DefaultModelsSection: View {
                 ProviderIcon(runtime: runtime, size: 30)
                 Text(providerName(runtime)).font(FormMetrics.title).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 12)
-                SaveMark(state: states[runtime]) { retry(runtime) }
+                SaveMark(state: saves.mark(runtime)) { retry(runtime) }
                 Button("Done") { open = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("default-models-done")
             }
@@ -419,7 +467,7 @@ private struct DefaultModelsSection: View {
                         .disabled(!store.writesNow).accessibilityIdentifier("default-effort-\(runtime)")
                 }
             }
-            if let failure = states[runtime]?.failure {
+            if let failure = saves.mark(runtime)?.failure {
                 Text(failure).font(FormMetrics.detail).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
@@ -442,80 +490,210 @@ private struct DefaultModelsSection: View {
     }
 
     /// The value on its way; the hub's once a save of it failed, beside Try again, which sends the failed one again.
-    private func shown(_ runtime: String) -> ModelDefault {
-        if states[runtime]?.failure == nil, let value = wanted[runtime] { return value }
-        return page.defaults[runtime] ?? ModelDefault()
-    }
+    private func shown(_ runtime: String) -> ModelDefault { saves.shown(runtime, page: page.defaults[runtime]) }
 
     private func choose(_ runtime: String, _ value: ModelDefault) {
         guard store.writesNow else { return }
-        wanted[runtime] = value
-        unanswered[runtime] = nil
-        states[runtime] = .saving
-        if !sending.contains(runtime) { Task { await drain(runtime) } }
+        if saves.choose(runtime, value) { Task { await drain(runtime) } }
     }
 
     private func retry(_ runtime: String) {
-        guard store.writesNow, wanted[runtime] != nil, !sending.contains(runtime) else { return }
-        states[runtime] = .saving
-        Task { await drain(runtime) }
+        guard store.writesNow else { return }
+        if saves.retry(runtime) { Task { await drain(runtime) } }
     }
 
     /// The saves of one row, one at a time: a value that he picked while one was on its way goes next, and only the
-    /// newest one's answer marks the row.
+    /// newest one's answer marks the row. **One drain for each row**: a drain runs while the row is `sending`, and only
+    /// the drain that `choose` or `retry` started; it ends after the read of the page that follows the newest answer, so
+    /// a pick during that read starts the next drain and no two send at once.
     private func drain(_ runtime: String) async {
-        guard let database = store.state?.db else { states[runtime] = nil; return }
-        sending.insert(runtime)
-        defer { sending.remove(runtime) }
+        guard let database = store.state?.db else { saves.drop(runtime); return }
         var latest: DefaultModelsPage?
-        var sent: ModelDefault?
-        while let value = wanted[runtime], value != sent {
-            sent = value
-            let id = unanswered[runtime] ?? UUID().uuidString.lowercased()
-            states[runtime] = .saving
+        while case .sending(let value, let id, _)? = saves.rows[runtime] {
             do {
                 _ = try await Self.client.save(hub: store.hub, database: database, client: store.installation,
                                                runtime: runtime, value: value, requestID: id)
-                unanswered[runtime] = nil
-                guard wanted[runtime] == value else { continue }        // a newer value waits: it goes next
-                answered[runtime] = .now
-                let save = saves[runtime, default: 0] + 1
-                saves[runtime] = save
-                states[runtime] = .saved
-                Task { try? await Task.sleep(for: .seconds(3)); if saves[runtime] == save, states[runtime] == .saved { states[runtime] = nil } }
+                guard !saves.answered(runtime, value, at: .now) else { continue }   // a newer value waits: it goes next
                 // The row keeps its value until a page that holds it comes: this read, or the page's next one.
                 if let fresh = try? await Self.client.read(hub: store.hub, database: database), store.state?.db == database {
                     latest = fresh
                     reloaded(fresh)
                 }
+                break
             } catch let HubError.refusal(refused) {
-                guard wanted[runtime] == value else { continue }
-                states[runtime] = .failed(refused.words)
+                guard saves.failed(runtime, value, .refused(refused.words)) else { break }
             } catch {
-                guard wanted[runtime] == value else { continue }
-                unanswered[runtime] = id
-                states[runtime] = .failed(String(l10n: "The hub has not answered. Try again sends the same request."))
+                guard saves.failed(runtime, value, .unanswered(id)) else { break }
             }
         }
         // The page that this save read came while the row still sent, so `settle` passed it over: it does it now.
-        sending.remove(runtime)
-        if let latest { settle(latest.defaults) }
+        if let latest { saves.settle(latest.defaults) }
         await store.refresh()
     }
 
+    /// The store's name of the page (`SettingsPage.defaults`), which the rows' clock reads.
+    static let pageName = "defaults.page"
+}
+
+/// **The saves of Settings › General › Default models**, one row for each runtime, from his pick to a page that holds it.
+/// One case at a time for each row: a save on its way (with the newer pick that goes after it), saved and waiting for a
+/// page that holds it, refused, sent with no answer (Try again sends the same request), or changed elsewhere. No row: the
+/// hub's page shows.
+struct DefaultModelSaves: Equatable {
+    enum Row: Equatable {
+        /// `sent` is on its way as request `requestID`; `next` is a newer pick, which goes when it is answered.
+        case sending(sent: ModelDefault, requestID: String, next: ModelDefault?)
+        /// The hub took `value` at `at`; Saved shows while `marked`, and the row shows `value` until a page holds it.
+        case saved(ModelDefault, at: Date, marked: Bool)
+        /// Saved at `at`, and its 10 seconds ended with no page read after its answer (the read after the save
+        /// failed): the row shows `value`, with no mark and no clock, until such a page comes and decides.
+        case waitsForPage(ModelDefault, at: Date)
+        /// A page holds the saved value, and Saved still shows for the rest of its 3 seconds.
+        case settled(at: Date)
+        case refused(ModelDefault, words: String)
+        case unanswered(ModelDefault, requestID: String)
+        /// A page lacked the saved value 10 seconds after its answer: the hub's value shows.
+        case changedElsewhere
+    }
+
+    /// How a save that did not go ended.
+    enum Failure: Equatable { case refused(String), unanswered(String) }
+
+    static let markSeconds: TimeInterval = 3
+    static let elsewhereSeconds: TimeInterval = 10
+    static let unansweredWords = String(l10n: "The hub has not answered. Try again sends the same request.")
+
+    private(set) var rows: [String: Row] = [:]
+    /// The ids of new requests: a test gives fixed ones.
+    var newID: () -> String = { UUID().uuidString.lowercased() }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.rows == rhs.rows }
+
+    /// The row's mark beside Done and its warning.
+    func mark(_ runtime: String) -> SaveState? {
+        switch rows[runtime] {
+        case .sending?: .saving
+        case .saved(_, _, let marked)?: marked ? .saved : nil
+        case .waitsForPage?: nil
+        case .settled?: .saved
+        case .refused(_, let words)?: .failed(words)
+        case .unanswered?: .failed(Self.unansweredWords)
+        case .changedElsewhere?: .changedElsewhere
+        case nil: nil
+        }
+    }
+
+    /// The value the row shows: the one on its way or saved; the hub's once a save of it failed.
+    func shown(_ runtime: String, page: ModelDefault?) -> ModelDefault {
+        switch rows[runtime] {
+        case .sending(let sent, _, let next)?: next ?? sent
+        case .saved(let value, _, _)?, .waitsForPage(let value, _)?: value
+        default: page ?? ModelDefault()
+        }
+    }
+
+    /// The next moment that the rows' clock changes a row: the end of a Saved mark, or the end of a saved value's wait.
+    var deadline: Date? {
+        rows.values.compactMap { row -> Date? in
+            switch row {
+            case .saved(_, let at, let marked): at.addingTimeInterval(marked ? Self.markSeconds : Self.elsewhereSeconds)
+            case .settled(let at): at.addingTimeInterval(Self.markSeconds)
+            default: nil
+            }
+        }.min()
+    }
+
+    /// He picked `value`: true when a drain must start, false when one is on its way and the value goes after it.
+    mutating func choose(_ runtime: String, _ value: ModelDefault) -> Bool {
+        if case .sending(let sent, let id, _)? = rows[runtime] {
+            rows[runtime] = .sending(sent: sent, requestID: id, next: value == sent ? nil : value)
+            return false
+        }
+        rows[runtime] = .sending(sent: value, requestID: newID(), next: nil)
+        return true
+    }
+
+    /// Try again: a refused value as a new request, one with no answer as the same request. True when a drain must start.
+    mutating func retry(_ runtime: String) -> Bool {
+        switch rows[runtime] {
+        case .refused(let value, _)?: rows[runtime] = .sending(sent: value, requestID: newID(), next: nil)
+        case .unanswered(let value, let id)?: rows[runtime] = .sending(sent: value, requestID: id, next: nil)
+        default: return false
+        }
+        return true
+    }
+
+    /// The hub took `value`: true when a newer pick goes next (the row stays `sending`), false when the row is saved.
+    mutating func answered(_ runtime: String, _ value: ModelDefault, at: Date) -> Bool {
+        guard case .sending(let sent, _, let next)? = rows[runtime], sent == value else { return false }
+        if let next {
+            rows[runtime] = .sending(sent: next, requestID: newID(), next: nil)
+            return true
+        }
+        rows[runtime] = .saved(value, at: at, marked: true)
+        return false
+    }
+
+    /// A save of `value` did not go: true when a newer pick goes next, false when the row says the failure.
+    mutating func failed(_ runtime: String, _ value: ModelDefault, _ failure: Failure) -> Bool {
+        guard case .sending(let sent, _, let next)? = rows[runtime], sent == value else { return false }
+        if let next {
+            rows[runtime] = .sending(sent: next, requestID: newID(), next: nil)
+            return true
+        }
+        switch failure {
+        case .refused(let words): rows[runtime] = .refused(value, words: words)
+        case .unanswered(let id): rows[runtime] = .unanswered(value, requestID: id)
+        }
+        return false
+    }
+
+    /// No save can go (no generation): the row shows the hub's value.
+    mutating func drop(_ runtime: String) { rows[runtime] = nil }
+
     /// A page that holds a row's value ends its wait, and also a save with no answer that took effect. One that still
-    /// lacks a saved value ten seconds after the answer shows the hub's: it was changed elsewhere.
-    private func settle(_ defaults: [String: ModelDefault]) {
-        for (runtime, value) in wanted where !sending.contains(runtime) {
-            if (defaults[runtime] ?? ModelDefault()) == value {
-                wanted[runtime] = nil
-                unanswered[runtime] = nil
-                if states[runtime]?.failure != nil { states[runtime] = nil }
-            } else if states[runtime]?.failure == nil, let at = answered[runtime], Date.now.timeIntervalSince(at) > 10 {
-                wanted[runtime] = nil
-                states[runtime] = .changedElsewhere
+    /// lacks a saved value ten seconds after the answer shows the hub's: it was changed elsewhere. **Only a page read
+    /// after the answer says so** (`read`, when the store kept the page; nil for a page that comes now): a page from
+    /// before the save lacks the value too, and the row then waits for a newer one (`waitsForPage`).
+    mutating func settle(_ defaults: [String: ModelDefault], now: Date = .now, read: Date? = nil) {
+        let read = read ?? now
+        for (runtime, row) in rows {
+            let holds = { (value: ModelDefault) in (defaults[runtime] ?? ModelDefault()) == value }
+            switch row {
+            case .saved(let value, let at, let marked):
+                if holds(value) {
+                    rows[runtime] = marked ? .settled(at: at) : nil
+                } else if now.timeIntervalSince(at) >= Self.elsewhereSeconds {
+                    rows[runtime] = read >= at ? .changedElsewhere : .waitsForPage(value, at: at)
+                }
+            case .waitsForPage(let value, let at):
+                if holds(value) {
+                    rows[runtime] = nil
+                } else if read >= at {
+                    rows[runtime] = .changedElsewhere
+                }
+            case .refused(let value, _), .unanswered(let value, _):
+                if holds(value) { rows[runtime] = nil }
+            case .sending, .settled, .changedElsewhere:
+                break
             }
         }
+    }
+
+    /// The rows' clock at `now`, with the newest page's values and when the store kept that page (`read`, nil with no
+    /// page): Saved marks that ended go, and saved values that waited long enough are settled against the page.
+    mutating func tick(now: Date, defaults: [String: ModelDefault], read: Date?) {
+        for (runtime, row) in rows {
+            switch row {
+            case .saved(let value, let at, true) where now.timeIntervalSince(at) >= Self.markSeconds:
+                rows[runtime] = .saved(value, at: at, marked: false)
+            case .settled(let at) where now.timeIntervalSince(at) >= Self.markSeconds:
+                rows[runtime] = nil
+            default:
+                break
+            }
+        }
+        settle(defaults, now: now, read: read ?? .distantPast)
     }
 }
 

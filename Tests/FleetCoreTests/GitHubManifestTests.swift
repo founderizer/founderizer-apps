@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import Network
+#endif
 import Testing
 @testable import FleetCore
 
@@ -51,7 +54,7 @@ struct GitHubManifestTests {
         #expect(GitHubManifest.name(owner: String(repeating: "a", count: 39), suffix: "ffff").count == 34)
     }
 
-    @Test func thePagesAreGitHubsOwn() {
+    @Test func thePagesAreGitHubsOwn() throws {
         #expect(GitHubManifest.newAppPage(owner: "Acme", organization: true, state: "s1").absoluteString
                 == "https://github.com/organizations/Acme/settings/apps/new?state=s1")
         #expect(GitHubManifest.newAppPage(owner: "solo", organization: false, state: "s2").absoluteString
@@ -59,6 +62,15 @@ struct GitHubManifestTests {
         #expect(GitHubManifest.installPage(slug: "acme-founderizer-3f9a")?.absoluteString
                 == "https://github.com/apps/acme-founderizer-3f9a/installations/new")
         #expect(GitHubManifest.installPage(slug: "evil.example/x") == nil)
+        // a login, a slug or a code with a final line end is none: these String-route checks hold that if a pattern
+        // moves to ICU's route (NSRegularExpression), whose `$` also matches before one final line end
+        #expect(GitHubManifest.isLogin("Acme"))
+        for end in ["\n", "\r", "\r\n", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            #expect(!GitHubManifest.isLogin("Acme" + end))
+            #expect(GitHubManifest.installPage(slug: "acme-founderizer-3f9a" + end) == nil)
+            let code = try #require(("abc123" + end).addingPercentEncoding(withAllowedCharacters: .alphanumerics))
+            #expect(GitHubManifest.code(target: "/done?code=\(code)&state=st8", state: "st8") == nil)
+        }
     }
 
     @Test func theStartPageHasNoWordsAndSendsTheFormAsItIs() throws {
@@ -119,6 +131,69 @@ struct GitHubManifestTests {
         let back = try await get("/done?code=abc&state=st8")
         #expect(back.statusCode == 302)
         #expect(back.value(forHTTPHeaderField: "Location") == "https://github.com/apps/x/installations/new?code=abc")
+    }
+
+    /// A browser's request line can come in two TCP pieces: the listener reads on to the line's end instead of
+    /// answering the first piece's "GET /st" with 404, and it starts once.
+    @Test func theListenerReadsARequestThatComesInPiecesAndStartsOnce() async throws {
+        let listener = GitHubManifestListener(state: "st8") { _ in URL(string: "https://github.com/")! }
+        listener.serve("<!doctype html><p>form</p>")
+        let port = try listener.start()
+        defer { listener.stop() }
+        #expect(throws: GitHubManifest.Failure.answer) { try listener.start() }
+        let connection = NWConnection(host: .ipv4(.loopback), port: try #require(NWEndpoint.Port(rawValue: port)), using: .tcp)
+        connection.start(queue: .global())
+        defer { connection.cancel() }
+        for piece in ["GET /st", "art HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"] {
+            try await withCheckedThrowingContinuation { (sent: CheckedContinuation<Void, Error>) in
+                connection.send(content: Data(piece.utf8), completion: .contentProcessed { error in
+                    if let error { sent.resume(throwing: error) } else { sent.resume() }
+                })
+            }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+        let reply: String = try await withCheckedThrowingContinuation { got in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, error in
+                if let error { got.resume(throwing: error) } else { got.resume(returning: String(decoding: data ?? Data(), as: UTF8.self)) }
+            }
+        }
+        #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n") && reply.hasSuffix("<p>form</p>"))
+        listener.stop()
+        #expect(throws: GitHubManifest.Failure.answer) { try listener.start() }
+    }
+
+    /// **Stopping the listener while GitHub's return is converting never cancels the conversion**: GitHub gives the
+    /// App's private key once for each code, so a second press that stops the listener must not cut the trade.
+    @Test func stoppingWhileGitHubsReturnIsConvertingDoesNotCancelTheConversion() async throws {
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = true
+            func set(_ next: Bool) { lock.withLock { value = next } }
+            var current: Bool { lock.withLock { value } }
+        }
+        let cancelled = Flag()
+        let (enteredStream, entered) = AsyncStream.makeStream(of: Void.self)
+        let (finishedStream, finished) = AsyncStream.makeStream(of: Void.self)
+        let listener = GitHubManifestListener(state: "st8") { _ in
+            entered.yield()
+            entered.finish()
+            try? await Task.sleep(for: .milliseconds(150))
+            cancelled.set(Task.isCancelled)
+            finished.yield()
+            finished.finish()
+            return URL(string: "https://github.com/")!
+        }
+        let port = try listener.start()
+        defer { listener.stop() }
+        let connection = NWConnection(host: .ipv4(.loopback), port: try #require(NWEndpoint.Port(rawValue: port)), using: .tcp)
+        connection.start(queue: .global())
+        defer { connection.cancel() }
+        let request = Data("GET /done?code=abc&state=st8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8)
+        connection.send(content: request, completion: .contentProcessed { _ in })
+        for await _ in enteredStream { break }
+        listener.stop()
+        for await _ in finishedStream { break }
+        #expect(!cancelled.current)
     }
     #endif
 }

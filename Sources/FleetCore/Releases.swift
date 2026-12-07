@@ -192,8 +192,13 @@ public struct ReleaseState: Codable, Equatable, Sendable {
         let above = current.flatMap { run in releases.firstIndex { $0.id == run.id } } ?? releases.endIndex
         return releases[..<above].first { $0.isOffered }
     }
-    /// The run that is going on, or the newest one that ended.
-    public var newestRun: ReleaseRow? { releases.first { $0.started_at != nil } }
+    /// The run that is going on, or the newest one that ended, of a release at or above the one this fleet runs
+    /// (`current`). A run of an older release is history: a failed run under a release that the fleet runs now (a new
+    /// hub whose checkout came at a newer `passed` release, which no run took) never stands for the fleet's state.
+    public var newestRun: ReleaseRow? {
+        let upTo = current.flatMap { run in releases.firstIndex { $0.id == run.id } }.map { $0 + 1 } ?? releases.endIndex
+        return releases[..<upTo].first { $0.started_at != nil }
+    }
     /// The release this fleet runs: the newest one a run of it really reached.
     ///
     /// It used to be the release whose revision is the one the fleet stands on now, and a fleet moves past that

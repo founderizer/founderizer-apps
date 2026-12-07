@@ -337,26 +337,57 @@ final class SetupChannel {
         AppFront.pageChange = { [weak store] in store?.shown.change ?? 0 }
         AppFront.watch()
         readRecords()
-        watch()
+        // **One watch of the store's values at a time**: each store that attaches starts a new one, and the watch of
+        // the store before ends at its next change (each new store, a test's too, added a watch for good before).
+        watchRun = UUID()
+        watch(run: watchRun)
         watchWindows()
         board.refresh()
+        // The requests that came before the store go on now.
+        let waiting = storeWaits.values
+        storeWaits = [:]
+        for wait in waiting { wait.deadline.cancel(); wait.resume.resume() }
     }
 
-    /// **The tries of a request that comes before the store**: 100, a tenth of a second apart, then a refusal in
+    /// **The tenths of a second that a request that comes before the store waits for it**: 100, then a refusal in
     /// words. The store is made at the app's start, so a request waits for it only while the app starts (round 2, S6).
+    /// It waits for `attach` itself, which ends each wait at once: no read every tenth of a second any more.
     static let storeTries = 100
 
+    /// The requests that wait for the store (`waitForStore`): each until `attach`, its own end at `storeTries`, or the
+    /// end of its call.
+    private var storeWaits: [UUID: (resume: CheckedContinuation<Void, Never>, deadline: Task<Void, Never>)] = [:]
+
     func answer(_ request: OwnerChannel.Request, value: OwnerChannel.Value?) async -> OwnerChannel.Answer {
-        var tries = Self.storeTries
-        while store == nil && tries > 0 && !Task.isCancelled {
-            tries -= 1
-            try? await Task.sleep(for: .milliseconds(100))
-        }
+        if store == nil { await waitForStore() }
         guard store != nil else { return .refused("The Founderizer app is starting. Call the tool again.") }
         // The one read of the kept records' folders, which began with the store: no answer is made before its end, so
         // none says "no record" of records that were only not read yet.
-        await recordsRead?.value
+        if case .reading(let read) = records { await read.value }
         return await board.answer(request, value: value)
+    }
+
+    /// Waits for the store: until `attach`, at most `storeTries` tenths of a second, and never past the end of the call.
+    private func waitForStore() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (resume: CheckedContinuation<Void, Never>) in
+                guard store == nil, !Task.isCancelled else { return resume.resume() }
+                let deadline = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(100 * Self.storeTries)) } catch { return }
+                    self?.endStoreWait(id)
+                }
+                storeWaits[id] = (resume, deadline)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.endStoreWait(id) }
+        }
+    }
+
+    private func endStoreWait(_ id: UUID) {
+        guard let wait = storeWaits.removeValue(forKey: id) else { return }
+        wait.deadline.cancel()
+        wait.resume.resume()
     }
 
     // ------------------------------------------------------------ the kept records
@@ -379,11 +410,15 @@ final class SetupChannel {
     private var keptFacts: Kept?
     /// **The one read of the two folders, off the main thread** (`KeptRecords.load`, as that type asks of a caller that
     /// wants it there): it begins when the store comes, and each request of the link waits for its end.
-    private var recordsRead: Task<Void, Never>?
-    private var recordsAreRead = false
+    private enum RecordsRead {
+        case notBegun
+        case reading(Task<Void, Never>)
+        case read
+    }
+    private var records = RecordsRead.notBegun
 
     private func readRecords() {
-        guard recordsRead == nil else { return }
+        guard case .notBegun = records else { return }
         // **A change of a record reads the diagnosis again.** The records are no observed values, so `watch()` cannot
         // see them: each write that changed one posts its own notification (`KeptRecords.write`), and that is what
         // moves the diagnosis's number for `last_install` and `builds`.
@@ -392,20 +427,20 @@ final class SetupChannel {
                 Task { @MainActor in self?.board.refresh() }
             }
         }
-        recordsRead = Task.detached(priority: .userInitiated) { [weak self] in
+        records = .reading(Task.detached(priority: .userInitiated) { [weak self] in
             InstallRecords.shared.load()
             BuildRecords.shared.load()
             await MainActor.run {
-                self?.recordsAreRead = true
+                self?.records = .read
                 self?.board.refresh()
             }
-        }
+        })
     }
 
     /// The records' facts for this store's hub, or nil until the folders were read. The hub's address is read from
     /// the store, so the diagnosis's observation watches it.
     private func kept(for store: FleetStore) -> Kept? {
-        guard recordsAreRead else { return nil }
+        guard case .read = records else { return nil }
         let hub = store.hubIsUnset ? nil : store.hub.absoluteString
         let installs = InstallRecords.shared.changes, builds = BuildRecords.shared.changes
         if let keptFacts, keptFacts.installs == installs, keptFacts.builds == builds, keptFacts.hub == hub {
@@ -425,16 +460,20 @@ final class SetupChannel {
 
     /// **Every change of a fact moves its change number**: the store's values that the facts and the diagnosis read are
     /// watched, and each change reads both again (`SetupBoard.refresh`), which ends the waits of the one that changed.
-    /// `lastReadError` is not observed, so `clock` is: it is written once at the end of each read of the hub, so the
-    /// kind of a failure is read again within one read (the plan, decision 4). The diagnosis's own builder runs inside
-    /// the tracking, so each value that it reads is watched (version 2, point 5): the two builds, and the install
-    /// model's plain facts (`linkFacts`), whose changes come through tasks of their own and no `didSet` could catch.
+    /// `lastReadError` is not observed, so `readErrorToken` is: it moves at each change of the kind of the last read's
+    /// failure, so the kind is read again at the read that changed it (the plan, decision 4). The diagnosis's own
+    /// builder runs inside the tracking, so each value that it reads is watched (version 2, point 5): the two builds,
+    /// and the install model's plain facts (`linkFacts`), whose changes come through tasks of their own and no `didSet`
+    /// could catch.
     /// The kept records are the one thing that the tracking cannot see: their own notification reads the diagnosis
-    /// again (`readRecords`).
-    private func watch() {
+    /// again (`readRecords`). `run`: the watch of the store that attached last (`watchRun`); an older one ends.
+    private var watchRun = UUID()
+
+    private func watch(run: UUID) {
+        guard run == watchRun else { return }
         withObservationTracking {
             _ = (store?.setupSnapshot, store?.hubIsUnset, store?.state != nil, store?.firstReadEnded, store?.readsFail,
-                 store?.clock)
+                 store?.readErrorToken)
             _ = store.map { Self.diagnosis(of: $0, kept: kept(for: $0)) }
             // The place reads the destination, the wizards' pages, the first run and the reading: each is watched.
             _ = store.map { Self.place(of: $0) }
@@ -444,8 +483,9 @@ final class SetupChannel {
             _ = store.map { Self.showFacts(of: $0, over: .nothing) }
         } onChange: { [weak self] in
             Task { @MainActor in
-                self?.board.refresh()
-                self?.watch()
+                guard let self, run == self.watchRun else { return }
+                self.board.refresh()
+                self.watch(run: run)
             }
         }
     }
@@ -454,18 +494,22 @@ final class SetupChannel {
     /// once `programsEvery` went by: a read is a few file checks on the main thread, and the facts are read at each
     /// request of the link and at each end of a read of the hub (round 2, S2). By time, not by a count of reads, since
     /// `watch()` reads the facts every 3 seconds.
-    private var programs: [String]?
-    private var programsPage: FirstRunPage??
-    private var programsAt: TimeInterval = 0
+    private struct ProgramsRead {
+        /// The first run's page of the read, or nil for none.
+        let page: FirstRunPage?
+        /// The Mac's uptime at the read.
+        let at: TimeInterval
+        let names: [String]
+    }
+    /// The last read, or nil before the first.
+    private var programs: ProgramsRead?
     static let programsEvery: TimeInterval = 30
 
     private func programsNow(page: FirstRunPage?) -> [String] {
         let now = ProcessInfo.processInfo.systemUptime
-        if let programs, programsPage == .some(page), now - programsAt < Self.programsEvery { return programs }
+        if let programs, programs.page == page, now - programs.at < Self.programsEvery { return programs.names }
         let found = AgentPrograms.found().compactMap { SetupFacts.programNames[$0.rawValue] }.sorted()
-        programs = found
-        programsPage = .some(page)
-        programsAt = now
+        programs = ProgramsRead(page: page, at: now, names: found)
         return found
     }
 
@@ -910,7 +954,9 @@ final class SetupChannel {
     /// place of the fleet's own pages: `showPlace`. The
     /// program then asks macOS too, with `open` (`AppLink.front`), which is the way that worked on a test Mac. The wait
     /// for the wizard has no clock: it ends on the wizard's outcome, on another ask in its place, on the window's going
-    /// (which refuses the ask), or on the end of the call's connection.
+    /// (which refuses the ask), or on the end of the call's connection. **An ask that no wizard can take is refused at
+    /// once**: no first run's window shows (`FirstRunView` keeps its page in the store while it shows, and clears it as
+    /// it goes), so nothing would ever answer it, and the call waited until its connection ended.
     private func show(_ page: String, seen: String) async -> String? {
         guard let store else { return "The Founderizer app is starting. Call setup_show again." }
         if page == "front" {
@@ -921,12 +967,13 @@ final class SetupChannel {
         guard SetupShow.pages.contains(page), let target = FirstRunPage(rawValue: page) else {
             return SetupShow.pageWords
         }
+        guard store.setupSnapshot.shows else { return Self.windowWent }
         let ask = SetupAsk(page: target, seen: seen)
         store.setupAsk = ask
         let once = AskOnce()
         let outcome = await withTaskCancellationHandler {
             await withCheckedContinuation { resume in
-                once.resume = resume
+                once.arm(resume)
                 Self.watch(ask: ask.id, in: store, once: once)
             }
         } onCancel: {
@@ -979,18 +1026,41 @@ final class SetupChannel {
         return nil
     }
 
-    /// The wait of `setup_show` for the wizard's outcome: it ends once.
+    /// **The wait of `setup_show` for the wizard's outcome: it ends once**, in one of three steps. An end that comes
+    /// before the wait took its continuation (a call that was cancelled at once) is kept, and the wait ends with it as
+    /// soon as it takes it: it waited for good before.
     @MainActor private final class AskOnce: Sendable {
-        nonisolated(unsafe) var resume: CheckedContinuation<SetupAsk.Outcome?, Never>?
+        private enum Step {
+            case waiting
+            case armed(CheckedContinuation<SetupAsk.Outcome?, Never>)
+            case done(SetupAsk.Outcome?)
+        }
+        private var step = Step.waiting
+
+        var isDone: Bool { if case .done = step { true } else { false } }
+
+        func arm(_ resume: CheckedContinuation<SetupAsk.Outcome?, Never>) {
+            switch step {
+            case .waiting: step = .armed(resume)
+            case .done(let outcome): resume.resume(returning: outcome)
+            case .armed: resume.resume(returning: nil)       // never: one wait takes one continuation
+            }
+        }
 
         func finish(_ outcome: SetupAsk.Outcome?) {
-            guard let resume else { return }
-            self.resume = nil
-            resume.resume(returning: outcome)
+            switch step {
+            case .waiting: step = .done(outcome)
+            case .armed(let resume):
+                step = .done(outcome)
+                resume.resume(returning: outcome)
+            case .done: break
+            }
         }
     }
 
+    /// The watch of the ask: it reads the store again at each change of the ask, and ends with the wait.
     private static func watch(ask id: UUID, in store: FleetStore, once: AskOnce) {
+        guard !once.isDone else { return }
         guard store.setupAsk?.id == id else { return once.finish(nil) }
         if let outcome = store.setupAsk?.outcome { return once.finish(outcome) }
         withObservationTracking { _ = store.setupAsk } onChange: {

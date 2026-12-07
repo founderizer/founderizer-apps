@@ -82,8 +82,9 @@ public enum MacNetwork {
     /// Reads this Mac: whether Tailscale is installed, whether it is connected, and with which address.
     public static func read() async -> Standing {
         guard let command = command() else { return Standing(step: .notInstalled) }
-        // The app's own binary is both the app and the command; this is what makes it answer as the command.
-        let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json",
+        // The app's own binary is both the app and the command; this is what makes it answer as the command. Its
+        // warnings go away: this Mac's shell gives them on the same output (`LocalShell`), before the JSON.
+        let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json 2>/dev/null",
                                               timeout: 20, limit: LocalShell.largeOutputLimit)
         return reading(answer?.output ?? "")
     }
@@ -126,15 +127,15 @@ public enum MacNetwork {
 
     public static func peer(of host: String) async -> Peer? {
         guard let command = command() else { return nil }
-        let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json",
+        let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json 2>/dev/null",
                                               timeout: 20, limit: LocalShell.largeOutputLimit)
         return peer(of: host, in: answer?.output ?? "")
     }
 
-    /// This Mac's own `tailscale status --json`, or nil when Tailscale does not answer.
+    /// This Mac's own `tailscale status --json`, or nil when Tailscale does not answer. Its warnings go away, as in `read`.
     public static func status() async -> String? {
         guard let command = command() else { return nil }
-        guard let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json",
+        guard let answer = try? await LocalShell.sh("TAILSCALE_BE_CLI=1 \(InstallPlan.quote(command)) status --json 2>/dev/null",
                                                     timeout: 20, limit: LocalShell.largeOutputLimit),
               answer.ok else { return nil }
         return answer.output
@@ -168,8 +169,7 @@ public enum MacNetwork {
     /// label is nil, while each node's address and whole name still give it (the validation of 23 November 2026,
     /// R2-S2). The central vault's steps compare these, never first labels (`CentralVaultRemote.hubMachineStop`).
     public static func node(of host: String, in json: String) -> String? {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        guard let object = FleetOnTailscale.statusObject(in: json) else { return nil }
         let wanted = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         let peers = (object["Peer"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
         let found = ([object["Self"] as? [String: Any]].compactMap { $0 } + peers).compactMap { node -> String? in

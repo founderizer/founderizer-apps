@@ -1,6 +1,7 @@
 import AppKit
 import FleetCore
 import Observation
+import os
 import SwiftUI
 
 /// The last checklist this Mac read from one machine (PRODUCT.md 4.1), kept so that a machine's page shows its
@@ -68,16 +69,28 @@ final class MachineChecksModel {
     /// its port 22 may be kept. False for a Mac and while the report says nothing: then no first key at all.
     var linux: Bool
     private(set) var checklist: VerifyChecklist?
-    private(set) var reading = false
+    /// **The one SSH step of this page that runs now** (`MachineOps`): a closer look, a restart or an update, never two.
+    private(set) var ops = MachineOps()
+    var reading: Bool { ops.current == .checking }
     private(set) var failure: String?
     /// The step of a restart this Mac is driving now, in the owner's words, or nil.
-    private(set) var restarting: String?
-    /// When a restart this Mac drove last finished, so that a reading from before it offers no second restart.
-    private(set) var restartedAt: Double?
+    var restarting: String? {
+        switch ops.current {
+        case .restarting(let says): says
+        default: nil
+        }
+    }
+    /// When a restart this Mac drove last went through, so that a reading from before it offers no second restart.
+    var restartedAt: Double? { ops.restartedAt }
     /// The step of an update of one helper that this Mac is driving now, in the owner's words, or nil.
-    private(set) var updating: String?
-    /// When an update this Mac drove last finished, so that a reading from before it offers no second update.
-    private(set) var updatedAt: Double?
+    var updating: String? {
+        switch ops.current {
+        case .updating(_, let says): says
+        default: nil
+        }
+    }
+    /// When an update this Mac drove last went through, so that a reading from before it offers no second update.
+    var updatedAt: Double? { ops.updatedAt }
     /// What stopped the last update, in one line. It stays in the update's own row and out of the state row: the
     /// checks are still the last thing this Mac read of the machine, and the state row says those. A test sets it.
     var updateFailure: String?
@@ -221,28 +234,29 @@ final class MachineChecksModel {
                              macServer: !linux)
     }
 
+    /// **Whether a step can start now**: none runs, and the connection is whole. A press while another step runs
+    /// changes nothing, also not the line of what stopped before; only a connection that is not whole says why.
+    private func canStart() -> Bool {
+        guard ops.current == .idle else { return false }
+        guard target.isValid else { failure = target.problem; return false }
+        return true
+    }
+
     /// Runs `python3 fleet.py verify --json` on that machine and keeps what it answered.
     func check(hub: URL) {
-        guard !reading, restarting == nil, updating == nil, target.isValid else {
-            failure = target.problem
-            return
-        }
-        reading = true; failure = nil
-        run(InstallPlan.check(target: target, machine: kind), hub: hub) { [weak self] in self?.reading = false }
+        guard canStart() else { return }
+        failure = nil
+        run(InstallPlan.check(target: target, machine: kind), as: .checking, hub: hub)
     }
 
     /// Restarts that machine over the same SSH connection, waits for it to come back, and reads its checks again.
-    /// The owner sees each of those three steps while it goes on, and the fresh checklist when it is over.
+    /// The owner sees each of those three steps while it goes on, and the fresh checklist when it is over. Only a
+    /// restart that went through hides the restart's row (`restartedAt`): one that failed keeps it, with its stop.
     func restart(hub: URL) {
-        guard !reading, restarting == nil, updating == nil, target.isValid else {
-            failure = target.problem
-            return
-        }
-        restarting = String(l10n: "Restarting \(machine)…"); failure = nil
-        run(InstallPlan.restart(target: target, machine: kind), hub: hub) { [weak self] in
-            self?.restarting = nil
-            self?.restartedAt = Date().timeIntervalSince1970
-        }
+        guard canStart() else { return }
+        failure = nil
+        run(InstallPlan.restart(target: target, machine: kind), as: .restarting(says: String(l10n: "Restarting \(machine)…")),
+            hub: hub)
     }
 
     /// Updates one agent's helper on that machine over the same connection its checks come over: the checkout onto
@@ -251,25 +265,15 @@ final class MachineChecksModel {
     ///
     /// It does not wait for the helper to be idle, because nothing outside that helper can hold its gate. So the
     /// row that calls this says what the restart of the service ends, and the owner decides.
-    func update(agent: String, hub: URL) {
-        guard !reading, restarting == nil, updating == nil, target.isValid else {
-            failure = target.problem
-            return
-        }
-        updating = String(l10n: "Updating Founderizer on \(agent.agentLabel)'s server…"); updateFailure = nil
-        run(InstallPlan.update(target: target, machine: kind, agent: agent), hub: hub) { [weak self] in
-            guard let self else { return }
-            updating = nil
-            // Only a successful update makes the hub's reading old news; a failed one keeps its row and its reason.
-            if updateFailure == nil { updatedAt = Date().timeIntervalSince1970 }
-        }
-    }
-
-    /// The line a restart or an update shows while it runs. A check reports nothing: it has one step, and the
-    /// state says it.
-    private func stepped(_ says: String) {
-        if restarting != nil { restarting = says }
-        if updating != nil { updating = says }
+    ///
+    /// `user`: the OS user that the agent runs as, as the server's own reading names it (owner API 1.224). An agent
+    /// renamed since its install keeps the user of its first name, so `fleet-<agent>`, its checkout and its unit would
+    /// be another agent's or none (`InstallPlan.agentUser(_:kept:)`).
+    func update(agent: String, hub: URL, user: String? = nil) {
+        guard canStart() else { return }
+        updateFailure = nil
+        run(InstallPlan.update(target: target, machine: kind, agent: agent, user: user),
+            as: .updating(agent: agent, says: String(l10n: "Updating Founderizer on \(agent.agentLabel)'s server…")), hub: hub)
     }
 
     /// Where a plan's failure goes. An update's belongs in the update's own row, next to the button that tries it
@@ -282,15 +286,22 @@ final class MachineChecksModel {
     /// One plan over the owner's own connection: each step's line while it runs, then the checklist it ends with.
     /// A plan that failed leaves the last checklist alone, because what it said is still the last thing that was
     /// read; `failure` says what could not be done now.
-    private func run(_ plan: InstallPlan, hub: URL, done: @MainActor @escaping () -> Void) {
-        let machine = self.machine, target = plan.target
-        let step: @Sendable (String) -> Void = { [weak self] says in Task { @MainActor in self?.stepped(says) } }
+    private func run(_ plan: InstallPlan, as operation: MachineOps.Operation, hub: URL) {
+        guard let run = ops.begin(operation) else { return }
+        let machine = self.machine, target = plan.target, count = MachineStepCount()
+        let step: @Sendable (String) -> Void = { [weak self] says in
+            let order = count.next()
+            Task { @MainActor in self?.ops.step(says, run: run, order: order) }
+        }
         Task { [weak self] in
+            var ok = false
+            defer { self?.ops.end(run: run, ok: ok, at: Date().timeIntervalSince1970) }
             do {
                 let answer = try await MachineInstaller(plan: plan, authKey: "").run { progress in
                     if progress.state == .running { step(progress.says) }
                 }
                 guard let self else { return }
+                ok = true
                 checklist = answer
                 // A connection that really read this machine is settled, whoever gave it: no later reading of the
                 // fleet's own record replaces a connection that works.
@@ -306,8 +317,66 @@ final class MachineChecksModel {
                 guard let self else { return }
                 problem((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             }
-            done()
         }
+    }
+}
+
+/// The order of a plan's step lines, which reach the main actor each in a task of its own: a line that comes after a
+/// later one, or after its plan ended, says nothing (`MachineOps.step`).
+private final class MachineStepCount: Sendable {
+    private let count = OSAllocatedUnfairLock(initialState: 0)
+    func next() -> Int { count.withLock { $0 += 1; return $0 } }
+}
+
+/// **The SSH steps of a server's page, as one value** (`MachineChecksModel`): none, a closer look, a restart or an
+/// update runs, never two, and each run has its number. A step's line counts only for the run that sent it and only
+/// in its order; a restart or an update that went through sets its time, so that a reading from before it offers no
+/// second one, and one that failed sets none (its row stays, with its stop).
+struct MachineOps: Equatable {
+    enum Operation: Equatable {
+        case idle
+        case checking
+        case restarting(says: String)
+        case updating(agent: String, says: String)
+    }
+
+    private(set) var current = Operation.idle
+    private(set) var restartedAt: Double?
+    private(set) var updatedAt: Double?
+    /// The number of the run that goes on or ran last, and the order of its last line that counted.
+    private(set) var run = 0
+    private var order = 0
+
+    /// A step starts, when none runs: its run's number, or nil.
+    mutating func begin(_ operation: Operation) -> Int? {
+        guard current == .idle, operation != .idle else { return nil }
+        run += 1; order = 0
+        current = operation
+        return run
+    }
+
+    /// A line of the run `run`, the `order`-th that it sent.
+    mutating func step(_ says: String, run: Int, order: Int) {
+        guard run == self.run, order > self.order else { return }
+        self.order = order
+        switch current {
+        case .restarting: current = .restarting(says: says)
+        case .updating(let agent, _): current = .updating(agent: agent, says: says)
+        case .idle, .checking: break
+        }
+    }
+
+    /// The run `run` ended, and whether it went through.
+    mutating func end(run: Int, ok: Bool, at time: Double) {
+        guard run == self.run, current != .idle else { return }
+        if ok {
+            switch current {
+            case .restarting: restartedAt = time
+            case .updating: updatedAt = time
+            case .idle, .checking: break
+            }
+        }
+        current = .idle
     }
 }
 
@@ -330,11 +399,14 @@ struct MachineStandingSection: View {
     /// The hub's own live answer about this machine: whether its helpers are reporting, and its own line where
     /// something is wrong.
     var connected: MachineConnection = .waiting
-    /// The restart waits for one confirmation in the row, as Remove device does: no dialog, and the words say
-    /// what it does to the agents on that machine.
-    @State private var confirmingRestart = false
-    /// The agent whose helper the owner is about to update, while its row asks for that one confirmation.
-    @State private var confirmingUpdate: String?
+    /// **The one confirmation that a row asks now**: the restart's, or the update of one agent's helper, never both.
+    /// Each waits in its row, as Remove device does: no dialog, and the words say what it does to the agents there.
+    private enum Confirming: Equatable {
+        case none
+        case restart
+        case update(String)
+    }
+    @State private var confirming = Confirming.none
 
     /// The helpers here the hub will not update, which are the only ones this page offers an update for.
     private var behind: [MachineStatus] {
@@ -460,13 +532,13 @@ struct MachineStandingSection: View {
     /// The restart, which the owner asked for and which no other screen offers: this Mac restarts the machine over
     /// its own connection, then waits for it and looks at it again.
     @ViewBuilder private var restartRow: some View {
-        if confirmingRestart {
+        if confirming == .restart {
             FormRow("Restart \(model.machine)?", symbol: "exclamationmark.triangle",
                     warning: String(l10n: "Its agents stop while it is away, and any task running on it ends. Founderizer waits for the server and looks at it again.")) {
                 HStack(spacing: 8) {
-                    Button("Cancel") { confirmingRestart = false }.buttonStyle(FleetOutlineButtonStyle())
+                    Button("Cancel") { confirming = .none }.buttonStyle(FleetOutlineButtonStyle())
                         .accessibilityIdentifier("machine-restart-cancel")
-                    Button("Restart now") { confirmingRestart = false; model.restart(hub: store.hub) }
+                    Button("Restart now") { confirming = .none; model.restart(hub: store.hub) }
                         .buttonStyle(FleetDangerButtonStyle()).disabled(!model.target.isValid)
                         .accessibilityIdentifier("machine-restart-confirm")
                 }
@@ -476,7 +548,7 @@ struct MachineStandingSection: View {
             FormRow("Restart this server", symbol: "arrow.clockwise.circle",
                     detail: model.target.isValid ? ServerStanding.restartSays(server.reading?.security?.pending_security)
                         : String(l10n: "Founderizer has no connection to this server yet.")) {
-                Button("Restart") { confirmingRestart = true }.buttonStyle(FleetOutlineButtonStyle())
+                Button("Restart") { confirming = .restart }.buttonStyle(FleetOutlineButtonStyle())
                     .disabled(model.reading || model.restarting != nil || model.updating != nil || !model.target.isValid)
                     .accessibilityIdentifier("machine-restart")
             }
@@ -491,13 +563,16 @@ struct MachineStandingSection: View {
     /// work when the hub's own state says that agent is working now. The owner decides, which is the only honest
     /// answer a page driven from outside the machine has.
     @ViewBuilder private func updateRow(_ agent: String) -> some View {
-        if confirmingUpdate == agent {
+        if confirming == .update(agent) {
             FormRow("Update Founderizer on \(agent.agentLabel)'s server?", symbol: "exclamationmark.triangle",
                     warning: updateCosts(agent)) {
                 HStack(spacing: 8) {
-                    Button("Cancel") { confirmingUpdate = nil }.buttonStyle(FleetOutlineButtonStyle())
+                    Button("Cancel") { confirming = .none }.buttonStyle(FleetOutlineButtonStyle())
                         .accessibilityIdentifier("machine-update-cancel")
-                    Button("Update now") { confirmingUpdate = nil; model.update(agent: agent, hub: store.hub) }
+                    Button("Update now") {
+                        confirming = .none
+                        model.update(agent: agent, hub: store.hub, user: server.reading?.agents?.users[agent]?.user)
+                    }
                         .buttonStyle(FleetDangerButtonStyle()).disabled(!model.target.isValid)
                         .accessibilityIdentifier("machine-update-confirm")
                 }
@@ -507,7 +582,7 @@ struct MachineStandingSection: View {
                     detail: model.target.isValid ? ServerStanding.updateSays([agent])
                         : String(l10n: "Founderizer has no connection to this server yet."),
                     warning: model.updateFailure) {
-                Button("Update") { confirmingUpdate = agent }.buttonStyle(FleetOutlineButtonStyle())
+                Button("Update") { confirming = .update(agent) }.buttonStyle(FleetOutlineButtonStyle())
                     .disabled(model.reading || model.restarting != nil || model.updating != nil || !model.target.isValid)
                     .accessibilityIdentifier("machine-update-\(agent)")
             }

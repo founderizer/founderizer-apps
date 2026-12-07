@@ -245,6 +245,11 @@ extension HubTransport {
 /// the fleet's own private network. No redirect is followed, no cookie is kept and nothing is cached.
 public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable {
     public static let readMax = Transfer.call.limit
+    /// **The sessions of a wait of their own that the transport keeps**, a count: a table tool's `wait` is one of a few
+    /// fixed numbers, so this is room for all of them. One more drops the session that was used last the longest ago,
+    /// and its tasks end as they were (`finishTasksAndInvalidate`). Before 3 December 2026 the map had no bound, and
+    /// each new number of seconds kept one more session for the life of the process.
+    static let waitedMax = 4
     private let session: URLSession
     /// The session of the file tools: the same rules, with the times of a file (`Transfer`).
     private let fileSession: URLSession
@@ -253,8 +258,11 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
     /// A copy of the configuration, for the session of a request with a wait of its own (`Transfer.wait`), which is made
     /// at its first request and kept: the same rules, with that wait and twice it in all.
     private let template: URLSessionConfiguration
+    /// The lock of `waited`, held also while a task is made and started on a session: so a session that is dropped
+    /// never gets a new task after its invalidation (a task of an invalidated session is an exception of `URLSession`).
     private let waitedLock = NSLock()
-    private var waited: [TimeInterval: URLSession] = [:]
+    /// The sessions of a wait of their own, the one used last at the end. At most `waitedMax`.
+    private var waited: [(seconds: TimeInterval, session: URLSession)] = []
 
     private static func made(_ configuration: URLSessionConfiguration, wait: TimeInterval,
                              total: TimeInterval) -> URLSession {
@@ -284,10 +292,11 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
         session.finishTasksAndInvalidate()
         fileSession.finishTasksAndInvalidate()
         copySession.finishTasksAndInvalidate()
-        for one in waited.values { one.finishTasksAndInvalidate() }
+        for one in waited { one.session.finishTasksAndInvalidate() }
     }
 
     /// The session of one request: a copy's, the file tools', one with the request's own wait, or the transport's own.
+    /// The caller holds `waitedLock`.
     private func chosenSession(_ transfer: Transfer) -> URLSession {
         transfer.into != nil ? copySession
             : transfer.file ? fileSession : transfer.wait.map { session(waiting: $0) } ?? session
@@ -295,40 +304,174 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
 
     /// The limit of the session that a request of `transfer` takes, without data (a test reads it).
     func requestWait(_ transfer: Transfer) -> TimeInterval {
-        chosenSession(transfer).configuration.timeoutIntervalForRequest
+        waitedLock.lock(); defer { waitedLock.unlock() }
+        return chosenSession(transfer).configuration.timeoutIntervalForRequest
     }
 
-    /// The session of a request with the wait `seconds`.
-    private func session(waiting seconds: TimeInterval) -> URLSession {
+    /// The sessions of a wait of their own that the transport keeps now: for a test.
+    var waitedCount: Int {
         waitedLock.lock(); defer { waitedLock.unlock() }
-        if let made = waited[seconds] { return made }
+        return waited.count
+    }
+
+    /// The session of a request with the wait `seconds`: the kept one, which moves to the end, or a new one, which
+    /// drops the one used last the longest ago when `waitedMax` are kept. The caller holds `waitedLock`.
+    private func session(waiting seconds: TimeInterval) -> URLSession {
+        if let place = waited.firstIndex(where: { $0.seconds == seconds }) {
+            let kept = waited.remove(at: place)
+            waited.append(kept)
+            return kept.session
+        }
+        if waited.count >= Self.waitedMax {
+            waited.removeFirst().session.finishTasksAndInvalidate()
+        }
         let made = Self.made((template.copy() as? URLSessionConfiguration) ?? .ephemeral, wait: seconds,
                              total: seconds * 2)
-        waited[seconds] = made
+        waited.append((seconds, made))
         return made
     }
 
-    /// One request's answer while it arrives.
+    /// **One request's answer while it arrives: one closed state, and one transition for each event of its task.**
+    /// The session's delegate moves it on (`headers`, `body`, `complete`), and `send` reads its end (`outcome`) after
+    /// `done`. Before 3 December 2026 it was seven fields (a response, the data, an error, a flag of too large, a file,
+    /// the words of a write that failed, a limit), and the order of the checks in `send` was the only rule of which one
+    /// won.
     final class Arriving: @unchecked Sendable {
-        var limit: Int
-        var data = Data()
-        var response: HTTPURLResponse?
-        var error: Error?
-        var tooLarge = false
-        /// `Transfer.into`, and the file that a success's body goes into, open while it arrives.
-        let into: String?
-        var file: FileHandle?
-        /// The system's words for a write into that file that failed: the request ends there.
-        var unwritten: String?
+        /// Where the answer is.
+        enum Phase {
+            /// No headers yet.
+            case waiting
+            /// The headers came: the body arrives into memory, up to `limit` bytes.
+            case collecting(HTTPURLResponse?, Data, limit: Int)
+            /// The headers of a success came for `Transfer.into`: the body goes into the file, open while it arrives.
+            case writing(HTTPURLResponse?, FileHandle)
+            /// This side stopped the request: its end can only be this outcome, whatever the session says after it.
+            case stopped(Outcome)
+            /// The task ended: the outcome that `send` gives.
+            case ended(Outcome)
+        }
+
+        /// **How one request ended**: one of five, never two.
+        enum Outcome {
+            /// An HTTP answer, with its body (empty when the body went into a file).
+            case answer(HTTPURLResponse, Data)
+            /// The answer is larger than its limit.
+            case tooLarge
+            /// The file on this Mac could not be written, with the system's words.
+            case unwritten(String)
+            /// The session's error: no connection, or a connection that went.
+            case failed(Error)
+            /// The task ended with no error and no HTTP answer.
+            case noAnswer
+        }
+
+        private let lock = NSLock()
+        private var phase = Phase.waiting
+        private let limit: Int
+        /// `Transfer.into`: the file that a success's body goes into.
+        private let into: String?
         let done = DispatchSemaphore(value: 0)
         init(limit: Int, into: String? = nil) { self.limit = limit; self.into = into }
+
+        /// **The headers came**: what the session does with the body. An answer that is no success is words, never a
+        /// file, with at most the limit of a call. A success for `into` opens its file: the system's words of an open
+        /// that fails are read from `errno` at once, before another call can change it.
+        func headers(_ response: URLResponse) -> URLSession.ResponseDisposition {
+            lock.lock(); defer { lock.unlock() }
+            guard case .waiting = phase else { return .cancel }
+            let http = response as? HTTPURLResponse
+            var limit = self.limit
+            if let status = http?.statusCode, !(200..<300).contains(status) {
+                limit = min(limit, Transfer.call.limit)
+            } else if let into {
+                // A success's body goes into the file as it arrives, with no limit of size (a copy of the fleet).
+                let handle = open(into, O_WRONLY | O_CLOEXEC)
+                guard handle >= 0 else {
+                    let code = errno
+                    phase = .stopped(.unwritten(String(cString: strerror(code))))
+                    return .cancel
+                }
+                phase = .writing(http, FileHandle(fileDescriptor: handle, closeOnDealloc: true))
+                return .allow
+            }
+            if response.expectedContentLength > Int64(limit) {
+                phase = .stopped(.tooLarge)
+                return .cancel
+            }
+            phase = .collecting(http, Data(), limit: limit)
+            return .allow
+        }
+
+        /// **A part of the body came**: true when the task must stop here (its limit passed, or its file could not
+        /// be written).
+        func body(_ data: Data) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            switch phase {
+            case .writing(_, let file):
+                do { try file.write(contentsOf: data) } catch {
+                    try? file.close()
+                    phase = .stopped(.unwritten((error as NSError).localizedDescription))
+                    return true
+                }
+                return false
+            case .collecting(let http, var body, let limit):
+                // The phase lets its copy go first, so the body grows in place and is never copied whole.
+                phase = .waiting
+                body.append(data)
+                if body.count > limit {
+                    phase = .stopped(.tooLarge)
+                    return true
+                }
+                phase = .collecting(http, body, limit: limit)
+                return false
+            case .waiting, .stopped, .ended:
+                return false
+            }
+        }
+
+        /// **The task ended**: the one outcome, and then `done`. A stop of this side wins over the session's error,
+        /// which is only the cancel of that stop.
+        func complete(_ error: Error?) {
+            lock.lock()
+            let outcome: Outcome
+            switch phase {
+            case .ended:
+                lock.unlock()
+                return
+            case .stopped(let stop):
+                outcome = stop
+            case .writing(let http, let file):
+                try? file.close()
+                outcome = error.map(Outcome.failed) ?? http.map { .answer($0, Data()) } ?? .noAnswer
+            case .collecting(let http, let body, let limit):
+                if let error {
+                    outcome = .failed(error)
+                } else if let http {
+                    outcome = body.count > limit ? .tooLarge : .answer(http, body)
+                } else {
+                    outcome = .noAnswer
+                }
+            case .waiting:
+                outcome = error.map(Outcome.failed) ?? .noAnswer
+            }
+            phase = .ended(outcome)
+            lock.unlock()
+            done.signal()
+        }
+
+        /// The end of the request, after `done`: `noAnswer` before it.
+        var outcome: Outcome {
+            lock.lock(); defer { lock.unlock() }
+            if case .ended(let outcome) = phase { return outcome }
+            return .noAnswer
+        }
     }
 
     /// **The answer stops at its limit while it arrives**: a `Content-Length` above the limit ends the request at its
     /// headers, and a body that passes the limit by one byte ends it there, so a hub that sends a body with no end
     /// cannot fill this Mac's memory (before 14 November 2026 the whole body was read first). An answer that is not a
     /// success (an HTTP error) is words, never a file: its limit is the 8 MiB of a call, as `owner_mcp.py` reads it.
-    /// No redirect is followed.
+    /// No redirect is followed. Each rule is a transition of `Arriving`.
     final class Loader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let lock = NSLock()
         private var arriving: [Int: Arriving] = [:]
@@ -338,9 +481,9 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
             arriving[task.taskIdentifier] = state
         }
 
-        private func state(_ task: URLSessionTask) -> Arriving? {
+        private func state(_ task: URLSessionTask, taking: Bool = false) -> Arriving? {
             lock.lock(); defer { lock.unlock() }
-            return arriving[task.taskIdentifier]
+            return taking ? arriving.removeValue(forKey: task.taskIdentifier) : arriving[task.taskIdentifier]
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -350,52 +493,15 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-            guard let state = state(dataTask) else { return completionHandler(.cancel) }
-            let http = response as? HTTPURLResponse
-            state.response = http
-            if let status = http?.statusCode, !(200..<300).contains(status) {
-                state.limit = min(state.limit, Transfer.call.limit)
-            } else if let path = state.into {
-                // A success's body goes into the file as it arrives, with no limit of size (a copy of the fleet).
-                guard let file = FileHandle(forWritingAtPath: path) else {
-                    state.unwritten = String(cString: strerror(errno))
-                    return completionHandler(.cancel)
-                }
-                state.file = file
-                return completionHandler(.allow)
-            }
-            if response.expectedContentLength > Int64(state.limit) {
-                state.tooLarge = true
-                return completionHandler(.cancel)
-            }
-            completionHandler(.allow)
+            completionHandler(state(dataTask)?.headers(response) ?? .cancel)
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard let state = state(dataTask), !state.tooLarge, state.unwritten == nil else { return }
-            if let file = state.file {
-                do { try file.write(contentsOf: data) } catch {
-                    state.unwritten = (error as NSError).localizedDescription
-                    dataTask.cancel()
-                }
-                return
-            }
-            state.data.append(data)
-            if state.data.count > state.limit {
-                state.tooLarge = true
-                state.data = Data()
-                dataTask.cancel()
-            }
+            if state(dataTask)?.body(data) == true { dataTask.cancel() }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            guard let state = state(task) else { return }
-            lock.lock()
-            arriving[task.taskIdentifier] = nil
-            lock.unlock()
-            try? state.file?.close()
-            state.error = error
-            state.done.signal()
+            state(task, taking: true)?.complete(error)
         }
     }
 
@@ -415,23 +521,28 @@ public final class SessionTransport: NSObject, HubTransport, @unchecked Sendable
 
     public func send(_ request: URLRequest, transfer: Transfer) throws(TransportFailure)
         -> (status: Int, headers: [String: String], body: Data) {
-        let chosen = chosenSession(transfer)
         let state = Arriving(limit: transfer.limit, into: transfer.into)
-        let task = chosen.dataTask(with: request)
-        (chosen.delegate as? Loader)?.add(task, state)
-        task.resume()
-        state.done.wait()
-        if let unwritten = state.unwritten { throw .lost("the file on this Mac could not be written: \(unwritten)") }
-        if state.tooLarge { throw .tooLarge }
-        if let error = state.error { throw Self.failure(error) }
-        guard let http = state.response else { throw .lost("no HTTP answer") }
-        let body = state.data
-        if body.count > state.limit { throw .tooLarge }
-        var headers: [String: String] = [:]
-        for (key, value) in http.allHeaderFields {
-            if let key = key as? String { headers[key.lowercased()] = "\(value)" }
+        do {
+            // The task is made and started under the lock of the kept sessions: no drop comes between the two.
+            waitedLock.lock(); defer { waitedLock.unlock() }
+            let chosen = chosenSession(transfer)
+            let task = chosen.dataTask(with: request)
+            (chosen.delegate as? Loader)?.add(task, state)
+            task.resume()
         }
-        return (http.statusCode, headers, body)
+        state.done.wait()
+        switch state.outcome {
+        case .unwritten(let words): throw .lost("the file on this Mac could not be written: \(words)")
+        case .tooLarge: throw .tooLarge
+        case .failed(let error): throw Self.failure(error)
+        case .noAnswer: throw .lost("no HTTP answer")
+        case .answer(let http, let body):
+            var headers: [String: String] = [:]
+            for (key, value) in http.allHeaderFields {
+                if let key = key as? String { headers[key.lowercased()] = "\(value)" }
+            }
+            return (http.statusCode, headers, body)
+        }
     }
 }
 
@@ -468,8 +579,33 @@ public final class OwnerHub: @unchecked Sendable {
     /// `owner_mcp.py`'s MOVED: the words after a 409 whose base moved, in the same words.
     static let moved = "Another change came after the read that this command was made from: read it again, make the "
         + "change again from what is there now, and send that."
+
+    /// **What this client knows of one hub**: its base, and what a read of that base gave. One value behind one lock,
+    /// so a move to another hub forgets the old one's generation and features in the same step, and a read of the old
+    /// hub that ends after the move keeps nothing (`note`). Before 3 December 2026 these were three fields of a class
+    /// that says it is `Sendable`, with no lock, and `generation` read its field with `!` after the read that set it.
+    struct Known: Equatable, Sendable {
+        var base: String
+        /// The hub's `db`, nil before a read of this base.
+        var generation: String?
+        /// The hub's `ui_features`, nil before a read of this base that held them.
+        var features: [String]?
+    }
+
+    private let knownLock = NSLock()
+    private var known: Known
+
+    private func withKnown<T>(_ change: (inout Known) -> T) -> T {
+        knownLock.lock(); defer { knownLock.unlock() }
+        return change(&known)
+    }
+
     /// Where the hub is, as `http://<address>:<port>` with no "/" at the end.
-    public private(set) var base: String
+    public var base: String { withKnown { $0.base } }
+    /// The hub's generation from the last read of this base, or nil.
+    var generationValue: String? { withKnown { $0.generation } }
+    /// The hub's `ui_features`, from the last read of `/ui/state`.
+    var features: [String]? { withKnown { $0.features } }
     let transport: HubTransport
     let userAgent: String
     /// `X-Fleet-Client` of each command: the label of this installation (`ClientLabel`).
@@ -479,14 +615,11 @@ public final class OwnerHub: @unchecked Sendable {
     /// This Mac's key for the hub at a base and the number that a call with it goes to, read at each call
     /// (`OwnerComputerKey.find`). A test gives its own.
     let ownerKey: (String) -> (key: String, address: String)?
-    private(set) var generationValue: String?
-    /// The hub's `ui_features`, from the last read of `/ui/state`.
-    private(set) var features: [String]?
 
     public init(base: String, transport: HubTransport, userAgent: String, clientLabel: @escaping () -> String,
                 lockFile: URL?,
                 ownerKey: @escaping (String) -> (key: String, address: String)? = { OwnerComputerKey.find(base: $0) }) {
-        self.base = base
+        known = Known(base: base)
         self.transport = transport
         self.userAgent = userAgent
         self.clientLabel = clientLabel
@@ -494,12 +627,21 @@ public final class OwnerHub: @unchecked Sendable {
         self.ownerKey = ownerKey
     }
 
-    /// Another hub: what was read of the old one is forgotten.
+    /// Another hub: what was read of the old one is forgotten, in the same step.
     func move(to base: String) {
-        guard base != self.base else { return }
-        self.base = base
-        generationValue = nil
-        features = nil
+        withKnown { if $0.base != base { $0 = Known(base: base) } }
+    }
+
+    /// **What a read of `base` gave**, kept only while `base` is still the hub: a read that ends after a move to
+    /// another hub never puts the old hub's generation or features on the new one. Features are kept only when the
+    /// answer holds them.
+    private func note(generation: String?, features state: JSONValue?, from base: String) {
+        let list = state?["ui_features"]?.array.map { $0.compactMap(\.string) }
+        withKnown {
+            guard $0.base == base else { return }
+            if let generation { $0.generation = generation }
+            if let list { $0.features = list }
+        }
     }
 
     // ------------------------------------------------------------ one call
@@ -510,6 +652,14 @@ public final class OwnerHub: @unchecked Sendable {
     public func call(_ method: String, _ path: String, body: JSONValue? = nil,
                      file: (data: Data, mime: String, headers: [(String, String)])? = nil,
                      transfer: Transfer = .call) throws -> HubAnswer {
+        try call(at: base, method, path, body: body, file: file, transfer: transfer)
+    }
+
+    /// One call to the hub at `base`, read once by the caller: the address, the key and the words of a refusal are all
+    /// of that one hub, also when another thread moves this client meanwhile.
+    private func call(at base: String, _ method: String, _ path: String, body: JSONValue? = nil,
+                      file: (data: Data, mime: String, headers: [(String, String)])? = nil,
+                      transfer: Transfer = .call) throws -> HubAnswer {
         guard let url = URL(string: base + path) else {
             throw OwnerRefusal("The hub's address \(base) and the route \(path) make no address.")
         }
@@ -619,8 +769,8 @@ public final class OwnerHub: @unchecked Sendable {
     /// database answers 409 to the old one, and this reads it again once, as the app does on that refusal.
     @discardableResult
     public func generation(fresh: Bool = false) throws -> String {
-        if fresh || generationValue == nil { _ = try read(HubWireRoutes.head.method, Transfer.stateHead) }
-        return generationValue!
+        if !fresh, let kept = generationValue { return kept }
+        return try read(HubWireRoutes.head.method, Transfer.stateHead).generation
     }
 
     /// **One read of the hub's state, with its lists** (the window of its tasks, `Transfer.stateRead`): it keeps the
@@ -628,30 +778,33 @@ public final class OwnerHub: @unchecked Sendable {
     /// `answer_needs_you` reads an item of it before a choice of 0 or 1 (`AnswerDoor.press`), so that the command
     /// after it, if one goes, makes no second read.
     func state() throws -> JSONValue {
-        try read(HubWireRoutes.state_window.method, Transfer.stateRead)
+        try read(HubWireRoutes.state_window.method, Transfer.stateRead).state
     }
 
     /// One read of the state by `path` (`stateHead` for the generation, `stateRead` for the lists): the generation and
-    /// the features of its answer are kept, whichever of the two it is.
-    private func read(_ method: String, _ path: String) throws -> JSONValue {
-        let answer = try call(method, path)
+    /// the features of its answer are kept, whichever of the two it is, and the generation is given back from the
+    /// answer itself, never read again from what is kept.
+    private func read(_ method: String, _ path: String) throws -> (state: JSONValue, generation: String) {
+        let base = self.base
+        let answer = try call(at: base, method, path)
         guard answer.status == 200, let db = answer.data?["db"], db.truthy else {
             throw refusal(answer, "a read of the fleet")
         }
-        generationValue = db.pythonText
-        noteFeatures(answer.data)
-        return answer.data ?? .null
+        let generation = db.pythonText
+        note(generation: generation, features: answer.data, from: base)
+        return (answer.data ?? .null, generation)
     }
 
-    /// The hub's `ui_features`, from a read of `/ui/state`.
-    func noteFeatures(_ state: JSONValue?) {
-        if let list = state?["ui_features"]?.array { features = list.compactMap(\.string) }
+    /// The hub's `ui_features`, from a read of `/ui/state`, kept only while `from` is still the hub.
+    func noteFeatures(_ state: JSONValue?, from callBase: String? = nil) {
+        note(generation: nil, features: state, from: callBase ?? base)
     }
 
     /// The hub's features, read fresh when `fresh` or when none were read yet.
     func hubFeatures(fresh: Bool) throws -> [String] {
-        if fresh || features == nil { try generation(fresh: true) }     // one read of the state's head gives both
-        return features ?? []
+        if !fresh, let kept = features { return kept }
+        let state = try read(HubWireRoutes.head.method, Transfer.stateHead).state  // the state's head gives both
+        return state["ui_features"]?.array?.compactMap(\.string) ?? features ?? []
     }
 
     /// True when this answer is the hub saying that the generation moved: then one read again is the whole fix.
@@ -662,17 +815,22 @@ public final class OwnerHub: @unchecked Sendable {
     /// One owner read route, with the generation that it asks for, and its answer whatever its status
     /// (`owner_mcp.py`'s `answered`): a hub with a new generation is read again once. `/ui/state` takes none. `query`:
     /// the route's own words, in their order; a null is left out.
-    func answered(_ route: String, query: [(String, JSONValue)] = [], transfer: Transfer = .call) throws -> HubAnswer {
-        func once() throws -> HubAnswer {
+    func answered(_ route: String, query: [(String, JSONValue)] = [], transfer: Transfer = .call,
+                  noteStateFeatures: Bool = false) throws -> HubAnswer {
+        func once() throws -> (HubAnswer, String) {
+            let callBase = self.base
             var words: [(String, String)] = route == Transfer.stateRoute ? [] : [("db", try generation())]
             words += query.filter { !$0.1.isNull }.map { ($0.0, $0.1.pythonText) }
             let path = route + (words.isEmpty ? "" : "?" + Self.urlencode(words))
-            return try call("GET", path, transfer: transfer)
+            return (try call(at: callBase, "GET", path, transfer: transfer), callBase)
         }
-        var answer = try once()
+        var (answer, callBase) = try once()
         if stale(answer) {
             try generation(fresh: true)
-            answer = try once()
+            (answer, callBase) = try once()
+        }
+        if noteStateFeatures, answer.status == 200, route == Transfer.stateRoute {
+            noteFeatures(answer.data, from: callBase)
         }
         return answer
     }
@@ -680,9 +838,8 @@ public final class OwnerHub: @unchecked Sendable {
     /// One owner read route (`answered`), and the hub's own refusal for every answer that is not a 200.
     public func get(_ route: String, _ what: String, query: [(String, JSONValue)] = [],
                     transfer: Transfer = .call) throws -> HubAnswer {
-        let answer = try answered(route, query: query, transfer: transfer)
+        let answer = try answered(route, query: query, transfer: transfer, noteStateFeatures: true)
         guard answer.status == 200 else { throw refusal(answer, what) }
-        if route == Transfer.stateRoute { noteFeatures(answer.data) }
         return answer
     }
 

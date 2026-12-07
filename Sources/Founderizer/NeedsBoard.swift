@@ -61,29 +61,26 @@ struct NeedsBoard: View {
     /// (`hold`; the owner's yes of 11 November 2026 to its moving picture: "Yes, build it"): his answer stands with a
     /// check that draws itself, the glyph of the agent that asked makes its one jump and the orange hand goes
     /// out, and then the request leaves. Not under Reduce Motion: there the request leaves in the frame he answers.
-    @State private var settling: Set<Int> = []
+    /// One closed value for each request's moment, the agent's take, his own leave and the rise (`SettlingAnswers`):
+    /// each clock acts only on the moment that started it.
+    @State private var settling = SettlingAnswers()
+    /// **The clocks of the page's moments** (`hold`, `tookKey`): another hub and the page's leave cancel them, so no
+    /// clock of a request acts on a request of another hub that has its number.
+    @State private var clocks = PageClocks()
     /// The requests whose agent took the answer, 0.3 s after he gave it: its glyph jumps and its hand is out.
-    @State private var took: Set<Int> = []
+    private var took: Set<Int> { settling.took }
     /// A request leaves by his answer: the one that comes to hand rises 8 points into its place, and the mark of
     /// "Nothing needs you" draws itself when it was the last one.
-    @State private var leaves = false
-    /// The count of the answers that began to settle, so that a later answer's clock ends only its own.
-    @State private var holds = 0
+    private var leaves: Bool { settling.rises }
     /// **Each key request's save on this page** (`KeySaveCard`; the owner, 20 November 2026: "Yes, both" to Needs you
     /// without words after a saved key): while it runs and while its check draws, its request stays in the lane and at
     /// hand (`held`), as an answer that settles does; a step that failed keeps it there with the form's rows.
     @State private var keySaves: [Int: KeySaveCard] = [:]
-    /// The requests that his answer here sent away: none of them is one that "ended in another way" (`settle`), also
-    /// when the reading has its answer before its moment ends.
-    @State private var his: Set<Int> = []
-    /// **The height of each request at hand, of the page's words for a day with no request, and of the request at hand's
-    /// whole room**: where the badge of his held answer stands, under the request at hand (`answerBadge`).
-    @State private var stepHeights: [Int: CGFloat] = [:]
-    @State private var emptyHeight: CGFloat?
-    @State private var stageHeight: CGFloat = 0
-    /// The last height that the page measured of what stands at hand: the badge keeps its place with it for the frame
-    /// in which the next request is at hand and not measured yet, and then moves (two reviews: it went out and came in).
-    @State private var lastHeight: CGFloat?
+    /// **The heights that place the badge of his held answer** (`NeedStageLayout`), which only the badge reads
+    /// (`NeedsAnswerBadge`): a resize of the window and the growth of an answer box draw the badge, never the page.
+    @State private var stageLayout = NeedStageLayout()
+    /// The lane's rows and the tasks of the page, once for each reading (`NeedsBoardRows`).
+    @State private var rowsCache = NeedsBoardRows()
     /// The task's card that has the keyboard's focus: Return is that card's, and opens its task.
     @FocusState private var focusedTask: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -95,20 +92,19 @@ struct NeedsBoard: View {
     private static let laneWidth: CGFloat = 200, stageWidth: CGFloat = 320
     /// Where the glyph of the request at hand stands under the page's title: 28 points under the top of the lane's
     /// first card.
-    private static let stepTop: CGFloat = FormMetrics.headingRow + FleetSpace.inside + 28
+    fileprivate static let stepTop: CGFloat = FormMetrics.headingRow + FleetSpace.inside + 28
 
     var body: some View {
         let state = store.state
         let held = settling.union(keySaves.filter(\.value.holds).keys)
         let now = state?.time ?? Date().timeIntervalSince1970
-        let needs = BoardNeedRows(state: state, model: store.clientStateDB,
-                                  endedLimit: showsEnded ? endedLimit + held.count : 0, now: now)
-        let candidates = AnswerHolds.shared.pendingNeedIDs.union(sent.keys).union(confirmed.keys)
+        let needs = rowsCache.rows(store: store, state: state, endedLimit: showsEnded ? endedLimit + held.count : 0, now: now)
+        let candidates = AnswerHolds.shared.pendingNeedIDs(in: store).union(sent.keys).union(confirmed.keys)
             .union(store.outboxRequests.compactMap(\.needID))      // each lane's answer (R23)
         let onWay = Dictionary(uniqueKeysWithValues: candidates.compactMap { id in
             needs.row(id).flatMap { onItsWay($0) }.map { (id, $0) }
         })
-        let laterPending = AnswerHolds.shared.laterPending
+        let laterPending = AnswerHolds.shared.laterPending(in: store)
         let lane = BoardNeedLane(rows: needs, sent: Set(onWay.keys), held: held, laterPending: laterPending, now: now)
         let open = lane.open
         let hand = store.selectedNeed.flatMap { needs.replacement(of: $0, open: open) }
@@ -117,107 +113,162 @@ struct NeedsBoard: View {
         let ended = endedAtHand.flatMap { id in open.contains(id) ? nil : needs.row(id) }
         let snoozed = laterAtHand.flatMap { id in lane.later.contains(id) ? needs.row(id) : nil }
         let shown = ended ?? snoozed ?? atHand
-        let taskReading = state.map { needs.taskReading($0) }
-        let tasks = taskReading?.ownerTasks ?? []
-        let waits = taskReading?.needWaits ?? [:]
-        FleetPage("Needs you", fills: true) {
+        let facts = state.map { rowsCache.facts(of: needs, state: $0) }
+        let taskReading = facts?.reading
+        let tasks = facts?.tasks ?? []
+        let waits = facts?.waits ?? [:]
+        let activeAtHand = ended == nil && snoozed == nil ? atHand?.id : nil
+        let stageOnWay = shown.flatMap { onWay[$0.id] }
+        let stageWaits = shown.flatMap { waits[$0.id] } ?? []
+        let outboxIDs = store.outboxRequests.map(\.requestID)
+        let refusedNeeds = Set(store.outboxRequests.filter { $0.refusal != nil }.compactMap(\.needID))
+        let hubKey = "\(store.hub.absoluteString) \(state?.db ?? "")"
+        let page = FleetPage("Needs you", fills: true) {
             GeometryReader { proxy in
-                // The lane takes a third of the column, less the room between three lanes: the width of a lane of the
-                // Tasks board in a window of this column's width.
-                let fits = proxy.size.width >= Self.laneWidth + Self.spacing + Self.stageWidth
-                let width = fits ? max(Self.laneWidth, ((proxy.size.width - 2 * Self.spacing) / 3).rounded(.down)) : Self.laneWidth
-                // **One structure at every width**: a column too narrow for both scrolls sideways, and a wider one
-                // only stops that scroll. With a branch for each, a drag of the window's edge across the line made the
-                // page again, and a key that he was typing went with it.
-                ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: Self.spacing) {
-                        cards(lane, needs: needs, tasks: tasks, atHand: ended == nil && snoozed == nil ? atHand?.id : nil,
-                              state: taskReading, waits: waits, now: now)
-                            .frame(width: width)
-                        stage(shown, onItsWay: shown.flatMap { onWay[$0.id] }, waits: shown.flatMap { waits[$0.id] } ?? [],
-                              now: now, empty: tasks.isEmpty)
-                            .frame(width: fits ? proxy.size.width - width - Self.spacing : Self.stageWidth)
-                    }
-                    .frame(height: proxy.size.height)
-                    // The stop of the sideways scroll is the outer scroll's alone, said outright: where the system hands
-                    // it down to the scrolls under it, the lane and the request at hand, which scroll by themselves,
-                    // would stand still with it (review of 11 November 2026). On macOS 27 a scroll gives its content
-                    // its own value, measured that day; the app also runs on macOS 15.
-                    .scrollDisabled(false)
-                }.scrollDisabled(fits)
+                columns(size: proxy.size, lane: lane, needs: needs, tasks: tasks,
+                        atHand: activeAtHand, taskReading: taskReading, waits: waits, owner: facts?.owner ?? [:],
+                        shown: shown, onItsWay: stageOnWay, stageWaits: stageWaits, now: now)
             }
         }
         .onChange(of: open, initial: true) { _, lane in settle(lane, needs: needs) }
         // (every answer of the Outbox, each in its item's own lane, and each lane's own receipt: R23)
-        .onChange(of: store.outboxRequests.map(\.requestID), initial: true) { _, _ in
-            for pending in store.outboxRequests where pending.refusal == nil {
-                if let need = pending.needID { sent[need] = pending }
-            }
-        }
-        .onChange(of: store.lastReceipt?.request_id, initial: true) { _, _ in
-            for (need, request) in sent where store.lastReceipt(in: .need(need))?.matches(request) == true {
-                confirmed[need] = request
-            }
-        }
+        .onChange(of: outboxIDs, initial: true) { _, _ in syncSent() }
+        .onChange(of: store.lastReceipt?.request_id, initial: true) { _, _ in syncConfirmed() }
         // The hub refused his answer: the request is his again, and it comes back to hand, where the line of the
         // write that did not go names it. Its card came back into the lane, and the next request stayed at hand.
-        .onChange(of: Set(store.outboxRequests.filter { $0.refusal != nil }.compactMap(\.needID))) { before, now in
-            for need in now.subtracting(before) {
-                sent[need] = nil
-                confirmed[need] = nil
-                settling.remove(need)
-                took.remove(need)
-                his.remove(need)
-                // The request waits again: it comes to hand. It ended meanwhile (he answered it on his phone too): it
-                // shows with its answer, and the request at hand keeps its place in the lane.
-                if open.contains(need) {
-                    endedAtHand = nil
-                    choose(need)
-                } else if needs.row(need) != nil {
-                    endedAtHand = need
-                }
-            }
-        }
+        .onChange(of: refusedNeeds) { before, now in handleRefused(now.subtracting(before), open: open, needs: needs) }
         // **His Undo** (the badge's, or Edit › Undo): the request is his again, and it comes to hand (the Undo chose it)
         // with none of the marks of its leave (`AnswerHolds.undone`). The request that ended at hand gives its place
         // only to an answer held here: an Undo in a card's own window or a chat leaves the page as it is.
-        .onChange(of: AnswerHolds.shared.undone) { _, undone in
-            guard let undone else { return }
-            settling.remove(undone.need)
-            took.remove(undone.need)
-            his.remove(undone.need)
-            if undone.place == .page(Destination.needs.page) { endedAtHand = nil }
-        }
-        // Another hub, or another generation of this one: its requests have their own numbers, and nothing that the
-        // page kept by a number is theirs.
-        .onChange(of: "\(store.hub.absoluteString) \(state?.db ?? "")") { _, _ in
-            sent = [:]; confirmed = [:]; memory = [:]; order = []; endedAtHand = nil; writes = false
-            settling = []; took = []; his = []; leaves = false; keySaves = [:]; stepHeights = [:]; lastHeight = nil
-        }
-        // The choice is the page's while it shows. The next visit starts at the lane's first request, unless
-        // something chose one for it; a choice of an earlier visit would count as such a choice.
-        .onDisappear { store.selectedNeed = nil }
-        // An answer that the reading has is on its way no more, and what he left open in that request goes with it.
-        .onChange(of: needs.index.open) { _, waiting in
-            sent = sent.filter { waiting.contains($0.key) }
-            confirmed = confirmed.filter { waiting.contains($0.key) }
-            memory = memory.filter { waiting.contains($0.key) }
-            took = took.filter { waiting.contains($0) || settling.contains($0) }
-        }
-        // A request that something else chose (a task's orange line on the Tasks board, a notification) comes to hand;
-        // one that a new item replaced gives its place to that item, as in `settle`; one that ended shows with its
-        // answer, as the end of its chain when it was replaced (`NeedsLane.chainEnd`).
-        .onChange(of: store.selectedNeed) { _, asked in
-            guard asked != settled else { return }
-            writes = false
-            let renewed = asked.flatMap { needs.replacement(of: $0, open: open) }
-            endedAtHand = renewed != nil ? nil : asked.flatMap { id in
-                !open.contains(id) && needs.row(id) != nil ? needs.chainEnd(of: id) ?? id : nil
+        .onChange(of: AnswerHolds.shared.undone) { _, undone in handleUndone(undone) }
+        return page
+            // Another hub, or another generation of this one: its requests have their own numbers, and nothing that the
+            // page kept by a number is theirs.
+            .onChange(of: hubKey) { _, _ in resetForHub() }
+            // The choice is the page's while it shows. The next visit starts at the lane's first request, unless
+            // something chose one for it; a choice of an earlier visit would count as such a choice. The page's clocks end
+            // with it, and what they would have ended ends now.
+            .onDisappear { endVisit() }
+            // An answer that the reading has is on its way no more, and what he left open in that request goes with it.
+            .onChange(of: needs.index.open) { _, waiting in pruneOpen(waiting) }
+            // A request that something else chose (a task's orange line on the Tasks board, a notification) comes to hand;
+            // one that a new item replaced gives its place to that item, as in `settle`; one that ended shows with its
+            // answer, as the end of its chain when it was replaced (`NeedsLane.chainEnd`).
+            .onChange(of: store.selectedNeed) { _, asked in handleSelected(asked, open: open, needs: needs, lane: lane) }
+            .background {
+                PageKeys { keys($0, open: open, hand: atHand?.id, step: (snoozed ?? atHand)?.id, shows: ended == nil) }
             }
-            choose(renewed ?? NeedsLane.atHand(chosen: asked, order: order, open: open))
+            .accessibilityIdentifier("needs-board")
+    }
+
+    private func syncSent() {
+        for pending in store.outboxRequests where pending.refusal == nil {
+            if let need = pending.needID { sent[need] = pending }
         }
-        .background { PageKeys { keys($0, open: open, hand: atHand?.id, shows: ended == nil) } }
-        .accessibilityIdentifier("needs-board")
+    }
+
+    private func syncConfirmed() {
+        for (need, request) in sent where store.lastReceipt(in: .need(need))?.matches(request) == true {
+            confirmed[need] = request
+        }
+    }
+
+    private func handleRefused(_ refused: Set<Int>, open: [Int], needs: BoardNeedRows) {
+        for need in refused {
+            sent[need] = nil
+            confirmed[need] = nil
+            settling.drop(need)
+            // The request waits again: it comes to hand. It ended meanwhile (he answered it on his phone too): it
+            // shows with its answer, and the request at hand keeps its place in the lane.
+            if open.contains(need) {
+                endedAtHand = nil
+                laterAtHand = nil
+                choose(need)
+            } else if needs.row(need) != nil {
+                endedAtHand = need
+                laterAtHand = nil
+            }
+        }
+    }
+
+    private func handleUndone(_ undone: AnswerHolds.Undone?) {
+        guard let undone else { return }
+        settling.drop(undone.need)
+        if undone.place == .page(Destination.needs.page) {
+            endedAtHand = nil
+            if laterAtHand != undone.need { laterAtHand = nil }
+        }
+    }
+
+    private func resetForHub() {
+        sent = [:]; confirmed = [:]; memory = [:]; order = []; endedAtHand = nil; laterAtHand = nil
+        laterMenuFor = nil; showsLater = false; showsEnded = false; writes = false
+        clocks.cancelAll(); settling.reset(); keySaves = [:]; stageLayout.reset()
+    }
+
+    private func endVisit() {
+        store.selectedNeed = nil
+        clocks.cancelAll()
+        settling.reset()
+        for need in keySaves.keys { keySaves[need]?.settle() }
+    }
+
+    private func pruneOpen(_ waiting: [Int]) {
+        let openSet = Set(waiting)
+        sent = sent.filter { openSet.contains($0.key) }
+        confirmed = confirmed.filter { openSet.contains($0.key) }
+        memory = memory.filter { openSet.contains($0.key) }
+        settling.keepTook(open: openSet)
+    }
+
+    private func handleSelected(_ asked: Int?, open: [Int], needs: BoardNeedRows, lane: BoardNeedLane) {
+        guard asked != settled else { return }
+        writes = false
+        // A request set aside that is chosen from outside the page (the Undo of his answer to it, a task's line
+        // that names it) stands in view as one set aside, with its keys; the lane keeps its request at hand. Any
+        // other choice takes the stage from a request set aside (review of 3 December 2026).
+        if let asked, lane.later.contains(asked) {
+            endedAtHand = nil
+            laterAtHand = asked
+            choose(settled)
+            return
+        }
+        laterAtHand = nil
+        let renewed = asked.flatMap { needs.replacement(of: $0, open: open) }
+        endedAtHand = renewed != nil ? nil : asked.flatMap { id in
+            !open.contains(id) && needs.row(id) != nil ? needs.chainEnd(of: id) ?? id : nil
+        }
+        choose(renewed ?? NeedsLane.atHand(chosen: asked, order: order, open: open))
+    }
+
+    private func columns(size: CGSize, lane: BoardNeedLane, needs: BoardNeedRows, tasks: [FleetTask],
+                         atHand: Int?, taskReading: HubState?, waits: [Int: [String]], owner: [Int: OwnerWait],
+                         shown: OwnerNeed?, onItsWay: PendingRequest?, stageWaits: [String],
+                         now: Double) -> some View {
+        // The lane takes a third of the column, less the room between three lanes: the width of a lane of the
+        // Tasks board in a window of this column's width.
+        let fits = size.width >= Self.laneWidth + Self.spacing + Self.stageWidth
+        let width = fits ? max(Self.laneWidth, ((size.width - 2 * Self.spacing) / 3).rounded(.down)) : Self.laneWidth
+        let stageWidth = fits ? size.width - width - Self.spacing : Self.stageWidth
+        // **One structure at every width**: a column too narrow for both scrolls sideways, and a wider one
+        // only stops that scroll. With a branch for each, a drag of the window's edge across the line made the
+        // page again, and a key that he was typing went with it.
+        return ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: Self.spacing) {
+                cards(lane, needs: needs, tasks: tasks, atHand: atHand,
+                      state: taskReading, waits: waits, owner: owner, now: now)
+                    .frame(width: width)
+                stage(shown, onItsWay: onItsWay, waits: stageWaits,
+                      now: now, empty: tasks.isEmpty)
+                    .frame(width: stageWidth)
+            }
+            .frame(height: size.height)
+            // The stop of the sideways scroll is the outer scroll's alone, said outright: where the system hands
+            // it down to the scrolls under it, the lane and the request at hand, which scroll by themselves,
+            // would stand still with it (review of 11 November 2026). On macOS 27 a scroll gives its content
+            // its own value, measured that day; the app also runs on macOS 15.
+            .scrollDisabled(false)
+        }.scrollDisabled(fits)
     }
 
     /// His answer to `need` on its way: an answer that waits with Undo (`AnswerHolds`), as the store says it
@@ -261,11 +312,13 @@ struct NeedsBoard: View {
             // The page opens on a request that something chose for it and that ended: a notification that he
             // clicks after he answered on his phone. (The page's own choice goes when the page goes.)
             endedAtHand = end
+            laterAtHand = nil
         } else if let chosen, order.contains(chosen), !lane.contains(chosen) {
             // His answer here sent it away, and the reading can have that answer already: it is no request that
             // ended in another way.
-            if !his.contains(chosen), let left = end.flatMap({ needs.row($0) }), !left.isOpen, !left.asksForSecret {
+            if !settling.sentHere(chosen), let left = end.flatMap({ needs.row($0) }), !left.isOpen, !left.asksForSecret {
                 endedAtHand = end
+                laterAtHand = nil
             } else {
                 // VoiceOver's focus was on what he pressed, which left: it hears his answer that the app holds (the
                 // badge says it) and what stands there now, in one announcement.
@@ -276,6 +329,8 @@ struct NeedsBoard: View {
         }
         order = lane
         choose(next)
+        // what his answer here sent away has left the lane, and this change read it (`settle`'s one use of it)
+        settling.forgetSent(outside: Set(lane))
     }
 
     /// "Answered: <words>" of his answer to `id` that the app holds (`AnswerHolds`), as the badge says it
@@ -304,22 +359,19 @@ struct NeedsBoard: View {
     /// press while the hub cannot take a write starts no moment, and its request leaves when the answer goes. An
     /// answer that is not on its way after 0.3 s (a door call waits for its signature) gets no jump, and one that is
     /// not on its way when the moment ends is not his answer yet: the request is as it was.
+    /// Each step asks for its own moment (`SettlingAnswers`): an Undo, a refusal, a key or a newer answer of the same
+    /// request meanwhile leaves it nothing to change, and a cancelled clock (another hub, the page's leave) ends there.
     private func hold(_ need: Int) {
         guard !reduceMotion, store.canWrite else { return }
-        settling.insert(need)
-        his.insert(need)
-        leaves = true
-        holds += 1
-        let mine = holds
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(300))
-            if settling.contains(need), went(need) { took.insert(need) }
-            try? await Task.sleep(for: .milliseconds(480))
-            if !went(need) { his.remove(need); took.remove(need) }
-            settling.remove(need)
+        let mark = settling.begin(need)
+        clocks.run(.moment(need)) {
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            if went(need) { settling.took(need, mark: mark) }
+            do { try await Task.sleep(for: .milliseconds(480)) } catch { return }
+            settling.endMoment(need, mark: mark, went: went(need))
             // The rise and the drawn mark are for the request that comes now, not for a click on a card after it.
-            try? await Task.sleep(for: .milliseconds(600))
-            if holds == mine { leaves = false }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            settling.rested(mark)
         }
     }
 
@@ -334,8 +386,8 @@ struct NeedsBoard: View {
         // VoiceOver's focus was on Save, which went with the form: it hears the check's word
         AccessibilityNotification.Announcement(String(l10n: "Saved")).post()
         hold(need)
-        Task { @MainActor in
-            try? await Task.sleep(for: Self.keyAtRest)
+        clocks.run(.keyAtRest(need)) {
+            do { try await Task.sleep(for: Self.keyAtRest) } catch { return }
             keySaves[need]?.settle()
         }
     }
@@ -359,27 +411,31 @@ struct NeedsBoard: View {
     }
 
     /// **The page's keys** (`PageKeys`: while no field has the cursor and no menu is open): Up and Down move through
-    /// the lane, and every other key is the answer box's of the request at hand (`StepKeys`). Return on a task's card
-    /// that has the keyboard's focus is that card's.
-    private func keys(_ event: NSEvent, open: [Int], hand: Int?, shows: Bool) -> Bool {
-        if move(event, open: open, hand: hand) { return true }
+    /// the lane, and every other key is the answer box's of the request that the stage shows (`step`: one picked from
+    /// "N later", else the request at hand; `StepKeys`). Return on a task's card that has the keyboard's focus is that
+    /// card's.
+    private func keys(_ event: NSEvent, open: [Int], hand: Int?, step: Int?, shows: Bool) -> Bool {
+        if move(event, open: open, hand: hand, setAside: step != nil && step != hand) { return true }
         if focusedTask != nil, event.keyCode == 36 || event.keyCode == 76 { return false }
-        // A request that ended stands in view: the request at hand, which does not show, takes no key.
-        guard shows, let hand else { return false }
+        // A request that ended stands in view: the request at hand, which does not show, takes no key. A request set
+        // aside that stands in view takes the keys, and the request at hand, which does not show, none: `L` opens the
+        // clock's menu of the card that he sees (review of 3 December 2026).
+        guard shows, let step else { return false }
         if !event.modifierFlags.contains(.shift),
            event.charactersIgnoringModifiers?.lowercased() == "l",
            store.state?.ui_features?.contains(NeedLater.feature) == true {
-            laterMenuFor = hand
+            laterMenuFor = step
             return true
         }
         // **A key while his answer settles ends that moment** (review of 11 November 2026): the next request comes
         // at once, and the key is not one of the request that he answered, whose box still fades.
-        if settling.remove(hand) != nil { return true }
-        return stepKeys.take(event, for: hand)
+        if settling.remove(step) != nil { return true }
+        return stepKeys.take(event, for: step)
     }
 
     /// Up and Down move through the lane. From a request that ended, the first press goes back to the request at hand.
-    private func move(_ event: NSEvent, open: [Int], hand: Int?) -> Bool {
+    /// `setAside`: a request picked from "N later" stands in view.
+    private func move(_ event: NSEvent, open: [Int], hand: Int?, setAside: Bool) -> Bool {
         guard !event.modifierFlags.contains(.shift) else { return false }
         let by: Int
         switch event.specialKey {
@@ -390,6 +446,13 @@ struct NeedsBoard: View {
         guard !open.isEmpty else { return false }
         writes = false
         if endedAtHand != nil { endedAtHand = nil; return true }
+        // A request set aside stands in view: Up or Down gives the stage back to the request at hand, as from one that
+        // ended. One picked from "N later" that left it (his answer, its time) keeps the value, which brings it back
+        // with the Undo of his answer: the value goes, and the same press moves the lane (review of 3 December 2026).
+        if laterAtHand != nil {
+            laterAtHand = nil
+            if setAside { return true }
+        }
         // From the request at hand in the lane: the store's choice can be a request that the lane has no more.
         let at = hand.flatMap(open.firstIndex(of:)) ?? 0
         choose(open[min(max(at + by, 0), open.count - 1)])
@@ -401,9 +464,8 @@ struct NeedsBoard: View {
     /// The lane: its heading with its count, the cards of the requests that wait, the cards of the tasks that only he
     /// can move, and the row that opens the requests that ended. It scrolls by itself, as a lane of the Tasks board.
     private func cards(_ lane: BoardNeedLane, needs: BoardNeedRows, tasks: [FleetTask], atHand: Int?,
-                       state: HubState?, waits: [Int: [String]], now: Double) -> some View {
-        let owner = state?.ownerWaits ?? [:]
-        return VStack(alignment: .leading, spacing: FleetSpace.inside) {
+                       state: HubState?, waits: [Int: [String]], owner: [Int: OwnerWait], now: Double) -> some View {
+        VStack(alignment: .leading, spacing: FleetSpace.inside) {
             // The heading of a lane of the Tasks board (`ActivityBoard.lane`): 2 points in, in the 28-point heading row.
             HStack(spacing: 6) {
                 Text(String(localized: "Open (a lane)", defaultValue: "Open", bundle: Localized.bundle, locale: Localized.digits)).font(FormMetrics.heading).foregroundStyle(FleetStyle.text)
@@ -451,7 +513,7 @@ struct NeedsBoard: View {
     }
 
     /// **Open requests set aside for later, behind one row** (`need_later`, API 1.428): shows wake time and orange hand
-    /// when a task waits on the card; clicking a row opens it at hand to answer or bring back.
+    /// when a task waits on the card; clicking a row opens it at hand to answer it or to choose a new time.
     @ViewBuilder private func laterRows(_ lane: BoardNeedLane, needs: BoardNeedRows, waits: [Int: [String]],
                                         now: Double) -> some View {
         Button {
@@ -471,7 +533,7 @@ struct NeedsBoard: View {
         .accessibilityValue(showsLater ? String(localized: "Open (a state)", defaultValue: "Open", bundle: Localized.bundle, locale: Localized.digits) : String(l10n: "Closed"))
         .accessibilityIdentifier("needs-later-more")
         if showsLater {
-            let pending = AnswerHolds.shared.laterPending
+            let pending = AnswerHolds.shared.laterPending(in: store)
             ForEach(lane.later, id: \.needLaterKey) { id in
                 VisibleNeed(rows: needs, id: id) { need in
                     let until = pending[id] ?? need.later_until
@@ -535,7 +597,10 @@ struct NeedsBoard: View {
                     .accessibilityAddTraits(.isHeader)
                 ForEach(day.ids, id: \.needEndedKey) { id in
                     VisibleNeed(rows: needs, id: id) { need in
-                        EndedRow(title: need.shownTitle, owner: need.by, selected: endedAtHand == id) { endedAtHand = id }
+                        EndedRow(title: need.shownTitle, owner: need.by, selected: endedAtHand == id) {
+                            endedAtHand = id
+                            laterAtHand = nil
+                        }
                             .accessibilityIdentifier("needs-ended-\(id)")
                             .onAppear { if id == lane.loadAfter { endedLimit += 48 } }
                     }
@@ -560,9 +625,7 @@ struct NeedsBoard: View {
                              keys: stepKeys, takesCursor: writes,
                              settles: settling.contains(need.id) && (onItsWay != nil || !need.isOpen),
                              took: took.contains(need.id), keySave: keySaves[need.id] ?? KeySaveCard(),
-                             laterMenuOpen: Binding(get: { laterMenuFor == need.id },
-                                                    set: { if !$0 && laterMenuFor == need.id { laterMenuFor = nil } }),
-                             onBroughtBack: { laterAtHand = nil; choose(need.id) },
+                             laterMenuOpen: NeedLaterButton.opens($laterMenuFor, need: need.id),
                              keyLook: { tookKey($0, need: need.id) }, keyDone: { endKey(need.id) }) { typed in
                         writes = typed
                         hold(need.id)
@@ -570,7 +633,7 @@ struct NeedsBoard: View {
                         // the badge of his held answer stays where it came while his answer settles here (`hold`), and
                         // then goes to the end of the next request (`answerBadge`)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            if !settling.contains(need.id) { stepHeights[need.id] = height; lastHeight = height }
+                            if !settling.contains(need.id) { stageLayout.step(need.id, height) }
                         }
                         .padding(.top, Self.stepTop).padding(.bottom, 56).frame(maxWidth: .infinity)
                 }
@@ -581,20 +644,58 @@ struct NeedsBoard: View {
                 // The page's own words for a day with no request, where a request stands; not beside a task's card,
                 // which needs him too. **Its mark draws itself when his answer sent the last request away.**
                 FormEmpty("Nothing needs you", symbol: "checkmark.circle", draws: leaves)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { emptyHeight = $0; lastHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stageLayout.empty($0) }
                     .padding(.top, Self.stepTop)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .overlay(alignment: .top) { answerBadge(under: need, empty: empty) }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stageHeight = $0 }
+        .overlay(alignment: .top) { NeedsAnswerBadge(store: store, layout: stageLayout, need: need, empty: empty) }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stageLayout.stage($0) }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: need?.id)
     }
 
     /// From the end of the request at hand to the badge of his held answer, and the least room under the badge.
-    private static let badgeGap: CGFloat = 20, badgeFoot: CGFloat = 24
+    fileprivate static let badgeGap: CGFloat = 20, badgeFoot: CGFloat = 24
     /// The badge's own height: one line of the detail's words in the hover tag's room (`AnswerBadgeCapsule`).
-    private static let badgeHeight: CGFloat = 28
+    fileprivate static let badgeHeight: CGFloat = 28
+}
+
+/// **The heights that place the badge of his held answer under the request at hand** (`NeedsAnswerBadge`): the height
+/// of each request at hand, of the page's words for a day with no request, and of the request at hand's whole room, and
+/// the last height that the page measured of what stands at hand, with which the badge keeps its place for the frame in
+/// which the next request is at hand and not measured yet, and then moves (two reviews: it went out and came in). The
+/// page measures them and only the badge reads them: they were the page's own state, so each step of a resize of the
+/// window and each line that an answer box grew drew the whole page again, its lane and its reads with it.
+@MainActor @Observable private final class NeedStageLayout {
+    private(set) var stepHeights: [Int: CGFloat] = [:]
+    private(set) var emptyHeight: CGFloat?
+    private(set) var stageHeight: CGFloat = 0
+    private(set) var lastHeight: CGFloat?
+
+    func step(_ need: Int, _ height: CGFloat) {
+        if stepHeights[need] != height { stepHeights[need] = height }
+        if lastHeight != height { lastHeight = height }
+    }
+
+    func empty(_ height: CGFloat) {
+        if emptyHeight != height { emptyHeight = height }
+        if lastHeight != height { lastHeight = height }
+    }
+
+    func stage(_ height: CGFloat) { if stageHeight != height { stageHeight = height } }
+
+    /// Another hub, or another generation of this one: no request's height is theirs.
+    func reset() { stepHeights = [:]; lastHeight = nil }
+}
+
+/// The badge of his held answer under the request at hand, in a view of its own that reads the heights that place it
+/// (`NeedStageLayout`), so a change of one draws the badge alone.
+private struct NeedsAnswerBadge: View {
+    let store: FleetStore
+    let layout: NeedStageLayout
+    let need: OwnerNeed?
+    let empty: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// **The badge of his held answer stands under the request at hand** (the owner, 26 November 2026, of the badge at
     /// the foot of the sidebar: "it is very far from where I clicked, it should be somewhere in the same area where I
@@ -607,15 +708,15 @@ struct NeedsBoard: View {
     /// row. Only an answer given on this page: one given in a chat stands at its
     /// card, and on this page at the foot of the sidebar (`AnswerBadge.inSidebar`). Its Undo brings the request back at
     /// hand (`AnswerBadge.undo`).
-    @ViewBuilder private func answerBadge(under need: OwnerNeed?, empty: Bool) -> some View {
+    var body: some View {
         let holds = AnswerHolds.shared
         // what stands at hand, else the last height measured: the next request has its height only after its first
         // layout, and the badge stays in the view meanwhile, so that it moves and does not go out and come in again
-        let measured: CGFloat? = if let need { stepHeights[need.id] } else if empty { emptyHeight } else { 0 }
+        let measured: CGFloat? = if let need { layout.stepHeights[need.id] } else if empty { layout.emptyHeight } else { 0 }
         if let shown = holds.onAnyPage(in: store), holds.pageOf(shown.need) == Destination.needs.page,
-           let content = measured ?? lastHeight {
-            let end = Self.stepTop + content + Self.badgeGap
-            let top = max(min(end, stageHeight - Self.badgeHeight - Self.badgeFoot), Self.stepTop)
+           let content = measured ?? layout.lastHeight {
+            let end = NeedsBoard.stepTop + content + NeedsBoard.badgeGap
+            let top = max(min(end, layout.stageHeight - NeedsBoard.badgeHeight - NeedsBoard.badgeFoot), NeedsBoard.stepTop)
             AnswerBadgeCapsule(look: shown.held.look, title: shown.need.shownTitle) {
                 AnswerBadge.undo(shown.need, store: store)
             }
@@ -634,6 +735,157 @@ struct NeedsBoard: View {
 struct StepMemory: Equatable {
     /// Details, or the whole of a long reason, shows.
     var expanded = false
+}
+
+/// **The answers that settle on Needs you, as one closed value** (`NeedsBoard.hold`): for each request that he answered
+/// here a moment ago, where its moment stands, and the one rise of the request that comes to hand. It took four values
+/// that each clock changed in step (the moments, the agent's take, his own leaves and a count of the clocks), and a
+/// clock of an earlier answer could end the moment of a newer one of the same request, after an Undo.
+///
+/// - nothing → `settling(took: false)` by `begin`, which gives the moment its mark; the rise is that moment's.
+/// - `settling(took: false)` → `settling(took: true)` at 0.3 s, when his answer went (`took`).
+/// - `settling` → `sent` when the moment ends with his answer gone (`endMoment`), or at once by a key (`remove`); →
+///   nothing when it ends with no answer of his on its way, by Undo and by a refusal (`drop`).
+/// - `sent` → nothing once the lane no longer has it (`forgetSent`): only the lane's change that it left reads it.
+/// - every moment → nothing by `reset` (another hub, the page's leave); its clock's later steps find no moment of theirs.
+///
+/// A clock's step names its moment's mark, so it changes only that moment.
+struct SettlingAnswers: Equatable {
+    /// One request's place after his answer here.
+    enum Leave: Equatable {
+        /// His answer stands at hand with its check drawing; `took`: the agent took it, so its glyph jumped and its
+        /// hand is out.
+        case settling(took: Bool)
+        /// The moment ended and his answer here sent the request away: it is no request that ended in another way
+        /// (`NeedsBoard.settle`), also when the reading has its answer before its moment ends.
+        case sent(took: Bool)
+
+        var took: Bool {
+            switch self {
+            case .settling(let took), .sent(let took): took
+            }
+        }
+    }
+
+    private struct Moment: Equatable {
+        var leave: Leave
+        let mark: Int
+    }
+
+    private var moments: [Int: Moment] = [:]
+    /// The mark of the moment whose rise runs: the request that comes to hand rises into its place, and the mark of
+    /// "Nothing needs you" draws itself. Nil: no rise.
+    private var rising: Int?
+    /// The last mark given: it only grows, also through a reset, so no older clock names a newer moment.
+    private var marks = 0
+
+    /// Its answer settles now: the request stays in the lane and at hand.
+    func contains(_ need: Int) -> Bool {
+        if case .settling? = moments[need]?.leave { true } else { false }
+    }
+
+    /// The requests whose answer settles now, with `others`.
+    func union<S: Sequence>(_ others: S) -> Set<Int> where S.Element == Int {
+        Set(moments.keys.filter { contains($0) }).union(others)
+    }
+
+    /// The requests whose agent took his answer, while they are open or settle.
+    var took: Set<Int> { Set(moments.filter(\.value.leave.took).keys) }
+
+    /// His answer here sent `need` away (or settles now).
+    func sentHere(_ need: Int) -> Bool { moments[need] != nil }
+
+    /// A rise runs.
+    var rises: Bool { rising != nil }
+
+    /// His answer to `need` begins to settle: its moment's mark, which each step of its clock names.
+    mutating func begin(_ need: Int) -> Int {
+        marks += 1
+        moments[need] = Moment(leave: .settling(took: false), mark: marks)
+        rising = marks
+        return marks
+    }
+
+    /// The agent took the answer of the moment `mark`, while that moment settles.
+    mutating func took(_ need: Int, mark: Int) {
+        guard let moment = moments[need], moment.mark == mark, case .settling = moment.leave else { return }
+        moments[need]?.leave = .settling(took: true)
+    }
+
+    /// The moment `mark` ends: the request was sent away by his answer, or it is as it was (`went`: his answer is on its
+    /// way, or the reading has it).
+    mutating func endMoment(_ need: Int, mark: Int, went: Bool) {
+        guard let moment = moments[need], moment.mark == mark else { return }
+        moments[need] = went ? Moment(leave: .sent(took: moment.leave.took), mark: mark) : nil
+    }
+
+    /// **A key ends the moment of `need` at once**; its clock still ends it as `endMoment` says. The request, when
+    /// it settled, as `Set.remove` gives it.
+    @discardableResult
+    mutating func remove(_ need: Int) -> Int? {
+        guard case .settling(let took)? = moments[need]?.leave else { return nil }
+        moments[need]?.leave = .sent(took: took)
+        return need
+    }
+
+    /// Undo or a refusal: the request is his again, with none of the marks of its leave.
+    mutating func drop(_ need: Int) { moments[need] = nil }
+
+    /// The rise of the moment `mark` ended, when it is still the last one.
+    mutating func rested(_ mark: Int) {
+        if rising == mark { rising = nil }
+    }
+
+    /// The agent's take shows only on a request that is open or settles.
+    mutating func keepTook(open: Set<Int>) {
+        for (need, moment) in moments where moment.leave == .sent(took: true) && !open.contains(need) {
+            moments[need]?.leave = .sent(took: false)
+        }
+    }
+
+    /// The requests that his answer sent away and that the lane no longer has.
+    mutating func forgetSent(outside lane: Set<Int>) {
+        moments = moments.filter { need, moment in
+            if case .sent = moment.leave { lane.contains(need) } else { true }
+        }
+    }
+
+    /// Every moment ends now, and the rise with it.
+    mutating func reset() {
+        moments = [:]
+        rising = nil
+    }
+}
+
+/// **The clocks of the page's moments** (`NeedsBoard.hold`, `tookKey`): one task for each, by its kind and its request.
+/// A new clock of the same kind and request takes the place of the one before it, a clock that ended leaves, and
+/// `cancelAll` ends each one: at another hub and at the page's leave.
+@MainActor final class PageClocks {
+    enum Kind: Hashable {
+        /// The moment of an answer that settles.
+        case moment(Int)
+        /// A key save's check comes to rest.
+        case keyAtRest(Int)
+    }
+
+    private var tasks: [Kind: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    /// The clocks that run now (a test reads it).
+    var running: Int { tasks.count }
+
+    func run(_ kind: Kind, _ body: @escaping @MainActor () async -> Void) {
+        tasks[kind]?.task.cancel()
+        let id = UUID()
+        tasks[kind] = (id, Task { @MainActor [weak self] in
+            await body()
+            if self?.tasks[kind]?.id == id { self?.tasks[kind] = nil }
+        })
+    }
+
+    func cancelAll() {
+        for (_, clock) in tasks { clock.task.cancel() }
+        tasks = [:]
+    }
 }
 
 /// **The keys of the request at hand, which its answer box gives the page.** The page has one watch on the window's
@@ -809,8 +1061,6 @@ private struct NeedStep: View {
     var keySave = KeySaveCard()
     /// Opens the Later popover when the user presses `L` on Needs you.
     var laterMenuOpen: Binding<Bool>? = nil
-    /// Called when the user brings a snoozed card back to active immediately.
-    var onBroughtBack: (() -> Void)? = nil
     /// The form's look of that save, for the page.
     var keyLook: ((KeySaveLook?) -> Void)? = nil
     /// The form's end: Done after a step that failed or left words for him; a decline and his words end no save.
@@ -946,7 +1196,7 @@ private struct NeedStep: View {
             }
             if store.state?.ui_features?.contains(NeedLater.feature) == true {
                 NeedLaterButton(store: store, need: need, now: now, place: .page(Destination.needs.page),
-                                trigger: shown ? laterMenuOpen : nil, onBroughtBack: onBroughtBack)
+                                trigger: shown ? laterMenuOpen : nil)
             }
             IconButton(symbol: "rectangle.inset.topright.filled", words: String(l10n: "Open in its own window"),
                        size: 12, side: IconMetrics.small) { NeedWindows.open(store: store, need: need) }
@@ -1125,10 +1375,19 @@ private struct NeedAnswered: View {
     /// status than 0 (owner feature `need_run`).
     var symbol = "checkmark"
     @Environment(\.colorSchemeContrast) private var contrast
-    /// The check shows: at once, or 0.11 s after the answer began to move, when it draws.
-    @State private var drawn = false
-    /// The check went quiet: it begins 0.42 s after his answer, when it is drawn.
-    @State private var quiet = false
+    /// **Where the check stands, as one value** (`Check`): it can be quiet only once it is drawn.
+    @State private var checkPhase = Check.hidden
+
+    /// The check of an answer that draws: `hidden` → `drawn` 0.11 s after the answer began to move → `quiet` 0.42 s after
+    /// his answer; an answer that does not draw, or that was drawn before, is `quiet` at once.
+    enum Check: Equatable {
+        case hidden, drawn, quiet
+    }
+
+    /// The check shows.
+    private var drawn: Bool { checkPhase != .hidden }
+    /// The check went quiet.
+    private var quiet: Bool { checkPhase == .quiet }
 
     private var files: [MessageAttachment] {
         store.answerFiles(of: need)
@@ -1177,13 +1436,14 @@ private struct NeedAnswered: View {
         .overlay(RoundedRectangle(cornerRadius: FormMetrics.inner)
             .strokeBorder(FleetStyle.hairline(0.10), lineWidth: FleetStyle.edgeWidth(contrast)))
         .accessibilityElement(children: .contain).accessibilityIdentifier("need-answered-\(need.id)")
+        // A row that goes before its check is drawn stops here: its cancelled clock draws nothing at once.
         .task {
-            guard draws, !drawn else { drawn = true; quiet = true; return }
-            try? await Task.sleep(for: .milliseconds(110))
-            withAnimation(.easeOut(duration: 0.26)) { drawn = true }
+            guard draws, checkPhase == .hidden else { checkPhase = .quiet; return }
+            do { try await Task.sleep(for: .milliseconds(110)) } catch { return }
+            withAnimation(.easeOut(duration: 0.26)) { checkPhase = .drawn }
             // Muted before the request leaves, 0.78 s after his answer.
-            try? await Task.sleep(for: .milliseconds(310))
-            withAnimation(.easeOut(duration: 0.3)) { quiet = true }
+            do { try await Task.sleep(for: .milliseconds(310)) } catch { return }
+            withAnimation(.easeOut(duration: 0.3)) { checkPhase = .quiet }
         }
     }
 
@@ -1341,6 +1601,9 @@ private final class BoardNeedRows {
         return reading
     }
 
+    /// The rows come from this Mac's cache of the reading, and not from the reading's own list.
+    var readsCache: Bool { model != nil }
+
     func chainEnd(of id: Int) -> Int? {
         NeedsLane.chainEnd(of: id, row: row)
     }
@@ -1348,6 +1611,48 @@ private final class BoardNeedRows {
     func replacement(of id: Int, open: [Int]) -> Int? {
         guard !open.contains(id), let end = chainEnd(of: id), open.contains(end) else { return nil }
         return end
+    }
+}
+
+/// **The lane's rows and the tasks of Needs you, made once for each reading and each length of the list that ended**
+/// (`BoardNeedRows`, `needsTaskReading`): the page is drawn again at each key, each click and each hover of a card, and
+/// each draw made the rows again, with their reads of this Mac's cache, so that the cards read their requests again, and
+/// read the page's tasks again. Rows of a reading that this Mac's cache did not have yet ask again at each draw whether
+/// it has it now (`readsCache`), as each draw did.
+@MainActor private final class NeedsBoardRows {
+    /// The tasks that only he can move, what each request's agents wait for, and what each task waits for from him.
+    struct Facts {
+        let reading: HubState
+        let tasks: [FleetTask]
+        let waits: [Int: [String]]
+        let owner: [Int: OwnerWait]
+    }
+    private var made: (reading: Int, endedLimit: Int, now: Double, rows: BoardNeedRows)?
+    private var kept: (rows: BoardNeedRows, facts: Facts)?
+
+    func rows(store: FleetStore, state: HubState?, endedLimit: Int, now: Double) -> BoardNeedRows {
+        let reading = store.readingCount
+        if let made, made.reading == reading, made.endedLimit == endedLimit, made.now == now {
+            if made.rows.readsCache { return made.rows }
+            guard let model = store.clientStateDB else { return made.rows }
+            return make(reading: reading, state: state, model: model, endedLimit: endedLimit, now: now)
+        }
+        return make(reading: reading, state: state, model: store.clientStateDB, endedLimit: endedLimit, now: now)
+    }
+
+    private func make(reading: Int, state: HubState?, model: ClientStateDB?, endedLimit: Int, now: Double) -> BoardNeedRows {
+        let rows = BoardNeedRows(state: state, model: model, endedLimit: endedLimit, now: now)
+        made = (reading, endedLimit, now, rows)
+        return rows
+    }
+
+    /// The facts of the rows' reading, read once for those rows.
+    func facts(of rows: BoardNeedRows, state: HubState) -> Facts {
+        if let kept, kept.rows === rows { return kept.facts }
+        let reading = rows.taskReading(state)
+        let facts = Facts(reading: reading, tasks: reading.ownerTasks, waits: reading.needWaits, owner: reading.ownerWaits)
+        kept = (rows, facts)
+        return facts
     }
 }
 

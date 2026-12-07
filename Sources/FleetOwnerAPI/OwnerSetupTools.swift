@@ -48,7 +48,7 @@ public enum FirstRunPage: String, CaseIterable, Sendable {
     /// **The titles that `setup_state` may give**, each a key of the app's string table in English. A title that the app
     /// shows and that is not here (a server's address as a title) is given as none.
     public static let titles: Set<String> = [
-        "Your own team of AI agents", "Paste this in %@", "Help improve Founderizer", "Name your manager", "%@'s AI provider", "Your fleet's servers", "A VPS for your fleet", "Connect Tailscale",
+        "Your own team of AI agents", "Your setup prompt", "Help improve Founderizer", "Name your manager", "%@’s AI provider", "Your team’s servers", "A VPS for your fleet", "Connect your Mac",
         "Waiting for Tailscale", "Connecting your network", "Your Tailscale key", "Building your fleet", "Your fleet",
         "Your hub's server at %@", "Your %@ token", "Your VPS", "Checking %@", "Waiting for %@", "Password for %@@%@",
         "Your hub did not install", "Connecting to your hub", "Your hub is installed", "Your server",
@@ -57,7 +57,8 @@ public enum FirstRunPage: String, CaseIterable, Sendable {
 }
 
 /// **The layout of the fleet's servers that the owner chose in the first run**, by its fixed name: the step of the
-/// slider of "Your fleet's servers" (`ServersStep` in the app, by its raw value; a test of the app's lane holds the two).
+/// slider of "Your team’s servers" (`ServersStep` in the app, by its raw value; a test of the app's lane holds the
+/// two).
 public enum FirstRunLayout: String, CaseIterable, Sendable {
     case one, two, each
 }
@@ -286,7 +287,8 @@ public final class SetupBoard {
     public static let waitLimit = Duration.seconds(50)
     /// **The waits of `setup_state` and `setup_diagnosis` at one time, together.** One more answers "no change" at
     /// once, so that many waiting calls
-    /// never take the link's places from another caller (round 2, S2).
+    /// never take the link's places from another caller (round 2, S2). One tool takes at most `waitsMax - 1` of them,
+    /// so the calls of one tool never take every place from the other's.
     public static let waitsMax = 4
     /// **The longest wait of `setup_diagnosis`**: 40 seconds, because the Tailscale read after it can take about 15
     /// more, and the program stops reading after 60 quiet seconds (`ChannelClient.quietReads`).
@@ -295,13 +297,31 @@ public final class SetupBoard {
     /// signal and up to 5 for the reader).
     public static let networkReadLimit = Duration.seconds(15)
 
-    public private(set) var facts: SetupFacts
-    /// The change number: it goes up at each change of the facts.
-    public private(set) var change: Int64 = 1
-    /// **The diagnosis, with its own number** (the plan's version 2, point 1): a change of it never ends a wait of
+    /// **A value with its change number**: the number goes up at each change of the value, and only there. The facts
+    /// and the diagnosis each have one (the plan's version 2, point 1): a change of the diagnosis never ends a wait of
     /// `setup_state`, and a change of the facts never ends a wait of `setup_diagnosis`.
-    public private(set) var diagnosis: SetupDiagnosis
-    public private(set) var diagnosisChange: Int64 = 1
+    struct Numbered<Value: Equatable> {
+        private(set) var value: Value
+        private(set) var change: Int64 = 1
+
+        init(_ value: Value) { self.value = value }
+
+        /// Takes a reading: true when it changed the value, and with it the number.
+        mutating func take(_ now: Value) -> Bool {
+            guard now != value else { return false }
+            value = now
+            change += 1
+            return true
+        }
+    }
+
+    private var factsNow: Numbered<SetupFacts>
+    private var diagnosisNow: Numbered<SetupDiagnosis>
+    public var facts: SetupFacts { factsNow.value }
+    /// The change number: it goes up at each change of the facts.
+    public var change: Int64 { factsNow.change }
+    public var diagnosis: SetupDiagnosis { diagnosisNow.value }
+    public var diagnosisChange: Int64 { diagnosisNow.change }
     let read: @MainActor () -> SetupFacts
     let show: @MainActor (String, String) async -> String?
     let diagnose: @MainActor () -> SetupDiagnosis
@@ -312,7 +332,9 @@ public final class SetupBoard {
     let waitMax: Duration
     /// Which number a wait waits on.
     private enum Kind { case facts, diagnosis }
-    private var waits: [UUID: (kind: Kind, resume: CheckedContinuation<Bool, Never>, clock: Task<Void, Never>)] = [:]
+    /// The waits, each answered once: true for a change of its number, false at its limit, at its call's cancel or at
+    /// the board's end (`CallWaits`).
+    private let waits = CallWaits<Kind, Bool> { _ in false }
     /// The tools of each set.
     private var entries: [String: [String: (part: ValuePart, run: Entry)]] = [:]
 
@@ -339,8 +361,8 @@ public final class SetupBoard {
         self.workAges = workAges
         self.diskBuild = diskBuild
         self.waitMax = waitMax
-        facts = read()
-        diagnosis = diagnose()
+        factsNow = Numbered(read())
+        diagnosisNow = Numbered(diagnose())
         entries[OwnerSetupTools.set] = [
             OwnerSetupTools.state: (.none, { [unowned self] fields, _ in await self.state(fields) }),
             OwnerSetupTools.show: (.none, { [unowned self] fields, _ in await self.showPage(fields) }),
@@ -359,18 +381,8 @@ public final class SetupBoard {
 
     /// Reads the facts and the diagnosis again; a change of one moves its own number and ends its own waits.
     public func refresh() {
-        let now = read()
-        if now != facts {
-            facts = now
-            change += 1
-            for (id, wait) in waits where wait.kind == .facts { end(id, changed: true) }
-        }
-        let found = diagnose()
-        if found != diagnosis {
-            diagnosis = found
-            diagnosisChange += 1
-            for (id, wait) in waits where wait.kind == .diagnosis { end(id, changed: true) }
-        }
+        if factsNow.take(read()) { waits.end(where: { $0 == .facts }, with: { _ in true }) }
+        if diagnosisNow.take(diagnose()) { waits.end(where: { $0 == .diagnosis }, with: { _ in true }) }
     }
 
     /// The waits of `setup_state` and `setup_diagnosis` that run now: for a test.
@@ -413,7 +425,7 @@ public final class SetupBoard {
         // The same number waits for the next change. Any other number answers at once: the facts changed since, or
         // the app started again and counts from 1.
         if let after, after == change {
-            let changed = waits.count < Self.waitsMax ? await waitForChange(.facts) : false
+            let changed = await waitForChange(.facts)
             if !changed {
                 // **The end of a wait reads the facts once more.** No watch tells every fact (`over`: a menu and a
                 // hover's words change no key window), so an answer of "no change" with a fact that did change
@@ -442,7 +454,7 @@ public final class SetupBoard {
         refresh()
         var waitedInVain = false
         if let after, after == diagnosisChange {
-            waitedInVain = !(waits.count < Self.waitsMax ? await waitForChange(.diagnosis) : false)
+            waitedInVain = !(await waitForChange(.diagnosis))
         }
         let read = diagnosis.hub == .set && !Task.isCancelled ? await network() : .notRead
         // The read of the network can take seconds: the answer gives the stored facts as they are at its end, and says
@@ -478,28 +490,11 @@ public final class SetupBoard {
     }
 
     /// Waits for the next change, or `waitMax`: true for a change. The call's cancellation (its connection ended) ends
-    /// the wait at once.
+    /// the wait at once. A call that finds no place (`waitsMax`, and one tool's share of it) gets false at once.
     private func waitForChange(_ kind: Kind) async -> Bool {
-        if Task.isCancelled { return false }
-        let id = UUID()
-        let limit = Self.limit(diagnosis: kind == .diagnosis, waitMax: waitMax)
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { resume in
-                let clock = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: limit)
-                    self?.end(id, changed: false)
-                }
-                waits[id] = (kind, resume, clock)
-            }
-        } onCancel: {
-            Task { @MainActor [weak self] in self?.end(id, changed: false) }
-        }
-    }
-
-    private func end(_ id: UUID, changed: Bool) {
-        guard let wait = waits.removeValue(forKey: id) else { return }
-        wait.clock.cancel()
-        wait.resume.resume(returning: changed)
+        guard !Task.isCancelled, waits.count < Self.waitsMax,
+              waits.count(where: { $0 == kind }) < Self.waitsMax - 1 else { return false }
+        return await waits.wait(kind, limit: Self.limit(diagnosis: kind == .diagnosis, waitMax: waitMax))
     }
 }
 

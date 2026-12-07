@@ -212,6 +212,41 @@ struct ReachFactsTests {
         #expect(clock.runs == 0)
     }
 
+    /// **A caller whose task is cancelled during a run gets nil at once**, and the run's other caller still gets its
+    /// value; a run for another key that starts meanwhile takes no caller from it. Fails when a cancelled caller waits
+    /// for the run to its end, or when a run for a new key leaves the callers of the one before without the newest
+    /// result being kept for the new key.
+    @Test(.timeLimit(.minutes(1))) func aCancelledCallerStopsWaitingAndTheOthersGetTheirRun() async {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var held: [String: CheckedContinuation<Void, Never>] = [:]
+            func wait(_ key: String) async {
+                await withCheckedContinuation { c in lock.lock(); held[key] = c; lock.unlock() }
+            }
+            func waiting(_ key: String) -> Bool { lock.lock(); defer { lock.unlock() }; return held[key] != nil }
+            func release(_ key: String) { lock.lock(); let c = held.removeValue(forKey: key); lock.unlock(); c?.resume() }
+        }
+        let clock = Clock(), gate = Gate()
+        let flight = KeptFlight<String, String>(keep: 10, now: { clock.now }) { key in
+            await gate.wait(key)
+            return "facts of \(key)"
+        }
+        let cancelled = Task { await flight.value(for: "hub") }
+        let staying = Task { await flight.value(for: "hub") }
+        while !gate.waiting("hub") { await Task.yield() }
+        let other = Task { await flight.value(for: "other") }
+        while !gate.waiting("other") { await Task.yield() }
+        cancelled.cancel()
+        #expect(await cancelled.value == nil)
+        gate.release("hub")
+        #expect(await staying.value == "facts of hub")
+        gate.release("other")
+        #expect(await other.value == "facts of other")
+        // Only the newest run keeps its result: the next call for "other" runs nothing.
+        #expect(await flight.value(for: "other") == "facts of other")
+        #expect(await flight.runs == 2)
+    }
+
     // ------------------------------------------------------------ where the window stands
 
     @Test func theWindowAndTheAgentsSetup() {

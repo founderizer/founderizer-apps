@@ -22,10 +22,24 @@ public enum FleetOnTailscale {
         }
     }
 
+    /// **The object of an answer of `tailscale status --json`**, or nil. The answer is read whole, else from a line that
+    /// starts with `{`, else from its first `{`: this Mac's shell gives a command's warnings on the same output
+    /// (`LocalShell`), and a line such as "Warning: client version ... != tailscaled server version ..." can stand
+    /// before the JSON.
+    public static func statusObject(in output: String?) -> [String: Any]? {
+        guard let output else { return nil }
+        func object(_ text: Substring) -> [String: Any]? {
+            (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        }
+        if let whole = object(output[...]) { return whole }
+        var starts = output.indices.filter { output[$0] == "{" && ($0 == output.startIndex || output[output.index(before: $0)].isNewline) }
+        if let first = output.firstIndex(of: "{"), !starts.contains(first) { starts.append(first) }
+        return starts.lazy.compactMap { object(output[$0...]) }.first
+    }
+
     /// The other devices in `tailscale status --json`, by name. A device with no private IPv4 address is left out.
     public static func devices(in json: String) -> [Device] {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        guard let object = statusObject(in: json) else { return [] }
         let peers = (object["Peer"] as? [String: Any])?.values.compactMap { $0 as? [String: Any] } ?? []
         return peers.compactMap { node -> Device? in
             let full = ((node["DNSName"] as? String) ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -52,20 +66,50 @@ public enum FleetOnTailscale {
         return devices(in: json)
     }
 
-    /// The name of this Mac itself in the same answer, so it is never a server's name.
+    /// The name of this Mac itself in the same answer, so it is never a server's name. It reads the answer whole, as
+    /// `tailscale-requests.json` says for the PC too: a warning before it reads as no name here.
     public static func ownName(in json: String) -> String? {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let own = object["Self"] as? [String: Any] else { return nil }
-        let full = ((own["DNSName"] as? String) ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return name(of: own)
+    }
+
+    /// A node's name in Tailscale: the first label of its MagicDNS name, in lower case.
+    static func name(of node: [String: Any]) -> String? {
+        let full = ((node["DNSName"] as? String) ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         return full.split(separator: ".").first.map(String.init)
     }
 
-    /// The first worker-N that no device of the network is called, and that `also` does not hold: Tailscale would give
-    /// a second worker-1 the name worker-1-1, and the fleet takes its servers' names from Tailscale.
+    /// The first worker-N that no device of the network is called or gave as its own host name, and that `also` does
+    /// not hold: Tailscale would give a second worker-1 the name worker-1-1, and the fleet takes its servers' names
+    /// from Tailscale. A device is called by its name in Tailscale and by the name that it gave Tailscale itself
+    /// (`Device.host`, its first label): the second worker-1 is worker-1-1 in Tailscale and still worker-1 itself, and
+    /// a new worker-1 would be a third. So a device that Tailscale calls worker-1-1 and that gave worker-1 keeps
+    /// worker-1 taken: Contabo's new key (`FleetCloudModel.rekey`) takes a device of that host name as the server that
+    /// joined, and the join wait (`CloudServers.joined`) takes a new device of that host name too.
     public static func freeName(in json: String, also taken: [String] = []) -> String {
-        let names = Set(devices(in: json).map(\.name) + [ownName(in: json)].compactMap { $0 } + taken.map { $0.lowercased() })
+        let found = devices(in: json)
+        let own = statusObject(in: json).flatMap { ($0["Self"] as? [String: Any]).flatMap(name(of:)) }
+        let hosts = found.compactMap { $0.host.split(separator: ".").first.map(String.init) }
+        let names = Set(found.map(\.name) + hosts + [own].compactMap { $0 } + taken.map { $0.lowercased() })
         return (1...(names.count + 1)).lazy.map { "worker-\($0)" }.first { !names.contains($0) } ?? "worker-\(names.count + 1)"
+    }
+
+    /// **A new server's name from a reading of the network now** (`live`), with the address of each device of that
+    /// reading, or nil when there is no such reading. A Tailscale that does not answer, whose read was cut off, that is
+    /// stopped or that is still starting shows no device, and "not known" is never "free": the new server would get the
+    /// name of a device that is there, Tailscale would call it worker-1-1, and the wait for worker-1 would find the other.
+    public static func freeName(live output: String?, also taken: [String] = []) -> (name: String, before: Set<String>)? {
+        guard let output, let brace = output.firstIndex(of: "{"), live(in: output) != nil else { return nil }
+        let json = String(output[brace...])
+        return (freeName(in: json, also: taken), Set(devices(in: json).map(\.address)))
+    }
+
+    /// The line over the press when this Mac's network gave no reading: the first run's (the owner's yes of 18 November
+    /// 2026), and a build's that had no reading to name its server by (`CloudServers.newName`).
+    public static var offNetwork: String {
+        String(l10n: "This Mac is not on your private network. Open Tailscale, then press again.")
     }
 
     /// The hub's own port on every server of a fleet.

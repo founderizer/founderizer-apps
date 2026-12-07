@@ -145,6 +145,31 @@ import Testing
         await reading.value
     }
 
+    /// **A reading whose task is cancelled comes back at once**, and its deadline ends with it: the store that went (a
+    /// fleet forgotten, a window closed) waits for no scroll. Fails when the wait has no cancel of its own, or when the
+    /// cancelled wait's deadline still ends the hold of the readings after it.
+    @Test(.timeLimit(.minutes(1))) func aCancelledReadingComesBackAtOnce() async {
+        let deadline = Deadline()
+        let hold = ScrollHold(sleep: { await deadline.sleep($0) })
+        let chat = View()
+        hold.scroll(ObjectIdentifier(chat), moving: true)
+        var cameIn = false
+        let reading = Task { @MainActor in await hold.rest(sinceAnswer: 0); cameIn = true }
+        await settle()
+        reading.cancel()
+        await reading.value
+        #expect(cameIn)
+        // Its deadline ends no hold: a reading after it still waits for the scroll.
+        var laterCameIn = false
+        let later = Task { @MainActor in await hold.rest(sinceAnswer: 0); laterCameIn = true }
+        await settle()
+        deadline.fireOldest(9)
+        await settle()
+        #expect(!laterCameIn && hold.moving == [ObjectIdentifier(chat)])
+        deadline.fire()
+        await later.value
+    }
+
     /// A reading on the screen that is already about to count as old does not wait at all.
     @Test func aReadingThatIsNearlyOldComesInWhileTheChatScrolls() async {
         let deadline = Deadline()

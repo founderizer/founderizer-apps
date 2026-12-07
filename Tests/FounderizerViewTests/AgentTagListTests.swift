@@ -14,7 +14,8 @@ import Vision
         var firstRow: String?, keptDraft: String?, opened = false, closedByEsc = false, afterEsc: String?, closedWhileTyping = false
         var reopened = false, picked: String?, sentWhilePicking = false, typedAfterPick: String?
         var afterBackspaces: String?, wholeLabel: String?, firstSpace: String?, rangeCloses = false
-        var clicked: String?, keepsKeys: String?, composing: String?, sentWhileComposing = false
+        var clicked: String?, keepsKeys: String?, composing: String?, composingDraft: String?, composingMarked: Bool?
+        var composingCaret: String?, sentWhileComposing = false
         var tabbed: String?, mentions: [String]?, noFeature = false, otherChat: [String]?
     }
 
@@ -106,7 +107,8 @@ import Vision
     /// ↑ and ↓ do not stop at the ends; the list reopens as he types after Esc; Return picks the first row where his
     /// letters are another row's whole role; a pick writes the role and not the name; a pick leaves the caret before
     /// its space; a Backspace leaves "@Nova" behind, or on the first of two spaces takes a space and not the tag; a selection of words keeps the list open; a
-    /// click picks nothing or takes the keyboard from the box; an input method's Return picks a row or sends; the
+    /// click picks nothing or takes the keyboard from the box; a Return after text in the making on a keyboard layout (a
+    /// dead key's) picks a row, sends, or ends the editing (the guard of the open list in the chat box's Return handler); the
     /// message reaches the hub with no `mentions`, or with them on a hub without the feature, which refuses a field
     /// that it does not know; the box's selection, bound for the list, selects a kept draft as the box takes the keys.
     @Test func theListPicksByItsKeysAndThePointerAndTheMessageCarriesItsTags() async throws {
@@ -204,8 +206,9 @@ import Vision
                 seen.keepsKeys = words()
             }
             clear()
-            // an input method's text in the making: its Return is the method's, and no row is picked, nothing sent;
-            // the store can write, so a Return that went to the send would send
+            // text in the making on a keyboard layout (a dead key's; ComposerNewLineTests requires a layout too):
+            // `ComposerReturn.keeps` writes it, and the guard of the open list in the chat box's Return handler picks no
+            // row and sends nothing; the store can write, so a Return that went to the send would send
             Task { await store.refresh() }
             ViewHost.turn(10) { store.canWrite }
             Self.type("@", in: window)
@@ -214,8 +217,17 @@ import Vision
             field?.setMarkedText("ma", selectedRange: NSRange(location: 2, length: 0),
                                  replacementRange: NSRange(location: NSNotFound, length: 0))
             ViewHost.turn(0.5)
+            guard ComposerReturn.making(in: field) == .deadKey else {
+                let source = field?.inputContext?.selectedKeyboardInputSource ?? "none"
+                throw ViewHost.Missing(description: "no dead key's text in the making: the Mac's input source \(source) "
+                                       + "is not a keyboard layout, or the box has no marked text")
+            }
             press(enter)
+            ViewHost.turn(2) { store.composerText(for: "manager") == "@ma" }
             seen.composing = words()
+            seen.composingDraft = store.composerText(for: "manager")
+            seen.composingMarked = field?.hasMarkedText()
+            seen.composingCaret = field.map { "\($0.selectedRange().location) \($0.selectedRange().length)" }
             seen.sentWhileComposing = hub.requests.contains { $0.method == "POST" }
             field?.unmarkText()
             clear()
@@ -261,8 +273,14 @@ import Vision
         #expect(seen.rangeCloses, "a selection of words closes the list")
         #expect(seen.clicked == "@Atlas " && seen.keepsKeys == "@Atlas x",
                 "a click picks the row, and the box keeps the keys: \(String(describing: seen.clicked)) \(String(describing: seen.keepsKeys))")
-        #expect(seen.composing?.contains("Atlas") == false && !seen.sentWhileComposing,
-                "an input method's Return picks no row and sends nothing: \(String(describing: seen.composing))")
+        // in parts: the compiler cannot type-check them as one expression in reasonable time
+        let composedRight: Bool = seen.composing == "@ma" && seen.composingDraft == "@ma" && seen.composingMarked == false
+        let caretRight: Bool = seen.composingCaret == "3 0" && !seen.sentWhileComposing
+        let composingSeen = [String(describing: seen.composing), String(describing: seen.composingDraft), "marked",
+                             String(describing: seen.composingMarked), "caret", String(describing: seen.composingCaret)]
+        let composingRule = "a Return after text in the making on a keyboard layout writes it, keeps the editing with the caret "
+            + "after it, picks no row and sends nothing (the guard of the open list)"
+        #expect(composedRight && caretRight, "\(composingRule): \(composingSeen.joined(separator: " "))")
         #expect(seen.tabbed == "@Atlas ", "the letters filter the rows by the role, and Tab picks")
         #expect(seen.mentions == ["atlas 0 6"], "the message carries its tag: \(String(describing: seen.mentions))")
         #expect(seen.otherChat == ["manager", "nova", "iris"], "each chat has its own table: \(String(describing: seen.otherChat))")

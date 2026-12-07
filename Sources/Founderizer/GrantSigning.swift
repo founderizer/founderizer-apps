@@ -80,6 +80,8 @@ enum GrantSigning {
     /// `grant` above gives it the key of its one read (`owner`), and `send` below the key that it read itself.
     private static func signed(grantOn machine: String?, login: String, agent: String, fleet: String, key: any OwnerKey,
                                typed: ((String, String, Int) throws -> String)? = nil) throws -> (statement: String, signature: String) {
+        // The login and the agent as the hub takes them, before the clock and the key (Door's `$` triage, 3 Dec 2026)
+        guard SecretCommand.isGrant(login: login, agent: agent) else { throw HubError.invalidResponse }
         let at = GrantClock.next(fleet: fleet)
         let made = try typed.flatMap { make in try machine.map { try make($0, fleet, at) } }
         let statement = made ?? Self.statement(grantOn: machine, login: login, agent: agent, site: nil, fleet: fleet, at: at)
@@ -101,8 +103,9 @@ enum GrantSigning {
     }
 
     /// **The error of `send` that says "not signed, and nothing was sent"**: the owner key of this Mac could not
-    /// be read, or it made no signature. It has no words: no view gets it, only the link tools `grant_secret`,
-    /// `share_secret` and `answer_secret_request` (`LinkTools.grantDesk`, `LinkTools.shareDesk`,
+    /// be read, it made no signature, or the login or the agent is not one that the hub takes (`SecretCommand.isGrant`:
+    /// each desk checks that first, so it does not come there). It has no words: no view gets it, only the link tools
+    /// `grant_secret`, `share_secret` and `answer_secret_request` (`LinkTools.grantDesk`, `LinkTools.shareDesk`,
     /// `LinkTools.answerDesk`), which have their own.
     struct NotSigned: Error {}
 
@@ -121,8 +124,9 @@ enum GrantSigning {
     /// own one read.
     ///
     /// **Two ends, which the tool must tell apart.** `NotSigned`: the key could not be read (this Mac holds none,
-    /// the Mac is locked, or macOS did not let the app read it), or the key made no signature; both come before
-    /// anything is sent. Every other error is the send's own (`VaultClient.grant`), after which the outcome can
+    /// the Mac is locked, or macOS did not let the app read it), the key made no signature, or the login or the agent
+    /// is not one that the hub takes (`SecretCommand.isGrant`, which the desk checks first); all come before anything
+    /// is sent. Every other error is the send's own (`VaultClient.grant`), after which the outcome can
     /// be unknown.
     static func send(grantOn machine: String?, login: String, agent: String, fleet: String, client: String, hub: URL,
                      database: String, sign: Sign = withOwnerKey) async throws {
@@ -228,7 +232,9 @@ enum GrantSigning {
     static func pools(_ due: [VaultPoolDue], store: FleetStore, hub: URL, database: String) async -> Int {
         guard store.hub == hub, store.state?.db == database, offered(store), !due.isEmpty else { return 0 }
         let clockGood = (try? checkClock(store)) != nil
-        let owed = due.filter { !$0.in || clockGood }
+        // Revocations (unpool, in == false) always precede default_pool grants before any cap (CLI-04 / parity with C#).
+        let ordered = due.filter { !$0.in } + due.filter { $0.in }
+        let owed = ordered.filter { !$0.in || clockGood }
         guard !owed.isEmpty, let reading = try? await VaultClient().reading(hub: hub, database: database),
               let fleet = reading.fleetID, reading.trusted(pin: CentralVaultPins.recipient(hub: hub, fleet: fleet)) != nil,
               store.hub == hub, store.state?.db == database else { return 0 }
@@ -248,6 +254,8 @@ enum GrantSigning {
                 _ = try await VaultClient().grant(hub: hub, database: database, client: store.installation,
                                                   statement: one.statement, signature: one.signature)
                 sent += 1
+            } catch HubError.refusal(let refusal) where refusal.status == 401 || refusal.status == 403 || (refusal.status == 409 && refusal.means(.hubChanged)) {
+                break           // auth/generation refusal: stop this round
             } catch HubError.refusal(let refusal) where (400..<500).contains(refusal.status) {
                 continue        // the vault refused this one (no value yet, money, their unpool): the next one goes on
             } catch {

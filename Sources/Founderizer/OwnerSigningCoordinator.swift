@@ -136,6 +136,12 @@ final class OwnerSigningCoordinator {
             }
         case .records:
             pass = await store.serverStatements.forHub(hub).pass(store: store)
+        case .browser:
+            if let database = store.state?.db {
+                pass = await BrowserProvisioning.sweep(store: store, hub: hub, database: database)
+            } else {
+                pass = .notRun
+            }
         }
         let retry: Double
         switch pass {

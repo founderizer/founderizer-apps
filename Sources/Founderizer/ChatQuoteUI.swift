@@ -188,16 +188,9 @@ import SwiftUI
 
     private func showPill(for sel: ActiveSelection) {
         hide()
-        let zoom = Self.zoom(for: sel.window)
-        let content = QuotePillView { [weak self] in
+        let panel = Self.pillPanel(zoom: Self.zoom(for: sel.window), store: sel.host.store, press: { [weak self] in
             self?.openInlinePopover(for: sel)
-        }
-        .preferredColorScheme(.dark)
-        let hostView = NSHostingView(rootView: content)
-        let fit = hostView.fittingSize
-        let size = NSSize(width: max(76, ceil(fit.width * zoom)), height: max(30, ceil(fit.height * zoom)))
-        let origin = Self.pillOrigin(size: size, selection: sel.screenRect, window: sel.window)
-        let panel = makePanel(rect: NSRect(origin: origin, size: size), takesKey: false, hostView: hostView, zoom: zoom)
+        }, place: { size in Self.pillOrigin(size: size, selection: sel.screenRect, window: sel.window) })
         sel.window.addChildWindow(panel, ordered: .above)
         panel.orderFront(nil)
         self.panel = panel
@@ -207,11 +200,13 @@ import SwiftUI
 
     private func openInlinePopover(for sel: ActiveSelection) {
         hide()
-        let zoom = Self.zoom(for: sel.window)
         let width: CGFloat = min(440, max(300, sel.window.frame.width - 48))
-        let content = QuoteReplyPopoverView(
+        let panel = Self.popoverPanel(
             excerpt: sel.excerpt,
             width: width,
+            zoom: Self.zoom(for: sel.window),
+            store: sel.host.store,
+            follows: (selection: sel.screenRect, bounds: sel.window.screen?.visibleFrame ?? sel.window.frame),
             onCommit: { [weak self] reply in
                 if let item = ChatQuote.make(quote: sel.excerpt, reply: reply) {
                     sel.host.store.addQuote(item, to: sel.host.composer)
@@ -227,15 +222,9 @@ import SwiftUI
                 let parent = self?.parentWindow ?? sel.window
                 self?.hide()
                 parent.makeKey()
-            }
+            },
+            place: { size in Self.popoverOrigin(size: size, selection: sel.screenRect, window: sel.window) }
         )
-        .preferredColorScheme(.dark)
-        let hostView = NSHostingView(rootView: content)
-        hostView.setFrameSize(NSSize(width: width, height: 152))
-        let fit = hostView.fittingSize
-        let size = NSSize(width: ceil(width * zoom), height: max(126, ceil(fit.height * zoom)))
-        let origin = Self.popoverOrigin(size: size, selection: sel.screenRect, window: sel.window)
-        let panel = makePanel(rect: NSRect(origin: origin, size: size), takesKey: true, hostView: hostView, zoom: zoom)
         sel.window.addChildWindow(panel, ordered: .above)
         panel.makeKeyAndOrderFront(nil)
         self.panel = panel
@@ -243,7 +232,56 @@ import SwiftUI
         self.mode = .popover
     }
 
-    private func makePanel(rect: NSRect, takesKey: Bool, hostView: NSView, zoom: CGFloat) -> QuotePanel {
+    /// **The Quote pill's panel, drawn at `zoom` (View › Bigger), as large as its view**, at the origin that `place`
+    /// gives for that size. SwiftUI draws the zoom (`zoomedAsItsWindow`, as every menu of the app does), and the panel
+    /// takes the hosting view's own fitting size. It scaled the hosting view's AppKit bounds before
+    /// (`scaleUnitSquare`), which SwiftUI did not lay out in: the word had less room than it needs and broke over two
+    /// lines, "Quot" over "e", at 100 % and worse at each step (the owner, 3 December 2026: "completely unacceptable").
+    /// Its root checks each link that is pressed in it, with `store` (`checksLinks`), as each window's root does.
+    static func pillPanel(zoom: CGFloat, store: FleetStore?, press: @escaping () -> Void,
+                          place: (NSSize) -> NSPoint) -> QuotePanel {
+        let hostView = NSHostingView(rootView: QuotePillView(action: press)
+            .zoomedAsItsWindow().environment(\.viewZoom, zoom).preferredColorScheme(.dark).checksLinks(store: store))
+        hostView.sizingOptions = [.intrinsicContentSize]
+        return panel(showing: hostView, takesKey: false, leastHeight: 0, place: place)
+    }
+
+    /// **The inline reply's panel, drawn at `zoom`, `width` points wide at 100 %**, as the pill's (`pillPanel`): with
+    /// the bounds scaled it cut its right side and its last line at each step over 100 %. Its root checks each link
+    /// that is pressed in it, with `store` (`checksLinks`). With `follows` (the selection and the screen's bounds), it
+    /// follows its card as his reply grows to its 4 lines (its `cardHeight`, which the card's `onHeight` calls;
+    /// `follow`): from the frame that it opened with, not its frame at the time, because AppKit can make the panel
+    /// taller first from one of its edges (its content view takes the card's size), which could move the edge at the
+    /// selection over the words that he quoted.
+    static func popoverPanel(excerpt: String, width: CGFloat, zoom: CGFloat, store: FleetStore?,
+                             follows: (selection: NSRect, bounds: NSRect)? = nil,
+                             onCommit: @escaping (String) -> Void, onCancel: @escaping () -> Void,
+                             place: (NSSize) -> NSPoint) -> QuotePanel {
+        weak var made: QuotePanel?
+        let hostView = NSHostingView(rootView: QuoteReplyPopoverView(excerpt: excerpt, width: width,
+                                                                     onHeight: { made?.cardHeight($0) },
+                                                                     onCommit: onCommit, onCancel: onCancel)
+            .zoomedAsItsWindow().environment(\.viewZoom, zoom).preferredColorScheme(.dark).checksLinks(store: store))
+        hostView.sizingOptions = [.intrinsicContentSize]
+        let panel = panel(showing: hostView, takesKey: true, leastHeight: 126, place: place)
+        if let follows {
+            let opened = panel.frame
+            panel.cardHeight = { [weak panel] height in
+                guard let panel else { return }
+                follow(panel, opened: opened, height: height, zoom: zoom, selection: follows.selection,
+                       bounds: follows.bounds)
+            }
+        }
+        made = panel
+        return panel
+    }
+
+    /// A panel of `hostView` at its fitting size, at the origin that `place` gives for that size.
+    private static func panel(showing hostView: NSView, takesKey: Bool, leastHeight: CGFloat,
+                              place: (NSSize) -> NSPoint) -> QuotePanel {
+        let fit = hostView.fittingSize
+        let size = NSSize(width: ceil(fit.width), height: max(leastHeight, ceil(fit.height)))
+        let rect = NSRect(origin: place(size), size: size)
         let panel = QuotePanel(contentRect: rect,
                                styleMask: takesKey ? [.borderless] : [.borderless, .nonactivatingPanel],
                                backing: .buffered, defer: false)
@@ -258,9 +296,6 @@ import SwiftUI
         hostView.frame = NSRect(origin: .zero, size: rect.size)
         hostView.autoresizingMask = [.width, .height]
         panel.contentView = hostView
-        if zoom != 1 {
-            hostView.scaleUnitSquare(to: NSSize(width: zoom, height: zoom))
-        }
         return panel
     }
 
@@ -277,6 +312,29 @@ import SwiftUI
         return NSPoint(x: round(x), y: round(y))
     }
 
+    /// **The reply's panel at its card's new `height`**: the card's own height, which the zoom draws `zoom` times as
+    /// tall, from `opened`, the frame that the panel opened with (`replyFrame`). A panel that is not shown stays as it is.
+    static func follow(_ panel: NSWindow, opened: NSRect, height: CGFloat, zoom: CGFloat, selection: NSRect, bounds: NSRect) {
+        guard panel.isVisible else { return }
+        let fitted = replyFrame(opened, height: max(126, ceil(height * zoom)), selection: selection, bounds: bounds)
+        if fitted != panel.frame { panel.setFrame(fitted, display: true) }
+    }
+
+    /// **The reply's panel at a new height** (the readers of composer-newline, round 1, S2): as his reply grows to its 4
+    /// lines with Shift+Return, its card grows; the panel keeps its edge at the selection (its top when it stands below
+    /// the selection, its foot when it stands above), so it covers no more of the words, and it stays on the screen. The
+    /// bug that this catches: a panel sized once at its one-line card, which cut the card's foot (the hint, then Add).
+    nonisolated static func replyFrame(_ frame: NSRect, height: CGFloat, selection: NSRect, bounds: NSRect) -> NSRect {
+        var fitted = frame
+        fitted.size.height = height
+        if frame.maxY <= selection.minY {
+            fitted.origin.y = max(bounds.minY + 12, frame.maxY - height)
+        } else {
+            fitted.origin.y = min(frame.origin.y, bounds.maxY - 12 - height)
+        }
+        return fitted
+    }
+
     private static func popoverOrigin(size: NSSize, selection: NSRect, window: NSWindow) -> NSPoint {
         let bounds = window.screen?.visibleFrame ?? window.frame
         let x = min(max(selection.midX - size.width / 2, bounds.minX + 12), bounds.maxX - size.width - 12)
@@ -289,6 +347,9 @@ import SwiftUI
 /// Borderless dark floating panel for the **Quote** selection pill and the inline reply popover.
 final class QuotePanel: NSPanel {
     var takesKey = false
+    /// The reply's card at a new height, its own height at 100 % (`QuoteController.popoverPanel`): the reply's panel
+    /// follows it. The pill's panel has no card that grows, and does nothing with it.
+    var cardHeight: (CGFloat) -> Void = { _ in }
     override var canBecomeKey: Bool { takesKey }
     override var canBecomeMain: Bool { false }
 }
@@ -353,6 +414,7 @@ private struct QuotePillView: View {
                 Text("Quote")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(FleetStyle.text)
+                    .lineLimit(1)
             }
             .padding(.leading, 9)
             .padding(.trailing, 11)
@@ -364,15 +426,20 @@ private struct QuotePillView: View {
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
         .padding(8)
+        .fixedSize()
         .accessibilityIdentifier("quote-selection-pill")
     }
 }
 
-private struct QuoteReplyPopoverView: View {
+struct QuoteReplyPopoverView: View {
     let excerpt: String
     let width: CGFloat
+    /// The card's height, at each change: the panel follows it.
+    var onHeight: (CGFloat) -> Void = { _ in }
     let onCommit: (String) -> Void
     let onCancel: () -> Void
+    /// One line of the reply's 13.5-point words, as AppKit lays it out: the step by which the reply's box grows.
+    @MainActor static let line = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: 13.5))
 
     @State private var reply = ""
     @FocusState private var focused: Bool
@@ -404,14 +471,15 @@ private struct QuoteReplyPopoverView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 13.5))
                     .foregroundStyle(FleetStyle.text)
-                    .lineLimit(1...4)
+                    // up to 4 lines, then they scroll (a line limit held the 5th line where no wheel reached it)
+                    .growingField(1...4, line: Self.line)
                     .focused($focused)
                     .padding(.vertical, 6)
                     .padding(.horizontal, 9)
                     .background(FleetStyle.composer, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(FleetStyle.accent.opacity(0.75), lineWidth: 1))
-                    .onKeyPress(keys: [.return], phases: .down) { press in
-                        if press.modifiers.contains(.shift) || composing { return .ignored }
+                    .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                        if let kept = ComposerReturn.keeps(press) { return kept }
                         onCommit(reply)
                         return .handled
                     }
@@ -448,6 +516,7 @@ private struct QuoteReplyPopoverView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.6), radius: 16, y: 6)
         .padding(8)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onHeight($0) }
         .onExitCommand { onCancel() }
         .onAppear {
             DispatchQueue.main.async { focused = true }
@@ -490,7 +559,8 @@ struct QuotedChipsStrip: View {
     }
 }
 
-private struct QuotedChipView: View {
+/// One chip of the strip: a click opens the edit box of its reply. Not private, for its test (`ComposerNewLineTests`).
+struct QuotedChipView: View {
     let item: ChatQuote
     let editing: Bool
     let onBeginEdit: () -> Void
@@ -501,6 +571,8 @@ private struct QuotedChipView: View {
     @State private var hovered = false
     @State private var draft = ""
     @FocusState private var fieldFocused: Bool
+    /// One line of the reply's 13-point words (`FormMetrics.text`), as AppKit lays it out.
+    @MainActor static let line = NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: 13))
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -517,16 +589,24 @@ private struct QuotedChipView: View {
                     .truncationMode(.tail)
 
                 if editing {
-                    TextField("Add your reply…", text: $draft)
+                    // **The chip's reply keeps its lines** (the readers of composer-newline, round 1, S3; the PC's MUST
+                    // 1): the reply box's rules, up to 4 lines, then they scroll; Shift+Return makes a new line, and
+                    // Return saves (`ComposerReturn`).
+                    TextField("Add your reply…", text: $draft, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(FormMetrics.text)
                         .foregroundStyle(FleetStyle.text)
+                        .growingField(1...4, line: Self.line)
                         .focused($fieldFocused)
                         .padding(.vertical, 3)
                         .padding(.horizontal, 6)
                         .background(FleetStyle.composer, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(FleetStyle.accent, lineWidth: 0.75))
-                        .onSubmit { onSave(draft) }
+                        .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                            if let kept = ComposerReturn.keeps(press) { return kept }
+                            onSave(draft)
+                            return .handled
+                        }
                         .onKeyPress(keys: [.escape], phases: .down) { _ in
                             onCancel()
                             return .handled

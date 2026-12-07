@@ -72,6 +72,9 @@ public struct LiveToken: Equatable, Sendable {
 /// **At most one wake in `interval`, and the wakes inside it fold into one at its end.** A burst of changes — a task
 /// that runs writes many — reads the state once and wakes the pages once, and the last change of the burst is still
 /// read. Times are seconds of one clock that only goes forward.
+///
+/// **Its three states are one closed value** (`Phase`): no wake yet, a wake at a time, or a wake held for later after
+/// a wake at a time. A held wake with no wake before it cannot be written.
 public struct WakeCap: Sendable {
     public enum Answer: Equatable, Sendable {
         /// Wake now.
@@ -82,32 +85,55 @@ public struct WakeCap: Sendable {
         case folded
     }
 
+    private enum Phase: Equatable, Sendable {
+        /// No wake since the start or the last `reset`: the next one goes at once.
+        case idle
+        /// The last wake went out at this time, and none is held.
+        case woke(at: TimeInterval)
+        /// The last wake went out at `last`, and one is held for `last + interval`.
+        case held(last: TimeInterval)
+    }
+
     public let interval: TimeInterval
-    public private(set) var last: TimeInterval?
-    public private(set) var held = false
+    private var phase = Phase.idle
 
     public init(interval: TimeInterval = LiveChanges.cap) { self.interval = interval }
 
-    public mutating func wake(at now: TimeInterval) -> Answer {
-        if held { return .folded }
-        if let last, now - last < interval {
-            held = true
-            return .at(last + interval)
+    /// The time of the last wake that went out, or nil.
+    public var last: TimeInterval? {
+        switch phase {
+        case .idle: nil
+        case .woke(let at), .held(let at): at
         }
-        last = now
-        return .now
+    }
+
+    /// A wake is held for the end of the interval.
+    public var held: Bool {
+        if case .held = phase { return true }
+        return false
+    }
+
+    public mutating func wake(at now: TimeInterval) -> Answer {
+        switch phase {
+        case .held:
+            return .folded
+        case .woke(let last) where now - last < interval:
+            phase = .held(last: last)
+            return .at(last + interval)
+        case .idle, .woke:
+            phase = .woke(at: now)
+            return .now
+        }
     }
 
     /// The held wake went out.
     public mutating func fired(at now: TimeInterval) {
-        held = false
-        last = now
+        phase = .woke(at: now)
     }
 
     /// Another hub or another generation: nothing is held, and the next wake goes at once.
     public mutating func reset() {
-        last = nil
-        held = false
+        phase = .idle
     }
 }
 
@@ -140,20 +166,41 @@ public struct LiveWatch: Sendable {
         case pause(TimeInterval)
     }
 
+    /// **What one answer was**, in one closed list: the decision of `answered` is one switch over it.
+    enum Answer: Equatable, Sendable {
+        /// The boot or the state count moved.
+        case changed
+        /// Nothing moved, and the hub held the wait.
+        case held
+        /// Nothing moved, and the answer came back in under `held` seconds: the hub did not hold the wait.
+        case instant
+    }
+
+    /// An answer with nothing new in fewer seconds than this is no wait.
+    static let heldAtLeast: TimeInterval = 1
+
+    static func answer(_ token: LiveToken, since: LiveToken, took seconds: TimeInterval) -> Answer {
+        if token.wakes(since: since) { return .changed }
+        return seconds >= heldAtLeast ? .held : .instant
+    }
+
     /// One answer of `/ui/wait`, which took `seconds`. The next wait asks from this newest token whatever it says. A
     /// wake or a wait that was held ends the backoff. **An answer with nothing new that came back at once is no wait
     /// at all** — a hub that does not hold the wait — so it counts as a failure, and the watcher never asks such a hub
     /// in a tight loop.
     public mutating func answered(_ token: LiveToken, took seconds: TimeInterval, jitter: Double) -> Step {
-        let wakes = token.wakes(since: since)
+        let answer = Self.answer(token, since: since, took: seconds)
         since = token
-        if wakes {
+        switch answer {
+        case .changed:
             failures = 0
             return .wake
+        case .held:
+            failures = 0
+            return .wait
+        case .instant:
+            return .pause(failed(jitter: jitter))
         }
-        guard seconds >= 1 else { return .pause(failed(jitter: jitter)) }
-        failures = 0
-        return .wait
     }
 
     /// One wait that failed: how long to wait before the next one.
@@ -220,15 +267,30 @@ public final class LiveChangesClient: Sendable {
 /// **The page loops' one alarm clock.** A loop that reads the hub naps between two reads instead of sleeping: the nap
 /// ends at its time, or at the first wake that comes after it began. A wake ends every nap that is on at that moment,
 /// each one once; a nap that begins later waits for the next wake.
+///
+/// **Each nap is one value**: its continuation and its timer together (`Nap`), so a nap never has a timer without its
+/// continuation or the other way round, and each ends once (`end`), which resumes it and cancels its timer. A timer
+/// holds the clock weakly, and a clock that goes ends every nap that it still has.
 @MainActor
 public final class PageWakes {
-    private var naps: [Int: CheckedContinuation<Bool, Never>] = [:]
-    private var timers: [Int: Task<Void, Never>] = [:]
+    private struct Nap {
+        let continuation: CheckedContinuation<Bool, Never>
+        let timer: Task<Void, Never>
+    }
+
+    private var naps: [Int: Nap] = [:]
     private var last = 0
     /// The wakes so far.
     public private(set) var wakes = 0
 
     public init() {}
+
+    isolated deinit {
+        for nap in naps.values {
+            nap.timer.cancel()
+            nap.continuation.resume(returning: false)
+        }
+    }
 
     /// The naps that are on now.
     public var napping: Int { naps.count }
@@ -240,17 +302,26 @@ public final class PageWakes {
         try Task.checkCancellation()
         last += 1
         let id = last
+        let wakesBefore = wakes
         let woken = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                naps[id] = continuation
-                timers[id] = Task {
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if wakes != wakesBefore {
+                    continuation.resume(returning: true)
+                    return
+                }
+                let timer = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(max(0, seconds)))
                     guard !Task.isCancelled else { return }
-                    self.end(id)
+                    self?.end(id, woken: false)
                 }
+                naps[id] = Nap(continuation: continuation, timer: timer)
             }
         } onCancel: {
-            Task { @MainActor in self.end(id) }
+            Task { @MainActor [weak self] in self?.end(id, woken: false) }
         }
         try Task.checkCancellation()
         return woken
@@ -259,17 +330,14 @@ public final class PageWakes {
     /// Ends every nap that is on now.
     public func wake() {
         wakes += 1
-        let ending = naps
-        naps = [:]
-        for (id, continuation) in ending {
-            timers.removeValue(forKey: id)?.cancel()
-            continuation.resume(returning: true)
-        }
+        for id in Array(naps.keys) { end(id, woken: true) }
     }
 
-    private func end(_ id: Int) {
-        timers.removeValue(forKey: id)?.cancel()
-        naps.removeValue(forKey: id)?.resume(returning: false)
+    /// The one end of a nap: by its time, a wake or its task's cancel. A nap that ended already is not there.
+    private func end(_ id: Int, woken: Bool) {
+        guard let nap = naps.removeValue(forKey: id) else { return }
+        nap.timer.cancel()
+        nap.continuation.resume(returning: woken)
     }
 }
 
@@ -277,37 +345,81 @@ public final class PageWakes {
 /// only when no read was on its way: a read asked for after a write, while the clock's read of the moment before was
 /// still out, came back at once with nothing, and the write's result waited for the next clock. Now a call during a
 /// run marks that the run goes once more when it ends, and waits for that one; the calls during one run share the one
-/// more. Every caller passes the same work.
+/// more, **which does the work of the newest of them**: Report a problem's press of its check again (`again: true`)
+/// during the first check was dropped when the run once more did the first caller's work.
+///
+/// **A caller whose task is cancelled stops waiting** at once; the run once more still goes. **A call from inside the
+/// run's own work does not wait**: the run that it would wait for begins only when that work ends, so it marks the
+/// run once more and comes back.
 @MainActor
 public final class RunAgain {
-    private var running = false
-    private var again = false
+    /// Where the runs stand: none on its way, or one on its way with the work of the run once more, if one is asked.
+    private enum Phase {
+        case idle
+        case running(next: (@MainActor () async -> Void)?)
+    }
+
+    private var phase = Phase.idle
     private var started = 0
-    private var waiting: [(run: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var finished = 0
+    private var waiters: [Int: (run: Int, continuation: CheckedContinuation<Void, Never>)] = [:]
+    private var lastWaiter = 0
+
+    /// The run number whose work the current task does now (per instance), so that a call from inside that run does
+    /// not wait for itself, while an unstructured `Task {}` started by that run still waits during later runs.
+    @TaskLocal private static var inside: [ObjectIdentifier: Int] = [:]
 
     public init() {}
 
-    public var isRunning: Bool { running }
+    public var isRunning: Bool {
+        if case .running = phase { return true }
+        return false
+    }
 
-    /// Runs `body`, or, while a run is on its way, waits for a run that begins after this call.
-    public func run(_ body: @MainActor () async -> Void) async {
-        guard !running else {
-            again = true
-            let run = started + 1
-            await withCheckedContinuation { waiting.append((run, $0)) }
+    /// Runs `body`, or, while a run is on its way, waits for a run that begins after this call and does this `body`.
+    public func run(_ body: @escaping @MainActor () async -> Void) async {
+        if case .running = phase {
+            phase = .running(next: body)
+            if let callerRun = Self.inside[ObjectIdentifier(self)], finished < callerRun { return }
+            await wait(for: started + 1)
             return
         }
-        running = true
-        repeat {
-            again = false
+        var work = body
+        while true {
+            phase = .running(next: nil)
             started += 1
-            await body()
-            let ended = started
-            let done = waiting.filter { $0.run <= ended }
-            waiting.removeAll { $0.run <= ended }
-            for waiter in done { waiter.continuation.resume() }
-        } while again
-        running = false
+            let run = started
+            var nested = Self.inside
+            nested[ObjectIdentifier(self)] = run
+            await Self.$inside.withValue(nested) { await work() }
+            finished = run
+            resume(through: run)
+            guard case .running(let next?) = phase else { break }
+            work = next
+        }
+        phase = .idle
+    }
+
+    /// Waits until run `run` ended, or this task is cancelled.
+    private func wait(for run: Int) async {
+        lastWaiter += 1
+        let id = lastWaiter
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled, finished < run else { return continuation.resume() }
+                waiters[id] = (run, continuation)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.waiters.removeValue(forKey: id)?.continuation.resume() }
+        }
+    }
+
+    private func resume(through run: Int) {
+        let done = waiters.filter { $0.value.run <= run }
+        for (id, waiter) in done {
+            waiters[id] = nil
+            waiter.continuation.resume()
+        }
     }
 }
 

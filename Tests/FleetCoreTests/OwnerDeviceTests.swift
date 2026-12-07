@@ -158,6 +158,16 @@ struct OwnerDeviceTests {
         #expect(OwnerDevices.name(from: "iPhone", taken: ["iphone"]) == "iphone-2")
         #expect(OwnerDevices.name(from: "iPhone", taken: ["iphone", "iphone-2"]) == "iphone-3")
         #expect(OwnerDevices.isName(OwnerDevices.name(from: String(repeating: "x", count: 60), taken: [])))
+        // A label in another language: its accents go, and what leaves no name of two characters is "device". Each
+        // name is one that the hub takes (`isName`), or Add device would stop at it for good.
+        #expect(OwnerDevices.name(from: "Teléfono", taken: []) == "telefono")
+        #expect(OwnerDevices.name(from: "Móvil", taken: []) == "movil")
+        #expect(OwnerDevices.name(from: "iPhone de María", taken: []) == "iphone-de-maria")
+        for label in ["X", "1a", "日本語", "---", "", "Ñu", "ß", "x 日本", "a\u{301}b"] {
+            #expect(OwnerDevices.isName(OwnerDevices.name(from: label, taken: [])), "\(label)")
+            #expect(OwnerDevices.isName(OwnerDevices.name(from: label, taken: ["device", "nu"])), "\(label)")
+        }
+        #expect(OwnerDevices.name(from: "X", taken: []) == "device" && OwnerDevices.name(from: "日本語", taken: []) == "device")
         let named = OwnerDeviceInput(label: " iPhone ", address: " 100.84.1.20 ").named(taken: ["iphone"])
         #expect(named.device == "iphone-2" && named.label == "iPhone" && named.address == "100.84.1.20")
         #expect(named.problem(existing: [], limit: 4) == nil)

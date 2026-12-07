@@ -267,7 +267,7 @@ public sealed class ManagerSetupSettings
     /// <summary>**The owner's signed read grant of a key to an agent, then the hub's** (PC piece U5f; the Mac's
     /// <c>ModelAccountGrant.give</c>): the key's reference and the agent; false when it did not go, which the next check
     /// says again. The window gives the owner key of this PC's fleet (the key card's forms); null: no grant goes.</summary>
-    public Func<string, string, CancellationToken, Task<bool>>? GrantKey { get; init; }
+    public Func<ModelAccount, string, CancellationToken, Task<bool>>? GrantKey { get; init; }
 }
 
 /// <summary>**The manager's first setup as its pages read it**: an immutable value; each read and each press makes a new
@@ -1298,7 +1298,7 @@ public static class ManagerSetupScreens
     private static ManagerSetupScreen SettingUpPage(ManagerSetupView v, SetupProgress? progress) =>
         new("settingUp", SettingUp(v.Label), true, null, [], null, progress, Making: true);
 
-    /// <summary>**"&lt;Agent&gt;'s AI provider"** (the Mac's <c>providers</c>): one line under the title in the manager's
+    /// <summary>**"&lt;Agent&gt;’s AI provider"** (the Mac's <c>providers</c>): one line under the title in the manager's
     /// first setup; its cards, the check mark on the one chosen; under them in orange why the setup stopped the last time,
     /// and over a failed install Try again, which runs the same install again.</summary>
     private static ManagerSetupScreen Providers(ManagerSetupView v, SetupProgress? progress)

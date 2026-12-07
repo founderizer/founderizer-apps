@@ -502,10 +502,15 @@ extension FleetTask {
     /// **The task's one state word** (`TaskWords.state`), from the fleet's own state: the owner's hold on it, and whether
     /// a usage limit holds it (`HubState.limit(of:)`).
     public func stateWord(holds: [TaskHold], limited: Bool) -> String {
+        TaskWords.words(standing(holds: holds, limited: limited), requester: requester)
+    }
+
+    /// **The task's one standing** (`TaskWords.Standing`), which its word and its mark both read.
+    public func standing(holds: [TaskHold], limited: Bool) -> TaskWords.Standing {
         let hold = holds.first { $0.task == id && $0.state != "released" }
-        return TaskWords.state(state, accepted: accepted, requester: requester, waitingOn: waiting_on,
-                               stalled: stalled_since != nil || nudge_level > 0, reconnecting: missing_since != nil,
-                               hold: hold.map { TaskWords.Hold(kind: $0.kind, state: $0.state) }, limited: limited)
+        return TaskWords.standing(state, accepted: accepted, waitingOn: waiting_on,
+                                  stalled: stalled_since != nil || nudge_level > 0, reconnecting: missing_since != nil,
+                                  hold: hold.map { TaskWords.Hold(kind: $0.kind, state: $0.state) }, limited: limited)
     }
 }
 
@@ -528,33 +533,29 @@ extension FleetTask {
     public func mark(holds: [TaskHold], limited: Bool = false,
                      outcomeUnknown: Bool = false) -> (symbol: String, words: String, attention: Bool, inWork: Bool) {
         if outcomeUnknown { return ("questionmark.circle", String(l10n: "Outcome not known: check it"), true, false) }
-        let words = stateWord(holds: holds, limited: limited)
-        if let hold = holds.first(where: { $0.task == id && $0.state != "released" }) {
+        let standing = self.standing(holds: holds, limited: limited)
+        let words = TaskWords.words(standing, requester: requester)
+        switch standing {
+        case .held(let hold):
             return hold.state == "not_confirmed" ? ("exclamationmark.circle", words, true, false) : ("pause.circle", words, false, false)
-        }
-        if isTerminal {
+        case _ where isTerminal:
             // **A task that is over wears the board's result look** (fix round 3, item 21; `tint`): a checked result the
             // filled check, and a result that the board badges red (`failedResult`: Failed, Rejected, Canceled, Not
             // accepted) the filled exclamation, as the phone draws them; one that waits for its check muted. ⌘K drew a
             // muted outline check and an orange "!" beside the board's green check and red badge.
-            if accepted == 1 && state == "completed" { return ("checkmark.circle.fill", words, false, false) }
+            if standing == .checked { return ("checkmark.circle.fill", words, false, false) }
             if failedResult != nil { return ("exclamationmark.circle.fill", words, state != "canceled", false) }
             return ("circle", words, false, false)
-        }
-        if limited { return ("hourglass", words, true, false) }
-        if stalled_since != nil || nudge_level > 0 { return ("exclamationmark.circle", words, true, false) }
-        if missing_since != nil { return ("arrow.triangle.2.circlepath", words, true, false) }
-        switch state {
-        case "input-required": return ("questionmark.circle", words, true, false)
-        case "auth-required": return ("key", words, true, false)
-        default: break
-        }
+        case .limited: return ("hourglass", words, true, false)
+        case .stalled: return ("exclamationmark.circle", words, true, false)
+        case .reconnecting: return ("arrow.triangle.2.circlepath", words, true, false)
+        case .question: return ("questionmark.circle", words, true, false)
+        case .signIn: return ("key", words, true, false)
         // A working or queued task that waits on something is the board's hourglass: "Waiting for Manager", "Waiting on Juno".
-        if let waiting = waiting_on, !waiting.isEmpty { return ("hourglass", words, true, false) }
-        switch state {
-        case "working": return ("circle.dotted", words, false, parked_until == nil && works != false)
-        case "submitted": return ("clock", words, false, false)
-        default: return ("circle", words, false, false)
+        case .waitingOn: return ("hourglass", words, true, false)
+        case .working: return ("circle.dotted", words, false, parked_until == nil && works != false)
+        case .queued: return ("clock", words, false, false)
+        case .checked, .notAccepted, .awaitingCheck, .canceled, .other: return ("circle", words, false, false)
         }
     }
 
@@ -645,32 +646,96 @@ public enum TaskWords {
     /// The word of a task in work, which the Tasks board leaves out of its card (`ActivityBoard`).
     public static let working = String(l10n: "Working")
 
-    /// The state word: the owner's hold first, then, for a task that is not over, its agent's usage limit, a stall and a
-    /// lost session; then a checked result, what the task waits on, and its own state.
-    public static func state(_ state: String, accepted: Int?, requester: String, waitingOn: String? = nil,
-                             stalled: Bool = false, reconnecting: Bool = false, hold: Hold? = nil,
-                             limited: Bool = false) -> String {
-        if let hold, hold.state != "released" {
+    /// **Where a task stands, as one closed value**: the word (`words`) and the mark (`FleetTask.mark`) are two
+    /// readings of it, so they never take their facts in two orders. Until 3 December 2026 the mark put a question and
+    /// a sign-in before what the task waits on, and the word put them after it: a task that needed a sign-in and waited
+    /// on Juno wore the key with the words "Waiting on Juno".
+    public enum Standing: Equatable, Sendable {
+        /// The owner's hold, not released.
+        case held(Hold)
+        /// Not over, and its agent's usage limit holds it.
+        case limited
+        /// Not over, and stalled.
+        case stalled
+        /// Not over, and its session is lost.
+        case reconnecting
+        /// Completed, and its result accepted.
+        case checked
+        /// Completed, and its result not accepted.
+        case notAccepted
+        /// It asks its requester, or the one that it waits on (`waitingOn`, nil for none), a question.
+        case question(waitingOn: String?)
+        /// It needs a sign-in.
+        case signIn
+        /// Not over, and it waits on this (a name, or one of the hub's references).
+        case waitingOn(String)
+        case working
+        case queued
+        /// Completed, and its check not done.
+        case awaitingCheck
+        case canceled
+        /// Any other state, as the hub writes it.
+        case other(String)
+    }
+
+    /// **The one order of a task's facts**: the owner's hold first, then, for a task that is not over, its agent's
+    /// usage limit, a stall and a lost session; then a checked result, a question or a sign-in, what the task waits
+    /// on, and its own state.
+    public static func standing(_ state: String, accepted: Int?, waitingOn: String? = nil, stalled: Bool = false,
+                                reconnecting: Bool = false, hold: Hold? = nil, limited: Bool = false) -> Standing {
+        if let hold, hold.state != "released" { return .held(hold) }
+        let over = ["completed", "failed", "rejected", "canceled"].contains(state)
+        let waits = waitingOn.flatMap { $0.isEmpty ? nil : $0 }
+        if !over, limited { return .limited }
+        if !over, stalled { return .stalled }
+        if !over, reconnecting { return .reconnecting }
+        if accepted == 1 && state == "completed" { return .checked }
+        if accepted == 0 && state == "completed" { return .notAccepted }
+        switch state {
+        case "input-required": return .question(waitingOn: waits)
+        case "auth-required": return .signIn
+        default: break
+        }
+        if !over, let waits { return .waitingOn(waits) }
+        switch state {
+        case "working": return .working
+        case "submitted": return .queued
+        case "completed": return .awaitingCheck
+        case "canceled": return .canceled
+        default: return .other(state)
+        }
+    }
+
+    /// The words of a standing, for a task of `requester`.
+    public static func words(_ standing: Standing, requester: String) -> String {
+        switch standing {
+        case .held(let hold):
             if hold.state == "requested" { return String(l10n: "Stopping…") }
             if hold.state == "not_confirmed" { return String(l10n: "Stop not confirmed") }
             return hold.kind == "pause" ? String(l10n: "Paused") : String(l10n: "Stopped")
+        case .limited: return String(l10n: "Usage limit")
+        case .stalled: return String(l10n: "Stalled")
+        case .reconnecting: return String(l10n: "Reconnecting")
+        case .checked: return String(l10n: "Checked")
+        case .notAccepted: return String(l10n: "Not accepted")
+        case .question(let waitingOn?): return waiting(on: waitingOn, requester: requester)
+        case .question(nil): return waitingFor(requester)
+        case .signIn: return String(l10n: "Sign-in needed")
+        case .waitingOn(let waitingOn): return waiting(on: waitingOn, requester: requester)
+        case .working: return working
+        case .queued: return String(l10n: "Queued")
+        case .awaitingCheck: return String(l10n: "Awaiting check")
+        case .canceled: return String(l10n: "Canceled")
+        case .other(let state): return state.prefix(1).uppercased() + state.dropFirst()
         }
-        let over = ["completed", "failed", "rejected", "canceled"].contains(state)
-        if !over, limited { return String(l10n: "Usage limit") }
-        if !over, stalled { return String(l10n: "Stalled") }
-        if !over, reconnecting { return String(l10n: "Reconnecting") }
-        if accepted == 1 && state == "completed" { return String(l10n: "Checked") }
-        if accepted == 0 && state == "completed" { return String(l10n: "Not accepted") }
-        if !over, let waitingOn, !waitingOn.isEmpty { return waiting(on: waitingOn, requester: requester) }
-        switch state {
-        case "working": return working
-        case "submitted": return String(l10n: "Queued")
-        case "input-required": return waitingFor(requester)
-        case "auth-required": return String(l10n: "Sign-in needed")
-        case "completed": return String(l10n: "Awaiting check")
-        case "canceled": return String(l10n: "Canceled")
-        default: return state.prefix(1).uppercased() + state.dropFirst()
-        }
+    }
+
+    /// The state word: the words of the task's standing (`standing`).
+    public static func state(_ state: String, accepted: Int?, requester: String, waitingOn: String? = nil,
+                             stalled: Bool = false, reconnecting: Bool = false, hold: Hold? = nil,
+                             limited: Bool = false) -> String {
+        words(standing(state, accepted: accepted, waitingOn: waitingOn, stalled: stalled, reconnecting: reconnecting,
+                       hold: hold, limited: limited), requester: requester)
     }
 
     /// **Who a task waits for, in three words** (fix round 2): "Waiting for you" when its requester is the owner, else
@@ -1079,8 +1144,11 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// picture (`add_device`). The hub takes it from a phone too, so a phone's press answered the item, closed it and
     /// started nothing. Until the phone starts these steps itself (the owner, 22 November 2026: "we need to enable it
     /// so everything can be done on the phone!"), the phone draws that row and takes no press of it.
+    /// An option that only a Mac or a PC presses is drawn as the line to the computer already, so the first option
+    /// counts here only when it is not one of them (`optionsOnlyOnAComputer`): a door card's Full access, its second
+    /// option, used to hide that its first option opens a GitHub App on the Mac.
     public var firstOptionStartsOnTheMac: Bool {
-        choices.count >= 2 && onlyOnAComputer == nil && (!(github_app ?? "").isEmpty || add_device == 1)
+        choices.count >= 2 && !optionsOnlyOnAComputer.contains(0) && (!(github_app ?? "").isEmpty || add_device == 1)
     }
 
     /// One row of the options that the iPhone draws (`NeedOptions`).
@@ -1117,7 +1185,21 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// answer in words.
     public let run_status: Int?
     public let run_output: String?
-    public var isOpen: Bool { answered == nil && answer == nil }
+    /// **Where the item stands, as one closed value**: open, answered in words or by a press (`answer`), or ended with
+    /// a time and no answer that this reading carries. `isOpen` reads it, so an item that has either half of an end is
+    /// never open.
+    public enum Standing: Equatable, Sendable {
+        case open
+        case answered(String)
+        case ended
+    }
+
+    public var standing: Standing {
+        if let answer { return .answered(answer) }
+        return answered == nil ? .open : .ended
+    }
+
+    public var isOpen: Bool { standing == .open }
     /// True while this open card is set aside for later (`later_until` is set and in the future relative to `now`, or
     /// non-nil when `now` is omitted because the hub already clears expired `later_until` values in `need_view`).
     public func isLater(at now: Double? = nil) -> Bool {
@@ -1129,7 +1211,11 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
     /// The same card to sign, byte for byte: its words, its answers, its door call, server and script, and what its
     /// first option starts on this Mac (a GitHub App, the Add device picture). A press
     /// that waited for the store is dropped when the item changed under it (review of 12 November 2026: the Mac
-    /// signed the script that a later read brought, not the one that he pressed on).
+    /// signed the script that a later read brought, not the one that he pressed on). **And what a press of it means**:
+    /// its kind and the key it asks for (a key's form in place of words), the conversation that its answer goes back
+    /// to, whether it is a team card (whose yes options only a computer presses) and whether its options combine. A
+    /// team card and options that combine are read as `true` or not, so a hub's update that writes `false` where an
+    /// older one wrote nothing drops no press.
     public func signsTheSame(as other: OwnerNeed) -> Bool {
         func same(_ a: String?, _ b: String?) -> Bool { (a == nil) == (b == nil) && (a ?? "").utf8.elementsEqual((b ?? "").utf8) }
         return id == other.id && same(title, other.title) && same(why, other.why) && same(todo, other.todo)
@@ -1138,6 +1224,8 @@ public struct OwnerNeed: Decodable, Identifiable, Sendable {
             && same(github_app, other.github_app) && same(run_command, other.run_command) && same(run_on, other.run_on)
             && add_device == other.add_device && give == other.give && (options ?? []).count == (other.options ?? []).count
             && zip(options ?? [], other.options ?? []).allSatisfy { same($0, $1) }
+            && same(kind, other.kind) && secret == other.secret && conversation == other.conversation
+            && (team == true) == (other.team == true) && (multi == true) == (other.multi == true)
     }
     /// The options combine: he ticks any of them and sends them together (`NeedRequestCard`).
     public var combines: Bool { multi == true && choices.count >= 2 }

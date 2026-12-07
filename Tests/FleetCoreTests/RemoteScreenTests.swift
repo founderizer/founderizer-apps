@@ -73,6 +73,25 @@ struct RemoteScreenTests {
         }
     }
 
+    /// A fault of the zlib stream breaks it for good: the C stream stands in the middle of the bad bytes, and a later
+    /// rectangle read against it would draw garbage. A header split across two rectangles still counts, and a header
+    /// that is no multiple of 31 is refused.
+    @Test func aZlibFaultBreaksTheStreamForGood() throws {
+        let split = try RFBInflater()
+        #expect(try split.inflate([0x78], atMost: 1024).isEmpty && split.state == .header(first: 0x78))
+        #expect(try split.inflate([0x9c], atMost: 1024).isEmpty && split.state == .body)
+        #expect(throws: RFBDecodeError.badData("zlib header")) { try RFBInflater().inflate([0x78, 0x00], atMost: 1024) }
+        let broken = try RFBInflater()
+        // Apple's libcompression buffers a few raw-DEFLATE bytes before decoding a block; 32 invalid bytes force the
+        // fault on this call so the stream enters `.broken` and the next rectangle throws "zlib broken".
+        #expect(throws: RFBDecodeError.badData("zlib data")) {
+            try broken.inflate([0x78, 0x9c] + [UInt8](repeating: 0xff, count: 32), atMost: 1024)
+        }
+        #expect(throws: RFBDecodeError.badData("zlib broken")) {
+            try broken.inflate(Self.bytes("626260f8ff9f81614100000000ffff"), atMost: 1024)
+        }
+    }
+
     // MARK: the session, against a scripted screen
 
     /// A screen whose bytes come in small pieces, as a network gives them; it ends when its script ends.
@@ -192,6 +211,35 @@ struct RemoteScreenTests {
         await session.pointer(x: 99, y: -5, buttons: 1)
         await session.key(0xF1, down: true)
         #expect(Array(screen.written.suffix(14)) == [5, 1, 0, 3, 0, 0, 4, 1, 0, 0, 0, 0, 0, 0xF1])
+    }
+
+    /// A session reads one stream: a second `start` reads nothing of it, and a `run` that ended in the middle of an
+    /// update (here the screen closed after the first of two rectangles) lets the card's calls go and cannot run again.
+    /// Before, the half-read update kept the card's closures for the session's life, and a second call tore the stream.
+    @Test func oneStartAndOneRunAndAnEndThatLetsTheCardGo() async throws {
+        var script = Array("RFB 003.008\n".utf8) + [1, 1] + [0, 0, 0, 0] + Self.serverInit(width: 4, height: 2)
+        script += [0, 0, 0, 2] + [0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0] + [1, 2, 3, 0]   // two rectangles; one comes
+        let screen = ScriptedScreen(script)
+        let session = RFBSession(transport: screen)
+        _ = try await session.start(credentials: .none)
+        let written = screen.written
+        await #expect(throws: RFBError.closed) { _ = try await session.start(credentials: .none) }
+        #expect(screen.written == written)
+        final class Card: Sendable {}
+        var card: Card? = Card()
+        weak let gone = card
+        do {
+            let held = card
+            do {
+                try await session.run(frames: { _ in _ = held })
+                Issue.record("the run ended with no error")
+            } catch {
+                #expect(error as? RFBError == .closed)
+            }
+        }
+        card = nil
+        #expect(gone == nil, "the session kept the card's calls after its run ended")
+        await #expect(throws: RFBError.closed) { try await session.run(frames: { _ in }) }
     }
 
     private final class FrameBox: @unchecked Sendable {

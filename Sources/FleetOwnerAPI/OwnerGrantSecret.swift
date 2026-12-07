@@ -508,21 +508,35 @@ public enum GrantSecret {
     /// time limit of its own request.
     @MainActor
     public final class Line {
+        /// **The line's one state**: free, or the task of the writes that run now. Only `begin` and the end of that
+        /// task change it.
+        private enum State {
+            case free
+            case writing(Task<OwnerChannel.Answer, Never>)
+        }
+
+        private var state = State.free
+
         /// Whether the writes of a call run now.
-        public private(set) var busy = false
+        public var busy: Bool {
+            if case .writing = state { return true }
+            return false
+        }
 
         public init() {}
 
         /// Starts the writes of one call in a task of the line's own, or gives nil while another call's writes
-        /// run. It has no `await`: the look and the start are one step on the main actor.
+        /// run. It has no `await`: the look and the start are one step on the main actor, and the task's body runs
+        /// only after the line holds it.
         func begin(_ writes: @escaping @MainActor () async -> OwnerChannel.Answer) -> Task<OwnerChannel.Answer, Never>? {
-            guard !busy else { return nil }
-            busy = true
-            return Task { @MainActor in
+            guard case .free = state else { return nil }
+            let task = Task { @MainActor in
                 let answer = await writes()
-                self.busy = false
+                self.state = .free
                 return answer
             }
+            state = .writing(task)
+            return task
         }
     }
 

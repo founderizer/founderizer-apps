@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 import FleetCore
 
@@ -209,22 +210,27 @@ struct SidebarRow<Mark: View, Trailing: View>: View {
 }
 
 /// The fill under a sidebar row: a soft one under the pointer and a stronger one for the selected row, which stands as
-/// far over a page sidebar's ground as over the main sidebar's (`FleetStyle.pageSelection`).
+/// far over a page sidebar's ground as over the main sidebar's (`FleetStyle.pageSelection`). **Each row draws its own
+/// fill in place** (the owner's decision A2, 6 December 2026): the row that he opens has it in the frame he opens it.
+/// It was one fill for each group of rows, which moved from row to row over 0.18 s and read the rows' places at each
+/// draw (a matched geometry and a preference of the selected row's bounds).
 private struct SidebarFill: View {
     let selected: Bool
     let hovered: Bool
     @Environment(\.pageSidebar) private var pageSidebar
-    @Environment(\.selectionSpace) private var space
 
     var body: some View {
-        // **In a sidebar whose selected fill moves, the row draws none**: it says where it stands (`selectedRow`), and
-        // its group of rows draws the one fill behind all of them (`selectionFill`), so the fill passes under the
-        // words of the rows between. A row outside such a sidebar draws its own fill in place, as before.
-        let own = selected && space == nil
         RoundedRectangle(cornerRadius: FormMetrics.inner)
-            .fill(own ? (pageSidebar ? FleetStyle.pageSelection : FleetStyle.bubble) : hovered && !selected ? Color.white.opacity(0.04) : .clear)
-            .selectedRow(selected && space != nil)
+            .fill(selected ? (pageSidebar ? FleetStyle.pageSelection : FleetStyle.bubble) : hovered ? Color.white.opacity(0.04) : .clear)
+            .selectionCut(selected)
     }
+}
+
+extension View {
+    /// **A sidebar row's fill stands in the frame its selection changes**: no motion around it in the same update (the
+    /// badge of his held answer, which moves the sidebar's line, `FleetView.sidebar`) fades it. The fill alone: the row's
+    /// words and glyph keep that motion, so the rows move as one while the line moves.
+    fileprivate func selectionCut(_ selected: Bool) -> some View { animation(nil, value: selected) }
 }
 
 /// **One agent's chat in the main sidebar**, as a chat app lists its conversations. The owner, 24 October 2026, with
@@ -510,7 +516,19 @@ struct IconButton: View {
 
 /// A field for a message that can be long: it is as tall as its text, between the two line counts, and then it
 /// scrolls. A plain `TextField(axis: .vertical)` stops at its line limit and holds the rest where neither the wheel
-/// nor the eye reaches it, so the owner cannot read back what he wrote. Give the field no `lineLimit`.
+/// nor the eye reaches it, so the owner cannot read back what he wrote. Give the field no `lineLimit`. **The caret's line
+/// comes into view at each change of the text's height past the most lines** (composer-newline, rounds 2 to 4): the
+/// field is as tall as all its text inside the scroll view, so the field editor's own scroll to the caret moves nothing
+/// there, and a 5th line of a quote's reply went under the box's foot. After each such change, the box's own scroll view
+/// (AppKit's, under the SwiftUI one) moves from where it stands by the least that shows the caret's line (`caretLine`):
+/// a line that he writes at the end, a line in the middle, and a paste. It reads where the box stands from that scroll
+/// view, so his wheel and this scroll share one place; SwiftUI's `scrollPosition` held the box at the place that it
+/// gave, and its next scroll went nowhere (round 4; its effect on his wheel was not measured: a made wheel turn moved
+/// no box, with or without it). **Only at a change of the height**: a
+/// letter after a wheel scroll up, an arrow key past the box's edge, or a kept draft whose caret goes to its end
+/// (`ComposerCaret.toEnd`) moves no scroll, as before; a scroll at each move of the caret is a later piece. A scroll to
+/// the foot keeps the end in view and loses a line that he writes in the middle; SwiftUI's own anchor at the foot
+/// (`defaultScrollAnchor(.bottom, for: .sizeChanges)`) moved nothing, as the text passed its most lines or after.
 struct GrowingField: ViewModifier {
     let lines: ClosedRange<Int>
     var line: CGFloat = ChatStyle.line
@@ -526,6 +544,105 @@ struct GrowingField: ViewModifier {
         }
         .frame(height: min(max(written, least), most))
         .scrollDisabled(written <= most)
+        .onChange(of: written) { before, now in
+            guard now > most else { return }
+            // after this change's layout, when the scroll view's text has its new height
+            DispatchQueue.main.async { Self.showCaret(in: now, or: before) }
+        }
+    }
+
+    /// The least scroll of the box's own scroll view, from where it stands now, that shows the caret's line: nothing
+    /// while the field editor that has the keys is another box's, or the line is in view.
+    static func showCaret(in height: CGFloat, or before: CGFloat) {
+        guard case let (editor, field)? = editing(in: height, or: before),
+              let caret = caretLine(of: editor, in: field, height: height),
+              let scroll = scroller(around: field), let document = scroll.documentView else { return }
+        let clip = scroll.contentView.bounds, tall = document.frame.height
+        let frame = field.convert(field.bounds, to: document)
+        // from the top of the scroll view's text: where the box shows it, and where the field stands in it
+        let shown = document.isFlipped ? clip.minY : tall - clip.maxY
+        let fieldTop = document.isFlipped ? frame.minY : tall - frame.maxY
+        var top = shown
+        if fieldTop + caret.upperBound > top + clip.height { top = fieldTop + caret.upperBound - clip.height }  // under the foot
+        if fieldTop + caret.lowerBound < top { top = fieldTop + caret.lowerBound }                              // over the top
+        top = min(max(top, 0), max(tall - clip.height, 0))
+        guard abs(top - shown) > 0.5 else { return }
+        let y = document.isFlipped ? top : tall - clip.height - top
+        scroll.contentView.scroll(to: NSPoint(x: clip.minX, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    /// The field editor that has the keys and its field, while they are this box's: the field is as tall as this box's
+    /// text now (`height`) or before this change (`before`: AppKit can set the field's frame after SwiftUI gives the new
+    /// height). A box that does not have the keys keeps its scroll (a resize changes the heights of two boxes).
+    static func editing(in height: CGFloat, or before: CGFloat) -> (NSTextView, NSView)? {
+        guard let window = NSApp.windows.first(where: \.isKeyWindow),
+              let editor = window.firstResponder as? NSTextView, let field = editor.delegate as? NSView,
+              [height, before].contains(where: { abs($0 - field.frame.height) <= 2 }) else { return nil }
+        return (editor, field)
+    }
+
+    /// The scroll view of the box of `field`: the first one around it that has more text than it shows.
+    static func scroller(around field: NSView) -> NSScrollView? {
+        var view = field.superview
+        while let current = view {
+            if let scroll = current as? NSScrollView, let document = scroll.documentView,
+               document.frame.height > scroll.contentView.bounds.height + 1 { return scroll }
+            view = current.superview
+        }
+        return nil
+    }
+
+    /// The caret's line in the box's field, from the field's top, while the field editor that has the keys is this
+    /// box's (`editing`).
+    static func caretLine(in height: CGFloat, or before: CGFloat) -> ClosedRange<CGFloat>? {
+        guard case let (editor, field)? = editing(in: height, or: before) else { return nil }
+        return caretLine(of: editor, in: field, height: height)
+    }
+
+    /// The caret's line of `editor` in its `field`, from the field's top: the field's foot (`height`) while the caret
+    /// is at the end of the text (a line that he begins there is empty, with no place to measure: so AppKit's own scroll
+    /// to the caret failed in round 3), else the line that holds the caret, from the text's layout (`lineRect`).
+    /// AppKit's `firstRect(forCharacterRange:)` was the route until round 4, but it gives no place for text out of view
+    /// (it is for an input method's window), and that is where the box must scroll.
+    static func caretLine(of editor: NSTextView, in field: NSView, height: CGFloat) -> ClosedRange<CGFloat>? {
+        let at = editor.selectedRange().location
+        guard at < (editor.string as NSString).length else { return height...height }
+        guard let rect = lineRect(at: at, of: editor), rect.height > 0 else { return nil }
+        let local = field.convert(rect, from: editor)
+        let top = field.isFlipped ? local.minY : field.bounds.height - local.maxY
+        return top...(top + local.height)
+    }
+
+    /// The line that holds the character at `index` of `editor`, in the editor's own place, from its text's layout:
+    /// with TextKit 2, the layout fragment of that character's location (its layout manager finds the location in its
+    /// text content manager) and the line of the fragment that holds it; with TextKit 1 (no `textLayoutManager`), the
+    /// line fragment of its glyph. It never reads `layoutManager` of a TextKit 2 editor: that turns the window's field
+    /// editor to TextKit 1 for good. TextKit 2 lays out the text from its start through that character first: a
+    /// fragment's place comes from the heights of the fragments before it, and outside the view TextKit 2 only
+    /// estimates them, so a paste of long paragraphs past the box's foot can put the caret's line too high, and the
+    /// box scrolls too little (the readers of round 4, S1 and C2). If TextKit 2 gives no location after that character,
+    /// it lays out through the character's place. That location is nil only past the end of the text, and the only
+    /// caller (`caretLine`) asks for an index before the end, so this does not run from the app now.
+    static func lineRect(at index: Int, of editor: NSTextView) -> NSRect? {
+        let origin = editor.textContainerOrigin
+        if let layout = editor.textLayoutManager {
+            guard let place = layout.location(layout.documentRange.location, offsetBy: index),
+                  let through = NSTextRange(location: layout.documentRange.location,
+                                            end: layout.location(place, offsetBy: 1) ?? place) else { return nil }
+            layout.ensureLayout(for: through)
+            guard let fragment = layout.textLayoutFragment(for: place) else { return nil }
+            let inside = layout.offset(from: fragment.rangeInElement.location, to: place)
+            let frame = fragment.layoutFragmentFrame
+            let held = fragment.textLineFragments.first { NSLocationInRange(inside, $0.characterRange) }
+                ?? fragment.textLineFragments.last
+            let bounds = held?.typographicBounds ?? CGRect(origin: .zero, size: frame.size)
+            return bounds.offsetBy(dx: frame.minX + origin.x, dy: frame.minY + origin.y)
+        }
+        guard let layout = editor.layoutManager else { return nil }
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        layout.ensureLayout(forGlyphRange: NSRange(location: glyph, length: 1))
+        return layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).offsetBy(dx: origin.x, dy: origin.y)
     }
 }
 
@@ -533,6 +650,131 @@ extension View {
     /// The field grows with its text to `lines.upperBound` lines and then scrolls (`GrowingField`).
     func growingField(_ lines: ClosedRange<Int>, line: CGFloat = ChatStyle.line) -> some View {
         modifier(GrowingField(lines: lines, line: line))
+    }
+}
+
+/// **Shift+Return makes a new line in a box whose Return sends** (the chat's box, the correction of a message, a
+/// request's answer and Needs clarification, a task's guidance, feedback, Ask, a quote's reply and its chip; the owner,
+/// 3 December 2026: "textarea on agent chats should support SHIFT + ENTER for new lines (up to a max resize the
+/// textarea)"). macOS's key bindings have no Shift+Return, so the field editor took it as a plain Return
+/// (`insertNewline:`): the field ended its editing and selected all of its words, and his next letter took the place of
+/// his whole message (`ComposerNewLineTests`). The field editor that has the keys now writes the new line at the caret,
+/// in the place of what is selected, as Option+Return does (`insertNewlineIgnoringFieldEditor:`): Undo takes it back,
+/// and the box grows with it to its most lines (`growingField`). **No Return of such a box reaches the field editor**,
+/// which would end the editing in the same way: a held key's repeats (each one more line with Shift, nothing without:
+/// the first press sent) and the Return after a keyboard layout's dead key are the box's too. Each handler takes the
+/// press's repeats (`phases: [.down, .repeat]`).
+@MainActor enum ComposerReturn {
+    /// What stands in the box in the making, before his Return.
+    enum Making: Equatable {
+        case nothing
+        /// Marked text whose Return no input method keeps: the accent of a keyboard layout's dead key (Option+E, the ´ key
+        /// of a Spanish keyboard), and the syllable of a Korean or Vietnamese input method, which commits the syllable and
+        /// lets the Return go on to the field editor (round 3 of the readers, MUST 2).
+        case deadKey
+        /// An input method's word (Japanese, Chinese): its Return, with Shift or not, confirms the word.
+        case inputMethod
+    }
+
+    /// What the rule reads of an input source: whether it is a keyboard layout, and its languages
+    /// (`kTISPropertyInputSourceLanguages`).
+    struct Source: Equatable {
+        var layout: Bool
+        var languages: [String]
+    }
+
+    /// What a press of Return does in such a box, or nil where the box sends.
+    static func keeps(_ press: KeyPress) -> KeyPress.Result? {
+        let editor = NSApp.windows.first(where: \.isKeyWindow)?.firstResponder as? NSTextView
+        return keeps(shift: press.modifiers.contains(.shift), held: press.phase == .repeat, making: making(in: editor),
+                     editor: editor)
+    }
+
+    /// `.ignored` while an input method has a word in the making (the method takes its Return); after a dead key, or
+    /// with a Korean or Vietnamese syllable, the box ends the text in the making as ordinary text, as he typed it, once
+    /// (`endMaking`; TextEdit too writes the accent, and then the Return's line); then Shift+Return's new line
+    /// (`.handled`), nothing for a repeat of a plain Return (`.handled`: its first press sent), and nil for a plain
+    /// Return, which sends.
+    static func keeps(shift: Bool, held: Bool, making: Making, editor: NSTextView?) -> KeyPress.Result? {
+        switch making {
+        case .inputMethod: return .ignored
+        case .deadKey:
+            if let editor { endMaking(in: editor) }
+            editor?.didChangeText()
+        case .nothing: break
+        }
+        guard shift else { return held ? .handled : nil }
+        guard let editor, editor.isEditable else { return .ignored }
+        editor.insertNewlineIgnoringFieldEditor(nil)
+        return .handled
+    }
+
+    /// Ends the text in the making of `editor` (a dead key's accent, a Korean or Vietnamese syllable) as ordinary text,
+    /// once, for each answer of its source to `discardMarkedText()`, with no guess of which answer a source gives. The
+    /// box keeps the marked text and its range, and tells the source to end it first. Then: the source took the word
+    /// out (it cleared the marked text): the box writes the word back at its place; the marked text stays (the source
+    /// forgot its word): the box unmarks it; the source wrote its word itself, in the place of the marked text: nothing
+    /// more. Only a clear makes the text shorter by the marked length: a look for the word at its range would be wrong
+    /// when the same word comes after it ("요" in the making, and "요" after it). The faults of the two fixed orders
+    /// (both readers of b29d94cddf, SHOULD 1): an unmark first, so a source that writes its word writes it a second
+    /// time at the caret ("안녕녕"); a discard first with no write back, so a source that clears loses the syllable ("안").
+    /// This is right for each answer that comes inside the discard call from a source that empties its word before it
+    /// writes. Two answers are not covered, and no order of the box prevents them (72d22d4759 has the same): a source
+    /// that writes first and cleans up after (as IMKInputController.h says), which AppKit's nested second discard
+    /// reaches while it still holds its word, so it writes the word twice; and an answer that comes after the call
+    /// returns, which can be the usual case of the Korean and Vietnamese methods, whose processes are their own
+    /// ("안녕\n녕" after Shift+Return; "녕" alone in the box after a send). The area's lane file holds this hole and
+    /// an open hand check.
+    static func endMaking(in editor: NSTextView) {
+        guard editor.hasMarkedText() else {
+            editor.inputContext?.discardMarkedText()
+            return
+        }
+        let marked = editor.markedRange()
+        let word = (editor.string as NSString).substring(with: marked)
+        let length = (editor.string as NSString).length
+        editor.inputContext?.discardMarkedText()
+        if (editor.string as NSString).length == length - marked.length {
+            if editor.hasMarkedText() { editor.unmarkText() }
+            editor.insertText(word, replacementRange: NSRange(location: marked.location, length: 0))
+        } else if editor.hasMarkedText() {
+            editor.unmarkText()
+        }
+    }
+
+    /// What `editor` has in the making, by its input source (`making(of:)`).
+    static func making(in editor: NSTextView?) -> Making {
+        guard let editor, editor.hasMarkedText() else { return .nothing }
+        return making(of: source(editor.inputContext?.selectedKeyboardInputSource))
+    }
+
+    /// The kind of the marked text of `source`: a keyboard layout's (a dead key), a Korean or Vietnamese input method's
+    /// (its syllable takes the same way: the method commits it and lets the Return go on, which the field editor
+    /// takes as the end of the editing: all his words selected and nothing sent), or another input method's (Japanese,
+    /// Chinese), which keeps its Return. A source that the system does not name is an input method's: its Return stays
+    /// the method's.
+    static func making(of source: Source?) -> Making {
+        guard let source else { return .inputMethod }
+        let lets = source.languages.contains { language in
+            ["ko", "vi"].contains { language == $0 || language.hasPrefix($0 + "-") }
+        }
+        return source.layout || lets ? .deadKey : .inputMethod
+    }
+
+    /// The input source of this identifier as the system describes it: a keyboard layout ("com.apple.keylayout.ABC")
+    /// or an input method or one of its modes ("com.apple.inputmethod.Korean.2SetKorean"), and its languages. Nil for
+    /// a source that the system does not name. It only reads: it selects no source.
+    static func source(_ id: String?) -> Source? {
+        guard let id,
+              let list = TISCreateInputSourceList([kTISPropertyInputSourceID as String: id] as CFDictionary, true)?
+                .takeRetainedValue(),
+              CFArrayGetCount(list) > 0 else { return nil }
+        let source = unsafeBitCast(CFArrayGetValueAtIndex(list, 0), to: TISInputSource.self)
+        let type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType)
+            .map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String }
+        let languages = TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages)
+            .map { (Unmanaged<CFArray>.fromOpaque($0).takeUnretainedValue() as NSArray) as? [String] ?? [] } ?? []
+        return Source(layout: type == (kTISTypeKeyboardLayout as String), languages: languages)
     }
 }
 

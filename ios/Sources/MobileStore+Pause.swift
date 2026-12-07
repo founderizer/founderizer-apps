@@ -100,13 +100,6 @@ extension MobileStore {
             return snapshot?.holds.contains(where: { $0.task == task && $0.state != "released" }) == true
         }) else { return }
         pauseReplayed = request.requestID
-        Task { [weak self] in
-            while let self, self.isSending(in: request.scope) {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            guard let self, self.outboxQueue.head(in: request.scope)?.requestID == request.requestID else { return }
-            guard !self.keyIsHeldBack else { self.pauseReplayed = nil; return }
-            await self.drainScope(request.scope)
-        }
+        goesAgainWhenFree(request) { $0.pauseReplayed = nil }
     }
 }

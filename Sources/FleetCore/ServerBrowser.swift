@@ -560,6 +560,10 @@ public enum ServerBrowser {
     /// nothing on the server, which are never in `memory` (as in `ServerHardening.turn`); `seenBefore` says that the
     /// round before this one read the same want. `connection` gives the connection to the server or throws; `run` runs
     /// a program there as root and gives its output, or throws when `ssh` did not start on this Mac.
+    ///
+    /// A step that started counts as a try of the want too (`Memory.tried`): its end is not known until the next
+    /// reading, and a reading that shows the parts in place gives no digest, which ends the tries; so six steps that
+    /// started and never put the parts in place are the most for one want, never a step every ten minutes for ever.
     public static func turn(_ work: Work?, memory: inout Memory, unreached: inout VaultTries?, seenBefore: Bool,
                             now: Double, connection: @Sendable () async throws -> InstallTarget,
                             run: @Sendable (InstallTarget, String) async throws -> String) async -> Turn {
@@ -571,17 +575,19 @@ public enum ServerBrowser {
         if memory.digest != digest { memory = Memory(digest: digest) }
         guard seenBefore else { return Turn(seen: true) }
         guard unreached?.isDue(at: now) ?? true, memory.tries?.isDue(at: now) ?? true else { return Turn(seen: true) }
-        var turn = Turn(seen: true), nothingRan: String?
+        var turn = Turn(seen: true), nothingRan: String?, ranStep = false
         do {
             let output = try await run(try await connection(), program(work))
             switch outcome(output) {
             case .started(let last):
+                ranStep = true
                 memory.tried(at: now, reason: last.isEmpty ? "started" : "the step before said: \(last)")
                 turn.lines.append("a step to \(work == .remove ? "remove" : "put in place") the parts started"
                                   + (last.isEmpty ? "" : "; the step before it said: \(last)"))
             case .running(let last):
                 turn.lines.append("a step still runs" + (last.isEmpty ? "" : " (\(last))"))
             case .failed(let said):
+                ranStep = true
                 memory.tried(at: now, reason: said)
                 turn.lines.append("no step started: \(said)")
             case .notStarted(let said):
@@ -597,8 +603,13 @@ public enum ServerBrowser {
                 turn.lines.append("nothing ran there in \(tries.failures) tries (\(tries.reason)): "
                                   + "left until this app starts again")
             }
-        } else if memory.tries?.givenUp == true {
-            turn.lines.append("left after \(memory.failures) tries (\(memory.reason)) until the want changes")
+        } else {
+            // A run started or failed on the server: the connection works, and the tries that ran nothing were passing
+            // faults (`ServerHardening.turn`). A `.running` check ran no new try, so it leaves `unreached` as it was.
+            if ranStep { unreached = nil }
+            if memory.tries?.givenUp == true {
+                turn.lines.append("left after \(memory.failures) tries (\(memory.reason)) until the want changes")
+            }
         }
         return turn
     }

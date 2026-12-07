@@ -56,7 +56,7 @@ public enum KeySwapPlan {
     /// A put-back's hold stands on this server: its program and the owner's wish are those of the hold.
     public static func holds(_ row: KeySwapServer, _ record: KeySwapRecord?) -> Bool {
         guard let record, let hold = record.hold else { return false }
-        return record.program == hold.program && row.wish?.rawValue == hold.wish
+        return record.programKey == hold.program && row.wish?.rawValue == hold.wish
     }
 
     /// **The one step to run now**, or nil (the design, sections 2 to 4). A row needs a step when it has no reading
@@ -80,14 +80,14 @@ public enum KeySwapPlan {
                 !Set(central.ownerKeys).isSubset(of: Set(record?.keys ?? [])) || record?.fleet != central.fleet
             } ?? false
             let newProgram = facts.hubProgram.map { program in
-                record?.program != program && facts.now - (record?.at ?? 0) >= wait
+                record?.program != program && KeySwapTries.passed(wait, since: record?.at ?? 0, now: facts.now)
             } ?? false
             let needs = row.readAt == nil || switchTo != nil || keysMissing || newProgram
                 || facts.resignDue.contains(row.name)
             guard needs, record?.tries?.isDue(at: facts.now) ?? true else { continue }
             let step = KeySwapStep(server: row.name, keys: central?.ownerKeys ?? [], fleet: central?.fleet,
                                    then: switchTo, gate: row.hub)
-            if let locked = record?.lockedAt, facts.now - locked < lockedFor {
+            if let locked = record?.lockedAt, !KeySwapTries.passed(lockedFor, since: locked, now: facts.now) {
                 later = later ?? step           // after the others' turn
                 continue
             }
@@ -114,7 +114,7 @@ public enum KeySwapPlan {
         var record = earlier ?? KeySwapRecord()
         record.at = now
         if let program = answer.program { record.program = program }
-        if record.hold.map({ $0.program != record.program || $0.wish != wish?.rawValue }) == true { record.hold = nil }
+        if record.hold.map({ $0.program != record.programKey || $0.wish != wish?.rawValue }) == true { record.hold = nil }
         record.lockedAt = nil
         record.atOnce = nil
         switch answer.outcome {
@@ -125,13 +125,15 @@ public enum KeySwapPlan {
                 record.fleet = fleet
             }
         case .stopped(let reason, let undone):
-            if reason.hasPrefix(KeySwapAnswer.lockWords) {
+            if answer.stop == .locked {
                 record.lockedAt = now
                 return record
             }
             record.tries = KeySwapTries.failed(after: record.tries, at: now, reason: KeySwapWords.notSwitchedOn(reason))
-            if undone, let program = record.program {
-                record.hold = KeySwapHold(program: program, wish: wish?.rawValue, reason: reason, at: now)
+            // A put-back holds each switch to on also when no step there ever printed the program's checksum: the
+            // hold then stands for "no program known", and ends at the first answer that names one.
+            if undone {
+                record.hold = KeySwapHold(program: record.programKey, wish: wish?.rawValue, reason: reason, at: now)
             }
             record.atOnce = showsAtOnce(answer) ? true : nil
         case .olderProgram:
@@ -174,8 +176,8 @@ public enum KeySwapPlan {
     /// A stop that shows its row at once, and not after six tries (the design, section 4): a put-back, and a late
     /// fault on a server that swapped before (its keys with a site then reach no session until it is repaired).
     public static func showsAtOnce(_ answer: KeySwapAnswer) -> Bool {
-        guard case .stopped(let reason, let undone) = answer.outcome else { return false }
-        return undone || reason.contains(KeySwapAnswer.keptPartWords)
+        guard case .stopped(_, let undone) = answer.outcome else { return false }
+        return undone || answer.stop == .keptPart
     }
 
     /// The reason as the hub takes it: one line of at most `KeySwapAnswer.hubLimit` characters (`KEY_SWAP_REASON` of
@@ -275,6 +277,9 @@ public struct KeySwapRecord: Codable, Equatable, Sendable {
     /// The last stop shows its row at once (`KeySwapPlan.showsAtOnce`), not after six tries.
     public var atOnce: Bool?
 
+    /// The program as a put-back's hold names it: its checksum, or "" when no step there printed one.
+    var programKey: String { program ?? "" }
+
     public init(program: String? = nil, keys: [String]? = nil, fleet: String? = nil, at: Double? = nil,
                 tries: KeySwapTries? = nil, hold: KeySwapHold? = nil, lockedAt: Double? = nil, atOnce: Bool? = nil) {
         self.program = program; self.keys = keys; self.fleet = fleet; self.at = at
@@ -293,7 +298,16 @@ public struct KeySwapTries: Codable, Equatable, Sendable {
     /// Six in a row failed: the server's row shows, and the tries go on each hour.
     public var givenUp: Bool { failures >= KeySwapPlan.most }
 
-    public func isDue(at now: Double) -> Bool { now - last >= (givenUp ? KeySwapPlan.hourly : KeySwapPlan.wait) }
+    public func isDue(at now: Double) -> Bool {
+        KeySwapTries.passed(givenUp ? KeySwapPlan.hourly : KeySwapPlan.wait, since: last, now: now)
+    }
+
+    /// Whether `span` has passed since `time`. A `time` that lies more than `span` ahead of `now` (this Mac's clock went
+    /// back) counts as passed: else the tries would stop for as long as the clock was set back.
+    static func passed(_ span: Double, since time: Double, now: Double) -> Bool {
+        let since = now - time
+        return since >= span || since < -span
+    }
 
     public static func failed(after earlier: KeySwapTries?, at now: Double, reason: String) -> KeySwapTries {
         KeySwapTries(failures: (earlier?.failures ?? 0) + 1, last: now, reason: reason)
@@ -303,6 +317,7 @@ public struct KeySwapTries: Codable, Equatable, Sendable {
 /// A put-back's hold: the program and the owner's wish that it stands for. It ends at a new program on that server,
 /// at a change of the wish, and at the owner's Try again, which takes it away.
 public struct KeySwapHold: Codable, Equatable, Sendable {
+    /// The checksum of the program, or "" when no step there printed one (`KeySwapRecord.programKey`).
     public let program: String
     public let wish: String?
     public let reason: String
@@ -616,10 +631,23 @@ public struct KeySwapAnswer: Equatable, Sendable {
         case unread
     }
 
+    /// **What kind of stop a `stopped` outcome is**, read once from the step's own sentence (`vault.py` prints no
+    /// code for them): the lock of another step, which counts no try; a late fault that kept a part of before, whose
+    /// row shows at once; or any other stop. The plan decides on this value only.
+    public enum Stop: Equatable, Sendable { case locked, keptPart, other }
+
     public let program: String?
     public let outcome: Outcome
     /// The last line that the server printed, for an answer that has no JSON line.
     public let serverWords: String?
+
+    /// The kind of this answer's stop, or nil for an answer that did not stop.
+    public var stop: Stop? {
+        guard case .stopped(let reason, _) = outcome else { return nil }
+        if reason.hasPrefix(Self.lockWords) { return .locked }
+        if reason.contains(Self.keptPartWords) { return .keptPart }
+        return .other
+    }
 
     /// The answer in what the step printed: its last JSON line with `ok`, and the line of `sha256sum` for the program.
     /// `status`: the exit status of the connection, which is the reason when nothing else says one, so the row's

@@ -237,6 +237,24 @@ public enum ConnectGate {
         }
     }
 
+    /// How one turn ended: the closed set of ends of `turnOn` and `turnOff`, so that a wait that was cut off can never
+    /// be read as a turn that ended well.
+    enum End: Equatable, Sendable {
+        /// Every step ended well: the feature is on (or off).
+        case done
+        case stopped(ConnectStop)
+        /// The wait's task was cancelled: no stop, and not done either. The hub's own answers show the wait again
+        /// (`show`).
+        case cutOff
+
+        /// The public answer of `turnOn` and `turnOff`: nil for done and for a cut-off wait, as `show` works the page
+        /// out from the hub then.
+        var stop: ConnectStop? {
+            if case .stopped(let stop) = self { return stop }
+            return nil
+        }
+    }
+
     /// **Turn on, after the token**: the root step, the hub's setting, then the wait until the hub serves
     /// `connected_apps`. nil: on. A setting that failed is read from the hub before anything follows: a hub that is on
     /// took the write and only its answer was lost, so the wait goes on; a hub that is off refused it, so the root
@@ -244,24 +262,35 @@ public enum ConnectGate {
     /// it is, and Try again finds out. The wait ends when the hub serves the feature, or says why it cannot (`closed`:
     /// his sentence for that reason), asked after each round of the wait and never before the first: the hub looks at
     /// its socket for some seconds after the write. A wait that is cut off (its task ended) is no stop: the hub's own
-    /// answers show the wait again (`show`).
-    public static func turnOn(_ steps: Steps) async -> ConnectStop? {
-        if let stop = await root(.on, steps) { return stop }
+    /// answers show the wait again (`show`). A wait that fails for any other reason is a stop with Try again.
+    public static func turnOn(_ steps: Steps) async -> ConnectStop? { await on(steps).stop }
+
+    static func on(_ steps: Steps) async -> End {
+        if let stop = await root(.on, steps) { return .stopped(stop) }
         if let stop = await set(true, steps) {
             switch await steps.isOn() {
             case true?: break
             case false?:
-                _ = await root(.off, steps)
-                return stop
-            case nil: return stop
+                // The take-back's own stop goes with the first one for a report: a root step that stays in place
+                // keeps the address published.
+                guard let back = await root(.off, steps) else { return .stopped(stop) }
+                return .stopped(stop.saying([stop.said, "connect off: " + back.said].filter { !$0.isEmpty }
+                    .joined(separator: " | ")))
+            case nil: return .stopped(stop)
             }
         }
         while await !steps.ready() {
-            do { try await steps.wait() } catch { return nil }
+            do {
+                try await steps.wait()
+            } catch is CancellationError {
+                return .cutOff
+            } catch {
+                return .stopped(other(.on).saying(HubError.said(error) ?? error.localizedDescription))
+            }
             if await steps.ready() { break }
-            if let why = await steps.closed() { return stop(why, turn: .on) }
+            if let why = await steps.closed() { return .stopped(stop(why, turn: .on)) }
         }
-        return nil
+        return .done
     }
 
     /// **Turn off**: the hub's setting first (every connection ends, the socket closes), then the root step `connect

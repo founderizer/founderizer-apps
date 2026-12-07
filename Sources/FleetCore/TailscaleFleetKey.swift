@@ -30,6 +30,13 @@ public enum ProviderConnection {
 public protocol CredentialShelf: Sendable {
     func read() -> Data?
     func keep(_ data: Data) throws
+    /// Takes the credential away. One that is not there is no failure.
+    func forget() throws
+}
+
+extension CredentialShelf {
+    /// A shelf that cannot take its credential away keeps it.
+    public func forget() throws {}
 }
 
 /// One generic password of this app in this Mac's keychain, kept the way the owner key is (`FleetKeychainItem`): on this
@@ -46,6 +53,7 @@ public struct KeychainShelf: CredentialShelf {
 
     public func read() -> Data? { item.read(fleet: account) }
     public func keep(_ data: Data) throws { try item.keep(data, fleet: account) }
+    public func forget() throws { try item.delete(fleet: account) }
 }
 
 /// **The fleet's own lasting key to the owner's private network (Tailscale)**, made from one access token that he pastes
@@ -113,6 +121,10 @@ public struct TailscaleFleetKey: Sendable {
 
     /// Whether this Mac holds a fleet key.
     public var isHeld: Bool { shelf.read().flatMap(FleetClient.init(stored:)) != nil }
+
+    /// **Takes the fleet key away from this Mac** (its keychain item). Then `isHeld` is false, and a join key comes from
+    /// the credential of before again (`PrivateNetwork.joinKey`), or the owner connects Tailscale again.
+    public func forget() throws { try shelf.forget() }
 
     // MARK: - Once: the token, the policy file, the fleet key
 
@@ -291,6 +303,37 @@ public struct TailscaleFleetKey: Sendable {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let key = object["key"] as? String, Self.isAuthKey(key) else { throw FleetKeyError.notUnderstood }
         return key
+    }
+
+    /// **One machine's join key for an install** (`PrivateNetwork.joinKey`, `CloudServers.joinKey`): `mintAuthKey`, and
+    /// a fleet key that Tailscale ended (`fleetKeyEnded`: its OAuth client is no more) leaves this Mac's keychain before
+    /// the error goes on. A kept one would stand in the way for ever: `isHeld` stays true, so a join key never comes from
+    /// the credential of before, and the first run and Add server never ask for Tailscale again. Only that very key
+    /// goes: one that a connect kept meanwhile stays. A Tailscale that is down or not reached keeps the key.
+    /// `mintAuthKey` itself only says so (`tailscale-requests.json`, which the PC's own fleet key follows).
+    public func joinKey(for hostname: String, life: Int = TailscaleFleetKey.keyLifeSeconds) async throws -> String {
+        let asked = shelf.read().flatMap(FleetClient.init(stored:))
+        do {
+            return try await mintAuthKey(hostname: hostname, life: life)
+        } catch FleetKeyError.fleetKeyEnded {
+            if let asked, shelf.read().flatMap(FleetClient.init(stored:)) == asked { try? shelf.forget() }
+            throw FleetKeyError.fleetKeyEnded
+        }
+    }
+
+    /// **A fleet key that Tailscale ended leaves this Mac at the owner's own change of the credential**
+    /// (`PrivateNetworkModel`), by the same rule as `joinKey`: an install takes the fleet key before the credential, so
+    /// an ended one refused the first install after the credential was given. Only a key that Tailscale itself says is
+    /// ended, and only that very key: one that a connect kept meanwhile stays, and a Tailscale that is down or not
+    /// reached keeps the key. Whether the key went.
+    @discardableResult
+    public func forgetIfEnded() async -> Bool {
+        guard let asked = shelf.read().flatMap(FleetClient.init(stored:)) else { return false }
+        do { _ = try await accessToken(asked) } catch FleetKeyError.fleetKeyEnded {
+            guard shelf.read().flatMap(FleetClient.init(stored:)) == asked else { return false }
+            return (try? shelf.forget()) != nil
+        } catch {}
+        return false
     }
 
     /// **The machine that a server which this app made became in the owner's tailnet**, as Tailscale's own list of
@@ -598,8 +641,7 @@ public enum FleetReach {
     /// that Tailnet Lock has not signed, and a server that this Mac does show, under any name and also offline. Read
     /// `status` after the tailnet's list, so that a server which joined between the two reads is in it.
     public static func keeps(_ device: JoinedDevice, from status: String) -> Bool {
-        guard !device.locked, !device.name.isEmpty, let data = status.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard !device.locked, !device.name.isEmpty, let object = FleetOnTailscale.statusObject(in: status),
               object["BackendState"] as? String == "Running", let own = object["Self"] as? [String: Any],
               own["Online"] as? Bool == true else { return false }
         func full(_ node: [String: Any]) -> String {

@@ -138,6 +138,11 @@ struct MachineInstallTests {
         let reached = await installer.reached
         #expect(reached == InstallTarget(host: "100.90.1.2", user: "root", identityFile: "/Users/me/.ssh/id_ed25519"))
         #expect(standIn.arguments.contains("/Users/me/.ssh/id_ed25519"))
+        // An installer runs one time: a second run reaches no machine (it would go on from the first run's address,
+        // with a password that the first run let go of).
+        let reads = standIn.destinations.count
+        await #expect(throws: InstallError.self) { _ = try await installer.run { _ in } }
+        #expect(standIn.destinations.count == reads)
     }
 
     @Test func aNetworkStepThatGaveNoAddressLeavesTheAddressThatWasGiven() async throws {
@@ -386,6 +391,9 @@ struct MachineInstallTests {
         #expect(Self.hostKeyRule(reached).install == ["StrictHostKeyChecking=accept-new"])
         let record = MachineInstaller.moved(InstallTarget(host: "203.0.113.5", port: 2222), to: "100.90.1.2")
         #expect(!record.portIsOwners)
+        // A move that is the hub's word is a plain change of the address: his word stays with the old address.
+        #expect(typed.portAuthority == .owners && typed.moved(to: "100.80.9.9", keepingOwnersPort: false) == moved)
+        #expect(moved.portAuthority == .hubs && InstallTarget(host: "100.80.9.9").portAuthority == .plain)
     }
 
     /// **A Mac's first host key is the owner's own step, at every port** (the Door area's read of 22 November 2026):
@@ -509,6 +517,87 @@ struct MachineInstallTests {
         #expect(failed?.step == "network")
         #expect(failed?.detail == "The private network: tailscale up: the key is not valid")
         #expect(standIn.programs.contains { $0.contains("FLEET_JOIN") } == false)
+    }
+
+    /// **A cancelled install starts no further step.** Bug: a join that the owner cancelled while its first step ran
+    /// went on to the next steps, sent the network key and joined the server all the same.
+    @Test func aCancelledInstallStartsNoFurtherStep() async throws {
+        let standIn = try StandInSSH("""
+        case "$program" in
+          \(Self.ubuntu)
+          *tailscale*) echo "100.90.1.2" ;;
+          *FLEET_JOIN*) echo "Fleet: this machine is the server writer-box" ;;
+        esac
+        """)
+        let key = "tskey-auth-kNMMmP9-secret"
+        let plan = InstallPlan.join(target: InstallTarget(host: "198.51.100.7"),
+                                    line: "curl -fsS http://100.64.0.1:8765/join | FLEET_JOIN=CODE sh",
+                                    code: "CODE12345678", authKey: key)
+        let installer = MachineInstaller(plan: plan, authKey: key, ssh: standIn.path)
+        let seen = Progressed()
+        let run = Task {
+            try await installer.run { progress in
+                seen.add(progress)
+                // The owner's Cancel, as the first step ends.
+                if progress.step == "read", progress.state == .done { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        await #expect(throws: CancellationError.self) { _ = try await run.value }
+        #expect(seen.all.contains { $0.step == "read" && $0.state == .done })
+        #expect(!seen.all.contains { $0.step != "read" })
+        #expect(!standIn.programs.contains { $0.contains("tailscale") || $0.contains("FLEET_JOIN") })
+    }
+
+    /// **A step that this Mac ended at its limit took too long**, whatever its status (Door's reads of T06 and of this
+    /// piece): 0 where the program answers SIGTERM so, or the signal's, as `ssh` ends. Bugs: the installer read the
+    /// status alone, so a step that its limit cut off was done; or a killed `ssh` that printed nothing read as a server
+    /// out of reach ("answered 255."), which InstallRetry runs again for a hub's `code` and `plan`.
+    @Test func aStepThatThisMacEndedAtItsLimitNeverPasses() async throws {
+        let standIn = try StandInSSH("""
+        case "$program" in
+          *slowstep*) trap 'exit 0' TERM; sleep 6 </dev/null >/dev/null 2>&1 & wait ;;
+          *deadstep*) exec sleep 6 ;;
+        esac
+        """)
+        let plan = InstallPlan.join(target: InstallTarget(host: "198.51.100.7"),
+                                    line: "curl -fsS http://100.64.0.1:8765/join | FLEET_JOIN=CODE sh",
+                                    code: "CODE12345678", authKey: "tskey-auth-kNMMmP9-secret")
+        let installer = MachineInstaller(plan: plan, authKey: "tskey-auth-kNMMmP9-secret", ssh: standIn.path)
+        let started = Date()
+        await #expect(throws: InstallError.timedOut("The slow step")) {
+            _ = try await installer.read("slowstep", title: "The slow step", timeout: 2)
+        }
+        #expect(Date().timeIntervalSince(started) < 10, "the limit of 2 s ends the step")
+        await #expect(throws: InstallError.timedOut("The dead step")) {
+            _ = try await installer.read("deadstep", title: "The dead step", timeout: 2)
+        }
+    }
+
+    /// **A check's answer that this Mac cut is no reading** (`LocalShell.Answer.cut`; the readers of 4 December 2026).
+    /// Past the limit the answer keeps its first and last lines, `user=` and `end=yes` with them, and not the middle,
+    /// where a server's `listen=` lines are. Bug: the install's check reads the rest as a whole reading, and its line
+    /// names fewer of the ports that stay open than the server has.
+    @Test func aCheckAnswerThatThisMacCutStopsTheInstall() async throws {
+        let standIn = try StandInSSH("""
+        case "$program" in
+          *"/bin/sh -s"*)
+            printf '%s\\n' \(Self.ready.dropLast().map { "'\($0)'" }.joined(separator: " "))
+            awk 'BEGIN { for (i = 0; i < 20000; i++) printf "pad=%060d\\n", i }'
+            echo end=yes ;;
+          *verify*) cat <<'ANSWER'
+        \(Self.checklist)
+        ANSWER
+        ;;
+        esac
+        """)
+        let plan = InstallPlan(job: .join, target: InstallTarget(host: "198.51.100.7"), steps: [
+            InstallStep(id: "read", title: ServerCheck.title, says: "", action: .check(every: 0.01, within: 30)),
+            InstallStep(id: "verify", title: "Check the server", says: "", action: .verify("verify")),
+        ], redactions: [])
+        await #expect(throws: InstallError.self) {
+            _ = try await MachineInstaller(plan: plan, authKey: "", ssh: standIn.path).run { _ in }
+        }
+        #expect(standIn.programs == ["/bin/sh -s"], "the install went on after a cut answer of its check")
     }
 
     private func attempt(_ standIn: StandInSSH) async -> (VerifyChecklist?, [InstallProgress]) {

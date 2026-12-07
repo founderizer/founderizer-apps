@@ -33,7 +33,7 @@ public sealed partial class OwnerStore
             return;
         }
         // a folded card takes no press: his answer waits on it, goes, or went
-        if (s.HeldOn(need) is not null || s.AnswersTaken.ContainsKey(need) ||
+        if (s.AnswerHeldOn(need) is not null || s.AnswersTaken.ContainsKey(need) ||
             s.AnswerOnItsWay(need) is not null)
             return;
         var pressed = s.PressedOn(need);
@@ -68,7 +68,7 @@ public sealed partial class OwnerStore
         Update(x =>
         {
             var pressed = x.PressedOn(need);
-            if (question < 0 || question >= pressed.Count || x.HeldOn(need) is not null || x.AnswersTaken.ContainsKey(need))
+            if (question < 0 || question >= pressed.Count || x.AnswerHeldOn(need) is not null || x.AnswersTaken.ContainsKey(need))
                 return x;
             went = true;
             return x with

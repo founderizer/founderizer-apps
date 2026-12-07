@@ -562,6 +562,53 @@ import Vision
         #expect(screen.stayedHis)
     }
 
+    /// **The take-over card's line is the newer of his Done's line and the screen's line**
+    /// (`TakeOverScreen.problem`; the two reviews of the card's machines, 4 December 2026): a line that the screen says
+    /// after a refused Done, or after a Done that waits for the hub, takes its place, and a Done refused after that
+    /// line stands over it again. Bug: his Done's line stood until his next press or the hub's answer, so the card kept
+    /// an old line over a connection that had ended, or over a password form that came back for a wrong password with
+    /// no reason.
+    @Test func theTakeOverCardShowsTheNewerLine() async throws {
+        let (seen, screen) = try await ViewHost.onMainLoop { () -> [String?] in
+            // no hub answers this store, so it writes nothing (`canWrite`)
+            let store = ViewHost.store(try ViewHost.reading(needs: [Self.need(61)], features: []))
+            // a file waits in the request's answer box: the store refuses his Done at once
+            store.staged[FleetStore.stageKey(need: 61)] = [
+                FleetStore.StagedFile(requestID: UUID(), name: "notes.txt", mime: "text/plain", size: 12)]
+            defer { store.staged = [:] }
+            // a screen that the tunnel refuses at once, before its helper or the network: no address
+            let way = ScreenSharingConnection(address: "no-address", user: "agent", port: 22)
+            let item = TakeOverItem(id: 61, hub: store.hub, database: store.state?.db, agent: "manager",
+                                    title: "Sign in to the bank", way: way, window: nil, detailUnder: nil, page: .needs)
+            let card = Founderizer.TakeOverScreen(item: item, store: store)
+            defer { card.stop() }
+            card.done()
+            ViewHost.turn(10) { !card.answering && card.problem != nil }
+            let refused = card.problem
+            card.start()
+            ViewHost.turn(10) { card.phase == .stopped }
+            let failed = card.problem
+            card.done()
+            ViewHost.turn(10) { !card.answering && card.problem != failed }
+            let again = card.problem
+            // with no file, his Done waits for the hub, which never answers here, until the card's close
+            store.staged = [:]
+            let waiting = Founderizer.TakeOverScreen(item: item, store: store)
+            defer { waiting.stop() }
+            waiting.done()
+            ViewHost.turn(10) { waiting.problem != nil }
+            let waits = waiting.problem
+            waiting.start()
+            ViewHost.turn(10) { waiting.phase == .stopped }
+            return [refused, failed, again, waits, waiting.answering ? waiting.problem : "the Done ended"]
+        }
+        let refused = String(l10n: "A file waits in the request's answer box: answer it there.")
+        let failed = String(l10n: "The agent's screen cannot be reached.")
+        #expect(seen == [refused, failed, refused, String(l10n: "The answer waits until the hub can take it."), failed],
+                "each of his Done's lines, and the screen's newer line over his older one, while his Done still waits")
+        #expect(screen.stayedHis)
+    }
+
     /// **A reply over a file that waits with no upload still ends its wait** (the readers of 23 November 2026): a file
     /// whose upload a quit cut off comes back "Waiting", with no number and no failure, and nothing sends it up again.
     /// A reply that waited for such a file never went, its card stood on its way with no Undo, and a quit never ended.

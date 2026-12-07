@@ -310,14 +310,17 @@ final class ReportProblemModel {
     /// **True from the window's first frame**, which comes before its first check begins, so that a first check that
     /// runs past a page's quiet second shows its line (the polish of 30 October 2026: that frame drew a row for 24 ms).
     private(set) var reading = true
-    private(set) var sending = false
-    private(set) var reference: String?
+    /// **The send, one state at a time** (`ReportSend`): a reference, a failure and "Sending…" can never stand together,
+    /// and a new send ends the reference of the one before.
+    private(set) var sendState = ReportSend.idle
+    var sending: Bool { sendState.isSending }
+    var reference: String? { sendState.reference }
     /// The text of the report that `reference` is for: an agent's new text may take its place only while the box
     /// still holds exactly this.
-    private(set) var sentText: String?
-    private(set) var failure: String?
+    var sentText: String? { sendState.sentText }
+    var failure: String? { sendState.failure }
     /// The system's own words for a send that got no answer: behind the line, never in it.
-    private(set) var cause: String?
+    var cause: String? { sendState.cause }
     var copied = false
     /// The screen he pressed Report on, read once so it does not follow him about while he types.
     private var screen: String?
@@ -402,7 +405,7 @@ final class ReportProblemModel {
 
     /// A new text in the box: what an earlier send left (its reference, its failure) is gone.
     func newDraft() {
-        reference = nil; sentText = nil; failure = nil; cause = nil; copied = false
+        sendState.newDraft(); copied = false
     }
 
     /// The prompt of a finding for his own agent, with the fleet and the revision that the last check read.
@@ -417,19 +420,58 @@ final class ReportProblemModel {
     }
 
     func send(_ report: ProblemReport, store: FleetStore) async {
-        guard report.isReady, !sending else { return }
-        sending = true; failure = nil; cause = nil
-        defer { sending = false }
+        guard report.isReady, let attempt = sendState.begin() else { return }
         do {
-            reference = try await ProblemReportClient().send(report, channel: channel, fleet: fleet).reference
-            sentText = report.text
+            let reference = try await ProblemReportClient().send(report, channel: channel, fleet: fleet).reference
+            sendState.sent(attempt, reference: reference, text: report.text)
         } catch {
             // A send that failed leaves the words where they are and says the other way out, which never needs us.
             // Our own words for a refusal stand in the line; the system's words for no answer are behind it.
             let said = error is URLError ? String(l10n: "The report did not reach us.")
                 : (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            if error is URLError { cause = error.localizedDescription }
-            failure = String(l10n: "\(said) Copy report and mail it to support@founderizer.com.")
+            sendState.failed(attempt, words: String(l10n: "\(said) Copy report and mail it to support@founderizer.com."),
+                        cause: error is URLError ? error.localizedDescription : nil)
         }
+    }
+}
+
+/// **The send of a report, as a closed state** (the window's status line and its Done button read it): nothing sent
+/// yet, one send on its way, a reference for the text that went, or a failure with the system's words behind it. A send
+/// begins only from a state that is not sending, and its end lands only on its own attempt, so that a send's old
+/// reference never stands while the next one is on its way or after it failed.
+enum ReportSend: Equatable, Sendable {
+    case idle
+    case sending(attempt: UUID)
+    case sent(reference: String, text: String)
+    case failed(words: String, cause: String?)
+
+    var isSending: Bool { if case .sending = self { true } else { false } }
+    var reference: String? { if case .sent(let reference, _) = self { reference } else { nil } }
+    var sentText: String? { if case .sent(_, let text) = self { text } else { nil } }
+    var failure: String? { if case .failed(let words, _) = self { words } else { nil } }
+    var cause: String? { if case .failed(_, let cause) = self { cause } else { nil } }
+
+    /// A new send: its attempt, or nil while one is on its way. What the send before left is gone.
+    mutating func begin() -> UUID? {
+        if isSending { return nil }
+        let attempt = UUID()
+        self = .sending(attempt: attempt)
+        return attempt
+    }
+
+    mutating func sent(_ attempt: UUID, reference: String, text: String) {
+        guard self == .sending(attempt: attempt) else { return }
+        self = .sent(reference: reference, text: text)
+    }
+
+    mutating func failed(_ attempt: UUID, words: String, cause: String?) {
+        guard self == .sending(attempt: attempt) else { return }
+        self = .failed(words: words, cause: cause)
+    }
+
+    /// A new text that an agent or the app put into the box: what an earlier send left is gone; a send on its way
+    /// keeps its line, and its end still lands.
+    mutating func newDraft() {
+        if !isSending { self = .idle }
     }
 }

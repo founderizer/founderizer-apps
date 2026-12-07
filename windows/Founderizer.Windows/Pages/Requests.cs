@@ -30,7 +30,13 @@ internal interface IAnswers
     void PressQuestion(long need, int question, int choice) { }
     /// <summary>A press of a done mark over a card with steps: back to that question (OwnerStore.BackTo).</summary>
     void BackTo(long need, int question) { }
-    /// <summary>A quick reply ("Done", "Not now", "Tell me more"): its words are his answer (OwnerStore.Hold). The words that
+    /// <summary>The rows of the clock's menu now (owner feature `need_later`, NeedLater.Choices); none on a page that does
+    /// not draw the clock.</summary>
+    IReadOnlyList<LaterChoice> LaterChoices() => [];
+    /// <summary>A row of the clock's menu: the card goes aside until <paramref name="until"/>, with 5 seconds of Undo
+    /// (OwnerStore.HoldLater).</summary>
+    void Later(long need, double until) { }
+    /// <summary>A quick reply ("Done", "Skip", "Tell me more"): its words are his answer (OwnerStore.Hold). The words that
     /// the box shows now where the store put them into its draft (a reply that waits for nothing); else null.</summary>
     string? Reply(long need, string words);
     void Tick(long need, IReadOnlyCollection<int> choices);
@@ -173,7 +179,7 @@ internal sealed class AnswerParts
                                                          () => GetSystemMetricsForDpi(36, 96),
                                                          () => GetSystemMetricsForDpi(37, 96));
         options = new StackPanel { Spacing = step ? 8 : 7 };
-        answerBox = new Field(step ? 44 : 40, step ? 15 : 14, 42);
+        answerBox = new Field(step ? 44 : 40, step ? 15 : 14, 42, most: 8);
         answerBox.Typed += text => answers.Type(need, text);
         // words that look like a key stay in the box until "Keep it" (KeyHold), and do not fold the card
         answerBox.HoldsKey = text => answers.HoldsKey(KeyHold.Answer(need), text);
@@ -228,7 +234,7 @@ internal sealed class AnswerParts
             // the store draws the field on the window's next turn (MainWindow's Changed): the thread hears of it first
             ClarifyOpens?.Invoke();
         };
-        clarifyBox = new Field(step ? 44 : 40, step ? 15 : 14, 16);
+        clarifyBox = new Field(step ? 44 : 40, step ? 15 : 14, 16, most: 8);
         // a text box reports a text that this view set as a change too: only his own words go to the store
         clarifyBox.Typed += text =>
         {
@@ -274,7 +280,7 @@ internal sealed class AnswerParts
         Bind(id);
         clarifyPlace.Visibility = model is null ? Visibility.Collapsed : Visibility.Visible;
         bool stands = model?.Stands == true;
-        var (load, cursor) = clarifyField.Show(id, model, clarifyBox.Box.Text);
+        var (load, cursor) = clarifyField.Show(id, model, clarifyBox.Text);
         if (load is not null) clarifyBox.Load(load);
         clarifyLink.Visibility = model is not null && !stands ? Visibility.Visible : Visibility.Collapsed;
         clarifyBox.Visibility = stands ? Visibility.Visible : Visibility.Collapsed;
@@ -1723,6 +1729,13 @@ internal sealed class RequestStepView : StackPanel
     private readonly AgentGlyph mark = new() { Side = 48, HorizontalAlignment = HorizontalAlignment.Center };
     private readonly TextBlock fromWords = Look.Words("", 12, 16, Look.Muted, wrap: false);
     private readonly FrameworkElement hourglass = Icons.Of(Icons.Hourglass, Look.Orange);
+    /// <summary>Who asks and when, with the hourglass, in the middle of the line.</summary>
+    private readonly StackPanel from;
+    /// <summary>The clock at the line's right end (owner feature `need_later`; the Mac's NeedLaterButton): its menu of
+    /// times, which key L opens too.</summary>
+    private readonly Button later;
+    /// <summary>The clock's menu shows: a second L or press opens no second one.</summary>
+    private bool menuOpen;
     private readonly TextBlock title = Look.Words("", 20, 28, semibold: true);
     private readonly ContentControl why = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 12, 0, 0) };
     private readonly ContentControl task = new() { IsTabStop = false, HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 12, 0, 0) };
@@ -1763,14 +1776,41 @@ internal sealed class RequestStepView : StackPanel
         title.Margin = new Thickness(0, 14, 0, 0);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(title, "NeedAtHand");
 
-        var from = new StackPanel
+        from = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 6,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 14, 0, 0),
             Children = { fromWords, hourglass },
         };
+        // The clock stands at the right end of the line of who asks and takes no room over or under it; the room of the
+        // clock stands at both ends of the line while it shows, so the line keeps its middle (the Mac's fromLine).
+        later = Buttons.IconOnly(Icons.Clock, NeedLater.ButtonWords, side: 22, size: 12, ink: Look.Muted);
+        later.HorizontalAlignment = HorizontalAlignment.Right;
+        later.Visibility = Visibility.Collapsed;
+        later.Click += (_, _) => OpenLater();
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(later, "NeedLater");
+        // **Key L opens the menu** (the Mac's NeedsBoard key L): only while the clock shows on the request that is on the
+        // screen (RequestStep.LaterKey: the page keeps its last request while it shows none), with no other key held, and
+        // only where the focus is in no text box, which takes the letter as his words. WinUI writes no key into the
+        // clock's tooltip, which stays the Mac's "Later".
+        var keyL = new Microsoft.UI.Xaml.Input.KeyboardAccelerator
+        {
+            Key = global::Windows.System.VirtualKey.L,
+            Modifiers = global::Windows.System.VirtualKeyModifiers.None,
+        };
+        keyL.Invoked += (_, e) =>
+        {
+            if (XamlRoot is not { } root || menuOpen || step is not { } s ||
+                !s.LaterKey(shown: IsLoaded && Visibility == Visibility.Visible && later.Visibility == Visibility.Visible,
+                            inText: Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) is TextBox or RichEditBox or PasswordBox))
+                return;
+            e.Handled = true;
+            OpenLater(byKey: true);
+        };
+        later.KeyboardAccelerators.Add(keyL);
+        later.KeyboardAcceleratorPlacementMode = Microsoft.UI.Xaml.Input.KeyboardAcceleratorPlacementMode.Hidden;
+        var fromLine = new Grid { Margin = new Thickness(0, 14, 0, 0), Children = { from, later } };
         details = new Button
         {
             Style = (Style)Application.Current.Resources["QuietButtonStyle"],
@@ -1792,7 +1832,7 @@ internal sealed class RequestStepView : StackPanel
         parts.Options.Margin = new Thickness(0, 24, 0, 0);
         parts.Box.Margin = new Thickness(0, 8, 0, 0);
         Children.Add(mark);
-        Children.Add(from);
+        Children.Add(fromLine);
         Children.Add(marks);
         Children.Add(title);
         Children.Add(why);
@@ -1813,6 +1853,96 @@ internal sealed class RequestStepView : StackPanel
         Children.Add(parts.Clarify);
     }
 
+    /// <summary>**The clock's menu** (the Mac's NeedLaterButton popover; picture 2-later-menu.png), under the clock: the
+    /// header "Show it again" in small muted words, which is no row and takes no focus, then a row for each time
+    /// (NeedLater.Choices), its words at the leading side and its time muted at the trailing side. The row under the
+    /// pointer, or the keyboard's row, has the accent's fill with white words; key L puts the keyboard on the first row. A
+    /// press sets the card aside, which then waits 5 seconds with Undo. The clock keeps its pressed fill while the menu
+    /// shows. For Narrator each row is a button with its words and its time. Its times are read when it opens. Nothing
+    /// opens while the clock does not show.</summary>
+    public void OpenLater(bool byKey = false)
+    {
+        if (step is not { LaterShows: true } s || menuOpen) return;
+        var choices = answers.LaterChoices();
+        if (choices.Count == 0) return;
+        var menu = new Flyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom };
+        var clockFace = later.Content as Grid;
+        var rows = new StackPanel { Spacing = 2, MinWidth = 210, XYFocusKeyboardNavigation = Microsoft.UI.Xaml.Input.XYFocusKeyboardNavigationMode.Enabled };
+        var header = Look.Words(NeedLater.MenuHeader, 12, 16, Look.Muted, wrap: false);
+        header.Margin = new Thickness(10, 2, 10, 4);
+        rows.Children.Add(header);
+        var accent = Look.Brush(Look.Accent);
+        var white = Look.Brush(Look.Rgb(0xFF, 0xFF, 0xFF));
+        var faces = new List<(Button Row, Grid Face, TextBlock Words, TextBlock Time)>();
+        Button? lit = null;
+        void Light(Button? row)
+        {
+            lit = row;
+            foreach (var (each, face, words, time) in faces)
+            {
+                var on = each == row;
+                face.Background = on ? accent : null;
+                words.Foreground = on ? white : Look.Text;
+                time.Foreground = on ? white : Look.Muted;
+            }
+        }
+        foreach (var choice in choices)
+        {
+            var until = choice.Until;
+            var words = Look.Words(choice.Label, wrap: false);
+            words.VerticalAlignment = VerticalAlignment.Center;
+            var time = Look.Words(choice.Time, 12, 16, Look.Muted, wrap: false);
+            time.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(time, 1);
+            var face = new Grid { ColumnSpacing = 12, Padding = new Thickness(10, 6, 10, 6), CornerRadius = new CornerRadius(4), Children = { words, time } };
+            face.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            face.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var row = new Button
+            {
+                Style = (Style)Application.Current.Resources["QuietButtonStyle"],
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                // the accent's fill marks the keyboard's row, as a menu's
+                UseSystemFocusVisuals = false,
+                Content = face,
+            };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, choice.Spoken);
+            row.PointerEntered += (_, _) => Light(row);
+            // the pointer that leaves gives the mark back to the keyboard's row, which has no other mark (the verdict's could 2)
+            row.PointerExited += (_, _) => { if (lit == row) Light(faces.FirstOrDefault(f => f.Row.FocusState == FocusState.Keyboard).Row); };
+            row.GotFocus += (_, _) => { if (row.FocusState == FocusState.Keyboard) Light(row); };
+            // **A double click on a row answers nothing on the next card**: the menu closes at the first click and the next
+            // request comes to hand under the pointer, so the row's press counts with the answering controls' presses
+            // (WatchPress, as Undo's) and its click is the first of a double click there. The row itself acts at each click.
+            WatchPress(row);
+            row.Click += (_, _) =>
+            {
+                _ = SecondClick();
+                menu.Hide();
+                answers.Later(s.Id, until);
+            };
+            faces.Add((row, face, words, time));
+            rows.Children.Add(row);
+        }
+        menu.Opened += (_, _) =>
+        {
+            menuOpen = true;
+            if (clockFace is not null)
+            {
+                clockFace.CornerRadius = new CornerRadius(4);
+                clockFace.Background = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["PressedBrush"];
+            }
+            if (byKey) faces[0].Row.Focus(FocusState.Keyboard);
+        };
+        menu.Closed += (_, _) =>
+        {
+            menuOpen = false;
+            if (clockFace is not null) clockFace.Background = null;
+        };
+        menu.Content = rows;
+        menu.ShowAt(later);
+    }
+
     /// <summary>**A control beside the request at hand that its double click can reach** (Undo of his answer's badge):
     /// its press counts with the answering controls' presses (<see cref="AnswerParts.SecondClick"/>), and
     /// <see cref="SecondClick"/> says that its click is the second of a double click.</summary>
@@ -1827,6 +1957,8 @@ internal sealed class RequestStepView : StackPanel
         canSend = sendable;
         mark.Mark = next.Mark;
         fromWords.Text = next.From;
+        later.Visibility = next.LaterShows ? Visibility.Visible : Visibility.Collapsed;
+        from.Margin = next.LaterShows ? new Thickness(30, 0, 30, 0) : new Thickness(0);
         hourglass.Visibility = next.Waits ? Visibility.Visible : Visibility.Collapsed;
         ToolTipService.SetToolTip(hourglass, next.Waits ? next.WaitWords : null);
         hourglass.IsHitTestVisible = next.Waits;

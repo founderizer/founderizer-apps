@@ -67,7 +67,11 @@ extension MobileStore {
         let away = filesOnTheirWay(in: needID.map(Self.stageKey(need:)) ?? Self.stageKey(agent: recipient))
         let files = files.filter { !away.contains($0) }
         guard !text.isEmpty || !files.isEmpty else { return nil }
+        // (the words that the Discard of a refusal of this lane gives back to this chat's draft stay there: only this
+        // message's own words leave the draft below, and words equal to them do not come back; readers of T11)
+        let typed = needID == nil ? draft(for: recipient) : ""
         guard clearRefused(in: scope) else { return nil }
+        let givenBack = needID == nil ? Self.wordsGivenBack(to: typed, now: draft(for: recipient)) : ""
         let editedProposal: String? = {
             guard let needID, choice == 0,
                   let need = snapshot.needs.first(where: { $0.id == needID }),
@@ -99,7 +103,8 @@ extension MobileStore {
         // both while the message went. A message that is refused gives them back when the owner discards it.
         if needID == nil {
             if replaces == nil {
-                setDraft("", for: recipient)
+                let back = givenBack.trimmingCharacters(in: .whitespacesAndNewlines) == text ? "" : givenBack
+                setDraft(back, for: recipient)
                 stagedQuotes[recipient] = nil
             } else {
                 correctionText = ""
@@ -208,28 +213,40 @@ extension MobileStore {
     }
 
     /// **A refusal of registered login text leaves no copy of words that could come back** (R23): the field's words that
-    /// an Undo of a press would give back (`HeldAnswer.draft`, `waitingDrafts`), and the presses of words that wait,
+    /// an Undo of a press would give back (`HeldAnswer.draft`, `AnswerStage.waiting`), and the presses of words that wait,
     /// with or without Undo. A press of an option or of ticked options carries no words of his, and still goes.
     func forgetHeldWords() {
-        waitingDrafts = [:]
-        for (need, held) in heldAnswers {
-            if case .words = held.press {
-                holdWaits.removeValue(forKey: need)?.cancel()
-                heldAnswers[need] = nil
-            } else if held.draft != nil {
-                heldAnswers[need] = HeldAnswer(hub: held.hub, database: held.database, press: held.press, draft: nil,
-                                               mark: held.mark)
+        for (need, stage) in answerStages {
+            switch stage {
+            case .held(let held, let timer):
+                let editedProposal: Bool
+                if case .option(0) = held.press, proposalDrafts[need] != nil { editedProposal = true } else { editedProposal = false }
+                if case .words = held.press {
+                    endAnswerStage(need)
+                } else if editedProposal {
+                    // CLI-03: cancel held .option(0) sends whose edited proposalDraft is being wiped on 422 so they do not
+                    // silently transmit the unedited original draft 5 seconds later.
+                    endAnswerStage(need)
+                } else if held.draft != nil {
+                    answerStages[need] = .held(HeldAnswer(hub: held.hub, database: held.database, press: held.press,
+                                                          draft: nil, mark: held.mark), timer: timer)
+                }
+            case .waiting(let press, _, let watch):
+                let cancel: Bool
+                switch press {
+                case .words: cancel = true
+                case .option(0) where proposalDrafts[need] != nil: cancel = true
+                default: cancel = false
+                }
+                if cancel { endAnswerStage(need) }
+                else { answerStages[need] = .waiting(press, draft: nil, watch: watch) }
             }
-        }
-        for (need, press) in waitingPresses {
-            guard case .words = press else { continue }
-            waitingPresses[need] = nil
-            pressWaits.removeValue(forKey: need)?.cancel()
         }
     }
 
     /// A message that never went gives its words back to the field they came from, unless the owner has written
-    /// there since. A 422 has already taken the words off the phone, so nothing comes back from one.
+    /// there since; a correction whose field is gone, after the words of the chat's draft. A 422 has already taken the
+    /// words off the phone, so nothing comes back from one.
     func giveBack(_ request: PendingRequest) {
         // His message under a card goes back to that card's field, never to a chat's: while the card is open on this
         // hub and generation, and the field holds no words of his since (after a start of the app it holds none, and
@@ -255,7 +272,20 @@ extension MobileStore {
         }
         guard request.needID == nil, request.command == nil, !request.text.isEmpty else { return }
         if let replaced = request.replacesRequestID {
-            if correcting?.key == replaced, correctionText.isEmpty { correctionText = request.text }
+            // **A refused correction's words go back to its field, or to the chat's draft when its field is gone**
+            // (readers of T11), as a message's words go: to an open correction of that message whose field holds no
+            // words of the owner (empty while the request waited, or the message's own words after a Cancel and a new
+            // Correct), and never over words that the owner wrote there since (a new correction of the message
+            // replaces the refused one). With no open correction of that message (a Cancel, a newer message of this
+            // phone or a Correct elsewhere ended it while its request waited), after the words of the chat's draft.
+            if let open = correction, open.item.key == replaced {
+                let typed = open.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if typed.isEmpty || typed == open.item.text.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    correctionText = request.text
+                }
+                return
+            }
+            keepInDraft(request.text, for: request.recipient ?? "manager")
         } else {
             let name = request.recipient ?? "manager"
             if draft(for: name).isEmpty { setDraft(request.text, for: name) }
@@ -315,12 +345,10 @@ extension MobileStore {
     /// next request** leaves that request in line, and the unlock sends it (`unlock`).
     func drain(_ scope: OutboxScope, claim: UUID, again: Bool = false) async {
         var useAgain = again
-        var pausedTasks: [Int] = []
         var stopped = false, yielded = false
         while outboxQueue.owns(scope, claim: claim), storageError == nil, !keyIsHeldBack,
               let head = outboxQueue.head(in: scope), head.refusal == nil,
               head.hub == hub, head.database == snapshot?.db {
-            if case .control(let task, _)? = head.command { pausedTasks.append(task) }
             outboxQueue.willTransmit(head.requestID)
             let advanced = await transmitHead(head, claim: claim, again: useAgain)
             useAgain = false
@@ -330,22 +358,68 @@ extension MobileStore {
             yielded = outboxQueue.yieldSlot(scope, claim: claim) { $0.hub == hub && $0.database == database }
             if yielded { break }
         }
-        if !stopped, !yielded, keyIsHeldBack, outboxQueue.owns(scope, claim: claim) {
+        let canWaitBehindLock = keyIsHeldBack && storageError == nil
+            && outboxQueue.head(in: scope).map { $0.refusal == nil && $0.hub == hub && $0.database == snapshot?.db } == true
+        if !stopped, !yielded, canWaitBehindLock, outboxQueue.owns(scope, claim: claim) {
             outboxQueue.markSuccessorReady(in: scope)
         }
         if yielded {
             drainAllReadyLanes()
         } else if outboxQueue.endSending(scope, claim: claim) {
+            // CLI-05: clear stale ready-head mark unless intentionally queued behind keyIsHeldBack for the active hub/db.
+            if !canWaitBehindLock { outboxQueue.clearReadyHead(in: scope) }
             wakeAllWaiters(in: scope)
             drainAllReadyLanes()
         }
-        // (the read after a receipt decides whether the item folds: `decideTaken`; the lane counts as on its way for it,
-        // `isSending(in:)`)
+        lanesMoved()
+        // (the read after a receipt decides whether the item folds, and whether a Pause's mark goes: `decideTaken`; the
+        // lane counts as on its way for it, `isSending(in:)`)
         endingReads[scope, default: 0] += 1
         await refresh()
         if let count = endingReads[scope] { endingReads[scope] = count > 1 ? count - 1 : nil }
-        // the read after a Pause's receipt has its hold, or the next one has
-        for task in pausedTasks { pausesTaken.remove(task) }
+        lanesMoved()
+    }
+
+    /// **A lane's send ended or gave its slot up** (`drain`), or every send ended with its hub or generation
+    /// (`forgetGeneration`): each call that waits for one looks again (`wait(on:while:)`).
+    func lanesMoved() { laneSignal.fireAll() }
+
+    /// **The request goes again once no send of its lane is on its way** (`replayTakenTalk`, `replayTakenPause`), as his
+    /// Try again would send it, never without this phone's key: then `keyHeld` runs, and a later read sends it. One
+    /// send again for each request, which the change of hub or generation ends (`ownTasks`, `TaskSlots.Slot.replay`).
+    func goesAgainWhenFree(_ request: PendingRequest, keyHeld: @escaping @MainActor @Sendable (MobileStore) -> Void) {
+        let id = request.requestID
+        ownTasks.start(.replay(id)) { token in Task { @MainActor [weak self] in
+            guard let self else { return }
+            // (until no send of its lane is on its way: each end of a send looks again, `lanesMoved`)
+            await self.wait(on: self.laneSignal) { self.isSending(in: request.scope) }
+            guard !Task.isCancelled else { return }
+            self.ownTasks.forget(.replay(id), token: token)
+            guard self.outboxQueue.head(in: request.scope)?.requestID == id else { return }
+            guard !self.keyIsHeldBack else { return keyHeld(self) }
+            await self.drainScope(request.scope)
+        } }
+    }
+
+    /// **The Outbox can be used again** (#182): after a read that worked, with no send on its way, the requests that
+    /// its file holds are read again, and sending is no longer blocked. A save or a clear that failed left the file as it
+    /// was, and each request in it keeps its number, so a request that goes again is never a second one. Not while the
+    /// file still holds words that the hub refused as registered login text (`storageKeepsRefusedText`): they never come
+    /// back into memory.
+    /// `fault`: the fault that stood before the read began. **A fault that this same read set stays**, for the owner to
+    /// see, until the next read that works: a clear of a confirmed request that failed in the read (`confirmPending`)
+    /// was taken back by the end of the same read. The lanes of the requests that it read go on as at a start: each
+    /// head waits for its Try again or for the read that confirms it, and the lanes that wait in line for a slot go
+    /// (`drainAllReadyLanes`).
+    func recoverStorage(blockedBy fault: String?) {
+        guard let fault, storageError == fault, !storageKeepsRefusedText, !sending, laneWaiters.scopes.isEmpty,
+              let loaded = try? outbox.loadAll() else { return }
+        outboxQueue = OutboxQueue(loaded: loaded)
+        storageError = nil
+        storageErrorDetail = nil
+        if outboxQueue.stalledRequests.isEmpty { sendError = nil }
+        drainAllReadyLanes()
+        lanesMoved()
     }
 
     /// `again`: the send goes again by itself (`resendUnanswered`), and keeps the count of what is left. **An answer
@@ -384,22 +458,23 @@ extension MobileStore {
             if case MobileError.refusal(let refusal, _) = error, refusal.status == 422 {
                 // The hub does not say which words are a login. Every draft of this phone goes, with the request.
                 secretRefusals += 1
+                // Cancel held words and edited-proposal .option(0) sends before clearing proposalDrafts (CLI-03).
+                forgetHeldWords()
                 drafts = [:]
                 stagedQuotes = [:]
                 answers = [:]
+                proposalDrafts = [:]
                 clarifyDrafts = [:]
                 UserDefaults.standard.set(drafts, forKey: "agentDrafts")
                 UserDefaults.standard.set(answers, forKey: "answerDrafts")
                 cancelCorrection()
-                // and every copy that could bring words back: the field's words that an Undo of a press gives back, and
-                // the presses of words that wait (R23)
-                forgetHeldWords()
                 // The refused request stays with no words; the requests behind it in its lane, which never went, leave
                 // unsent, and their callers hear so (`dispatch`); the other lanes stay as they are. The phone keeps what
                 // was written, never a new read of a file that may still hold the words.
                 let scrub = outboxQueue.rejectSecret(request.requestID, in: outbox, drafts: .standard)
                 for gone in scrub.dropped { resendsLeft[gone.requestID] = nil }
                 if !scrub.persisted {
+                    storageKeepsRefusedText = true
                     storageError = String(l10n: "Cannot remove the refused text from this phone. Sending is blocked.")
                 }
                 sendError = String(l10n: "The hub refused registered login text. The text and the drafts are gone from this phone.")
@@ -415,7 +490,7 @@ extension MobileStore {
                     storageError = String(l10n: "Cannot clear the refused request. Sending is blocked.")
                     storageErrorDetail = error.localizedDescription
                 }
-                authProblem = error.auth
+                learnAuth(from: error)
                 // its card says why, in the phone's words of a refused write, until his Discard (`pauseState`)
                 if case .control(let task, _)? = request.command {
                     var refused = request
@@ -432,7 +507,7 @@ extension MobileStore {
                 do { try outbox.save(refused); outboxQueue.update(refused) }
                 catch { storageError = String(l10n: "Cannot save the refusal. The request is kept as it was.") }
                 sendError = error.notSentWords
-                authProblem = error.auth
+                learnAuth(from: error)
             } else {
                 // One failure, one way on (T-35): the row's Try again. The number it keeps is why a second press
                 // is safe, so that is what the words say, and the number itself stays off the screen.
@@ -457,6 +532,9 @@ extension MobileStore {
             takenAtRead[need] = nil
             if openNeeds.contains(where: { $0.id == need }) { answersTaken[need] = nil }
         }
+        // **A Pause's mark goes with the same read** (#182): the read that its send made after its receipt took it away
+        // also when that read failed, and the card's Pause came back on a task that the hub had paused
+        for (task, at) in pausesTakenAt where at < run { pausesTakenAt[task] = nil }
     }
     /// The hub confirmed this request: it leaves the Outbox, and its draft or its correction ends. `editedInPlace`: the
     /// hub changed that message itself and wrote no message of its own (review A2), so its words change where it
@@ -470,7 +548,7 @@ extension MobileStore {
         // **A task's Pause** (`pause(task:)`): no message and no answer. Its card's Pause stays away until the read
         // after it, which has the hold.
         if case .control(let task, _)? = request.command {
-            if request.hub == hub, request.database == snapshot?.db { pausesTaken.insert(task) }
+            if request.hub == hub, request.database == snapshot?.db { pausesTakenAt[task] = readsBegun }
             outboxQueue.remove(matching: request.requestID)
             if outboxQueue.stalledRequests.isEmpty { sendError = nil }
             return
@@ -494,7 +572,11 @@ extension MobileStore {
             return
         }
         if let replaced = request.replacesRequestID {
-            if correcting?.key == replaced { cancelCorrection() }
+            // (words that the owner typed in its field while it went stay, in the chat's draft: a reader of T11)
+            if let open = correction, open.item.key == replaced {
+                correction = nil
+                keepChangedWords(of: open, besides: request.text)
+            }
         } else if let needID = request.needID {
             if answerDraft(for: needID).trimmingCharacters(in: .whitespacesAndNewlines) == request.text {
                 setAnswerDraft("", for: needID)

@@ -69,7 +69,7 @@ public struct MachineStatus: Decodable, Identifiable, Sendable {
     }
     public var sshURL: URL? {
         guard let ssh = access?.ssh, (1...65535).contains(ssh.port),
-              ssh.user.range(of: "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", options: .regularExpression) != nil else { return nil }
+              ssh.user.range(of: "^[A-Za-z_][A-Za-z0-9_.-]{0,63}\\z", options: .regularExpression) != nil else { return nil }
         return connectionURL(scheme: "ssh", user: ssh.user, port: ssh.port)
     }
     public var screenSharingURL: URL? {
@@ -208,11 +208,11 @@ public struct ScreenSharingConnection: Codable, Hashable, Sendable {
 
     public var isValid: Bool {
         (IPv4Address(address) != nil || IPv6Address(address) != nil) &&
-        user.range(of: "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", options: .regularExpression) != nil &&
+        user.range(of: "^[A-Za-z_][A-Za-z0-9_.-]{0,63}\\z", options: .regularExpression) != nil &&
         (1...65535).contains(port) && (1...65535).contains(remotePort) &&
-        identityFile.map { $0.range(of: "^/[A-Za-z0-9 ._@+-]+(/[A-Za-z0-9 ._@+-]+)*$", options: .regularExpression) != nil &&
+        identityFile.map { $0.range(of: "^/[A-Za-z0-9 ._@+-]+(/[A-Za-z0-9 ._@+-]+)*\\z", options: .regularExpression) != nil &&
             !$0.split(separator: "/").contains("..") && $0.utf8.count < 1024 } != false &&
-        agent.map { $0.range(of: "^[a-z0-9][a-z0-9_-]{0,63}$", options: .regularExpression) != nil } != false
+        agent.map { $0.range(of: "^[a-z0-9][a-z0-9_-]{0,63}\\z", options: .regularExpression) != nil } != false
     }
 
     /// The arguments of the tunnel's connection master, laid out by the one builder (`SSHCall`): today's, or app mode

@@ -129,3 +129,83 @@ enum SaveResult: Equatable {
     /// Not sent: another request waits in the outbox and is not on its way (`save(_:note:queue:)` with queue false).
     case behind
 }
+
+/// **Where one launch of the app is** (`FleetStore.launchPhase`): it only moves forward. `.starting`: the window draws
+/// its background only; `.drawn`: the quiet second went by before the first read ended; `.firstReadEnded`: that read
+/// ended, with an answer or without one, and the reading kept from the last launch is current no more.
+enum LaunchPhase: Int, Comparable {
+    case starting, drawn, firstReadEnded
+    static func < (a: LaunchPhase, b: LaunchPhase) -> Bool { a.rawValue < b.rawValue }
+}
+
+/// **The welcome page in front of an unfinished setup, for one start of the app** (`FleetStore.welcomeGate`).
+enum WelcomeGate {
+    /// The start opened on no hub that had answered this Mac: no setup can be one that an earlier start left.
+    case none
+    /// The page can still stand in front of the manager's setup (`FleetStore.welcomeCovers`).
+    case stands
+    /// It was passed, and never comes back in this start.
+    case passed
+
+    /// The one way it is passed: only a page that stands is.
+    mutating func pass() { if self == .stands { self = .passed } }
+}
+
+/// **Why the window's page changes** (`FleetStore.go(to:as:)`), for the side effects of `destination`.
+enum PageCause {
+    /// He opened it: a step of the history, and the card over the window closes.
+    case opened
+    /// Back, Forward, a stand-in, or a server's or an agent's new name: no step of the history, and the card stays.
+    case stepped
+    /// The manager's new name: a step of the history, and the card stays.
+    case renamed
+}
+
+/// **A card or a form that stands over the window and covers the open chat** (`FleetStore.chatCover`): while one does,
+/// that chat's new replies are not read; they are at its close.
+enum ChatCover {
+    case takeOver, detail, secretCard, secretForm, deleting, agentTasks
+}
+
+/// **Where one file that the owner picked is** (`FleetStore.phase(of:)`).
+enum StagedPhase: Equatable {
+    /// On this Mac only, with no failure and no upload: it goes up at the next `sendStaged`.
+    case waiting
+    /// It goes up now (`FleetStore.uploading`).
+    case uploading
+    /// It did not go up, with the words of its chip; Retry sends it.
+    case failed(String)
+    /// On the hub under this number: a message can carry it.
+    case onHub(Int)
+    /// On the hub under this number, but the hub refused its gift as a skill (`FleetStore.skillRefused`), with its
+    /// words: Send waits until he takes it out.
+    case refused(Int, String)
+
+    /// Only a file that is on the hub as it is lets Send go (`FleetStore.filesAreWaiting`).
+    var holdsSend: Bool { !isOnHub }
+    var isOnHub: Bool { if case .onHub = self { true } else { false } }
+}
+
+/// **One read of blocks at a time, with its number** (`FleetStore.readOlder`, `readOlderRows`): idle or running, and
+/// each read that starts or ends takes a new number, so a read that was ended (`cancel`) or overtaken takes no block and
+/// clears no handle of a later read (`ended`).
+struct BlockFlight {
+    private(set) var task: Task<Void, Never>?
+    private(set) var number = 0
+    var running: Bool { task != nil }
+
+    /// A read starts under the next number, which `make` gives to its task.
+    mutating func begin(_ make: (Int) -> Task<Void, Never>) {
+        number += 1
+        task = make(number)
+    }
+
+    /// The read under `ended` is over: only that read clears the handle.
+    mutating func ended(_ ended: Int) { if number == ended { task = nil } }
+
+    /// The read that runs ends, and no read before this takes a block after it.
+    mutating func cancel() {
+        task?.cancel(); task = nil
+        number += 1
+    }
+}

@@ -99,6 +99,64 @@ public struct CardNames: Equatable, Sendable {
         }
     }
 
+    /// **A link that is not one of the app's own opens outside the app only when it is a public web page** (the Door
+    /// area's finding of 1 December 2026): the words of the hub and of agents become links of any scheme
+    /// (`AttributedString(markdown:)`), and the system would open each one with its app. `vnc://` would open Screen
+    /// Sharing at an address that the words chose, which asks for the owner's name and password; `ssh://` Terminal at a
+    /// host of their choice; `file://` a file of this Mac; another scheme another app. Only a web page of https with no
+    /// name or password in the address (`https://name@host` can pass a sign-in to a page that the words chose), on a
+    /// public DNS name (`publicName`), opens, in the browser; http, mailto, a relative link and every other link open
+    /// nothing. The Door area wants the same rule in the three apps (1 December 2026): the PC's links have it since 2
+    /// December 2026, and the iPhone's take it in App shell's piece.
+    public static func opensOutside(_ url: URL) -> Bool {
+        // the address's own bytes: the decoded name and password are nil also where their bytes are no UTF-8
+        // (`https://%FF:%FF@example.com`), and the browser would still get them
+        guard url.scheme?.lowercased() == "https", url.user(percentEncoded: true) == nil,
+              url.password(percentEncoded: true) == nil, let host = url.host else { return false }
+        return publicName(host)
+    }
+
+    /// **A host that is a public DNS name** (the Door area, 2 December 2026): a GET from the owner's computer can act
+    /// on a service of the owner's LAN or tailnet over https too. So the host has two labels or more of ASCII letters,
+    /// digits and hyphens, and its last label begins with a letter, as each top-level domain does: no IP literal (IPv4
+    /// in any of its forms, such as `100.64.0.1` or `0x7f.1`, has a last label that begins with a digit; IPv6 has
+    /// colons), no single label such as `nas` or `router`, and no name of a network's own (`ownNetwork`).
+    /// A limit: a public DNS name can resolve to an address of the owner's LAN or tailnet (a name that someone points
+    /// at 192.168.x.x or 100.x.y.z), which this rule cannot see without a lookup, so it is no full protection of the
+    /// owner's network.
+    static func publicName(_ host: String) -> Bool {
+        var name = host.lowercased()
+        if name.hasSuffix(".") { name.removeLast() }       // the root's dot: "example.com." is "example.com"
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        func word(_ label: Substring) -> Bool {
+            !label.isEmpty && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
+        guard labels.count >= 2, labels.allSatisfy(word), let first = labels.last?.first, first.isLetter else {
+            return false
+        }
+        return !ownNetwork.contains { name == $0 || name.hasSuffix("." + $0) }
+    }
+
+    /// The names that only a network of its own resolves: the fleet's one list of a machine's and a private network's
+    /// endings (`MCPRules.privateHostEndings`, the hub's MCP_PRIVATE_HOSTS: `.local`, `.localhost`, `.localdomain`,
+    /// `.internal`, `.lan`, `.home.arpa`, `.intranet`, `.corp`), and Tailscale's names of a tailnet.
+    static let ownNetwork = MCPRules.privateHostEndings.map { String($0.drop { $0 == "." }) }
+        + ["ts.net", "beta.tailscale.net"]
+
+    /// `text` with each link that the app does not open itself (`Target`) and that is no such web page
+    /// (`opensOutside`) as plain words: its link goes, so it does not look like a link and no press of it opens
+    /// anything. The app's own links stay, for the press to check (`FleetStore.openCardLink`).
+    public static func linksThatOpen(_ text: AttributedString) -> AttributedString {
+        let cut = text.runs[\.link].compactMap { url, range -> Range<AttributedString.Index>? in
+            guard let url, Target(url: url) == nil, !opensOutside(url) else { return nil }
+            return range
+        }
+        guard !cut.isEmpty else { return text }
+        var out = text
+        for range in cut { out[range].link = nil }
+        return out
+    }
+
     /// One name in a text: where it stands, and what it opens.
     public struct Found: Equatable, Sendable {
         public let range: Range<String.Index>

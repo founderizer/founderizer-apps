@@ -104,16 +104,20 @@ extension MobileStore {
 
     /// What the owner must know about the connection, or nil while the read is current.
     var unavailableWords: String? {
-        // A phone with no hub has no connection to speak of.
-        guard !hasNoHub, !firstReadWaits else { return nil }
+        // A phone with no hub has no connection to speak of. While a freshly claimed hub is booting (`hubStarting`),
+        // never flash a disconnect warning.
+        guard !hasNoHub, !firstReadWaits, !hubStarting else { return nil }
         // The key comes first: when this phone holds one that is not in hand, that is the whole reason, and the
         // hub's own refusal would send the owner to make a new code for something a Face ID prompt gives back. **Also
         // while the reading is current** (the review of 21 November 2026): every write waits for the key
         // (`canWrite`), and after a Face ID that he cancelled both Sends stood gray with no reason for 45 seconds. Not
         // while the Face ID sheet is up.
         if let words = keyWords, !isFresh || !unlocking { return words }
-        guard !isFresh else { return nil }
+        // **The hub's refusal of this device, from any route, also while the reading is current** (#180): an upload, a
+        // file's read or a send that the hub refused for the device set it, and the line said nothing while the read
+        // still answered, though every write then failed the same way and Settings had the step.
         if let auth = authProblem { return MobileError.authWords(auth) }
+        guard !isFresh else { return nil }
         // The hub answered and said no: its own reason, not "unavailable".
         if readWasRefused, let readError { return readError }
         // Only a read that failed says so, in the Mac's words. The age of the last read is not a failure: a page
@@ -136,7 +140,7 @@ extension MobileStore {
 
     /// Nothing of this hub was ever read and its read is on its way: the pages show the one loading line. When no
     /// read can come, the line over the page is the one thing that says so (D-2).
-    var readsTheHub: Bool { snapshot == nil && readCanCome && !hasNoHub }
+    var readsTheHub: Bool { snapshot == nil && readCanCome && !hasNoHub && !hubStarting }
 
     // MARK: The lists of the pages
 

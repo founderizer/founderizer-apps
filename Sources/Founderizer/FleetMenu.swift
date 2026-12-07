@@ -80,7 +80,10 @@ struct FleetMenuItem {
     @Published var scrolledTo: Int?
     /// A filter's words: the first row that matches takes the highlight, as the keys own it until the pointer moves.
     @Published var query = "" {
-        didSet { pointer = nil; highlighted = shown.first { items[$0].enabled }; scrolledTo = highlighted }
+        didSet {
+            shown = Self.matching(items, query: query, names: names)
+            lead = .keys; highlighted = shown.first { items[$0].enabled }; scrolledTo = highlighted
+        }
     }
     /// The width of the full list, kept while a filter hides rows.
     @Published var width: CGFloat?
@@ -89,9 +92,15 @@ struct FleetMenuItem {
     /// The part of the panel where rows show, in its own points: a row scrolled out of it keeps a frame under the
     /// filter's field or past the panel's edge, and the pointer must not find it there.
     var visible: CGRect?
-    /// Where the pointer stands in the panel, in its own points: nil outside it, and after a key moved the highlight,
-    /// until the pointer moves again.
-    private var pointer: CGPoint?
+    /// **What leads the highlight now** (`Lead`): the pointer at its point in the panel, in its own points; the keys,
+    /// after an arrow, a letter or a filter moved it, until the pointer moves again; or nothing, with the pointer outside.
+    /// Only the pointer's lead follows the rows that move under it (`framed`).
+    enum Lead: Equatable {
+        case none
+        case pointer(CGPoint)
+        case keys
+    }
+    private(set) var lead = Lead.none
     var choose: (Int) -> Void = { _ in }
     /// The words typed to jump to an item of a menu that does not filter, and when the last letter came.
     private var typed = "", typedAt = Date.distantPast
@@ -115,15 +124,23 @@ struct FleetMenuItem {
          names: AgentNames = .shared) {
         self.items = items; self.filters = filters; self.highlighted = highlighted; self.maxHeight = maxHeight
         self.ticks = ticks != nil; ticked = ticks?.ticked ?? []; button = ticks?.button; self.names = names
+        shown = Array(items.indices)
+        marks = items.contains { !$0.mark.isNone }
+        checks = ticks != nil || items.contains { $0.checked || $0.trailing != nil }
     }
 
     /// Whether a row has its check mark: a list of several ticks says it by `ticked`, any other list by its item.
     func checked(_ index: Int) -> Bool { ticks ? ticked.contains(index) : items[index].checked }
 
-    /// The rows that show, as indices of `items`: the rows whose words hold the filter's words, and an agent's row
-    /// also when its role holds them, as Search finds an agent (`AgentNames.matches`): the row's title is the agent's
-    /// name since the owner's answers of 22 November 2026, and its role is no word of the row.
-    var shown: [Int] {
+    /// **The rows that show, as indices of `items`, worked out once for each filter** (`query`): each move of the
+    /// pointer finds its row in them (`row(at:)`), and each row of a long list read them, and `marks` and `checks`, at
+    /// each draw.
+    private(set) var shown: [Int]
+
+    /// The rows whose words hold the filter's words, and an agent's row also when its role holds them, as Search finds
+    /// an agent (`AgentNames.matches`): the row's title is the agent's name since the owner's answers of 22 November
+    /// 2026, and its role is no word of the row.
+    private static func matching(_ items: [FleetMenuItem], query: String, names: AgentNames) -> [Int] {
         let text = query.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return Array(items.indices) }
         return items.indices.filter { index in
@@ -134,9 +151,9 @@ struct FleetMenuItem {
     }
 
     /// Whether any row has a mark: then every row keeps the mark's column, so their words begin at one place.
-    var marks: Bool { items.contains { !$0.mark.isNone } }
+    let marks: Bool
     /// Whether any row has the check mark: then every row keeps its column, as a list of several ticks always does.
-    var checks: Bool { ticks || items.contains { $0.checked || $0.trailing != nil } }
+    let checks: Bool
 
     /// The shown row under a point of the panel, in its own points, only where the rows show.
     func row(at point: CGPoint) -> Int? {
@@ -147,7 +164,7 @@ struct FleetMenuItem {
     /// The pointer at a point of the panel, or out of it: the row under it takes the highlight, and an item that cannot
     /// act takes none, as in a macOS menu.
     func point(_ at: CGPoint?) {
-        pointer = at
+        lead = at.map(Lead.pointer) ?? .none
         hover(at.flatMap(row(at:)))
     }
 
@@ -155,7 +172,7 @@ struct FleetMenuItem {
     /// the row under it, as in a macOS menu.
     func framed(_ index: Int, _ frame: CGRect) {
         frames[index] = frame
-        if let pointer { hover(row(at: pointer)) }
+        if case .pointer(let pointer) = lead { hover(row(at: pointer)) }
     }
 
     private func hover(_ index: Int?) {
@@ -173,7 +190,7 @@ struct FleetMenuItem {
         } else {
             next = by > 0 ? choosable[0] : choosable[choosable.count - 1]
         }
-        pointer = nil
+        lead = .keys
         highlighted = next; scrolledTo = next
     }
 
@@ -185,7 +202,7 @@ struct FleetMenuItem {
         let start = highlighted.flatMap { choosable.firstIndex(of: $0) }.map { typed.count == 1 ? $0 + 1 : $0 } ?? 0
         let order = Array(choosable[min(start, choosable.count)...]) + Array(choosable[..<min(start, choosable.count)])
         if let hit = order.first(where: { items[$0].title.lowercased().hasPrefix(typed.lowercased()) }) {
-            pointer = nil
+            lead = .keys
             highlighted = hit; scrolledTo = hit
         }
     }
@@ -386,8 +403,8 @@ private final class FleetMenuSurface: NSView {
         // responders, which reach this view again: it stops here, or the two would send it to each other for ever.
         guard !forwarding, let list = Self.scrollView(in: self) else { return }
         forwarding = true
+        defer { forwarding = false }
         list.scrollWheel(with: event)
-        forwarding = false
     }
 
     private static func scrollView(in view: NSView) -> NSScrollView? {
@@ -490,8 +507,26 @@ private final class FleetMenuPanel: NSPanel {
         let closed: () -> Void
         /// A list of several ticks, with what its changes and its button do.
         let ticks: Ticks?
-        var watches: [Any] = []
-        var observers: [NSObjectProtocol] = []
+        /// Its watches of events and of notifications, which live exactly as long as it is the open menu: added only
+        /// while it is (`watch`), and all removed at its close, once (`end`).
+        private var watches: [Any] = []
+        private var observers: [NSObjectProtocol] = []
+        private(set) var ended = false
+
+        /// Keeps a watch of this menu; one that comes after its close is removed at once.
+        func keep(watch: Any) { if ended { NSEvent.removeMonitor(watch) } else { watches.append(watch) } }
+        func keep(observer: NSObjectProtocol) {
+            if ended { NotificationCenter.default.removeObserver(observer) } else { observers.append(observer) }
+        }
+
+        /// The menu closed: each of its watches goes, once.
+        func end() {
+            guard !ended else { return }
+            ended = true
+            for watch in watches { NSEvent.removeMonitor(watch) }
+            for observer in observers { NotificationCenter.default.removeObserver(observer) }
+            watches = []; observers = []
+        }
 
         init(panel: FleetMenuPanel, model: FleetMenuModel, surface: FleetMenuSurface, host: NSWindow?, owner: AnyObject?,
              place: Place, screen: NSRect, opened: TimeInterval, ticks: Ticks?, choose: @escaping (Int) -> Void,
@@ -538,7 +573,7 @@ private final class FleetMenuPanel: NSPanel {
         let hosting = NSHostingView(rootView: FleetMenuList(model: model).fixedSize()
             .zoomedAsItsWindow().environment(\.viewZoom, zoom)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { size in resize(to: size) }
-            .menuArrives())
+            .menuArrives().checksLinks())
         hosting.sizingOptions = [.intrinsicContentSize]
         let surface = FleetMenuSurface(model: model, content: hosting)
         surface.zoom = zoom
@@ -578,15 +613,15 @@ private final class FleetMenuPanel: NSPanel {
             DispatchQueue.main.asyncAfter(deadline: .now() + FleetMotion.menuIn + 0.05) { [weak panel] in panel?.invalidateShadow() }
         }
         if panel.keyable { panel.makeKey() }
-        watch(open)
+        // (a close in the steps above, such as a notification of the window under it, leaves no watch behind)
+        if shown === open { watch(open) }
     }
 
     /// Closes the menu that is open.
     static func close() {
         guard let open = shown else { return }
         shown = nil
-        for watch in open.watches { NSEvent.removeMonitor(watch) }
-        for observer in open.observers { NotificationCenter.default.removeObserver(observer) }
+        open.end()
         // **It fades out over 0.08 s** (`FleetMotion.menuOut`), and takes no click while it goes: it is closed from
         // this call on, and what he chose runs now. VoiceOver's menu, which holds the keyboard, leaves at once.
         let panel = open.panel
@@ -686,12 +721,13 @@ private final class FleetMenuPanel: NSPanel {
         }
         local([.keyDown], open) { event in key(event) }
         // A click in another app.
+        let id = ObjectIdentifier(open)
         if let global = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown], handler: { _ in
-            MainActor.assumeIsolated { close() }
-        }) { open.watches.append(global) }
+            MainActor.assumeIsolated { close(id) }
+        }) { open.keep(watch: global) }
         let center = NotificationCenter.default
-        open.observers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { close() }
+        open.keep(observer: center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { close(id) }
         })
         guard let host = open.host else { return }
         var names = [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.willCloseNotification,
@@ -699,11 +735,14 @@ private final class FleetMenuPanel: NSPanel {
         // Another window of the app takes the keyboard; but VoiceOver's menu takes it itself (`FleetMenuPanel`).
         if !open.panel.keyable { names.append(NSWindow.didResignKeyNotification) }
         for name in names {
-            open.observers.append(center.addObserver(forName: name, object: host, queue: .main) { _ in
-                MainActor.assumeIsolated { close() }
+            open.keep(observer: center.addObserver(forName: name, object: host, queue: .main) { _ in
+                MainActor.assumeIsolated { close(id) }
             })
         }
     }
+
+    /// Closes the menu `id` only while it is the open one: a watch of a menu that closed never closes the one after it.
+    private static func close(_ id: ObjectIdentifier) { if let open = shown, ObjectIdentifier(open) == id { close() } }
 
     /// A watch of the app's own events while the menu is open: `take` says whether the menu took the event, which then
     /// goes no further.
@@ -711,7 +750,7 @@ private final class FleetMenuPanel: NSPanel {
         guard let watch = NSEvent.addLocalMonitorForEvents(matching: kinds, handler: { event in
             MainActor.assumeIsolated { take(event) } ? nil : event
         }) else { return }
-        open.watches.append(watch)
+        open.keep(watch: watch)
     }
 
     /// The menu's keys. A key with ⌘ closes it and goes on to the window, as with a macOS menu; every other key stays

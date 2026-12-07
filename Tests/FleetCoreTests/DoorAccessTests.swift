@@ -80,6 +80,7 @@ struct DoorAccessTests {
         #expect(boxes["one"]??.name == "box-one")
         #expect(boxes["two"]??.name == "box-two")
         #expect(DoorAccess.devices(status: "not json").isEmpty)
+        #expect(DoorAccess.devices(status: FleetOnTailscaleTests.warning + Self.status()) == devices)
     }
 
     /// A new grant reaches the door at once, not at the round after five minutes (20 November 2026: three tasks paid a
@@ -155,6 +156,134 @@ struct DoorAccessTests {
         #expect(plan.holdings["otto"] != nil && plan.holdings["ops-one"] == nil)
     }
 
+    /// Each Operator's entry pins the OS user that its box answered, which the door takes as the agent's own (2
+    /// December 2026: the door refused every business operator box of the fleet, because a renamed agent keeps the OS
+    /// user of its install). Believable bugs: the hub's name in the user (`fleet-otto`, which no box holds), a box that
+    /// did not answer drops the pin, or a user of another shape than the door's, for which the door refuses every write
+    /// of the file.
+    @Test func anOperatorsEntryPinsTheOsUserThatItsBoxAnswered() {
+        let boxes: [String: DoorAccess.Operator?] = ["one": DoorAccess.Operator(box: "ops-one", address: "100.64.0.11")]
+        var facts = Self.facts(operators: boxes)
+        facts.hub = Self.hubDoor()
+        let file = Self.object(DoorAccess.plan(current: Self.access, facts: facts).file)
+        #expect(Self.agent(file, "otto")["user"] as? String == "fleet-ops-one")
+        #expect(Self.agent(file, "builder")["user"] == nil)
+        facts.operators = [:]
+        #expect(!DoorAccess.plan(current: file, facts: facts).changed)
+        let long = String(repeating: "a", count: 27)
+        facts.operators = ["one": DoorAccess.Operator(box: long, address: "100.64.0.11")]
+        let entry = Self.agent(Self.object(DoorAccess.plan(current: file, facts: facts).file), long)
+        #expect(entry["address"] as? String == "100.64.0.11" && entry["user"] == nil)
+    }
+
+    /// An entry of the door's file can hold a business's AWS account, its databases and its commit targets, and the
+    /// door gives them to the agent at the entry's address. So an entry stays with its agent, whatever names the owner
+    /// gives and whatever server it runs on, and a name that another agent had, or one wrong word of the hub, brings no
+    /// box another agent's entry. Each case is one round after `before`, and the round after it writes nothing.
+    @Test func anEntryStaysWithItsAgentThroughEachRenameMoveAndWrongName() {
+        typealias Agent = DoorAccess.HubDoor.Agent
+        typealias Box = DoorAccess.Operator
+        func entry(_ id: String?, _ address: String, _ user: String?, _ account: String) -> [String: Any] {
+            var entry: [String: Any] = ["address": "100.64.0." + address, "business": account,
+                                        "providers": ["aws:" + account]]
+            entry["id"] = id
+            entry["user"] = user
+            return entry
+        }
+        func agent(_ id: String, _ address: String, _ user: String?) -> Agent {
+            Agent(address: "100.64.0." + address, user: user, id: "g-" + id)
+        }
+        func box(_ name: String, _ address: String) -> Box { Box(box: name, address: "100.64.0." + address) }
+        let one = "fleet-ops-one", two = "fleet-ops-two"
+        let boxes = ["one": box("ops-one", "11"), "two": box("ops-two", "12")]
+        // mia and zoe operate one and two, with the names ops-one and ops-two at their install. builder is no Operator.
+        let before = ["mia": entry("g-1", "11", one, "one"), "zoe": entry("g-2", "12", two, "two"),
+                      "builder": entry(nil, "13", nil, "dev")]
+        var last: [String: Any] = [:]
+        // each entry after one round, as "address user account"
+        func after(_ agents: [String: Any], _ boxes: [String: Box], _ hub: [String: Agent]) -> [String: String] {
+            var facts = Self.facts(operators: boxes), file = Self.access
+            facts.hub = Self.hubDoor(agents: hub)
+            file["agents"] = agents
+            last = Self.object(DoorAccess.plan(current: file, facts: facts).file)
+            #expect(!DoorAccess.plan(current: last, facts: facts).changed)
+            return ((last["agents"] as? [String: [String: Any]]) ?? [:]).mapValues { entry in
+                [(entry["address"] as? String)?.dropFirst(9), (entry["user"] as? String)?[...],
+                 (entry["providers"] as? [String])?.first?[...]].map { String($0 ?? "-") }.joined(separator: " ")
+            }
+        }
+        let mia = "11 fleet-ops-one aws:one", zoe = "12 fleet-ops-two aws:two", builder = "13 - aws:dev"
+        let empty = "11 fleet-ops-one -", gone = "- fleet-ops-one aws:one"
+        let zoeNow = agent("2", "12", two), builderNow = agent("3", "13", "fleet-builder")
+
+        // the two Operators changed their names
+        var hub = ["zoe": agent("1", "11", one), "mia": zoeNow, "builder": builderNow]
+        #expect(after(before, boxes, hub) == ["zoe": mia, "mia": zoe, "builder": builder])
+        // mia took the name of zoe, who has a new one, and the box of two did not answer
+        hub = ["zoe": agent("1", "11", one), "yan": zoeNow, "builder": builderNow]
+        #expect(after(before, ["one": boxes["one"]!], hub) == ["zoe": mia, "yan": zoe, "builder": builder])
+        // mia took the name of builder, whose entry has no id: it goes with the name, and mia gets none of it
+        hub = ["builder": agent("1", "11", one), "zoe": zoeNow, "bob": builderNow]
+        #expect(after(before, boxes, hub) == ["builder": mia, "zoe": zoe])
+        // the owner removed mia, and a new agent with the name of mia's install runs on the box: it gets none of it
+        hub = ["ops-one": agent("9", "11", one), "zoe": zoeNow, "builder": builderNow]
+        #expect(after(before, boxes, hub) == ["ops-one": empty, "mia": gone, "zoe": zoe, "builder": builder])
+        // and the same for a new agent with mia's own name
+        hub["mia"] = hub.removeValue(forKey: "ops-one")
+        #expect(after(before, boxes, hub) == ["mia": empty, "zoe": zoe, "builder": builder])
+        // mia moved to a new operator box, and its helper is quiet yet
+        hub = ["mia": agent("1", "31", nil), "zoe": zoeNow, "builder": builderNow]
+        #expect(after(before, ["one": box("ops-one", "31"), "two": boxes["two"]!], hub)
+                == ["mia": "31 fleet-ops-one aws:one", "zoe": zoe, "builder": builder])
+        // kai had the name ops-one long ago, and the new ops-one, an Operator, moves: kai takes nothing from it
+        let reused: [String: Any] = ["ops-one": entry("g-9", "11", one, "one"),
+                                     "kai": ["github": ["one-org/ops": "read"]]]
+        hub = ["ops-one": agent("9", "31", one), "kai": agent("4", "50", one)]
+        #expect(after(reused, ["one": box("ops-one", "31")], hub)
+                == ["ops-one": "31 fleet-ops-one aws:one", "kai": "- - -"])
+        // the owner removed that Operator, and kai operates its box now
+        #expect(after(reused, boxes.filter { $0.key == "one" }, ["kai": agent("4", "11", one)])
+                == ["ops-one": gone, "kai": empty])
+        // a wrong hub shows only zoe, on mia's box: zoe loses her account, and no box ever gets another's
+        let wrong = after(before, boxes, ["zoe": agent("2", "11", one)])
+        #expect(wrong == ["mia": gone, "zoe": empty, "ops-two": "12 fleet-ops-two -", "builder": builder])
+        hub = ["mia": agent("1", "11", one), "zoe": zoeNow, "builder": builderNow]
+        #expect(after(last["agents"] as? [String: Any] ?? [:], boxes, hub)
+                == ["mia": mia, "zoe": "12 fleet-ops-two -", "builder": builder])
+        // a wrong hub shows builder on mia's box, with ids of other records: mia never gets builder's account
+        _ = after(before, boxes, ["builder": Agent(address: "100.64.0.11", user: one, id: "x-1"),
+                                  "zoe": Agent(address: "100.64.0.12", user: two, id: "x-2")])
+        #expect(after(last["agents"] as? [String: Any] ?? [:], boxes, hub) == ["mia": empty, "zoe": zoe])
+        // mia was on a Mac in between, so its box answers a new OS user: it operates, and starts again with no account
+        hub["mia"] = agent("1", "11", "fleet-mia")
+        #expect(after(before, ["one": box("mia", "11"), "two": boxes["two"]!], hub)
+                == ["mia": "11 fleet-mia -", "zoe": zoe, "builder": builder])
+        // the same, and a later Operator has the name of mia's install, and so her old OS user: both operate
+        let later = ["mia": entry("g-1", "11", one, "one"), "ops-one": entry("g-9", "12", one, "two")]
+        hub = ["mia": agent("1", "31", "fleet-mia"), "ops-one": agent("9", "12", one)]
+        #expect(after(later, ["one": box("mia", "31"), "two": box("ops-one", "12")], hub)
+                == ["mia": "31 fleet-mia -", "ops-one": "12 fleet-ops-one aws:two"])
+        // the hub's records came back from a copy of before the ids, so it made new ones: no agent counts as removed
+        let old = before.mapValues { entry in entry.merging(["id": "f-7"]) { $1 } }
+        hub = ["kim": agent("1", "11", one), "zoe": zoeNow, "builder": builderNow]
+        #expect(after(old, boxes, hub) == ["kim": mia, "zoe": zoe, "builder": builder])
+        // a first round with wrong ids of a taken-over hub: each Operator operates, and none has another's account
+        let bare = ["mia": entry(nil, "11", nil, "one"), "zoe": entry(nil, "12", nil, "two"),
+                    "builder": entry(nil, "13", nil, "dev")]
+        hub = ["mia": agent("1", "11", one), "zoe": zoeNow, "builder": builderNow]
+        _ = after(bare, boxes, ["mia": agent("2", "11", one), "zoe": agent("1", "12", two), "builder": builderNow])
+        #expect(after(last["agents"] as? [String: Any] ?? [:], boxes, hub)
+                == ["mia": empty, "zoe": "12 fleet-ops-two -", "builder": builder])
+        _ = after(["kai": entry(nil, "11", one, "one"), "builder": entry(nil, "13", nil, "dev")], boxes,
+                  ["kai": agent("3", "11", one), "builder": agent("4", "13", "fleet-builder")])
+        hub = ["kai": agent("4", "11", one), "builder": builderNow]
+        #expect(after(last["agents"] as? [String: Any] ?? [:], boxes, hub)["kai"] == empty)
+        // the first round: the file has no id and no OS user, and ops-two has the name of ops-one, now mia
+        let first = ["ops-one": entry(nil, "11", nil, "one"), "ops-two": entry(nil, "12", nil, "two")]
+        hub = ["mia": agent("1", "11", one), "ops-one": zoeNow]
+        #expect(after(first, boxes, hub) == ["mia": mia, "ops-one": zoe])
+    }
+
     /// API 1.101: the manager's door_hold. A server held at parts gets no entry, so nobody holds it through the door; one
     /// held at rule-only keeps its entry and its Operator, as rule-only, so only rule calls run there. judged is the old
     /// name of rule-only, which a hub still gives for a hold that it kept from before, and it reads the same.
@@ -183,12 +312,16 @@ struct DoorAccessTests {
         var current = Self.access
         var agents = current["agents"] as! [String: Any]
         var one = agents["ops-one"] as! [String: Any]
-        one["providers"] = ["aws:one", "hetzner:old"]
+        one["providers"] = ["aws:one", "hetzner:old", "cloudflare:Acme", "app:Shop:KEY"]
         agents["ops-one"] = one
         current["agents"] = agents
         var credentials = current["credentials"] as! [String: Any]
         credentials["aws:one"] = ["role": "arn:aws:iam::1:role/door"]
         credentials["hetzner:old"] = ["secret": "bws://00000003-0000-4000-8000-000000000000"]
+        // names of a provider or an app in another form than the hub's: a round removes them and their grants
+        // (ops-one's entry goes to otto, the operator of its business, so otto's providers below hold it)
+        credentials["cloudflare:Acme"] = ["secret": "bws://00000008-0000-4000-8000-000000000000"]
+        credentials["app:Shop:KEY"] = ["secret": "bws://00000007-0000-4000-8000-000000000000"]
         current["credentials"] = credentials
         var facts = Self.facts()
         facts.hub = Self.hubDoor(credentials: [
@@ -203,6 +336,7 @@ struct DoorAccessTests {
                 == ["secret": "bws://00000002-0000-4000-8000-000000000000", "account_id": "b"])
         // the door calls no model since 11 November 2026: model is a name that it does not know, so it never reaches it
         #expect(written["model"] == nil && written["aws:one"] != nil && written["hetzner:old"] == nil)
+        #expect(written["cloudflare:Acme"] == nil)
         // new-projects plan N4: an app's setting is app:<app>:<NAME>, and a name of another shape never reaches the door
         #expect(written["app:shop:STRIPE_SECRET_KEY"] as? [String: String]
                 == ["secret": "bws://00000005-0000-4000-8000-000000000000"])
@@ -846,6 +980,8 @@ struct DoorAccessTests {
         agents["ops-one"] = ["address": "100.64.0.11", "business": "one", "servers": ["web-1": "fix"]]
         agents["builder"] = ["address": "100.64.0.13", "business": "one", "databases": ["shop-db": "data"]]
         agents["reader"] = ["github": ["one-org/ops": "read"]]                // its GitHub grants alone, from the hub
+        agents["kai"] = ["address": "100.64.0.10", "user": "fleet-kai", "business": "one",
+                         "databases": ["shop-db": "data"]]
         access["agents"] = agents
         var hosts = access["hosts"] as? [String: Any] ?? [:]
         hosts["web-1"] = ["address": "100.64.1.1", "port": 2244, "host_key": Self.key, "business": "one", "mode": "fix", "kind": "app"]
@@ -871,6 +1007,8 @@ struct DoorAccessTests {
         entry = Self.agent(planned("ops-one", "100.64.0.11"), "ops-one")
         #expect(entry["address"] as? String == "100.64.0.11" && (entry["servers"] as? [String: String])?["agents-1"] == "fix")
         #expect((entry["servers"] as? [String: String])?["web-1"] == "fix")
+        // an entry that a round pinned to another OS user than its server answers now holds none of them
+        #expect(Self.agent(planned("kai", "100.64.0.10"), "kai")["servers"] == nil)
         // an entry with GitHub grants alone, and an agent with no entry, take the address that their own server proved
         entry = Self.agent(planned("reader", "100.64.0.10"), "reader")
         #expect(entry["address"] as? String == "100.64.0.10" && entry["business"] as? String == "fleet")
@@ -969,6 +1107,10 @@ struct DoorAccessTests {
         #expect((Self.agent(kept, "manager")["servers"] as? [String: String])?["agents-1"] == "fix")
         var taken = Self.fleetFacts(.keep)
         taken.operators = ["one": Self.both["one"]!, "two": DoorAccess.Operator(agent: "ops-two", address: "100.64.0.10")]
+        var view = Self.hubDoor(agents: ["otto": .init(address: "100.64.0.11", user: "fleet-ops-one"),
+                                         "ops-two": .init(address: "100.64.0.10", user: "fleet-ops-two")])
+        view.fleet = Self.fleetHub().fleet
+        taken.hub = view
         let after = Self.object(DoorAccess.plan(current: file, facts: taken).file)
         #expect(Self.agent(after, "ops-two")["address"] as? String == "100.64.0.10")
         #expect(Self.agent(after, "manager")["address"] == nil)
@@ -1247,6 +1389,14 @@ struct DoorAccessTests {
         #expect(login.key(for: server, candidates: keys) == keys[0])
         login.save(hub: hub, in: defaults)
         #expect(DoorAccess.LoginKeys.read(hub: hub, in: defaults) == login)
+        // New tags change no key that the machine takes; a new address takes the old entry's place.
+        // Bug: one entry for each line the device ever had, kept for ever.
+        let retagged = DoorAccess.Device(name: server.name, address: server.address, tags: ["tag:business-shop"])
+        #expect(login.key(for: retagged, candidates: keys) == keys[0])
+        let moved = DoorAccess.Device(name: server.name, address: "100.96.20.61", tags: server.tags)
+        login.refused(moved, key: keys[0])
+        #expect(login.refused.count == 1 && login.key(for: moved, candidates: keys) == keys[1])
+        login.refused(server, key: keys[1])
         let args = try #require(DoorAccess.sshArguments(kept: nil, address: "100.96.20.60", program: "true", key: keys[0]))
         #expect(args.contains("IdentitiesOnly=yes") && args.contains(keys[0]) && args.contains("root@100.96.20.60"))
         #expect(!(DoorAccess.sshArguments(kept: nil, address: "100.96.20.60", program: "true") ?? []).contains("-i"))
@@ -1337,5 +1487,61 @@ struct DoorAccessTests {
         try FileManager.default.createSymbolicLink(at: linkPath, withDestinationURL: appFile)
         let linkProg = try #require(DoorAccess.gitHubAppProgram(path: linkPath.path, vaultKey: vaultKeyFile.path))
         #expect(try runProgram(linkProg).status != 0)
+    }
+
+    /// **A value with one final line end is none of the door's values** (3 December 2026). ICU's `$` also matches before
+    /// one final line end: `NSRegularExpression` and `NSString` take "ada\n" with `^...$` on every OS (the probe's cause
+    /// words were such a pattern). `String.range(of:options:)` goes through Swift Regex, where `$` is the end of the
+    /// text (measured on macOS 27.0.1; a report places the move in macOS 14), so its cases cannot fail on the test Mac
+    /// with `$` back: they hold the behavior if a pattern
+    /// moves to the ICU route (a key of 64 hex digits and a line end would stop the app in the loop that reads it two
+    /// digits at a time), and test_door's scan holds each pattern's `\z`. Bug: a `$` in place of `\z`.
+    @Test func aValueWithAFinalLineEndIsNoneOfTheDoorsValues() throws {
+        let hex = String(repeating: "ab", count: 32)
+        let login = "bws://0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+        let key = "ssh-ed25519 " + String(repeating: "A", count: 68)
+        func probe(cause: String) throws -> String? {
+            let line = try JSONSerialization.data(withJSONObject: [
+                "host": "web-1", "passed": false, "checks": [[String]](), "stopped": "connect", "cause": cause])
+            // one line: the line ends that JSON may leave as they are, as its escapes
+            let text = ["\u{85}": "\\u0085", "\u{2028}": "\\u2028", "\u{2029}": "\\u2029"].reduce(
+                String(decoding: line, as: UTF8.self)) { $0.replacingOccurrences(of: $1.key, with: $1.value) }
+            return DoorHosts.probe(text, host: "web-1")?.stopped
+        }
+        // each value as it is passes
+        #expect(DoorAccess.isName("ada") && DoorAccess.repoName("owner/name") && DoorAccess.workflowFile("sync.yml"))
+        #expect(DoorAccess.cardCredential("app:shop:API_KEY") && DoorAccess.cardCredential("cloudflare:acct-1"))
+        #expect(DoorHosts.isDoorKey(key))
+        #expect(DoorAccess.writeProgram(was: hex) != nil && DoorAccess.heldProgram(login: login) != nil)
+        #expect(DoorAccess.followProgram(hub: "192.0.2.10", port: 8765) != nil)
+        #expect(DoorAccess.operatorAgent(users: ["fleet-ada"]) == "ada")
+        #expect(try probe(cause: "the port is closed") == "the port is closed")
+        let pem = "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIB\n-----END RSA " + "PRIVATE KEY-----"
+        #expect(DoorAccess.HostReading(output: key + "\nmode=fix")?.hostKey == key)
+        #expect(DoorAccess.names(["tag:business-shop"], after: "tag:business-") == ["shop"])
+        #expect(DoorAccess.gitHubAppProgram(path: "/home/fleet/github-app.pem") != nil)
+        #expect(DoorAccess.gitHubAppKey(output: "app_id=123456\n" + pem, appID: "123456") == pem)
+        // and with each line end of ICU's after it, none does
+        for end in ["\n", "\r", "\r\n", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            #expect(!DoorAccess.isName("ada" + end))
+            #expect(!DoorAccess.repoName("owner/name" + end))
+            #expect(!DoorAccess.workflowFile("sync.yml" + end))
+            #expect(!DoorAccess.cardCredential("app:shop:API_KEY" + end))
+            #expect(!DoorAccess.cardCredential("cloudflare:acct-1" + end))
+            #expect(!DoorHosts.isDoorKey(key + end))
+            #expect(DoorAccess.writeProgram(was: hex + end) == nil)
+            #expect(DoorAccess.heldProgram(login: login + end) == nil)
+            #expect(DoorAccess.followProgram(hub: "192.0.2.10" + end, port: 8765) == nil)
+            #expect(DoorAccess.operatorAgent(users: ["fleet-ada" + end]) == nil)
+            #expect(try probe(cause: "the port is closed" + end) == "the door's check stopped at its first connection")
+            #expect(DoorAccess.names(["tag:business-shop" + end], after: "tag:business-").isEmpty)
+            #expect(DoorAccess.gitHubAppProgram(path: "/home/fleet/github-app.pem" + end) == nil)
+            #expect(DoorAccess.gitHubAppProgram(path: "/home/fleet/github-app.pem", vaultKey: "/var/lib/k.key" + end) == nil)
+            // a line end that the reading's own split takes away leaves the key as it is; any other is refused
+            #expect(DoorAccess.HostReading(output: key + end + "\nmode=fix")?.hostKey == (end == "\n" ? key : nil))
+            #expect(DoorAccess.gitHubAppKey(output: "app_id=123456" + end + "\n" + pem, appID: "123456" + end) == nil)
+            let output = try JSONSerialization.data(withJSONObject: ["envelope": [String: String](), "key": hex + end])
+            #expect(DoorAccess.gitHubAppKey(output: String(decoding: output, as: UTF8.self), appID: "123456") == nil)
+        }
     }
 }

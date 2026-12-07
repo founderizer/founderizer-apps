@@ -408,18 +408,29 @@ extension ServerCheck {
         }
         var reached = target
         let refused = answer.status == 255 && InstallError.keyRefused(answer.output)
+        // A cancel that came before every key file was tried (`cancelledEarly`, also a key's session that its runner
+        // stopped for the cancel): the target is not recorded as refused, because the owner's keys were not all
+        // tried. It changes nothing else.
+        var cancelledEarly = false
         if refused, !tries.refused(target) {
             let offered = await offeredKeys(target, answer: answer.output, ssh: ssh, run: run)
             for key in keyFiles(in: keys) where key != target.identityFile && !offered.contains(key) {
+                if Task.isCancelled { cancelledEarly = true; break }
                 var keyed = target
                 keyed.identityFile = key
-                guard let tried = try? await session(keyed, job: job, ssh: ssh, run: run), tried.status != 255 else { continue }
+                let tried = try? await session(keyed, job: job, ssh: ssh, run: run)
+                if tried == nil, Task.isCancelled { cancelledEarly = true; break }
+                guard let tried, tried.status != 255 else { continue }
                 answer = tried; reached = keyed
                 break
             }
         }
         // Only a session that got in ends the refusal: a server that did not answer at all says nothing of the keys.
-        if answer.status != 255 { tries.note(target, refused: false) } else if refused { tries.note(target, refused: true) }
+        if answer.status != 255 {
+            tries.note(target, refused: false)
+        } else if refused, !cancelledEarly {
+            tries.note(target, refused: true)
+        }
         // 255 is `ssh` itself: the script ends with its own status, which is 0. Where no key file let the check in, the
         // words of the first session say why.
         if answer.status == 255 {
@@ -435,11 +446,16 @@ extension ServerCheck {
 
     /// **The targets whose key files this run of the app has tried already, and none let it in** (`run`): by user,
     /// address, port and the target's own key, in memory only. A refusal is noted only where the key files were tried,
-    /// and a target that let a check in is taken out.
+    /// and a target that let a check in is taken out. It holds `most` targets at most, the newest refusals: an app that
+    /// runs for weeks and checks many addresses does not grow it without end, and a target that falls out is only tried
+    /// with its key files once more.
     public final class KeyTries: @unchecked Sendable {
         public static let shared = KeyTries()
+        static let most = 256
         private let lock = NSLock()
         private var done: Set<String> = []
+        /// The refused targets, oldest first, for the bound.
+        private var order: [String] = []
 
         public init() {}
 
@@ -452,8 +468,11 @@ extension ServerCheck {
         func note(_ target: InstallTarget, refused: Bool) {
             let key = Self.key(target)
             lock.withLock {
-                if refused { done.insert(key) } else { done.remove(key) }
-                return
+                order.removeAll { $0 == key }
+                guard refused else { done.remove(key); return }
+                done.insert(key)
+                order.append(key)
+                while order.count > Self.most { done.remove(order.removeFirst()) }
             }
         }
     }

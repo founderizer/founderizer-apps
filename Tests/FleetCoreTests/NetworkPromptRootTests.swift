@@ -184,6 +184,18 @@ struct NetworkPromptRootTests {
         #expect(Self.faults(in: NetworkPrompt.text) == [])
     }
 
+    /// **The agent runs the prompt's commands outside its sandbox.** Codex runs each command in a sandbox with no
+    /// network, where `ssh` says "Could not resolve host", and an agent told an owner that their DNS had a fault
+    /// (3 December 2026). The prompt says so before step 1, and that only a failure outside the sandbox is a failed
+    /// step.
+    @Test func theAgentRunsTheCommandsOutsideItsSandbox() throws {
+        let flat = NetworkPrompt.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let rule = try #require(flat.range(of: "Run each command with network access, outside your sandbox"))
+        #expect(flat.contains("Only a failure outside the sandbox is a failed step."))
+        let first = try #require(flat.range(of: "## Step 1."))
+        #expect(rule.lowerBound < first.lowerBound)
+    }
+
     /// For a user who is not root, every later step runs whole as root through what step 1 puts in front of it, and
     /// the key file of steps 4 and 5 is written and then removed.
     @Test func everyLaterStepRunsWholeAsRootForAUserWhoIsNotRoot() throws {

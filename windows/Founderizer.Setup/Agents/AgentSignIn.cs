@@ -24,7 +24,7 @@ public sealed class AgentSignInSettings
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
     /// <summary>The key's grant again of an agent on a key whose check found none (PC piece U5f,
     /// <see cref="ManagerSetupSettings.GrantKey"/>); null: no grant goes.</summary>
-    public Func<string, string, CancellationToken, Task<bool>>? GrantKey { get; init; }
+    public Func<ModelAccount, string, CancellationToken, Task<bool>>? GrantKey { get; init; }
 }
 
 /// <summary>**The sign-in of an active agent that its provider signed out, in place of its chat** (windows-app-plan-v2.md,

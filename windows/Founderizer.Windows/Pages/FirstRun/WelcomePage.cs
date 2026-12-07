@@ -17,7 +17,8 @@ namespace Founderizer.Windows.Pages.FirstRun;
 
 /// <summary>**The welcome page** (set 8, picture 1; the Mac's <c>WelcomePage</c> with its first way alone, as on a Mac
 /// with neither Claude Code nor Codex; plan section 7, 2.1): the team with its one sequence (<see cref="WelcomePlan"/>),
-/// the title at 30, the card "Set it up yourself", and W8, the quiet link "Add this PC" for an owner who has a Mac (his
+/// the title at 30 with its full stop and the sentence under it (the Mac's Signal page, "Match the Mac"), the card "Set
+/// it up yourself" with "Step by step in this app", and W8, the quiet link "Add this PC" for an owner who has a Mac (his
 /// yes of 20 November 2026). Over the card, the marks' dots look a little toward it. The page fits its window with no
 /// scroll: in a shorter or a narrower one the team, its lines and the two gaps take one smaller scale.</summary>
 internal sealed class WelcomePage : IStepView
@@ -30,6 +31,8 @@ internal sealed class WelcomePage : IStepView
     private readonly Canvas team = new();
     private readonly StackPanel words = new();
     private readonly TextBlock title = StepLook.Words("", size: 30, line: 36, semibold: true);
+    /// <summary>The sentence under the title (the screen's line).</summary>
+    private readonly TextBlock sentence = StepLook.Words("", Look.Muted);
     private readonly Button way;
     /// <summary>The card in the gap over it: the gap is this holder's, so that the card's own height holds no scale.</summary>
     private readonly Border wayRoom = new();
@@ -115,6 +118,8 @@ internal sealed class WelcomePage : IStepView
         addThisPc.Click += (_, _) => host.AddThisPc();
         wayRoom.Child = way;
         words.Children.Add(title);
+        sentence.Margin = new Thickness(0, 10, 0, 0);
+        words.Children.Add(sentence);
         words.Children.Add(wayRoom);
         words.Children.Add(addThisPc);
         column.Children.Add(words);
@@ -158,7 +163,10 @@ internal sealed class WelcomePage : IStepView
 
     public void Show(SetupState state, SetupScreen screen)
     {
-        title.Text = screen.Title;
+        // the title with a full stop, as the Mac's Signal page draws it (its key has none)
+        title.Text = screen.Title + ".";
+        sentence.Text = screen.Detail ?? "";
+        sentence.Visibility = screen.Detail is null ? Visibility.Collapsed : Visibility.Visible;
         if (played) return;
         played = true;
         // A page that plays starts empty, and plays once when it shows; with Windows' animation effects off it is the
@@ -206,8 +214,9 @@ internal sealed class WelcomePage : IStepView
     }
 
     /// <summary>The team's one scale (<see cref="WelcomePlan.Scale"/>), from the window's height and the heights of the
-    /// title, the card and the link alone: never from a height that holds a gap of the scale, which would make the scale
-    /// change its own input at each layout.</summary>
+    /// title, the sentence, the card and the link alone: never from a height that holds a gap of the scale, which would make
+    /// the scale change its own input at each layout. WinUI's DesiredSize holds an element's margin: the sentence's 10 and
+    /// the link's 20 over them are in their heights already.</summary>
     private void Fit()
     {
         double? room = null;
@@ -217,7 +226,8 @@ internal sealed class WelcomePage : IStepView
             words.Measure(new Size(column.ActualWidth > 0 ? column.ActualWidth : StepLook.WelcomeWidth, double.PositiveInfinity));
             // The page's room under the window's title bar, less the room that a step keeps over and under it.
             room = window.Size.Height - 48 - 128;
-            fixedWords = title.DesiredSize.Height + way.DesiredSize.Height + addThisPc.DesiredSize.Height;
+            fixedWords = title.DesiredSize.Height + sentence.DesiredSize.Height + way.DesiredSize.Height
+                         + addThisPc.DesiredSize.Height;
         }
         double next = WelcomePlan.Scale(column.ActualWidth, room, fixedWords);
         if (Math.Abs(next - scale) < 0.001 && teamRoom.Width > 0) return;

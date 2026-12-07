@@ -9,11 +9,11 @@ namespace Founderizer.Core;
 public sealed record ChatQuote(Guid Id, string Quote, string Reply = "")
 {
     /// <summary>Creates a quote when <paramref name="quote"/> holds visible characters; null for empty or whitespace-only
-    /// selections.</summary>
+    /// selections. His reply keeps its lines, each ending in "\n" (<see cref="BoxDraft.Lines"/>).</summary>
     public static ChatQuote? Make(string quote, string reply = "", Guid? id = null)
     {
         var clean = NormalizeExcerpt(quote);
-        return clean.Length == 0 ? null : new ChatQuote(id ?? Guid.NewGuid(), clean, reply.Trim());
+        return clean.Length == 0 ? null : new ChatQuote(id ?? Guid.NewGuid(), clean, BoxDraft.Lines(reply).Trim());
     }
 
     /// <summary>Collapses internal line breaks and repeated whitespace into single spaces so one highlighted passage

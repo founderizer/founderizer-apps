@@ -136,7 +136,8 @@ final class FirstRunModel {
     private(set) var macReady: Bool?
     /// This Mac's private network as the first screen read it, for the network step's first frame.
     private(set) var mac: MacNetwork.Standing?
-    /// The card the owner pressed, while the network screen or the key's stands in front of its page.
+    /// The card the owner pressed, while the network screen or the key's stands in front of its page: only then
+    /// (`start` takes it away on every other page, so a later network page never goes on to a card of before).
     private(set) var after: Step?
     /// **The manager's name, as the owner typed it on "Name your manager"**: the name that the page had the last time
     /// on this Mac, or the suggested one. It is kept on this Mac from Continue on, so a new start of the app does not
@@ -176,26 +177,37 @@ final class FirstRunModel {
     /// The cards of the page of the manager's AI provider, in their order: the programs that the manager runs (`hub.sh
     /// --runtime`), as the manager's own setup has them (`AgentSetupWizard`).
     static let aiChoices = ["codex", "claude"]
-    /// **The manager's AI provider, as the owner chose it on its page**: the one that the page had the last time on this
-    /// Mac, or none. It is kept on this Mac from the press on, so that the card that he chose keeps its check mark
-    /// after Back and after a new start of the app.
-    private(set) var aiProvider = AppDefaults.store.string(forKey: FirstRunModel.aiKey).flatMap {
-        FirstRunModel.aiChoices.contains($0) ? $0 : nil
+    /// **The manager's AI provider on its page, in one value** (the review of 3 December 2026: a flag beside an optional
+    /// could say "chosen" with no provider). `none`: no card has the check mark. `marked`: the card that the page had
+    /// the last time on this Mac, which keeps its check mark after Back and after a new start of the app, and is not
+    /// chosen in this first run. `chosen`: the owner went on from the page with that card in this first run.
+    enum AIPick: Equatable {
+        case none
+        case marked(String)
+        case chosen(String)
     }
+    private(set) var aiPick: AIPick = AppDefaults.store.string(forKey: FirstRunModel.aiKey)
+        .flatMap { FirstRunModel.aiChoices.contains($0) ? AIPick.marked($0) : nil } ?? AIPick.none
     static let aiKey = "firstRunAIProvider"
+    /// The card with the check mark: the provider that the owner chose on its page, now or the last time on this Mac.
+    var aiProvider: String? {
+        switch aiPick {
+        case .none: nil
+        case .marked(let provider), .chosen(let provider): provider
+        }
+    }
     /// The owner went on from the page of the manager's AI provider in this first run.
-    private(set) var choseAI = false
+    var choseAI: Bool { if case .chosen = aiPick { true } else { false } }
     /// **The AI provider that this first run gives on** (`claude` or `codex`), or nil when the owner did not go on from
     /// its page in this first run: `setup_state` gives it, the hub's installer gets it with "1 server" (`hub.sh
     /// --runtime`), and the manager's setup gets it after the build, so that it is asked once.
-    var chosenAI: String? { choseAI ? aiProvider : nil }
+    var chosenAI: String? { if case .chosen(let provider) = aiPick { provider } else { nil } }
 
     /// A press on a card of the manager's AI provider: on to "Your fleet's servers".
     func aiChosen(_ provider: String) {
         guard Self.aiChoices.contains(provider) else { return }
-        aiProvider = provider
+        aiPick = .chosen(provider)
         AppDefaults.store.set(provider, forKey: Self.aiKey)
-        choseAI = true
         start(.servers)
     }
 
@@ -259,11 +271,32 @@ final class FirstRunModel {
         return SetupProgress(names: steps.map(\.name), current: index)
     }
     var addressText = ""
-    private(set) var busy = false
-    private(set) var failure: String?
+
+    /// **The connect to a hub, in one value** (the review of 3 December 2026: a busy flag, a failure and two proofs
+    /// could say "owned" of a hub that was not reached, or show a failure while a connect ran). `idle`: no connect
+    /// runs, and no line stands. `connecting`: a connect runs; no second one starts beside it. `failed`: the connect
+    /// ended with these words, which stand until the next connect or the next page. `notOwned`: the hub answered, and
+    /// it does not serve its pages to this Mac (its line is `notOwned`'s, until the next page). `owned`: the hub
+    /// answered, and this Mac is its owner.
+    enum Connection: Equatable {
+        case idle
+        case connecting
+        case failed(String)
+        case notOwned
+        case owned
+    }
+    private(set) var connection = Connection.idle
+    var busy: Bool { connection == .connecting }
+    var failure: String? {
+        switch connection {
+        case .failed(let words): words
+        case .notOwned: Self.notOwned
+        case .idle, .connecting, .owned: nil
+        }
+    }
     /// What this Mac has proved about the fleet, as it proves it.
-    private(set) var reached = false
-    private(set) var owned = false
+    var reached: Bool { connection == .notOwned || connection == .owned }
+    var owned: Bool { connection == .owned }
     /// An install of this wizard began: from then on the first page looks for no fleet by itself, so a Back from an
     /// install that stopped never connects to the hub that it left half made.
     private(set) var began = false
@@ -278,10 +311,11 @@ final class FirstRunModel {
         macReady = standing.isConnected
     }
 
-    /// The card the owner pressed. A Mac that is not on the private network is put on it first, and the fleet's own
-    /// Tailscale key is made once before the first server: those are the only times their two screens are seen.
+    /// The card the owner pressed. A Mac that is not known to be on the private network is put on it first, and the
+    /// fleet's own Tailscale key is made once before the first server: those are the only times their two screens are
+    /// seen.
     func choose(_ way: Step) {
-        if macReady == false {
+        if macReady != true {
             after = way
             start(.network)
         } else if !TailscaleFleetKey().isHeld {
@@ -344,7 +378,7 @@ final class FirstRunModel {
     }
 
     func copyPrompt() {
-        copyMessage(AgentPrompt.shown)
+        SetupPromptCopy.write(AgentPrompt.shown)
         promptCopied = true
     }
 
@@ -370,25 +404,29 @@ final class FirstRunModel {
     /// the step say so, in HubReach's words without the address he just pasted (T-18). **One that timed out is not read
     /// again** (review A4, `HubReach.worthAgain`): it already waited. `again` false reads once.
     func connect(to address: String, store: FleetStore, again: Bool = true) async {
+        // **One connect at a time**: Return in the address's field while a connect runs started a second one beside it.
+        guard !busy else { return }
         // **Each try starts with no failure** (fix round 3, item 50): a second Connect that failed kept the first one's words.
-        busy = true; failure = nil
-        defer { busy = false }
+        connection = .connecting
         store.addressText = address
         var left = again ? HubReach.triesAgain : 0
+        var reached = false
         while true {
             await store.connect()
             reached = store.state != nil || store.connectionError?.contains("does not serve its pages") == true
-            owned = store.state != nil
             // It answered, this Mac's or not: another read says the same.
             if reached { break }
             guard left > 0, let error = store.lastReadError, HubReach.worthAgain(error) else { break }
             left -= 1
             do { try await Task.sleep(for: HubReach.pause) } catch { break }
         }
-        if owned {
+        if store.state != nil {
+            connection = .owned
             step = .done
+        } else if reached {
+            connection = .notOwned
         } else {
-            failure = reached ? Self.notOwned : Self.words(store)
+            connection = Self.words(store).map(Connection.failed) ?? .idle
         }
     }
 
@@ -414,15 +452,39 @@ final class FirstRunModel {
 
     func start(_ step: Step) {
         self.step = step
-        failure = nil
+        // A page's line is that page's: the next page has none. A connect that runs, and a hub that this Mac owns,
+        // stay what they are.
+        switch connection {
+        case .failed, .notOwned: connection = .idle
+        case .idle, .connecting, .owned: break
+        }
+        // The card before the network's page and the key's is theirs alone.
+        if step != .network && step != .key { after = nil }
         if step == .installing { began = true }
+        if step == .welcome { startOver() }
+    }
+
+    /// **The first run starts over on its welcome page**, in one place: no way is taken, so no name, no AI provider
+    /// and no layout are chosen, no manager's provider and no refusal of it stand, no prompt was copied, and the
+    /// answer about error reports that no hub took yet is asked again (`FirstRunReports`). The three pages keep what
+    /// he typed, pressed and set (the AI provider's card keeps its check mark). **What this run made stays**: `began`,
+    /// so the pages before the VPS page never connect to the hub that an install left half made, and the manager's
+    /// own server that this run made (`managersServerMade`, `managersServer`, `managersHub`), which still costs money:
+    /// the next try takes it again for its hub and rents no second one (`makeManagersServer`).
+    private func startOver() {
         // A program installed while the wizard showed counts when the welcome page shows again.
-        if step == .welcome { foundPrograms = AgentPrograms.found() }
-        // The first run starts over on its welcome page: no way is taken, so no name, no AI provider and no layout
-        // are chosen. The three pages keep what he typed, pressed and set.
-        if step == .welcome { named = false; choseAI = false; shaped = false; managersProvider = nil; managersToken = nil; managersRefusal = nil; managersFull = []; managersMoreShown = false }
-        // So is the answer about error reports that no hub took yet: the way on asks for it again (`FirstRunReports`).
-        if step == .welcome { FirstRunReports.forget() }
+        foundPrograms = AgentPrograms.found()
+        named = false; shaped = false; promptCopied = false
+        if case .chosen(let provider) = aiPick { aiPick = .marked(provider) }
+        forgetManagersChoice()
+        managersFull = []
+        FirstRunReports.forget()
+    }
+
+    /// The owner's choice for the manager's own server goes: its provider, its token page, the refusal's words and
+    /// the steps under them.
+    func forgetManagersChoice() {
+        managersProvider = nil; managersToken = nil; managersRefusal = nil; managersMoreShown = false
     }
 }
 
@@ -454,12 +516,191 @@ final class FirstRunWork {
     var chosenServer: (provider: CloudProvider, id: String, address: String)?
     /// **The join of the manager's own server while the hub installs** (slice 3 of the one wizard): a second install, to
     /// the new hub's address from its claim on (`MachineInstallModel.JoinHub`), which the store reads only at the hub's
-    /// end (`FirstRunView.startManagersJoin`).
+    /// end (`startManagersJoin`).
     let managerInstall = MachineInstallModel()
     /// The window went to the manager's setup (`leave`): no join of the manager's server starts after it.
     var handedOver = false
     /// The hub's server of this try came from the provider's build, whose part of the bar its install goes on from.
     var hubBuilt = false
+
+    /// **What the provider's page read of this Mac's network for its list of the account's servers** (`readNetwork`,
+    /// for `hubAgain`), kept here with the rest, so a page that comes back from Settings keeps its readings and the
+    /// hubs that refused this Mac. `devices`: the network's devices. `never`: the addresses that no install of the hub
+    /// goes to (a hub that "Start again" left alive, and a hub that refused this Mac). `asked`: the addresses whose hub
+    /// that reading asked, so that no row is usable before its server's hub was asked. `refusedHubs`: the addresses
+    /// whose hub refused this Mac while the provider's page stays, so a later reading that finds that hub silent (it
+    /// starts again) does not offer its server. `suggestedHub`: the list's choice went to a server that can take the
+    /// hub's install again (`suggestHub`, `makeServer`), not again for this list. `listRead`: a reading ended while
+    /// this list showed, and the list's choice moves by itself no more.
+    struct ListPage {
+        var devices: [FleetOnTailscale.Device] = []
+        var never: Set<String> = []
+        var asked: Set<String> = []
+        var refusedHubs: Set<String> = []
+        var suggestedHub = false
+        var listRead = false
+    }
+    var listPage = ListPage()
+
+    init() {
+        cloud.onSettled = { [weak self] in self?.hubsSettled() }
+        managerCloud.onSettled = { [weak self] in self?.managersSettled() }
+    }
+
+    // MARK: the two builds, followed in the change that moves them
+
+    /// **What each build model said last**, for the changes that the work follows: in the change that makes them, so
+    /// nothing waits for the view's next frame, and also while Settings has the window and no view of the wizard runs
+    /// (the review of 3 December 2026: the view's `onChange` came a frame later, and never while Settings showed).
+    private struct Seen: Equatable {
+        let stage: FleetCloudModel.Stage
+        let stopped: FleetCloudModel.Stage?
+        let tokenTaken: Bool
+    }
+    @ObservationIgnored private var hubsSeen: Seen?
+    @ObservationIgnored private var managersSeen: Seen?
+
+    private static func seen(_ cloud: FleetCloudModel) -> Seen {
+        Seen(stage: cloud.stage, stopped: cloud.stopped, tokenTaken: cloud.tokenTaken)
+    }
+
+    /// The hub's build model changed: the manager's own server's offer opens with the hub's, and a list that goes back
+    /// to the token's field (another project's token, a list that the page gave up reading) is another list when it
+    /// comes again. A press that the provider refused goes through the build's stage, and its list keeps its choice.
+    private func hubsSettled() {
+        let now = Self.seen(cloud), before = hubsSeen
+        guard now != before else { return }
+        hubsSeen = now
+        if before?.stage == .choosing, now.stage == .token { listPage.suggestedHub = false }
+        if now.stage != before?.stage || now.tokenTaken != before?.tokenTaken { opensManagersChoice() }
+    }
+
+    /// The manager's build model changed: its provider took its token, and "Your fleet" shows again with that
+    /// provider's offer; its provider refused the token that this Mac holds for it, and that provider's token page
+    /// shows again, for a new one; or its build stopped (`managersRefused`).
+    private func managersSettled() {
+        let now = Self.seen(managerCloud), before = managersSeen
+        guard now != before else { return }
+        managersSeen = now
+        if now.tokenTaken, before?.tokenTaken != true { model.managersToken = nil }
+        guard now.stopped != before?.stopped else { return }
+        if now.stopped == .token, let own = model.managersProvider, managerCloud.provider == own, !managerCloud.tokenTaken {
+            model.managersToken = own
+        }
+        managersRefused(now.stopped)
+    }
+
+    /// **The manager's own server's offer opens with the hub's**, on 2 servers and 1 per agent: at the hub's provider,
+    /// or at the one that the owner chose for it (`managersProvider`, slice 2b), once this Mac holds that provider's
+    /// token. A build of that server that runs is never touched.
+    func opensManagersChoice() {
+        guard model.makesManagersServer, case .token(let hubs) = model.step, cloud.stage == .choosing,
+              cloud.tokenTaken else { return }
+        let provider = model.managersProvider ?? hubs
+        switch managerCloud.stage {
+        case .token:
+            if managerCloud.holds(provider) { managerCloud.open(provider, use: .agent, lists: false) }
+        case .choosing where managerCloud.provider != provider:
+            managerCloud.cancel()
+            if managerCloud.holds(provider) { managerCloud.open(provider, use: .agent, lists: false) }
+        case .choosing, .making, .joining:
+            break
+        }
+    }
+
+    /// **The manager's own server at another provider** (its capsule's "Another provider", slice 2b): its choice opens
+    /// there when this Mac holds that provider's token, and that provider's token page shows first when not. The hub's
+    /// own provider again is the hub's provider again.
+    func managersAt(_ provider: CloudProvider) {
+        guard let hubs = cloud.provider, managerCloud.stage == .token || managerCloud.stage == .choosing else { return }
+        model.managersProvider = provider == hubs ? nil : provider
+        managerCloud.cancel()
+        if managerCloud.holds(provider) {
+            managerCloud.open(provider, use: .agent, lists: false)
+        } else {
+            model.managersToken = provider
+        }
+    }
+
+    /// The manager's own provider refused the token that this Mac holds for it: its token page shows
+    /// (`managersSettled`), and the first run's end reads it here too.
+    var managersTokenRefusedNow: Bool {
+        guard let own = model.managersProvider else { return false }
+        return managerCloud.provider == own && managerCloud.stopped == .token && !managerCloud.tokenTaken
+    }
+
+    /// **A build of the manager's own server stopped, and its model read the choice again**: the model does that only
+    /// when nothing is left at the provider (`CloudStop.readsListAgain`: taken, no room, a full account, a wait). Every
+    /// other stop (no answer, a refusal in the provider's words, a server left behind) keeps the line alone, and no
+    /// press here may make a second server.
+    var managersRefusedNow: Bool {
+        model.step == .installing && model.makesManagersServer && model.managersServer == nil
+            && model.managersServerMade?.id == nil && managerCloud.stopped == .making && managerCloud.stage == .choosing
+    }
+
+    /// **A refusal of the manager's own server on the build page** (the owner, 17 November 2026: "it sohuld never
+    /// happen! hetzner has alternatives even if more expensive, we need to show more options!"): its words stay over its
+    /// capsule. An account with no room reads no other type of its provider: another provider whose token this Mac
+    /// holds opens at once. A stop that reads no choice again opens it, at the same provider.
+    private func managersRefused(_ stop: FleetCloudModel.Stage?) {
+        // A build's stop that the model read again only: a token that the next provider refused keeps the refusal's
+        // own words, and a stop that the model holds (`managersRefusedNow`) opens no choice.
+        guard stop == .making, managersRefusedNow, let words = managerCloud.failure, let provider = managerCloud.provider
+        else { return }
+        model.managersRefusal = words
+        if managerCloud.accountFull { model.managersFull.insert(provider) }
+        if managerCloud.accountFull,
+           let other = CloudProvider.shown.first(where: {
+               !model.managersFull.contains($0) && CloudServers(provider: $0).isHeld
+           }) {
+            managersAt(other)
+        }
+    }
+
+    // MARK: the manager's join, one loop
+
+    /// **The one wait for the manager's join** (`startManagersJoin`): its hub, and its task. A new start ends the one
+    /// before, so no two loops ask the hub and start the join side by side (the review of 3 December 2026: the claim's
+    /// task and the server's address each started one).
+    @ObservationIgnored private var joining: (id: Int, task: Task<Void, Never>)?
+    @ObservationIgnored private var joins = 0
+
+    /// **The manager's join starts once the hub has claimed itself** (`MachineInstallModel.claimedHubURL`): when the
+    /// new hub answers there and the manager's own server is on the private network, the join goes to that hub
+    /// (`installMachine(store:at:)`), while the hub's own install ends (the proof of 16 November 2026). A count of reads
+    /// ends the wait (no clock ends work), and so does a stop of the hub's install; the manager's setup then installs
+    /// the server, as before. One wait at a time: each call starts it anew, with its count, and ends the one before.
+    func startManagersJoin(store: FleetStore) {
+        let install = store.installModel()
+        guard model.makesManagersServer, let hub = install.claimedHubURL else { return }
+        joining?.task.cancel()
+        joins += 1
+        let mine = joins
+        let task = Task { [weak self] in
+            defer { if let self, self.joining?.id == mine { self.joining = nil } }
+            for read in 0..<60 {
+                if read > 0 { try? await Task.sleep(for: .seconds(10)) }
+                guard let self, !Task.isCancelled, install.claimedHubURL == hub, install.failure == nil,
+                      !self.managerInstall.running, self.managerInstall.checklist == nil,
+                      self.managerInstall.failure == nil else { return }
+                guard let server = self.model.managersServer, let state = try? await HubClient().state(at: hub) else { continue }
+                guard !Task.isCancelled, !self.managerInstall.running, !self.handedOver,
+                      self.model.step == .installing else { return }
+                self.managerInstall.use(InstallTarget(host: server.address, user: "root", port: 22,
+                                                      identityFile: AppSSHKey.path()))
+                self.managerInstall.installMachine(store: store, at: .init(url: hub, database: state.db,
+                                                                           asksName: Servers.asksName(state.ui_features)))
+                return
+            }
+        }
+        joining = (mine, task)
+    }
+
+    /// The wait for the manager's join ends: its first run is over, or its copy of the wizard is gone.
+    func stopManagersJoin() {
+        joining?.task.cancel()
+        joining = nil
+    }
 
     /// The window's own: its first wizard makes it, and each one after takes it, until `drop`.
     private static var window: FirstRunWork?
@@ -475,7 +716,10 @@ final class FirstRunWork {
     /// The first run is over: the next wizard of the window opens on its welcome page. Each way out of the first run
     /// drops it (`leave`, `FleetStore.forgetFleet`), and so does a wizard that the
     /// window leaves for a fleet that answers (`onDisappear`).
-    static func drop() { window = nil }
+    static func drop() {
+        window?.stopManagersJoin()
+        window = nil
+    }
 
     /// This work is the window's still: a build's end of a first run that is over holds no window (`startInstall`).
     static func isKept(_ work: FirstRunWork) -> Bool { window === work }
@@ -499,28 +743,44 @@ struct FirstRunView: View {
     @State private var cloud: FleetCloudModel
     @State private var vps: FleetVPSModel
     @State private var managerCloud: FleetCloudModel
-    /// **This Mac's network as the provider's page read it last** (`readNetwork`, for `hubAgain`): its devices; the
-    /// addresses that no install of the hub goes to (a hub that "Start again" left alive, and a hub that refused this
-    /// Mac); and the addresses whose hub that reading asked, so that no row is usable before its server's hub was
-    /// asked.
-    @State private var seen: (devices: [FleetOnTailscale.Device], never: Set<String>, asked: Set<String>) = ([], [], [])
-    /// The addresses whose hub refused this Mac while the provider's page stays: a later reading that finds that hub
-    /// silent (it starts again) does not offer its server.
-    @State private var refusedHubs: Set<String> = []
-    /// The list's choice went to a server that can take the hub's install again (`suggestHub`, `makeServer`): not
-    /// again for this list, also when a press that its provider refused reads it anew. A list that opens again after
-    /// the page's token field or after Back starts with no such choice made.
-    @State private var suggestedHub = false
-    /// A reading of the network ended while this list showed: the list's choice moves by itself no more (`readNetwork`).
-    @State private var listRead = false
-    /// **The two lines that this page puts over the press of its list** (`FleetCloudModel.stop`, as Add server's line of
-    /// a hub that does not answer; the owner's yes of 18 November 2026 to each, with these words, at that place): a
-    /// press on "Make the server" that chose the row of the hub's server and made nothing, and one that made nothing
-    /// because this Mac is not on its private network (`makeServer`). The words of that row are his of the same day.
-    private static var tookRow: String { String(l10n: "You already have this server. Nothing new was made.") }
-    private static var offNetwork: String {
-        String(l10n: "This Mac is not on your private network. Open Tailscale, then press again.")
+    /// **This Mac's network as the provider's page read it last, and the list's own choice** (`FirstRunWork.ListPage`):
+    /// the window's work keeps them while Settings has the window. A list that opens again after the page's token
+    /// field or after Back starts with no choice of its own made.
+    private var listPage: FirstRunWork.ListPage {
+        get { work.listPage }
+        nonmutating set { work.listPage = newValue }
     }
+    /// **The lines that this page puts over the press of its list, by kind** (`FleetCloudModel.stop(_:as:)`, as Add
+    /// server's line of a hub that does not answer; the owner's yes of 18 November 2026 to each, with these words, at
+    /// that place): a press on "Make the server" that chose the row of the hub's server and made nothing (`tookRow`),
+    /// one that made nothing because this Mac is not on its private network (`offNetwork`), and one of a server of an
+    /// earlier try that still costs money (`earlier`, with its line). The page knows its own line by this kind, which
+    /// the model keeps while the line stands (`pressLine`), never by its words: a line of the provider is none of them.
+    enum PressLine: Hashable {
+        case tookRow
+        case offNetwork
+        case earlier(String)
+
+        /// The words of the first two are his of 18 November 2026.
+        var words: String {
+            switch self {
+            case .tookRow: String(l10n: "You already have this server. Nothing new was made.")
+            case .offNetwork: FleetOnTailscale.offNetwork
+            case .earlier(let line): line
+            }
+        }
+
+        /// The line of an earlier server, for the rule over those lines (`EarlierServerLines`).
+        var earlier: String? { if case .earlier(let line) = self { line } else { nil } }
+    }
+    /// The page's own line over the press, while it stands: also the build's line of a Mac with no reading of its
+    /// network (`NoNetworkReading`), which is `offNetwork`'s, and goes at the same moments.
+    private var pressLine: PressLine? {
+        if cloud.pressLine?.base is NoNetworkReading { return .offNetwork }
+        return cloud.pressLine?.base as? PressLine
+    }
+    /// Puts the page's own line over the press, or takes it away (nil).
+    private func say(_ line: PressLine?) { cloud.stop(line?.words, as: line.map(AnyHashable.init)) }
     private static var madeForHub: String { String(l10n: "Made for your hub") }
     /// **The page's third line over that press** (his yes of 18 November 2026 to this line, with these words, at that
     /// place: "A: say it at the press"): a server that this Mac made for a hub is in the list and its row cannot be
@@ -538,6 +798,9 @@ struct FirstRunView: View {
     /// **The join of the manager's own server while the hub installs** (slice 3 of the one wizard), kept with the rest
     /// (`FirstRunWork.managerInstall`).
     @State private var managerInstall: MachineInstallModel
+    /// This view's own mark for the snapshot that it writes (`FleetStore.setupSnapshotMark`), so a closing view never
+    /// clears a newer view's snapshot.
+    @State private var snapshotMark = UUID()
     /// True in the window itself, false for the copy that Settings shows before there is a hub: only the window
     /// is held open for the wizard's last screens.
     var window: Bool
@@ -566,7 +829,11 @@ struct FirstRunView: View {
     private var install: MachineInstallModel { store.installModel() }
 
     var body: some View {
-        SetupPage(progress: model.progress(on: pageName)) { backLink } step: { screens }
+        // **The Signal look** (`SignalSetup.swift`): each page under one bar of Back, the steps and the product's name;
+        // the welcome page has none.
+        SignalPage(bar: model.step != .welcome, steps: model.progress(on: pageName)) { backLink } content: { screens }
+        // The accent of each page is the manager's own colour, as in the approved pictures (`SignalColors.accent`).
+        .environment(\.signalAccent, SignalColors.accent(of: managerAgent))
         // The first pages read this Mac and look for a fleet again and again while they show (`FirstRunModel.findFleet`,
         // which `WelcomeRules.looksForAFleet` decides); no other page of the wizard does. "Name your manager" reads
         // this Mac only, so that its Continue knows if the network's page comes next.
@@ -601,31 +868,19 @@ struct FirstRunView: View {
         }
         // **What the owner's own agent reads, and the page that it asks to see** (`setup_state` and `setup_show` on the
         // link, `SetupChannel.swift`): the window's wizard keeps what it shows in the store, and takes the ask.
-        .onChange(of: setupFirstRun, initial: true) { _, now in if window { store.setupSnapshot = now } }
+        .onChange(of: setupFirstRun, initial: true) { _, now in
+            if window { store.setupSnapshot = now; store.setupSnapshotMark = snapshotMark }
+        }
         .onAppear { if window, cloud.onState == nil { cloud.onState = SetupChannel.reports(to: store, \.firstRunBuild) } }
         .onChange(of: store.setupAsk?.id, initial: true) { _, _ in take(store.setupAsk) }
-        // The manager's own server's offer opens with the hub's (`opensManagersChoice`), also when the hub's opened
-        // while another page had the window (`FirstRunWork`).
-        .onChange(of: cloud.stage, initial: true) { _, _ in opensManagersChoice() }
-        .onChange(of: cloud.tokenTaken) { _, _ in opensManagersChoice() }
-        // The manager's own provider took its token (slice 2b): "Your fleet" again, with that provider's offer.
-        .onChange(of: managerCloud.tokenTaken, initial: true) { _, taken in if taken { model.managersToken = nil } }
-        // Its own provider refused the token that this Mac holds for it: that provider's token page again, for a new one.
-        .onChange(of: managerCloud.stopped, initial: true) { _, stop in
-            if stop == .token, let own = model.managersProvider, managerCloud.provider == own, !managerCloud.tokenTaken {
-                model.managersToken = own
-            }
-            managersRefused(stop)
-        }
-        // The manager's server that a press on the build page made joins as soon as it is on the private network.
-        .onChange(of: model.managersServer?.address) { _, address in
-            if address != nil, install.claimedHubURL != nil { Task { await startManagersJoin() } }
-        }
+        // The work follows the two builds in the change that moves them (`FirstRunWork.hubsSettled`, `managersSettled`),
+        // also while another page had the window: a step that changed meanwhile opens the manager's offer here.
+        .onAppear { work.opensManagersChoice() }
         // The provider's page reads this Mac's network for its list of the account's servers (`hubAgain`): at once
         // when the list shows, and every five seconds while it shows. Never while a build runs, which reads the
         // network itself.
         .task(id: choosesServer) {
-            listRead = false
+            listPage.listRead = false
             while choosesServer, !Task.isCancelled {
                 await readNetwork()
                 do { try await Task.sleep(for: FirstRunModel.looksEvery) } catch { return }
@@ -633,24 +888,28 @@ struct FirstRunView: View {
         }
         // A provider's page that is left, and one that comes, keeps nothing of the stay before: also another
         // provider's page that "Your fleet" opens in its place (`hubAt`), where the build's stage does not change.
-        .onChange(of: asksProvider) { _, _ in suggestedHub = false; refusedHubs = []; seen = ([], [], []) }
-        // A list that goes back to the token's field (another project's token, a list that the page gave up reading)
-        // is another list when it comes again. A press that the provider refused goes through the build's stage, and
-        // its list keeps the choice that was made.
-        .onChange(of: cloud.stage) { before, now in if before == .choosing, now == .token { suggestedHub = false } }
+        .onChange(of: asksProvider) { _, _ in listPage = FirstRunWork.ListPage() }
         // The page's own task takes the press on "Make the server": a page that went meanwhile makes nothing.
         .task(id: makeAsked) { if makeAsked > makeTaken { makeTaken = makeAsked; await makeServer() } }
         // The page's own line over the press goes at the owner's next choice. The line of a press that chose a row
         // stays through that press's own choice, which goes from the new server to the row.
         .onChange(of: cloud.chosen) { before, _ in
-            if cloud.failure == Self.offNetwork || (cloud.failure == Self.tookRow && before != nil)
-                || earlierLines.has(cloud.failure) { cloud.stop(nil) }
+            switch pressLine {
+            case .offNetwork, .earlier: say(nil)
+            case .tookRow where before != nil: say(nil)
+            case .tookRow, nil: break
+            }
         }
-        // The manager's join, once the hub has claimed itself (`startManagersJoin`).
-        .task(id: install.claimedHubURL) { await startManagersJoin() }
+        // The manager's join, once the hub has claimed itself (`FirstRunWork.startManagersJoin`).
+        .onChange(of: install.claimedHubURL, initial: true) { _, _ in work.startManagersJoin(store: store) }
         .onDisappear {
+            // A copy of the wizard that is not the window's kept one takes its wait for the join with it.
+            if !FirstRunWork.isKept(work) { work.stopManagersJoin() }
             guard window else { return }
-            store.setupSnapshot = .none
+            if store.setupSnapshotMark == snapshotMark {
+                store.setupSnapshot = .none
+                store.setupSnapshotMark = nil
+            }
             if store.setupAsk?.outcome == nil { store.setupAsk?.outcome = .refused(SetupChannel.windowWent) }
             // **The first run is over** when the window went to a fleet that answers, with no hold of the wizard's: its
             // work goes, and the next first run opens on its welcome page. Settings, and a window that closes, keep it.
@@ -669,11 +928,11 @@ struct FirstRunView: View {
 
     private var networkHead: Head {
         net.pressed ? Head(title: String(l10n: "Waiting for Tailscale"), key: "Waiting for Tailscale", waits: true)
-            : Head(title: String(l10n: "Connect Tailscale"), key: "Connect Tailscale", waits: false)
+            : Head(title: String(l10n: "Connect your Mac"), key: "Connect your Mac", waits: false)
     }
 
     private var keyHead: Head {
-        net.busy ? Head(title: String(l10n: "Connecting your network"), key: "Connecting your network", waits: true)
+        net.key == .sending ? Head(title: String(l10n: "Connecting your network"), key: "Connecting your network", waits: true)
             : Head(title: String(l10n: "Your Tailscale key"), key: "Your Tailscale key", waits: false)
     }
 
@@ -756,11 +1015,11 @@ struct FirstRunView: View {
         var provider: String?
         switch model.step {
         case .welcome: (name, title, works) = ("welcome", "Your own team of AI agents", model.busy)
-        case .paste: (name, title, works) = ("paste", "Paste this in %@", model.busy)
+        case .paste: (name, title, works) = ("paste", "Your setup prompt", model.busy)
         case .errorReports: (name, title, works) = ("errorReports", "Help improve Founderizer", false)
         case .name: (name, title, works) = ("name", "Name your manager", false)
-        case .aiProvider: (name, title, works) = ("aiProvider", "%@'s AI provider", false)
-        case .servers: (name, title, works) = ("servers", "Your fleet's servers", false)
+        case .aiProvider: (name, title, works) = ("aiProvider", "%@’s AI provider", false)
+        case .servers: (name, title, works) = ("servers", "Your team’s servers", false)
         case .network: (name, head) = ("network", networkHead)
         case .key: (name, head) = ("key", keyHead)
         case .cloud: (name, title, works) = ("cloud", "A VPS for your fleet", model.busy)
@@ -836,6 +1095,7 @@ struct FirstRunView: View {
             model.start(ask.page == .welcome ? .welcome : .errorReports)
         }
         store.setupSnapshot = setupFirstRun
+        store.setupSnapshotMark = snapshotMark
         store.setupAsk?.outcome = .shown
         comeToFront()
     }
@@ -918,32 +1178,43 @@ struct FirstRunView: View {
 
     /// The wizard sits in the middle of the window: there is little on each screen, on purpose, and little looks
     /// abandoned at the top of a large one.
+    ///
+    /// **The pages with a Signal picture of their own** show the manager over their form (`SignalArtPage`): "Name your
+    /// manager", its AI provider, Tailscale on this Mac and the prompt for the owner's own agent; "Your fleet's
+    /// servers" shows the servers beside its form (`SignalServersPage`). Every other page keeps its step in the middle
+    /// of the room under the bar (`SetupPage`).
     @ViewBuilder private var screens: some View {
         switch model.step {
         case .welcome:
             WelcomePage(programs: model.programs, setUp: { setUp() }, letAgent: { model.letAgent() })
-        case .paste: PastePage(programs: model.programs, copied: model.promptCopied) { model.copyPrompt() }
-        case .errorReports: FirstRunReportsPage(marked: model.sendsReports) { model.reportsChosen($0) }
-        case .name: NameManagerPage(name: $model.managerName) { model.nameChosen() }
-        case .aiProvider: ManagerAIPage(name: model.managerName, marked: model.aiProvider) { model.aiChosen($0) }
+        case .paste:
+            PastePage(programs: model.programs, manager: managerAgent, copied: model.promptCopied) {
+                model.copyPrompt()
+            }
+        case .errorReports: SetupPage { FirstRunReportsPage(marked: model.sendsReports) { model.reportsChosen($0) } }
+        case .name: SignalNamePage(name: $model.managerName) { model.nameChosen() }
+        case .aiProvider:
+            SignalProviderPage(name: model.managerName, marked: model.aiProvider) { model.aiChosen($0) }
         // The fleet is the hub and the manager at this point: the page draws the agents to come itself.
         case .servers:
-            FleetServersPage(plan: FleetPlan(manager: model.managerName, agents: []), step: $model.serversStep) {
-                model.serversChosen()
-            }
+            SignalServersPage(manager: managerAgent, shown: ManagerName.shown(model.managerName),
+                              step: $model.serversStep) { model.serversChosen() }
         case .network: network
-        case .machine, .installing: machine
-        case .address: address
-        case .done: done
-        case .key: key
-        case .cloud: cloudStep
+        case .machine, .installing: SetupPage { machine }
+        case .address: SetupPage { address }
+        case .done: SetupPage { done }
+        case .key: SetupPage { key }
+        case .cloud: SetupPage { cloudStep }
         // The provider's build of the hub's server is the build page's first part, in a first run that came through
         // the slider's page.
         case .token(let provider):
-            if cloudBuilds, model.shaped { buildPage } else { token(provider) }
-        case .vps: vpsStep
+            SetupPage { if cloudBuilds, model.shaped { buildPage } else { token(provider) } }
+        case .vps: SetupPage { vpsStep }
         }
     }
+
+    /// The manager's name in the hub, from the name that the owner typed (or the one this Mac kept), for its avatar.
+    private var managerAgent: String { ManagerName.agentName(model.managerName) ?? ManagerName.fallback }
 
     /// **"Set it up yourself" goes on where the setup stands** (`WelcomeRules.firstWay`): to the first run's own next
     /// page of a Mac with no fleet ("Help improve Founderizer"), or, with a fleet whose setup never finished, out of this
@@ -1004,7 +1275,7 @@ struct FirstRunView: View {
             model.managersToken = nil
             model.managersProvider = nil
             managerCloud.cancel()
-            opensManagersChoice()
+            work.opensManagersChoice()
         // The manager's offer goes with the hub's; a build of the manager's server that runs is never ended here.
         case .token:
             cloud.cancel()
@@ -1022,9 +1293,7 @@ struct FirstRunView: View {
         case .installing:
             install.again()
             if !managerInstall.running { managerInstall.again() }
-            model.managersToken = nil
-            model.managersProvider = nil
-            model.managersRefusal = nil
+            model.forgetManagersChoice()
             // A refusal of the manager's server that its model still holds goes too: the next try opens it anew.
             if managerCloud.stage == .choosing, managerCloud.stopped == .making { managerCloud.cancel() }
             vps.reset(); model.start(.cloud)
@@ -1043,20 +1312,13 @@ struct FirstRunView: View {
     /// that puts the fleet's own machines on the network is asked for where a machine is installed, and lives on
     /// the Settings page after that.
     private var network: some View {
-        // **Connect Tailscale, and nothing else to read** (the onboarding of 4 November 2026): Connect brings Tailscale's
-        // own installer, or Tailscale itself with its sign-in, whose first sign-in makes the owner's account and network.
-        // The step reads this Mac every two seconds and goes on by itself once it is on the network.
-        SetupStep(title: networkHead.title, waits: networkHead.waits) { NetworkMark() } content: {
-            if !net.busy {
-                if net.pressed {
-                    SetupLink(String(l10n: "Open Tailscale again")) { Task { await net.connect() } }
-                } else {
-                    Button("Connect") { Task { await net.connect() } }
-                        .buttonStyle(FleetPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
-                        .accessibilityIdentifier("first-run-network-connect")
-                }
-            }
-            if let failure = net.failure { SetupWarning(failure) }
+        // **Connect Tailscale, and one line of what it does** (the onboarding of 4 November 2026; the Signal look of 29
+        // November 2026): Connect brings Tailscale's own installer, or Tailscale itself with its sign-in, whose first
+        // sign-in makes the owner's account and network. The step reads this Mac every two seconds and goes on by
+        // itself once it is on the network.
+        SignalNetworkPage(manager: managerAgent, title: networkHead.title, waits: networkHead.waits,
+                          pressed: net.pressed, busy: net.connecting == .opening, failure: net.networkFailure) {
+            Task { await net.connect() }
         }
         .task {
             while !Task.isCancelled {
@@ -1072,7 +1334,7 @@ struct FirstRunView: View {
     /// server then joins with no press, and none expires.
     private var key: some View {
         SetupStep(title: keyHead.title, waits: keyHead.waits) { NetworkMark() } content: {
-            if !net.busy {
+            if net.key != .sending {
                 // What he does at Tailscale comes before the paste, so its steps stand over the field.
                 SetupSteps.tailscaleKey
                 PasteField(placeholder: String(l10n: "Paste it here"), text: $net.keyText, accepts: { $0.hasPrefix("tskey-api-") }) {
@@ -1083,7 +1345,7 @@ struct FirstRunView: View {
             if let lines = net.linesToAdd, let asks = net.asks {
                 PolicyLines(says: asks, lines: lines, copied: net.copied) { net.copyLines() }
             }
-            if let failure = net.failure { SetupWarning(failure) }
+            if let failure = net.keyFailure { SetupWarning(failure) }
         }
     }
 
@@ -1127,10 +1389,11 @@ struct FirstRunView: View {
 
     /// **The hub's server that this Mac made, whose install can run again** (`CloudExisting.hubAgain`; the owner's
     /// report of 14 November 2026: such a server stood grey in this list, and the one press left made a second paid
-    /// server). From this Mac's own build records and its network as the page read it last (`seen`): never a server
+    /// server). From this Mac's own build records and its network as the page read it last (`listPage`): never a server
     /// at the address of the hub that the app is connected to, and only a server whose hub that reading asked.
     private func hubAgain(_ server: CloudExisting) -> CloudReuse? {
         guard let provider = cloud.provider else { return nil }
+        let seen = listPage
         var except = seen.never
         if store.state != nil, let connected = store.hub.host { except.insert(connected) }
         guard case .install(let address)? = server.hubAgain(at: provider, builds: BuildRecords.shared.all(),
@@ -1139,7 +1402,7 @@ struct FirstRunView: View {
         return .install(address: address)
     }
 
-    /// **Reads this Mac's network for the list of the account's servers** (`seen`), and says whether it got a reading.
+    /// **Reads this Mac's network for the list of the account's servers** (`listPage`), and says whether it got a reading.
     /// Only an answer that says what the network is now is one (`FleetOnTailscale.live`: Tailscale runs, and this Mac
     /// is online in its network): a Tailscale that is stopped or signed out gives an old list of devices, which says
     /// nothing of a server now. No such answer, and a reading that the page ended, leave the reading before it, and
@@ -1159,7 +1422,7 @@ struct FirstRunView: View {
               let devices = FleetOnTailscale.live(in: answer), !Task.isCancelled else { return false }
         let status = String(answer[brace...])
         var never = StartAgain.LeftHubs.addresses(among: devices, dnsNames: StartAgain.LeftHubs.dnsNames(in: status))
-            .union(refusedHubs)
+            .union(listPage.refusedHubs)
         var asked = Set<String>()
         if let provider = cloud.provider {
             let builds = BuildRecords.shared.all()
@@ -1177,15 +1440,19 @@ struct FirstRunView: View {
             }
         }
         guard !Task.isCancelled else { return false }
-        refusedHubs.formUnion(never.intersection(asked))
-        seen = (devices, never, asked)
+        listPage.refusedHubs.formUnion(never.intersection(asked))
+        (listPage.devices, listPage.never, listPage.asked) = (devices, never, asked)
         let took = cloud.chosenServer.flatMap { hubAgain($0) } != nil
         // The line of an earlier server goes when a press would say it no more: that server's row can be taken now.
-        if cloud.failure == Self.offNetwork || (cloud.failure == Self.tookRow && !took)
-            || earlierLines.stale(cloud.failure) { cloud.stop(nil) }
+        switch pressLine {
+        case .offNetwork: say(nil)
+        case .tookRow where !took: say(nil)
+        case .earlier(let line) where earlierLines.stale(line): say(nil)
+        case .tookRow, .earlier, nil: break
+        }
         guard choosesServer else { return true }
-        if !listRead { suggestHub() }
-        listRead = true
+        if !listPage.listRead { suggestHub() }
+        listPage.listRead = true
         return true
     }
 
@@ -1194,10 +1461,10 @@ struct FirstRunView: View {
     /// a list (`suggestedHub`), and never over a server that the owner chose. The owner's own choice of the new server
     /// before the first reading ended is not told apart from the list's first state.
     private func suggestHub() {
-        guard choosesServer, !suggestedHub, cloud.chosen == nil,
+        guard choosesServer, !listPage.suggestedHub, cloud.chosen == nil,
               let first = cloud.existing.first(where: { hubAgain($0) != nil }) else { return }
         cloud.chosen = first.id
-        suggestedHub = true
+        listPage.suggestedHub = true
     }
 
     /// **The lines of the listed servers that this Mac's own record names as a hub's server that it made**
@@ -1251,8 +1518,8 @@ struct FirstRunView: View {
         guard !asksNetwork, cloud.stage == .choosing, cloud.chosen == nil else { return }
         // The page's own line of the press before goes at this one. `said` keeps it: the press that finds the line
         // of an earlier server over itself makes the server.
-        let said = cloud.failure, earlier = earlierLines
-        if said == Self.tookRow || said == Self.offNetwork || earlier.has(said) { cloud.stop(nil) }
+        let said = pressLine, earlier = earlierLines
+        if said != nil { say(nil) }
         let made = !earlier.lines.isEmpty
         guard made else { return cloud.makeNew { work.hubBuilt = true; startInstall($0) } }
         asksNetwork = true
@@ -1260,20 +1527,21 @@ struct FirstRunView: View {
         let listing = cloud.listing
         let live = await readNetwork()
         guard !Task.isCancelled, cloud.stage == .choosing, cloud.listing == listing else { return }
-        if live, cloud.chosen == nil, !suggestedHub, let first = cloud.existing.first(where: { hubAgain($0) != nil }) {
+        if live, cloud.chosen == nil, !listPage.suggestedHub,
+           let first = cloud.existing.first(where: { hubAgain($0) != nil }) {
             cloud.chosen = first.id
-            suggestedHub = true
+            listPage.suggestedHub = true
         }
         // The list's choice is a row now, by this press or while it waited: the press makes nothing, and the line
         // says why when that row is the hub's server.
         if cloud.chosen != nil {
-            if let server = cloud.chosenServer, hubAgain(server) != nil { cloud.stop(Self.tookRow) }
+            if let server = cloud.chosenServer, hubAgain(server) != nil { say(.tookRow) }
             return
         }
-        guard live else { return cloud.stop(Self.offNetwork) }
+        guard live else { return say(.offNetwork) }
         // A server of an earlier try whose row cannot be taken still costs money: the press says so and makes
         // nothing, until a press finds that line over itself.
-        if let line = earlierLines.says(over: said) { return cloud.stop(line) }
+        if let line = earlierLines.says(over: said?.earlier) { return say(.earlier(line)) }
         cloud.makeNew { work.hubBuilt = true; startInstall($0) }
     }
 
@@ -1361,12 +1629,16 @@ struct FirstRunView: View {
         managerCloud.makeNew(for: future, made: { name, id in
             model.managersServerMade = (name, id, provider)
             MadeServers.note(name, id: id, hub: future)
+            // Signed on this Mac at once, for the hub that it was made for (`ServerMadeModel.keepFresh`).
+            if id != nil { store.serverStatements.forHub(future).keepFresh(store: store) }
         }) { target in
             guard let made = model.managersServerMade else { return }
             model.managersServer = FleetStore.MadeServer(name: made.name, address: target.host)
             // A newer try of the hub's server came while this build ran: the server is that hub's now.
             if let newest = model.managersHub, newest != future { keepManagersServer(for: newest) }
             noteManagersServer()
+            // It joins as soon as it is on the private network, also while Settings has the window.
+            if install.claimedHubURL != nil { work.startManagersJoin(store: store) }
         }
     }
 
@@ -1380,7 +1652,7 @@ struct FirstRunView: View {
         // Its record at the hub (F17's SP1) is this hub's too, and no more an earlier try's.
         if let record = ServerMade.Fields(machine: made.name.lowercased(), provider: made.provider, id: id, use: .agent) {
             ServerMade.Fresh.add(record, hub: hub)
-            if store.hub == hub { store.serverStatements.forHub(hub).submit(store: store) }
+            store.serverStatements.forHub(hub).keepFresh(store: store)
         }
     }
 
@@ -1393,24 +1665,6 @@ struct FirstRunView: View {
         // later try took the account's list, whose press makes the hub's server alone.
         keepManagersServer(for: store.hub)
         store.noteMadeServer(server, for: manager)
-    }
-
-    /// **The manager's own server's offer opens with the hub's**, on 2 servers and 1 per agent: at the hub's provider,
-    /// or at the one that the owner chose for it (`managersProvider`, slice 2b), once this Mac holds that provider's
-    /// token. A build of that server that runs is never touched.
-    private func opensManagersChoice() {
-        guard model.makesManagersServer, case .token(let hubs) = model.step, cloud.stage == .choosing,
-              cloud.tokenTaken else { return }
-        let provider = model.managersProvider ?? hubs
-        switch managerCloud.stage {
-        case .token:
-            if managerCloud.holds(provider) { managerCloud.open(provider, use: .agent, lists: false) }
-        case .choosing where managerCloud.provider != provider:
-            managerCloud.cancel()
-            if managerCloud.holds(provider) { managerCloud.open(provider, use: .agent, lists: false) }
-        case .choosing, .making, .joining:
-            break
-        }
     }
 
     /// **The hub's server at another provider** (its capsule's "Another provider", slice 2b): that provider's step,
@@ -1426,22 +1680,8 @@ struct FirstRunView: View {
         }
         model.choose(.token(provider))
         opensChoice()
-        // A provider whose token this Mac holds opens in this same call, so no `onChange` of the hub's model sees it.
-        opensManagersChoice()
-    }
-
-    /// **The manager's own server at another provider** (its capsule's "Another provider", slice 2b): its choice opens
-    /// there when this Mac holds that provider's token, and that provider's token page shows first when not. The hub's
-    /// own provider again is the hub's provider again.
-    private func managersAt(_ provider: CloudProvider) {
-        guard let hubs = cloud.provider, managerCloud.stage == .token || managerCloud.stage == .choosing else { return }
-        model.managersProvider = provider == hubs ? nil : provider
-        managerCloud.cancel()
-        if managerCloud.holds(provider) {
-            managerCloud.open(provider, use: .agent, lists: false)
-        } else {
-            model.managersToken = provider
-        }
+        // A provider whose token this Mac holds opened in the step before the page's: the work opens the manager's too.
+        work.opensManagersChoice()
     }
 
     // MARK: the build page (slice 3 of the one wizard)
@@ -1465,27 +1705,11 @@ struct FirstRunView: View {
     /// The manager's own server was refused, and its choice shows: its words, its capsule and its press.
     private var managersChoiceOpen: Bool {
         guard model.makesManagersServer, model.managersServer == nil,
-              model.managersRefusal != nil || managersRefusedNow else { return false }
+              model.managersRefusal != nil || work.managersRefusedNow else { return false }
         // Its choice shows, is read now, or its provider's token page shows. A read that failed too leaves the server to
         // the manager's setup, as before slice 3: the first run does not wait for a choice that cannot show.
-        return managerCloud.offer != nil || model.managersToken != nil || managersTokenRefusedNow
+        return managerCloud.offer != nil || model.managersToken != nil || work.managersTokenRefusedNow
             || (managerCloud.stage == .choosing && managerCloud.stopped != .choosing)
-    }
-
-    /// The manager's own provider refused the token that this Mac holds for it, before its `onChange` showed the token
-    /// page (`managersToken`): the first run's end reads it directly, as it reads a refusal (`managersRefusedNow`).
-    private var managersTokenRefusedNow: Bool {
-        guard let own = model.managersProvider else { return false }
-        return managerCloud.provider == own && managerCloud.stopped == .token && !managerCloud.tokenTaken
-    }
-
-    /// **A build of the manager's own server stopped, and its model read the choice again**: the model does that only
-    /// when nothing is left at the provider (`CloudStop.readsListAgain`: taken, no room, a full account, a wait). Every
-    /// other stop (no answer, a refusal in the provider's words, a server left behind) keeps the line alone, and no
-    /// press here may make a second server.
-    private var managersRefusedNow: Bool {
-        model.step == .installing && model.makesManagersServer && model.managersServer == nil
-            && model.managersServerMade?.id == nil && managerCloud.stopped == .making && managerCloud.stage == .choosing
     }
 
     /// The manager's own server is made now, by its provider.
@@ -1506,31 +1730,12 @@ struct FirstRunView: View {
     /// The title moves while something builds; with only the owner's choice left it stands.
     private var buildWaits: Bool { install.running || managerInstall.running || managersBuilds || !managersChoiceOpen }
 
-    /// **A refusal of the manager's own server on the build page** (the owner, 17 November 2026: "it sohuld never
-    /// happen! hetzner has alternatives even if more expensive, we need to show more options!"): its words stay over its
-    /// capsule. An account with no room reads no other type of its provider: another provider whose token this Mac
-    /// holds opens at once. A stop that reads no choice again opens it, at the same provider.
-    private func managersRefused(_ stop: FleetCloudModel.Stage?) {
-        // A build's stop that the model read again only: a token that the next provider refused keeps the refusal's
-        // own words, and a stop that the model holds (`managersRefusedNow`) opens no choice.
-        guard stop == .making, managersRefusedNow, let words = managerCloud.failure, let provider = managerCloud.provider
-        else { return }
-        model.managersRefusal = words
-        if managerCloud.accountFull { model.managersFull.insert(provider) }
-        if managerCloud.accountFull,
-           let other = CloudProvider.shown.first(where: {
-               !model.managersFull.contains($0) && CloudServers(provider: $0).isHeld
-           }) {
-            managersAt(other)
-        }
-    }
-
     /// The manager's capsule on the build page, with the refusal's words over it and its press under it.
     private var managersChoice: ServerBoxChoice? {
         let name = ManagerName.shown(model.managerName)
         let held = Set(CloudProvider.allCases.filter { CloudServers(provider: $0).isHeld })
         guard var choice = ServerBoxChoice.of(managerCloud, title: String(l10n: "\(name)'s server"), held: held,
-                                              elsewhere: managersAt) else { return nil }
+                                              elsewhere: work.managersAt) else { return nil }
         choice.why = model.managersRefusal ?? managerCloud.failure
         let press = String(l10n: "Make \(name)'s server")
         choice.press = (press, { makeManagersServerAgain() })
@@ -1606,26 +1811,6 @@ struct FirstRunView: View {
         }
     }
 
-    /// **The manager's join starts once the hub has claimed itself** (`MachineInstallModel.claimedHubURL`): when the
-    /// new hub answers there and the manager's own server is on the private network, the join goes to that hub
-    /// (`installMachine(store:at:)`), while the hub's own install ends (the proof of 16 November 2026). A count of reads
-    /// ends the wait (no clock ends work), and so does a stop of the hub's install; the manager's setup then installs
-    /// the server, as before.
-    private func startManagersJoin() async {
-        guard model.makesManagersServer, let hub = install.claimedHubURL else { return }
-        for read in 0..<60 {
-            if read > 0 { try? await Task.sleep(for: .seconds(10)) }
-            guard !Task.isCancelled, install.failure == nil, !managerInstall.running, managerInstall.checklist == nil,
-                  managerInstall.failure == nil else { return }
-            guard let server = model.managersServer, let state = try? await HubClient().state(at: hub) else { continue }
-            guard !Task.isCancelled, !managerInstall.running, !work.handedOver, model.step == .installing else { return }
-            managerInstall.use(InstallTarget(host: server.address, user: "root", port: 22, identityFile: AppSSHKey.path()))
-            managerInstall.installMachine(store: store, at: .init(url: hub, database: state.db,
-                                                                  asksName: Servers.asksName(state.ui_features)))
-            return
-        }
-    }
-
     /// The steps and the field of the manager's own provider's token (`managersToken`), on "Your fleet"'s step and on the
     /// build page alike.
     @ViewBuilder private func managersTokenFields(_ other: CloudProvider) -> some View {
@@ -1657,7 +1842,7 @@ struct FirstRunView: View {
             } else if choosing, showsFleet {
                 FirstFleetChoice(cloud: cloud, managers: model.makesManagersServer ? managerCloud : nil,
                                  plan: FleetPlan(manager: model.managerName, agents: []), step: model.serversStep,
-                                 hubAt: hubAt, managersAt: managersAt, make: makeFleet)
+                                 hubAt: hubAt, managersAt: work.managersAt, make: makeFleet)
             } else if choosing {
                 // Read here, in the page's own body, so that each row follows the page's readings.
                 let again = Dictionary(cloud.existing.map { ($0.id, hubAgain($0)) }) { first, _ in first }

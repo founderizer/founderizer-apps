@@ -424,8 +424,8 @@ public sealed class AnswerHoldTests
         store.SetAnswerDraft(4, "It looks");
         hub.RefuseUpload = (503, """{"error": "the hub is busy"}""");
         Assert.IsNotNull(await store.AddFileAsync("need:4", "plan.md", "# Plan"u8.ToArray()), "the file did not go up");
-        Assert.AreEqual("Not now", store.Hold(4, CardAnswer.Reply("Not now")), "not held: the box shows the reply's words");
-        Assert.AreEqual("Not now", store.State.AnswerDrafts.GetValueOrDefault(4), "the draft that a Send sends");
+        Assert.AreEqual("Skip", store.Hold(4, CardAnswer.Reply("Skip")), "not held: the box shows the reply's words");
+        Assert.AreEqual("Skip", store.State.AnswerDrafts.GetValueOrDefault(4), "the draft that a Send sends");
         await Until(() => store.State is { Pending: null, Sending: false }, "no write waits");
     }
 

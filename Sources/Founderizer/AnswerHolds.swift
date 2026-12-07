@@ -67,30 +67,68 @@ import SwiftUI
         fileprivate let go: @MainActor () async -> Void
     }
 
-    /// A press that the end of a hold started, until it ends.
+    /// **Where the answer of one request stands, as one value** (one closed machine for the whole hold, in place of the
+    /// four maps that had to change in step: what waits, its clock, what went and the presses):
+    ///
+    /// - nothing (no entry) → `waiting` by `hold` or `holdLater`; a new hold of the same request takes the place of the
+    ///   one before it, whose clock ends with it.
+    /// - `waiting` → `leaving` by `release` (its clock ended, his next answer, a quit, the close of its window): its press
+    ///   runs, and the card shows it as on its way until the press has ended.
+    /// - `waiting` → nothing by `undo`, or → `leaving` again when a press of the same request that went before still runs:
+    ///   the card shows that press as on its way, as it did before the new hold.
+    /// - `leaving` → nothing when its own press ends; a press that a newer hold or press replaced ends no other one.
+    ///
+    /// A request is in one place only: it cannot wait and leave at once, and a clock never outlives its hold.
+    private enum Phase {
+        /// It waits `wait`; `clock` ends the wait (`release`) and is cancelled with it.
+        case waiting(Held, clock: Task<Void, Never>)
+        /// Its wait ended and the press `press` runs now.
+        case leaving(Held, press: UUID)
+
+        var held: Held {
+            switch self {
+            case .waiting(let held, _), .leaving(let held, _): held
+            }
+        }
+    }
+
+    /// A press that the end of a hold started, until it ends (`pressEnded`).
     private struct Going {
-        let task: Task<Void, Never>
+        let id: UUID
+        let need: Int
+        let held: Held
         weak var store: FleetStore?
     }
 
-    private(set) var held: [Int: Held] = [:]
-    /// **The answers whose wait ended and whose press runs now**: the card shows them as on their way until the press
-    /// has ended (`leaving`), so it does not open for a moment between the end of the wait and the outbox (review).
-    private var gone: [Int: Held] = [:]
-    private var waits: [Int: Task<Void, Never>] = [:]
-    var pendingNeedIDs: Set<Int> {
-        Set(held.filter { $0.value.laterUntil == nil }.keys).union(gone.filter { $0.value.laterUntil == nil }.keys)
+    /// Each request's place in the hold (`Phase`).
+    private var phases: [Int: Phase] = [:]
+    /// **The answers that wait now**, by request: the waiting phases, for the cards and the tests.
+    var held: [Int: Held] {
+        phases.compactMapValues { phase -> Held? in
+            if case .waiting(let held, _) = phase { return held }
+            return nil
+        }
     }
-    /// Needs currently held or sending a Later snooze, keyed by need ID to wake timestamp.
-    var laterPending: [Int: Double] {
-        var result: [Int: Double] = [:]
-        for (id, h) in gone where h.laterUntil != nil { result[id] = h.laterUntil }
-        for (id, h) in held where h.laterUntil != nil { result[id] = h.laterUntil }
-        return result
+    /// Needs currently held or sending an answer for `store`'s active hub and generation (CLI-08).
+    func pendingNeedIDs(in store: FleetStore) -> Set<Int> {
+        guard let db = store.state?.db else { return [] }
+        return Set(phases.filter {
+            let h = $0.value.held
+            return h.laterUntil == nil && h.hub == store.hub && h.database == db
+        }.keys)
+    }
+    /// Needs currently held or sending a Later snooze for `store`'s active hub and generation (CLI-08).
+    func laterPending(in store: FleetStore) -> [Int: Double] {
+        guard let db = store.state?.db else { return [:] }
+        return phases.compactMapValues { phase in
+            let h = phase.held
+            return h.hub == store.hub && h.database == db ? h.laterUntil : nil
+        }
     }
 
-    /// The presses that the end of a hold started and that have not ended: a quit waits for them (`settle`).
-    private var going: [UUID: Going] = [:]
+    /// The presses that the end of a hold started and that have not ended, oldest first: a quit waits for them
+    /// (`settle`), and Undo of a newer hold of the same request shows the last of them again.
+    private var going: [Going] = []
     /// The options to tick again on a card whose answer he took back, until its box has taken them (`restoredTicks`).
     private var restored: [Int: Set<Int>] = [:]
     /// **His last Undo**: the request whose answer he took back, and a mark of that press, so that Needs you puts that
@@ -113,18 +151,9 @@ import SwiftUI
     func hold(_ need: OwnerNeed, store: FleetStore, place: Place = .card, shown: PendingRequest, ticked: Set<Int> = [],
               names: CardNames? = nil, go: @escaping @MainActor () async -> Void) {
         guard let database = store.state?.db else { return }
-        for other in held.keys.sorted() where other != need.id { release(other) }
-        waits[need.id]?.cancel()
-        let mark = UUID()
-        held[need.id] = Held(hub: store.hub, database: database, place: place, shown: shown,
-                             look: AnswerBadge.Look(shown, need: need, names: names), ticked: ticked, laterUntil: nil,
-                             mark: mark, store: store, go: go)
-        let wait = wait
-        waits[need.id] = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: wait) } catch { return }
-            guard let self, self.held[need.id]?.mark == mark else { return }
-            self.release(need.id)
-        }
+        begin(need.id, Held(hub: store.hub, database: database, place: place, shown: shown,
+                            look: AnswerBadge.Look(shown, need: need, names: names), ticked: ticked, laterUntil: nil,
+                            mark: UUID(), store: store, go: go))
     }
 
     /// **Hold a Later snooze for 5 seconds with Undo**, matching the answer hold lifecycle: the card leaves the active
@@ -132,20 +161,26 @@ import SwiftUI
     func holdLater(_ need: OwnerNeed, until: Double, now: Double, store: FleetStore, place: Place = .card,
                    go: @escaping @MainActor () async -> Void) {
         guard let database = store.state?.db else { return }
-        for other in held.keys.sorted() where other != need.id { release(other) }
-        waits[need.id]?.cancel()
-        let mark = UUID()
         let words = NeedLater.backLabel(until, now: now)
         let placeholder = PendingRequest(hub: store.hub, database: database, client: "later", needID: need.id, text: words)
-        held[need.id] = Held(hub: store.hub, database: database, place: place, shown: placeholder,
-                             look: AnswerBadge.Look(laterWords: words), ticked: [], laterUntil: until, mark: mark,
-                             store: store, go: go)
-        let wait = wait
-        waits[need.id] = Task { @MainActor [weak self] in
+        begin(need.id, Held(hub: store.hub, database: database, place: place, shown: placeholder,
+                            look: AnswerBadge.Look(laterWords: words), ticked: [], laterUntil: until, mark: UUID(),
+                            store: store, go: go))
+    }
+
+    /// **The one way into `waiting`**: the answer that waits on another request goes first (one held answer for the
+    /// whole app), the hold before it on this request ends with its clock, and this one's clock starts. The clock asks
+    /// for its own hold's mark, so a clock that a cancel came too late for releases nothing of a newer hold.
+    private func begin(_ need: Int, _ held: Held) {
+        for other in self.held.keys.sorted() where other != need { release(other) }
+        if case .waiting(_, let clock)? = phases[need] { clock.cancel() }
+        let wait = wait, mark = held.mark
+        let clock = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: wait) } catch { return }
-            guard let self, self.held[need.id]?.mark == mark else { return }
-            self.release(need.id)
+            guard let self, case .waiting(let now, _)? = self.phases[need], now.mark == mark else { return }
+            self.release(need)
         }
+        phases[need] = .waiting(held, clock: clock)
     }
 
     /// **The main window closed: an answer held on one of its pages goes at once.** The card's own window and a quit have
@@ -166,7 +201,7 @@ import SwiftUI
     /// The answer that waits on `need`, on the hub and generation that the store reads and while the request is open
     /// there; nil where none does.
     func held(_ need: OwnerNeed, in store: FleetStore) -> Held? {
-        guard let held = held[need.id], held.hub == store.hub, held.database == store.state?.db,
+        guard case .waiting(let held, _)? = phases[need.id], held.hub == store.hub, held.database == store.state?.db,
               store.openNeeds.contains(where: { $0.id == need.id }) else { return nil }
         return held
     }
@@ -176,7 +211,7 @@ import SwiftUI
     /// one whose place is a page, with its request, on the hub and generation that the store reads, while that request
     /// is open there; nil where none is.
     func onAnyPage(in store: FleetStore) -> (need: OwnerNeed, held: Held)? {
-        for (id, taken) in held {
+        for (id, taken) in held.sorted(by: { $0.key < $1.key }) {
             guard case .page = taken.place else { continue }
             if let need = store.openNeeds.first(where: { $0.id == id }), held(need, in: store) != nil { return (need, taken) }
         }
@@ -191,17 +226,22 @@ import SwiftUI
 
     /// The answer of `need` whose press runs now, after its wait, as `held` says it: the card shows it as on its way.
     func leaving(_ need: OwnerNeed, in store: FleetStore) -> Held? {
-        guard let held = gone[need.id], held.hub == store.hub, held.database == store.state?.db,
+        guard case .leaving(let held, _)? = phases[need.id], held.hub == store.hub, held.database == store.state?.db,
               store.openNeeds.contains(where: { $0.id == need.id }) else { return nil }
         return held
     }
 
     /// **Undo**: the answer goes nowhere, and the card opens as it was, with the options that he had ticked
-    /// (`restoredTicks`). His own words and his files stayed in the box: no answer writes there.
+    /// (`restoredTicks`). His own words and his files stayed in the box: no answer writes there. A press of the same
+    /// request that went before this hold and still runs shows as on its way again (`Phase`).
     func undo(_ need: OwnerNeed, store: FleetStore) {
-        guard let taken = held(need, in: store) else { return }
-        waits.removeValue(forKey: need.id)?.cancel()
-        held[need.id] = nil
+        guard let taken = held(need, in: store), case .waiting(_, let clock)? = phases[need.id] else { return }
+        clock.cancel()
+        if let before = going.last(where: { $0.need == need.id }) {
+            phases[need.id] = .leaving(before.held, press: before.id)
+        } else {
+            phases[need.id] = nil
+        }
         if !taken.ticked.isEmpty { restored[need.id] = taken.ticked }
         undone = Undone(need: need.id, place: taken.place, mark: UUID())
     }
@@ -209,23 +249,54 @@ import SwiftUI
     /// The options that a box ticks again as it comes, once: those of an answer that he took back.
     func restoredTicks(of need: Int) -> Set<Int> { restored.removeValue(forKey: need) ?? [] }
 
-    /// The answer that waits on this request goes now.
+    /// The answer that waits on this request goes now: `waiting` → `leaving`, and its press runs. Nothing for a request
+    /// whose answer does not wait.
     func release(_ need: Int) {
-        waits.removeValue(forKey: need)?.cancel()
-        guard let taken = held.removeValue(forKey: need) else { return }
-        gone[need] = taken
+        guard case .waiting(let taken, let clock)? = phases[need] else { return }
+        clock.cancel()
         let id = UUID()
-        let task = Task { @MainActor [weak self] in
+        phases[need] = .leaving(taken, press: id)
+        going.append(Going(id: id, need: need, held: taken, store: taken.store))
+        Task { @MainActor [weak self] in
             await taken.go()
-            self?.going[id] = nil
-            if self?.gone[need]?.mark == taken.mark { self?.gone[need] = nil }
+            self?.pressEnded(id, need: need)
         }
-        going[id] = Going(task: task, store: taken.store)
+    }
+
+    /// **A press ended**: it leaves the presses that a quit waits for, and its request leaves `leaving` when this press
+    /// is still the one that it shows (a newer hold or press of the same request keeps its own place). If an older
+    /// press of the same request is still running in `going`, restore it rather than dropping the phase (CLI-08).
+    private func pressEnded(_ id: UUID, need: Int) {
+        going.removeAll { $0.id == id }
+        if case .leaving(_, let press)? = phases[need], press == id {
+            if let before = going.last(where: { $0.need == need }) {
+                phases[need] = .leaving(before.held, press: before.id)
+            } else {
+                phases[need] = nil
+            }
+        }
+    }
+
+    /// Cancels all waiting 5-second Undo holds belonging to `store` without sending them (CLI-03: HTTP 422 scrubbing).
+    func cancelAll(in store: FleetStore) {
+        var cancelled = false
+        for (need, phase) in Array(phases) {
+            guard case .waiting(let held, let clock) = phase, held.store === store else { continue }
+            cancelled = true
+            clock.cancel()
+            if let before = going.last(where: { $0.need == need }) {
+                phases[need] = .leaving(before.held, press: before.id)
+            } else {
+                phases[need] = nil
+            }
+            restored[need] = nil
+        }
+        if cancelled { undone = nil }
     }
 
     /// Every answer that waits goes now: at a quit, and before an update's restart.
     func releaseAll() {
-        for need in Array(held.keys) { release(need) }
+        for need in held.keys.sorted() { release(need) }
     }
 
     /// **A quit waits until each press that a hold let go has gone into the outbox** (`FleetAppDelegate`), or can go no
@@ -235,8 +306,9 @@ import SwiftUI
     /// signature where it asks one (a door's Run it once), and for a file of his answer that goes up again: that is his
     /// step and its upload, not a clock's.
     func settle() async {
-        while going.values.contains(where: { $0.store?.canWrite == true }) {
-            try? await Task.sleep(for: .milliseconds(50))
+        while going.contains(where: { $0.store?.canWrite == true }) {
+            // a quit that no longer waits (its task cancelled) ends the wait, and does not turn here without a pause
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
         }
     }
 }

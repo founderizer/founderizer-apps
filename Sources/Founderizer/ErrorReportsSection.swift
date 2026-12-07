@@ -12,8 +12,11 @@ final class ErrorReportsModel {
     /// The name of the reading in the store (`FleetStore.reading`), which `ErrorReportsSection.prefetch` fills too.
     static let name = "error-reports"
     private(set) var state: ErrorReportsState?
-    private(set) var busy = false
-    private(set) var error: String?
+    /// **His press of the switch, one state at a time** (`ErrorReportsPress`): on its way, or what the hub said of the
+    /// last one.
+    private(set) var press = ErrorReportsPress.idle
+    var busy: Bool { press == .pressing }
+    var error: String? { press.words }
 
     init(state: ErrorReportsState? = nil) { self.state = state }
 
@@ -33,7 +36,7 @@ final class ErrorReportsModel {
     }
 
     /// What one visit of Help said goes with it: a refusal's words. The reading stays.
-    func left() { if !busy { error = nil } }
+    func left() { press.left() }
 
     func read(store: FleetStore) async {
         guard let database = store.state?.db else { return }
@@ -45,12 +48,14 @@ final class ErrorReportsModel {
 
     /// `POST /ui/error-reports`: the switch on or off.
     func turn(_ on: Bool, store: FleetStore) async {
-        guard !busy, let database = store.state?.db else { return }
-        busy = true; error = nil
-        defer { busy = false }
+        guard let database = store.state?.db, press.begin() else { return }
+        let hub = store.hub
+        // **What the hub said goes only to the hub and the database that he pressed it for**: a change of either while
+        // the press was on its way leaves the switch with nothing said (the reading of the new one is its own).
+        var said: String?
+        defer { press.end(said: store.hub == hub && store.state?.db == database ? said : nil) }
         let pressed = Date()
         do {
-            let hub = store.hub
             let receipt = try await HubClient().errorReports(on, hub: hub, database: database, client: store.installation)
             // His press in Settings is newer than any answer of a first run, which a retry must never undo.
             FirstRunReports.forget()
@@ -60,11 +65,12 @@ final class ErrorReportsModel {
             if on, receipt.send ?? on { ErrorReportsDay.pressedOn(hub: hub.absoluteString, at: pressed) }
             keep(ErrorReportsState(send: receipt.send ?? on, db: database), store: store)
             await read(store: store)
-        } catch let HubError.refusal(refused) { error = refused.words }
+        } catch let HubError.refusal(refused) { said = refused.words }
         catch {
-            self.error = String(l10n: "The hub has not answered. Try again.")
+            said = String(l10n: "The hub has not answered. Try again.")
             // A press "off" that got no answer: the hub may have taken it, so no day of error reports goes on an older
-            // "on" while the hub does not answer (W17, `ErrorReportsDay.pressKeepsOff`).
+            // "on" while the hub does not answer (W17, `ErrorReportsDay.pressKeepsOff`). He wants none sent, whichever
+            // hub this Mac reads now, so this stands also after a change of hub.
             if ErrorReportsDay.pressKeepsOff(on, after: error) { ErrorReportsSender.shared.off() }
         }
     }
@@ -74,6 +80,34 @@ final class ErrorReportsModel {
         state = reading
         store.keep(reading, as: Self.name)
         if !reading.send { ErrorReportsSender.shared.off() }
+    }
+}
+
+/// **A press of the switch of error reports, as a closed state** (`ErrorReportsModel.turn`): nothing said, a press on
+/// its way (the switch waits), or the hub's words of the last press (a refusal, or no answer). One press at a time.
+enum ErrorReportsPress: Equatable, Sendable {
+    case idle
+    case pressing
+    case said(String)
+
+    var words: String? { if case .said(let words) = self { words } else { nil } }
+
+    /// A press begins: false while one is on its way. What the last one said goes.
+    mutating func begin() -> Bool {
+        guard self != .pressing else { return false }
+        self = .pressing
+        return true
+    }
+
+    /// The press ended: with the words the hub said of it, or none.
+    mutating func end(said: String?) {
+        guard self == .pressing else { return }
+        self = said.map { ErrorReportsPress.said($0) } ?? .idle
+    }
+
+    /// He left Help: what the last press said goes; a press on its way keeps waiting.
+    mutating func left() {
+        if case .said = self { self = .idle }
     }
 }
 

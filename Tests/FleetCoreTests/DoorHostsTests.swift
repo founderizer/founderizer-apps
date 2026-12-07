@@ -128,6 +128,18 @@ struct DoorHostsTests {
         #expect(state.waiting == .init(host: "w-8", rounds: 1, cause: a))
     }
 
+    /// **An installed canary whose checks make no step stays installed**: it is never dropped from checks and a second
+    /// server never gets the door's parts without `door_rollout`.
+    @Test func anInstalledCanaryWhoseChecksMakeNoStepStaysInstalled() {
+        var state = DoorHosts.State()
+        state.hosts = ["w-7": "installed"]
+        let cause = "the door's check stopped at its first connection"
+        for _ in 0..<24 { _ = DoorHosts.noStep(host: "w-7", cause: cause, state: &state) }
+        #expect(state.hosts["w-7"] == "installed")
+        #expect(DoorHosts.next(order: ["w-7", "w-8"], state: state, inFile: ["w-7"], answered: ["w-7"], rollout: false,
+                               skipped: []) == .probe("w-7"))
+    }
+
     @Test func aCheckWithNoStepNamesItsCauseInFixedWordsOnly() {
         // the door's own cause (`door.FIRST_CAUSES`) reaches the manager's [hub] line, so only words of its form pass:
         // a host chooses some of ssh's own words, and those stay in the check's third field, which is not read here
@@ -163,8 +175,14 @@ struct DoorHostsTests {
         // again: it stayed in the door's file, with the hub's word "failed", unchecked for good
         var state = DoorHosts.State()
         state.stop = .init(host: "ci-2", reason: "the door's check failed: no TTY", app: "142", door: "a")
+        state.hosts["ci-2"] = "installed"
+        state.waiting = .init(host: "ci-2", rounds: 5, cause: "x", told: ["x"])
+        // while a stop holds, no step runs, whatever the hosts say
+        #expect(DoorHosts.next(order: ["ci-1", "ci-2"], state: state, inFile: ["ci-1", "ci-2"],
+                               answered: ["ci-1", "ci-2"], rollout: true, skipped: []) == .wait)
         state.clearStop(holds: ["ci-1", "ci-2"])
-        #expect(state.stop == nil && state.hosts["ci-2"] == "installed")
+        // the retry's rounds start quiet, and a cause that the hub took before the stop is told again
+        #expect(state.stop == nil && state.hosts["ci-2"] == "installed" && state.waiting == nil)
         #expect(DoorHosts.next(order: ["ci-1", "ci-2"], state: state, inFile: ["ci-1", "ci-2"],
                                answered: ["ci-1", "ci-2"], rollout: true, skipped: []) == .probe("ci-2"))
         // a server whose install stopped is not in the file: its install runs again, as before

@@ -33,21 +33,18 @@ struct TelegramBotPage: View {
     let refresh: () async -> Void
     let close: () -> Void
     @State private var token = ""
-    @State private var sending = false
-    @State private var problem: String?
-    /// The hub time of the token's send: only a bridge report after it is about the new token.
-    @State private var sentAt: Double?
-    /// On a bot that is connected, he asked to change its token.
-    @State private var changing = false
-    /// The steps that the apps share showed: they stay, whatever the bridge says of the bot while it connects again.
-    @State private var following = false
+    /// What this visit did with a token (`BotTokenStep`, as on the Discord page): its send, the bridge's answer, and
+    /// Change token.
+    @State private var step = BotTokenStep.idle(changing: false)
     @FocusState private var focused: Bool
     private let client = ChatAppsClient()
     private static let botFather = URL(string: "https://t.me/BotFather")!
 
-    private enum Page { case token, connecting, done }
+    private typealias Page = BotTokenStep.Page
 
     private var name: String { ChatAppWords.agent(agent) }
+    private var sentAt: Double? { step.sentAt }
+    private var problem: String? { step.problem }
     private var progress: DiscordProgress { DiscordProgress(bot: bot, sentAt: sentAt) }
     /// The bot's own name on Telegram, once the bridge has said it: its username with Telegram's @.
     private var botName: String {
@@ -55,21 +52,12 @@ struct TelegramBotPage: View {
         return bot?.name.map { "@" + $0 } ?? name
     }
 
-    private var page: Page {
-        if sending { return .connecting }
-        switch progress {
-        case .connecting: return .connecting
-        case .connected: return .done
-        case .refused: return .token
-        case .paste:
-            if !adding, bot?.isConnected == true, !changing { return .done }
-            return .token
-        }
-    }
+    /// A Telegram bot has no invite: `invites` false makes a connected bot's page the end.
+    private var page: Page { step.page(progress, adding: adding, connected: bot?.isConnected == true) }
 
     var body: some View {
         Group {
-            if following || (adding && follows && page == .done) {
+            if step == .following || (adding && follows && page == .done) {
                 // A new bot that is connected: the owner's own link, who else, and the end.
                 ChannelFollowSteps(store: store, app: "telegram", agent: agent, flow: true, refresh: refresh, close: close)
             } else {
@@ -83,14 +71,14 @@ struct TelegramBotPage: View {
                         case .connecting:
                             SetupStep(title: String(l10n: "Connecting \(name)'s bot"), waits: true) { mark }
                                 .accessibilityIdentifier("telegram-connecting")
-                        case .done: done
+                        case .done, .invite: done
                         }
                     }.animation(.easeInOut(duration: 0.18), value: page)
                 }
                 .foregroundStyle(FleetStyle.text)
             }
         }
-        .onChange(of: adding && follows && page == .done, initial: true) { _, now in if now { following = true } }
+        .onChange(of: adding && follows && page == .done, initial: true) { _, now in if now { step = .following } }
         // The token never outlives the page.
         .onDisappear { token = "" }
     }
@@ -168,7 +156,7 @@ struct TelegramBotPage: View {
                 .buttonStyle(FleetPrimaryButtonStyle()).keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("telegram-done")
             if sentAt == nil {
-                SetupLink(String(l10n: "Change token")) { changing = true }.accessibilityIdentifier("telegram-change-token")
+                SetupLink(String(l10n: "Change token")) { step = step.changeToken() }.accessibilityIdentifier("telegram-change-token")
             }
         }
         .accessibilityIdentifier("telegram-connected")
@@ -182,24 +170,25 @@ struct TelegramBotPage: View {
     /// The token, once: the field is empty before a request goes. Without a bot, Save adds it first. A send that
     /// failed, or whose answer did not come, asks for the token again.
     private func save() async {
-        guard store.writesNow, !sending, let db = store.state?.db else { return }
+        guard store.writesNow, step != .sending, let here = PageHub(store) else { return }
         let pasted = BotToken(telegram: token)
         token = ""
-        guard let pasted else { problem = String(l10n: "Not a bot token · Copy it again"); return }
-        sending = true; problem = nil
-        defer { sending = false }
+        guard let pasted else { step = .failed(String(l10n: "Not a bot token · Copy it again")); return }
+        step = .sending
         do {
             let id = try await addBot()
             // The hub's time now: its last state's time and the time since that reading.
             let at = (store.state?.time ?? 0) + Date().timeIntervalSince(store.lastSuccess ?? Date())
             // owner API 1.395: the owner's own Save on this page, which alone confirms the bot's token
-            _ = try await client.saveToken(hub: store.hub, database: db, client: store.installation, account: id, token: pasted,
-                                           fromCard: true)
-            sentAt = at
+            _ = try await client.saveToken(hub: here.hub, database: here.db, client: store.installation, account: id,
+                                           token: pasted, fromCard: true)
+            guard step == .sending else { return }
+            guard here.isCurrent(in: store) else { step = .idle(changing: false); return }
+            step = .sent(at: at, invited: false)
             await refresh()
         } catch {
-            problem = error is URLError ? String(l10n: "No answer from the hub · Paste it again if the bot does not connect")
-                : String(l10n: "\(ChatAppWords.reason(error)) Paste it again.")
+            guard step == .sending else { return }
+            step = here.isCurrent(in: store) ? .failed(BotTokenStep.reason(error)) : .idle(changing: false)
         }
     }
 }

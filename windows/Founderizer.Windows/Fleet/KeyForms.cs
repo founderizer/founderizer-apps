@@ -33,11 +33,12 @@ internal interface IKeyForms
     /// <summary>His words of Needs clarification that he did not send, in memory only.</summary>
     KeyClarifyDrafts Drafts { get; }
 
-    /// <summary>**The owner's read grant of a key that the vault holds, to one agent** (PC piece U5f; the Mac's
-    /// <c>ModelAccountGrant.give</c>): signed for the central vault first, then the hub's (<see cref="SecretAccess"/>), with
-    /// the same calls, owner key and clock as the forms. The setup of an agent on a key gives it again when the agent's
-    /// check found no key. False when it did not go (no owner key here, a refusal, no answer): the next check says it.</summary>
-    Task<bool> GrantReadAsync(string reference, string agent, CancellationToken cancel = default);
+    /// <summary>**The owner's read grant of a model account's key, to one agent** (PC piece U5f; the Mac's
+    /// <c>ModelAccountGrant.give</c>; owner API 1.430): the signed <c>model_grant</c> with the provider's site of this app's
+    /// own table first, then the hub's (<see cref="ModelKeyGrant"/>), with the same calls, owner key and clock as the forms.
+    /// The setup of an agent on a key gives it again when the agent's check found no key. False when it did not go (an
+    /// account with no provider site, no owner key here, a refusal, no answer): the next check says it.</summary>
+    Task<bool> GrantReadAsync(Founderizer.Owner.Reads.ModelAccount account, string agent, CancellationToken cancel = default);
 }
 
 /// <summary>**The forms of the store's hub**: each form takes the store's calls held to the hub and the generation of its
@@ -64,11 +65,11 @@ internal sealed class StoreKeyForms(OwnerStore store, ISecretBox? box) : IKeyFor
                               name => store.State.Names.Label(name), store.SayAsync);
     }
 
-    public Task<bool> GrantReadAsync(string reference, string agent, CancellationToken cancel = default)
+    public Task<bool> GrantReadAsync(Founderizer.Owner.Reads.ModelAccount account, string agent, CancellationToken cancel = default)
     {
         // held to the store's hub and generation of now, as each form's calls are: none goes once the store shows another
         var calls = VaultCalls.Of(store).Held();
-        return ModelKeyGrant.GiveAsync(calls, new VaultSigning(calls, OwnerKey, clock), reference, agent, store.State.Names.Label(agent), cancel);
+        return ModelKeyGrant.GiveAsync(calls, new VaultSigning(calls, OwnerKey, clock), account, agent, store.State.Names.Label(agent), cancel);
     }
 
     /// <summary>The owner key of a fleet on this PC, or null: none, one that cannot be used now, or a fleet id that is no

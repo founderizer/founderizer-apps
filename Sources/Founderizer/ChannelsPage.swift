@@ -39,8 +39,24 @@ struct ChannelsPage: View {
     @State private var failedSince: ContinuousClock.Instant?
     /// The words of the reads that failed, once they have failed one whole break.
     private var saidError: String? { readError.flatMap { store.pageReadingIsOld(failedSince: failedSince) ? $0 : nil } }
-    /// The change that is on its way, by its app: that card's status says it.
-    @State private var busy: (app: String, words: String)?
+    /// **The card change that is on its way** (`CardAction`): that card's status says it, and the cards wait for it.
+    @State private var action = CardAction.idle
+    /// The number of the last card change, so that a change that ended after a newer one began, or after the page moved
+    /// to another hub, generation or agent, changes nothing.
+    @State private var actions = 0
+    /// **The account writes, one after the other** (`write`): each waits for the one before it and writes against the
+    /// newest reading, so Back's removal of a number that no phone linked always goes, after the write on its way. It
+    /// looked 30 times every 100 ms for the end of that write, and then went whatever, and the cards' guard dropped it.
+    @State private var writes: Task<Void, Never>?
+    /// The card change on its way: none, or one card's, with its words and its number.
+    enum CardAction: Equatable {
+        case idle
+        case running(app: String, words: String, number: Int)
+    }
+    private var busy: (app: String, words: String)? {
+        guard case .running(let app, let words, _) = action else { return nil }
+        return (app, words)
+    }
     /// What the hub refused, by its app: one line in that app's card.
     @State private var refused: [String: String] = [:]
     @State private var ownSetup: ChannelSetup?
@@ -87,7 +103,7 @@ struct ChannelsPage: View {
             }
         }
         .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent)") {
-            readError = nil; failedSince = nil; refused = [:]; busy = nil
+            readError = nil; failedSince = nil; refused = [:]; action = .idle
             // The steps that the part keeps stay open: this view is made again as they open and close.
             if setup == nil { ownSetup = nil }
             let start = ContinuousClock.now
@@ -347,13 +363,25 @@ struct ChannelsPage: View {
     }
 
     private func unlink(_ number: ChatAppsSnapshot.Account) async {
-        guard canChange, let db = store.state?.db else { return }
-        busy = (number.app, String(l10n: "Unlinking…"))
+        guard canChange, let here = PageHub(store) else { return }
+        let mine = begin(number.app, String(l10n: "Unlinking…"))
         do {
-            _ = try await client.link(hub: store.hub, database: db, client: store.installation, account: number.id, unlink: true)
-        } catch { refused[number.app] = ChatAppWords.reason(error) }
-        busy = nil
-        await read()
+            _ = try await client.link(hub: here.hub, database: here.db, client: store.installation, account: number.id, unlink: true)
+        } catch { if action == mine { refused[number.app] = ChatAppWords.reason(error) } }
+        end(mine)
+        if here.isCurrent(in: store) { await read() }
+    }
+
+    /// A card change begins: its card's status says its words, and the cards wait for it.
+    private func begin(_ app: String, _ words: String) -> CardAction {
+        actions += 1
+        action = .running(app: app, words: words, number: actions)
+        return action
+    }
+
+    /// A card change ended: the cards go on, unless a newer change or another hub, generation or agent has the page.
+    private func end(_ change: CardAction) {
+        if action == change { action = .idle }
     }
 
     /// A choice of People outside the org: the account as the hub holds it, with this rule. The hub's refusal (As
@@ -384,35 +412,52 @@ struct ChannelsPage: View {
         await save(String(l10n: "Removing…"), app: app) { current in current.accounts.contains { $0.id == id } ? (id, nil) : nil }
     }
 
-    /// The removal that Back of the WhatsApp steps asks for, after a write that is on its way (30 looks at most). A
-    /// removal that cannot go now leaves a number that no phone holds: its card says Connect, which takes it.
+    /// The removal that Back of the WhatsApp steps asks for: it goes after the write that is on its way (`write`),
+    /// also while a card change holds the cards. A removal that the hub does not take leaves a number that no phone
+    /// holds: its card says Connect, which takes it.
     private func removeLeft(_ id: String) async {
-        var looks = 0
-        while busy != nil, looks < 30 {
-            try? await Task.sleep(for: .milliseconds(100))
-            looks += 1
+        await save(String(l10n: "Removing…"), app: "whatsapp", waits: true) { current in
+            current.accounts.contains { $0.id == id } ? (id, nil) : nil
         }
-        await remove(id, app: "whatsapp")
     }
 
     /// One account write: its words are its card's status while it is on its way, and the hub's refusal is that
-    /// card's line.
-    private func save(_ words: String, app: String, _ choose: (ChatAppsSnapshot) -> (id: String, account: ChatAccountInput?)?) async {
-        guard canChange else { return }
-        busy = (app, words); refused[app] = nil
-        defer { busy = nil }
+    /// card's line. `waits`: it goes also while another card change is on its way, after it.
+    private func save(_ words: String, app: String, waits: Bool = false,
+                      _ choose: @escaping @MainActor (ChatAppsSnapshot) -> (id: String, account: ChatAccountInput?)?) async {
+        guard waits ? store.writesNow : canChange, let here = PageHub(store) else { return }
+        // A waiting removal lets any write ahead of it finish and report its own refusal before taking `action`.
+        if waits {
+            await writes?.value
+            guard here.isCurrent(in: store), store.writesNow else { return }
+        }
+        let mine = begin(app, words); refused[app] = nil
+        defer { end(mine) }
         do {
             _ = try await write(choose)
         } catch {
-            refused[app] = ChatAppWords.reason(error)
+            if action == mine { refused[app] = ChatAppWords.reason(error) }
         }
-        await read()
+        if here.isCurrent(in: store) { await read() }
     }
 
-    /// One account write against the team.json version that the page read. `choose` gives the account ID and the
-    /// account (nil removes it) from the current accounts, or nil when nothing is left to do; on 409 the page reads
-    /// again and asks once more. It gives the ID that the hub saved.
-    private func write(_ choose: (ChatAppsSnapshot) -> (id: String, account: ChatAccountInput?)?) async throws -> String? {
+    /// **One account write, after the write before it** (`writes`), against the team.json version of the newest
+    /// reading. `choose` gives the account ID and the account (nil removes it) from the current accounts, or nil when
+    /// nothing is left to do; on 409 the page reads again and asks once more. It gives the ID that the hub saved. The
+    /// hub and generation are the ones of the moment that it was asked for: none goes after the app moved on.
+    private func write(_ choose: @escaping @MainActor (ChatAppsSnapshot) -> (id: String, account: ChatAccountInput?)?) async throws -> String? {
+        guard let here = PageHub(store) else { return nil }
+        let before = writes
+        let mine = Task { () async -> Result<String?, Error> in
+            await before?.value
+            guard here.isCurrent(in: store) else { return .success(nil) }
+            do { return .success(try await writeNow(choose)) } catch { return .failure(error) }
+        }
+        writes = Task { _ = await mine.value }
+        return try await mine.value.get()
+    }
+
+    private func writeNow(_ choose: @MainActor (ChatAppsSnapshot) -> (id: String, account: ChatAccountInput?)?) async throws -> String? {
         guard store.writesNow, var current = snapshot, let db = store.state?.db else { return nil }
         let hub = store.hub, installation = store.installation
         for attempt in 1...2 {

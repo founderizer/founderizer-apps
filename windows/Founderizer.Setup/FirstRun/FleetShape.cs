@@ -23,7 +23,7 @@ namespace Founderizer.Setup.FirstRun
     /// <summary>The owner's answer to "Is this fleet for personal use or for a business?".</summary>
     public enum FleetUse { Personal, Business }
 
-    /// <summary>**The steps of the slider of "Your fleet's servers"** in words, from the lower cost to the more secure.</summary>
+    /// <summary>**The steps of the slider of "Your team’s servers"** in words, from the lower cost to the more secure.</summary>
     public static class ServersSteps
     {
         public static readonly IReadOnlyList<ServersStep> All = [ServersStep.One, ServersStep.Two, ServersStep.Each];
@@ -59,7 +59,7 @@ namespace Founderizer.Setup.FirstRun
         public static string Risk(this ServersStep step) => step switch
         {
             ServersStep.One => "An agent that breaks out of its account can reach every key of your fleet.",
-            ServersStep.Two => "An agent that breaks out of its account can reach the other agents, but not those keys.",
+            ServersStep.Two => "An agent that gets outside its account can reach the other agents on its server.",
             _ => "An agent that breaks out of its account finds nothing else there.",
         };
 
@@ -73,7 +73,7 @@ namespace Founderizer.Setup.FirstRun
         public static string FirstPress(this ServersStep step) => step.ManagersOwnServer() ? "Make 2 servers" : "Make the server";
     }
 
-    /// <summary>**The page "Your fleet's servers" before a team exists** (the Mac's ServersSketch): the hub and the
+    /// <summary>**The page "Your team’s servers" before a team exists** (the Mac's ServersSketch): the hub and the
     /// manager, and two agents to come, so that the three steps differ in the drawing.</summary>
     public static class ServersSketch
     {

@@ -38,6 +38,9 @@ final class ServerMadeModel {
     private var waits = false
     private var requestedAgain = false
     private var work: Task<Void, Never>?
+    /// Servers of this run were signed and kept on this Mac since the last round began (`keepFresh`): the next round
+    /// sends them, also after a round that did all that it had.
+    private var keptFresh = false
     private var logged: String?
     /// The app forgot this fleet: no round runs, and one that ran writes nothing more.
     private(set) var stopped = false
@@ -61,6 +64,20 @@ final class ServerMadeModel {
         stopped = true
         work?.cancel()
         work = nil
+    }
+
+    /// **The servers that this run made for this hub, signed and kept on this Mac now** (`ServerMade.keepFresh`), with
+    /// no hub: a hub that does not answer, and a quit of the app before the next round, then lose none of them. A round
+    /// follows, which sends them while the hub answers. The signing here is not in an isolated build, which starts no
+    /// work with the owner key by itself.
+    func keepFresh(store: FleetStore) {
+        guard !stopped else { return }
+        if !AppFolders.build.isolated {
+            let clock = store.hub == hub
+                ? VaultPlan.clockProblem(hubTime: store.state?.time, readAt: store.lastSuccess?.timeIntervalSince1970) : nil
+            if ServerMade.keepFresh(hub: hub, clock: clock, key: key) > 0 { keptFresh = true }
+        }
+        submit(store: store)
     }
 
     func submit(store: FleetStore) {
@@ -95,7 +112,8 @@ final class ServerMadeModel {
         let named = await said(store)
         guard !Task.isCancelled, store.hub == hub, store.state?.db == database, let fleet = named.fleet else { return }
         let name = "\(database)|\(fleet)"
-        guard !completed.contains(name) || ServerMade.Fresh.holds(hub: hub) else { return }
+        guard !completed.contains(name) || ServerMade.Fresh.holds(hub: hub) || keptFresh else { return }
+        keptFresh = false
         let clock = VaultPlan.clockProblem(hubTime: store.state?.time, readAt: store.lastSuccess?.timeIntervalSince1970)
         let outcome = await Self.round(hub: hub, database: database, client: store.installation, said: named,
                                        clock: clock, files: completed.contains(name) ? .closed : .read, key: key)

@@ -1,4 +1,5 @@
 import AppKit
+import FleetCore
 import SwiftUI
 
 /// **A link in a text shows the hand, and a press on it opens it** (the owner, 20 November 2026, after the hand on the
@@ -22,7 +23,7 @@ struct LinkRun: TextAttribute {
     }
 
     /// Whether `text` has a link.
-    static func has(_ text: AttributedString) -> Bool { text.runs[\.link].contains { $0.0 != nil } }
+    nonisolated static func has(_ text: AttributedString) -> Bool { text.runs[\.link].contains { $0.0 != nil } }
 
     /// The links of the texts of a view, from their layouts. A link past a line limit's cut has no run there, and no
     /// part.
@@ -103,9 +104,14 @@ struct LinkPresses: ViewModifier {
     }
 
     /// The press of one link on one line: its address opens, as a press on the link did, with the hand under the
-    /// pointer. The words keep their link for the keyboard and VoiceOver, so this press is hidden from both.
+    /// pointer. The words keep their link for the keyboard and VoiceOver, so this press is hidden from both. A link
+    /// that is not one of the app's own opens only as a web page of https (`CardNames.opensOutside`), also in a view
+    /// that sets no handler of its own, where SwiftUI's would give any scheme to the system.
     private func press(_ part: LinkRun.Part, at frame: CGRect) -> some View {
-        BadgePress(open: { openURL(part.url) }, hover: { _ in })
+        BadgePress(open: {
+            guard CardNames.Target(url: part.url) != nil || CardNames.opensOutside(part.url) else { return }
+            openURL(part.url)
+        }, hover: { _ in })
             .frame(width: frame.width, height: frame.height)
             .accessibilityHidden(true)
             // last: a modifier after it takes the whole text (`CardBadges.press`)

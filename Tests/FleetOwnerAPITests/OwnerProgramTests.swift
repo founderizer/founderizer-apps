@@ -65,10 +65,10 @@ final class OwnerMCPTests {
         #expect(hello["capabilities"] == .object(["tools": .object(["listChanged": .bool(false)])]))
         #expect(hello["instructions"] == .string(Fixture.table.instructions))
         let listed = try #require(said.first { $0["id"] == .int(2) }?["result"]?["tools"]?.array)
-        // The 58 of the table, the four reads and the thirteen writes, the three setup tools of the link to the app,
+        // The 60 of the table, the four reads and the thirteen writes, the three setup tools of the link to the app,
         // and the link's six write tools (save_bot_token, prepare_problem_report, save_secret, grant_secret,
         // share_secret, answer_secret_request).
-        #expect(listed.count == 84)
+        #expect(listed.count == 86)
         for tool in listed {
             let name = tool["name"]?.string ?? ""
             #expect(tool["annotations"]?["readOnlyHint"]
@@ -111,6 +111,19 @@ final class OwnerMCPTests {
         mcp.finish()
         let both = lines.wait(for: 2)
         #expect(both.last?["id"] == .int(1) && both.last?["result"]?["isError"] == .bool(false))
+    }
+
+    /// **The end of the input is for good** (`OwnerMCP.finish`): a line after it starts no call and gets no answer.
+    /// Bug: a call that begins after the program's last wait for its calls, and is cut off half done at its exit.
+    @Test func aLineAfterTheEndOfTheInputStartsNothing() {
+        let hub = StandInHub(features: Fixture.everyFeature)
+        let lines = Lines()
+        let mcp = server(hub, lines: lines)
+        mcp.finish()
+        mcp.take(line: request(1, "tools/call", ["name": .string("fleet_read"), "arguments": .object(["page": .string("health")])]))
+        mcp.take(line: request(2, "ping"))
+        mcp.finish()
+        #expect(lines.all.isEmpty && hub.seen.isEmpty)
     }
 
     @Test func aToolOutsideTheSetIsRefusedAsTextWithIsError() throws {
@@ -174,7 +187,7 @@ final class OwnerCLITests {
     @Test func toolsGivesOneLineEachOrOneToolInFull() throws {
         let executable = try program()
         let (status, out, _) = run(["tools"], executable: executable)
-        #expect(status == 0 && out.count == 84)
+        #expect(status == 0 && out.count == 86)
         #expect(out.contains("write check_machine: Servers: Have one machine take its reading now."))
         #expect(out.contains { $0.hasPrefix("call fleet_overview: ") })
         #expect(out.filter { $0.hasPrefix("call ") }.count == 7)
@@ -454,6 +467,66 @@ final class OwnerWriteTests {
         #expect(sent.status == 200 && sent.body.isEmpty)
         #expect(try LocalFile.digest(file) == (body.count, OwnerTools.sha256(body)))
         #expect(Transfer.copyWait == 600 && Transfer.copyTotal == 1500 && Transfer.copyTotal < 30 * 60)
+        // A file that cannot be opened ends the copy with the system's words of that open, read before any other call.
+        let none = home.appendingPathComponent("no-such-folder/copy.part").path
+        do {
+            _ = try Fixture.transport().send(request, transfer: .copy(into: none))
+            Issue.record("a copy into a file that cannot be opened was taken")
+        } catch {
+            guard let failure = error as? TransportFailure, case .lost(let words) = failure else {
+                Issue.record("\(error)")
+                return
+            }
+            #expect(words == "the file on this Mac could not be written: No such file or directory", "\(words)")
+        }
+    }
+
+    /// **A rename of the copy that fails leaves no empty file with a copy's name, and never costs the only copy**
+    /// (`take_backup`'s `keep`; the audit's finding 2, 24 November 2026, and the reader A's M1 and S4 of 3 December
+    /// 2026). In a folder, the name of the copy is made new first, then the copy is renamed onto it; here the rename
+    /// fails (the copy that arrived is not there), and the empty file goes; a file that another program put at the
+    /// name before the failure stays. A file that the agent named, which the disk takes away before its rename fails
+    /// (as an SMB share does): the copy is kept (`aside`) and the refusal names it, also when the name cannot be read
+    /// after the failure (a share that stops answering: the readers' A2 M1 and B2 N1 of 3 December 2026). The bugs that
+    /// it catches: the name made new stays as an empty file, which the app's retention counted as one of the seven
+    /// copies; a cleanup that removes whatever stands at the name; the copy removed after the old file went, or after a
+    /// read of the name that failed, so no copy is left.
+    @Test func aFailedRenameLeavesNoEmptyCopy() throws {
+        let folder = home.appendingPathComponent("copies-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let place = folder + "/founderizer-0f1e2d3c4b5a6978-20261126T080000Z.zip"
+        var aside = false
+        #expect(throws: OwnerRefusal.self) {
+            try OwnerTools.keep(folder + "/gone.part", as: place, newIn: folder, aside: &aside)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder).isEmpty && !aside)
+        let coming = folder + "/founderizer-copy-1.part", another = Data("another's".utf8), bytes = Data("a copy".utf8)
+        try bytes.write(to: URL(fileURLWithPath: coming))
+        #expect(throws: OwnerRefusal.self) {
+            try OwnerTools.keep(coming, as: place, newIn: folder, aside: &aside) { _, at in
+                unlink(at)
+                try? another.write(to: URL(fileURLWithPath: at))
+                return EIO
+            }
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: place)) == another && !aside)
+        #expect(throws: OwnerRefusal("\(place) could not be written on this Mac: Input/output error (\(coming)).")) {
+            try OwnerTools.keep(coming, as: place, newIn: nil, aside: &aside) { _, at in unlink(at) == 0 ? EIO : errno }
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: coming)) == bytes && aside)
+        try another.write(to: URL(fileURLWithPath: place))
+        aside = false
+        var looks = 0
+        #expect(throws: OwnerRefusal("\(place) could not be written on this Mac: Input/output error (\(coming)).")) {
+            try OwnerTools.keep(coming, as: place, newIn: nil, aside: &aside,
+                                rename: { _, at in unlink(at) == 0 ? EIO : errno },
+                                look: { path in
+                                    looks += 1
+                                    var info = stat()
+                                    return looks > 1 ? ETIMEDOUT : lstat(path, &info) == 0 ? 0 : errno
+                                })
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: coming)) == bytes && aside && looks == 2)
     }
 }
 

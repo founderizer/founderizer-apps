@@ -5,7 +5,6 @@ using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Founderizer.Core;
@@ -149,33 +148,8 @@ internal sealed class Updater
         // A window that Windows did not bring to the front raised no Activated: the owner is away from it.
         if (GetForegroundWindow() != handle) swap.Away(DateTimeOffset.UtcNow);
         if (minimizeAtStart) ShowWindow(handle, 7 /* SW_SHOWMINNOACTIVE */);
-        var written = false;
-        try
-        {
-            var was = folder.Current;
-            if (was != running.Build)
-            {
-                folder.SetCurrent(running.Build);
-                folder.Log(Who, $"build {running.Line} had its first good start (its window drew, and the store read its " +
-                                $"folder): it is current" + (was is { } before ? $", and build {before} is previous" : ""));
-            }
-            written = true;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            folder.Log(Who, $"build {running.Build} could not write that it is current: {e.Message}");
-        }
-        // The launcher that waits for this start ends also when the write failed: it waits for this signal or this build's
-        // end, and this build runs on (its next good start writes "current" again).
-        try
-        {
-            if (EventWaitHandle.TryOpenExisting(InstallFolder.GoodStartSignal(running.Build), out var signal))
-                using (signal) signal.Set();
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            folder.Log(Who, $"build {running.Build} could not tell the launcher of its first good start: {e.Message}");
-        }
+        // the launcher that waits for this start hears of it also when "current" could not be written
+        var written = folder.FirstGoodStart(running, Who);
         try
         {
             if (written && WindowsEntries.UninstallEntryIsOurs(folder)) WindowsEntries.WriteUninstallEntry(folder, running);
@@ -218,8 +192,8 @@ internal sealed class Updater
         });
     }
 
-    /// <summary>Puts this build's launcher at the top of the folder when it differs, after the launcher that started
-    /// this build ended (its gate).</summary>
+    /// <summary>Puts this build's launcher at the top of the folder when it differs, after the launcher (or the setup)
+    /// that started this build ended its start (its gate).</summary>
     private void PlaceLauncher()
     {
         try
@@ -357,24 +331,42 @@ internal sealed class Updater
 #else
     private async Task RunAsync(CancellationToken cancel)
     {
-        using var signer = Publisher.ValidSigner(Environment.ProcessPath!);
-        if (signer is null)
+        VerifiedSignature? signature = Publisher.ValidSignature(Environment.ProcessPath!);
+        try
         {
-            folder.Log(Who, $"build {running.Line} carries no signature that Windows finds valid, so it takes no update");
-            return;
+            if (signature is null && !Publisher.NeedsOnlineVerification(Environment.ProcessPath!))
+            {
+                folder.Log(Who, $"build {running.Line} carries no signature that Windows finds valid, so it takes no update");
+                return;
+            }
+            var failures = 0;
+            if (signature is null)
+                folder.Log(Who, $"build {running.Line} could not verify its Azure Artifact Signing revocation chain at startup; will retry before taking updates");
+            while (!cancel.IsCancellationRequested)
+            {
+                if (signature is null)
+                {
+                    failures++;
+                    await Task.Delay(ReleaseChannel.Retry(failures), cancel);
+                    signature = Publisher.ValidSignature(Environment.ProcessPath!);
+                    if (signature is null) continue;
+                    folder.Log(Who, $"build {running.Line} verified its publisher signature with whole-chain revocation");
+                    failures = 0;
+                }
+                var answered = await ReadOnceAsync(signature, cancel);
+                failures = answered ? 0 : failures + 1;
+                await Task.Delay(failures == 0 ? ReleaseChannel.Every : ReleaseChannel.Retry(failures), cancel);
+            }
         }
-        var failures = 0;
-        while (!cancel.IsCancellationRequested)
+        finally
         {
-            var answered = await ReadOnceAsync(signer, cancel);
-            failures = answered ? 0 : failures + 1;
-            await Task.Delay(failures == 0 ? ReleaseChannel.Every : ReleaseChannel.Retry(failures), cancel);
+            signature?.Dispose();
         }
     }
 
     /// <summary>One read of the channel, and the download and the checks of a build that it offers. False when the read
     /// or the download failed, so the next read comes sooner.</summary>
-    private async Task<bool> ReadOnceAsync(X509Certificate2 signer, CancellationToken cancel)
+    private async Task<bool> ReadOnceAsync(VerifiedSignature signature, CancellationToken cancel)
     {
         UpdateReading reading;
         try
@@ -401,7 +393,7 @@ internal sealed class Updater
         if (taken == offered.Build) return true;
         try
         {
-            await TakeAsync(offered, signer, cancel);
+            await TakeAsync(offered, signature, cancel);
             return true;
         }
         catch (UpdateFailure e)
@@ -421,7 +413,7 @@ internal sealed class Updater
         }
     }
 
-    private async Task TakeAsync(WindowsManifest manifest, X509Certificate2 signer, CancellationToken cancel)
+    private async Task TakeAsync(WindowsManifest manifest, VerifiedSignature signature, CancellationToken cancel)
     {
         folder.Log(Who, $"the download of {manifest.Version} (build {manifest.Build}, {manifest.Size} bytes) starts");
         var zip = await BuildDownload.FetchAsync(http, manifest, folder.Updates, cancel: cancel);
@@ -435,7 +427,7 @@ internal sealed class Updater
                 using (var file = File.OpenRead(zip))
                     BuildUnpack.Unpack(file, unpacked, new BuildInfo(manifest.Version, manifest.Build, manifest.Arch));
                 File.Delete(zip);
-                if (Publisher.Refusal(unpacked, signer, out count) is { } why) throw new BuildRefused(why);
+                if (Publisher.Refusal(unpacked, signature, out count) is { } why) throw new BuildRefused(why);
                 var target = folder.BuildFolder(manifest.Build);
                 if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
                 Directory.Move(unpacked, target);

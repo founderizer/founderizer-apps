@@ -41,7 +41,10 @@ struct ManagerView: View {
     /// The chat's end is more than three of its room's heights away: "Latest" goes there in one frame (`knowsFarEnd`).
     @State private var farFromEnd = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var visibleCount = 60
+    @State private var visibleCount = ManagerView.pageRows
+    /// **The entries of a chat's page**: the newest that it draws when it opens, and how many more Earlier messages
+    /// draws. A reading reads this page of each chat ahead, away from the main thread (`ReadingPrep.chats`).
+    nonisolated static let pageRows = 60
     /// **The chat's first frame lays out its newest rows only** (Hub core's launch measure, 27 November 2026: the chat
     /// laid out all of its 60 entries in one stack in its first frame, 852 ms from the launch to that frame on his fleet's
     /// reading, 521 ms with 15 of them): `firstRows` entries, then `rowsPerTurn` more at each step, a task on the main
@@ -49,26 +52,32 @@ struct ManagerView: View {
     /// goes first, until all of `visibleCount` stand (`grow`). While they come, the chat keeps its bottom where it stands
     /// (`keepsBottom`): what shows does not move, and the rows come in over it. Rows that do not fill the chat's room
     /// in the first frame, and a chat of no more entries, take all of them at once; Earlier messages and a search's
-    /// match draw the whole at once too. nil: all stand.
-    @State private var growing: Int? = Self.firstRows
+    /// match draw the whole at once too. One value (`ChatRows`): the newest rows of the first frames, all of them in
+    /// the update that draws the last, or all of them.
+    @State private var rows = ChatRows.first(Self.firstRows)
+    /// The rows of the chat's first frames, or nil once all stand (`ChatRows.first`).
+    private var growing: Int? { rows.growing }
     /// The chat keeps its bottom when its rows grow: while `growing`, and in the update that draws its last rows; from
     /// the next one on, rows that come keep their place, as before (`defaultScrollAnchor(_:for: .sizeChanges)`).
-    @State private var keepsBottom = true
-    static let firstRows = 15, rowsPerTurn = 15
+    private var keepsBottom: Bool { rows.keepsBottom }
+    nonisolated static let firstRows = 15, rowsPerTurn = 15
     /// The newest reply when the chat drew first: a reply after it arrives while he looks, and fades in.
     @State private var shownUpTo: Int?
-    /// The waiting line as it showed last, and whether it showed in the frame before this one: a reply that comes
-    /// fades in over the line's words as they fade out where they stood (`ReplyArrival`).
-    @State private var lastWaiting: ChatWaiting?
-    @State private var lineShowing = false
-    /// His message to this agent as the outbox saved it, kept from the frame it went until the reading that holds the
-    /// hub's copy (`WordsOnTheirWay`): the store lets the request go with its receipt, a round trip before that reading.
-    @State private var sent: PendingRequest?
-    /// **His answers to this agent's requests, by request, kept as each card keeps its own** (`sent` of
-    /// `NeedRequestCard`) from the frame they go until the reading says the request is answered: a card that folded at
-    /// his answer draws no head, so its ask keeps its row for the round trip after the hub's receipt too, and the card
-    /// stands at the chat's end, in the place of that answer, from the same frame (`answersOnTheirWay`).
-    @State private var answersKept: [Int: PendingRequest] = [:]
+    /// **The waiting line of the frame before this one**, or nil where none showed: a reply that comes fades in over
+    /// the line's words as they fade out where they stood (`ReplyArrival`). One value: it was the line as it showed last
+    /// and a flag for whether it showed, which only ever were read together.
+    @State private var lineBefore: ChatWaiting?
+    /// **His words on their way from this chat, as it saw them go** (`ChatSends`): his message to this agent as the
+    /// outbox saved it, kept from the frame it went until the reading that holds the hub's copy (`WordsOnTheirWay`: the
+    /// store lets the request go with its receipt, a round trip before that reading), and his answers to this agent's
+    /// requests, by request, kept as each card keeps its own (`sent` of `NeedRequestCard`) until the reading says the
+    /// request is answered: a card that folded at his answer draws no head, so its ask keeps its row for the round trip
+    /// after the hub's receipt too, and the card stands at the chat's end, in the place of that answer, from the same
+    /// frame (`answersOnTheirWay`).
+    @State private var sends = ChatSends()
+    /// The chat's own short waits (`ChatWaits`): the next rows of its first frames, the jump to a search's match, and
+    /// the closing of the room of folded cards. Each ends with the chat, and with the next one of its kind.
+    @State private var waits = ChatWaits()
     /// The rows whose words can be selected: the row under the pointer and the row whose words he pressed last.
     @State private var selection = ChatSelection()
     /// **A card that folds keeps its top edge where it stands** (`FoldRoom`; the owner, 1 December 2026: his press of
@@ -115,8 +124,9 @@ struct ManagerView: View {
     /// now, as that chat's do. It is a row of the chat, over the row that the chat scrolls to, so the chat opens with
     /// it and keeps it when a reply comes (`threadRows`). A task's thread keeps the same room (`TaskView`).
     static let endRoom: CGFloat = 88
-    private var entries: [ChatEntry] {
-        let all = store.chatTimeline.entries(for: agent, limit: visibleCount)
+    /// The entries that the chat draws of `all`, its newest `visibleCount`: while its rows grow (`growing`), the newest
+    /// of them.
+    private func entries(_ all: [ChatEntry]) -> [ChatEntry] {
         guard let growing else { return all }
         return Array(all.suffix(max(growing, Self.rowsToFill(all))))
     }
@@ -124,34 +134,38 @@ struct ManagerView: View {
     /// shorter than the room: an entry takes at least a line for each 120 characters, 20 points a line and 28 points
     /// to the next one (each entry draws higher: its leading, its footer, a card or a row of an ask), and the room is
     /// at most the height of the app's highest window. Short entries take more of the first frame's rows; long ones,
-    /// as an agent's replies, take `firstRows`.
+    /// as an agent's replies, take `firstRows`. **His long message counts as it stands, folded** (`OwnerBubble.folds`):
+    /// six lines and Show more, whatever its length. Counted by its length, one pasted log of 5,000 characters stood for
+    /// 42 lines, the first frame took too few rows to fill the room, and they stood at its top until the rest came.
     static func rowsToFill(_ all: [ChatEntry]) -> Int {
         let room = NSApp.windows.map(\.frame.height).max() ?? 1000
         var height = 0.0, count = 0
         for entry in all.reversed() where height < room {
-            let words: String
+            let lines: Int
             switch entry {
-            case .message(let message): words = message.text
-            case .report(let report): words = report.text
+            case .message(let message):
+                let wrapped = max(1, (message.text.count + 119) / 120)
+                lines = OwnerBubble.folds(message.text) ? 7 : wrapped
+            case .report(let report): lines = max(1, (report.text.count + 119) / 120)
             }
-            height += Double(max(1, (words.count + 119) / 120)) * 20 + 28
+            height += Double(lines) * 20 + 28
             count += 1
         }
         return count
     }
     /// His message to this agent on its way, until the reading holds the hub's copy (fix round 3, item 11).
-    private var requestOnItsWay: PendingRequest? { store.messageOnItsWay(to: agent, kept: sent) }
+    private var requestOnItsWay: PendingRequest? { store.messageOnItsWay(to: agent, kept: sends.message) }
     /// His answers to requests of this agent on their way, his words or an option that he pressed, until the reading
     /// says each request is answered: the card of each stands in the place of that answer (`ChatRequestPlaces.inTime`),
-    /// at the chat's end, from the frame he sends it.
-    private var answersOnTheirWay: [PendingRequest] {
-        mine.filter(\.isOpen).compactMap { store.answerOnItsWay(to: $0, kept: answersKept[$0.id]) }
+    /// at the chat's end, from the frame he sends it. `needs`: this chat's requests (`mine`).
+    private func answersOnTheirWay(_ needs: [OwnerNeed]) -> [PendingRequest] {
+        needs.filter(\.isOpen).compactMap { store.answerOnItsWay(to: $0, kept: sends.answers[$0.id]) }
     }
     /// How many answers to this agent's requests for a key or a login the reading holds that this Mac gave: the chat
     /// follows a new one (`body`). Only those: an option or words go with a request of the store, which the chat
     /// follows when it goes, and must not pull the chat a second time when the reading brings their copy.
-    private var formsAnsweredHere: Int {
-        let forms = Set(mine.filter(\.asksForSecret).map(\.id))
+    private func formsAnsweredHere(_ needs: [OwnerNeed]) -> Int {
+        let forms = Set(needs.filter(\.asksForSecret).map(\.id))
         guard !forms.isEmpty else { return 0 }
         // the answers of those requests alone, never every message of the history (R24b)
         return forms.reduce(0) { count, form in
@@ -161,18 +175,18 @@ struct ManagerView: View {
     /// **The chat as it draws: the hub's entries, and his words on their way at their end** (fix round 3, item 11), a
     /// message, from the frame he sent it, under the request's id, which the hub's copy keeps, so that copy takes its
     /// place where it stands; words of files alone come with the hub's copy, its files with it. An answer to a request
-    /// on its way is an entry too, which is not drawn: its card takes its place.
-    private var drawn: [ChatEntry] {
-        let going = [requestOnItsWay].compactMap { $0 }.filter { !$0.text.isEmpty } + answersOnTheirWay
-        guard !going.isEmpty else { return entries }
-        return entries + going.sorted { $0.createdAt < $1.createdAt }.map { .message(OwnerMessage(onItsWay: $0)) }
+    /// on its way is an entry too, which is not drawn: its card takes its place. `shown`: the entries that it draws
+    /// (`entries`); `onItsWay`: his message on its way (`requestOnItsWay`); `needs`: this chat's requests (`mine`).
+    private func drawn(_ shown: [ChatEntry], onItsWay: PendingRequest?, needs: [OwnerNeed]) -> [ChatEntry] {
+        let going = [onItsWay].compactMap { $0 }.filter { !$0.text.isEmpty } + answersOnTheirWay(needs)
+        guard !going.isEmpty else { return shown }
+        return shown + going.sorted { $0.createdAt < $1.createdAt }.map { .message(OwnerMessage(onItsWay: $0)) }
     }
     /// **What this agent asked him and still waits for** (the owner's yes of 28 October 2026, D-7): the request's card
     /// itself, at the column's width, so he answers in the chat where the agent told him about it ("It is in Needs
-    /// you."), and Needs you has them all in its lane. A key or a login it asked for comes with its secure form.
-    private var requests: [OwnerNeed] {
-        store.openNeeds.filter { $0.by == agent }.sorted { ($0.raised, $0.id) < ($1.raised, $1.id) }
-    }
+    /// you."), and Needs you has them all in its lane. A key or a login it asked for comes with its secure form. The
+    /// oldest first (`FleetStore.openNeeds(by:)`).
+    private var requests: [OwnerNeed] { store.openNeeds(by: agent) }
 
     /// **Every request of this agent that waits stands where it was raised** (the owner, 14 November 2026:
     /// "Cards during a thread should appear wherever in the conversation they were requested, not all at the bottom of
@@ -190,7 +204,8 @@ struct ManagerView: View {
     private var mine: [OwnerNeed] {
         // (each item whose answer the Outbox holds, in its own lane: R23)
         let held = Set(store.outboxRequests.compactMap(\.needID))
-        return (store.state?.needs ?? []).filter { $0.by == agent && ($0.replaced_by == nil || held.contains($0.id)) }
+        // this agent's requests in the reading's order, grouped once for each reading (`FleetStore.needs(by:)`)
+        return store.needs(by: agent).filter { $0.replaced_by == nil || held.contains($0.id) }
     }
 
     /// **What he asked this agent for in this chat, each as a row of its own** (the owner, 16 November 2026: "this
@@ -200,44 +215,55 @@ struct ManagerView: View {
     /// The message of his whose reply holds the row of his ask while that message is worked on: his newest message,
     /// not an answer to a request, and only while the line would move with his answers left out
     /// (`ChatWaiting.asksWaitOn`): in the manager's chat the line moves for an answer too, and a message whose turn
-    /// is over holds no row then. A usage limit or a quiet machine waits for nothing that comes soon.
-    private func waitsOn(_ entries: [ChatEntry]) -> String? {
-        ChatWaiting.asksWaitOn(entries, moving: store.chatWaiting(for: agent, onItsWay: requestOnItsWay != nil,
-                                                                  answers: false)?.moving == true)
+    /// is over holds no row then. A usage limit or a quiet machine waits for nothing that comes soon. `onItsWay`: his
+    /// message to this agent is on its way (`requestOnItsWay`).
+    private func waitsOn(_ entries: [ChatEntry], onItsWay: Bool) -> String? {
+        ChatWaiting.asksWaitOn(entries, moving: store.chatWaiting(for: agent, onItsWay: onItsWay, answers: false)?.moving == true)
     }
 
     /// What this chat is waiting for, or nil. Every part of it is already read: the hub's own answer about the
     /// owner's last message (`pendingChat`), this Mac's own request on its way, and the two things that stop the
-    /// agent running at all — its usage limit and its machine going quiet.
-    private var waiting: ChatWaiting? {
+    /// agent running at all — its usage limit and its machine going quiet. `onItsWay`: as `waitsOn`'s.
+    private func waiting(onItsWay: Bool) -> ChatWaiting? {
         // A reply the hub cannot link to his message is not proof that the agent is still working: see
         // ChatWaiting.Pending.spokenSince, which the manager's every reply is. Nor is a message that it read in a
         // turn that has ended with no reply (ChatWaiting.Pending.turnOver).
-        store.chatWaiting(for: agent, onItsWay: requestOnItsWay != nil)
+        store.chatWaiting(for: agent, onItsWay: onItsWay)
     }
 
     var body: some View {
-        // Read once for the rows and for the chat's end, which follows a row that comes.
+        // **What the chat draws from, worked out once for this body**: its rows, the changes that follow them and the mark
+        // of an empty chat read these, and each of them read the chat's entries, his requests and his words on their way
+        // again, up to five times in one body. The actions that run later read their own (`foldedNow`, `mine`).
+        let timelineCount = store.chatTimeline.count(for: agent)
+        let shown = entries(store.chatTimeline.entries(for: agent, limit: visibleCount))
+        let onItsWay = requestOnItsWay
+        let needs = mine
+        let held = drawn(shown, onItsWay: onItsWay, needs: needs)
+        let requests = self.requests
+        let formsAnswered = formsAnsweredHere(needs)
+        let folded = Set(needs.lazy.filter(standsFolded).map(\.id))
+        let answerWaits = needs.contains { AnswerHolds.shared.held($0, in: store) != nil }
+        // Read once for the rows and for the chat's end, which follows a row that comes; the rows of his asks read the
+        // board's waits once, not each of them.
         let asks = self.asks
+        let subtaskWaits = asks.isEmpty ? [:] : store.subtaskWaits
         // What it waits for, read once for its line and the two changes that follow it.
-        let waiting = self.waiting
+        let waiting = self.waiting(onItsWay: onItsWay != nil)
         // The chat's room under its last row, with the room that folded cards gave it (`FoldRoom`), read once for the
         // room itself and for the measures of its end; `FoldBox.draw` draws it again when it changes.
         let _ = foldBox.draw
-        let room = Self.endRoom + foldRoom
+        let room = Self.endRoom + foldBox.room.room(folded: folded, in: Set(needs.map(\.id)))
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Self.entrySpacing - Self.footer) {
-                    if store.chatTimeline.count(for: agent) > visibleCount {
-                        Button("Earlier messages", systemImage: "arrow.up") { growing = nil; keepsBottom = false; visibleCount += 60 }
+                    if timelineCount > visibleCount {
+                        Button("Earlier messages", systemImage: "arrow.up") { rows.all(); visibleCount += Self.pageRows }
                             .buttonStyle(.plain).font(ChatStyle.detail).foregroundStyle(FleetStyle.muted)
                             .frame(maxWidth: .infinity).padding(.bottom, 8 + Self.footer)
                     }
-                    let shown = entries
-                    let whole = shown.count >= store.chatTimeline.count(for: agent)
+                    let whole = shown.count >= timelineCount
                     let _ = store.drewChat(agent, entries: shown.count)
-                    let held = drawn
-                    let needs = mine
                     let places = ChatRequestPlaces.inTime(needs: needs, in: held, whole: whole, answered: .atItsAnswer)
                     let byID = Dictionary(needs.map { ($0.id, $0) }) { first, _ in first }
                     // **One list of rows, the entries and the cards, each under its own id** (`ChatPart`): a card keeps
@@ -247,8 +273,8 @@ struct ManagerView: View {
                     // answers it: from the frame his answer goes, the card folds and the row stands again.
                     let placedAsks = ChatAskPlaces.rows(
                         places.rows(of: held), asks: asks,
-                        open: needs.filter { $0.isOpen && store.answerOnItsWay(to: $0, kept: answersKept[$0.id]) == nil },
-                        waitsOn: waitsOn(held))
+                        open: needs.filter { $0.isOpen && store.answerOnItsWay(to: $0, kept: sends.answers[$0.id]) == nil },
+                        waitsOn: waitsOn(held, onItsWay: onItsWay != nil))
                     // **The lines of the grants that the agent made are one card for each run of them**
                     // (`ChatGrantPlaces`; the owner, 19 November 2026: "A: the card"), at the place of the run's last
                     // line. It is the last step, so the rows of his asks stand as the lines place them.
@@ -279,7 +305,7 @@ struct ManagerView: View {
                                 let next = index + 1 < rows.count ? rows[index + 1] : nil
                                 let together = folds(need) && stamps.indices.contains(index + 1) && stamps[index + 1] == nil
                                     && Self.need(of: next).flatMap { byID[$0] }.map(folds) == true
-                                requestCard(need, ask: onCards[id], together: together)
+                                requestCard(need, ask: onCards[id], together: together, subtaskWaits: subtaskWaits)
                             }
                         case .grants(let first):
                             if let lines = granted.runs[first] {
@@ -290,7 +316,7 @@ struct ManagerView: View {
                             if let ask = askByID[id] {
                                 // Rows under one reply stand 8 points apart, as the cards of a lane of Tasks.
                                 ChatAskLine(store: store, row: ChatAskRow(ask, agent: agent, state: store.state,
-                                                                          subtaskWaits: store.subtaskWaits))
+                                                                          subtaskWaits: subtaskWaits))
                                     .padding(.bottom, Self.footer - (Self.askFollows(index, in: rows) ? Self.entrySpacing - 8 : 0))
                                     .id(row.id)
                             }
@@ -299,7 +325,7 @@ struct ManagerView: View {
                             messageRow(message, names: book).padding(.bottom, Self.gap(under: message, before: Self.entry(after: index, in: rows)))
                                 // **His message comes up from the composer** (`AnyTransition.sentMessage`): only the
                                 // one that he sends now, in the frame it goes, never a message of the reading.
-                                .transition(!reduceMotion && comesFromComposer(message) ? .sentMessage : .identity)
+                                .transition(!reduceMotion && comesFromComposer(message, onItsWay: onItsWay) ? .sentMessage : .identity)
                         // **A reply that arrives while he looks fades in where it stands** (T-20): 0.2 s, opacity
                         // only. It took the waiting line's place in one frame. Not on the first paint, and not for
                         // the earlier messages he asks for.
@@ -309,7 +335,7 @@ struct ManagerView: View {
                             reportRow(report, lastOfRun: ChatPart.endsReplies(at: index, in: rows, stamped: stamped),
                                       run: runs[index].map { replyHover.place(row: row.id, run: $0) }, names: book).id(row.id)
                                 .transition(shownUpTo.map { report.id > $0 } == true
-                                            ? ReplyArrival.transition(taking: lineShowing && places.atEnd.isEmpty ? lastWaiting : nil,
+                                            ? ReplyArrival.transition(taking: places.atEnd.isEmpty ? lineBefore : nil,
                                                                       agent: agent)
                                             : .identity)
                         }
@@ -344,83 +370,85 @@ struct ManagerView: View {
             // the rows that come after the first frame come in over what shows, which stays where it stands
             .defaultScrollAnchor(keepsBottom ? .bottom : nil, for: .sizeChanges)
             .onAppear { grow() }
-            .onChange(of: growing) { _, now in
+            .onChange(of: rows) { before, now in
                 // the last rows stand: a chat that follows its end stands there (rows that came over a first frame
                 // shorter than its room left it at their top)
-                if now == nil, end.followsLatest { toLatest(proxy) }
+                if before.growing != nil, now.growing == nil, end.followsLatest { toLatest(proxy) }
                 grow()
             }
             // newest rows that do not fill the room would stand at its top and move down as the rest came: all at once
             .onScrollGeometryChange(for: Bool.self, of: { $0.contentSize.height <= $0.containerSize.height }) { _, short in
-                if short, growing != nil { growing = nil }
+                if short { rows.fits() }
             }
+            // the chat's short waits end with it (`ChatWaits`)
+            .onDisappear { waits.end() }
             // Text that scrolls up fades under the pill instead of running under it (T-20).
             .topFade(56)
             .onAppear { shownUpTo = store.newestReply(agent) }
-            .onChange(of: store.chatTimeline.count(for: agent)) { oldCount, newCount in
+            .onChange(of: timelineCount) { oldCount, newCount in
                 if !end.followsLatest && newCount > oldCount { visibleCount += newCount - oldCount }
             }
-            // His message on its way is the newest entry from the frame it went, and the hub's copy, which takes its
-            // place, may bring its files under it.
-            .onChange(of: drawn.last) { _, _ in
+            // **What stands at the chat's end, in one value** (`ChatTail`): the chat follows a change of any part of it
+            // with one move. His message on its way is the newest entry from the frame it went, and the hub's copy,
+            // which takes its place, may bring its files under it; a request's card and a row of a thing that he asked
+            // for come under the newest reply; and the waiting line appears and goes under his last message, so the
+            // view follows it as it does a reply. They were four watches, each with its own move in the same update.
+            .onChange(of: ChatTail(last: held.last, requests: requests.map(\.id), asks: asks.map(\.id), says: waiting?.says)) { _, _ in
                 if end.followsLatest { toLatest(proxy) }
             }
-            // (each request that enters or leaves the Outbox, in any lane: R23)
-            .onChange(of: store.outboxRequests.map(\.requestID), initial: true) { _, _ in
-                if let request = store.messageOnItsWay(to: agent) { sent = request }
+            // (each request that enters or leaves the Outbox, in any lane, and each one that the hub refuses: R23)
+            .onChange(of: store.outboxRequests.map { OutboxMark(id: $0.requestID, refused: $0.refusal != nil) }, initial: true) { _, _ in
+                if let request = store.messageOnItsWay(to: agent) { sends.went(request) }
                 // **The chat follows his answer to a request** (the owner, 14 November 2026: "When I reply to a card,
                 // the conversation should follow!"): the card folds and stands at the chat's end, also when he
                 // answered it further up, with words or with an option, and the agent's reply comes under it.
                 var answers = false
                 for need in mine where need.isOpen {
                     guard let request = store.answerOnItsWay(to: need) else { continue }
-                    if answersKept[need.id]?.requestID != request.requestID { answers = true }
-                    answersKept[need.id] = request
+                    if sends.answered(need.id, with: request) { answers = true }
                 }
+                // What can count no more goes (`ChatSends.keep`): words that the hub refused, the words of another hub
+                // or fleet, and the answers of requests that the reading shows answered.
+                sends.keep(hub: store.hub, database: store.state?.db,
+                           refused: Set(store.outboxRequests.filter { $0.refusal != nil }.map(\.requestID)),
+                           answered: Set((store.state?.needs ?? []).filter { !$0.isOpen }.map(\.id)))
                 if answers {
                     end.followsLatest = true
                     toLatest(proxy)
                 }
             }
+            // Another fleet on the same hub (Start again, a restore): its replies are numbered anew, so the mark of
+            // the replies that the chat drew first is its own, and the words that went to the fleet before are not its.
+            .onChange(of: store.state?.db) { before, now in
+                guard let before, let now, before != now else { return }
+                sends = ChatSends()
+                shownUpTo = store.newestReply(agent)
+            }
             // a card that folded and brings no new height stands at its height after a moment (`FoldBox.sawFolded`)
-            .onChange(of: foldedNow, initial: true) { _, now in foldBox.sawFolded(now) }
+            .onChange(of: folded, initial: true) { _, now in foldBox.sawFolded(now) }
             // A match of the search card: the chat draws back to it and shows it in its middle.
             .onChange(of: store.chatFocus, initial: true) { _, focus in reveal(focus, proxy) }
-            .onChange(of: requests.map(\.id)) { _, _ in
-                if end.followsLatest { toLatest(proxy) }
-            }
             // **The chat follows the answer of a key's or a login's form on this Mac, with the reading that brings
             // it**: the form sends its answer by itself, with no request of the store, and its card then goes to
             // the chat's end, away from where he filled it. Not for an answer from his phone: he does not look here
             // then.
-            .onChange(of: formsAnsweredHere) { before, now in
+            .onChange(of: formsAnswered) { before, now in
                 guard now > before else { return }
                 end.followsLatest = true
                 toLatest(proxy)
             }
-            // A row of a thing that he asked for comes under the newest reply, as a card does.
-            .onChange(of: asks.map(\.id)) { _, _ in
-                if end.followsLatest { toLatest(proxy) }
-            }
-            // The line appears and goes under his last message, so the view follows it as it does a reply.
-            .onChange(of: waiting?.says) { _, _ in
-                if end.followsLatest { toLatest(proxy) }
-            }
             // the move to the end that waited for his answer (`latestWaits`)
-            .onChange(of: answerWaitsHere) { _, waits in
+            .onChange(of: answerWaits) { _, waits in
                 if !waits, latestWaits, end.followsLatest { toLatest(proxy) }
             }
-            .onChange(of: waiting, initial: true) { _, now in
-                lineShowing = now != nil
-                if let now { lastWaiting = now }
-            }
+            .onChange(of: waiting, initial: true) { _, now in lineBefore = now }
             // An empty conversation is the product's own mark, muted, and nothing else. The owner,
             // 20 October 2026: "just the Founderizer logo, muted, centred." What stood here told him to
             // chat with the agent, which he was about to do, and repeated the rule that work requests go
             // through the manager, which he wrote. A reader still hears what the view is. **Centred in the room it
             // has** (T-20), between the pill and the composer: it stood at the top, 265 points above that middle.
             .overlay {
-                if drawn.isEmpty && requests.isEmpty && store.canChat(with: agent) {
+                if held.isEmpty && requests.isEmpty && store.canChat(with: agent) {
                     FounderizerMark(size: 96, plate: Color.white.opacity(0.05), ink: Color.white.opacity(0.13))
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("No messages with \(agent.agentLabel) yet")
@@ -451,7 +479,7 @@ struct ManagerView: View {
         store.chatFocus = nil
         let all = store.chatTimeline.entries(for: agent, limit: .max)
         guard let from = all.firstIndex(where: { $0.created >= focus.at }) else { return }
-        growing = nil; keepsBottom = false
+        rows.all()
         visibleCount = max(visibleCount, MessageSearch.drawn(count: all.count, index: from))
         end.followsLatest = false
         // His answer to a request is no row of its own: the card of that request stands in its place.
@@ -460,8 +488,11 @@ struct ManagerView: View {
            let need = message.need_id {
             row = "need-\(need)"
         }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(50))
+        // **One jump at a time, and none after its chat went or he pressed Latest** (`ChatWaits.reveal`): the wait of a
+        // jump that nothing ended stopped the following 50 ms later, whatever he had done meanwhile.
+        waits.reveal?.cancel()
+        waits.reveal = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
             proxy.scrollTo(row, anchor: .center)
             // A chat that opens stands at its end, and the scroll view's first idle phase there sets `followsLatest`
             // to true again within those 50 ms. This scroll starts no phase that would correct it, so the next entry
@@ -480,24 +511,28 @@ struct ManagerView: View {
     private func grow() {
         let all = min(visibleCount, store.chatTimeline.count(for: agent))
         let fill = growing == nil ? 0 : Self.rowsToFill(store.chatTimeline.entries(for: agent, limit: visibleCount))
+        // one step waits at a time: the step of a frame that came again takes the place of the one before it
+        waits.grow?.cancel()
         if let first = growing, max(first, fill) < all {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(8))
-                guard let now = growing else { return }
-                let next = max(now, fill) + Self.rowsPerTurn
-                growing = next >= all ? nil : next
+            waits.grow = Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(8)) } catch { return }
+                rows.grow(fill: fill, by: Self.rowsPerTurn, of: all)
             }
         } else if growing != nil {
             // no more entries than the first frame's: they all stand already
-            growing = nil; keepsBottom = false
+            rows.all()
         } else if keepsBottom {
-            Task { @MainActor in keepsBottom = false }
+            waits.grow = Task { @MainActor in
+                guard !Task.isCancelled else { return }
+                rows.settled()
+            }
         }
     }
 
-    /// His message that is on its way now: the row that he sent in this frame (`drawn`).
-    private func comesFromComposer(_ message: OwnerMessage) -> Bool {
-        requestOnItsWay?.requestID.uuidString.lowercased() == message.request_id
+    /// His message that is on its way now: the row that he sent in this frame (`drawn`). `onItsWay`: `requestOnItsWay`,
+    /// as this body read it.
+    private func comesFromComposer(_ message: OwnerMessage, onItsWay: PendingRequest?) -> Bool {
+        onItsWay?.requestID.uuidString.lowercased() == message.request_id
     }
 
     private func messageRow(_ message: OwnerMessage, names: ChatNames) -> some View {
@@ -513,7 +548,7 @@ struct ManagerView: View {
     /// The card of a request that is answered, in the reading or with his answer on its way: it folds, until he
     /// opens it again, and keeps its 8 points to the next such card then too.
     private func folds(_ need: OwnerNeed) -> Bool {
-        !need.isOpen || store.answerOnItsWay(to: need, kept: answersKept[need.id]) != nil
+        !need.isOpen || store.answerOnItsWay(to: need, kept: sends.answers[need.id]) != nil
     }
 
     /// The card stands folded now, by the card's own rule (`NeedRequestCard.body`): it `folds`, or his answer waits its
@@ -553,6 +588,8 @@ struct ManagerView: View {
             if end.followsLatest { latestWaits = true }
             return
         }
+        // Latest ends the jump to a match that still waits: its end would stop the following that this press starts.
+        if asked { waits.reveal?.cancel() }
         latestWaits = false
         let closes = roomCloses || foldRoom > 0
         guard closes, !reduceMotion, !farFromEnd else {
@@ -562,7 +599,8 @@ struct ManagerView: View {
         }
         if !roomCloses {
             roomCloses = true
-            Task { @MainActor in
+            // (ended with the chat, the motion's time is over at once: the mark never stays)
+            waits.room = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(300))
                 roomCloses = false
             }
@@ -575,10 +613,11 @@ struct ManagerView: View {
 
     /// A request's card in the chat, at the column's width, waiting or folded. `ask`: the thing that he asked for in
     /// this chat and that waits for it, which the card's head names (`ChatAskPlaces.onCards`). `together`: it is folded
-    /// and the row under it is a folded card too, so the two stand 8 points apart.
-    private func requestCard(_ need: OwnerNeed, ask: Ask?, together: Bool) -> some View {
+    /// and the row under it is a folded card too, so the two stand 8 points apart. `subtaskWaits`: the board's, as this
+    /// body read it.
+    private func requestCard(_ need: OwnerNeed, ask: Ask?, together: Bool, subtaskWaits: [Int: [String]]) -> some View {
         NeedRequestCard(store: store, need: need,
-                        ask: ask.map { ChatAskRow($0, agent: agent, state: store.state, subtaskWaits: store.subtaskWaits) })
+                        ask: ask.map { ChatAskRow($0, agent: agent, state: store.state, subtaskWaits: subtaskWaits) })
             // the card stands on the chat's page: an answer held here keeps its wait on every page, and the badge's
             // Undo brings him back to this chat (`AnswerHolds.Place`)
             .environment(\.cardOnPage, true)
@@ -620,6 +659,101 @@ struct ManagerView: View {
             }
             if let delivery = report.delivery { DeliveryLine(store: store, delivery: delivery) }
         })
+    }
+}
+
+/// **How many of a chat's rows stand, in one value** (`ManagerView.rows`): the newest rows of its first frames, with
+/// its bottom kept while the rest come; all of them, in the update that draws the last, with the bottom still kept; or
+/// all of them, where rows that come keep their place. It was a count that could be nil and a flag beside it.
+enum ChatRows: Equatable {
+    case first(Int)
+    case last
+    case whole
+
+    /// The rows of the first frames, or nil once all stand.
+    var growing: Int? { if case .first(let count) = self { count } else { nil } }
+    /// The chat keeps its bottom when its rows grow.
+    var keepsBottom: Bool { self != .whole }
+
+    /// The next rows of the first frames: `step` more than stand, and no fewer than `fill`, the rows that fill the
+    /// chat's room; the last of them when that is all `all` of them.
+    mutating func grow(fill: Int, by step: Int, of all: Int) {
+        guard case .first(let now) = self else { return }
+        let next = max(now, fill) + step
+        self = next >= all ? .last : .first(next)
+    }
+
+    /// The first frame's rows do not fill the chat's room: all of them at once, the bottom kept for that update.
+    mutating func fits() {
+        if case .first = self { self = .last }
+    }
+
+    /// The update after the one that drew the last rows: the bottom is let go.
+    mutating func settled() {
+        if self == .last { self = .whole }
+    }
+
+    /// All of the rows at once, with no bottom to keep: Earlier messages, a search's match, a chat of no more rows
+    /// than its first frame's.
+    mutating func all() { self = .whole }
+}
+
+/// **His words on their way from one chat, as the chat saw them go** (`ManagerView.sends`): his message, and his
+/// answers by request. What can count no more goes at each change of the Outbox (`keep`): they were two values that
+/// only another message or answer wrote over, so the words of another fleet, the words that the hub refused and the
+/// answers of requests long answered stayed for as long as the chat's view.
+struct ChatSends: Equatable {
+    private(set) var message: PendingRequest?
+    private(set) var answers: [Int: PendingRequest] = [:]
+
+    /// His message went.
+    mutating func went(_ request: PendingRequest) { message = request }
+
+    /// His answer to the request `need` went. True for an answer that the chat did not see yet, which it follows.
+    mutating func answered(_ need: Int, with request: PendingRequest) -> Bool {
+        let new = answers[need]?.requestID != request.requestID
+        answers[need] = request
+        return new
+    }
+
+    /// Only the words that can still be on their way stay: those of this `hub` and `database`, which the hub did not
+    /// refuse (`refused`), and of the answers those to requests that the reading does not show answered (`answered`).
+    mutating func keep(hub: URL, database: String?, refused: Set<UUID>, answered: Set<Int>) {
+        func stays(_ request: PendingRequest) -> Bool {
+            request.hub == hub && request.database == database && !refused.contains(request.requestID)
+        }
+        if let sent = message, !stays(sent) { message = nil }
+        answers = answers.filter { stays($0.value) && !answered.contains($0.key) }
+    }
+}
+
+/// What stands at a chat's end (`ManagerView`): its last entry, the requests that wait, the rows of his asks, and the
+/// words of its waiting line. The chat follows a change of any of them.
+private struct ChatTail: Equatable {
+    let last: ChatEntry?
+    let requests: [Int]
+    let asks: [String]
+    let says: String?
+}
+
+/// One request of the Outbox, for the chat's watch of it: its id, and whether the hub refused it.
+private struct OutboxMark: Equatable {
+    let id: UUID
+    let refused: Bool
+}
+
+/// **A chat's own short waits** (`ManagerView.waits`), in a box that SwiftUI does not observe: the step to the next
+/// rows of its first frames, the jump to a search's match, and the mark of the room that closes in a motion. Each was a
+/// task that nothing held: it ran to its end after its chat had gone, and two of one kind ran side by side.
+@MainActor final class ChatWaits {
+    var grow: Task<Void, Never>?
+    var reveal: Task<Void, Never>?
+    var room: Task<Void, Never>?
+
+    /// The chat goes: each wait ends now.
+    func end() {
+        for wait in [grow, reveal, room] { wait?.cancel() }
+        grow = nil; reveal = nil; room = nil
     }
 }
 
@@ -743,7 +877,9 @@ extension FleetStore {
         let waiting = state.agents.first(where: { $0.name == agent }).flatMap { entry in
             let includeAnswers = answers && ChatWaiting.waitsOnAnswers(role: entry.role,
                 hubSays: state.ui_features?.contains(ChatWaiting.answersFeature) == true)
-            let reading = (try? clientStateDB?.waitingReading(state, agent: agent, answers: includeAnswers)) ?? state
+            // the narrow reading that the read made away from the main thread (`ReadingPrep.waitingReadings`), else now
+            let reading = waitingReadings[.init(agent: agent, answers: includeAnswers)]
+                ?? (try? clientStateDB?.waitingReading(state, agent: agent, answers: includeAnswers)) ?? state
             return entry.chatWaiting(in: reading, sending: key.sending, fresh: key.fresh,
                               until: { fleetComingTime($0, now: state.time) }, answers: answers)
         }
@@ -880,11 +1016,9 @@ struct TaskView<After: View>: View {
     /// The thread's end is more than three of its room's heights away: "Latest" goes there in one frame.
     @State private var farFromEnd = false
     @State private var latestActivity = 0
-    /// Why the thread's last read failed, in the hub's words.
-    @State private var readError: String?
-    /// When the first of the reads that failed in a row failed: one break of them says nothing
-    /// (`FleetStore.pageReadingIsOld`; 17 November 2026).
-    @State private var readFailedSince: ContinuousClock.Instant?
+    /// The thread's reads that failed in a row (`FailingReads`): why the last one failed, in the hub's words, and when
+    /// the first of them failed. One break of them says nothing (`FleetStore.pageReadingIsOld`; 17 November 2026).
+    @State private var reads = FailingReads.none
     /// The rows whose words can be selected: the row under the pointer and the row whose words he pressed last.
     @State private var selection = ChatSelection()
     private var notes: [ProgressNote] { state.notes(ofTask: task.id) }
@@ -977,9 +1111,15 @@ struct TaskView<After: View>: View {
     /// Reads the thread's events after the newest one it has, every 3 seconds and at each change the hub announces.
     /// The first read of a task keeps nothing until it has every page; one that took more than a second keeps its
     /// loading line half a second (`settle`).
+    ///
+    /// **Its two kinds of read, in their one order** (`first`): the first read, which holds what it has read so far and
+    /// shows nothing of it (the column keeps its loading line, `shows`), and, once the store keeps the thread, the reads
+    /// after its newest event. The first read ends when it has every page; when it fails with pages read, which the
+    /// thread then shows; and when it has failed one whole break with nothing read, when the thread shows with the
+    /// words of its failed reads (`reads`).
     private func readActivity() async {
-        // Each run of the reads counts its own break (`readFailedSince`).
-        readError = nil; readFailedSince = nil
+        // Each run of the reads counts its own break (`reads`).
+        reads.answered()
         guard isFresh, threadEvents else { return }
         let name = TaskActivity.name(task.id), database = state.db, client = HubClient(), start = ContinuousClock.now
         // The first read goes on after the pages that a hover over a row of the task read (`FleetStore.threadHead`).
@@ -993,7 +1133,7 @@ struct TaskView<After: View>: View {
                 try Task.checkCancellation()
                 guard store.hub == hub, store.state?.db == database else { return }
                 activity.append(page)
-                if readError != nil { readError = nil; readFailedSince = nil }
+                if reads != .none { reads.answered() }
                 if first != nil, page.more { first = activity; continue }
                 if first != nil {
                     await store.settle(since: start)
@@ -1013,9 +1153,12 @@ struct TaskView<After: View>: View {
                 if task.isTerminal { return }
             } catch {
                 if Task.isCancelled { return }
-                readError = HubError.said(error) ?? String(l10n: "Activity is unavailable. Retrying…")
-                if readFailedSince == nil { readFailedSince = .now }
-                if let partial = first {
+                reads.failed(HubError.said(error) ?? String(l10n: "Activity is unavailable. Retrying…"))
+                // **A first read that failed with nothing read keeps its loading line for one break** (`shows`): kept
+                // at once, the empty thread took the line's place while the failed reads still said nothing
+                // (`FleetStore.pageReadingIsOld`), so the column showed the request alone, as a task that never began.
+                // It reads on every 3 seconds; after one whole break the thread shows, with the words of its reads.
+                if let partial = first, partial.cursor > 0 || store.pageReadingIsOld(failedSince: reads.since) {
                     await store.settle(since: start)
                     guard !Task.isCancelled else { return }
                     store.keep(partial, as: name); first = nil
@@ -1054,7 +1197,7 @@ struct TaskView<After: View>: View {
                     if threadEvents {
                         // Its "Activity is unavailable" only once its reads have failed one whole break, and also while
                         // the window's notice says the outage (fix round 3, item 33): that notice is under the card's dim.
-                        RuntimeActivity(activity: activity ?? TaskActivity(), error: !store.pageReadingIsOld(failedSince: readFailedSince) ? nil : readError, task: task.id, attempt: task.attempt, stoppedAttempt: state.stoppedAttempt(of: task.id), terminal: task.isTerminal, isFresh: isFresh, followsLatest: $end.followsLatest,
+                        RuntimeActivity(activity: activity ?? TaskActivity(), error: reads.said(store), task: task.id, attempt: task.attempt, stoppedAttempt: state.stoppedAttempt(of: task.id), terminal: task.isTerminal, isFresh: isFresh, followsLatest: $end.followsLatest,
                                         steers: state.steers?.filter { $0.task == task.id } ?? [],
                                         notes: notes, permissions: permissions,
                                         childRequest: $store.childThreadRequest, selection: selection, startedAt: task.created,
@@ -1123,20 +1266,12 @@ struct TaskView<After: View>: View {
             // row stands level with the head of the facts beside it (the margins of 30 October 2026, row 28, and its
             // review: it stood 12 pt under the panel's head beside it).
             .topFade(top)
-            .onChange(of: latestActivity) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest-task", anchor: .bottom) }
-            }
-            .onChange(of: task.state) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest-task", anchor: .bottom) }
-            }
-            .onChange(of: afterCount) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest-task", anchor: .bottom) }
-            }
-            .onChange(of: state.steers?.last(where: { $0.task == task.id })?.id) { _, _ in
-                if end.followsLatest { proxy.scrollTo("latest-task", anchor: .bottom) }
-            }
-            // The live line comes, goes and says new words at the thread's end, so the view follows it as a new row.
-            .onChange(of: liveLine?.says) { _, _ in
+            // **What stands at the thread's end, in one value** (`ThreadTail`): its newest event, the task's state, the
+            // rows after its result, his newest guidance, and the live line, which comes, goes and says new words at
+            // the thread's end. The view follows a change of any of them as a new row, with one move: they were five
+            // watches with the same move each.
+            .onChange(of: ThreadTail(activity: latestActivity, state: task.state, after: afterCount,
+                                     steer: state.steers?.last(where: { $0.task == task.id })?.id, says: liveLine?.says)) { _, _ in
                 if end.followsLatest { proxy.scrollTo("latest-task", anchor: .bottom) }
             }
             // Over 0.25 s, as a chat's (`FleetMotion.latest`); an end that is far stays a jump.
@@ -1146,6 +1281,15 @@ struct TaskView<After: View>: View {
             }
         }
     }
+}
+
+/// What stands at a task thread's end (`TaskView`): the thread follows a change of any part of it.
+private struct ThreadTail: Equatable {
+    let activity: Int
+    let state: String
+    let after: Int
+    let steer: Int?
+    let says: String?
 }
 
 extension HubState {
@@ -1264,14 +1408,7 @@ struct TaskResult: View {
             VStack(alignment: .leading, spacing: 9) {
                 MessageText(text: shown, chat: true, fold: folded ? Self.foldedHeight : nil).equatable()
                     .frame(maxHeight: folded ? Self.foldedHeight : nil, alignment: .top)
-                    .mask {
-                        VStack(spacing: 0) {
-                            Color.black
-                            if folded {
-                                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: ChatStyle.line)
-                            }
-                        }
-                    }
+                    .foldFade(folded)
                 if expanded {
                     VStack(alignment: .leading, spacing: 10) {
                         DetailField(title: String(l10n: "Output"), value: task.where_ ?? String(l10n: "Not reported"))
@@ -1451,13 +1588,16 @@ extension View {
 
     /// **What scrolls under the top edge fades out over `height` points** (T-20): clear at the edge, whole at that
     /// depth. A message ran under the opaque pill of an agent's chat and was cut by it; Grok Bot fades its messages
-    /// under its own.
-    func topFade(_ height: CGFloat) -> some View {
-        mask {
-            VStack(spacing: 0) {
-                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: height)
-                Color.black
-            }
+    /// under its own. **A strip of the ground over the rows, from whole at the edge to clear at that depth**, and no
+    /// mask: over an opaque `ground` it draws the same pixels as the rows masked from clear to whole, and a mask drew the
+    /// whole scroll into a picture of its own at each frame of a scroll. `ground`: what stands under the scroll; each
+    /// scroll that fades stands on the canvas (an agent's chat, a task's card over the window, a chat that he reads).
+    func topFade(_ height: CGFloat, ground: Color = FleetStyle.canvas) -> some View {
+        overlay(alignment: .top) {
+            LinearGradient(colors: [ground, ground.opacity(0)], startPoint: .top, endPoint: .bottom)
+                .frame(height: height)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
         .modifier(SoftTopEdge())
     }

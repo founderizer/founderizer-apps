@@ -30,7 +30,7 @@ internal static class Program
         if (carried is not null) return Setup.Run(carried, args);
         var folder = new InstallFolder(Path.GetDirectoryName(Environment.ProcessPath!)!);
         if (args is ["--uninstall"]) return Removal.Run(folder);
-        return Start.Run(folder, args);
+        return Start.Run(folder, args, "launcher");
     }
 
     /// <summary>Takes the launcher's gate; a gate whose holder died is taken as it is.</summary>
@@ -72,7 +72,10 @@ internal static class Program
     }
 
     /// <summary>The app's processes that run a build of this install.</summary>
-    internal static List<Process> Apps(InstallFolder folder)
+    internal static List<Process> Apps(InstallFolder folder) => AppsIn(folder.Builds);
+
+    /// <summary>The app's processes that run from this folder.</summary>
+    internal static List<Process> AppsIn(string root)
     {
         var apps = new List<Process>();
         foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(InstallFolder.AppName)))
@@ -87,7 +90,7 @@ internal static class Program
                 path = null;
             }
             // A process whose file cannot be read is counted as this install's: nothing of it is removed under it.
-            if (path is null || path.StartsWith(folder.Builds + "\\", StringComparison.OrdinalIgnoreCase)) apps.Add(process);
+            if (path is null || path.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) apps.Add(process);
             else process.Dispose();
         }
         return apps;
@@ -143,16 +146,15 @@ internal sealed class ProcessEnd : WaitHandle
     public ProcessEnd(Process process) => SafeWaitHandle = new SafeWaitHandle(process.Handle, ownsHandle: false);
 }
 
-/// <summary>The start from the Start menu, and the start that ends an update (<c>--after &lt;pid&gt;</c>, when the app
-/// that started it has ended). It removes what an earlier update left, starts a checked new build when one waits and
-/// waits for its first good start, and starts the current build again when the new one ended before it (section 5,
-/// step 6): an event ends each wait, never a clock.</summary>
+/// <summary>The start from the Start menu, the start that ends an update (<c>--after &lt;pid&gt;</c>, when the app
+/// that started it has ended), and the setup's start of its own build (in the setup's process: <see cref="Setup"/>). It
+/// removes what an earlier update left, starts a checked new build when one waits and waits for its first good start,
+/// and starts the current build again when the new one ended before it (section 5, step 6): an event ends each wait,
+/// never a clock. Its lines in update.log carry the name of the program that runs it (<c>who</c> of
+/// <see cref="Run"/>).</summary>
 internal static class Start
 {
-    private const string Who = "launcher";
-
-
-    public static int Run(InstallFolder folder, string[] args)
+    public static int Run(InstallFolder folder, string[] args, string who)
     {
         var passOn = new List<string>();
         int? after = null;
@@ -175,14 +177,14 @@ internal static class Start
         if (Program.TakeOrPass(gate, holderWaits) == Gate.BehindANewBuild)
         {
             var to = LaunchPlan.PassesTo(folder);
-            folder.Log(Who, "another launcher waits for a new build's first good start: this start goes to build " +
+            folder.Log(who, "another launcher waits for a new build's first good start: this start goes to build " +
                             (to is { } c ? InstallFolder.Number(c) : "(none)") + " (the one that it waits for, not an older one), " +
                             "and changes nothing");
-            return StartCurrent(folder, to, passOn);
+            return StartCurrent(folder, to, passOn, who);
         }
         try
         {
-            return Choose(folder, passOn, restart: after is not null);
+            return Choose(folder, passOn, restart: after is not null, who);
         }
         finally
         {
@@ -203,9 +205,9 @@ internal static class Start
         }
     }
 
-    private static int Choose(InstallFolder folder, List<string> passOn, bool restart)
+    private static int Choose(InstallFolder folder, List<string> passOn, bool restart, string who)
     {
-        CleanUp(folder);
+        CleanUp(folder, who);
         var current = folder.Current;
         // An app runs: a copy of this user's session that holds the store's gate (OneCopy), also one that ends: a copy
         // that went on without the gate can run behind it, and a new build cannot see its key. An app from before the one
@@ -214,36 +216,36 @@ internal static class Start
         var appRuns = !restart && OneCopy.GateHeld(OneCopy.UserStore);
         if (LaunchPlan.TriesNext(folder, appRuns) is { } next)
         {
-            if (TryNew(folder, next, current, passOn) != Tried.Failed) return 0;
+            if (TryNew(folder, next, current, passOn, who) != Tried.Failed) return 0;
         }
         else if (appRuns && folder.Next is { } waits && waits != current && !folder.Failed.Contains(waits))
         {
             // The app runs as one copy for each store (OneCopy): this start goes to the current build, which hands it to
             // the copy that runs, and the waiting build waits for the update's own restart.
-            folder.Log(Who, $"build {waits} waits for the update's own restart: an app runs on this user's store, so " +
+            folder.Log(who, $"build {waits} waits for the update's own restart: an app runs on this user's store, so " +
                             $"this start goes to build {current}, which hands it to that app");
         }
-        return StartCurrent(folder, current, passOn);
+        return StartCurrent(folder, current, passOn, who);
     }
 
     /// <summary>Starts the current build (or the build that a passed start goes to), and waits for nothing.</summary>
-    private static int StartCurrent(InstallFolder folder, long? current, List<string> passOn)
+    private static int StartCurrent(InstallFolder folder, long? current, List<string> passOn, string who)
     {
         if (current is { } build && File.Exists(folder.AppOf(build)))
         {
             try
             {
-                Launch(folder, build, passOn).Dispose();
-                folder.Log(Who, $"started build {build}");
+                Launch(folder, build, passOn, who).Dispose();
+                folder.Log(who, $"started build {build}");
                 return 0;
             }
             catch (Exception e) when (e is Win32Exception or InvalidOperationException)
             {
-                folder.Log(Who, $"Windows did not start build {build}: {e.Message}");
+                folder.Log(who, $"Windows did not start build {build}: {e.Message}");
                 return 1;
             }
         }
-        folder.Log(Who, "no build to start: \"current\" names none, or its folder is gone");
+        folder.Log(who, "no build to start: \"current\" names none, or its folder is gone");
         return 1;
     }
 
@@ -252,24 +254,24 @@ internal static class Start
     /// a start from Start passes the gate instead of waiting behind it. <see cref="Tried.Failed"/> when it ended before its
     /// first good start: it is kept as failed, so it is not taken again. A build that gave the start to the copy of the app
     /// that runs (<see cref="OneCopy.HandedOver"/>) is not failed, and it waits.</summary>
-    private static Tried TryNew(InstallFolder folder, long next, long? current, List<string> passOn)
+    private static Tried TryNew(InstallFolder folder, long next, long? current, List<string> passOn, string who)
     {
         using var holderWaits = new EventWaitHandle(false, EventResetMode.ManualReset, Program.HolderWaits);
         using var goodStart = new EventWaitHandle(false, EventResetMode.ManualReset, InstallFolder.GoodStartSignal(next));
         Process process;
         try
         {
-            process = Launch(folder, next, passOn);
+            process = Launch(folder, next, passOn, who);
         }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException)
         {
-            folder.Log(Who, $"Windows did not start build {next} ({e.Message}): it is kept as failed and not taken again");
-            folder.MarkFailed(next);
+            folder.Log(who, $"Windows did not start build {next} ({e.Message}): it is kept as failed and not taken again");
+            KeepFailed(folder, next, who);
             return Tried.Failed;
         }
         using (process)
         {
-            folder.Log(Who, $"started build {next}, which waits for its first good start" +
+            folder.Log(who, $"started build {next}, which waits for its first good start" +
                             (current is { } c ? $"; build {c} is current" : ""));
             using var ended = new ProcessEnd(process);
             int which;
@@ -284,24 +286,39 @@ internal static class Start
             }
             if (which == 1 || folder.Current == next)
             {
-                folder.Log(Who, $"build {next} had its first good start");
+                folder.Log(who, $"build {next} had its first good start");
                 return Tried.GoodStart;
             }
             process.WaitForExit();
             if (!LaunchPlan.Failed(goodStart: false, process.ExitCode))
             {
-                folder.Log(Who, $"build {next} gave this start to the copy of the app that runs and ended (exit code " +
+                folder.Log(who, $"build {next} gave this start to the copy of the app that runs and ended (exit code " +
                                 $"{process.ExitCode}): it is not failed, and it waits for the update's own restart");
                 return Tried.HandedOver;
             }
-            folder.Log(Who, $"build {next} ended before its first good start (exit code {process.ExitCode}): it is kept as " +
+            folder.Log(who, $"build {next} ended before its first good start (exit code {process.ExitCode}): it is kept as " +
                             "failed and not taken again" + (current is { } back ? $", and build {back} starts again" : ""));
-            folder.MarkFailed(next);
+            KeepFailed(folder, next, who);
             return Tried.Failed;
         }
     }
 
-    private static Process Launch(InstallFolder folder, long build, List<string> passOn)
+    /// <summary>Keeps a build that ended before its first good start as failed. A write that fails (a disk error, or a
+    /// reader from outside the pointers' gate that holds a pointer open) ends no start: its line says so, the current build
+    /// starts, and the next start tries the build again.</summary>
+    private static void KeepFailed(InstallFolder folder, long build, string who)
+    {
+        try
+        {
+            folder.MarkFailed(build);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            folder.Log(who, $"build {build} could not be kept as failed: {e.Message}");
+        }
+    }
+
+    private static Process Launch(InstallFolder folder, long build, List<string> passOn, string who)
     {
         var start = new ProcessStartInfo(folder.AppOf(build))
         {
@@ -311,14 +328,27 @@ internal static class Start
         foreach (var argument in passOn) start.ArgumentList.Add(argument);
         var process = Process.Start(start) ?? throw new InvalidOperationException("no process");
         // A build that starts after an update does not ask for the front (--after-update); any other start does.
-        WindowsEntries.LetComeToFront(process.Id);
+        Front(folder, process.Id, $"build {build}", who,
+              asks: !passOn.Any(a => a.StartsWith("--after-update", StringComparison.Ordinal)));
         return process;
+    }
+
+    /// <summary>Passes Windows' right to come to the front, which this process has for the press that started it, to
+    /// the process that it started (<see cref="WindowsEntries.LetComeToFront"/>). Windows refuses when this process has
+    /// no such right, also when a click or a key went to another window since that press: then the window opens behind,
+    /// as Windows decides, and a start that asks for the front (<paramref name="asks"/>) writes one line of update.log
+    /// with Windows' error. Nothing goes on the screen.</summary>
+    internal static void Front(InstallFolder folder, int processId, string what, string who, bool asks = true)
+    {
+        if (!WindowsEntries.LetComeToFront(processId, out var error) && asks)
+            folder.Log(who, $"Windows did not give {what} the right to come to the front (error {error}): its window opens " +
+                            "behind the window in front");
     }
 
     /// <summary>Removes what an update left: half-written files, a launcher that a newer one replaced while it ran, and,
     /// while no build of this install runs, every download folder and every build folder that "current" and "next" do
     /// not name (the build before the current one goes at the start after its successor's first good start).</summary>
-    private static void CleanUp(InstallFolder folder)
+    private static void CleanUp(InstallFolder folder, string who)
     {
         folder.TrimLog();
         if (!Directory.Exists(folder.Root)) return;
@@ -340,7 +370,7 @@ internal static class Start
             var name = Path.GetFileName(build);
             if (long.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && keep.Contains(number)) continue;
             Program.RemoveFolder(build);
-            if (!Directory.Exists(build)) folder.Log(Who, $"removed the folder of build {name}");
+            if (!Directory.Exists(build)) folder.Log(who, $"removed the folder of build {name}");
         }
     }
 }
@@ -429,8 +459,11 @@ internal static class Removal
 /// <summary>The setup: this program with one build inside. It checks the build as an update is checked (the path
 /// rules, one app, its build.json, and every .exe and .dll signed by the setup's own signer), puts it in place for this
 /// user, writes the launcher, the Start menu entry and the entry of Windows' list of installed apps, and starts the
-/// app (not with <c>--no-start</c>). A build that is not newer than the installed one changes nothing but the two
-/// entries. A refusal leaves the PC as it was, with its line in update.log.
+/// app (not with <c>--no-start</c>): its own build, when it is the one that a start goes to, as the launcher does, in
+/// this process (<see cref="Start"/>), and any other build with the launcher at the top of the folder. A build that is
+/// not newer than the installed one and the one that waits for its first start changes nothing but the launcher and the
+/// two entries (LaunchPlan.SetupKeeps), and a setup that meets a launcher which waits for a new build's first good start
+/// writes nothing and only starts the launcher. A refusal leaves the PC as it was, with its line in update.log.
 ///
 /// A tester setup (TESTER; windows-app-plan-v2.md, piece T1, "What a tester build checks", point 2) has no signature to
 /// check. It carries its build's signed tester manifest beside the zip (<c>manifest.json</c>, which build-release.ps1
@@ -447,13 +480,14 @@ internal static class Setup
         var folder = InstallFolder.ForUser();
         using var gate = new Mutex(false, InstallFolder.LauncherGate);
         // A setup that meets a launcher waiting for a new build's first good start (the gate is held, and may stay held behind
-        // a build that neither draws nor ends) passes it as a start does, with no wait. It still writes only its own build:
-        // each pointer's write holds the pointers' own gate (InstallFolder.Move), a newer waiting "next" survives that
-        // build's first good start or failure (InstallFolder.Pointers), and the launcher that it starts at its end passes to
-        // "next" (LaunchPlan.PassesTo), never to an older "current".
+        // a build that neither draws nor ends) passes it as a start does, with no wait, and writes nothing: no build folder
+        // (the waiting build's own can be the one that it would replace), no pointer and no launcher. The launcher that it
+        // starts passes to the build that the holder waits for (LaunchPlan.PassesTo), never to an older "current".
         using var holderWaits = new EventWaitHandle(false, EventResetMode.ManualReset, Program.HolderWaits);
         var held = Program.TakeOrPass(gate, holderWaits) == Gate.Held;
-        long launch;
+        // The build to start (none when the build that a start goes to has no program), and this setup's own build.
+        long? launch;
+        long own;
         try
         {
             folder.Log(Who, $"starts: {Environment.ProcessPath}" +
@@ -471,17 +505,25 @@ internal static class Setup
                 return 2;
             }
 #else
-            using var signer = Publisher.ValidSigner(Environment.ProcessPath!);
-            if (signer is null)
+            using var signature = Publisher.ValidSignature(Environment.ProcessPath!);
+            if (signature is null)
             {
                 folder.Log(Who, "this setup carries no signature that Windows finds valid, so it installs nothing");
                 CrashReports.TakeBack(Who, CrashReports.Windows, folder);
                 return 2;
             }
 #endif
+            if (!held)
+            {
+                folder.Log(Who, "this setup installs nothing while that launcher waits, and only starts the launcher; a setup " +
+                                "run after that build's first good start or end installs this build");
+                return StartLauncher(folder, args);
+            }
             Directory.CreateDirectory(folder.Builds);
             Directory.CreateDirectory(folder.Updates);
             var work = Path.Combine(folder.Updates, "setup-" + Guid.NewGuid().ToString("N"));
+            // what this setup changed so far, for the line of a refusal
+            string? changed = null;
             try
             {
                 var unpacked = Path.Combine(work, "build");
@@ -499,15 +541,16 @@ internal static class Setup
                 var info = BuildUnpack.Unpack(zip, unpacked, expected: null);
                 if (info.Arch != BuildInfo.ThisArch)
                     throw new BuildRefused($"it is a build for {info.Arch}, and this setup runs as {BuildInfo.ThisArch}");
-                if (Publisher.Refusal(unpacked, signer, out var count) is { } why) throw new BuildRefused(why);
+                if (Publisher.Refusal(unpacked, signature, out var count) is { } why) throw new BuildRefused(why);
                 folder.Log(Who, $"build {info.Line}: unpacked, and its {count} .exe and .dll files carry the signature of " +
-                                $"this setup's signer (\"{signer.Subject}\", {signer.Thumbprint})");
+                                $"this setup's signer (\"{signature.Leaf.Subject}\", {signature.Leaf.Thumbprint})");
 #endif
-                var current = folder.Current;
-                if (current is { } installed && installed >= info.Build && File.Exists(folder.AppOf(installed)))
+                own = info.Build;
+                if (LaunchPlan.SetupKeeps(folder, info.Build) is { } keep)
                 {
-                    folder.Log(Who, $"build {installed} is installed, and it is not older than this build: it stays");
-                    launch = installed;
+                    folder.Log(Who, $"build {info.Build} is not newer than the installed build or the one that waits for its first " +
+                                    "start, or it failed here: no build folder and no pointer changes");
+                    launch = keep.Launcher;
                 }
                 else
                 {
@@ -516,9 +559,23 @@ internal static class Setup
                     if (TesterMark.SetupRefusal(folder) is { } came) throw new BuildRefused(came);
 #endif
                     var target = folder.BuildFolder(info.Build);
-                    if (Directory.Exists(target)) Directory.Delete(target, recursive: true);
+                    if (Directory.Exists(target))
+                    {
+                        // Never under a process that runs from it, which a part of it would leave: a build that had its first
+                        // good start but could not write "current" runs from a folder that no pointer may name.
+                        var apps = Program.AppsIn(target);
+                        foreach (var app in apps) app.Dispose();
+                        if (apps.Count > 0)
+                            throw new BuildRefused($"build {info.Build} runs from its folder, or a process whose file this setup " +
+                                                   "cannot read runs, and this setup does not replace that folder under it");
+                        changed = $"the old builds\\{info.Build} is gone, or a part of it";
+                        Directory.Delete(target, recursive: true);
+                    }
                     Directory.Move(unpacked, target);
-                    if (current is null)
+                    changed = $"builds\\{info.Build} holds this build, and no pointer names it";
+                    var state = folder.ReadState();
+                    var current = state.Pointers.Current;
+                    if ((current is null || !File.Exists(folder.AppOf(current.Value))) && !state.Failed.Contains(info.Build))
                     {
                         folder.SetCurrent(info.Build);
                         folder.Log(Who, $"build {info.Build} is in builds\\{info.Build}, and it is current");
@@ -526,15 +583,19 @@ internal static class Setup
                     else
                     {
                         folder.SetNext(info.Build);
-                        folder.Log(Who, $"build {info.Build} is in builds\\{info.Build}, and it starts at the next start; " +
-                                        $"build {current} is current until its first good start");
+                        folder.Log(Who, state.Failed.Contains(info.Build)
+                            ? $"build {info.Build} is in builds\\{info.Build}, and \"next\" names it, but it failed on this PC " +
+                              $"before, so no start takes it; build {current} stays current"
+                            : $"build {info.Build} is in builds\\{info.Build}, and it starts at the next start; " +
+                              $"build {current} is current until its first good start");
                     }
-                    launch = info.Build;
+                    // Never overwrite a working launcher with a failed build (CLI-07, Z3 INV-19A).
+                    launch = LaunchPlan.InstalledLauncher(folder);
                 }
             }
             catch (Exception e) when (e is BuildRefused or IOException or UnauthorizedAccessException)
             {
-                folder.Log(Who, $"refused: {e.Message}; nothing on this PC changed");
+                folder.Log(Who, $"refused: {e.Message}; " + (changed ?? "nothing on this PC changed"));
                 CrashReports.TakeBack(Who, CrashReports.Windows, folder);
                 return 3;
             }
@@ -542,9 +603,9 @@ internal static class Setup
             {
                 Program.RemoveFolder(work);
             }
-            if (folder.PlaceLauncher(launch)) folder.Log(Who, $"the launcher of build {launch} is at the top of the folder");
+            if (launch is { } top && folder.PlaceLauncher(top)) folder.Log(Who, $"the launcher of build {top} is at the top of the folder");
             WindowsEntries.WriteStartMenuEntry(folder);
-            var running = BuildInfo.Read(folder.BuildFolder(folder.Current ?? launch));
+            var running = (folder.Current ?? launch) is { } shown ? BuildInfo.Read(folder.BuildFolder(shown)) : null;
             if (running is not null) WindowsEntries.WriteUninstallEntry(folder, running);
             folder.Log(Who, $"the Start menu entry ({WindowsEntries.StartMenuEntry}) and the entry of Windows' list of " +
                             "installed apps are written; no step asked for an administrator");
@@ -554,15 +615,39 @@ internal static class Setup
             if (held) gate.ReleaseMutex();
         }
         if (args.Contains("--no-start")) return 0;
+        // **The start of the app** (the clean install of build 102, 3 December 2026): the press that started this setup
+        // (Run anyway) gave it Windows' right to come to the front, which goes on only to a process that it names, and
+        // only while no click or key goes to another window (Start.Front). Its own build, when it is the build to start:
+        // the launcher's start runs in this process, and its Launch passes that right to the app. (The setup started the
+        // launcher's own program before, which had no such right to pass on, so the app's first window opened behind the
+        // browser; and that program's own start came before the app's.) Any other build (a newer one that stays, after an
+        // older setup run after an update; or the waiting build that a keep names): the launcher at the top of the folder
+        // chooses and starts, as before, and gets the right at once; a setup never changes after its release, and its code
+        // does not decide for a newer install.
+        if (launch == own) return Start.Run(folder, [], Who);
+        if (launch is null)
+            folder.Log(Who, "no build that a start goes to has its program, so no launcher was placed: this setup starts the " +
+                            "launcher that is at the top of the folder");
+        return StartLauncher(folder, args, launch);
+    }
+
+    /// <summary>Starts the launcher at the top of the folder (not with <c>--no-start</c>), the one of build
+    /// <paramref name="build"/> when the setup names one, and passes it the right to come to the front at once.</summary>
+    private static int StartLauncher(InstallFolder folder, string[] args, long? build = null)
+    {
+        if (args.Contains("--no-start")) return 0;
+        Process launcher;
         try
         {
-            Process.Start(new ProcessStartInfo(folder.Launcher) { UseShellExecute = false, WorkingDirectory = folder.Root })?.Dispose();
+            launcher = Process.Start(new ProcessStartInfo(folder.Launcher) { UseShellExecute = false, WorkingDirectory = folder.Root })
+                       ?? throw new InvalidOperationException("no process");
         }
-        catch (Win32Exception e)
+        catch (Exception e) when (e is Win32Exception or InvalidOperationException)
         {
             folder.Log(Who, $"Windows did not start the launcher: {e.Message}");
             return 1;
         }
+        using (launcher) Start.Front(folder, launcher.Id, build is { } b ? $"the launcher of build {b}" : "the launcher", Who);
         return 0;
     }
 #if TESTER

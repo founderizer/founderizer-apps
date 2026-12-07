@@ -398,6 +398,49 @@ public struct MCPDraft: Equatable, Sendable {
 
     /// "+ Add a setting": one empty row, whose name and value the owner types.
     public mutating func addSetting() { variables.append(MCPVariable(name: "", named: false)) }
+
+    /// Applies a hub check of this remote server's address (`POST /ui/mcp/check`): fills an empty title from
+    /// `check.server` and, when the owner has not chosen an auth mode manually, selects what the server actually wants.
+    public mutating func apply(_ check: MCPCheckResult, chooseAuth: Bool) {
+        guard kind == .remote else { return }
+        if chooseAuth, let detected = check.detectedAuth { auth = detected }
+        if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let server = check.server?.trimmingCharacters(in: .whitespacesAndNewlines), !server.isEmpty {
+            title = server
+        }
+    }
+}
+
+/// What `POST /ui/mcp/check` says about one server (`mcp_check`).
+public struct MCPCheckResult: Decodable, Equatable, Sendable {
+    public let name: String?
+    public let kind: String?
+    public let checked: Bool?
+    public let answers: Bool?
+    public let needs: String?
+    public let oauth: Bool?
+    public let says: String?
+    public let server: String?
+    public let version: String?
+    public let tools: [String]?
+    public let note: String?
+
+    public init(name: String? = nil, kind: String? = nil, checked: Bool? = nil, answers: Bool? = nil,
+                needs: String? = nil, oauth: Bool? = nil, says: String? = nil, server: String? = nil,
+                version: String? = nil, tools: [String]? = nil, note: String? = nil) {
+        self.name = name; self.kind = kind; self.checked = checked; self.answers = answers
+        self.needs = needs; self.oauth = oauth; self.says = says; self.server = server
+        self.version = version; self.tools = tools; self.note = note
+    }
+
+    /// The auth mode this check points to for a remote server, or nil when the server did not answer.
+    public var detectedAuth: MCPAuth? {
+        guard answers == true else { return nil }
+        if needs == nil { return MCPAuth.none }
+        if needs == "connect" { return oauth == false ? .key : .oauth }
+        if needs == "key" { return .key }
+        return nil
+    }
 }
 
 /// The hub's answer of `POST /ui/mcp/package`: the version of a package that a server may take now, and the day as of
@@ -586,6 +629,8 @@ public enum MCP {
     public static let packagesFeature = "mcp_packages"
     /// Find a server: `POST /ui/mcp/find`.
     public static let findFeature = "mcp_find"
+    /// Check a server before saving: `POST /ui/mcp/check`.
+    public static let checkFeature = "mcp_check"
     /// The name of a remote server's key among the keys of the form (`MCPKeyValue`): its variable is `<SERVER>_KEY`.
     public static let remoteKey = "KEY"
 
@@ -1123,6 +1168,8 @@ enum MCPCommand {
     case find(words: String)
     /// The version of a package that a program server may take now (`mcp_packages`).
     case package(MCPPackageRef)
+    /// Check one server before saving (`mcp_check`): whether it answers, what auth it wants and its tools.
+    case check(name: String, server: MCPServerSpec)
 
     var route: String {
         switch self {
@@ -1132,6 +1179,7 @@ enum MCPCommand {
         case .disconnect: "ui/mcp/disconnect"
         case .find: "ui/mcp/find"
         case .package: "ui/mcp/package"
+        case .check: "ui/mcp/check"
         }
     }
 
@@ -1150,6 +1198,7 @@ enum MCPCommand {
             var fields: [String: Any] = ["registry": package.registry.rawValue, "name": package.name]
             if let version = package.version { fields["version"] = version }
             return fields
+        case .check(let name, let server): return ["name": name, "server": server.object]
         }
     }
 
@@ -1157,7 +1206,7 @@ enum MCPCommand {
     /// change nothing.
     var changes: Bool {
         switch self {
-        case .find, .package: false
+        case .find, .package, .check: false
         default: true
         }
     }
@@ -1224,6 +1273,13 @@ public final class MCPClient: Sendable {
         let answer = try JSONDecoder().decode(MCPPackageVersion.self, from: data)
         guard answer.spec(for: package) != nil else { throw HubError.invalidResponse }
         return answer
+    }
+
+    /// Checks whether a server answers as an MCP server, which auth it wants and which tools it lists (`mcp_check`).
+    public func check(hub: URL, database: String, client: String, name: String,
+                      server: MCPServerSpec) async throws -> MCPCheckResult {
+        let data = try await send(.check(name: name, server: server), hub: hub, database: database, client: client)
+        return try JSONDecoder().decode(MCPCheckResult.self, from: data)
     }
 
     static func body(_ command: MCPCommand, requestID: String, database: String) throws -> Data {

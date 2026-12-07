@@ -490,8 +490,26 @@ struct LoadingLine: View {
     let words: String
     @State private var shows = false
     /// When a loading line last drew its words, a frame after their state changed: `MobileStore.settle` counts its half
-    /// second from there (fix round 3, item 43).
-    @MainActor static var shownAt: ContinuousClock.Instant?
+    /// second from there (fix round 3, item 43). **By its words, which name its page** (`Wait`): one page's line never
+    /// holds another page's reading.
+    @MainActor static var shownAt: [String: ContinuousClock.Instant] = [:]
+
+    /// The page whose reading a line stands for, by the words that its page draws: the fleet's (Chats, Needs you,
+    /// Tasks), a chat's and a task's.
+    enum Wait {
+        case fleet, chat, task
+
+        var words: String {
+            switch self {
+            case .fleet: String(l10n: "Reading the hub…")
+            case .chat: String(l10n: "Reading…")
+            case .task: String(l10n: "Reading the task…")
+            }
+        }
+    }
+
+    /// When the line of that page last drew its words.
+    @MainActor static func shown(_ wait: Wait) -> ContinuousClock.Instant? { shownAt[wait.words] }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -509,7 +527,7 @@ struct LoadingLine: View {
                     }
                 }
                 .transition(.opacity)
-                .onAppear { LoadingLine.shownAt = ContinuousClock.now + .milliseconds(17) }
+                .onAppear { LoadingLine.shownAt[words] = ContinuousClock.now + .milliseconds(17) }
             }
         }
         .fixedSize(horizontal: false, vertical: true)

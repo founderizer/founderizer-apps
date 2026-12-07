@@ -200,70 +200,132 @@ extension SaveSecret {
     @MainActor
     final class Kept: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
         let reference: String
-        /// The item: the JSON object that the vault keeps. Empty from the moment that the hub has the entry.
-        private var item: [UInt8]
-        /// The sealed copy, as the bytes of its text. Empty before the first seal and after the vault took it.
-        private var sealed: [UInt8] = []
-        /// Whether the hub confirmed the entry: a later run then goes on at the vault's step.
-        private(set) var registered = false
+        /// **The one state of the box**, so that an entry with no sealed copy for the vault, or an item that stays
+        /// after the hub has the entry, cannot be. Only the four calls below change it, and each wipes what it drops.
+        private var phase: Phase
+
+        private enum Phase {
+            /// The hub did not confirm the entry: the item (the JSON object that the vault keeps), and its sealed
+            /// copy once a run has sealed it.
+            case holding(item: Bytes, sealed: Bytes?)
+            /// The hub confirmed the entry: a later run goes on at the vault's step, with this sealed copy.
+            case entered(sealed: Bytes)
+            /// Nothing of the value is left: the vault took it, or the save ended for good. `registered`: whether
+            /// the hub had confirmed the entry.
+            case empty(registered: Bool)
+        }
+
+        /// The bytes of one copy, in one owner: a wipe through this box reaches the bytes that the box holds, and no
+        /// copy of an enum's value can keep them (`OwnerChannel.wipe`). It wipes them at its end too, so the end of
+        /// the box wipes each copy that it still holds.
+        private final class Bytes {
+            private(set) var bytes: [UInt8]
+            init(_ bytes: [UInt8]) { self.bytes = bytes }
+            deinit { wipe() }
+            func wipe() {
+                OwnerChannel.wipe(&bytes)
+                bytes = []
+            }
+        }
 
         /// Takes a copy of the item's bytes, and writes zeros over the `Data` that brought them. The zeros reach
         /// those bytes only when no other holder shares the `Data`: with another holder they go into a new copy.
         /// So the maker of the item keeps no reference to it (`Secret.item`).
         init(reference: String, taking item: inout Data) {
             self.reference = reference
-            self.item = [UInt8](item)
+            phase = .holding(item: Bytes([UInt8](item)), sealed: nil)
             OwnerChannel.wipe(&item)
-        }
-
-        deinit {
-            OwnerChannel.wipe(&item)
-            OwnerChannel.wipe(&sealed)
         }
 
         nonisolated var description: String { "a box of save_secret (hidden)" }
         nonisolated var debugDescription: String { description }
         nonisolated var customMirror: Mirror { Mirror(self, children: [], displayStyle: .class) }
 
-        var holdsItem: Bool { !item.isEmpty }
-        var holdsSealed: Bool { !sealed.isEmpty }
+        /// Whether the hub confirmed the entry: a later run then goes on at the vault's step.
+        var registered: Bool {
+            switch phase {
+            case .holding: false
+            case .entered: true
+            case .empty(let registered): registered
+            }
+        }
+
+        var holdsItem: Bool {
+            if case .holding(let item, _) = phase { return !item.bytes.isEmpty }
+            return false
+        }
+
+        var holdsSealed: Bool { sealedText != nil }
 
         /// A copy of the item for one call of the desk. The caller wipes it when that call has returned.
-        func itemCopy() -> Data { Data(item) }
+        func itemCopy() -> Data {
+            if case .holding(let item, _) = phase { return Data(item.bytes) }
+            return Data()
+        }
 
         /// The sealed copy as the vault's step sends it, or nil when the box has none.
-        var sealedText: String? { sealed.isEmpty ? nil : String(decoding: sealed, as: UTF8.self) }
+        var sealedText: String? {
+            let sealed: Bytes? = switch phase {
+            case .holding(_, let sealed): sealed
+            case .entered(let sealed): sealed
+            case .empty: nil
+            }
+            guard let sealed, !sealed.bytes.isEmpty else { return nil }
+            return String(decoding: sealed.bytes, as: UTF8.self)
+        }
 
         /// Seals the item to a key and keeps the copy, in the place of an older one. False when the box has no
         /// item any more or the desk gave no copy.
         func seal(to key: String, with seal: (Data, String) -> String?) -> Bool {
-            guard !item.isEmpty else { return false }
+            guard case .holding(let item, let older) = phase, !item.bytes.isEmpty else { return false }
             var copy = itemCopy()
             defer { OwnerChannel.wipe(&copy) }
             guard let text = seal(copy, key), !text.isEmpty else { return false }
-            OwnerChannel.wipe(&sealed)
-            sealed = Array(text.utf8)
+            older?.wipe()
+            phase = .holding(item: item, sealed: Bytes(Array(text.utf8)))
             return true
         }
 
-        /// The hub has the entry: the item is needed no more.
+        /// The hub has the entry: the item is needed no more. A box with no sealed copy has nothing for the vault,
+        /// so it is empty (the run says so with its words: `neverInVault`).
         func entered() {
-            registered = true
-            OwnerChannel.wipe(&item)
-            item = []
+            switch phase {
+            case .holding(let item, let sealed):
+                item.wipe()
+                phase = sealed.map { .entered(sealed: $0) } ?? .empty(registered: true)
+            case .entered, .empty:
+                break
+            }
         }
 
         /// The vault took the sealed copy.
         func stored() {
-            OwnerChannel.wipe(&sealed)
-            sealed = []
+            switch phase {
+            case .holding(let item, let sealed):
+                sealed?.wipe()
+                phase = .holding(item: item, sealed: nil)
+            case .entered(let sealed):
+                sealed.wipe()
+                phase = .empty(registered: true)
+            case .empty:
+                break
+            }
         }
 
         /// An end for good: nothing of the value is needed any more.
-        func wipe() {
-            OwnerChannel.wipe(&item)
-            item = []
-            stored()
+        func wipe() { empty(registered: registered) }
+
+        private func empty(registered: Bool) {
+            switch phase {
+            case .holding(let item, let sealed):
+                item.wipe()
+                sealed?.wipe()
+            case .entered(let sealed):
+                sealed.wipe()
+            case .empty:
+                break
+            }
+            phase = .empty(registered: registered)
         }
     }
 

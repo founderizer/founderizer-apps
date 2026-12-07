@@ -130,6 +130,19 @@ struct ReleaseTests {
         #expect(state.stand.says == "This build has no release key.")
     }
 
+    /// **A failed run of an older release never stands for a fleet that runs a newer one** (a new hub whose checkout
+    /// came at a `passed` release, which no run took). Bug: the row said "Did not finish" for a release under the one
+    /// the fleet runs.
+    @Test func aFailedRunUnderTheReleaseTheFleetRunsIsHistory() throws {
+        let passed = Self.row("\"hold\": false, \"state\": \"passed\", \"step\": null, \"says\": null")
+            .replacingOccurrences(of: "\"id\": 3", with: "\"id\": 4").replacingOccurrences(of: "2026.10.3", with: "2026.10.4")
+            .replacingOccurrences(of: String(repeating: "c", count: 40), with: String(repeating: "d", count: 40))
+        let failed = Self.started(state: "failed", step: "fetch", says: "git could not reach github.com")
+        let state = try state(["ROWS": passed + ", " + failed])
+        #expect(state.current?.version == "2026.10.4" && state.newestRun == nil)
+        #expect(state.stand.value == "2026.10.4" && !state.stand.warn)
+    }
+
     @Test func aRunThatRolledBackSaysSoInTheHubsOwnWords() throws {
         let run = try #require(try fixture().newestRun)
         #expect(run.state == "rolled_back")
@@ -627,6 +640,26 @@ struct ReleaseTests {
             await task.value
             #expect(giving.tried == answer.counted && place.held == "FZ-7KMQ-2PRJ-4TVW", "\(answer.status)")
         }
+    }
+
+    /// **A key that comes again while its last give is on its way starts its count again** (`fresh`). Bug: the give
+    /// that ends after the new link counts a try of the new key's and holds it back ten minutes.
+    @MainActor @Test func aFreshKeyIsNotCountedByTheGiveBeforeIt() async throws {
+        let place = KeyPlace("FZ-7KMQ-2PRJ-4TVW")
+        let giving = ClaimGiving(place: place.place)
+        let hub = try OneAnswer(status: "404 Not Found") { _ in
+            #"{"error":"That is not a key of ours.","claim_error":"unknown_key"}"#
+        }
+        let reading = try Self.reading(features: [ClaimKey.feature])
+        let task = try #require(giving.look(state: reading, hub: URL(string: "http://127.0.0.1:\(hub.port)")!,
+                                            client: "test", canWrite: true))
+        #expect(giving.look(state: reading, hub: Self.nowhere, client: "test", canWrite: true) == nil, "one give at a time")
+        giving.fresh()
+        await task.value
+        #expect(giving.tried == 0 && place.held == "FZ-7KMQ-2PRJ-4TVW")
+        let next = giving.look(state: reading, hub: Self.nowhere, client: "test", canWrite: true)
+        #expect(next != nil, "the fresh key goes at the next look")
+        await next?.value
     }
 
     /// **A fleet whose Teams is on gets no second key** (teams design 1, A1), and a fleet whose licence ended takes one.

@@ -17,19 +17,39 @@ import SwiftUI
 /// The list was built for the agent's GitHub card in Founderizer 0.1.150, a card that no page had drawn since 18 October
 /// 2026, so it never reached the screen. A hub without the feature keeps the + that lists what the fleet already holds
 /// (`AccessGive`).
+///
+/// **Its steps are one value** (`RepositoryPickerState`): the list is closed, or open for one agent with its search,
+/// its ticks, its level and its lines; and apart from that, one Add goes to the hub or none. Each opening has its own
+/// number, and each Add its ticket with the opening that it began in, so a read or an Add of an earlier opening, another
+/// agent or another hub says nothing in the list that is open now.
 @MainActor @Observable
 final class RepositoryPicking {
+    private(set) var state = RepositoryPickerState()
+    /// The read of the list that the last opening started, with the hub and generation that it reads. An opening on
+    /// another hub or generation cancels it. Closing the list does not: the list that it reads is kept for this hub's
+    /// next opening (GitHub takes seconds), and what it says of its own opening goes nowhere once that opening is over.
+    @ObservationIgnored private var reading: (task: Task<Void, Never>, hub: URL, database: String?)?
+
     /// The agent whose Can use has the list open, or nil.
-    private(set) var openFor: String?
-    var search = ""
-    var picked: Set<String> = []
-    var level: RepositoryAccess = .read
+    var openFor: String? { state.open?.agent }
+    var search: String {
+        get { state.open?.search ?? "" }
+        set { state.edit { $0.search = newValue } }
+    }
+    var picked: Set<String> {
+        get { state.open?.picked ?? [] }
+        set { state.edit { $0.picked = newValue } }
+    }
+    var level: RepositoryAccess {
+        get { state.open?.level ?? .read }
+        set { state.edit { $0.level = newValue } }
+    }
     /// The agent whose repositories are on their way to the hub, or nil.
-    private(set) var givingFor: String?
+    var givingFor: String? { state.giving?.agent }
     /// The list could not be read and none is kept: why, in a few words.
-    private(set) var unread: String?
+    var unread: String? { state.open?.unread }
     /// What the hub said of the last Add while the list is open: its refusal, or that it did not answer.
-    private(set) var said: String?
+    var said: String? { state.open?.said }
 
     /// The list, read when the + opens it: the store's (`FleetStore.reading`), so the one he saw last is there at once.
     static let listName = "github.repositories"
@@ -56,24 +76,32 @@ final class RepositoryPicking {
     }
 
     func show(store: FleetStore, agent: String) {
-        openFor = agent; search = ""; picked = []; level = .read; unread = nil; said = nil
-        Task { await read(store) }
+        guard let opening = state.show(agent) else { return }
+        if let reading, reading.hub != store.hub || reading.database != store.state?.db { reading.task.cancel() }
+        reading = (Task { await read(store, opening: opening) }, store.hub, store.state?.db)
     }
 
-    func close() { openFor = nil; search = ""; picked = []; said = nil }
+    /// Closes the list, whatever goes on: another agent's page, another hub or generation (`AppsSettings`). An Add that
+    /// goes on still ends, and says what the hub said under the agent's rows.
+    func close() { state.close() }
+
+    /// Cancel of the card: not while the card's own Add goes to the hub, whose ticks stay until the hub has taken it.
+    func cancel() { if state.cancels { close() } }
 
     /// Every repository that the fleet's GitHub Apps reach, kept for this hub generation. A reading that could not read
     /// every App keeps the accounts that the one before it had (`RepositoryList.keeping`).
-    private func read(_ store: FleetStore) async {
+    private func read(_ store: FleetStore, opening: Int) async {
         guard let database = store.state?.db else { return }
         let hub = store.hub
         do {
             try await Self.keepList(store)
-            unread = nil
+            guard !Task.isCancelled else { return }
+            state.read(nil, opening: opening)
         } catch {
-            guard store.hub == hub, store.state?.db == database, (store.reading(Self.listName) as RepositoryList?) == nil
-            else { return }
-            if case HubError.refusal(let refused) = error { unread = refused.words } else { unread = String(l10n: "Founderizer cannot read GitHub now.") }
+            guard !Task.isCancelled, store.hub == hub, store.state?.db == database,
+                  (store.reading(Self.listName) as RepositoryList?) == nil else { return }
+            if case HubError.refusal(let refused) = error { state.read(refused.words, opening: opening) }
+            else { state.read(String(l10n: "Founderizer cannot read GitHub now."), opening: opening) }
         }
     }
 
@@ -98,13 +126,12 @@ final class RepositoryPicking {
     /// version of the team that its Can use read. When the team changed meanwhile (409), it reads it again and gives
     /// what the agent still does not hold, once more.
     func add(store: FleetStore, agent: String) async {
-        guard givingFor == nil, let database = store.state?.db,
+        guard state.giving == nil, state.open?.agent == agent, let database = store.state?.db,
               var reading: ResourceList = store.reading(AccessSettings.readingName) else { return }
         let hub = store.hub, client = store.installation, choice = level
         var repos = picked.subtracting(Self.held(reading, agent: agent)).sorted()
-        guard !repos.isEmpty else { return }
-        givingFor = agent; said = nil
-        defer { givingFor = nil }
+        guard !repos.isEmpty, let ticket = state.beginGive(agent: agent) else { return }
+        defer { state.endGive(ticket) }
         // An older line under the agent's rows says nothing of this Add.
         store.keep(nil as String?, as: AccessSettings.saidName(agent, kind: "repo"))
         var words: String?
@@ -133,13 +160,15 @@ final class RepositoryPicking {
             }
         }
         guard store.hub == hub, store.state?.db == database else { return }
-        if words == nil {
+        switch state.gave(ticket, refused: words) {
+        case .closeList:
             store.keep(nil as String?, as: AccessSettings.saidName(agent, kind: "repo"))
-            if openFor == agent { close() }
-        } else if openFor == agent {
-            said = words
-        } else {
-            // The list was closed meanwhile: the line under the agent's rows, as for every + of Can use.
+            close()
+        case .inList:
+            break
+        case .underRows:
+            // The list was closed meanwhile, or is another opening's: the line under the agent's rows, as for every + of
+            // Can use.
             store.keep(words, as: AccessSettings.saidName(agent, kind: "repo"))
         }
         let request = store.pageReadStart()
@@ -148,6 +177,97 @@ final class RepositoryPicking {
             store.keep(fresh, as: AccessSettings.readingName, from: request)
         }
     }
+}
+
+/// **The steps of the list that gives an agent its repositories** (`RepositoryPicking`): closed, or open for one agent
+/// with what its card holds; and one Add that goes to the hub, or none. The lines and the ticks of an opening are in
+/// it and go with it, so no line of one agent's list stands in another's.
+struct RepositoryPickerState: Equatable {
+    /// The list, open for one agent.
+    struct Open: Equatable {
+        let agent: String
+        /// The number of this opening: a read or an Add of an earlier one says nothing in it.
+        let opening: Int
+        var search = ""
+        var picked: Set<String> = []
+        var level: RepositoryAccess = .read
+        /// The list could not be read and none is kept: why, in a few words.
+        var unread: String?
+        /// What the hub said of the last Add of this opening: its refusal, or that it did not answer.
+        var said: String?
+    }
+
+    /// One Add on its way to the hub: the agent, and the opening of the list that it began in.
+    struct Giving: Equatable {
+        let agent: String
+        let opening: Int
+        let ticket: Int
+    }
+
+    /// Where the words of an Add that ended go.
+    enum Outcome: Equatable {
+        /// The hub took it, in the list that is still open: the list closes.
+        case closeList
+        /// The hub refused it, or did not answer, in the list that is still open: its line in the list.
+        case inList
+        /// The list is closed, or another opening's: the line under the agent's rows.
+        case underRows
+    }
+
+    private(set) var open: Open?
+    private(set) var giving: Giving?
+    private var openings = 0
+    private var tickets = 0
+
+    /// Opens the list for `agent`, new, and answers the number of this opening; nil while that agent's Add goes on, whose
+    /// + is its spinner.
+    mutating func show(_ agent: String) -> Int? {
+        guard giving?.agent != agent else { return nil }
+        openings += 1
+        open = Open(agent: agent, opening: openings)
+        return openings
+    }
+
+    mutating func close() { open = nil }
+
+    /// Cancel of the card closes it, unless the card's own Add goes on.
+    var cancels: Bool { !(open != nil && giving?.opening == open?.opening) }
+
+    /// One change of the open card: its search, its ticks or its level. Nothing while the list is closed, and not the
+    /// ticks or the level while its Add goes on.
+    mutating func edit(_ change: (inout Open) -> Void) {
+        guard var current = open else { return }
+        let before = current
+        change(&current)
+        if giving?.opening == current.opening, current.picked != before.picked || current.level != before.level { return }
+        open = current
+    }
+
+    /// The read of the list of `opening` ended: nil when it was read, else why not. Another opening's says nothing.
+    mutating func read(_ unread: String?, opening: Int) {
+        guard open?.opening == opening else { return }
+        open?.unread = unread
+    }
+
+    /// An Add begins, for the agent whose list is open: its ticket, or nil while another goes on.
+    mutating func beginGive(agent: String) -> Int? {
+        guard giving == nil, let open, open.agent == agent else { return nil }
+        tickets += 1
+        giving = Giving(agent: agent, opening: open.opening, ticket: tickets)
+        self.open?.said = nil
+        return tickets
+    }
+
+    /// The Add of `ticket` ended (`refused`: the words of a refusal, or nil when the hub took it): where its words go.
+    mutating func gave(_ ticket: Int, refused: String?) -> Outcome {
+        guard let giving, giving.ticket == ticket, open?.opening == giving.opening else { return .underRows }
+        if refused == nil { return .closeList }
+        open?.said = refused
+        return .inList
+    }
+
+    /// The Add of `ticket` is over, and no other one.
+    mutating func endGive(_ ticket: Int) { if giving?.ticket == ticket { giving = nil } }
 }
 
 /// The + on the GitHub heading of an agent's Can use, with the list: it opens the list, and waits while the list's Add
@@ -245,7 +365,9 @@ struct RepositoryPickerCard: View {
                                options: [FleetOption(RepositoryAccess.read, "Read"), FleetOption(RepositoryAccess.write, "Write")])
                     .disabled(model.givingFor == agent)
                 Spacer(minLength: 8)
-                Button("Cancel") { model.close() }.buttonStyle(FleetOutlineButtonStyle())
+                // Not while its Add goes: the card and its ticks stay until the hub has taken it.
+                Button("Cancel") { model.cancel() }.buttonStyle(FleetOutlineButtonStyle())
+                    .disabled(model.givingFor == agent)
                     .accessibilityIdentifier("agent-github-cancel")
                 Button(giving == 0 ? "Add" : "Add \(giving)") { Task { await model.add(store: store, agent: agent) } }
                     .buttonStyle(FleetPrimaryButtonStyle())

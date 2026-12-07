@@ -17,6 +17,8 @@ internal sealed class NamePage : IStepView
     private readonly StepHost host;
     private readonly StepColumn column = new(StepLook.Width);
     private readonly StepField field = new(SetupScreens.NamePlaceholder, "first-run-name");
+    /// <summary>The label over the field (the Mac's Signal "Manager name", muted).</summary>
+    private readonly TextBlock label = StepLook.Words(SetupScreens.NameLabel, Look.Muted);
     private readonly Button next = StepControls.Primary(SetupScreens.Continue, "first-run-name-continue");
     private AgentGlyph? mark;
     private string? markFor;
@@ -25,6 +27,13 @@ internal sealed class NamePage : IStepView
     public NamePage(StepHost host)
     {
         this.host = host;
+        label.Width = StepLook.FieldWidth;
+        label.HorizontalAlignment = HorizontalAlignment.Center;
+        label.TextAlignment = TextAlignment.Left;
+        // 9 over the field, as the Mac's padding under "Manager name": Controls already sets 18 between its children,
+        // so the margin takes 9 from the label's slot. The label keeps its whole height and runs 9 into the empty gap.
+        label.Margin = new Thickness(0, 0, 0, 9 - StepLook.Gap);
+        column.Controls.Children.Add(label);
         column.Controls.Children.Add(field);
         column.Controls.Children.Add(next);
         field.Box.TextChanged += (_, _) => host.Store.TypeName(field.Box.Text);

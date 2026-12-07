@@ -227,9 +227,10 @@ struct OwnerCloudTests {
     /// **The runner of this computer** (`CloudPrograms.thisComputer`, the one code that starts a real program): a
     /// program's output and its status, a program that fails, a program that does not end in its limit (stopped at that
     /// limit, not later), a program that ends and leaves a child that keeps its output open (the reads end at the same
-    /// limit), a program that is killed at its limit (its next command never runs), and a path that is no program.
-    /// Bug: a time-out that waits for the program, or for its output, long after its limit, or that lets the program run
-    /// on, so that a cloud's command goes on after the tool said that it stopped.
+    /// limit), a program that is killed at its limit (its next command never runs, and it is reaped before the answer),
+    /// and a path that is no program. Bug: a time-out that waits for the program, or for its output, long after its
+    /// limit, or that lets the program run on, so that a cloud's command goes on after the tool said that it stopped; or
+    /// a killed program that stays a zombie after the answer.
     @Test func theRunnerOfThisComputerKeepsItsLimit() {
         let run = CloudPrograms.thisComputer.run
         guard case .ended(0, let out, _) = run("/bin/echo", ["echo", "hello"], 10) else {
@@ -263,6 +264,18 @@ struct OwnerCloudTests {
         }
         Thread.sleep(forTimeInterval: 2)
         #expect(!FileManager.default.fileExists(atPath: ran), "the program ran on after its limit")
+        // The killed program is reaped before the answer: no zombie of it stays, which `kill(pid, 0)` would still find.
+        let pidFile = folder.appendingPathComponent("pid").path
+        guard case .timedOut = run("/bin/sh", ["sh", "-c", "echo $$ > '\(pidFile)'; exec /bin/sleep 30"], 0.5) else {
+            Issue.record("a program past its limit was not stopped")
+            return
+        }
+        let pid = try? String(contentsOfFile: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pid = pid.flatMap({ pid_t($0) }) {
+            #expect(kill(pid, 0) != 0 && errno == ESRCH, "the killed program is still a process (a zombie)")
+        } else {
+            Issue.record("the program wrote no pid")
+        }
         guard case .notStarted = run("/no/such/program", ["aws"], 10) else {
             Issue.record("a path that is no program started")
             return
@@ -319,7 +332,7 @@ struct OwnerCloudTests {
             mcp.take(line: #"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": \#(id)}}"#)
         }
         gate.go.signal()
-        mcp.finish()
+        mcp.drain()                                                     // the input goes on
         #expect(stand.lines == ["aws --version"], "\(stand.lines)")
         #expect(said.lines.isEmpty, "\(said.lines)")
         mcp.take(line: #"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9}}"#)
@@ -381,7 +394,7 @@ struct OwnerCloudTests {
         #expect(forwarded.wait(timeout: .now() + 5) == .success, "the cancel did not reach the new program")
         gate.go.signal()
         mcp.finish()
-        child.server?.finish()
+        child.server?.drain()                           // the new program reads on
         #expect(stand.lines == ["aws --version"], "\(stand.lines)")
         #expect(said.lines.isEmpty, "\(said.lines)")
         let look = try #require(table.tool("cloud_look"))

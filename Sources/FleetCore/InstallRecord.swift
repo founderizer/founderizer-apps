@@ -244,12 +244,32 @@ public struct InstallRecord: Codable, Equatable, Sendable, Identifiable {
 /// steps of a Mac's installer whose names are not on the list are two steps `other` of the record, each with its own
 /// times. Every change says whether the record changed, so that the model writes only then: never for a line that a
 /// step printed.
+///
+/// **Its phases** (`Phase`) are closed: it runs, it stopped (only a Mac's installer can go on from there, `goOn`), or
+/// it ended (`done`, `cancel`), for good. The secrets that no kept word may hold live inside the phase: a Mac's stop
+/// keeps them, so that a Mac's install that goes on and stops again keeps no secret of its first try in its line; a
+/// hub's or a join's stop lets go of them at once, and an end lets go of them.
 public struct InstallLog: Sendable {
     public private(set) var record: InstallRecord
     /// Where each step stands in the record, by the name that the installer gave it.
     private var places: [String: Int] = [:]
-    /// What no kept word may hold: the plan's own list (`InstallPlan.redactions`), and a Mac's link code.
-    private var hides: [String] = []
+    private var phase: Phase = .running(hides: [])
+
+    /// `hides`: what no kept word may hold: the plan's own list (`InstallPlan.redactions`), and a Mac's link code.
+    private enum Phase: Sendable {
+        case running(hides: [String])
+        /// It stopped, and only a Mac's installer goes on (`goOn`): its secrets stay for the line of a later stop.
+        case stopped(hides: [String])
+        /// It ended well or its page ended it: nothing but `place` changes it any more.
+        case ended
+
+        var hides: [String] {
+            switch self {
+            case .running(let hides), .stopped(let hides): hides
+            case .ended: []
+            }
+        }
+    }
 
     public init(kind: InstallRecord.Kind, hub: String?, host: String, launch: String = AppLaunch.id,
                 at began: Date = Date()) {
@@ -257,10 +277,10 @@ public struct InstallLog: Sendable {
     }
 
     /// The strings that the install's plan takes out of every line, for the one line that the record keeps. Only
-    /// while the install runs: its end lets go of them.
+    /// while the install runs: a stop takes none, and its end lets go of them.
     public mutating func hide(_ secrets: [String]) {
-        guard record.outcome == .running else { return }
-        hides += secrets.filter { $0.count >= 8 }
+        guard case .running(let hides) = phase else { return }
+        phase = .running(hides: hides + secrets.filter { $0.count >= 8 })
     }
 
     /// The hub's address, the address that the install reached, and the server's name, each as soon as it is known.
@@ -273,9 +293,12 @@ public struct InstallLog: Sendable {
         return record != before
     }
 
-    /// A step began, or its state changed. False for a report that changes nothing (a line that the step printed).
+    /// A step began, or its state changed. False for a report that changes nothing (a line that the step printed), and
+    /// for one after the end: a late report of a step never turns an install that ended back into one with a step that
+    /// runs. A step's report after a stop is taken: the installer's failed report can come after it.
     @discardableResult
     public mutating func note(step name: String, state: InstallRecord.StepState, at time: Date = Date()) -> Bool {
+        if case .ended = phase { return false }
         let ends = state == .running ? nil : time
         guard let place = places[name] else {
             // A Mac's installer names its own steps: past the limit a new name is not kept.
@@ -295,35 +318,36 @@ public struct InstallLog: Sendable {
     /// that stopped or that its page ended keeps its end.
     @discardableResult
     public mutating func done(at time: Date = Date()) -> Bool {
-        guard record.outcome == .running else { return false }
+        guard case .running = phase else { return false }
+        phase = .ended
         record.outcome = .done
         record.ended = time
         for place in record.steps.indices where record.steps[place].state == .running {
             record.steps[place].state = .done
             record.steps[place].ended = time
         }
-        hides = []
         return true
     }
 
     /// **The install stopped.** `says` is the line that its caller chose to keep (`InstallRecord.words(of:host:)`: the
     /// app's own words, or none); here it loses the plan's secrets again and is cut. `cause`: the fixed name of the
-    /// installer's own reason (`InstallCause`), or nil. An install that its page ended (`cancel`) stays `cancelled`:
-    /// the error of the work that it cut off is no stop. The secrets that this log held for that line go with the end,
-    /// as the install's own key does.
+    /// installer's own reason (`InstallCause`), or nil. Only an install that runs stops: one that its page ended
+    /// (`cancel`) stays `cancelled`, as the error of the work that it cut off is no stop; one that ended well stays
+    /// done; and one that stopped keeps its first stop. Only a Mac's install keeps its secrets across a stop (for
+    /// `goOn`); hub and join installs drop them from memory as soon as `says` is scrubbed.
     @discardableResult
     public mutating func stop(_ stop: InstallRecord.Stop, says: String?, cause: InstallCause? = nil,
                               waitsForNetwork: Bool = false, at time: Date = Date()) -> Bool {
-        guard record.outcome != .cancelled else { return false }
-        let before = record
+        guard case .running(let hides) = phase else { return false }
+        let sanitized = says.map(kept)
+        phase = .stopped(hides: record.kind == .mac ? hides : [])
         record.outcome = .stopped
         record.ended = time
         record.stop = stop
         record.cause = cause
         record.waitsForNetwork = waitsForNetwork
-        record.says = says.map(kept)
-        hides = []
-        return record != before
+        record.says = sanitized
+        return true
     }
 
     /// **The install runs again by itself** (`InstallRetry`): the try that stopped is counted and the name of its stop
@@ -331,7 +355,7 @@ public struct InstallLog: Sendable {
     /// stop, an end and a cancel come after the last try.
     @discardableResult
     public mutating func retry(after stop: InstallRecord.Stop, cause: InstallCause?) -> Bool {
-        guard record.outcome == .running else { return false }
+        guard case .running = phase else { return false }
         record.tries = (record.tries ?? 1) + 1
         record.retried = Array(((record.retried ?? []) + [InstallRetry.name(stop: stop, cause: cause)])
             .suffix(InstallRetry.most))
@@ -343,18 +367,22 @@ public struct InstallLog: Sendable {
     /// The page ended an install that ran. One that ended already keeps its end.
     @discardableResult
     public mutating func cancel(at time: Date = Date()) -> Bool {
-        guard record.outcome == .running else { return false }
+        guard case .running = phase else { return false }
+        phase = .ended
         record.outcome = .cancelled
         record.ended = time
-        hides = []
         return true
     }
 
     /// A Mac's installer went on after its stop (a Try again at that Mac): the same install runs again, from the
-    /// step that failed, so that step runs again and a later stop names the step that it stopped at then.
+    /// step that failed, so that step runs again and a later stop names the step that it stopped at then. It holds the
+    /// secrets that it held before its stop again.
     @discardableResult
     public mutating func goOn() -> Bool {
-        guard record.outcome == .stopped else { return false }
+        // Only a Mac's installer goes on: a hub's or a join's stop let go of its secrets, so a later stop of that
+        // record would keep them in the clear.
+        guard record.kind == .mac, case .stopped(let hides) = phase else { return false }
+        phase = .running(hides: hides)
         record.outcome = .running
         record.ended = nil
         record.stop = nil; record.says = nil; record.cause = nil; record.waitsForNetwork = false
@@ -368,7 +396,7 @@ public struct InstallLog: Sendable {
     /// The line as the record keeps it: without the plan's secrets, on one line, `saysLimit` characters at most.
     private func kept(_ words: String) -> String {
         var line = words
-        for secret in hides { line = line.replacingOccurrences(of: secret, with: "(not shown)") }
+        for secret in phase.hides { line = line.replacingOccurrences(of: secret, with: "(not shown)") }
         line = line.split(whereSeparator: \.isNewline).joined(separator: " ")
         return String(line.prefix(InstallRecord.saysLimit))
     }

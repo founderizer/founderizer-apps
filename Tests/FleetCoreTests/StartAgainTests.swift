@@ -132,6 +132,8 @@ struct StartAgainTests {
         let status = "{\"BackendState\":\"Running\",\"Self\":{\"TailscaleIPs\":[\"100.64.0.2\"]},\"Peer\":{\"a\":{\"Online\":true,\"TailscaleIPs\":[\"100.64.0.9\",\"fd7a:115c:a1e0::9\"]},"
             + "\"b\":{\"Online\":false,\"TailscaleIPs\":[\"100.64.0.11\"]}}}"
         #expect(StartAgain.onlineAddresses(in: status) == ["100.64.0.9", "fd7a:115c:a1e0::9"])
+        // A warning that Tailscale gives on the same output, before its answer, keeps the reading.
+        #expect(StartAgain.onlineAddresses(in: FleetOnTailscaleTests.warning + status) == ["100.64.0.9", "fd7a:115c:a1e0::9"])
         // No answer, an empty one, words that are not its JSON, a status with no BackendState or a wrong one, and a
         // Tailscale that does not run give no reading; a
         // Tailscale that runs and sees no device gives one, with no address online.
@@ -207,6 +209,7 @@ struct StartAgainTests {
     @Test func thisMacsOwnAddressesComeFromItsOwnStatus() {
         let status = "{\"Self\":{\"TailscaleIPs\":[\"100.64.0.2\",\"fd7a:115c:a1e0::2\"]},\"Peer\":{\"k\":{\"TailscaleIPs\":[\"100.64.0.9\"]}}}"
         #expect(StartAgain.ownAddresses(in: status) == ["100.64.0.2", "fd7a:115c:a1e0::2"])
+        #expect(StartAgain.ownAddresses(in: FleetOnTailscaleTests.warning + status) == ["100.64.0.2", "fd7a:115c:a1e0::2"])
         #expect(StartAgain.ownAddresses(in: nil).isEmpty && StartAgain.ownAddresses(in: "no json").isEmpty)
     }
 
@@ -525,6 +528,32 @@ struct StartAgainTests {
         #expect(late.all.last == "app hubServerDeleted=false")
     }
 
+    /// **A deletion that the provider took in a try that the page's close cut off is this run's own**: at "Try again"
+    /// the server's 404 is that deletion, so its firewalls, the app's key and this Mac's key for the hub still go. Bug:
+    /// the retry read the 404 as a server that this run did not delete, and the firewall stayed at the provider.
+    @Test func aDeletionTakenInATryThatWasCutOffIsThisRunsOwn() async {
+        let devices = [device("n1", "worker-1", created: 60), device("n2", "worker-2", created: 660, address: "100.64.0.11")]
+        let plan = StartAgain.Plan(hub: hub, proven: twoServers(), devices: devices)
+        let calls = Calls()
+        calls.devices = devices
+        calls.takes = ["101"]
+        calls.fails["server hetzner 101"] = CancellationError()
+        let stopped = await StartAgain.run(plan.steps, builds: plan.builds, work: calls.work)
+        #expect(stopped[0].progress == .failed(title: "worker-1 is not deleted", says: stopped[0].says, taken: true))
+        calls.fails = [:]
+        calls.takes = []
+        // A provider error before acceptance on Try again (e.g. Hetzner 423 locked while the first deletion runs)
+        // keeps the earlier deletion note and `taken: true`.
+        calls.fails["server hetzner 101"] = CloudError.refused(.hetzner, "server is locked")
+        let locked = await StartAgain.run(stopped, builds: plan.builds, work: calls.work)
+        #expect(locked[0].progress == .failed(title: "worker-1 is not deleted", says: locked[0].says, taken: true))
+        calls.fails = [:]
+        calls.notThere = ["101": "server with ID '101' not found"]
+        let again = await StartAgain.run(locked, builds: plan.builds, work: calls.work)
+        #expect(again.allSatisfy { $0.state == .done && $0.says == nil } && again[0].deleted && again[1].deleted)
+        #expect(calls.all.contains("firewalls hetzner worker-1 101,102") && calls.all.last == "app hubServerDeleted=true")
+    }
+
     /// **A deletion that the provider took, and then said did not go, is no deletion that this app made.** The
     /// sequence: Hetzner takes the DELETE and its action ends with an error, so the server is there; the token is
     /// then another project's; "Try again". The 404 must not read as the server's deletion, and its machine, which
@@ -754,6 +783,15 @@ struct StartAgainTests {
             defaults.set(["\(mine) worker-2 100.64.0.9": "aa", "\(theirs) worker-9 100.64.0.99": "bb"], forKey: key)
         }
         for key in ["pinnedAgents", "fleetIdsByHub", "lastPages"] { defaults.set([mine: "one", theirs: "two"], forKey: key) }
+        // An agent's chosen provider and its first run's server, the hub's ports' runs and the vault's pins of its Mac
+        // servers, by "<hub>|...", and a server's browser by "<hub> <server> <address>".
+        defaults.set(["\(mine)|db1|manager": "hetzner", "\(theirs)|db9|manager": "vultr"], forKey: "providersChosenFor")
+        defaults.set(["\(mine)|db1|manager": ["worker-2", "100.64.0.9"], "\(theirs)|db9|manager": ["worker-9", "100.64.0.99"]],
+                     forKey: "firstRunServerFor")
+        defaults.set(["\(mine)|fleet1|db1|r1": 1.0, "\(theirs)|fleet9|db9|r1": 2.0], forKey: "hubPortsDone")
+        defaults.set(["\(mine)|fleet1": ["studio": "age1one"], "\(theirs)|fleet9": ["studio": "age1two"]], forKey: "macVaultPins")
+        defaults.set(["\(mine) worker-2 100.64.0.9": Data("one".utf8), "\(theirs) worker-9 100.64.0.99": Data("two".utf8)],
+                     forKey: "serverBrowser")
         // As CopyKept writes them: the address with no slash at its end.
         for key in ["copyKeptAtByHub", "copySizesByHub", "copyFailureByHub", "copyDatabaseByHub"] { defaults.set([CopyKept.key(mine): "one", CopyKept.key(theirs): "two"], forKey: key) }
         for key in ["machineChecklists", "machineInstallTargets"] {
@@ -775,6 +813,14 @@ struct StartAgainTests {
         }
         // Never cleared: the app's own settings, the backup's, the first run's, and the installation id.
         for key in StartAgainTests.never { defaults.set("kept", forKey: key) }
+    }
+
+    /// The five tables of `fill` that each kept one entry of this hub and one of the other, by the other's entry.
+    private func others() -> [String: String] {
+        let theirs = other.absoluteString
+        return ["providersChosenFor": "\(theirs)|db9|manager", "firstRunServerFor": "\(theirs)|db9|manager",
+                "hubPortsDone": "\(theirs)|fleet9|db9|r1", "macVaultPins": "\(theirs)|fleet9",
+                "serverBrowser": "\(theirs) worker-9 100.64.0.99"]
     }
 
     private static let never = ["installationID", "copyAutomatic", "copyEvery", "copyFolder", "copyKeptAt", "tailscale.policy.place",
@@ -804,6 +850,7 @@ struct StartAgainTests {
             #expect(defaults.dictionary(forKey: key) as? [String: String] == ["\(theirs) worker-9 100.64.0.99": "bb"], "\(key)")
         }
         for key in ["pinnedAgents", "fleetIdsByHub", "lastPages"] { #expect(defaults.dictionary(forKey: key) as? [String: String] == [theirs: "two"], "\(key)") }
+        for (key, entry) in others() { #expect(defaults.dictionary(forKey: key).map { Array($0.keys) } == [entry], "\(key)") }
         for key in ["copyKeptAtByHub", "copySizesByHub", "copyFailureByHub", "copyDatabaseByHub"] { #expect(defaults.dictionary(forKey: key) as? [String: String] == [CopyKept.key(theirs): "two"], "\(key)") }
         for key in ["machineChecklists", "machineInstallTargets"] {
             // The other hub's entry is whole, with its numbers as they were.
@@ -835,6 +882,8 @@ struct StartAgainTests {
         #expect((defaults.dictionary(forKey: "fleetIdsByHub") as? [String: String])?[mine] == "one")
         #expect(json("ownerKeyHubServer", defaults).keys.sorted() == ["100.64.0.10_8765", "100.64.0.1_8765"])
         #expect(defaults.string(forKey: "doorKeyReference|\(mine)|db1|example-app") != nil)
+        // The vault's pins of its Mac servers stay with the central vault's.
+        #expect((defaults.dictionary(forKey: "macVaultPins") as? [String: [String: String]])?["\(mine)|fleet1"] == ["studio": "age1one"])
         // All else of the hub goes as in every run.
         #expect(defaults.string(forKey: "hubAddress") == nil && MadeServers.kept(hub: hub, in: defaults).isEmpty)
         #expect((defaults.dictionary(forKey: "pinnedAgents") as? [String: String])?[mine] == nil)
@@ -842,6 +891,9 @@ struct StartAgainTests {
         // The copy's time and sizes of this hub: a new fleet at its address has none (CopyKept).
         for key in ["copyKeptAtByHub", "copySizesByHub", "copyFailureByHub", "copyDatabaseByHub"] { #expect(defaults.dictionary(forKey: key)?[CopyKept.key(mine)] == nil, "\(key)") }
         #expect(defaults.object(forKey: "doorHosts|\(mine)|db1") == nil)
+        for (key, entry) in others() where key != "macVaultPins" {
+            #expect(defaults.dictionary(forKey: key).map { Array($0.keys) } == [entry], "\(key)")
+        }
     }
 
     @Test func aKeptAddressOfAnotherHubStays() {
@@ -891,6 +943,7 @@ struct StartAgainTests {
         """
         let devices = FleetOnTailscale.devices(in: status), names = StartAgain.LeftHubs.dnsNames(in: status)
         #expect(names["100.64.0.1"] == "hub-1.example.ts.net" && names["100.64.0.10"] == "worker-2.example.ts.net")
+        #expect(StartAgain.LeftHubs.dnsNames(in: FleetOnTailscaleTests.warning + status) == names)
         func passed(_ kept: String...) -> Set<String> {
             let defaults = scratch()
             for address in kept { StartAgain.LeftHubs.note(URL(string: address)!, in: defaults) }

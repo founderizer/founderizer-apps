@@ -398,15 +398,15 @@ public sealed class WriteWaitTests
         var slot3 = store.ControlAsync(12, TaskControl.Pause);
         var slot4 = store.ControlAsync(13, TaskControl.Pause);
         await Until(() => store.State.SendingScopes.Count == Outbox.MaxConcurrentScopes, "all 4 concurrency slots busy");
-        store.Reply(4, "Not now");
+        store.Reply(4, "Skip");
         await Until(() => store.State.HasPendingAnswer(4) && store.State.IsSendingIn(OutboxScope.Need(4)),
                     "the reply is saved, and waits in line for a slot");
-        Assert.AreEqual("Not now", store.State.AnswerDrafts[4], "the words stand in the box while the press waits");
+        Assert.AreEqual("Skip", store.State.AnswerDrafts[4], "the words stand in the box while the press waits");
         Assert.IsNull(Answer(4), "nothing goes while all 4 concurrency slots are occupied");
         hub.Hold.Set();
         foreach (var slot in new[] { slot1, slot2, slot3, slot4 }) Assert.IsNull(await slot);
         await Until(() => Answer(4) is not null && !store.State.Sending, "the reply that waited went");
-        Assert.AreEqual("Not now", Answer(4));
+        Assert.AreEqual("Skip", Answer(4));
         Assert.IsNull(Answer(5), "words that he changed while it waited went later");
     }
 

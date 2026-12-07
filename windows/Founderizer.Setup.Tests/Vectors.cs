@@ -26,8 +26,10 @@ internal static class Vectors
     public static List<string> Texts(this JsonElement value) => value.EnumerateArray().Select(v => v.GetString()!).ToList();
 
     /// <summary>**A sentence of the Mac with the PC's word** (windows-app-plan-v2.md, rule 14): where it says "Mac" for
-    /// the owner's computer, the PC says "PC".</summary>
+    /// the owner's computer, the PC says "PC" ("this Mac", and since the Signal first run's "Connect your Mac" also "your
+    /// Mac", as in the join lines that the owner approved).</summary>
     public static string Pc(string mac) =>
         mac.Replace("This Mac's", "This PC's", StringComparison.Ordinal).Replace("this Mac's", "this PC's", StringComparison.Ordinal)
-           .Replace("This Mac", "This PC", StringComparison.Ordinal).Replace("this Mac", "this PC", StringComparison.Ordinal);
+           .Replace("This Mac", "This PC", StringComparison.Ordinal).Replace("this Mac", "this PC", StringComparison.Ordinal)
+           .Replace("your Mac", "your PC", StringComparison.Ordinal);
 }

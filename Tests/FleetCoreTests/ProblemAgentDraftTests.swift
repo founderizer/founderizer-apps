@@ -74,6 +74,10 @@ import Testing
         draft.took(apps, byAgent: false)                                // a text in the box is no agent's after this
         draft.changed(to: apps)
         #expect(!draft.isAgents)
+        // Once the owner changed the app's words, they are his: the same words typed again by hand are not free.
+        draft.changed(to: apps + " It stopped after the update.")
+        draft.changed(to: apps)
+        #expect(draft.appText == nil && !draft.isFree(box: apps, sent: nil))
     }
 
     /// The fact for an agent's text is one short row.

@@ -26,7 +26,7 @@ extension MobileStore {
     }
 
     func readOnce() async {
-        defer { lastReadUptime = ProcessInfo.processInfo.systemUptime; if firstReadWaits { firstReadWaits = false } }
+        defer { lastReadUptime = ProcessInfo.processInfo.systemUptime; endFirstReadHold() }
         // a talk that was freed without its End keeps no key: its leave runs now
         talkLeaveIfDone()
         // A phone with no hub reads nothing: no hub can answer the built-in address, and no line may say one did not.
@@ -42,6 +42,8 @@ extension MobileStore {
         defer { refreshing = false; readTimeMoves() }
         readsBegun += 1
         let run = readsBegun
+        // (the Outbox's fault that stood before this read: only that one may end with it, `recoverStorage`)
+        let faultBefore = storageError
         // Each request of this read has its hold (`holding`); the slowest one sets the next read's.
         slowestRequest = .zero
         do {
@@ -78,6 +80,8 @@ extension MobileStore {
             lastRequestTook = slowestRequest
             if readHeld { readHeld = false }
             readAnswered()
+            writeOwedPressCopy()
+            recoverStorage(blockedBy: faultBefore)
             replayTakenTalk()
             replayTakenPause()
             resendUnanswered()
@@ -95,10 +99,8 @@ extension MobileStore {
                 return
             }
             // (each takes its value only when it is another: a hub that stays away fails each read in the same words)
-            let words = error.localizedDescription, refused = (error as? MobileError)?.isDefinitive == true
-            let auth = (error as? MobileError)?.auth
-            if readError != words { readError = words }
-            if readWasRefused != refused { readWasRefused = refused }
+            let failure = ReadFailure(error), auth = (error as? MobileError)?.auth
+            if readFailure != failure { readFailure = failure }
             if authProblem != auth { authProblem = auth }
             // The hub took this phone off, or its key is not taken: nothing of that hub is this phone's to count.
             if authProblem != nil { Self.setIconCount(0) }
@@ -108,8 +110,7 @@ extension MobileStore {
     /// The hub answered a read: no line of a failure stays. Each value takes its new value only when it is another, so
     /// a page that reads one draws nothing again at each read of an unchanged fleet (slice 5).
     func readAnswered() {
-        if readError != nil { readError = nil }
-        if readWasRefused { readWasRefused = false }
+        if readFailure != nil { readFailure = nil }
         if authProblem != nil { authProblem = nil }
     }
 
@@ -293,8 +294,7 @@ extension MobileStore {
                 if requested == hub {
                     hubUnclaimed = true
                     snapshot = nil
-                    readError = nil
-                    readWasRefused = false
+                    readFailure = nil
                     authProblem = nil
                 }
                 return
@@ -315,12 +315,13 @@ extension MobileStore {
         guard requested == hub else { return }
         hubUnclaimed = false
         // The pages' loading line, when it showed, stands half a second (item 84).
-        if snapshot == nil, let since = fleetSince { await Self.settle(since: since) }
+        if snapshot == nil, let since = fleetSince { await Self.settle(since: since, line: .fleet) }
         fleetSince = nil
         guard requested == hub else { return }
         // The chats kept from the last launch belong to the generation they were read in.
         if (snapshot?.db ?? keptDatabase) != answer.snapshot.db { forgetGeneration(keepSnapshot: true) }
         snapshot = answer.snapshot
+        updateFriendlyHubName(for: requested, snapshot: answer.snapshot)
         // The words about a key request that is no longer open go: nothing shows them again. So do the words of his
         // message under a card that closed. While the reading left out an item that does not decode, a card that it shows
         // in neither list keeps them: it can be that card (`leavesNeedsOut`).
@@ -328,6 +329,7 @@ extension MobileStore {
         let shown = open.union((answer.snapshot.answered_needs ?? []).map(\.id))
         func stays(_ id: Int) -> Bool { open.contains(id) || leftOut && !shown.contains(id) }
         if clarifyDrafts.keys.contains(where: { !stays($0) }) { clarifyDrafts = clarifyDrafts.filter { stays($0.key) } }
+        if proposalDrafts.keys.contains(where: { !stays($0) }) { proposalDrafts = proposalDrafts.filter { stays($0.key) } }
         // **The drafts of an answer belong to their generation**: at the first read of another one they go, from memory
         // and from the disk, or item 7's words of the old generation stood in the new item 7's box, and a plain Send
         // sent them there. Not by `forgetGeneration`, which also runs when he leaves the sample fleet, whose end gives
@@ -403,7 +405,7 @@ extension MobileStore {
         guard requested == hub, snapshot?.db == database else { return }
         // A chat that opened with nothing read shows its loading line after a second; when it showed, it stands half a
         // second (item 104).
-        if chatItems[agent] == nil, let start = chatSince[agent] { await Self.settle(since: start) }
+        if chatItems[agent] == nil, let start = chatSince[agent] { await Self.settle(since: start, line: .chat) }
         chatSince[agent] = nil
         guard requested == hub, snapshot?.db == database else { return }
         if followsCursor { indexedChats.insert(agent) }
@@ -499,13 +501,21 @@ extension MobileStore {
 
     /// One task: the task itself every time, and the notes after the cursor.
     func readTask(_ id: Int, hub requested: URL, database: String) async throws {
-        let page = try await client.task(at: requested, key: key, database: database, id: id,
+        let page: MobileTaskPage
+        do {
+            page = try await client.task(at: requested, key: key, database: database, id: id,
                                          since: taskCursor[id] ?? 0)
+        } catch MobileError.refusal(let refusal, nil) where refusal.status == 404 {
+            // **The hub has no task of that number** (`TaskRead.missing`, #199): its page says so, and the read of the
+            // fleet goes on. The refusal failed the whole read at each pass while that page was open.
+            if requested == hub, snapshot?.db == database, taskPages[id] == nil { taskReads[id] = .missing }
+            return
+        }
         guard requested == hub, snapshot?.db == database else { return }
         // The task page's loading line, when it showed, stands half a second (item 84).
-        if taskPages[id] == nil, let start = taskSince[id] { await Self.settle(since: start) }
-        taskSince[id] = nil
+        if taskPages[id] == nil, let start = taskReads[id]?.since { await Self.settle(since: start, line: .task) }
         guard requested == hub, snapshot?.db == database else { return }
+        taskReads[id] = nil
         var notes = taskPages[id]?.notes ?? []
         let known = Set(notes.map(\.id))
         notes += page.notes.filter { !known.contains($0.id) }
@@ -563,7 +573,12 @@ extension MobileStore {
     /// the key is locked or the Outbox cannot be used**: their heads keep their place, and the unlock sends them
     /// (`unlock`); each caller that waits in a lane that no send holds hears it then, as at a send's end.
     func drainAllReadyLanes() {
-        guard storageError == nil, !keyIsHeldBack else {
+        if storageError != nil {
+            outboxQueue.clearReadyHeads()
+            for scope in laneWaiters.scopes where outboxQueue.claims[scope] == nil { wakeAllWaiters(in: scope) }
+            return
+        }
+        guard !keyIsHeldBack else {
             for scope in laneWaiters.scopes where outboxQueue.claims[scope] == nil { wakeAllWaiters(in: scope) }
             return
         }
@@ -628,17 +643,42 @@ extension MobileStore {
         // that it was not sent. Its request leaves at the first read of the new one (`dropOtherFleets`).
         outboxQueue.endAllSending()
         wakeEveryWaiter()
+        lanesMoved()
+        // **What follows a send of the old generation ends with it** (#182): its sends again by themselves, the sends
+        // again of a message under a card or a Pause that its hub took, and its Pauses' marks and refusals, whose task
+        // numbers name others' tasks now
+        forgetResends()
+        ownTasks.cancelAll { if case .replay = $0 { true } else { false } }
+        talkReplayed = nil
+        pauseReplayed = nil
+        talkLinesAtSend = [:]
+        pausesTakenAt = [:]
+        pauseRefusals = [:]
+        // **And each item's answer that has not reached the Outbox** (#183): its wait with Undo and its wait for the hub,
+        // with their tasks; an item of that number in the new generation is another item
+        endAllAnswerStages()
+        ticksBack = [:]
         clarifyDrafts = [:]         // the words about a key request belong to the request of that generation
+        proposalDrafts = [:]        // CLI-03: edited email proposals are keyed by need ID of this generation
         talkTaken = [:]             // and the talk under a card, which a new generation numbers anew
         talkReceipts = [:]
         // The ended heads belong to the generation they were read in.
         endedAsks = [:]
         endedFailed = nil
         if !keepSnapshot {
-            snapshot = nil; snapshotAt = nil; dropCursorCache(of: hub)
+            snapshot = nil; snapshotAt = nil; fleetSince = nil; dropCursorCache(of: hub)
             // a reading of the generation that goes, which waits for its write, is never written (`KeptWrites`)
             keptWrites.cancel(snapshotFile)
         }
+        // a page that waits for its first reading waits for the new generation's, from when it began to wait, or from now
+        // (`settle`): a second change of generation in a row (a 409 after the first) keeps its loading line's time
+        chatSince = openChat.map { [$0: chatSince[$0] ?? ContinuousClock.now] } ?? [:]
+        // (a task that the old generation did not have is another task in the new one)
+        taskReads = openTask.map { [$0: .awaited(since: taskReads[$0]?.since ?? ContinuousClock.now)] } ?? [:]
+        // the words that came into a chat of the old generation name other lines in the new one (#196)
+        arrivals = [:]
+        // and a card's line about a key belongs to the item of that generation (#194)
+        needKeyHolds = [:]
         stopWatching()
         cursorWhole = nil
         etag = nil
@@ -666,6 +706,8 @@ extension MobileStore {
         pictureOrder = []
         fileBytes.forgetAll()
         fileReads = []
+        // (who waited for a read of the old generation hears its end: its file is no file of the new one)
+        fileReadSignal.fireAll()
         keptDatabase = nil
         // **After every write of them on its way, and with none that waits** (`KeptWrites.remove`): a write of the
         // chats that waits its turn would write them back after the file is gone.
@@ -679,7 +721,7 @@ extension MobileStore {
     /// another.
     func connect() async {
         do {
-            let next = try MobileClient.address(addressText)
+            let next = try MobileClient.normalizedAddress(addressText)
             // The sample fleet's address is no hub: this app answers it itself.
             guard next.host?.lowercased() != SampleHub.host else { throw MobileError.invalidAddress }
             addressError = nil
@@ -694,6 +736,22 @@ extension MobileStore {
             if !joining, key == nil, hasStoredKey { await unlock() }
             await refresh()
         } catch { addressError = error.localizedDescription }
+    }
+
+    /// Saves and activates `next` without starting a read yet (used by `AddHubSheet` before claiming, enrolling, or
+    /// refreshing).
+    func prepareHub(_ next: URL) async {
+        guard next.host?.lowercased() != SampleHub.host else { return }
+        addressError = nil
+        addressText = next.absoluteString
+        if sample { endSample() }
+        let switching = DeviceKey.normalizedHubKey(next) != DeviceKey.normalizedHubKey(hub) || hasNoHub
+        addSavedHub(next)
+        if switching {
+            UserDefaults.standard.set(next.absoluteString, forKey: "hubAddress")
+            use(next, keepSettings: true)
+        }
+        if !joining, key == nil, hasStoredKey { await unlock() }
     }
 
     /// Switches to a saved hub address, loading its per-hub key from Keychain and refreshing.
@@ -724,6 +782,9 @@ extension MobileStore {
             return entryKey == removedKey
         }
         persistSavedHubs()
+        if savedHubNames.removeValue(forKey: removedKey) != nil {
+            persistSavedHubNames()
+        }
 
         if let removedURL {
             try? baseDeviceKey.forHub(removedURL).remove()
@@ -758,20 +819,25 @@ extension MobileStore {
         // generation, which the next read of the new one drops (`forgetComposers`)
         for send in uploadSends.values { send.cancel() }
         let left = hub
-        keyKeptForSends = false
-        key = nil
+        // the key of before leaves memory: a leave's hold keeps iOS's time for its sends, and no key (`lockKey`)
+        lockKey()
         hub = next
+        // what waited for the key of the hub of before stops waiting (`wait(on:while:)`)
+        keyMoved()
+        pressCopyOwed = false
         hubUnclaimed = false
+        hubStarting = false
         keyState = hasStoredKey ? .locked : .none
         Self.setIconCount(0)        // the next read of that hub sets its own count (showCountOnIcon)
         forgetGeneration()
         dropCursorCache(of: left)   // as the Mac's `forgetFleet`: nothing of a hub that the phone left stays on it
         shareRoster()
         device = nil
+        pushGiven = nil
+        recoveryLooked = 0
         recoveryTaken = false       // the box of this phone at the new hub is that hub's (`takeRecoveryCopy`)
         lastRead = nil
-        readError = nil
-        readWasRefused = false
+        readFailure = nil
         readHeld = false
         lastRequestTook = .zero
         authProblem = nil

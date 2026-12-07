@@ -155,9 +155,28 @@ public sealed class CloudStep(CloudDeps deps)
     /// <summary>What a page reads of this step.</summary>
     public sealed record View(Stage Stage, Stage? Stopped, string? Failure, CloudProvider? Provider, CloudServerUse Use, CloudOffer? Offer,
                               IReadOnlyList<CloudOffer> Choices, IReadOnlyList<CloudExisting> Existing, string? Chosen, bool TokenTaken,
-                              bool AccountFull, int Listing, bool Lists, bool KeyEnded = false)
+                              bool AccountFull, int Listing, bool Lists, bool KeyEnded = false, bool AnotherProject = false)
     {
         public CloudExisting? ChosenServer => Existing.FirstOrDefault(s => s.Id == Chosen);
+    }
+
+    /// <summary>**What "Use this server" does with the chosen server of a provider's list** (the Mac's
+    /// <c>useExisting</c>): hand a ready free server straight to a waiting agent, start the app-key install on a server
+    /// this PC made, or open Other VPS's check at the server's address.</summary>
+    public abstract record UseAction
+    {
+        private UseAction() { }
+
+        /// <summary>The waiting agent takes this free server of the fleet, with no install.</summary>
+        public sealed record Place(string Server) : UseAction;
+
+        /// <summary>This PC made the server (behind a closed firewall, with the app's SSH key): install as root at its
+        /// private address with no Other VPS check.</summary>
+        public sealed record InstallDirect(CloudProvider Provider, string ServerId, string Name, InstallTarget Target) : UseAction;
+
+        /// <summary>Check the server through Other VPS at <paramref name="Address"/> (its private address for a reuse of
+        /// a server another client added, or its public IPv4 for a non-Founderizer server).</summary>
+        public sealed record CheckVps(CloudProvider Provider, string ServerId, string Name, string Address) : UseAction;
     }
 
     /// <summary>A list that could not be read is read again by itself, a minute apart, at most this many times.</summary>
@@ -170,6 +189,7 @@ public sealed class CloudStep(CloudDeps deps)
     private readonly object gate = new();
     private View now = new(Stage.Token, null, null, null, CloudServerUse.Hub, null, [], [], null, false, false, 0, true);
     private CancellationTokenSource? work;
+    private bool readsAgain;                                                  // true while ReadAsync waits between rounds
     private readonly HashSet<string> taken = new(StringComparer.Ordinal);     // offers refused as taken in this choice
     private string? wanted;                                                   // the owner's type in the list, kept across reads
 
@@ -181,8 +201,13 @@ public sealed class CloudStep(CloudDeps deps)
     /// <summary>A build or a read runs now.</summary>
     public bool Busy { get { lock (gate) return work is not null; } }
 
-    /// <summary>This PC holds a token of the provider.</summary>
-    public bool Holds(CloudProvider provider) => deps.Cloud(provider).IsHeld;
+    /// <summary>This PC holds a token of the provider, and the owner has not asked to replace it with another project's
+    /// token (<see cref="AskAnotherProject"/>).</summary>
+    public bool Holds(CloudProvider provider)
+    {
+        lock (gate) if (now.AnotherProject && now.Provider == provider) return false;
+        return deps.Cloud(provider).IsHeld;
+    }
 
     /// <summary>A change that the owner's press makes.</summary>
     private void Set(Func<View, View> change)
@@ -203,19 +228,53 @@ public sealed class CloudStep(CloudDeps deps)
         return true;
     }
 
-    /// <summary>A run starts with its first change, both or neither: null while another runs. A new choice
-    /// (<paramref name="newChoice"/>) forgets the offers refused as taken and the owner's type.</summary>
+    /// <summary>A run starts with its first change, both or neither: null while another runs, except that a new choice
+    /// (<paramref name="newChoice"/>) takes over a read that waits between its rounds (<see cref="ReadsAgain"/>), ending
+    /// that wait. A new choice also forgets the offers refused as taken and the owner's type.</summary>
     private CancellationTokenSource? Begin(Func<View, View>? change, bool newChoice)
     {
         CancellationTokenSource run;
+        CancellationTokenSource? replaced = null;
+        var changed = false;
+        View previous;
         lock (gate)
         {
-            if (work is not null) return null;
+            if (work is not null)
+            {
+                if (!newChoice || !readsAgain) return null;
+                replaced = work;
+                readsAgain = false;
+            }
+            previous = now;
             run = work = new CancellationTokenSource();
             if (newChoice) { taken.Clear(); wanted = null; }
-            if (change is not null) now = change(now);
+            if (change is not null)
+            {
+                var next = change(now);
+                changed = !ReferenceEquals(next, now);
+                now = next;
+            }
         }
-        if (change is not null) Changed?.Invoke();
+        try { replaced?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        if (changed)
+        {
+            try { Changed?.Invoke(); }
+            catch
+            {
+                lock (gate)
+                {
+                    if (work == run)
+                    {
+                        work = null;
+                        readsAgain = false;
+                        now = previous;
+                    }
+                }
+                run.Dispose();
+                throw;
+            }
+        }
         return run;
     }
 
@@ -229,6 +288,7 @@ public sealed class CloudStep(CloudDeps deps)
             if (work == run)
             {
                 work = null;
+                readsAgain = false;
                 if (last is not null) { now = last(now); changed = true; }
             }
         }
@@ -242,7 +302,9 @@ public sealed class CloudStep(CloudDeps deps)
     {
         if (token.Trim().Length == 0) return;
         if (Begin(v => v with { Listing = v.Listing + 1, Failure = null, Stopped = null, Provider = provider, Use = use, Lists = lists, AccountFull = false,
-                                Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing, KeyEnded = false }, newChoice: true) is not { } run) return;
+                                Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing, KeyEnded = false,
+                                AnotherProject = v.Provider == provider && v.AnotherProject },
+                  newChoice: true) is not { } run) return;
         var cancel = run.Token;
         try
         {
@@ -253,7 +315,7 @@ public sealed class CloudStep(CloudDeps deps)
                 SetIf(run, v => v with { Failure = error.Message, Stopped = Stage.Token, Stage = Stage.Token });
                 return;
             }
-            if (cancel.IsCancellationRequested || !SetIf(run, v => v with { TokenTaken = true })) return;
+            if (cancel.IsCancellationRequested || !SetIf(run, v => v with { TokenTaken = true, AnotherProject = false })) return;
             await ReadAsync(run, provider, use, lists).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
@@ -264,7 +326,8 @@ public sealed class CloudStep(CloudDeps deps)
     public async Task OpenAsync(CloudProvider provider, CloudServerUse use, bool lists = true)
     {
         if (Begin(v => v with { Listing = v.Listing + 1, Failure = null, Stopped = null, Provider = provider, Use = use, TokenTaken = true, Lists = lists,
-                                AccountFull = false, Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing, KeyEnded = false },
+                                AccountFull = false, Offer = null, Choices = [], Existing = [], Chosen = null, Stage = Stage.Choosing, KeyEnded = false,
+                                AnotherProject = false },
                   newChoice: true) is not { } run) return;
         try { await ReadAsync(run, provider, use, lists).ConfigureAwait(false); }
         catch (OperationCanceledException) { }
@@ -279,7 +342,12 @@ public sealed class CloudStep(CloudDeps deps)
         var cloud = deps.Cloud(provider);
         for (var round = 0; round <= ReadsAgain; round++)
         {
-            if (round > 0) await deps.Pause(ReadAgainAfter, cancel).ConfigureAwait(false);
+            if (round > 0)
+            {
+                lock (gate) { if (work == run) readsAgain = true; }
+                try { await deps.Pause(ReadAgainAfter, cancel).ConfigureAwait(false); }
+                finally { lock (gate) { if (work == run) readsAgain = false; } }
+            }
             cancel.ThrowIfCancellationRequested();
             try
             {
@@ -328,6 +396,11 @@ public sealed class CloudStep(CloudDeps deps)
     /// <summary>A server of the account's list, or null for the new one.</summary>
     public void ChooseExisting(string? id) => Set(v => v.Stage == Stage.Choosing ? v with { Chosen = id } : v);
 
+    /// <summary>A server of the account's list, or null for the new one, applied only while the step is still on
+    /// <paramref name="expectedListing"/>.</summary>
+    public void ChooseExisting(string? id, int expectedListing) =>
+        Set(v => v.Stage == Stage.Choosing && v.Listing == expectedListing ? v with { Chosen = id } : v);
+
     /// <summary>**Why the press made nothing**, over the press of the choice, which stays; null takes the line away.</summary>
     public void Stop(string? why)
     {
@@ -348,6 +421,7 @@ public sealed class CloudStep(CloudDeps deps)
             // The run's turn ends here, with the step set back; the run disposes its own token source at its end.
             run = work;
             work = null;
+            readsAgain = false;
             taken.Clear();
             wanted = null;
             now = new View(Stage.Token, null, null, null, now.Use, null, [], [], null, false, false, now.Listing + 1, now.Lists);
@@ -357,18 +431,118 @@ public sealed class CloudStep(CloudDeps deps)
         Changed?.Invoke();
     }
 
+    /// <summary>**"Servers in another project?"** (the Mac's <c>FleetCloudModel.askAnotherProject</c>): back to the token's
+    /// field so a token of another Hetzner project can replace the one this PC holds (a Hetzner token sees its own project
+    /// only). Ends a read that waits between its rounds (<see cref="ReadsAgain"/>), bumps <see cref="View.Listing"/> so any
+    /// press that waited on the previous list makes nothing, and returns false while a token check, an active read or a
+    /// build runs.</summary>
+    public bool AskAnotherProject()
+    {
+        CancellationTokenSource? replaced = null;
+        lock (gate)
+        {
+            if (work is not null)
+            {
+                if (!readsAgain) return false;
+                replaced = work;
+                work = null;
+                readsAgain = false;
+            }
+            taken.Clear();
+            wanted = null;
+            now = now with
+            {
+                Stage = Stage.Token,
+                Stopped = null,
+                Failure = null,
+                AnotherProject = true,
+                TokenTaken = false,
+                AccountFull = false,
+                Offer = null,
+                Choices = [],
+                Existing = [],
+                Chosen = null,
+                KeyEnded = false,
+                Listing = now.Listing + 1,
+            };
+        }
+        try { replaced?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        Changed?.Invoke();
+        return true;
+    }
+
+    /// <summary>**"Use this server"**: resolves the chosen server of the provider's list atomically under the step's lock
+    /// (preventing a stale listing, a switched row, an empty reuse target, or an unfit row from starting an install or
+    /// check), resets the step when accepted (bumping <see cref="View.Listing"/>), and returns the action to run; returns
+    /// null without changing the step when nothing valid is chosen or the list changed.</summary>
+    public UseAction? UseChosen(InstallJob job, IReadOnlySet<string> fleet, CloudReuse? reuse,
+                                IReadOnlySet<string>? made = null, FleetKnown? known = null, bool placing = false,
+                                int? expectedListing = null, string? expectedServerId = null)
+    {
+        UseAction? action;
+        lock (gate)
+        {
+            if (work is not null || now is not { Stage: Stage.Choosing, Provider: { } provider, ChosenServer: { } server }) return null;
+            if (expectedListing is { } listing && now.Listing != listing) return null;
+            if (expectedServerId is not null && server.Id != expectedServerId) return null;
+            switch (reuse)
+            {
+                case CloudReuse.Place place:
+                    if (!placing || string.IsNullOrWhiteSpace(place.Server)) return null;
+                    action = new UseAction.Place(place.Server);
+                    break;
+                case CloudReuse.Install install:
+                    if (string.IsNullOrWhiteSpace(install.Address)) return null;
+                    var lower = server.Name.ToLowerInvariant();
+                    var direct = job == InstallJob.Hub ||
+                                 (made is not null && made.Any(m => string.Equals(m, lower, StringComparison.OrdinalIgnoreCase)));
+                    action = direct
+                        ? new UseAction.InstallDirect(provider, server.Id, server.Name, new InstallTarget(install.Address))
+                        : new UseAction.CheckVps(provider, server.Id, server.Name, install.Address);
+                    break;
+                default:
+                    if (server.Unfit(job, fleet, known) is not null || string.IsNullOrEmpty(server.Ipv4)) return null;
+                    action = new UseAction.CheckVps(provider, server.Id, server.Name, server.Ipv4);
+                    break;
+            }
+            taken.Clear();
+            wanted = null;
+            now = new View(Stage.Token, null, null, null, now.Use, null, [], [], null, false, false, now.Listing + 1, now.Lists);
+        }
+        Changed?.Invoke();
+        return action;
+    }
+
     /// <summary>**Make the server**: the new one, exactly as the step showed it, and nothing else. <paramref name="made"/>
     /// gets the new server's name right before its provider is asked for it, and again with the provider's id.
     /// <paramref name="hub"/>: the hub that the server is made for; none for the hub's own server of a first run, which
     /// is kept under the hub's address to be once it is on the private network. <paramref name="install"/> gets the server
     /// at its address on the private network, as root, when it joined. False when nothing was started.</summary>
-    public bool MakeNew(string? hub, Action<string, string?>? made, Func<InstallTarget, Task> install)
+    public bool MakeNew(string? hub, Action<string, string?>? made, Func<InstallTarget, Task> install) =>
+        MakeNew(hub, made, install, expectedListing: null);
+
+    /// <summary>**Make the server, guarded against a stale choice**: starts the build only when the step is still on
+    /// <see cref="Stage.Choosing"/> with no existing server chosen, and (when supplied) still on
+    /// <paramref name="expectedListing"/>, <paramref name="expectedProvider"/> and <paramref name="expectedOffer"/>,
+    /// checked atomically under the step's lock so switching projects, reloading the list or choosing another row while
+    /// waiting on the hub never creates the wrong server.</summary>
+    public bool MakeNew(string? hub, Action<string, string?>? made, Func<InstallTarget, Task> install,
+                        int? expectedListing, CloudProvider? expectedProvider = null, CloudOffer? expectedOffer = null)
     {
-        if (Now is not { Stage: Stage.Choosing, Chosen: null, Provider: not null, Offer: not null }) return false;
+        if (Now is not { Stage: Stage.Choosing, Chosen: null, Provider: not null, Offer: not null } before ||
+            (expectedListing is { } checkListing && before.Listing != checkListing) ||
+            (expectedProvider is { } checkProvider && before.Provider != checkProvider) ||
+            (expectedOffer is not null && before.Offer != expectedOffer))
+            return false;
         View? v = null;
         var run = Begin(x =>
         {
-            if (x is not { Stage: Stage.Choosing, Chosen: null, Provider: not null, Offer: not null }) return x;
+            if (x is not { Stage: Stage.Choosing, Chosen: null, Provider: not null, Offer: not null } ||
+                (expectedListing is { } listing && x.Listing != listing) ||
+                (expectedProvider is { } expected && x.Provider != expected) ||
+                (expectedOffer is not null && x.Offer != expectedOffer))
+                return x;
             v = x;
             return x with { Failure = null, Stopped = null, Stage = Stage.Making, KeyEnded = false };
         }, newChoice: false);

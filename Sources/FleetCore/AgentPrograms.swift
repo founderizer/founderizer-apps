@@ -60,16 +60,14 @@ public enum AgentPrograms {
         }
     }
 
-    /// The title of the welcome page's second way: "Let Claude Code or Codex do it", or nil when the way is not there.
-    public static func wayTitle(_ found: Set<Program>) -> String? {
-        names(found).map { String(l10n: "Let \($0) do it") }
-    }
+    /// The title of the page after the press: "Your setup prompt" (the approved Signal picture of 29 November 2026).
+    public static var pasteTitle: String { String(l10n: "Your setup prompt") }
 
-    /// The title of the page after the press: "Paste this in Claude Code or Codex", with the names of both when neither
-    /// was found (a look at that page with `-firstRunStep paste`).
-    public static func pasteTitle(_ found: Set<Program>) -> String {
+    /// **The line under that title: "Paste it into Claude Code or Codex."**, with the names of the programs on this
+    /// Mac, and of both when neither was found (a look at that page with `-firstRunStep paste`).
+    public static func pasteLine(_ found: Set<Program>) -> String {
         let names = names(found) ?? String(l10n: "Claude Code or Codex")
-        return String(l10n: "Paste this in \(names)")
+        return String(l10n: "Paste it into \(names).")
     }
 
     static func isHere(_ program: Program, home: URL, root: URL, disk: Disk) -> Bool {
@@ -111,12 +109,17 @@ public enum AgentPrograms {
 }
 
 /// **The one prompt that the welcome page copies for the owner's own agent** (the owner's yes of 14 November 2026 to
-/// the page after the press). The address is the guide's page on the website, in both languages.
+/// the page after the press). The address is the guide's page on the website, in both languages. "With network access
+/// outside your sandbox": Codex runs each command in a sandbox with no network, where the agent's first fetch of the
+/// page said "Could not resolve host" and it told the owner of a DNS fault (3 December 2026); with these words it names
+/// the sandbox, and an interactive Codex asks the owner for network access first.
 public enum AgentPrompt {
     public static let english = "Install the Founderizer admin MCP, then guide me through my fleet setup. "
-        + "Follow the instructions here: https://platform.founderizer.com/agent-install.md"
+        + "Follow the instructions here, with network access outside your sandbox: "
+        + "https://platform.founderizer.com/agent-install.md"
     public static let spanish = "Instala el MCP de administración de Founderizer y guíame en la configuración de mi "
-        + "equipo. Sigue las instrucciones de aquí: https://platform.founderizer.com/agent-install.md"
+        + "equipo. Sigue las instrucciones de aquí, con acceso a la red fuera de tu sandbox: "
+        + "https://platform.founderizer.com/agent-install.md"
 
     /// The prompt in the language that the app shows its words in (`Localized.bundle`): this is what is copied.
     public static var shown: String { prompt(language: language(of: Localized.bundle)) }

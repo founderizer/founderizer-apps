@@ -268,10 +268,10 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
         note.Foreground = model.Composer.NoteIsWarning ? Look.Orange : Look.Muted;
         note.Visibility = model.Composer.Note is null ? Visibility.Collapsed : Visibility.Visible;
         var composerKey = "agent:" + agent;
-        composer.ShowQuoteChips(model.Composer.Quotes.Select(q => (UIElement)new QuoteChipView(
+        composer.ShowQuoteChips(composerKey, model.Composer.Quotes, q => new QuoteChipView(
             q,
             (qid, reply) => source.UpdateQuote(composerKey, qid, reply),
-            qid => source.RemoveQuote(composerKey, qid)).View).ToList());
+            qid => source.RemoveQuote(composerKey, qid)).View);
         composer.ShowChips(model.Composer.Chips.Select(chip => (UIElement)new FileChipView(chip, Chip, Thumb(chip))).ToList());
         var tint = Look.Tint(MarkLook.Of(next.MarkOf(agent), AgentState.Online, moves: false));
         composer.Tint(tint.Fill, tint.Ink);
@@ -298,7 +298,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     {
         try
         {
-            Give(composer.Box.Text);
+            Give(composer.Text);
             await source.SendMessageAsync(agent);
         }
         finally
@@ -313,7 +313,7 @@ internal sealed class ChatPage : Grid, IPageView, IThreadContext
     /// stopped Send lost his words with no line.</summary>
     private void Sync(StoreState s)
     {
-        if (boxDraft.Take(composer.Box.Text, s.Drafts.GetValueOrDefault(agent, ""), s.Version) is not { } shown) return;
+        if (boxDraft.Take(composer.Text, s.Drafts.GetValueOrDefault(agent, ""), s.Version) is not { } shown) return;
         if (shown.Length == 0) composer.Clear();
         else composer.Load(shown);
     }

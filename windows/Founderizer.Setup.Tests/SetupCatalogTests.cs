@@ -77,6 +77,8 @@ public sealed partial class SetupCatalogTests
         foreach (var (name, text) in new[]
                  {
                      ("AiTitle", SetupScreens.AiTitle("%@")), ("AiDetail", SetupScreens.AiDetail("%@")), ("Checking", SetupScreens.Checking("%@")),
+                     ("FirstRunAiDetail", SetupScreens.FirstRunAiDetail("%@")), ("AiCardLine codex", SetupScreens.AiCardLine("codex")),
+                     ("AiCardLine claude", SetupScreens.AiCardLine("claude")),
                      ("WaitingFor", SetupScreens.WaitingFor("%@")), ("PasswordFor", SetupScreens.PasswordFor("%@", "%@")),
                      ("ManagersServer", SetupScreens.ManagersServer("%@")), ("MakeManagersServer", SetupScreens.MakeManagersServer("%@")),
                      ("CannotReadServer", AgentSetupModel.CannotReadServer("%@")),

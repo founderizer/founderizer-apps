@@ -7,6 +7,50 @@ import UniformTypeIdentifiers
 /// The file whose card shows over the page, by its path.
 private struct KnowledgeCardID: Identifiable { let id: String }
 
+/// **What Settings › Knowledge shows** (`KnowledgePage.shown`): its list, one file's card over the list (`deleting`:
+/// with the question of its Delete), or one file's reader in place of the list. One state, so that a Delete's
+/// question never stands without its card, and a card never over a reader.
+enum KnowledgeShown: Equatable {
+    case list
+    case card(String, deleting: Bool)
+    case reader(String)
+
+    /// The file whose reader shows.
+    var reader: String? { if case .reader(let path) = self { path } else { nil } }
+    /// The file whose card shows.
+    var card: String? { if case .card(let path, _) = self { path } else { nil } }
+    /// The file of the card or the reader.
+    var path: String? { reader ?? card }
+}
+
+/// The read of the file under the pointer (`KnowledgePage.readAhead`), in a box that SwiftUI does not observe.
+private final class KnowledgeReadAhead {
+    var task: Task<Void, Never>?
+}
+
+/// **Which agents read each file, worked out once for each reading of the profiles** (`KnowledgePage.users(of:)`): each
+/// row of the list, the file's card and its delete read the agents of one file, and each read parsed the knowledge
+/// section of every agent's profile. A profile is the same while its agent and its hash are.
+private final class KnowledgeReaders {
+    private var read: [(agent: String, sha256: String)] = []
+    private var byPath: [String: [AgentProfile]] = [:]
+
+    /// The profiles of `profiles` whose knowledge section lists `path`, in their order.
+    func users(of path: String, in profiles: [AgentProfile]) -> [AgentProfile] {
+        let same = profiles.count == read.count
+            && zip(profiles, read).allSatisfy { $0.agent == $1.agent && $0.sha256 == $1.sha256 }
+        if !same {
+            var made: [String: [AgentProfile]] = [:]
+            for profile in profiles {
+                for listed in Set(KnowledgeAccess.paths(profile.sections) ?? []) { made[listed, default: []].append(profile) }
+            }
+            byPath = made
+            read = profiles.map { ($0.agent, $0.sha256) }
+        }
+        return byPath[path] ?? []
+    }
+}
+
 /// Settings › Knowledge: the owner's files and pages (`knowledge/owner/` in the fleet repository), with a filter,
 /// Add file (a picker, or files dropped here) and Add URL. **A file's row is a Secrets row** (the owner's yes of 28
 /// October 2026 to D-5): its mark, its title and the agents that read it ("Atlas, Nova", or "No agent"); the row opens
@@ -27,10 +71,11 @@ struct KnowledgePage: View {
     /// A group of the agent's Can use: the heading with its +, and the rows with their −, or the empty card when the
     /// agent reads no file.
     var grouped = false
-    @State private var opened: String?
+    /// **What the page shows** (`KnowledgeShown`): its list, one file's card over it (with or without the question of
+    /// its Delete), or one file's reader in its place. They were three states (`opened`, `carded`, `deleting`) whose
+    /// mixes meant nothing: a Delete's question with no card, or a card and a reader at once.
+    @State private var shown = KnowledgeShown.list
     @Environment(\.colorSchemeContrast) private var contrast
-    /// The file whose card shows over the page.
-    @State private var carded: KnowledgeCardID?
     @State private var filter = ""
     /// The fleet's profiles for the chips. Each agent page filters this same response.
     private var profiles: [AgentProfile]? {
@@ -38,13 +83,22 @@ struct KnowledgePage: View {
     }
     @State private var addingURL = false
     @State private var address = ""
+    /// **The list's change on its way** (Add file, Add URL, a + or a −, Delete): its words show meanwhile, and the
+    /// controls wait. It ends only as its own change: one that a hub switch let go, or that a newer one replaced,
+    /// changes neither the words nor the line (the switch left "Adding…" over the new hub's list until the old add
+    /// ended).
+    private enum Change: Equatable {
+        case idle
+        case running(String, number: Int)
+    }
+    @State private var change = Change.idle
+    /// The number of the last change, so that an older one knows that it is no longer the page's.
+    @State private var changes = 0
     /// The change that waits for the hub, in words.
-    @State private var busy: String?
+    private var busy: String? { if case .running(let words, _) = change { words } else { nil } }
     @State private var message: (text: String, warning: Bool)?
     /// The system's own words for the last change or read the hub did not answer: behind its line, never in it.
     @State private var cause: String?
-    /// The file whose Delete waits for the owner's confirmation.
-    @State private var deleting: String?
     @State private var dropping = false
     /// The rows of the opened file whose words can be selected (a block, or a cell of a table): the row under the
     /// pointer and the row whose words he pressed last (`MessageText.selection`).
@@ -55,13 +109,22 @@ struct KnowledgePage: View {
         get { store.reading("knowledge.file.\(scope)") } nonmutating set { store.keep(newValue, as: "knowledge.file.\(scope)") }
     }
     @State private var fileError: String?
-    /// The read of the file under the pointer, before its click (`readAhead`).
-    @State private var ahead: Task<Void, Never>?
+    /// The read of the file under the pointer, before its click (`readAhead`), in a box that SwiftUI does not observe:
+    /// each move of the pointer onto a row and off it set it, and drew the whole page again.
+    @State private var ahead = KnowledgeReadAhead()
+    /// Which agents read each file, once for each reading of the profiles (`KnowledgeReaders`).
+    @State private var readersByPath = KnowledgeReaders()
+    /// One more at each change of the box's words: the id of their key check (`heldKeyCheck`), which compared the whole
+    /// file's words, up to a megabyte, at each draw.
+    @State private var draftWords = 0
     /// **The opened file's text in the app's text box** (owner feature `knowledge_edit`; the owner's yes of 5 November
     /// 2026 to "Pencil, then edit"): nil while the page shows the formatted text. The box saves itself when it loses
     /// the cursor, on the check mark and when the page goes away, as a role's words do (`RolePage`).
     @State private var draft: KnowledgeEdit?
     @State private var saveState: SaveState?
+    /// The number of the last save that showed "Saved": the moment after it takes away only its own mark, never the
+    /// "Saved" of a later save (of this file or of another one that opened within the 2 seconds).
+    @State private var savedMark = 0
     /// Why the last save of the box did not go, in the hub's words: the orange line under the box.
     @State private var problem: String?
     /// The save on its way: the next one waits for it, so two saves of one text never race.
@@ -148,6 +211,17 @@ struct KnowledgePage: View {
     }
 
     private var scope: String { agent ?? "fleet" }
+    /// The file whose reader shows, by its path; nil for the list (with or without a card).
+    private var opened: String? {
+        get { shown.reader }
+        nonmutating set { shown = newValue.map(KnowledgeShown.reader) ?? .list }
+    }
+    /// The file whose card shows over the page, for the modal: closing it goes back to the list.
+    private var carded: Binding<KnowledgeCardID?> {
+        Binding(get: { shown.card.map(KnowledgeCardID.init) }, set: { card in
+            if let card { shown = .card(card.id, deleting: false) } else if shown.card != nil { shown = .list }
+        })
+    }
     private var offered: Bool { store.state?.ui_features?.contains(KnowledgeClient.feature) == true }
     private var canChange: Bool { offered && store.writesNow && busy == nil }
     /// The agent's profile, on one agent's page; nil until it is read.
@@ -200,7 +274,7 @@ struct KnowledgePage: View {
                     if offered, scoped == nil, entries != nil, store.connectionError == nil { LoadingLine(String(l10n: "Reading the profile…")) }
                     // **Only a refusal, in the hub's words** (UI-PATTERNS: a footer carries what went wrong and nothing
                     // else): a + or a − that worked shows itself in the list. Under the card it is the card's.
-                    if carded == nil, message?.warning == true { status }
+                    if self.shown.card == nil, message?.warning == true { status }
                 }
             } else {
                 FleetPage("Knowledge") {
@@ -239,7 +313,7 @@ struct KnowledgePage: View {
                 }
             }
         }
-        .fleetModal(item: $carded) { card($0.id, entries: entries ?? []) }
+        .fleetModal(item: carded) { card($0.id, entries: entries ?? []) }
     }
 
     // MARK: a file's card
@@ -271,7 +345,7 @@ struct KnowledgePage: View {
                     IconButton(symbol: "eye", words: String(l10n: "Read \(entry.title)")) { readText(entry) }
                         .accessibilityIdentifier("knowledge-card-read")
                 }
-                Button("Done") { carded = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
+                Button("Done") { carded.wrappedValue = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("knowledge-card-done")
             }
             if let entry {
@@ -281,10 +355,10 @@ struct KnowledgePage: View {
                     VStack(alignment: .leading, spacing: 18) { readerLists(entry, agents: agents, readers: readers) }
                 }
                 status
-                if deleting == entry.path {
+                if shown == .card(entry.path, deleting: true) {
                     confirmation(entry)
                 } else {
-                    Button("Delete", role: .destructive) { deleting = entry.path; message = nil }
+                    Button("Delete", role: .destructive) { shown = .card(entry.path, deleting: true); message = nil }
                         .buttonStyle(FleetDangerButtonStyle()).disabled(!canChange)
                         .help("Delete \(entry.title) from your knowledge").accessibilityIdentifier("knowledge-card-delete")
                 }
@@ -333,10 +407,11 @@ struct KnowledgePage: View {
     /// **The eye of a file's card opens its text**: on the fleet's page, its reader here; from an agent's Can use, the
     /// reader of Settings › Knowledge, which takes the file from the store when it shows (`FleetStore.knowledgeRead`).
     private func readText(_ entry: KnowledgeEntry) {
-        carded = nil; deleting = nil; message = nil
+        message = nil
         if agent == nil {
-            opened = entry.path
+            shown = .reader(entry.path)
         } else {
+            shown = .list
             store.knowledgeRead = entry.path
             store.destination = .settings(.knowledge)
         }
@@ -425,7 +500,7 @@ struct KnowledgePage: View {
             }.buttonStyle(.plain).help("Read \(entry.title)").accessibilityIdentifier("knowledge-\(entry.path)")
                 .onHover { readAhead(entry, under: $0) }
             IconButton(symbol: "info.circle", words: String(l10n: "Show who reads \(entry.title)"), size: 14) {
-                message = nil; deleting = nil; carded = KnowledgeCardID(id: entry.path)
+                message = nil; shown = .card(entry.path, deleting: false)
             }.accessibilityIdentifier("knowledge-info-\(entry.path)")
         }
         .padding(.horizontal, FormMetrics.rowInset).frame(minHeight: FormMetrics.twoLineRow)
@@ -435,7 +510,7 @@ struct KnowledgePage: View {
     /// its end the − that takes the file back from this agent alone (the owner's yes of 3 November 2026). The − stands
     /// over the row, never inside its button, so its click is its own.
     private func agentRow(_ entry: KnowledgeEntry) -> some View {
-        Button { message = nil; deleting = nil; carded = KnowledgeCardID(id: entry.path) } label: {
+        Button { message = nil; shown = .card(entry.path, deleting: false) } label: {
             HStack(spacing: 12) {
                 IconTile(symbol: Self.symbol(entry))
                 VStack(alignment: .leading, spacing: 3) {
@@ -473,7 +548,8 @@ struct KnowledgePage: View {
                     "Delete “\(entry.title)”? Founderizer first removes it from the profile of \(users.joined(separator: ", ")).")
                 .font(FormMetrics.detail).foregroundStyle(FleetStyle.text).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            Button("Cancel") { deleting = nil }.buttonStyle(FleetOutlineButtonStyle())
+            Button("Cancel") { if shown == .card(entry.path, deleting: true) { shown = .card(entry.path, deleting: false) } }
+                .buttonStyle(FleetOutlineButtonStyle())
             Button("Delete", role: .destructive) { Task { await delete(entry) } }.buttonStyle(FleetDangerButtonStyle())
                 .disabled(!canChange).accessibilityIdentifier("knowledge-delete")
         }
@@ -562,7 +638,7 @@ struct KnowledgePage: View {
                     if draft != nil { return }
                 }
                 saveState = nil; problem = nil; keptKeys = []; asked = []; home = currentHome
-                taken[edit.path] = edit.saved; draft = edit
+                taken[edit.path] = edit.saved; draft = edit; draftWords &+= 1
             }
             .disabled(!canChange || saving(entry.path) || waitsForRead(entry.path))
             .accessibilityIdentifier("knowledge-edit")
@@ -582,7 +658,7 @@ struct KnowledgePage: View {
     private func editor(_ entry: KnowledgeEntry) -> some View {
         let box = keyBox(entry.path)
         return VStack(alignment: .leading, spacing: 10) {
-            TextEditor(text: Binding(get: { draft?.text ?? "" }, set: { draft?.text = $0 }))
+            TextEditor(text: Binding(get: { draft?.text ?? "" }, set: { if draft?.text != $0 { write($0) } }))
                 .font(FormMetrics.text)
                 // The words where they stood: the box's own 7 points of room come out of the row's inset.
                 .padding(.horizontal, FormMetrics.rowInset - 5 - 7).padding(.vertical, 10 - 7)
@@ -618,8 +694,8 @@ struct KnowledgePage: View {
         }
         // his words changed in the box: the view that shows them is the box's (also when it was not taken above, or
         // the view taken was the one that had the cursor before the box)
-        .onChange(of: draft?.text) { _, text in if let text { takeBoxView(showing: text) } }
-        .task(id: draft?.text) { await heldKeyCheck() }
+        .onChange(of: draftWords) { _, _ in if let text = draft?.text { takeBoxView(showing: text) } }
+        .task(id: draftWords) { await heldKeyCheck() }
         .keyPasteGuard(store: store, composer: typing && SecretEntryView.isOffered(by: store) ? box : nil)
         .ownWindow(boxWindow)
         // The question of a key goes with the box, so no other box waits behind it.
@@ -627,6 +703,12 @@ struct KnowledgePage: View {
             if store.heldKey?.composer == box { store.heldKey = nil }
             boxView.view = nil
         }
+    }
+
+    /// New words in the box: its key check runs again for them (`draftWords`).
+    private func write(_ text: String) {
+        draft?.text = text
+        draftWords &+= 1
     }
 
     /// The box has the cursor (`typing`): its window's first responder is the box's own text view (`boxView`). With
@@ -780,7 +862,7 @@ struct KnowledgePage: View {
                 var text = edit.text
                 cut = String(text[place])
                 text.removeSubrange(place)
-                draft?.text = text
+                write(text)
             }
             store.secretForm = SecretPreset(tell: tell, key: cut, kept: SecretValueKept())
         }
@@ -822,7 +904,7 @@ struct KnowledgePage: View {
         keptKeys.formUnion(KeyInText.all(in: KeyInText.savedForm(pasted)).map(String.init))
         view.insertText(pasted, replacementRange: place)
         // only over the very words that the paste read: the text view's own insert changed them already
-        if draft?.path == path, draft?.text == edit.text { draft?.text = text }
+        if draft?.path == path, draft?.text == edit.text { write(text) }
     }
 
     /// The page's height that is not the box's: its top and bottom margins, the header and the space under it.
@@ -886,7 +968,7 @@ struct KnowledgePage: View {
         guard kept.isChanged else { return }
         // the text read now is the one that the box compares with, also for words whose text was not known (round 4)
         taken[path] = fresh.saved
-        saveState = nil; problem = nil; keptKeys = []; asked = []; home = currentHome; draft = kept
+        saveState = nil; problem = nil; keptKeys = []; asked = []; home = currentHome; draft = kept; draftWords &+= 1
     }
 
     /// The texts that a key held and that no file will give back go: those of another hub or another generation of
@@ -1024,9 +1106,11 @@ struct KnowledgePage: View {
                 }
             }
             saveState = .saved
+            savedMark += 1
+            let mark = savedMark
             Task {
                 try? await Task.sleep(for: .seconds(2))
-                if saveState == .saved { saveState = nil }
+                if savedMark == mark, saveState == .saved { saveState = nil }
             }
             // The formatted text, its size and its "Changed" line, as the hub has them now.
             if here, let entry = store.state?.knowledge?.first(where: { $0.path == edit.path }) { await read(entry) }
@@ -1121,10 +1205,10 @@ struct KnowledgePage: View {
     /// only passes over the list, and never under a file that shows: its text is kept only while the list shows, or
     /// for the file that he opened meanwhile. A read that fails keeps nothing, and the file reads for itself as before.
     private func readAhead(_ entry: KnowledgeEntry, under pointer: Bool) {
-        ahead?.cancel(); ahead = nil
+        ahead.task?.cancel(); ahead.task = nil
         guard pointer, opened == nil, file?.path != entry.path, store.isFresh, let db = store.state?.db else { return }
         let hub = store.hub
-        ahead = Task {
+        ahead.task = Task {
             do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
             guard let read = try? await client.file(hub: hub, database: db, path: entry.path), !Task.isCancelled,
                   store.hub == hub, store.state?.db == db, opened == nil || opened == entry.path else { return }
@@ -1150,31 +1234,50 @@ struct KnowledgePage: View {
     private func add(_ urls: [URL]) async {
         guard canChange, let db = store.state?.db else { return }
         let hub = store.hub, installation = store.installation, keyCheck = store.state?.checksKnowledgeKeys == true
-        var added: [String] = [], refused: [String] = []
+        var added: [String] = [], refused: [String] = [], causes: [String] = []
         message = nil
+        let mine = begin("")
         for (index, url) in urls.enumerated() {
             let name = url.lastPathComponent
-            busy = urls.count == 1 ? String(l10n: "Adding \(name)…") : String(l10n: "Adding \(index + 1) of \(urls.count): \(name)…")
+            if isMine(mine) {
+                change = .running(urls.count == 1 ? String(l10n: "Adding \(name)…")
+                                  : String(l10n: "Adding \(index + 1) of \(urls.count): \(name)…"), number: mine)
+            }
             do {
                 let file = try await KnowledgeImport.file(of: url)
                 _ = try await client.add(hub: hub, database: db, client: installation, title: file.title,
                                          text: file.text, source: file.source, keyCheck: keyCheck)
                 added.append(name)
-            } catch { cause = Self.cause(error) ?? cause; refused.append("\(name): \(Self.reason(error))") }
+            } catch { if let why = Self.cause(error) { causes.append(why) }; refused.append("\(name): \(Self.reason(error))") }
         }
-        busy = nil
+        // The files that this add sent stay sent; the list's words and line are its own only while it is the page's.
+        guard isMine(mine) else { return }
+        change = .idle
+        if let why = causes.last { cause = why }
         let done = added.isEmpty ? [] : [String(l10n: "Added \(added.joined(separator: ", ")).")]
         message = ((done + refused).joined(separator: " "), !refused.isEmpty)
         await readProfiles()
         await store.refresh()
     }
 
+    /// A change of the list begins: its words show, and the controls wait. It gives the change's number.
+    private func begin(_ words: String) -> Int {
+        changes += 1
+        change = .running(words, number: changes)
+        return changes
+    }
+
+    /// The change `number` is still the page's: no hub switch let it go and no newer one began.
+    private func isMine(_ number: Int) -> Bool {
+        if case .running(_, let current) = change { current == number } else { false }
+    }
+
     private func addPage() async {
         guard canChange, let url = Self.pageAddress(address), let db = store.state?.db else { return }
         let hub = store.hub, installation = store.installation, keyCheck = store.state?.checksKnowledgeKeys == true
-        await run(String(l10n: "The hub reads \(url)…")) {
+        await run(String(l10n: "The hub reads \(url)…")) { isMine in
             let receipt = try await client.addPage(hub: hub, database: db, client: installation, url: url, keyCheck: keyCheck)
-            address = ""; addingURL = false
+            if isMine() { address = ""; addingURL = false }
             return String(l10n: "Added “\(receipt.title ?? receipt.path)”.")
         }
     }
@@ -1182,7 +1285,7 @@ struct KnowledgePage: View {
     private func setAvailable(_ on: Bool, entry: KnowledgeEntry, agent: String) async {
         guard canChange, let profile = profiles?.first(where: { $0.agent == agent }), let db = store.state?.db else { return }
         let hub = store.hub, installation = store.installation
-        await run(on ? String(l10n: "Adding “\(entry.title)” to the profile of \(agent.agentLabel)…") : String(l10n: "Removing “\(entry.title)” from the profile of \(agent.agentLabel)…")) {
+        await run(on ? String(l10n: "Adding “\(entry.title)” to the profile of \(agent.agentLabel)…") : String(l10n: "Removing “\(entry.title)” from the profile of \(agent.agentLabel)…")) { _ in
             try await client.setAvailable(on, path: entry.path, profile: profile, hub: hub, database: db, client: installation)
             return on ? String(l10n: "\(agent.agentLabel) now reads “\(entry.title)”.") : String(l10n: "\(agent.agentLabel) no longer reads “\(entry.title)”.")
         }
@@ -1192,29 +1295,35 @@ struct KnowledgePage: View {
     private func delete(_ entry: KnowledgeEntry) async {
         guard canChange, let db = store.state?.db else { return }
         let hub = store.hub, installation = store.installation, users = users(of: entry)
-        deleting = nil
-        await run(String(l10n: "Deleting “\(entry.title)”…")) {
+        if shown == .card(entry.path, deleting: true) { shown = .card(entry.path, deleting: false) }
+        await run(String(l10n: "Deleting “\(entry.title)”…")) { isMine in
             for profile in users {
                 try await client.setAvailable(false, path: entry.path, profile: profile, hub: hub, database: db, client: installation)
             }
             _ = try await client.delete(hub: hub, database: db, client: installation, path: entry.path)
-            if opened == entry.path { opened = nil }
-            if carded?.id == entry.path { carded = nil }
+            // The file's reader or card goes with it, on the page that asked for it.
+            if isMine(), shown.path == entry.path { shown = .list }
             return String(l10n: "Deleted “\(entry.title)”.")
         }
     }
 
     /// One change at the hub: `busy` shows its words meanwhile. Then the profiles and the state are read again.
-    private func run(_ words: String, _ work: () async throws -> String) async {
-        busy = words; message = nil
-        do { message = (try await work(), false) } catch { cause = Self.cause(error); message = (Self.reason(error), true) }
-        busy = nil
+    /// `work` is told whether the change is still the page's after its waits (`isMine`); only then does it change the
+    /// page, and only then does the change's line show.
+    private func run(_ words: String, _ work: @MainActor (_ isMine: @MainActor () -> Bool) async throws -> String) async {
+        let mine = begin(words); message = nil
+        let line: (text: String, warning: Bool), why: String?
+        do { line = (try await work { isMine(mine) }, false); why = nil } catch { line = (Self.reason(error), true); why = Self.cause(error) }
+        guard isMine(mine) else { return }
+        change = .idle
+        if line.warning { cause = why }
+        message = line
         await readProfiles()
         await store.refresh()
     }
 
     private func users(of entry: KnowledgeEntry) -> [AgentProfile] {
-        (profiles ?? []).filter { KnowledgeAccess.paths($0.sections)?.contains(entry.path) == true }
+        readersByPath.users(of: entry.path, in: profiles ?? [])
     }
 
     private static func reason(_ error: Error) -> String {
@@ -1239,7 +1348,12 @@ struct KnowledgePage: View {
 
     /// Reads the profiles every 15 seconds while the page shows, and again after 3 seconds when a read failed.
     private func poll() async {
-        opened = nil; deleting = nil; carded = nil
+        // A new hub or generation: nothing of the last one's page stays, and its change on its way ends as no change
+        // of this page's (`isMine`). The box's text goes with its reader, to its own hub (`leave`, `home`).
+        shown = .list
+        addingURL = false; address = ""
+        change = .idle; message = nil; cause = nil; fileError = nil
+        ahead.task?.cancel(); ahead.task = nil
         // The text that the eye of a file's card on an agent's Can use asked for (`readText`), or a press of the file's
         // badge in a request's words (`FleetStore.openCardLink`).
         if agent == nil, let path = store.knowledgeRead { store.knowledgeRead = nil; opened = path }

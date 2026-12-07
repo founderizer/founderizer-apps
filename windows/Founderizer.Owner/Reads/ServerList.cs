@@ -79,9 +79,30 @@ public sealed record ServerEntry(
     JsonElement? Load = null,
     JsonElement? Hardening = null,
     JsonElement? Access = null,
-    IReadOnlyList<string>? ModelProviders = null)
+    IReadOnlyList<string>? ModelProviders = null,
+    string? InstallEnded = null)
 {
     public bool IsMac => Kind == "mac";
+
+    /// <summary>Add agent's Other models card: a Linux server that the hub says takes such an agent.</summary>
+    public bool TakesModelAccounts => !IsMac && ModelProviders is { Count: > 0 };
+
+    /// <summary>The server's symbol name: desktop for a Mac, rack for a Linux server.</summary>
+    public string Symbol => IsMac ? "desktopcomputer" : "server.rack";
+
+    /// <summary>Whether the hub's report says that this server is a Linux machine: its kind is linux, or it has no kind
+    /// and the reading of one of its agents names a system that is not macOS.</summary>
+    public bool ReportsLinux(IEnumerable<MachineStatus> readings)
+    {
+        if (Kind is not null) return Kind == "linux";
+        var os = readings.FirstOrDefault(r => r.Machine == Name)?.Os;
+        if (os is not { ValueKind: JsonValueKind.Object } system ||
+            !system.TryGetProperty("name", out var nameValue) ||
+            nameValue.ValueKind != JsonValueKind.String)
+            return false;
+        var name = nameValue.GetString();
+        return !string.IsNullOrEmpty(name) && !name.StartsWith("macOS", StringComparison.Ordinal);
+    }
 
     /// <summary>The server's newest job when it prepares a provider for this agent, or null.</summary>
     public ServerJob? Preparation(string agent) => Job is { Kind: "prepare" } job && job.Agent == agent ? job : null;
@@ -150,6 +171,8 @@ public sealed record ServerJob(
 
     /// <summary>The rows of the install of an agent on a key or a model server, or null.</summary>
     public IReadOnlyList<string>? StepList => Lenient.Strings(Steps);
+    /// <summary>The AI label picked for an agent on a key or a model server, or null.</summary>
+    public string? ProviderLabelText => Lenient.Text(ProviderLabel);
     public string? CodeName => Lenient.Text(Code);
     /// <summary>The names that fill the words of its code (<c>provider</c>, <c>server</c>), or null (PC piece U5f).</summary>
     public IReadOnlyDictionary<string, string>? NameMap => Lenient.Texts(Names);

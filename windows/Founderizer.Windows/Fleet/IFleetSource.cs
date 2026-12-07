@@ -72,6 +72,12 @@ public interface IFleetSource : IAsyncDisposable
     /// he gave it, where its one Undo stands (HeldAnswer.Place).</summary>
     string? Hold(long need, CardAnswer answer, Page place);
 
+    /// <summary>A row of the clock's menu (owner feature `need_later`): the card goes aside until <paramref name="until"/>
+    /// and waits 5 seconds with Undo, its badge "Back at …", then goes to the hub through the outbox (OwnerStore.HoldLater).
+    /// False where it cannot wait: no hub, the hub without the feature, a time that is not ahead, or a card that is not
+    /// open.</summary>
+    bool HoldLater(long need, double until, Page place);
+
     /// <summary>Undo of the answer that waits on a card: it goes nowhere, and the card opens as it was.</summary>
     void Undo(long need);
 

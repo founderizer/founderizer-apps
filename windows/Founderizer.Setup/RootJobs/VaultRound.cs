@@ -655,7 +655,17 @@ public sealed class VaultRound : IVaultRound
     private async Task PoolsAsync(Round round)
     {
         if (round.Moved || reading?.FleetId is not { } fleet || reading.PoolDue.Count == 0) return;
-        var signing = new VaultSigning(round.Calls, f => f == fleet && round.Look(f) is { Found: OwnerKeyFound.Held, Key: { } key } ? key : null, clock);
+        // Mirror Mac GrantSigning.pools: only sign default_pool/unpool statements when central vault answers ok and
+        // matches this PC's pinned central vault key (CLI-01).
+        string? pin;
+        try { pin = pins.Recipient(round.Hub, fleet); }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException) { return; }
+        if (reading.Trusted(pin) is null) return;
+        var signing = new VaultSigning(
+            round.Calls,
+            f => f == fleet && round.Look(f) is { Found: OwnerKeyFound.Held, Key: { } key } ? key : null,
+            clock,
+            f => f == fleet ? pins.Recipient(round.Hub, f) : null);
         var sent = await signing.PoolsAsync(reading.PoolDue, round.Cancel).ConfigureAwait(false);
         if (sent > 0) round.Log($"the central vault took {sent} pool statements of the hub's default");
     }

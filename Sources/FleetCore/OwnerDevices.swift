@@ -252,13 +252,17 @@ public enum OwnerDevices {
     }
 
     /// The name that `team.json` holds, from the label that the owner typed: a-z, 0-9 and -, starting with a letter,
-    /// at most 31 characters, and not one that another device has. The owner never types it: it is the key of an
-    /// entry, not a name he uses.
+    /// 2 to 31 characters (`isName`), and not one that another device has. The owner never types it: it is the key of
+    /// an entry, not a name he uses. An accent goes ("Teléfono" is "telefono"), every other letter that is not a-z is a
+    /// hyphen, and a label that leaves less than two characters is "device": a name that `isName` refuses stopped the
+    /// form for good.
     public static func name(from label: String, taken: [String]) -> String {
-        let letters = label.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }
+        let plain = label.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .lowercased()
+        let letters = plain.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" }
         var stem = String(String(letters).split(separator: "-").joined(separator: "-").prefix(31))
         while let first = stem.first, !first.isLetter { stem.removeFirst() }
-        if stem.isEmpty { stem = "device" }
+        if stem.count < 2 { stem = "device" }
         guard taken.contains(stem) else { return stem }
         for number in 2...99 where !taken.contains("\(String(stem.prefix(28)))-\(number)") {
             return "\(String(stem.prefix(28)))-\(number)"

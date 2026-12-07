@@ -92,7 +92,12 @@ public enum AgentSetupFlow {
     /// **The end of its first setup**: signed in on its own server, with its standing session listed. Its chat takes
     /// the page then, and its first message comes in it like any other.
     public static func runs(_ agent: FleetAgent) -> Bool {
-        agent.placed && agent.signed_in == true && (agent.alive ?? "").split(separator: ",").contains("manager")
+        agent.placed && agent.signed_in == true && sessions(agent.alive).contains("manager")
+    }
+
+    /// The standing sessions in the hub's `alive` (`manager,chat`), each without the spaces around it.
+    static func sessions(_ alive: String?) -> Set<String> {
+        Set((alive ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
     }
 
     /// **A server it can go on**: one that the hub offers for a new agent and that has none yet. The hub moves an agent
@@ -169,8 +174,10 @@ public enum AgentSetupFlow {
         }
         if let login = machine?.login, login.isOpen { return .signIn(runtime: login.runtime) }
         if let switchingTo {
-            // A preparation of the other provider that failed sends him back to the providers, which say why.
-            if let job, job.kind == "prepare", job.runtime == switchingTo, job.state == "failed" { return .provider }
+            // A job for the other provider that failed (its preparation, or the install that the switch started) sends
+            // him back to the providers, which say why: else the page waited on "switching" for ever, as nothing on
+            // the machine would ever load that provider.
+            if let job, job.state == "failed", job.runtime == switchingTo { return .provider }
             if switchingTo != runtime || machine?.settings_pending == true || machine?.runtime.name != switchingTo {
                 return .switching(runtime: switchingTo)
             }

@@ -49,10 +49,30 @@ public final class SSHKeyLedger: @unchecked Sendable {
         /// The runs of the gate that the server refused (`SSHRun.refusedLogin`) since the app last put its key there.
         public var refused: Int = 0
 
+        /// **Where the account stands, as one closed state**: the fields of the file read together, so that a reader
+        /// never takes a `tried` or a count of refusals of an account that got in for one that still waits.
+        public enum Standing: Equatable, Sendable {
+            /// No run with the app's key alone got in yet: the last try (nil for none) and the refused runs since the
+            /// app last put its key there.
+            case unproven(tried: Double?, refused: Int)
+            /// A run with the app's key alone got in: each call is in app mode.
+            case plain(at: Double?)
+            /// A state that a later step wrote, which counts as a run that got in.
+            case later(String, at: Double?)
+        }
+
+        public var standing: Standing {
+            switch state {
+            case nil: .unproven(tried: tried, refused: refused)
+            case SSHKeyLedger.plain?: .plain(at: at)
+            case let other?: .later(other, at: at)
+            }
+        }
+
         /// Whether the gate runs for this account now: no run got in yet, the server refused fewer than `refusals`, and
         /// no run of the gate was tried in the last day. A try in the future (a clock that went back) does not hold it.
         public func provable(now: Double) -> Bool {
-            guard state == nil, refused < SSHKeyLedger.refusals else { return false }
+            guard case .unproven(let tried, let refused) = standing, refused < SSHKeyLedger.refusals else { return false }
             guard let tried else { return true }
             return now - tried >= SSHKeyLedger.again || now < tried
         }
@@ -84,8 +104,14 @@ public final class SSHKeyLedger: @unchecked Sendable {
     /// The row of one account, or nil.
     public func row(_ account: Account) -> Row? { rows().first { $0.account == account } }
 
-    /// Whether calls to this account are in app mode: a run with the app's key alone got in.
-    public func confined(_ account: Account) -> Bool { row(account)?.state != nil }
+    /// Whether calls to this account are in app mode: a run with the app's key alone got in. A read takes no lock: the
+    /// file is only ever renamed in whole (`change`), so a read finds the file before a change or after it.
+    public func confined(_ account: Account) -> Bool {
+        switch row(account)?.standing {
+        case .plain?, .later?: true
+        case .unproven?, nil: false
+        }
+    }
 
     /// Whether the gate runs for this account now (`Row.provable`). A ledger with no file runs none.
     public func provable(_ account: Account, now: Double) -> Bool {
@@ -97,7 +123,7 @@ public final class SSHKeyLedger: @unchecked Sendable {
     @discardableResult
     public func recordPlain(_ account: Account, now: Double) -> Bool {
         change(account) { entry in
-            guard entry["state"] as? String == nil else { return }
+            guard Self.unproven(entry) else { return }
             entry["state"] = Self.plain
             entry["at"] = now
             entry["tried"] = nil
@@ -110,7 +136,7 @@ public final class SSHKeyLedger: @unchecked Sendable {
     @discardableResult
     public func recordTried(_ account: Account, now: Double, refused: Bool = false) -> Bool {
         change(account) { entry in
-            guard entry["state"] as? String == nil else { return }
+            guard Self.unproven(entry) else { return }
             entry["tried"] = now
             if refused { entry["refused"] = ((entry["refused"] as? NSNumber)?.intValue ?? 0) + 1 }
         }
@@ -119,9 +145,11 @@ public final class SSHKeyLedger: @unchecked Sendable {
     /// The app put its key in that account again (`PasswordOnce`): the gate's tries and refusals start again.
     @discardableResult
     public func recordAdded(_ account: Account) -> Bool {
-        guard let row = row(account), row.state == nil, row.tried != nil || row.refused > 0 else { return false }
+        guard case .unproven(let tried, let refused)? = row(account)?.standing, tried != nil || refused > 0 else {
+            return false
+        }
         return change(account) { entry in
-            guard entry["state"] as? String == nil else { return }
+            guard Self.unproven(entry) else { return }
             entry["tried"] = nil
             entry["refused"] = nil
         }
@@ -130,10 +158,10 @@ public final class SSHKeyLedger: @unchecked Sendable {
     /// An app-mode run of a `plain` account was refused: it goes back to today's arguments, and the gate tries it again
     /// a day later. true only when it was `plain`; a later state belongs to its own step's rule.
     public func recordBack(_ account: Account, now: Double) -> Bool {
-        guard row(account)?.state == Self.plain else { return false }
+        guard case .plain? = row(account)?.standing else { return false }
         var back = false
         let written = change(account) { entry in
-            guard entry["state"] as? String == Self.plain else { return }
+            guard case .plain? = Self.row(entry)?.standing else { return }
             entry["state"] = nil
             entry["at"] = nil
             entry["tried"] = now
@@ -150,6 +178,12 @@ public final class SSHKeyLedger: @unchecked Sendable {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let accounts = object["accounts"] as? [[String: Any]] else { return [] }
         return accounts
+    }
+
+    /// Whether a row of the file, read again under the lock, still has no run that got in.
+    private static func unproven(_ entry: [String: Any]) -> Bool {
+        if case .unproven? = row(entry)?.standing { return true }
+        return entry["state"] == nil
     }
 
     static func row(_ entry: [String: Any]) -> Row? {

@@ -107,22 +107,12 @@ struct NeedAnswerBox: View {
     @Environment(\.colorSchemeContrast) private var contrast
     /// The owner chose to keep what looks like a key in this answer: no second question while it is there.
     @State private var keyAllowed = false
-    /// Owner feature `need_clarify` (API 1.272): Needs clarification is open, its field where its link stood.
-    @State private var clarifying = false
+    /// Owner feature `need_clarify` (API 1.272): **where Needs clarification stands, as one value** (`ClarifyFlow`):
+    /// closed, its field coming with the keys that wait for it, open, or his message on its way.
+    @State private var clarify = ClarifyFlow()
     /// His message under the card, until the hub has it.
     @State private var clarifyText = ""
-    /// It is on its way: the field waits for the hub's receipt.
-    @State private var clarifySending = false
     @FocusState private var clarifyFocused: Bool
-    /// He pressed the link now: the field takes the cursor once it stands.
-    @State private var cursorToClarify = false
-    /// He chose to keep what looks like a key in this message, as `keyAllowed` in his answer.
-    @State private var clarifyKeyAllowed = false
-    /// On a step, the keys that came while the field of Needs clarification had no cursor yet: they go to it once it
-    /// has the cursor (`key`, `awaitClarifyCursor`).
-    @State private var clarifyHeld: [NSEvent] = []
-    /// On a step, from the press of Needs clarification until the field's editor has the keys: the page's keys wait.
-    @State private var awaitingClarifyCursor = false
     /// **The card's own window, or nil in a chat** (`NeedWindows`): the chat's keys go to the field of the chat's card
     /// only (`FleetStore.clarifying`), so a card in its own window neither takes them nor changes where they go.
     @Environment(\.needWindow) private var cardWindow
@@ -164,7 +154,7 @@ struct NeedAnswerBox: View {
     private var clarifyWords: String { clarifyText.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// As the hub counts a message: code points, not the characters that he sees (`OwnerCommand.needTalk`).
     private var canClarify: Bool {
-        store.canWrite(in: .need(need.id)) && !clarifySending && !clarifyWords.isEmpty
+        store.canWrite(in: .need(need.id)) && !clarify.sending && !clarifyWords.isEmpty
             && clarifyWords.unicodeScalars.count <= NeedTalk.most
     }
     /// **His unsent message under each card, in memory only** (as the key card's words, `SecretRequestForm`): the
@@ -434,6 +424,7 @@ struct NeedAnswerBox: View {
                     .padding(.bottom, 4)
                     .onAppear { proposalDraft = proposal.text ?? "" }
                     .onChange(of: need.id) { _, _ in proposalDraft = need.proposal?.text ?? "" }
+                    .onChange(of: store.secretRefusals) { _, _ in proposalDraft = need.proposal?.text ?? "" }
             }
             if need.choices.isEmpty {
                 // **One look for an answer option** (T-22): the app's own three replies are rows like the ones an
@@ -531,8 +522,8 @@ struct NeedAnswerBox: View {
                     TextField("Your answer", text: text, axis: .vertical)
                         .focused($focused)
                         .accessibilityIdentifier("owner-answer")
-                        .onKeyPress(keys: [.return], phases: .down) { press in
-                            if press.modifiers.contains(.shift) { return .ignored }
+                        .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                            if let kept = ComposerReturn.keeps(press) { return kept }
                             guard canSend || typedOption != nil else { return .handled }
                             sendAnswer()
                             return .handled
@@ -586,7 +577,7 @@ struct NeedAnswerBox: View {
             // the chat's composer.
             // owner feature need_clarify: the quiet link Needs clarification under his answer, and its field in its place
             if clarifies && atFirst {
-                if clarifying { clarifyBox } else { clarifyLink }
+                if clarify.isOpen { clarifyBox } else { clarifyLink }
             }
         }
         .coordinateSpace(.named(Self.space))
@@ -600,6 +591,14 @@ struct NeedAnswerBox: View {
             // the options that he had ticked, on a card whose answer he took back (`AnswerHolds.undo`)
             let back = AnswerHolds.shared.restoredTicks(of: need.id)
             if !back.isEmpty { ticked = back }
+        }
+        // The chat's route to this card's field goes with the card, else the chat's next keys and its box wait for a
+        // field that is not there. A guard for an order that no test makes: a card that goes before its field came
+        // into the view, whose own `.onDisappear` never comes (after a page change right after the press, it comes).
+        .onDisappear { if clarify.isOpen { leaveClarify() } }
+        .onChange(of: store.secretRefusals) { _, _ in
+            clarifyText = ""
+            Self.clarifyDrafts = [:]
         }
         // in the card's own window only: the window's keys wait for the field of Needs clarification (`holdWindowKeys`)
         .modifier(ClarifyWindowKeysPlace(keys: cardWindow == nil ? nil : windowKeys))
@@ -620,8 +619,7 @@ struct NeedAnswerBox: View {
         // before the field took them, and "2" and Return pressed option 2): a key waits and goes to the field once it
         // has the cursor, so a number marks no option and Return presses none (`awaitClarifyCursor`). After that the
         // page's keys are as before, also after Escape leaves the field.
-        if awaitingClarifyCursor {
-            clarifyHeld.append(event)
+        if clarify.hold(event) {
             clarifyFocused = true
             return true
         }
@@ -940,8 +938,8 @@ extension NeedAnswerBox {
     /// click of a double-click on the request before this one (`SecondClick`).
     private func openClarify() {
         guard !(onStep && SecondClick.isNow) else { return }
-        clarifying = true
-        cursorToClarify = true
+        // a step's keys and the card's own window's wait for the field's editor; a chat's go by its own route
+        clarify.open(keysWait: onStep || cardWindow != nil)
         // **The keys leave the field that has them at once, and the next ones are the card's** (the owner, 21 November
         // 2026, of his first message under a card: "I clicked on discuss and typed, dont remember where"; his words went
         // to the chat's box, which kept the keys until the field came): until this field takes them, a chat sends a key
@@ -950,7 +948,12 @@ extension NeedAnswerBox {
         if let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isKeyWindow), window.firstResponder is NSTextView {
             window.makeFirstResponder(nil)
         }
-        if onStep { awaitClarifyCursor() } else if cardWindow == nil { store.clarifying = (need.id, clarifyText) } else {
+        if onStep {
+            // the field's wait for its editor starts with the field (`clarifyBox`, `awaitClarifyCursor`)
+        } else if cardWindow == nil {
+            store.clarifying = (need.id, clarifyText)
+            store.clarifyAwaitsCursor = need.id     // until the field first has the cursor (`clarifyHoldsBox`)
+        } else {
             holdWindowKeys()
         }
     }
@@ -962,42 +965,42 @@ extension NeedAnswerBox {
     /// order once the field has the cursor (`awaitClarifyCursor`). A key of another window is not the card's, and a
     /// shortcut, Escape, Return and Tab do what they did. The chat's route (`FleetStore.clarifying`) stays the chat card's.
     private func holdWindowKeys() {
-        windowKeys.hold(while: { awaitingClarifyCursor }) { event in
-            clarifyHeld.append(event)
-            clarifyFocused = true
+        windowKeys.hold(while: { clarify.keysWait }) { event in
+            if clarify.hold(event) { clarifyFocused = true }
         }
-        awaitClarifyCursor(in: windowKeys.window)
     }
 
-    /// The chat's open Needs clarification field is no longer this one (sent, closed, or gone from the chat). Never
-    /// from the card's own window, whose field the chat's keys do not reach.
+    /// The chat's open Needs clarification field is no longer this one (sent, closed, or gone from the chat, also
+    /// before it drew). Never from the card's own window, whose field the chat's keys do not reach.
     private func leaveClarify() {
-        if cardWindow == nil, store.clarifying?.need == need.id { store.clarifying = nil }
+        guard cardWindow == nil, store.clarifying?.need == need.id else { return }
+        store.clarifying = nil
+        store.clarifyAwaitsCursor = nil
     }
 
     /// **On a step, the page's keys wait for the field until its editor has the keys**, up to 2 s at the pace of a draw,
     /// as a chat's box waits for its field (`ComposerCaret`): then the keys that waited go to it, first in the queue and
     /// in their order, and the page leaves a key to a field that has the cursor (`PageKeys`). A field that never takes
-    /// the cursor drops them, so that no key of his words reaches the options. `own`: the card's own window, whose field
-    /// it waits for while that window has the keyboard (`holdWindowKeys`); nil on a step, the key window.
-    private func awaitClarifyCursor(in own: NSWindow? = nil) {
-        awaitingClarifyCursor = true
-        Task { @MainActor in
-            for _ in 0..<100 {
-                guard awaitingClarifyCursor else { return }
-                if let window = own ?? NSApp.keyWindow ?? NSApp.windows.first(where: \.isKeyWindow), window.isKeyWindow,
-                   let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
-                    awaitingClarifyCursor = false
-                    let keys = clarifyHeld
-                    clarifyHeld = []
-                    for key in keys.reversed() { NSApp.postEvent(key, atStart: true) }
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(20))
+    /// the cursor drops them, so that no key of his words reaches the options. In the card's own window it waits for
+    /// that window's field while the window has the keyboard (`holdWindowKeys`); on a step, the key window's.
+    ///
+    /// **Only this field's editor ends the wait**: the window's field editor while this field has the focus and Your
+    /// answer has not. Any field editor ended it, so the keys that waited went into the field that had the cursor then.
+    /// It runs as the field's own task (`clarifyBox`), so the field's leave ends it, and the window's watch ends with it.
+    private func awaitClarifyCursor() async {
+        let own = cardWindow == nil ? nil : windowKeys.window
+        defer { windowKeys.stop() }
+        for _ in 0..<100 {
+            guard clarify.keysWait else { return }
+            if let window = own ?? NSApp.keyWindow ?? NSApp.windows.first(where: \.isKeyWindow), window.isKeyWindow,
+               let editor = window.firstResponder as? NSTextView, editor.isFieldEditor, clarifyFocused, !focused {
+                for key in clarify.cursorCame().reversed() { NSApp.postEvent(key, atStart: true) }
+                return
             }
-            awaitingClarifyCursor = false
-            clarifyHeld = []
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
         }
+        // no cursor came: the keys that waited go nowhere
+        _ = clarify.cursorCame()
     }
 
     /// **The field of Needs clarification**, as the key card's: the box of his answer with no files and no replies, its
@@ -1009,15 +1012,15 @@ extension NeedAnswerBox {
                 KeyHoldBanner(hold: held.hold, agent: need.by, narrow: cardWindow != nil) {
                     saveHeldKey(held, words: $clarifyText)
                 } goOn: {
-                    keepHeldKey(held, words: $clarifyText, allowed: $clarifyKeyAllowed)
+                    keepHeldKey(held, words: $clarifyText, allowed: $clarify.keyAllowed)
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
                 TextField(String(l10n: "Message to \(need.by.agentLabel)"), text: $clarifyText, axis: .vertical)
                     .focused($clarifyFocused)
                     .accessibilityIdentifier("need-clarify-words-\(need.id)")
-                    .onKeyPress(keys: [.return], phases: .down) { press in
-                        if press.modifiers.contains(.shift) { return .ignored }
+                    .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                        if let kept = ComposerReturn.keeps(press) { return kept }
                         sendClarify()
                         return .handled
                     }
@@ -1031,9 +1034,9 @@ extension NeedAnswerBox {
                         Self.clarifyDrafts[clarifyDraftKey] = kept.isEmpty || KeyInText.contains(now) ? nil : now
                         guard guards else { return }
                         if !KeyInText.contains(now) {
-                            clarifyKeyAllowed = false
+                            clarify.keyAllowed = false
                             if store.heldKey == HeldKey(composer: clarifyGuardKey, hold: .text) { store.heldKey = nil }
-                        } else if !clarifyKeyAllowed && store.heldKey == nil {
+                        } else if !clarify.keyAllowed && store.heldKey == nil {
                             store.heldKey = HeldKey(composer: clarifyGuardKey, hold: .text)
                         }
                     }
@@ -1052,42 +1055,58 @@ extension NeedAnswerBox {
             .onTapGesture { clarifyFocused = true }
             .keyPasteGuard(store: store, composer: clarifyFocused && guards ? clarifyGuardKey : nil)
             // while it goes: his words stand, and nothing takes a second send
-            .disabled(clarifySending)
+            .disabled(clarify.sending)
         }
         // The cursor comes once the field stands, as the key card's field takes it: set in the press that makes the
         // field, it could stay where it was.
-        .task { if cursorToClarify { clarifyFocused = true; cursorToClarify = false } }
+        .task {
+            guard clarify.cursorComing else { return }
+            clarifyFocused = true
+            clarify.cursorAsked()
+        }
+        // the keys that wait for this field's editor (`awaitClarifyCursor`): the field's leave cancels the wait
+        .task(id: clarify.keysWait) { if clarify.keysWait { await awaitClarifyCursor() } }
         // a key that the chat would have sent to its box (`FleetStore.clarifyKeys`): this field takes the keyboard
         .onChange(of: store.clarifyKeys) { _, _ in
             if cardWindow == nil, store.clarifying?.need == need.id { clarifyFocused = true }
         }
-        .onDisappear { leaveClarify(); clarifyHeld = []; awaitingClarifyCursor = false }
+        // its first cursor: from now on the chat's box takes the keyboard when the window or a correction gives it
+        .onChange(of: clarifyFocused) { _, focused in
+            if focused, cardWindow == nil, store.clarifyAwaitsCursor == need.id { store.clarifyAwaitsCursor = nil }
+        }
+        .onDisappear {
+            leaveClarify()
+            clarify.fieldWent()
+            windowKeys.stop()
+        }
     }
 
     /// His message goes to the manager, and the item stays open (`OwnerCommand.needTalk`). Once the hub has it, the
     /// field goes and the link comes back; his message stands in the card's talk from the next reading.
     private func sendClarify() {
         guard !(onStep && SecondClick.isNow), canClarify else { return }
-        if guards && !clarifyKeyAllowed && KeyInText.contains(clarifyText) {
+        if guards && !clarify.keyAllowed && KeyInText.contains(clarifyText) {
             store.heldKey = HeldKey(composer: clarifyGuardKey, hold: .text)
             return
         }
         let words = clarifyWords, command = OwnerCommand.needTalk(need: need.id)
-        clarifySending = true
+        guard clarify.send() else { return }
         Task {
             let sent = await store.command(command, note: words)
             // **Gone from the field once the outbox has it**: a request that the hub did not confirm yet goes again from
             // the outbox (its line says so), and words left here would go a second time with a second Send. Words that
             // the hub refused stay here, with the request line's reason.
-            if sent || store.outboxRequests.contains(where: { $0.command == command && $0.refusal == nil }) {
+            let gone = sent || store.outboxRequests.contains(where: { $0.command == command && $0.refusal == nil })
+            if gone {
                 clarifyText = ""
                 // the field at the card's foot goes: in a chat, the card keeps its top where it shows (`FoldBox.shrinks`)
-                if clarifying { chatFolds?.shrinks(need.id, pressedOver: false, motion: nil) }
-                clarifying = false
+                if clarify.isOpen { chatFolds?.shrinks(need.id, pressedOver: false, motion: nil) }
                 leaveClarify()
                 Self.clarifyDrafts[clarifyDraftKey] = nil
+                // the field's question of a key goes with the field, whose words it was about (`ClarifyFlow.sent`)
+                if store.heldKey?.composer == clarifyGuardKey { store.heldKey = nil }
             }
-            clarifySending = false
+            clarify.sent(gone: gone)
         }
     }
 
@@ -1102,10 +1121,110 @@ extension NeedAnswerBox {
         Self.clarifyDrafts = Self.clarifyDrafts.filter {
             !$0.key.hasPrefix(here) || open.contains($0.key) || leftOut && !shown.contains($0.key)
         }
-        if clarifies, !clarifying, let draft = Self.clarifyDrafts[clarifyDraftKey] {
+        if clarifies, !clarify.isOpen, let draft = Self.clarifyDrafts[clarifyDraftKey] {
             clarifyText = draft
-            clarifying = true
+            clarify.restore()
         }
+    }
+}
+
+/// **Needs clarification under a card, as one closed value** (`NeedAnswerBox`, owner feature `need_clarify`). It took
+/// six values that had to change together (open, on its way, the cursor to come, the keys that waited, their wait, and
+/// his choice to keep a key), and the field's close left his choice to keep a key standing for the next message.
+///
+/// - `closed` → `opening` by his press (`open`): the field stands and takes the cursor; `keysWait` on a step and in the
+///   card's own window, whose keys wait for its editor (`hold`), held in their order.
+/// - `closed` → `open` with his unsent words of an earlier look (`restore`).
+/// - `opening` → `open` once the cursor was asked for (`cursorAsked`, a chat), once its editor has the keys
+///   (`cursorCame`, which gives the keys that waited), or when the field goes (`fieldWent`; the keys go nowhere).
+/// - `opening` or `open` → `sending` (`send`) → `closed` once the outbox has his message, else `open` (`sent`).
+/// - his choice to keep a key holds for the field's words until they hold none, and never past `closed`.
+struct ClarifyFlow {
+    enum Phase {
+        case closed
+        case opening(keysWait: Bool, held: [NSEvent])
+        case open
+        case sending
+    }
+
+    private(set) var phase = Phase.closed
+    /// He chose to keep what looks like a key in this message, as `keyAllowed` in his answer: only while the field
+    /// stands.
+    var keyAllowed = false {
+        didSet { if case .closed = phase { keyAllowed = false } }
+    }
+
+    /// The field stands (its link does not).
+    var isOpen: Bool {
+        if case .closed = phase { false } else { true }
+    }
+
+    /// His message is on its way: the field waits for the outbox.
+    var sending: Bool {
+        if case .sending = phase { true } else { false }
+    }
+
+    /// The field takes the cursor as it comes.
+    var cursorComing: Bool {
+        if case .opening = phase { true } else { false }
+    }
+
+    /// The keys of the step or of the card's own window wait for the field's editor.
+    var keysWait: Bool {
+        if case .opening(true, _) = phase { true } else { false }
+    }
+
+    /// His press of the link.
+    mutating func open(keysWait: Bool) {
+        guard case .closed = phase else { return }
+        phase = .opening(keysWait: keysWait, held: [])
+    }
+
+    /// His unsent words come back with the card.
+    mutating func restore() {
+        guard case .closed = phase else { return }
+        phase = .open
+    }
+
+    /// A key that came before the field's editor: it waits for it. False where no key waits.
+    mutating func hold(_ event: NSEvent) -> Bool {
+        guard case .opening(true, let held) = phase else { return false }
+        phase = .opening(keysWait: true, held: held + [event])
+        return true
+    }
+
+    /// The cursor was asked for: a field whose keys do not wait is open now.
+    mutating func cursorAsked() {
+        if case .opening(false, _) = phase { phase = .open }
+    }
+
+    /// The field's editor has the keys, or never will: the field is open, and the keys that waited, in their order.
+    mutating func cursorCame() -> [NSEvent] {
+        guard case .opening(_, let held) = phase else { return [] }
+        phase = .open
+        return held
+    }
+
+    /// The field went before its editor had the keys: the keys that waited go nowhere.
+    mutating func fieldWent() { _ = cursorCame() }
+
+    /// His Send: true when the message may go now.
+    mutating func send() -> Bool {
+        switch phase {
+        case .opening, .open:
+            phase = .sending
+            return true
+        case .closed, .sending:
+            return false
+        }
+    }
+
+    /// His message went into the outbox (`gone`), and the field closes with its choice to keep a key; else it stays,
+    /// with his words.
+    mutating func sent(gone: Bool) {
+        guard case .sending = phase else { return }
+        phase = gone ? .closed : .open
+        if gone { keyAllowed = false }
     }
 }
 
@@ -1246,6 +1365,66 @@ struct NeedAnswerGiven: View {
     }
 }
 
+/// **A request card's fold and the answer that it follows, as one closed value** (`NeedRequestCard`). Three values
+/// changed in step before (the long part, the answer that it saw go, the fold of a held answer), and the answer that
+/// it saw go stayed after the hub refused it, so a later close of the request elsewhere left an opened card open.
+///
+/// - The long part: nil as the card starts (closed in a chat, open in its window), else as he set it (`open`); it
+///   closes when his answer goes (`answerGoes`) and when the request closes with no answer that the card saw go.
+/// - `Answer`: `none` → `waiting` while his answer waits its 5 seconds or goes out of that wait (`answerWaits`) →
+///   `sent` once the outbox has it (`answerGoes`), or `none` when it went nowhere; `sent` → `none` when that answer is
+///   no answer on its way while the request is open (`answerDropped`: refused, or dropped).
+struct NeedCardFold: Equatable {
+    enum Answer: Equatable {
+        /// No answer of his that the card follows.
+        case none
+        /// His answer waits, or goes out of its wait: the card stays folded, also with its long part open.
+        case waiting
+        /// His answer as the outbox saved it, kept until the reading says the request is answered.
+        case sent(PendingRequest)
+    }
+
+    /// He opened or closed the card's long part, or nil for the card as it starts.
+    private(set) var opened: Bool?
+    private(set) var answer = Answer.none
+
+    /// His answer as the outbox saved it, that the card saw go.
+    var sent: PendingRequest? {
+        if case .sent(let request) = answer { request } else { nil }
+    }
+
+    /// The card folded while his answer waited, and that answer goes now.
+    var foldedByWait: Bool { answer == .waiting }
+
+    /// His press on the title, Details or the folded card.
+    mutating func open(_ open: Bool) { opened = open }
+
+    /// **His answer is in the outbox**: a card that he opened folds when his answer goes, once for each answer.
+    mutating func answerGoes(_ request: PendingRequest) {
+        if sent?.requestID != request.requestID { opened = false }
+        answer = .sent(request)
+    }
+
+    /// His answer waits, or its wait ended: with no answer on its way then (Undo, a send that went nowhere), the card
+    /// is as he had it.
+    mutating func answerWaits(_ waits: Bool, onItsWay: Bool) {
+        if waits { answer = .waiting } else if !onItsWay, answer == .waiting { answer = .none }
+    }
+
+    /// The answer that it saw go is no answer on its way while the request is open.
+    mutating func answerDropped() {
+        if case .sent = answer { answer = .none }
+    }
+
+    /// **The request closed**: an answer that the card did not see go (a key's form, his phone, a tool of the app)
+    /// folds a card that he had opened; one that he opens after his own answer went stays as he has it.
+    mutating func requestClosed() {
+        guard sent == nil else { return }
+        opened = false
+        answer = .none
+    }
+}
+
 /// One request in the chat of the agent that asked it (D-7): the title, the first lines of it, and its answer where it
 /// is read. The rest opens with one click, so a long request does not fill the column. On Needs you the same request
 /// is a card of the lane and the request at hand (`NeedsBoard`), which share its answers (`NeedAnswerBox`) and its
@@ -1278,11 +1457,12 @@ struct NeedRequestCard: View {
     /// chat: there it has no icon to open a window, its long part is open from the start, the window's ground is its
     /// fill and it draws no edge, its names open their pages through the window, and it tells the window its key save.
     @Environment(\.needWindow) private var cardWindow
-    /// He opened or closed the card's long part, or nil for the card as it starts: closed in a chat, open in a window.
-    @State private var opened: Bool?
+    /// **The card's fold and the answer that it follows, as one value** (`NeedCardFold`): his long part, his answer
+    /// that the card saw go, and the fold that his held answer keeps.
+    @State private var fold = NeedCardFold()
     private var expanded: Bool {
-        get { opened ?? (cardWindow != nil) }
-        nonmutating set { opened = newValue }
+        get { fold.opened ?? (cardWindow != nil) }
+        nonmutating set { fold.open(newValue) }
     }
     /// **In a chat, a press inside the card that makes it shorter keeps what stands over it where it stands**
     /// (`FoldRoom.shrinks`; the review of 1 December 2026): the card says it to the chat in the update of the press,
@@ -1303,7 +1483,7 @@ struct NeedRequestCard: View {
     }
     /// His answer as the outbox saved it, kept from the frame it went until the reading says the request is answered
     /// (`WordsOnTheirWay`): the store lets the request go with its receipt, a round trip before that reading.
-    @State private var sent: PendingRequest?
+    private var sent: PendingRequest? { fold.sent }
     /// **His key save on this card**, as its form tells it (`KeySaveCard`): the card stands as its title and the ring,
     /// then the check, and folds once the check has drawn itself.
     @State private var keySave = KeySaveCard()
@@ -1331,7 +1511,7 @@ struct NeedRequestCard: View {
     private var answerWaits: Bool { holding != nil || AnswerHolds.shared.leaving(need, in: store) != nil }
     /// The card folded while his answer waited, and that answer went: it stays folded until the answer on its way
     /// closes its long part (`sent`), with no frame of the opened card between the end of the wait and that close.
-    @State private var foldedByWait = false
+    private var foldedByWait: Bool { fold.foldedByWait }
     /// **Undo stands at the end of the folded card's line while his answer waits, where the mark will stand**
     /// (`undoOnLine`; his yes of 21 November 2026), in a chat too, for an answer given on that chat's page: the owner,
     /// 26 November 2026, of the badge at the foot of the sidebar: "it is very far from where I clicked, it should be
@@ -1352,9 +1532,11 @@ struct NeedRequestCard: View {
     /// **The turning mark, the orange mark and the gray mark of his pause open the task** (his "Both (Recommended)",
     /// "Yes, open task" and "Gray pause, as the row", 21 November 2026): its panel, with Resume, Stop and the guidance
     /// box. The check and the red mark open nothing.
-    private var markOpensTask: Bool {
-        guard holding == nil, onItsWay == nil, answeredTask != nil else { return false }
-        switch store.answered(need).mark {
+    private var markOpensTask: Bool { markOpensTask(store.answered(need)) }
+    /// The same, for the answered mark and task that the store gave once (`FleetStore.answered`).
+    private func markOpensTask(_ answered: (mark: AnsweredMark, task: FleetTask?)) -> Bool {
+        guard answered.task != nil, holding == nil, onItsWay == nil else { return false }
+        switch answered.mark {
         case .working(_, let agent?, _): return !agent.isEmpty
         case .attention, .paused: return true
         default: return false
@@ -1364,7 +1546,8 @@ struct NeedRequestCard: View {
     /// panel (`TaskHoldControls`), on a task that the hub can pause and that no hold holds. After it the mark is the
     /// orange paused mark of the task's row, and Pause goes.
     private var pausable: FleetTask? {
-        guard markOpensTask, case .working = store.answered(need).mark, let task = answeredTask,
+        let answered = store.answered(need)
+        guard case .working = answered.mark, let task = answered.task, markOpensTask(answered),
               TaskHoldControls.shows(task, in: store.state),
               !(store.state?.holds?.contains { $0.task == task.id && $0.state != "released" } ?? false) else { return nil }
         return task
@@ -1496,20 +1679,25 @@ struct NeedRequestCard: View {
                 // **A card that he opened (Details, Show all) folds too when his answer goes**: the fold is where
                 // the chat says his answer, and the whole card says it only once the reading has it. His words
                 // showed nowhere for that round trip.
-                if sent?.requestID != request.requestID { expanded = false; foldedByWait = false }
-                sent = request
+                fold.answerGoes(request)
             }
+        }
+        // **His answer that the card saw go is his answer no more** (the hub refused it, or it was dropped) while the
+        // request stays open: the card forgets it, so the request's later close elsewhere folds the card, as for an
+        // answer that it did not see go. It kept that answer, and stood opened when he answered on his phone.
+        .onChange(of: store.answerOnItsWay(to: need, kept: sent) == nil) { _, none in
+            if none, need.isOpen { fold.answerDropped() }
         }
         // An answer that this card did not see go (the form of a key or a login, his phone, a tool of the app): a
         // card that he had opened folds with the reading that brings it. One that he opens after his own answer
         // went stays as he has it.
         .onChange(of: need.isOpen) { _, open in
-            if !open, sent == nil { expanded = false; foldedByWait = false }
+            if !open { fold.requestClosed() }
         }
         // His answer waits: the card stays folded past the wait's end while that answer goes (`foldedByWait`); Undo,
         // or a send that went nowhere, gives the card back as he had it.
         .onChange(of: answerWaits) { _, waits in
-            if waits { foldedByWait = true } else if onItsWay == nil { foldedByWait = false }
+            fold.answerWaits(waits, onItsWay: onItsWay != nil)
         }
         // The check of his key save draws itself and goes quiet; then the folded card, with that check at rest, may
         // take the card's place.
@@ -1607,12 +1795,12 @@ struct NeedRequestCard: View {
                 .buttonStyle(.plain).font(FormMetrics.detail.weight(.medium)).foregroundStyle(FleetStyle.link)
                 .pointerStyle(.link)
                 .accessibilityIdentifier("need-undo-\(need.id)")
-        } else if pausable != nil {
+        } else if let task = pausable {
             Spacer(minLength: 8)
             // the task panel's Pause, at the size of the line, so the card keeps its height when it comes and goes, and
             // its press reaches nothing of the title's line over it (review)
             IconButton(symbol: "pause", words: String(l10n: "Pause"), size: 10, side: 20, tint: FleetStyle.text) { pause() }
-                .disabled(pausable.map { store.canWrite(in: .task($0.id)) } != true)
+                .disabled(!store.canWrite(in: .task(task.id)))
                 .accessibilityIdentifier("need-pause-\(need.id)")
         }
     }
@@ -2225,18 +2413,30 @@ struct NeedProposalBox: View {
 
 /// **Later button and popover** (owner feature `need_later`, API 1.428; the owner's "Yes, build Later and rename Not now
 /// to Skip", 2 December 2026): clock icon beside "Open in its own window" that opens wake-time presets and holds the
-/// snooze for 5 seconds with Undo (`AnswerHolds.holdLater`). When viewing a snoozed card, also offers "Bring back now".
+/// snooze for 5 seconds with Undo (`AnswerHolds.holdLater`). Only the four times of the approved menu: a snoozed card
+/// comes back at its time, and the owner can still open it from the Later row to answer it; a row to bring it back
+/// sooner has no yes of his (3 December 2026).
 struct NeedLaterButton: View {
     @Bindable var store: FleetStore
     let need: OwnerNeed
     let now: Double
     let place: AnswerHolds.Place
     var trigger: Binding<Bool>? = nil
-    var onBroughtBack: (() -> Void)? = nil
     @State private var localOpen = false
 
     private var open: Binding<Bool> {
         trigger ?? $localOpen
+    }
+
+    /// **The clock's menu of `need`, as a page that holds one open menu at a time keeps it** (`menuFor`: the request
+    /// whose menu is open; the page's key `L` sets it too). A click on the clock opens this menu and a second click or
+    /// a choice closes it; closing it leaves another request's menu alone. The bug: a setter that only closes, so a
+    /// click on the clock of the "Needs you" page opened nothing (review of 3 December 2026).
+    static func opens(_ menuFor: Binding<Int?>, need: Int) -> Binding<Bool> {
+        Binding(get: { menuFor.wrappedValue == need },
+                set: { open in
+                    if open { menuFor.wrappedValue = need } else if menuFor.wrappedValue == need { menuFor.wrappedValue = nil }
+                })
     }
 
     var body: some View {
@@ -2246,14 +2446,6 @@ struct NeedLaterButton: View {
         .accessibilityIdentifier("need-later-\(need.id)")
         .popover(isPresented: open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 2) {
-                if need.isLater(at: now) {
-                    menuRow(String(l10n: "Bring back now"), detail: nil) {
-                        open.wrappedValue = false
-                        onBroughtBack?()
-                        Task { await store.setNeedLater(need, until: nil) }
-                    }
-                    Divider().padding(.vertical, 4)
-                }
                 let presets = NeedLater.choices(from: Date(timeIntervalSince1970: now))
                 ForEach(presets) { choice in
                     menuRow(choice.label, detail: NeedLater.shortTime(choice.until, now: now)) {

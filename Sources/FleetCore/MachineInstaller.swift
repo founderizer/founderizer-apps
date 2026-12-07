@@ -114,33 +114,78 @@ public actor MachineInstaller {
     private let authKey: String
     private let ssh: String
     private let sudoPassword: PasswordOnce.Password?
-    /// Whether the root steps feed `sudo -S` the password: set by the check, which read a `sudo` that asks for one.
-    private var feedsSudo = false
+    /// **Where the one run of this installer stands** (`Phase`): an installer runs one time. A second `run` would go
+    /// on with a password that the first one let go of, and with the first run's address and hand-overs.
+    private var phase: Phase = .ready
     private let claim: @Sendable (String, URL) async throws -> Void
     private let readHub: @Sendable (URL) async -> HubRead
     /// How many times an install asks for the server's checks while `ssh` does not reach the server at all, and the
     /// seconds between two.
     static let verifyTries = 3
     private let verifyPause: Double
-    /// The hub served this Mac its pages while the install waited for a link code: this Mac owns it already, from an
-    /// earlier run of this install, and the claim step has no code to send.
-    private var ownedHub: URL?
-    /// The reads of the hub in a row that it refused, while the install waits for a link code.
-    private var hubRefusals = 0
-    /// The installer's log said that it made no link code, at a read of this wait: the hub has its owner.
-    private var installerMadeNoCode = false
     /// The words of the hub installer's own line for a hub that has its owner and gets no new code (`hubsetup.py`
     /// `cmd_claim`). Only a second sign beside the hub's own refusal: alone it decides nothing, and an installer that
     /// says it in other words leaves the wait as it was.
     static let noCodeMade = "no code was made"
+    /// **The machine's last answer** (its redacted text), only for the lines of a step that fails and for `ssh`'s
+    /// refusal of a host key: no step reads another step's output from here. The claim reads what the wait for its
+    /// code handed over (`ClaimHandOver`), and a wait reads the status of its own read.
     private var lastOutput = ""
-    /// The status of the last program that `ssh` ran, for a wait's count of reads that reached nothing.
-    private var lastStatus: Int32 = 0
     /// Where the install reaches the machine: the address the owner gave, until the network step puts the machine on
     /// the private network, and from then on its address there. Both installers let SSH in over that network only
     /// (`hubsetup.py firewall`), so a step after them that went to a public address would not arrive, and this is the
     /// connection that is kept for the machine.
     public private(set) var reached: InstallTarget
+
+    /// The one run's phases. `feedsSudo`: whether the root steps feed `sudo -S` the password, which only the check
+    /// decides, once it read a `sudo` that asks for one. `claim`: what the wait for the link code handed to the claim.
+    private enum Phase {
+        case ready
+        case running(feedsSudo: Bool, claim: ClaimHandOver)
+        case finished
+    }
+
+    /// **What the wait for the link code hands to the claim step**, and nothing else does: the code in the log that it
+    /// read last, or the hub that already serves this Mac (from an earlier run of this install), which has no code.
+    enum ClaimHandOver: Equatable {
+        case none
+        case log(String)
+        case owned(URL)
+    }
+
+    /// The two signs of a hub that refuses this Mac, of one wait for the link code alone.
+    struct ClaimWait {
+        /// The reads of the hub in a row that it refused.
+        var refusals = 0
+        /// The installer's log said that it made no link code, at a read of this wait: the hub has its owner.
+        var noCodeMade = false
+    }
+
+    /// One answer of the machine: its text with the owner's secrets out, the status of the program, and whether this
+    /// Mac cut its output (`LocalShell.Answer.cut`: past the limit, or a read that did not reach the end).
+    struct Answer {
+        let text: String
+        let status: Int32
+        let cut: Bool
+    }
+
+    private var feedsSudo: Bool {
+        if case .running(let feeds, _) = phase { return feeds }
+        return false
+    }
+
+    private func set(feedsSudo feeds: Bool) {
+        if case .running(_, let claim) = phase { phase = .running(feedsSudo: feeds, claim: claim) }
+    }
+
+    private func handOver(_ claim: ClaimHandOver) {
+        if case .running(let feeds, _) = phase { phase = .running(feedsSudo: feeds, claim: claim) }
+    }
+
+    private var handedOver: ClaimHandOver {
+        if case .running(_, let claim) = phase { return claim }
+        return .none
+    }
 
     /// What a read of the hub from this Mac said, while the install waits for the hub installer's link code.
     public enum HubRead: Equatable, Sendable {
@@ -190,10 +235,7 @@ public actor MachineInstaller {
     /// for the address that he typed is his for that machine's private address too, so it goes with it
     /// (`InstallTarget.portGivenFor`); a port that he did not give stays one that he did not give.
     static func moved(_ target: InstallTarget, to address: String) -> InstallTarget {
-        var moved = target
-        if target.portGivenFor == target.host { moved.portGivenFor = address }
-        moved.host = address
-        return moved
+        target.moved(to: address, keepingOwnersPort: true)
     }
 
     /// The stop of an install whose hub has its owner and does not serve this Mac: the app's own sentence for a hub
@@ -202,13 +244,23 @@ public actor MachineInstaller {
 
     /// Runs the whole install and answers with the machine's own checklist. `report` is called for each step as it
     /// starts and as it ends, so the screen follows the install without asking.
+    ///
+    /// **An installer runs one time**: a second call stops at once and runs nothing.
     public func run(report: @Sendable @escaping (InstallProgress) -> Void) async throws -> VerifyChecklist {
-        defer { sudoPassword?.clear() }
+        guard case .ready = phase else { throw InstallError.cannotStart(String(l10n: "The install stopped.")) }
+        phase = .running(feedsSudo: false, claim: .none)
+        defer { phase = .finished; sudoPassword?.clear() }
         for step in plan.steps {
+            // A cancel of the run's task starts no further step (no page cancels a running install today: a guard).
+            // The step that runs ends as it would, and the run throws `CancellationError`, which the page takes as no
+            // stop (`tries`).
+            try Task.checkCancellation()
             report(InstallProgress(step: step.id, title: step.title, says: step.says, state: .running))
             do {
                 let lines = try await perform(step, report: report)
-                if step.id == "network", let address = InstallPlan.privateAddress(in: lines) { reached = Self.moved(reached, to: address) }
+                if InstallRecord.StepID(named: step.id) == .network, let address = InstallPlan.privateAddress(in: lines) {
+                    reached = Self.moved(reached, to: address)
+                }
                 if case .verify = step.action {
                     let output = lines.joined(separator: "\n")
                     guard let checklist = VerifyChecklist.read(output: output, readAt: Date().timeIntervalSince1970) else {
@@ -259,21 +311,21 @@ public actor MachineInstaller {
     /// (`log`, the lines of this read of its log; the sign stays once it was read), and the hub's refusal at two
     /// reads in a row. One refusal can be this Mac's own hub (`HubRead.refuses`), and a 403 with no word of the
     /// installer can be another program on that port of a new server: both leave the wait as it was before.
-    private func ownsTheHub(_ step: InstallStep, log: [String]) async throws -> Bool {
-        if log.contains(where: { $0.contains(Self.noCodeMade) }) { installerMadeNoCode = true }
+    /// nil: no hub serves this Mac yet. The hub's address: it serves this Mac, which owns it already.
+    private func ownsTheHub(_ step: InstallStep, log: [String], wait: inout ClaimWait) async throws -> URL? {
+        if log.contains(where: { $0.contains(Self.noCodeMade) }) { wait.noCodeMade = true }
         guard ClaimCode.isPrivateAddress(reached.host),
-              let hub = URL(string: "http://\(reached.host):\(FleetOnTailscale.hubPort)") else { return false }
+              let hub = URL(string: "http://\(reached.host):\(FleetOnTailscale.hubPort)") else { return nil }
         switch await readHub(hub) {
         case .serves:
-            ownedHub = hub
-            return true
+            return hub
         case .refuses:
-            hubRefusals += 1
-            if installerMadeNoCode, hubRefusals >= 2 { throw InstallError.step(step.title, MachineInstaller.notThisMacs) }
-            return false
+            wait.refusals += 1
+            if wait.noCodeMade, wait.refusals >= 2 { throw InstallError.step(step.title, MachineInstaller.notThisMacs) }
+            return nil
         case .silent:
-            hubRefusals = 0
-            return false
+            wait.refusals = 0
+            return nil
         }
     }
 
@@ -291,7 +343,10 @@ public actor MachineInstaller {
             let answer = try await remote(InstallPlan.verifyLater + line, stdin: nil, timeout: 3600, runs: .root)
             let lines = self.lines(of: redact(answer.output))
             lastOutput = redact(answer.output)
-            guard answer.status == 0 || lines.contains(where: { $0.contains(VerifyChecklist.readyLine) }) else {
+            // A line that this Mac ended at the step's limit took too long, whatever its status (as `read`).
+            let ready = lines.contains(where: { $0.contains(VerifyChecklist.readyLine) })
+            if answer.killed, !ready { throw InstallError.timedOut(step.title) }
+            guard answer.status == 0 || ready else {
                 throw InstallError.step(step.title, lines.last ?? String(l10n: "The join did not reach the checks of this server."))
             }
             return lines
@@ -312,8 +367,13 @@ public actor MachineInstaller {
             // This Mac owns the hub already (the wait for its code read it so): no code was made, and none is sent
             // in this run. The line names the hub's address as the line of a claim does, because the app reads the
             // address there for its connection; no page shows it.
-            if let ownedHub { return [String(l10n: "This Mac claimed the hub at \(ownedHub.host ?? "").")] }
-            guard let found = ClaimCode.found(in: lastOutput) else { throw InstallError.noClaimCode }
+            let log: String
+            switch handedOver {
+            case .owned(let ownedHub): return [String(l10n: "This Mac claimed the hub at \(ownedHub.host ?? "").")]
+            case .log(let text): log = text
+            case .none: log = ""
+            }
+            guard let found = ClaimCode.found(in: log) else { throw InstallError.noClaimCode }
             try await claim(found.code, found.claim)
             return [String(l10n: "This Mac claimed the hub at \(found.claim.host ?? "").")]
         case .verify(let program):
@@ -358,11 +418,13 @@ public actor MachineInstaller {
     /// still busy with its first start is read again until it is not, and its reason is the step's line meanwhile.
     private func check(_ step: InstallStep, every: Double, within: Double,
                        report: @Sendable (InstallProgress) -> Void) async throws -> [String] {
-        let deadline = Date().addingTimeInterval(within)
+        let deadline = ContinuousClock.now + .seconds(within)
         while true {
-            let lines = try await ssh("/bin/sh -s", title: step.title, stdin: Data(ServerCheck.script.utf8), timeout: 120,
-                                      runs: .login)
-            guard let reading = ServerCheck.read(lines.joined(separator: "\n")) else {
+            let answer = try await read("/bin/sh -s", title: step.title, stdin: Data(ServerCheck.script.utf8),
+                                        timeout: 120, runs: .login)
+            // A cut answer has `user=` and `end=yes`, but a part of the `listen=` lines: the step's line would name
+            // fewer of the ports that stay open than the server has (as `ServerCheck.run`, which shows no verdict).
+            guard !answer.cut, let reading = ServerCheck.read(lines(of: answer.text).joined(separator: "\n")) else {
                 throw InstallError.step(step.title, String(l10n: "It did not answer which user this is."))
             }
             if reading.uid != 0 && !plan.target.becomeRoot { throw InstallError.notRoot(plan.target.user) }
@@ -370,13 +432,14 @@ public actor MachineInstaller {
             switch ServerCheck.verdict(reading, job: plan.job, sshPort: reached.port, holdsSudoPassword: holds) {
             case .ready(let summary, let changes):
                 // A password is fed only to a `sudo` that asks for one; one that asks nothing never sees it.
-                feedsSudo = holds && reading.sudo == .password && plan.target.becomeRoot
-                if !feedsSudo { sudoPassword?.clear() }
+                let feeds = holds && reading.sudo == .password && plan.target.becomeRoot
+                set(feedsSudo: feeds)
+                if !feeds { sudoPassword?.clear() }
                 return [summary, changes]
             case .stop(let says): throw InstallError.checkStopped(says)
             case .needsPassword(let need): throw InstallError.needsPassword(need)
             case .wait(let reason):
-                guard Date() < deadline else { throw InstallError.timedOut(step.title) }
+                guard ContinuousClock.now < deadline else { throw InstallError.timedOut(step.title) }
                 report(InstallProgress(step: step.id, title: step.title, says: step.says, state: .running, lines: [reason]))
                 try await Task.sleep(nanoseconds: UInt64(every * 1_000_000_000))
             }
@@ -395,14 +458,15 @@ public actor MachineInstaller {
     /// reports it without. A count of reads and not a time decides, and it ends nothing: the wait ends as before.
     private func wait(_ program: String, mark: String, every: Double, within: Double, step: InstallStep,
                       forClaim: Bool = false, report: @Sendable (InstallProgress) -> Void) async throws -> [String] {
-        let deadline = Date().addingTimeInterval(within)
+        let deadline = ContinuousClock.now + .seconds(within)
         var said: String?
         var failed = 0, saidUnreachable = false
         // The two signs of a hub that refuses this Mac are of this wait alone.
-        if forClaim { hubRefusals = 0; installerMadeNoCode = false }
-        while Date() < deadline {
-            let lines = try await ssh(program, title: step.title, timeout: 120, allowFailure: true)
-            let reached = !Self.unreached(lastStatus)
+        var claimWait = ClaimWait()
+        while ContinuousClock.now < deadline {
+            let answer = try await read(program, title: step.title, timeout: 120, allowFailure: true)
+            let lines = self.lines(of: answer.text)
+            let reached = !Self.unreached(answer.status)
             failed = reached ? 0 : failed + 1
             if failed == Self.unreachedReads {
                 saidUnreachable = true
@@ -413,8 +477,14 @@ public actor MachineInstaller {
             if let stop = InstallPlan.stopLine(in: lines) {
                 throw InstallError.step(step.title, stop)
             }
-            if text.contains(mark) { return lines }
-            if forClaim, try await ownsTheHub(step, log: lines) { return lines }
+            if text.contains(mark) {
+                if forClaim { handOver(.log(answer.text)) }
+                return lines
+            }
+            if forClaim, let owned = try await ownsTheHub(step, log: lines, wait: &claimWait) {
+                handOver(.owned(owned))
+                return lines
+            }
             if let now = lines.last(where: { InstallPhases.installerStep($0) != nil }), now != said || (reached && saidUnreachable) {
                 said = now; saidUnreachable = false
                 report(InstallProgress(step: step.id, title: step.title, says: step.says, state: .running, lines: [now]))
@@ -440,10 +510,10 @@ public actor MachineInstaller {
     private func signIn(_ start: String, check: String, every: Double, within: Double, step: InstallStep,
                         report: @Sendable (InstallProgress) -> Void) async throws -> [String] {
         _ = try await ssh(start, title: step.title, timeout: 900)
-        let deadline = Date().addingTimeInterval(within)
+        let deadline = ContinuousClock.now + .seconds(within)
         var shown = false               // a link he never saw was not his to approve
         var answered = false            // the last read reached the machine: one that fails is not the end of the wait
-        while Date() < deadline {
+        while ContinuousClock.now < deadline {
             let lines = try await ssh(check, title: step.title, timeout: 60, allowFailure: true)
             let reading = NetworkSignIn.read(lines)
             answered = lines.contains { $0.hasPrefix(NetworkSignIn.nameMark) }
@@ -466,10 +536,20 @@ public actor MachineInstaller {
 
     private func ssh(_ program: String, title: String, stdin: Data? = nil, timeout: Double,
                      allowFailure: Bool = false, runs: InstallPlan.Runs = .root) async throws -> [String] {
+        lines(of: try await read(program, title: title, stdin: stdin, timeout: timeout, allowFailure: allowFailure,
+                                 runs: runs).text)
+    }
+
+    /// One step's program and its answer (internal for its test). A program that this Mac ended at the step's limit
+    /// (`killed`) took too long, whatever its status: `ssh` then ends with 255 or by the signal, or 0 where the program
+    /// answers SIGTERM so. Read by its status, a killed step that printed nothing said "The server answered 255.",
+    /// which reads as a server out of reach, and InstallRetry ran a hub's `code` or `plan` again.
+    func read(_ program: String, title: String, stdin: Data? = nil, timeout: Double,
+              allowFailure: Bool = false, runs: InstallPlan.Runs = .root) async throws -> Answer {
         let answer = try await remote(program, stdin: stdin, timeout: timeout, runs: runs)
         let text = redact(answer.output)
         lastOutput = text
-        lastStatus = answer.status
+        if answer.killed, !allowFailure { throw InstallError.timedOut(title) }
         guard answer.status == 0 || allowFailure else {
             // 255 is `ssh` itself, which can end with "Disconnected from …" after the line that says why. Any other
             // status is the program's: a `git` on the server that was refused its own key is not his SSH key.
@@ -477,18 +557,17 @@ public actor MachineInstaller {
             throw InstallError.step(title, (answer.status == 255 ? said.last(where: InstallError.keyRefused) : nil)
                                     ?? said.last ?? "The server answered \(answer.status).")
         }
-        return lines(of: text)
+        return Answer(text: text, status: answer.status, cut: answer.cut)
     }
 
     /// One program on the machine. A root step of an install that feeds `sudo -S` carries the password on the first
     /// line of its standard input, and the step's own input after it; the copy made for that is cleared after the run.
     private func remote(_ program: String, stdin: Data?, timeout: Double,
                         runs: InstallPlan.Runs) async throws -> LocalShell.Answer {
-        guard runs == .root, feedsSudo, let password = sudoPassword, !password.isEmpty else {
+        guard runs == .root, feedsSudo, var line = sudoPassword?.lineIfKept() else {
             return try await LocalShell.run(ssh, plan.arguments(for: program, reaching: reached, runs: runs), stdin: stdin,
                                             timeout: timeout)
         }
-        var line = password.line()
         var input = Data(capacity: line.count + (stdin?.count ?? 0))
         input.append(contentsOf: line)
         if let stdin { input.append(stdin) }

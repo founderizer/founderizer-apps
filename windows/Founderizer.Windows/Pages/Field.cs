@@ -25,7 +25,9 @@ internal sealed record FieldLook(Color Fill, Brush? Placeholder = null, bool Cen
 /// fill, Windows' edge with its lighter bottom line, a corner of 4; the plus of the files at its left where the model
 /// offers it, and the Mac's round Send at its right only while there is something to send (SendSlot, SendMark). Enter
 /// sends. The plus picks files; the files that he added stand over the line, in the same frame (picture 4 of the second
-/// set), and the field grows by their row.</summary>
+/// set), and the field grows by their row. **In the composer's look, Shift+Enter makes a new line**, and the line grows
+/// with his words to its most lines, then they scroll, with the plus and Send on its last line (<see cref="ComposerKeys"/>,
+/// the Mac's ComposerCapsule); a box of a page keeps one line.</summary>
 internal sealed class Field : Grid
 {
     private readonly Border frame;
@@ -63,6 +65,7 @@ internal sealed class Field : Grid
     public Func<string, bool>? HoldsKey { get; set; }
 
     // 12 over the chips, under the field's edge (picture 4: 13 from the edge's top to the chip).
+    private readonly QuoteChipKeeper<UIElement> quoteViews = new();
     private readonly StackPanel quoteChips = new() { Orientation = Orientation.Horizontal, Spacing = 6, Padding = new Thickness(6, 10, 8, 0), Visibility = Visibility.Collapsed };
     private readonly StackPanel chips = new() { Orientation = Orientation.Horizontal, Spacing = 8, Padding = new Thickness(6, 12, 8, 0), Visibility = Visibility.Collapsed };
     /// <summary>The hold of a key, over the line inside the field's edge, as the Mac's stands inside its capsule.</summary>
@@ -75,12 +78,19 @@ internal sealed class Field : Grid
     };
     private KeyHoldView? holdView;
     private readonly double lineHeight;
+    /// <summary>The composer's look: more lines, Shift+Enter (<see cref="ComposerKeys"/>).</summary>
+    private readonly bool composer;
+    /// <summary>An input method's text in the making is in the box: its Enter is the method's.</summary>
+    private bool composing;
     private readonly Cards.PasteGuard pasteGuard;
     /// <summary>The hold of his words that the page gave last (<see cref="ShowHold"/>); a held paste stands over it.</summary>
     private KeyHoldModel? wordsHold;
 
-    public Field(double height, double fontSize, double textLeft, FieldLook? look = null)
+    /// <param name="most">The composer's most lines of words, as the Mac's box of the same kind (the chat's 10, a request's
+    /// answer and Needs clarification 8, a task's guidance 5); a page box keeps one.</param>
+    public Field(double height, double fontSize, double textLeft, FieldLook? look = null, int most = 10)
     {
+        composer = look is null || look == FieldLook.Composer;
         look ??= FieldLook.Composer;
         lineHeight = height;
         frame = new Border
@@ -118,8 +128,8 @@ internal sealed class Field : Grid
             TextAlignment = look.Centred ? TextAlignment.Center : TextAlignment.Left,
             FontWeight = look.SemiBold ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
             CharacterSpacing = look.Spacing,
-            AcceptsReturn = false,
-            TextWrapping = TextWrapping.NoWrap,
+            AcceptsReturn = composer,
+            TextWrapping = composer ? TextWrapping.Wrap : TextWrapping.NoWrap,
         };
         // At rest, under the pointer and with the caret: the same fill and no line of its own (the field's edge is the
         // Border's), the text and the placeholder in the pictures' colours.
@@ -136,8 +146,18 @@ internal sealed class Field : Grid
         // this property, and its theme resource only while the property is empty: a resource of the box alone left the
         // placeholder in WinUI's own near white, which reads as typed words (measured 28 November 2026).
         box.PlaceholderForeground = look.Placeholder ?? Look.Muted;
-        box.TextChanged += (_, _) => Typed?.Invoke(box.Text);
-        box.KeyDown += Key;
+        box.TextChanged += (_, _) => Typed?.Invoke(Text);
+        if (composer)
+        {
+            // Before the box's own Enter, which writes a new line in a box that takes them (the Mac's onKeyPress).
+            box.PreviewKeyDown += Key;
+            box.TextCompositionStarted += (_, _) => composing = true;
+            box.TextCompositionEnded += (_, _) => composing = false;
+            // No word in the making stays after the box lost the keys, or after its words changed from outside (Load,
+            // Clear): an end that never came would take each later Enter from the send and make a line of it.
+            box.LostFocus += (_, _) => composing = false;
+        }
+        else box.KeyDown += Key;
         pasteGuard = new Cards.PasteGuard(box, () => PasteHold?.Invoke());
         pasteGuard.Changed += DrawHold;
 
@@ -171,6 +191,23 @@ internal sealed class Field : Grid
 
         plus.Click += (_, _) => PlusPressed?.Invoke();
         var line = new Grid { Height = height - 2, Children = { box, plus, send } };
+        if (composer)
+        {
+            // **The line grows with his words**: the words keep their place of one line at rest, with the same room over
+            // and under them as they grow (ComposerKeys.Gap), up to their most lines (ComposerKeys.BoxMost), and then they
+            // scroll; the plus and Send stay on the last line, where they stood at rest.
+            var words = ComposerKeys.Line(fontSize);
+            var nudge = box.Margin.Top;
+            var gap = ComposerKeys.Gap(height - 2, nudge, words);
+            line.Height = double.NaN;
+            line.MinHeight = height - 2;
+            box.Margin = new Thickness(box.Margin.Left, nudge + gap, box.Margin.Right, gap);
+            box.MaxHeight = ComposerKeys.BoxMost(words, most);
+            var under = (height - 2 - plus.Height) / 2;
+            plus.VerticalAlignment = send.VerticalAlignment = VerticalAlignment.Bottom;
+            plus.Margin = new Thickness(plus.Margin.Left, 0, 0, under);
+            send.Margin = new Thickness(0, 0, send.Margin.Right, under);
+        }
         var rows = new Grid();
         rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -189,11 +226,13 @@ internal sealed class Field : Grid
         Children.Add(frame);
     }
 
-    /// <summary>Compact quoted reply chips shown above the field line (owner's approval of 2 December 2026).</summary>
-    public void ShowQuoteChips(IReadOnlyList<UIElement> quotes)
+    /// <summary>Compact quoted reply chips shown above the field line (owner's approval of 2 December 2026), for the box
+    /// <paramref name="key"/>. A draw keeps the chip of each quote that did not change in its place, so a chip's editor
+    /// that is open stays open with his words (<see cref="QuoteChipKeeper{TView}"/>); <paramref name="make"/> makes the
+    /// others.</summary>
+    public void ShowQuoteChips(string key, IReadOnlyList<ChatQuote> quotes, Func<ChatQuote, UIElement> make)
     {
-        quoteChips.Children.Clear();
-        foreach (var q in quotes) quoteChips.Children.Add(q);
+        QuoteChipKeeper<UIElement>.Place(quoteChips.Children, quoteViews.Views(key, quotes, make));
         quoteChips.Visibility = quotes.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -243,7 +282,7 @@ internal sealed class Field : Grid
             // **The words with the key reach the store before his choice** (the readers of U5d): WinUI raises TextChanged
             // after this call, and "Keep it" of words that hold no key yet keeps nothing, so the hold of the words would ask
             // him a second time.
-            Typed?.Invoke(box.Text);
+            Typed?.Invoke(Text);
         }
         KeepPressed?.Invoke();
     }
@@ -257,7 +296,7 @@ internal sealed class Field : Grid
             pasteGuard.TakeKey(key => SaveKey?.Invoke(key) == true);
             return;
         }
-        if (KeyCut.Split(box.Text) is { } cut)
+        if (KeyCut.Split(Text) is { } cut)
         {
             // **The key leaves his words only once the card opened with it** (the readers of U5d): a card that did not open
             // would leave the key nowhere. Then the box forgets its undo, so Ctrl+Z cannot bring the key back as words.
@@ -282,6 +321,9 @@ internal sealed class Field : Grid
 
     public TextBox Box => box;
 
+    /// <summary>His words, each line ended with "\n" as the store keeps them (<see cref="BoxDraft.Lines"/>).</summary>
+    public string Text => BoxDraft.Lines(box.Text);
+
     /// <summary>The round Send, for a watch of its pointer presses (a request's second click: AnswerParts).</summary>
     public Button SendButton => send;
 
@@ -304,13 +346,16 @@ internal sealed class Field : Grid
     /// <summary>The words of a saved draft, when the page opens; never while he types.</summary>
     public void Load(string draft)
     {
-        if (box.Text != draft) box.Text = draft;
+        if (Text == draft) return;
+        composing = false;
+        box.Text = draft;
     }
 
     /// <summary>The field empties after a send, in the frame he pressed (the Mac's SendSlot).</summary>
     public void Clear()
     {
         pasteGuard.Drop();
+        composing = false;
         box.Text = "";
         send.Visibility = Visibility.Collapsed;
         showing = false;
@@ -323,17 +368,40 @@ internal sealed class Field : Grid
         sendArrow.Stroke = new SolidColorBrush(ink);
     }
 
+    /// <summary>Enter (<see cref="ComposerKeys.Enter"/>): in a page box, its action, as before; in a composer, Enter and
+    /// Ctrl+Enter send, Shift+Enter makes a new line at the caret, in the place of what is selected, and an input method's
+    /// Enter stays the method's.</summary>
     private void Key(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key != VirtualKey.Enter) return;
+        if (Enter(box, composer, composing, e) && (showing || EnterAlwaysSends)) Send();
+    }
+
+    /// <summary>A key in <paramref name="box"/> (<see cref="ComposerKeys.Enter"/>), for a box that takes new lines
+    /// (<paramref name="lines"/>: a composer, a quote's reply) or a page box: Shift+Enter writes a new line in the place of
+    /// what is selected, as the box's own change, which Ctrl+Z takes back (as a paste's, <c>PasteGuard.Insert</c>), with
+    /// the caret after it; a repeat of a held plain Enter does nothing in a box that takes lines (its key status: the key
+    /// was down before); an input method's Enter stays the method's. True: the press is the box's action (Send,
+    /// Add).</summary>
+    internal static bool Enter(TextBox box, bool lines, bool composing, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter) return false;
+        var shift = lines && (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+                              & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        var press = ComposerKeys.Enter(lines, shift, composing, box.SelectionStart, box.SelectionLength,
+                                       held: e.KeyStatus.WasKeyDown);
+        if (press.Does == EnterDoes.Theirs) return false;
         e.Handled = true;
-        if (showing || EnterAlwaysSends) Send();
+        if (press.Does == EnterDoes.Nothing) return false;
+        if (press.Edit is not { } edit) return true;
+        box.SelectedText = edit.Insert;
+        box.Select(edit.Caret, 0);
+        return false;
     }
 
     /// <summary>Enter or Send, unless the words wait for his choice (<see cref="HoldsKey"/>): they stay in the field.</summary>
     private void Send()
     {
-        if (HoldsKey?.Invoke(box.Text) == true) return;
+        if (HoldsKey?.Invoke(Text) == true) return;
         Sent?.Invoke();
     }
 

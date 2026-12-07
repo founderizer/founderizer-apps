@@ -71,7 +71,54 @@ private struct BulkWork: Equatable {
     var ticked: Set<String> = []
     fileprivate var work: BulkWork?
     var line: String?
-    var removed: String?
+    /// **The one line of a removal over the list** (the detail's own Remove, or the bar's Delete), with the list that
+    /// it stands over: the fleet's (nil) or an agent's. The page kept a second line of its own for the detail's
+    /// Remove, which a tick did not clear and which stood over the bar's.
+    var removed: SecretsRemovedLine?
+}
+
+/// A removal's words, and the list that they stand over: the fleet's (`page` nil) or an agent's.
+struct SecretsRemovedLine: Equatable {
+    let words: String
+    let page: String?
+}
+
+/// **Where the Secrets page is** (`SecretsPage`): its list, a press of Import or of Add secret that waits for the
+/// list's first reading, Add secret's form, or the import. One value: a press of the other button while the first
+/// waits changes nothing, where both once opened (the form and the import set together), and the end of a wait that
+/// another hub or Back left changes nothing either.
+struct SecretsPagePlace: Equatable {
+    enum Opens: Equatable { case add, importing }
+    enum Shows: Equatable { case list, opening(Opens), adding, importing }
+    private(set) var shows = Shows.list
+
+    var adding: Bool { shows == .adding }
+    var importing: Bool { shows == .importing }
+
+    /// A press of Import or Add secret: true when it opens, once the list has its reading (`opened`).
+    mutating func press(_ opens: Opens) -> Bool {
+        guard shows == .list else { return false }
+        shows = .opening(opens)
+        return true
+    }
+
+    /// The reading came: the press opens its page, unless the page went back to its list meanwhile.
+    mutating func opened(_ opens: Opens) -> Bool {
+        guard shows == .opening(opens) else { return false }
+        shows = opens == .add ? .adding : .importing
+        return true
+    }
+
+    /// Back to the list: the form's or the import's end, Back, or another hub.
+    mutating func list() { shows = .list }
+}
+
+/// **The change of one secret that the hub works on now** (`SecretsPage.working`): a grant to one agent, who may give
+/// it, or its removal. Each control of its kind shows the spinner of its own change only.
+enum SecretsChange: Equatable {
+    case grant(reference: String, agent: String)
+    case standing(String)
+    case removal(String)
 }
 
 /// The secrets of the fleet (features `secrets` and `secret_grants`): one list of the logins and API keys, by name. A
@@ -129,20 +176,17 @@ struct SecretsPage: View {
     /// When this visit began: a kept list that this visit reads again is not old before that read has had a second, and
     /// only a list kept since then closes a secret's detail that it does not have (`detail`).
     @State private var opened = ContinuousClock.now
-    /// The form of Add secret shows in the list's place.
-    @State private var adding = false
-    /// The import of secrets from another password manager shows in the list's place (`SecretImportView`).
-    @State private var importing = false
+    /// The form of Add secret, or the import of secrets from another password manager (`SecretImportView`), shows in
+    /// the list's place (`SecretsPagePlace`).
+    @State private var place = SecretsPagePlace()
     /// The catalog's references when Add secret opened. A reference that comes later is the result of that visit.
     @State private var before: Set<String>?
     @State private var copied: String?
     @State private var shown: SecretCard?
-    /// The change that the hub works on now: "reference agent" for a grant, the reference for a removal.
-    @State private var working: String?
+    /// The change that the hub works on now (`SecretsChange`).
+    @State private var working: SecretsChange?
     /// The result or the problem of the last change, in its secret's detail.
     @State private var note: (login: String, text: String, warning: Bool)?
-    /// A removal's result, over the list.
-    @State private var removed: String?
     /// **The filter of the fleet's list**: its words (`SecretsList.matches`) and the agents ticked in its menu.
     @State private var words = ""
     @State private var filterAgents: Set<String> = []
@@ -177,13 +221,30 @@ struct SecretsPage: View {
     var body: some View {
         Group {
             if let card { detail(card) }
-            else if importing && offered { importPage } else if adding && offered { addPage } else { list }
+            else if place.importing && offered { importPage } else if place.adding && offered { addPage } else { list }
         }
             .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(offered)") { await poll() }
             // **What came of a change is said once**: when he leaves the page while no change works, the bar's line and
-            // a Delete's line over the list go. A line that a change sets while he is away waits for his return. The
-            // card over another page is not the page: its close leaves the page's lines.
-            .onDisappear { if card == nil, agent == nil, bar.work == nil { bar.line = nil; bar.removed = nil } }
+            // a removal's line over the list go. A line that a change sets while he is away waits for his return. The
+            // card over another page is not the page: its close leaves the page's lines. An agent's list takes its own
+            // removal's line with it.
+            .onDisappear {
+                guard card == nil else { return }
+                if agent == nil, bar.work == nil { bar.line = nil; bar.removed = nil }
+                if let agent, bar.removed?.page == agent { bar.removed = nil }
+            }
+    }
+
+    /// A press of Import or Add secret: what is new after it comes from the reading, so a press that comes before the
+    /// first one waits for it. A press while the other waits does nothing (`SecretsPagePlace`).
+    private func open(_ opens: SecretsPagePlace.Opens) {
+        guard place.press(opens) else { return }
+        note = nil; bar.removed = nil
+        Task {
+            if reading == nil { await read() }
+            guard place.opened(opens) else { return }
+            before = reading.map { Set($0.catalog.keys) }
+        }
     }
 
     /// The detail goes: the card over any page (`FleetStore.secretCard`), or the page's own.
@@ -203,25 +264,10 @@ struct SecretsPage: View {
                 // The page's one group has no heading, so its old-reading line stands with the header's actions.
                 if reading != nil { lastReading }
                 if offered {
-                    Button {
-                        note = nil; removed = nil; bar.removed = nil
-                        // As for Add secret: what is new after the import comes from the reading.
-                        Task {
-                            if reading == nil { await read() }
-                            before = reading.map { Set($0.catalog.keys) }; importing = true
-                        }
-                    } label: {
+                    Button { open(.importing) } label: {
                         Label("Import", systemImage: "square.and.arrow.down")
                     }.buttonStyle(FleetOutlineButtonStyle()).disabled(bulk != nil).accessibilityIdentifier("secret-import")
-                    Button {
-                        note = nil; removed = nil; bar.removed = nil
-                        // What is new after the form comes from the reading: a press that comes before the first one
-                        // waits for it.
-                        Task {
-                            if reading == nil { await read() }
-                            before = reading.map { Set($0.catalog.keys) }; adding = true
-                        }
-                    } label: {
+                    Button { open(.add) } label: {
                         Label("Add secret", systemImage: "plus")
                     }.buttonStyle(FleetPrimaryButtonStyle()).disabled(bulk != nil).accessibilityIdentifier("secret-add")
                 }
@@ -271,7 +317,7 @@ struct SecretsPage: View {
         let entries = reading.catalog.sorted { ($0.value.name.lowercased(), $0.key) < ($1.value.name.lowercased(), $1.key) }
             .filter { entry in agent.map { reading.holders(entry.key, entry.value, agents: agents).contains($0) } ?? true }
         let added = before.map { known in entries.filter { !known.contains($0.key) } } ?? []
-        if let removed = removed ?? (agent == nil ? bar.removed : nil) {
+        if let removed = bar.removed.flatMap({ $0.page == agent ? $0.words : nil }) {
             Label(removed, systemImage: "checkmark.circle").font(FormMetrics.text).foregroundStyle(FleetStyle.text)
                 .accessibilityIdentifier("secret-removed")
         } else if !added.isEmpty {
@@ -596,7 +642,7 @@ struct SecretsPage: View {
     /// detail shows and its profile changes. It stands over the row, never inside its button, so its click is its own.
     @ViewBuilder private func agentControl(_ agent: String, reference: String, entry: TeamLogin, reading: LoginReading) -> some View {
         let name = agent.agentLabel
-        if working == "\(reference) \(agent)" {
+        if working == .grant(reference: reference, agent: agent) {
             ProgressView().controlSize(.small).frame(width: IconMetrics.side, height: IconMetrics.side)
         } else if entry.grants?[agent] != nil {
             IconButton(symbol: "minus", words: String(l10n: "Take \(entry.name) back from \(name)")) {
@@ -699,7 +745,7 @@ struct SecretsPage: View {
                     // One "Who may give it" on the card (D-2): the row's.
                     FormSection(footer: StandingRows.words(resource.standing, reading: resources, kind: "secret").footer) {
                         StandingRows(title: entry.name, kind: "secret", standing: resource.standing, levels: kind.levels,
-                                     reading: resources, busy: working == "standing \(reference)",
+                                     reading: resources, busy: working == .standing(reference),
                                      canChange: canChange) { next in
                             Task { await saveStanding(next, reference: reference, entry: entry) }
                         }
@@ -735,7 +781,7 @@ struct SecretsPage: View {
     private func access(_ agent: String, reference: String, entry: TeamLogin, reading: LoginReading) -> some View {
         let grant = entry.grants?[agent].flatMap(SecretGrant.init(rawValue:))
         let listed = reading.listed?[reference]?.contains(agent) == true
-        let name = agent.agentLabel, busy = working == "\(reference) \(agent)"
+        let name = agent.agentLabel, busy = working == .grant(reference: reference, agent: agent)
         let words = grant == .read ? String(l10n: "Reads it in its sessions") : grant == .use ? String(l10n: "Can use it") : listed ? String(l10n: "Can use it (its profile)") : String(l10n: "No access")
         // **The glyph in the one mark column** (margins row 9): its name begins where "Who may give it" and every row
         // title of the card begins, 50 points in. A 16-point glyph and 10 of spacing put it 8 points to the left.
@@ -793,7 +839,7 @@ struct SecretsPage: View {
     /// itself: the form gave each agent its access and showed what came of each grant, so the detail with the same
     /// agents was a second list of them (the owner, 13 November 2026: "IT looks duplicated! why?").
     private var addPage: some View {
-        FleetPage("Add secret", back: FleetBack("Secrets") { adding = false; Task { await read() } }) {
+        FleetPage("Add secret", back: FleetBack("Secrets") { place.list(); Task { await read() } }) {
             SecretEntryView(store: store) { finishAdd($0) }
         }
         .accessibilityIdentifier("secret-back")
@@ -806,7 +852,7 @@ struct SecretsPage: View {
     }
 
     private func finishImport(_ references: [String]) {
-        importing = false
+        place.list()
         if references.isEmpty { before = nil }
         Task { await read() }
     }
@@ -814,7 +860,7 @@ struct SecretsPage: View {
     /// After the form: back to the list, which reads the catalog again. It opens no detail: a click on a row does.
     /// Cancel saves nothing.
     private func finishAdd(_ reference: String?) {
-        adding = false
+        place.list()
         Task { await read() }
     }
 
@@ -833,7 +879,7 @@ struct SecretsPage: View {
     private func grant(_ grant: SecretGrant?, agent: String, reference: String, entry: TeamLogin) async -> (text: String, warning: Bool)? {
         guard canChange, let database = store.state?.db else { return nil }
         let hub = store.hub, client = store.installation
-        working = "\(reference) \(agent)"
+        working = .grant(reference: reference, agent: agent)
         defer { working = nil }
         do {
             if grant != nil { try await GrantSigning.grant(grant, login: reference, agent: agent, store: store, hub: hub, database: database) }
@@ -877,7 +923,7 @@ struct SecretsPage: View {
     private func saveStanding(_ standing: ResourceStanding, reference: String, entry: TeamLogin) async {
         guard canChange, let database = store.state?.db, let sha256 = resources?.sha256 else { return }
         let hub = store.hub, client = store.installation
-        working = "standing \(reference)"; note = nil
+        working = .standing(reference); note = nil
         defer { working = nil }
         do {
             // The pool is signed before the manager may give the secret, and its end after (`GrantSigning`).
@@ -901,13 +947,16 @@ struct SecretsPage: View {
     private func remove(_ reference: String, entry: TeamLogin) async {
         guard canChange, let database = store.state?.db, let sha256 = reading?.sha256 else { return }
         let hub = store.hub, client = store.installation
-        working = reference; note = nil
+        working = .removal(reference); note = nil
         defer { working = nil }
         do {
             _ = try await HubClient().removeLogin(hub: hub, database: database, client: client, sha256: sha256, login: reference)
             await GrantSigning.afterRemoval([reference], store: store, hub: hub, database: database)
             close(); before = nil
-            removed = String(l10n: "Removed “\(entry.name)” from Founderizer. Its value stays in the vaults.")
+            if card == nil {
+                bar.removed = SecretsRemovedLine(words: String(l10n: "Removed “\(entry.name)” from Founderizer. Its value stays in the vaults."),
+                                                 page: agent)
+            }
             await read()
         } catch { note = (reference, String(l10n: "Founderizer could not remove it. \(Self.text(error))"), true) }
     }
@@ -953,7 +1002,7 @@ struct SecretsPage: View {
     private func bulkGrant(_ change: SecretsList.Change, chosen: Set<String>) async {
         guard change != .delete, canChange, let database = store.state?.db else { return }
         let bar = bar, hub = store.hub, client = store.installation
-        bar.line = nil; bar.removed = nil; note = nil; removed = nil
+        bar.line = nil; bar.removed = nil; note = nil
         bar.work = BulkWork(change: change, total: 0, open: [])
         await read()
         guard store.hub == hub, store.state?.db == database else { bar.work = nil; return }
@@ -989,7 +1038,7 @@ struct SecretsPage: View {
     private func bulkDelete() async {
         guard canChange, let database = store.state?.db else { return }
         let bar = bar, hub = store.hub, client = store.installation
-        bar.line = nil; bar.removed = nil; note = nil; removed = nil
+        bar.line = nil; bar.removed = nil; note = nil
         bar.work = BulkWork(change: .delete, total: 0, open: [])
         await read()
         guard store.hub == hub, store.state?.db == database, let sha256 = reading?.sha256 else { bar.work = nil; return }
@@ -1014,9 +1063,11 @@ struct SecretsPage: View {
         bar.work = nil
         bar.ticked.subtract(run.gone)
         if run.gone.count == 1, let name = names[run.gone[0]] {
-            bar.removed = String(l10n: "Removed “\(name)” from Founderizer. Its value stays in the vaults.")
+            bar.removed = SecretsRemovedLine(words: String(l10n: "Removed “\(name)” from Founderizer. Its value stays in the vaults."),
+                                             page: nil)
         } else if run.gone.count > 1 {
-            bar.removed = String(l10n: "Removed \(run.gone.count) secrets from Founderizer. Their values stay in the vaults.")
+            bar.removed = SecretsRemovedLine(words: String(l10n: "Removed \(run.gone.count) secrets from Founderizer. Their values stay in the vaults."),
+                                             page: nil)
         }
         if let failed = run.failed {
             bar.line = Self.refusal(failed.error, secret: names[failed.reference] ?? failed.reference, agent: nil)
@@ -1031,7 +1082,9 @@ struct SecretsPage: View {
     /// hub or hub generation starts again without the form of the old connection; its readings are the store's, which
     /// keeps none of another hub or generation.
     private func poll() async {
-        failedSince = nil; before = nil; adding = false; importing = false; note = nil; shown = nil; removed = nil
+        // another hub or generation: a new visit, whose list is not old before its own read has had its second
+        failedSince = nil; before = nil; place.list(); note = nil; shown = nil; opened = .now
+        if let agent, bar.removed?.page == agent { bar.removed = nil }
         let start = ContinuousClock.now
         while !Task.isCancelled {
             let current = await read(since: start)
@@ -1157,9 +1210,9 @@ private struct SecretNoteField: View {
                     .fieldPlaceholder(String(l10n: "Note"), shows: text.isEmpty)
                     .fleetField(focus: $focused)
                     .disabled(!canChange || state == .saving)
-                    .onSubmit { Task { await send() } }
+                    .onSubmit { send() }
                     .accessibilityIdentifier("secret-note")
-                SaveMark(state: state) { Task { await send(again: true) } }
+                SaveMark(state: state) { send(again: true) }
             }
             if let failure = state?.failure {
                 Text(failure).font(FormMetrics.detail).foregroundStyle(.orange)
@@ -1171,9 +1224,11 @@ private struct SecretNoteField: View {
         .onChange(of: text) { _, now in
             if NeedSecret.noteLength(now) > NeedSecret.noteMost { text = NeedSecret.cut(now, most: NeedSecret.noteMost, note: true) }
         }
-        .onChange(of: focused) { _, now in if !now { Task { await send() } } }
+        .onChange(of: focused) { _, now in if !now { send() } }
         // **Done, Esc or a click outside closes the card with the cursor still in the field: his words go then.** They
         // are taken here, while the field still stands, and the save is the page's, so it ends after the card has gone.
+        // A save on its way (Return, or the field that lost the cursor as the card closed) has them already: `begin`
+        // made the state `.saving` in the same press, so they never go two times.
         .onDisappear {
             let words = NeedSecret.oneLine(text, most: NeedSecret.noteMost)
             guard canChange, state != .saving, words != note, !KeyInText.contains(words) else { return }
@@ -1182,26 +1237,38 @@ private struct SecretNoteField: View {
         }
         // A note that changed at the hub shows, unless he is writing his own.
         .onChange(of: note) { _, now in if !focused && state != .saving { text = now } }
+        // The save's mark stands 3 seconds; it goes with the field, and a new state ends its wait.
+        .task(id: state) {
+            guard state == .saved else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            if state == .saved { state = nil }
+        }
     }
 
-    /// His words, when they are not the note that stands: one plain line, as the hub keeps it.
-    private func send(again: Bool = false) async {
+    /// His words, when they are not the note that stands: one plain line, as the hub keeps it. The state is `.saving`
+    /// from the press itself, before the save's task runs.
+    private func send(again: Bool = false) {
+        guard let words = begin(again: again) else { return }
+        let save = save, base = note
+        Task { finish(await save(words, base)) }
+    }
+
+    /// The words that go now, with the state `.saving` from here; nil when nothing goes.
+    private func begin(again: Bool) -> String? {
         let words = NeedSecret.oneLine(text, most: NeedSecret.noteMost)
-        guard canChange, state != .saving, again || words != note else { return }
-        guard words != note else { state = nil; text = note; return }
-        if KeyInText.contains(words) { state = .failed(SecretEntryView.keyInNote); return }
+        guard canChange, state != .saving, again || words != note else { return nil }
+        guard words != note else { state = nil; text = note; return nil }
+        if KeyInText.contains(words) { state = .failed(SecretEntryView.keyInNote); return nil }
         state = .saving
-        switch await save(words, note) {
-        case .saved(let now):
-            text = now; state = .saved
-            try? await Task.sleep(for: .seconds(3))
-            if state == .saved { state = nil }
-        case .changedElsewhere(let now):
-            text = now; state = .changedElsewhere
-        case .gone:
-            state = .failed(String(l10n: "This secret is no longer in the list."))
-        case .failed(let reason):
-            state = .failed(reason)
+        return words
+    }
+
+    private func finish(_ result: SecretsRun.NoteSave) {
+        switch result {
+        case .saved(let now): text = now; state = .saved
+        case .changedElsewhere(let now): text = now; state = .changedElsewhere
+        case .gone: state = .failed(String(l10n: "This secret is no longer in the list."))
+        case .failed(let reason): state = .failed(reason)
         }
     }
 }

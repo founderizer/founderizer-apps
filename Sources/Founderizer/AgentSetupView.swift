@@ -31,17 +31,37 @@ final class AgentSettingsModel {
     /// When the first of the reads of team.json that failed in a row failed: one break of them says nothing
     /// (`FleetStore.pageReadingIsOld`).
     private(set) var readFailedSince: ContinuousClock.Instant?
+    /// **One field's save, in one record**: the value that waits, is sent now or that the hub refused (the control shows
+    /// it), its row's state, and the number of its newest value. A send compares that number before it writes anything,
+    /// so a value that was dropped or replaced while its request went writes nothing into its row any more.
+    struct Slot: Equatable {
+        var edit: AgentSettingEdit?
+        var state: SaveState?
+        var version = 0
+    }
+
+    /// **The one sender of this model's saves**: none, the field that it sends, or that field's request that waits for
+    /// the hub's answer, whose Retry sends the same request again. The saves go one at a time, in their order, as the
+    /// store's lane takes them (R23): a request of the lane that waits for its answer holds the lane, so the fields after
+    /// it wait for it here, and a newer value of its own field goes after its answer.
+    enum Sender: Equatable {
+        case idle
+        case sending(Field)
+        case unanswered(Field, UUID)
+    }
+
+    private var slots: [Field: Slot] = [:]
     /// The value of each field that waits or is sent now, or that the hub refused. The control shows it.
-    private(set) var values: [Field: AgentSettingEdit] = [:]
-    private(set) var states: [Field: SaveState] = [:]
+    var values: [Field: AgentSettingEdit] { slots.compactMapValues(\.edit) }
+    var states: [Field: SaveState] { slots.compactMapValues(\.state) }
     /// The box of Capabilities that he switched last: its row has the save's mark and a refusal, also when he comes back
     /// to the page while the save waits (a view's own state would have forgotten it).
     var switchedBox: String?
+    /// The fields that wait for their save, the one that is sent now first.
     private var order: [Field] = []
-    private var versions: [Field: Int] = [:]
-    private var draining = false
-    /// The save that waits for the hub's answer: its Retry sends the same request again.
-    private var unanswered: (field: Field, id: UUID)?
+    private var sender = Sender.idle
+    /// The wait for the answer of the request that has none yet: the drop of its field ends it (`drop`).
+    private var answerWait: Task<SaveResult, Never>?
 
     init(agent: String, hub: URL, database: String) { self.agent = agent; self.hub = hub; self.database = database }
 
@@ -105,23 +125,26 @@ final class AgentSettingsModel {
     /// Saves one field: at once when nothing else is sent, else after the requests before it.
     func save(_ edit: AgentSettingEdit, store: FleetStore) {
         let field = edit.field
-        values[field] = edit
-        versions[field, default: 0] += 1
+        slots[field, default: Slot()].edit = edit
+        slots[field, default: Slot()].version += 1
         set(.saving, for: field)
         if !order.contains(field) { order.append(field) }
-        if !draining { Task { await drain(store: store) } }
+        if sender == .idle { Task { await drain(store: store) } }
     }
 
     /// A field's save state, **with the motion of its line** (`SaveState.motion`): a failure's line and Try again come
     /// and go over 0.2 s, and the rows under them move with them.
     private func set(_ state: SaveState?, for field: Field) {
-        withAnimation(SaveState.motion(from: states[field], to: state)) { states[field] = state }
+        withAnimation(SaveState.motion(from: slots[field]?.state, to: state)) { slots[field, default: Slot()].state = state }
     }
+
+    /// The field's newest value is still `version`: its send may write into its row.
+    private func current(_ field: Field, _ version: Int) -> Bool { slots[field]?.version == version }
 
     /// The same request again while it waits for its answer, in its own lane (R23: never another row's or chat's
     /// request that waits meanwhile); else the refused value as a new save.
     func retry(_ field: Field, store: FleetStore) {
-        if let unanswered, unanswered.field == field { Task { await store.retry(request: unanswered.id) } }
+        if case .unanswered(field, let id) = sender { Task { await store.retry(request: id) } }
         else if let edit = values[field] { save(edit, store: store) }
     }
 
@@ -129,39 +152,50 @@ final class AgentSettingsModel {
     /// 3, item 16), with the row's failure line and Try again, which sends the refused value again (`values`). Browser
     /// stayed checked for 3 s after the hub refused it. A text field keeps what he typed (`values`).
     func shown(_ field: Field) -> AgentSettingEdit? {
-        if states[field]?.failure != nil { return nil }
-        return values[field]
+        guard let slot = slots[field], slot.state?.failure == nil else { return nil }
+        return slot.edit
     }
 
-    /// Forgets a field's value that has not gone yet: after a provider switch, the hub gives the model its defaults.
+    /// Forgets a field's value that has not gone yet: after a provider switch, the hub gives the model its defaults. A
+    /// value that is on its way writes nothing into its row any more (`current`), and the wait for the answer of its
+    /// request ends: that request is the window's request line's then. It wrote "Saving…" into the forgotten row before,
+    /// which then stayed for good.
     func drop(_ field: Field) {
-        values[field] = nil; set(nil, for: field)
-        versions[field, default: 0] += 1
+        slots[field, default: Slot()].edit = nil
+        set(nil, for: field)
+        slots[field, default: Slot()].version += 1
+        // The field that is sent now stays first until its send ends, which takes it out (`drain`).
         if order.first != field { order.removeAll { $0 == field } }
+        if case .unanswered(field, _) = sender { answerWait?.cancel() }
     }
 
     private func drain(store: FleetStore) async {
-        guard !draining else { return }
-        draining = true; defer { draining = false }
+        guard sender == .idle else { return }
+        defer { sender = .idle }
         while let field = order.first {
-            guard let edit = values[field] else { order.removeFirst(); continue }
-            let version = versions[field]
+            guard let edit = slots[field]?.edit else { order.removeFirst(); continue }
+            let version = slots[field]?.version ?? 0
+            sender = .sending(field)
             set(.saving, for: field)
-            let state = await send(edit, store: store)
-            // A newer value of this field waits: it goes next.
-            guard versions[field] == version else { continue }
+            let state = await send(edit, version: version, store: store)
+            // A newer value of this field waits: it goes next. A dropped one is taken out at the loop's next turn.
+            guard current(field, version) else { continue }
             order.removeFirst()
             set(state, for: field)
             // A saved value or the value of another save is in team.json now; a refused one stays for Retry.
-            if !state.retries { values[field] = nil }
+            if !state.retries { slots[field]?.edit = nil }
             if state == .saved {
-                Task { try? await Task.sleep(for: .seconds(3)); if states[field] == .saved, versions[field] == version { states[field] = nil } }
+                Task {
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    if slots[field]?.state == .saved, current(field, version) { slots[field]?.state = nil }
+                }
             }
         }
     }
 
-    /// One field's save against the newest team.json, again after each 409 that a change elsewhere caused.
-    private func send(_ edit: AgentSettingEdit, store: FleetStore) async -> SaveState {
+    /// One field's save against the newest team.json, again after each 409 that a change elsewhere caused. `version`:
+    /// the field's value that it sends; once a newer one or a drop came, it writes nothing into the row.
+    private func send(_ edit: AgentSettingEdit, version: Int, store: FleetStore) async -> SaveState {
         let can = store.state?.agents.first { $0.name == agent }?.can ?? []
         var sent: (sha256: String, line: ReportingLine)?
         var words = String(l10n: "Not saved.")
@@ -177,15 +211,20 @@ final class AgentSettingsModel {
             sent = (team.sha256, line)
             var result = await store.save(request.command, note: request.payload, queue: false)
             if case .unconfirmed(let id) = result {
-                unanswered = (edit.field, id)
+                sender = .unanswered(edit.field, id)
                 // Its row says it, so the window's request line leaves it out on this part (`pendingInItsRow`).
                 // The boxes and the desktop model are rows of Capabilities, the rest of Runs on.
                 store.pendingInItsRow = (id, agent, [.capabilities, .screen].contains(edit.field) ? .capabilities : .settings)
-                set(.failed(String(l10n: "The hub has not answered. Try again sends the same request.")), for: edit.field)
-                result = await store.answer(to: id)
-                unanswered = nil
+                if current(edit.field, version) {
+                    set(.failed(String(l10n: "The hub has not answered. Try again sends the same request.")), for: edit.field)
+                }
+                let wait = Task { await store.answer(to: id) }
+                answerWait = wait
+                result = await wait.value
+                if answerWait == wait { answerWait = nil }
+                sender = .sending(edit.field)
                 if store.pendingInItsRow?.id == id { store.pendingInItsRow = nil }
-                set(.saving, for: edit.field)
+                if current(edit.field, version) { set(.saving, for: edit.field) }
             }
             switch result {
             case .saved:
@@ -230,9 +269,12 @@ final class AgentSettingsModel {
 ///
 /// What the agent may use on its server is its Capabilities (`AgentCapabilitiesPart`), with the desktop model.
 ///
-/// Its role and the agent it reports to are in Settings › Reporting lines; its name and Deactivate are behind the
-/// page's one "…"; an agent in setup is activated by its setup, which stands in place of its chat. A select and a
-/// checkbox save at once, a text field when it loses focus.
+/// **Its name and its role are the card's first two rows at all times** where the hub renames agents (the owner, 25
+/// November 2026: "why is changing name and role of an agent HIDDEN in the agent menu? it should be always available!"),
+/// each a value with a pencil that opens its field in place; the agent it reports to is in Settings › Reporting lines;
+/// Deactivate is behind the page's one "…"; an agent in setup is activated by its setup, which stands in place of its
+/// chat. A select and a checkbox save at once, a text field when it loses focus or on Return; only the name waits for
+/// Return (`nameRow`).
 struct AgentSetupView: View {
     @Bindable var store: FleetStore
     let agent: String
@@ -242,22 +284,52 @@ struct AgentSetupView: View {
     @State private var modelName = ""
     /// The full model name he typed last and saved: after a refusal its field keeps it.
     @State private var typedName: String?
-    /// The provider that he picked in the AI provider menu, while it is not the agent's own: its setup and its switch
-    /// stand under the row. nil: nothing picked, and a provider setup that is going on opens them by itself.
-    @State private var chosen: String?
+    /// **The provider that he picked in the AI provider menu, with the agent's own provider at that moment**: while it
+    /// is not the agent's own, its setup and its switch stand under the row. A pick is about the agent's provider of its
+    /// moment only: once that provider changed by another way, the pick says nothing (a pick of before opened the rows
+    /// again by itself when the agent went back to that provider). nil: nothing picked, and a provider setup that is
+    /// going on opens them by itself.
+    private struct ProviderPick: Equatable {
+        let picked: String
+        let over: String
+    }
+    @State private var chosen: ProviderPick?
+    /// **The Full model name row**: closed; open (Other… opened it, or its field has the keyboard); or the name that
+    /// this opening sent, which neither Return nor the field's letting go sends a second time (both sent a name that the
+    /// hub refused, once each).
+    private enum NameEntry: Equatable {
+        case closed
+        case open
+        case sent(String?)
+    }
+    @State private var nameEntry = NameEntry.closed
     /// He picked Other… in the Model menu: the Full model name row stands under it until its field lets go.
-    @State private var typingName = false
+    private var typingName: Bool { nameEntry != .closed }
     @FocusState private var naming: Bool
-    /// The new name while its field is open (Rename… of the "…").
+    /// The Name or the Role row shows its field in place of its value: its pencil, or Rename… of the "…", opened it.
+    @State private var editingName = false
+    @State private var editingRole = false
+    /// The rule's words for a name or a role that Return (or the role's let-go) tried: they stay until the next try or
+    /// the field closes, so that no line comes or goes while he types; the field's orange edge follows each key.
+    @State private var nameTried: String?
+    @State private var roleTried: String?
+    /// The name that he typed in the Name field, or nil while he typed nothing there: the field shows `savedName` then.
     @State private var newName: String?
-    /// A rename or a retry of one that the hub has not answered yet.
-    @State private var renaming = false
     @State private var renameError: String?
     @FocusState private var renameFocus: Bool
-    /// The role while Rename… is open (team.json `title`), and the hub's words when it refused it.
+    /// The role that he typed in the Role field (team.json `title`), or nil while he typed nothing there: the field
+    /// shows the role it has then, also one that changed elsewhere.
     @State private var newRole: String?
-    @State private var roleError: String?
-    @State private var savingRole = false
+    /// A rename or a retry of one that the hub has not answered yet.
+    @State private var renaming = false
+    @FocusState private var roleFocus: Bool
+    /// The save of the role, for its mark on the Role row; a failed save's words are the row's line.
+    @State private var roleSave: SaveState?
+    /// Which save of the role the Saved mark belongs to: a later save's mark is not taken away by an earlier one's time.
+    @State private var roleSaves = 0
+    /// The name of a Return in the Name field while the role saved: the rename goes when that save ends, for this name
+    /// only, so that more letters that he types meanwhile never go with no Return of their own.
+    @State private var renameAfterRole: String?
     /// When this visit opened, and whether its first second has gone by. The orange "No current machine reading" stood
     /// 222 ms at every visit, and "Use another account" was disabled as long, while the read that cleared both was on
     /// its way (the loading contract, C4.4). A row's warning is words, not a view, so the page holds it for that
@@ -292,12 +364,21 @@ struct AgentSetupView: View {
     /// now drew the orange "No current server reading" for the 34–166 ms of that read.
     private var machineHeld: Bool { !quietOver && store.readingWaits("machines", since: opened) }
 
+    /// The agent in the reading of the fleet. While this page renames it, the reading can have its new name before the page
+    /// goes there: the rows stay.
+    private var listed: FleetAgent? {
+        let agents = store.state?.agents ?? []
+        return agents.first { $0.name == agent } ?? (renaming ? agents.first { $0.name == newName } : nil)
+    }
+
     var body: some View {
         FleetPage(AgentTab.settings.heading) {
-            if let state = store.state?.agents.first(where: { $0.name == agent }) {
+            if let state = listed {
                 FormSection {
-                    if newName != nil || renaming || renameJob?.isOpen == true || renameJob?.state == "failed" { nameRow() }
-                    if newName != nil && !renaming && renameJob?.isOpen != true { roleRow() }
+                    if renames {
+                        nameRow()
+                        roleRow()
+                    }
                     serverRow(state)
                     providerRow(state)
                     if providerOpen(state) { providerForm(state) }
@@ -312,7 +393,7 @@ struct AgentSetupView: View {
                     Text(error).font(FormMetrics.detail).foregroundStyle(.orange).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-            } else {
+            } else if !renaming {
                 EmptyState(symbol: "person.slash", title: String(l10n: "No agent \(agent.agentLabel)"), detail: String(l10n: "This hub does not list the agent."))
             }
         } actions: {
@@ -358,12 +439,14 @@ struct AgentSetupView: View {
                 .environment(\.glyphPresence, FleetSelectMark.agent(agent, state: store.state, isFresh: store.isFresh)
                                 .presence.map { [agent: $0] } ?? [:])
         }
-        // Rename… or Deactivate from the agent's row in the sidebar: this page opened for it, and does it here.
+        // Deactivate from the agent's row in the sidebar: this page opened for it, and does it here.
         .onChange(of: store.agentAction, initial: true) { _, request in
             guard let request, request.agent == agent else { return }
             store.agentAction = nil
             act(request.action)
         }
+        // A role that he typed saves when the page goes too: its field's let-go does not come then.
+        .onDisappear { if editingRole { commitRole() } }
     }
 
     // MARK: Server
@@ -549,7 +632,7 @@ struct AgentSetupView: View {
                 if let other = switchable(state) {
                     let own = state.runtime
                     FleetSelect("AI provider", selection: Binding(get: { open ? other : own }, set: { picked in
-                        chosen = picked
+                        chosen = ProviderPick(picked: picked, over: own)
                     }), options: [own, other].map { FleetOption($0, aiName($0), mark: .provider($0)) })
                     .accessibilityIdentifier("change-provider")
                 } else {
@@ -619,7 +702,7 @@ struct AgentSetupView: View {
         // A setup that runs or waits for his sign-in keeps its rows: its Stop and its code are there.
         let busy = setup.running || setup.waits
         guard switchable(state) != nil || busy else { return false }
-        if let chosen, switchable(state) != nil { return chosen != state.runtime }
+        if let chosen, chosen.over == state.runtime, switchable(state) != nil { return chosen.picked != state.runtime }
         return busy
     }
 
@@ -662,12 +745,14 @@ struct AgentSetupView: View {
     // MARK: "…"
 
     /// **The page's "…" has what acts on the agent itself** (`AgentMenu.pageItems`; the owner's "Yes, build both" of 17
-    /// November 2026): Rename… and Deactivate, then Delete…; the right-click of its row has them too, with the items
-    /// that act on that row. Its name and Deactivate, which he uses about once a year, are not rows of the card; an agent
-    /// in setup has no Deactivate, as its setup is what makes it active. **An agent that has none of them has no "…"**:
-    /// the Fleet Manager, which keeps its name and its activity and is never deleted. The menu shows only the items that
-    /// can act now (T-05); while none can (the hub cannot take a write now, as during a save), the "…" stays, dimmed, as
-    /// it is while this page renames or deactivates the agent: it does not come and go with each save.
+    /// November 2026): Rename…, which opens the Name field as its pencil does, and Deactivate, then Delete…; the
+    /// right-click of its row has Deactivate and Delete… too, with the items that act on that row, and no Rename… (the
+    /// owner, 25 November 2026: "remove it from the right click context menu only!"). Deactivate, which he uses about once
+    /// a year, is not a row of the card; an agent in setup has no Deactivate, as its setup is what makes it active. **An
+    /// agent that has none of them has no "…"**: the Fleet Manager, which keeps its name and its activity and is never
+    /// deleted. The menu shows only the items that can act now (T-05); while none can (the hub cannot take a write now, as
+    /// during a save), the "…" stays, dimmed, as it is while this page renames or deactivates the agent: it does not come
+    /// and go with each save.
     @ViewBuilder private var more: some View {
         let items = AgentMenu.pageItems(agent, store: store)
         if !items.isEmpty {
@@ -682,17 +767,18 @@ struct AgentSetupView: View {
                 // **A 28-pt circle, as every icon button** (T-21; the sidebar's search and +): it was a 40.5 × 28 capsule.
                 Image(systemName: "ellipsis").font(IconMetrics.symbol(13)).foregroundStyle(FleetStyle.muted)
             }
-            .buttonStyle(FleetIconButtonStyle()).disabled(busy || acting.isEmpty).help(title)
+            .buttonStyle(FleetIconButtonStyle()).disabled(busy || renamingNow || acting.isEmpty).help(title)
             .accessibilityLabel(title)
             .accessibilityIdentifier("settings-more")
         }
     }
 
-    /// One item of the agent's menu, done on this page: Rename… opens the name's field and Deactivate stops new work here,
-    /// where their words are; Delete… does what it does from the row.
+    /// One item of the agent's menu, done on this page: Rename… opens the Name field with the keys in it, as the
+    /// pencil of the Name row does; Deactivate stops new work here, where its words are; Delete… does what it does from
+    /// the row.
     private func act(_ action: AgentMenu.Action) {
         switch action {
-        case .rename: newName = agent; newRole = currentRole ?? ""; renameError = nil; roleError = nil; renameFocus = true
+        case .rename: editName()
         case .deactivate: Task { await setActive(false) }
         default: AgentMenu.perform(action, agent: agent, store: store)
         }
@@ -702,73 +788,246 @@ struct AgentSetupView: View {
 
     private var renameJob: ServerJob? { AgentRename.job(of: agent, in: model.servers) }
 
-    /// The agent's name while Rename… is open, and while a rename goes on or stopped (hub feature `agent_rename`).
-    /// Rename sends the new name, and the row says Renaming… while the agent's server moves it there; then the page is
-    /// the agent's under its new name. A rename that the server could not finish says why, with Retry. Nobody signs in
-    /// again: the agent keeps the OS user it has.
-    @ViewBuilder private func nameRow() -> some View {
+    /// **The Name and Role rows stand where the page's "…" has Rename…**: the hub renames agents (`agent_rename`), and
+    /// this agent is not the manager, which keeps its name.
+    private var renames: Bool { AgentMenu.pageItems(agent, store: store).contains { $0.action == .rename } }
+
+    /// The agent's server renames it now: Renaming… stands in the name's place, and the pencils wait.
+    private var renamingNow: Bool { renaming || renameJob?.isOpen == true }
+
+    /// **The agent's name as its Name row shows it**, and the one name that a typed name is compared with
+    /// (`nameChanged`). With `nameProblem`, the one check of what he types, and `sentName`, what Rename sends, it is the
+    /// one place of the name's words: a later shown spelling of the name changes these three only.
+    private var savedName: String { agent }
+
+    /// What is wrong with a name he types, or nil: the Name row's line.
+    private func nameProblem(_ typed: String?) -> String? {
+        typed.flatMap { AgentRename.problem($0, agent: agent, existing: (model.team?.lines ?? []).map(\.agent)) }
+    }
+
+    /// The name that Return sends: what he typed, where it is another name and the rule takes it; else nil.
+    private var sentName: String? { nameChanged && nameProblem(newName) == nil ? newName : nil }
+
+    private var nameChanged: Bool { (newName ?? savedName) != savedName }
+
+    /// The size of the place of a value of these rows: its words, its field, or Renaming… stand in it. It gives up to
+    /// `narrowValue` of it in a narrow window to a Try again or a Saved before it, so that the row keeps its one line
+    /// and the card its width; the words stay at its right end.
+    private static let valueWidth: CGFloat = 220
+    private static let narrowValue: CGFloat = 120
+
+    /// **The agent's name: a row as every row of the card, with a pencil beside its value** (hub feature
+    /// `agent_rename`; the owner, 25 November 2026: "dont show textboxes directly fro name and role!! show them as a
+    /// label like other fields, and a pencil next to them to edit..."). The pencil, or Rename… of the page's "…", turns
+    /// the value into its field in the same place and of the same size, with the keys in it (UI-PATTERNS.md, "Saving").
+    /// **Return renames**; Esc, or leaving the field with the name as it was, gives the value back; a name that he
+    /// typed stays in the field until Return or Esc, because a rename moves the agent on its server and changes the name
+    /// that people and records know it by. The rule's words are the row's line. Renaming… stands in the value's place
+    /// while the agent's server moves the agent; then the page is the agent's under its new name. A rename that the
+    /// server could not finish says why in the line, with Try again before the value. Nobody signs in again: the agent
+    /// keeps the OS user it has.
+    private func nameRow() -> some View {
         let job = renameJob
-        let problem = nameProblem(newName)
-        FormRow("Name", warning: renameError ?? problem ?? (job?.state == "failed" ? job?.detail ?? String(l10n: "The rename stopped.") : nil)) {
-            if renaming || job?.isOpen == true {
+        let underWay = renamingNow
+        let typed = newName ?? savedName
+        let stopped = !underWay && !editingName && job?.state == "failed"
+        return identityRow("Name", warning: renameError ?? (editingName ? nameTried : nil)
+                                ?? (job?.state == "failed" ? job?.detail ?? String(l10n: "The rename stopped.") : nil)) {
+            if stopped, let job {
+                Button("Try again") { retryRename(job) }.buttonStyle(FleetOutlineButtonStyle())
+                    .disabled(roleSave == .saving)
+                    .accessibilityIdentifier("settings-rename-retry")
+            }
+        } value: {
+            if underWay {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Renaming…").foregroundStyle(FleetStyle.muted)
                 }.accessibilityIdentifier("settings-renaming")
-            } else if let typed = newName {
-                HStack(spacing: 8) {
-                    // A letter he types takes a refusal's line away. The field's own write of the same text, as it takes
-                    // the keyboard, does not: the line went the moment the field came back with the keyboard.
-                    TextField(text: Binding(get: { typed }, set: { if $0 != newName { setRenameError(nil) }; setNewName($0) }),
-                              prompt: Text(verbatim: "")) {
-                        Text("Agent name")
-                    }
-                        .fieldPlaceholder(String(l10n: "Agent name"), shows: typed.isEmpty)
-                        .fleetField(focus: $renameFocus).frame(width: 180).onSubmit { saveIdentity() }
-                        .accessibilityIdentifier("settings-name")
-                    identityButtons
+            } else if editingName {
+                // Only words that differ from the field's are his: the field writes its own words again as it takes the
+                // keyboard, and that is no change.
+                TextField(text: Binding(get: { typed }, set: { if $0 != typed { setNewName($0) } }),
+                          prompt: Text(verbatim: "")) {
+                    Text("Agent name")
                 }
-            } else if let job, job.state == "failed" {
-                HStack(spacing: 10) {
-                    value(agent.capitalized)
-                    Button("Try again") { retryRename(job) }.buttonStyle(FleetOutlineButtonStyle()).accessibilityIdentifier("settings-rename-retry")
-                }
+                    .fieldPlaceholder(String(l10n: "Agent name"), shows: typed.isEmpty)
+                    .multilineTextAlignment(.trailing)
+                    .fleetField(focus: $renameFocus, wrong: nameProblem(newName) != nil).frame(maxWidth: Self.valueWidth)
+                    .onSubmit { submitName() }
+                    .onExitCommand { closeName() }
+                    .onChange(of: renameFocus) { _, focused in if !focused && !nameChanged && !renamingNow { closeName() } }
+                    .accessibilityIdentifier("settings-name")
+            } else {
+                valueWords(savedName.agentLabel).accessibilityIdentifier("settings-name-value")
+            }
+        } pencil: {
+            // While the field is open its pencil is Done, as a file's pencil on the Knowledge page is
+            if editingName && !underWay {
+                IconButton(symbol: "checkmark", words: String(l10n: "Done")) { submitName() }
+                    .disabled(underWay || roleSave == .saving || !store.canWrite)
+                    .accessibilityIdentifier("settings-name-done")
+            } else {
+                IconButton(symbol: "pencil", words: String(l10n: "Edit name")) { editName() }
+                    .disabled(underWay || roleSave == .saving || !store.canWrite)
+                    .accessibilityIdentifier("settings-name-edit")
             }
         }
     }
 
-    /// **Its role, under its name, while Rename… is open** (the owner's yes of 3 November 2026: "Rename… opens two fields
-    /// on Runs on: Name and Role"): team.json `title`, the line under its name on Agents and in its chat's panel. The
-    /// white button saves what changed, the role first and then the name: Rename while the name changed, else Save. It
-    /// shows only once there is something it can save (T-05: no grey capsule).
-    @ViewBuilder private func roleRow() -> some View {
-        let typed = newRole ?? ""
-        FormRow("Role", warning: roleError ?? roleProblem) {
-            HStack(spacing: 8) {
-                TextField(text: Binding(get: { typed }, set: { if $0 != newRole { roleError = nil }; newRole = $0 }),
+    /// **Its role, under its name, in the same kind of row** (team.json `title`, the line under its name on Agents and
+    /// in its chat's panel; the owner's yes of 3 November 2026 to Name and Role on Runs on, and his words of 25 November
+    /// 2026 above). Its pencil turns it into its field in the same place. **It saves itself as every text field of the
+    /// page does**: on Return, and when the field lets go with a change; Esc, or leaving it with no change, gives the
+    /// value back. The role that it saves stands as its value while the hub takes it; a refusal opens the field again
+    /// with his words and the hub's in the line. A role that changed elsewhere shows at once while its field is closed.
+    private func roleRow() -> some View {
+        let typed = newRole ?? currentRole ?? ""
+        return identityRow("Role", warning: roleSaveWords ?? (editingRole ? roleTried : nil)) {
+            SaveMark(state: roleSave) { commitRole() }
+        } value: {
+            if roleSave == .saving {
+                valueWords(typedRole ?? "")
+            } else if editingRole {
+                TextField(text: Binding(get: { typed }, set: { if $0 != typed { setNewRole($0) } }),
                           prompt: Text(verbatim: "")) {
                     Text("Role")
                 }
                     .fieldPlaceholder(String(l10n: "Role"), shows: typed.isEmpty)
-                    .fleetField().frame(width: 180).onSubmit { saveIdentity() }
+                    .multilineTextAlignment(.trailing)
+                    .fleetField(focus: $roleFocus, wrong: roleProblem != nil).frame(maxWidth: Self.valueWidth)
+                    .onSubmit { commitRole() }
+                    .onExitCommand { closeRole() }
+                    .onChange(of: roleFocus) { _, focused in if !focused { commitRole() } }
+                    .disabled(renamingNow)
                     .accessibilityIdentifier("settings-role")
-                // The Name row's buttons, unseen, so the two fields stand in one column.
-                identityButtons.hidden().accessibilityHidden(true)
+            } else {
+                valueWords(currentRole ?? "").accessibilityIdentifier("settings-role-value")
+            }
+        } pencil: {
+            if editingRole {
+                IconButton(symbol: "checkmark", words: String(l10n: "Done")) { commitRole() }
+                    .disabled(renamingNow || roleSave == .saving || !store.canWrite)
+                    .accessibilityIdentifier("settings-role-done")
+            } else {
+                IconButton(symbol: "pencil", words: String(l10n: "Edit role")) { editRole() }
+                    .disabled(renamingNow || roleSave == .saving || !store.canWrite)
+                    .accessibilityIdentifier("settings-role-edit")
             }
         }
     }
 
-    /// Cancel and the white Rename (Save while only the role changed), beside the name: they act on both fields.
-    @ViewBuilder private var identityButtons: some View {
-        HStack(spacing: 8) {
-            Button("Cancel") { newName = nil; newRole = nil; renameError = nil; roleError = nil }
-                .buttonStyle(FleetOutlineButtonStyle())
-            if savingRole {
-                ProgressView().controlSize(.small)
-            } else if canSaveIdentity {
-                Button(nameChanged ? "Rename" : "Save") { saveIdentity() }.buttonStyle(FleetPrimaryButtonStyle())
-                    .accessibilityIdentifier("settings-rename")
+    /// A value of these rows, as every row's value: muted, at the right end of its place; a long one takes another line
+    /// and is never cut.
+    private func valueWords(_ words: String) -> some View {
+        Text(words).foregroundStyle(FleetStyle.muted).multilineTextAlignment(.trailing)
+            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+    }
+
+    /// **A row of the agent's name or role, of every row's height at rest, that does not move while he types**
+    /// (UI-PATTERNS.md, "Saving"; the owner, 25 November 2026: "check input sizes when chanign the name etc, they move
+    /// and the experience is very bad!"). The title at the left, the value's place of one size (`valueWidth`) and the
+    /// pencil (Done while the field is open) at the right end, as every row's control ends; the value, its field and
+    /// Renaming… take turns in that place. A SaveMark or the Try again of a rename that stopped stands before the value.
+    /// Where the title and the value do not fit on one line, the value and its pencil go under the title, at the right
+    /// end too: the width alone decides. Under them is the row's line (`warningLine`), only as the answer to a press. The
+    /// title, its line and its controls are one row for VoiceOver.
+    private func identityRow(_ title: String.LocalizationValue, warning: String?, @ViewBuilder before: () -> some View,
+                             @ViewBuilder value: () -> some View, @ViewBuilder pencil: () -> some View) -> some View {
+        let controls = HStack(spacing: 4) {
+            HStack(spacing: 10) {
+                before()
+                ZStack(alignment: .trailing) { value() }
+                    // its narrow width is its ideal one, so that ViewThatFits keeps the one line where that fits; the
+                    // controls' priority gives it its whole width wherever there is room
+                    .frame(minWidth: Self.narrowValue, idealWidth: Self.narrowValue, maxWidth: Self.valueWidth,
+                           alignment: .trailing)
+                    .frame(minHeight: FormMetrics.control)
             }
+            pencil()
+        }
+        let heading = Text(String(l10n: title)).font(FormMetrics.title).foregroundStyle(FleetStyle.text)
+            .fixedSize()                        // the title whole: the value's place gives room first
+        return VStack(alignment: .leading, spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    heading
+                    Spacer(minLength: 16)
+                    controls.layoutPriority(1)
+                }
+                .frame(minHeight: FormMetrics.row)
+                VStack(alignment: .leading, spacing: 6) {
+                    heading
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        controls
+                    }
+                }
+                .padding(.vertical, 8)
+            }
+            if let warning {
+                warningLine(warning).padding(.top, -4).padding(.bottom, 8)
+            }
+        }
+        .font(FormMetrics.text)
+        .padding(.horizontal, FormMetrics.rowInset)
+        .accessibilityElement(children: .contain)
+    }
+
+    /// **The line under the Name or the Role row**: its warning in orange. It comes only as the answer to a press (Return,
+    /// Done, the role's let-go, or the hub's refusal), and stays until the next one or until the field closes, so no line
+    /// comes or goes while he types (the field's orange edge follows each key) and the rows have every row's height at
+    /// rest. Every word of it shows, on more lines where it needs them.
+    private func warningLine(_ words: String) -> some View {
+        Text(words).foregroundStyle(.orange).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .transition(.opacity)
+            .font(FormMetrics.detail)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The pencil of the name, and Rename… of the page's "…": the field in the value's place, with the keys in it.
+    private func editName() {
+        guard !renamingNow else { return }
+        roleFocus = false                       // one field of the two holds the keys
+        editingName = true
+        renameFocus = true
+        // Again once the field stands in the window: it comes in this same turn.
+        Task { @MainActor in renameFocus = true }
+    }
+
+    /// Return in the Name field: the rename of a name that the rule takes; the value again for the name as it was.
+    private func submitName() {
+        // the role in its open field goes first (it saves, shows its line, or closes), as the page that the rename opens
+        // has none of his words; the rename follows the end of that save (saveRole), and Return is not lost
+        if editingRole { commitRole() }
+        guard roleSave != .saving else { renameAfterRole = newName ?? savedName; return }
+        guard !editingRole else { return }
+        withAnimation(SaveState.lineMotion) { nameTried = nameProblem(newName); renameError = nil }
+        if sentName != nil { rename() } else if !nameChanged { closeName() }
+    }
+
+    /// The Name row's value again, with no words in its line.
+    private func closeName() {
+        renameFocus = false
+        renameAfterRole = nil
+        withAnimation(SaveState.lineMotion) { editingName = false; newName = nil; renameError = nil; nameTried = nil }
+    }
+
+    /// The pencil of the role: its field in the value's place, with the keys in it.
+    private func editRole() {
+        guard !renamingNow, roleSave != .saving else { return }
+        renameFocus = false
+        editingRole = true
+        roleFocus = true
+        Task { @MainActor in roleFocus = true }
+    }
+
+    /// The Role row's value again: the role it has, also one that changed elsewhere, with no words in its line.
+    private func closeRole() {
+        withAnimation(SaveState.lineMotion) {
+            editingRole = false; newRole = nil; roleTried = nil
+            if roleSave != .saved { roleSave = nil }
         }
     }
 
@@ -780,50 +1039,69 @@ struct AgentSetupView: View {
     /// The role as the hub keeps it: one line, trimmed, and nil for none.
     private var typedRole: String? { AgentIdentityInput(title: newRole).normalized.title }
     private var roleChanged: Bool { newRole != nil && typedRole != currentRole }
-    private var nameChanged: Bool { newName.map { $0 != agent } ?? false }
-    private var roleProblem: String? {
-        guard let role = typedRole else { return nil }
+    private var roleProblem: String? { Self.problem(ofRole: newRole) }
+    /// What is wrong with a role he types, or nil: the Role row's line.
+    private static func problem(ofRole typed: String?) -> String? {
+        guard let role = AgentIdentityInput(title: typed).normalized.title else { return nil }
         return role.count > 60 || role.contains("\n") ? String(l10n: "Use one line of up to 60 characters.") : nil
     }
-    private var canSaveIdentity: Bool {
-        (nameChanged || roleChanged) && nameProblem(newName) == nil && roleProblem == nil && !savingRole && !renaming
+    /// The words of a save of the role that the hub refused. A save that waits behind another request says why on its
+    /// Try again's hover only (`SaveMark`, the owner's rule of 26 October 2026: no line).
+    private var roleSaveWords: String? { roleSave?.failure }
+
+    /// **The role, on Return and when its field lets go**: a role that he did not change gives the value back; one that
+    /// the rule refuses waits in its field with its line; another one saves.
+    private func commitRole() {
+        guard roleSave != .saving else { return }
+        guard roleChanged else { closeRole(); return }
+        if roleProblem != nil { setRoleSave(nil) }          // the words of an earlier refusal give their line to the rule's
+        withAnimation(SaveState.lineMotion) { roleTried = roleProblem }
+        guard roleProblem == nil, !renamingNow, store.state?.db != nil else { return }
+        // The saved role stands as the value at once: a second let-go in the same turn sends nothing more.
+        let role = typedRole                    // read now: the page can go while the hub takes it
+        setRoleSave(.saving)
+        Task { await saveRole(role) }
     }
 
-    /// Rename or Save: the role first, where it changed, then the name, where it changed.
-    private func saveIdentity() {
-        guard canSaveIdentity else { return }
-        Task {
-            if roleChanged { guard await saveRole() else { return } }
-            if nameChanged { rename() } else { newName = nil; newRole = nil }
-        }
-    }
-
-    /// The role, against a team.json read just before, with the agent's other identity fields as they are. A refusal is
-    /// the hub's own words on the Role row.
-    private func saveRole() async -> Bool {
-        guard let database = store.state?.db else { return false }
-        savingRole = true
-        defer { savingRole = false }
+    /// The role, against a team.json read just before, with the agent's other identity fields as they are. A save waits
+    /// behind no request of the window's request line (`queue: false`, as every save of the page). A saved role closes
+    /// the field; a refusal opens it again, with the hub's own words in the line.
+    private func saveRole(_ role: String?) async {
+        guard let database = store.state?.db else { setRoleSave(nil); return }
+        let state: SaveState
         do {
             let team = try await HubClient().team(hub: store.hub, database: database)
             var input = team.members.first { $0.agent == agent }?.identity ?? AgentIdentityInput()
-            input.title = typedRole
-            switch await store.save(.agentIdentity(agent: agent, sha256: team.sha256), note: try input.payload()) {
+            input.title = role
+            switch await store.save(.agentIdentity(agent: agent, sha256: team.sha256), note: try input.payload(), queue: false) {
             case .saved:
                 await model.readTeam()
-                return true
-            case .refused(let words), .conflict(let words): roleError = words
-            default: roleError = String(l10n: "The hub has not answered yet. Look at the role before you try again.")
+                state = .saved
+            case .refused(let words), .conflict(let words): state = .failed(words)
+            case .unconfirmed: state = .failed(String(l10n: "The hub has not answered yet. Look at the role before you try again."))
+            case .behind: state = .behind
             }
-        } catch { roleError = String(l10n: "The hub has not answered. Look at the role before you try again.") }
-        return false
+        } catch { state = .failed(String(l10n: "The hub has not answered. Look at the role before you try again.")) }
+        roleSaves += 1
+        let save = roleSaves
+        if state == .saved {
+            closeRole()
+            setRoleSave(.saved)
+            Task { try? await Task.sleep(for: .seconds(3)); if roleSave == .saved, roleSaves == save { roleSave = nil } }
+        } else { setRoleSave(state) }
+        // the rename that waited goes only after a role that saved: a refusal keeps the page, its words and Try again
+        if let name = renameAfterRole {
+            renameAfterRole = nil
+            if state == .saved, (newName ?? savedName) == name { submitName() }
+        }
     }
 
     /// The new name, against a team.json read just before. A team.json that changed in between is read once more;
     /// any other refusal is the hub's own words in the row.
     private func rename() {
-        guard let typed = newName, typed != agent, !renaming, let database = store.state?.db,
-              AgentRename.problem(typed, agent: agent, existing: (model.team?.lines ?? []).map(\.agent)) == nil else { return }
+        // a role that saves now goes to the name it read: the rename waits for it (the pencil and Done wait too)
+        guard let typed = sentName, !renamingNow, roleSave != .saving, let database = store.state?.db,
+              store.hub == model.hub, database == model.database else { return }        // never the next fleet's agent
         setRenaming(true); setRenameError(nil)
         Task {
             defer { setRenaming(false) }
@@ -832,11 +1110,16 @@ struct AgentSetupView: View {
                     let team = try await HubClient().team(hub: store.hub, database: database)
                     let receipt = try await HubClient().renameAgent(hub: store.hub, database: database, client: store.installation,
                                                                     agent: agent, sha256: team.sha256, name: typed)
-                    newName = nil
                     // An install of this agent's server that runs now still gives it the server (`forAgent`).
                     if store.installModel().forAgent == agent { store.installModel().forAgent = receipt.agent }
+                    await model.readServers()       // the agent's page under its new name shows its rename at once
                     await store.refresh()
-                    store.destination = .agentDetail(receipt.agent, .settings)
+                    // The row keeps Renaming… until the page is the agent's under its new name: never its old name while
+                    // the fleet is read.
+                    editingName = false; newName = nil
+                    if store.hub == model.hub, store.state?.db == model.database {
+                        store.followRename(of: agent, to: receipt.agent)
+                    }
                     return
                 } catch let HubError.refusal(refused) {
                     if refused.status == 409, attempt == 0, refused.means(.teamChanged) { continue }
@@ -846,28 +1129,30 @@ struct AgentSetupView: View {
         }
     }
 
-    /// The Name row's line of a rename that stopped, **with the motion of a save's line** (`SaveState.lineMotion`): it
-    /// fades in or out over 0.2 s, and the rows under it move with it (the second review of 30 October 2026: it came in one
-    /// frame and moved Server, AI provider and the account's rows down), also when a letter typed in the field takes it
-    /// away.
+    /// The Name row's line of a refusal or of a rename that stopped, **with the motion of a save's line**
+    /// (`SaveState.lineMotion`; the second review of 30 October 2026: it came in one frame and moved Server, AI provider
+    /// and the account's rows down).
     private func setRenameError(_ words: String?) {
         withAnimation(words != renameError ? SaveState.lineMotion : nil) { renameError = words }
     }
 
-    /// What is wrong with a name he types, or nil: the Name row's line under its field.
-    private func nameProblem(_ typed: String?) -> String? {
-        typed.flatMap { AgentRename.problem($0, agent: agent, existing: (model.team?.lines ?? []).map(\.agent)) }
+    /// The role's save, and its line, with the motion of a save's line (`SaveState.motion`).
+    private func setRoleSave(_ state: SaveState?) {
+        withAnimation(SaveState.motion(from: roleSave, to: state)) { roleSave = state }
     }
 
-    /// The name he types, **with the same motion when its line comes, goes or changes its words** (the reviews of 30
-    /// October 2026): the line came in one frame as he typed, and moved Server, AI provider and the account's rows.
+    /// The name he types: the field's orange edge comes and goes with the same motion.
     private func setNewName(_ text: String) {
         withAnimation(nameProblem(text) != nameProblem(newName) ? SaveState.lineMotion : nil) { newName = text }
     }
 
-    /// The Name row between its field and "Renaming…", **with the same motion** (the reviews of 30 October 2026): the row
-    /// changes its height by 12 pt, and the rows under it moved in one frame when Rename was pressed and when a rename
-    /// that stopped gave the field back.
+    /// The role he types, as the name.
+    private func setNewRole(_ text: String) {
+        withAnimation(Self.problem(ofRole: text) != roleProblem ? SaveState.lineMotion : nil) { newRole = text }
+    }
+
+    /// Renaming… in the name's place, **with the same motion**: the field and Renaming… fade into one another in the
+    /// value's place, and nothing moves.
     private func setRenaming(_ on: Bool) {
         withAnimation(on != renaming ? SaveState.lineMotion : nil) { renaming = on }
     }
@@ -875,7 +1160,7 @@ struct AgentSetupView: View {
     /// The rename job again, after the server could not finish it: the hub gives the same job once more, and the server
     /// repeats only what is missing.
     private func retryRename(_ job: ServerJob) {
-        guard !renaming, let database = store.state?.db, let server = model.servers?.server(of: agent)?.name,
+        guard !renamingNow, roleSave != .saving, let database = store.state?.db, let server = model.servers?.server(of: agent)?.name,
               let line = model.line, let runtime = job.runtime else { return }
         setRenaming(true); setRenameError(nil)
         Task {
@@ -911,7 +1196,7 @@ struct AgentSetupView: View {
                 HStack(spacing: 10) {
                     mark(.model)
                     FleetSelect("Model", selection: Binding(get: { current ?? "" }, set: { name in
-                        if name == Self.otherChoice { typingName = true; return }
+                        if name == Self.otherChoice { nameEntry = .open; return }
                         let next = name.isEmpty ? nil : name
                         if next != current { model.save(.model(next, effort: models.effort(effort, with: next)), store: store) }
                     }), options: Self.modelOptions(models, current: current, default: followed(nil, effort).model)
@@ -929,7 +1214,9 @@ struct AgentSetupView: View {
                         .fieldPlaceholder(String(l10n: "Leave empty for the default"), shows: (naming ? modelName : typed ?? current ?? "").isEmpty)
                         .fleetField(focus: $naming).frame(width: 240).accessibilityIdentifier("setup-model-name")
                         .onChange(of: naming) { _, focused in
-                            if focused { modelName = current ?? "" } else { saveName(models, current: current, effort: effort); typingName = false }
+                            // A new focus may send again what this field sent before: a Return of his is a new press.
+                            if focused { modelName = current ?? ""; nameEntry = .open }
+                            else { saveName(models, current: current, effort: effort); nameEntry = .closed }
                         }
                         .onSubmit { saveName(models, current: current, effort: effort) }
                         // The field takes the keyboard when Other… opens it.
@@ -984,7 +1271,8 @@ struct AgentSetupView: View {
     private func saveName(_ models: RuntimeModels, current: String?, effort: String?) {
         let name = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         let next = name.isEmpty ? nil : name
-        guard next != current else { return }
+        guard next != current, nameEntry != .sent(next) else { return }
+        nameEntry = .sent(next)
         typedName = next
         model.save(.model(next, effort: models.effort(effort, with: next)), store: store)
     }

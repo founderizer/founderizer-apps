@@ -8,13 +8,28 @@ import SwiftUI
     let session = ServerSetupSession()
     /// A machine check was asked after this session's finished setup.
     var checked = false
+    /// **What the last read of the servers said of the agent's server**: nothing yet, or its server and whether it
+    /// joined with a join line. Until a read answers, nobody knows that the server did not join: a read that failed
+    /// made it "not joined" before, and the form then asked this Mac's installer, whose check of the developer tools
+    /// can put macOS's dialog about them on the screen for a server that prepares a provider itself.
+    enum ServerReading: Equatable {
+        case unread
+        case read(server: String?, joined: Bool)
+    }
+
     /// The server's newest job when it prepares a provider for this agent, from the last read of the servers. The hub
     /// keeps the job; this copy shows it.
     private(set) var job: ServerJob?
+    private(set) var serverReading = ServerReading.unread
+    /// The reads of the servers while the preparation is open (`watch`): one at a time, and none once the store lets
+    /// this setup go.
+    @ObservationIgnored private var watcher: Task<Void, Never>?
+
+    isolated deinit { watcher?.cancel() }
+
     /// The agent's server and whether it joined with a join line, from the same read.
-    private(set) var server: String?
-    private(set) var joined = false
-    @ObservationIgnored private var watching = false
+    var server: String? { if case .read(let server, _) = serverReading { server } else { nil } }
+    var joined: Bool { if case .read(_, let joined) = serverReading { joined } else { false } }
 
     /// The setup goes on: the local installer runs, or the server's preparation is open.
     var running: Bool { session.running || job?.isOpen == true }
@@ -22,33 +37,34 @@ import SwiftUI
     var waits: Bool { (session.running && session.timeline.prompt != nil) || job?.state == "needs_owner" }
 
     /// The Provider row opens the provider form by itself: a setup that goes on, that stopped, or that prepared a
-    /// provider which the agent does not use yet (`current`, its provider in team.json).
+    /// provider which the agent does not use yet (`current`, its provider in team.json). A setup that ended for the
+    /// provider that the agent runs now, also one that stopped, is from before its switch.
     func reopens(current: String?) -> Bool {
         if running { return true }
-        if let job { return job.state == "failed" || (job.state == "done" && job.runtime != current) }
-        return session.timeline.run != nil && !(session.timeline.result?.status == "ok" && session.configuration.runtime == current)
+        if let job { return (job.state == "failed" || job.state == "done") && job.runtime != current }
+        return session.timeline.run != nil && !(session.timeline.result != nil && session.configuration.runtime == current)
     }
 
     func follow(_ list: ServerList, agent: String) {
         let entry = list.server(of: agent)
-        server = entry?.name; joined = entry?.joined == true; job = entry?.preparation(of: agent)
+        serverReading = .read(server: entry?.name, joined: entry?.joined == true)
+        job = entry?.preparation(of: agent)
     }
 
     /// Reads the servers every 2 seconds while the preparation is open, also while another page shows, so that the
     /// agent's marks show it.
     func watch(store: FleetStore, agent: String) {
-        guard !watching, job?.isOpen == true else { return }
-        watching = true
+        guard watcher == nil, job?.isOpen == true else { return }
         let hub = store.hub, database = store.state?.db ?? ""
-        Task { [weak self] in
+        watcher = Task { [weak self] in
             while let self, !Task.isCancelled, store.hub == hub, store.state?.db == database {
                 if let read = try? await HubClient().servers(hub: hub, database: database) {
                     self.follow(read, agent: agent)
                     if self.job?.isOpen != true { break }
                 }
-                _ = try? await store.nap(2)
+                do { try await store.nap(2) } catch { break }
             }
-            self?.watching = false
+            self?.watcher = nil
         }
     }
 }
@@ -89,10 +105,20 @@ struct ProviderView: View {
     private var saidReadError: String? {
         readError.flatMap { store.pageReadingIsOld(failedSince: readFailedSince) ? $0 : nil }
     }
-    /// The switch failed. It stays until the next switch.
-    @State private var writeError: String?
-    /// The hub refused the server's preparation, or did not answer. It stays until the next request.
-    @State private var prepareError: String?
+    /// **What stopped this row's newest request**: the switch, or the server's preparation, which the hub refused or
+    /// did not answer. One request's words at a time: each request takes the words of the one before away, so the words
+    /// of an old switch never stand over those of a later preparation.
+    enum RequestStop: Equatable {
+        case switching(String)
+        case preparing(String)
+
+        var words: String {
+            switch self {
+            case .switching(let words), .preparing(let words): words
+            }
+        }
+    }
+    @State private var requestStop: RequestStop?
     @State private var preparing = false
     /// This view asked this Mac's installer if it can run (`askInstaller`).
     @State private var installerAsked = false
@@ -116,6 +142,14 @@ struct ProviderView: View {
     }
 
     private var matches: Bool { store.hub == hub && store.state?.db == database }
+    /// **The server's preparation that this row shows**: one of the provider that the switch goes to, while it goes on,
+    /// after a failure, and after its end until the hub has the server's new reading (`RuntimeSwitch.shows`). A
+    /// preparation of the provider that the agent runs now is from before its switch: its stop said "could not set up"
+    /// of the other provider.
+    private var job: ServerJob? { line?.runtime_switch?.shows(held.job) }
+    /// The setup over SSH is of the provider that the switch goes to: one of the provider that the agent runs now is
+    /// from before its switch too, and its end says nothing of this row.
+    private var setupIsTarget: Bool { setup.configuration.runtime == line?.runtime_switch?.to }
     private var time: Double { store.state?.time ?? 0 }
     private var runtime: String { configured ?? store.state?.agents.first { $0.name == agent }?.runtime ?? "" }
     private var provider: ProviderState { ProviderState(configured: runtime, machine: machine, at: time) }
@@ -198,8 +232,8 @@ struct ProviderView: View {
     private func detailWords(_ readiness: RuntimeSwitch, to: String, machine: String) -> String? {
         if provider.switchingFrom != nil { return String(l10n: "Switching…") }
         if asked == to && !provider.isConfirmed { return String(l10n: "Waiting for the agent to load it…") }
-        if preparing || held.job?.state == "queued" { return String(l10n: "Starting the setup on \(machine)…") }
-        if held.job?.state == "needs_owner" || (setup.running && setup.timeline.prompt != nil) { return String(l10n: "Waiting for you") }
+        if preparing || job?.state == "queued" { return String(l10n: "Starting the setup on \(machine)…") }
+        if job?.state == "needs_owner" || (setup.running && setup.timeline.prompt != nil) { return String(l10n: "Waiting for you") }
         if setupRunning { return String(l10n: "Setting up on \(machine)…") }
         if readiness.ready { return String(l10n: "Ready to switch") }
         // The first reason, in a few words; the others are on the row's hover (`helpWords`), not a pointer to them.
@@ -211,9 +245,9 @@ struct ProviderView: View {
     /// what do they even mean, they dont make any sense!"). It stays in the row's hover text, where a reason that
     /// he cannot act on belongs.
     private func warningWords(to: String, machine: String) -> String? {
-        if let message = writeError ?? prepareError ?? sendBlock { return message }
-        if held.job?.state == "failed" { return String(l10n: "Founderizer could not set up \(aiName(to)) on \(machine).") }
-        if !held.joined, setupStarted, !setup.running, setup.timeline.result?.status != "ok",
+        if let message = requestStop?.words ?? sendBlock { return message }
+        if job?.state == "failed" { return String(l10n: "Founderizer could not set up \(aiName(to)) on \(machine).") }
+        if !held.joined, setupIsTarget, setupStarted, !setup.running, setup.timeline.result?.status != "ok",
            setup.timeline.result != nil || setup.error != nil {
             return String(l10n: "Founderizer could not set up \(aiName(to)) on \(machine).")
         }
@@ -226,11 +260,15 @@ struct ProviderView: View {
         var lines: [String] = []
         let reasons = readiness.rowReasons(current: runtime, machine: machineName, agent: agent)
         if reasons.count > 1 { lines += reasons }
-        if let summary = setup.timeline.result?.summary, !summary.isEmpty, setup.timeline.result?.status != "ok" {
+        if setupIsTarget, let summary = setup.timeline.result?.summary, !summary.isEmpty, setup.timeline.result?.status != "ok" {
             lines.append(summary)
         }
-        if let error = setup.error, !held.joined { lines.append(error) }
-        if let detail = held.job?.detail, held.job?.state == "failed" { lines.append(detail) }
+        // The helper's own words of a run of the provider that the agent runs now are from before its switch; its
+        // words with no run (it cannot be reached) stay.
+        if let error = setup.error, !held.joined, setup.timeline.run == nil || setupIsTarget || setup.running {
+            lines.append(error)
+        }
+        if let detail = job?.detail, job?.state == "failed" { lines.append(detail) }
         if readiness.ready {
             lines.append(String(l10n: "Switching sets the model and the reasoning back to the defaults of \(aiName(to))."))
         }
@@ -243,7 +281,7 @@ struct ProviderView: View {
             Button("Stop") { Task { await setup.cancel() } }
                 .buttonStyle(FleetOutlineButtonStyle()).accessibilityIdentifier("stop-provider-setup")
                 .help("Stops the setup. Set up again continues from its saved steps.")
-        } else if held.job?.isOpen == true {
+        } else if job?.isOpen == true {
             Button("Open \(held.server ?? String(l10n: "server"))") { store.destination = .server(held.server ?? agent) }
                 .buttonStyle(FleetOutlineButtonStyle()).accessibilityIdentifier("open-provider-server")
                 .help("The steps of the setup are on the server's own page.")
@@ -269,7 +307,7 @@ struct ProviderView: View {
     /// The one thing a setup can ask him, under the row: a server identity to confirm, or the provider's own
     /// sign-in page and its code. Everything else a setup does it does by itself.
     @ViewBuilder private func askView(_ to: String) -> some View {
-        if held.joined, held.job?.state == "needs_owner", let prompt = held.job?.prompt,
+        if held.joined, job?.state == "needs_owner", let prompt = job?.prompt,
            let url = prompt.signInURL, let code = prompt.deviceCode {
             // **The steps over the code, as on every sign-in** (`SetupSteps`, the owner's rule of 10 November 2026): the
             // first one's link opens the provider's page with the code copied for it.
@@ -297,7 +335,7 @@ struct ProviderView: View {
 
     /// A setup of this provider has already been tried and did not finish.
     private var setupTried: Bool {
-        held.job?.state == "failed" || (!held.joined && setupStarted && setup.timeline.result?.status != "ok")
+        job?.state == "failed" || (!held.joined && setupIsTarget && setupStarted && setup.timeline.result?.status != "ok")
     }
 
     /// Founderizer can run the setup: the server does it itself, or this Mac's bundled installer can.
@@ -309,20 +347,20 @@ struct ProviderView: View {
     /// The agent's machine, as the hub names it: every line of this row says where, because the owner has four.
     private var machineName: String { placement ?? held.server ?? String(l10n: "its server") }
 
-    private var setupRunning: Bool { setup.running || setup.busy || held.job?.isOpen == true || preparing }
+    private var setupRunning: Bool { setup.running || setup.busy || job?.isOpen == true || preparing }
     private var setupStarted: Bool { setup.running || setup.busy || setup.timeline.run != nil }
 
     /// Asks the hub for the preparation of `runtime` on the agent's server. The server's own service does it, and its
     /// job shows here and on the server's page.
     private func prepare(_ runtime: String) async {
-        guard matches, let database, let server = held.server, !preparing else { return }
+        guard matches, let database, let server = held.server, !preparing, !busy else { return }
         preparing = true; defer { preparing = false }
-        prepareError = nil
+        requestStop = nil
         do {
             _ = try await HubClient().prepareServerRuntime(hub: hub, database: database, client: store.installation,
                                                            server: server, agent: agent, runtime: runtime)
-        } catch let HubError.refusal(refused) { prepareError = refused.words }
-        catch { prepareError = String(l10n: "The hub has not answered. Look at the server's page before you try again.") }
+        } catch let HubError.refusal(refused) { requestStop = .preparing(refused.words) }
+        catch { requestStop = .preparing(String(l10n: "The hub has not answered. Look at the server's page before you try again.")) }
         await refresh()
     }
 
@@ -334,7 +372,8 @@ struct ProviderView: View {
     /// The target provider's setup on the agent's own machine, bound to this hub generation and that machine. A second
     /// start is the same command: the installer continues its own saved run.
     private func startSetup(_ runtime: String) async {
-        guard matches, let database, let placement else { return }
+        // One run at a time: a press while it starts or runs starts nothing more.
+        guard matches, let database, let placement, !setup.running, !setup.busy else { return }
         var configuration = ServerConfiguration()
         configuration.hub = hub.absoluteString; configuration.auth = "agent"
         configuration.prepareRuntime = agent; configuration.runtime = runtime
@@ -365,7 +404,7 @@ struct ProviderView: View {
     /// asked again after each read until then, because the kept reading of the agent's server can be old: an agent
     /// that moved from a joined server to such a machine would else stay with no Set up button while this view shows.
     private func askInstaller() async {
-        guard !held.joined, !installerAsked else { return }
+        guard serverKnown, !held.joined, !installerAsked else { return }
         installerAsked = true
         // A run keeps its text: a new availability reading would remove the text of a run that failed while this view
         // did not show.
@@ -373,10 +412,17 @@ struct ProviderView: View {
         await setup.checkExecutor()
     }
 
-    /// - `readsFirst`: false when the caller read a moment ago.
+    /// **Whether the agent's server is known**: a hub with no servers has none that joined, and on a hub with them a read
+    /// of the servers answered (`ProviderSetup.ServerReading`). Until then this Mac's installer is asked nothing.
+    private var serverKnown: Bool {
+        store.state?.ui_features?.contains(Servers.feature) != true || held.serverReading != .unread
+    }
+
+    /// - `readsFirst`: false when the caller read a moment ago. It reads for this view's hub generation only: once the
+    /// store reads another, nothing here can read, so the loop ends (it napped on for as long as the view showed).
     private func poll(readsFirst: Bool = true) async {
         var reads = readsFirst
-        while !Task.isCancelled {
+        while !Task.isCancelled, matches {
             if reads {
                 await refresh()
                 await askInstaller()
@@ -416,6 +462,8 @@ struct ProviderView: View {
                 machine = list?.machines.first { $0.agent == agent }
             }
             readError = nil; readFailedSince = nil
+            // The provider that this view switched to is loaded: the wait for it is over.
+            if let asked, runtime == asked, provider.isConfirmed { self.asked = nil }
         } catch {
             if !Task.isCancelled { readError = String(l10n: "No current provider reading."); readFailedSince = readFailedSince ?? .now }
         }
@@ -424,9 +472,9 @@ struct ProviderView: View {
     /// One command. A receipt that changed the runtime tells the agent's Settings, which then show the new provider's
     /// defaults. A refusal stays shown; the readiness then comes from the hub again.
     private func switchTo(_ runtime: String) async {
-        guard let base = teamHash, matches else { return }
+        guard !busy, !preparing, let base = teamHash, matches else { return }
         busy = true; defer { busy = false }
-        writeError = nil
+        requestStop = nil
         // Another save of its lane goes first, in the lane's order (R23).
         let command = OwnerCommand.agentRuntime(agent: agent, sha256: base, runtime: runtime)
         guard await store.writable(in: command.outboxScope) else { return }
@@ -440,7 +488,7 @@ struct ProviderView: View {
             await store.refresh()
         } else {
             // (this agent's own switch, never another lane's words: R23)
-            writeError = refusal ?? String(l10n: "The switch was not confirmed.")
+            requestStop = .switching(refusal ?? String(l10n: "The switch was not confirmed."))
         }
         await refresh()
     }

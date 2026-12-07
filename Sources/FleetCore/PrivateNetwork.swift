@@ -47,7 +47,9 @@ public enum PrivateNetwork {
     public static func joinKey(for machine: String, life: Int = PrivateNetwork.keyLifeSeconds,
                                tags: [String] = [PrivateNetwork.tag], fleetKey: TailscaleFleetKey = TailscaleFleetKey(),
                                credential: NetworkCredential?, client: NetworkClient = NetworkClient()) async throws -> String? {
-        if fleetKey.isHeld { return try await fleetKey.mintAuthKey(hostname: machine, life: life) }
+        // A fleet key that Tailscale ended leaves this Mac here (`TailscaleFleetKey.joinKey`): the next key comes from
+        // the credential.
+        if fleetKey.isHeld { return try await fleetKey.joinKey(for: machine, life: life) }
         guard let credential else { return nil }
         return try await client.key(for: machine, with: credential, life: life, tags: tags)
     }

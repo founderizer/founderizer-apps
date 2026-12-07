@@ -153,10 +153,23 @@ public final class NeedRunJob: @unchecked Sendable {
     let shell: String
     let ssh: String
     private let lock = NSLock()
-    private var child: Process?
-    private var stopped = false
-    /// The end line came: the command ended, and its result stands, also against a Stop after it.
-    private var ended = false
+    /// **Where the one run of this job stands**, under `lock`: a job runs one time.
+    private var phase: Phase = .ready
+
+    private enum Phase {
+        /// `run` has not started the program yet.
+        case ready
+        /// Stop came before the program started: it never starts.
+        case stoppedBeforeStart
+        /// The program runs, and no end line came yet.
+        case running(Process)
+        /// The end line came: the command ended, and its result stands, also against a Stop after it.
+        case endLineCame(Process)
+        /// Stop came before any end line: the run is stopped, whatever the program printed on its way out.
+        case stopping(Process)
+        /// The program ended and the run gave its outcome, or a second `run` was refused.
+        case finished(stopped: Bool)
+    }
 
     /// `shell` and `ssh`: the programs that a test puts in the place of his login shell and of ssh.
     public init(command: String, place: NeedRun.Place, shell: String? = nil, ssh: String = "/usr/bin/ssh") {
@@ -193,9 +206,15 @@ public final class NeedRunJob: @unchecked Sendable {
         }
     }
 
+    /// **One run of the job.** A job runs one time: a second call starts nothing. The cancel of the task that awaits it
+    /// is a Stop, so that no program runs on for a task that is gone.
     public func run() async -> NeedRun.Outcome {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: self.blocking()) }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: self.blocking()) }
+            }
+        } onCancel: {
+            stop()
         }
     }
 
@@ -203,20 +222,29 @@ public final class NeedRunJob: @unchecked Sendable {
     /// end line came, or its shell is gone) keeps its result: Stop has nothing left to end. Before the program started,
     /// the run does not start.
     public func stop() {
-        lock.lock()
-        let child = self.child
-        if ended || (child != nil && child?.isRunning != true) {
-            lock.unlock()
-            return
+        let child: Process? = lock.withLock {
+            switch phase {
+            case .ready:
+                phase = .stoppedBeforeStart
+                return nil
+            case .running(let child) where child.isRunning:
+                phase = .stopping(child)
+                return child
+            case .running, .stoppedBeforeStart, .endLineCame, .stopping, .finished:
+                return nil
+            }
         }
-        stopped = true
-        lock.unlock()
         guard let child else { return }
         let pid = child.processIdentifier
         if case .thisMac = place { Self.terminateChildren(of: pid) }
         child.terminate()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
-            if child.isRunning { kill(pid, SIGKILL) }
+        // The kill only while this run still waits for that very program: once `blocking` saw it end, its number can
+        // be another process's.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [self] in
+            lock.withLock {
+                guard case .stopping(let still) = phase, still === child, child.isRunning else { return }
+                kill(pid, SIGKILL)
+            }
         }
     }
 
@@ -224,10 +252,11 @@ public final class NeedRunJob: @unchecked Sendable {
     /// that the command left in the background holds the session's output there, so this Mac ends ssh, as a closed
     /// Terminal window would. On this Mac the shell ends by itself.
     private func endLineCame() {
-        lock.lock()
-        ended = true
-        let child = self.child
-        lock.unlock()
+        let child: Process? = lock.withLock {
+            guard case .running(let child) = phase else { return nil }
+            phase = .endLineCame(child)
+            return child
+        }
         if case .machine = place, let child, child.isRunning { child.terminate() }
     }
 
@@ -267,17 +296,25 @@ public final class NeedRunJob: @unchecked Sendable {
         environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         child.environment = environment
         lock.lock()
-        if stopped {
+        switch phase {
+        case .ready: break
+        case .stoppedBeforeStart:
+            phase = .finished(stopped: true)
             lock.unlock()
             close(readEnd)
             return .stopped
+        case .running, .endLineCame, .stopping, .finished:
+            lock.unlock()
+            close(readEnd)
+            return .notReached("This run started already.")
         }
         do { try child.run() } catch {
+            phase = .finished(stopped: false)
             lock.unlock()
             close(readEnd)
             return .notReached(error.localizedDescription)
         }
-        self.child = child
+        phase = .running(child)
         lock.unlock()
         try? writer.close()         // the shell has its own copy of this end; with this one open the pipe never ends
         // A program that ends before it has read all of its input closes the pipe: the write then fails with EPIPE,
@@ -290,10 +327,12 @@ public final class NeedRunJob: @unchecked Sendable {
         try? input.fileHandleForWriting.close()
         child.waitUntilExit()
         let (before, after) = reader.finish()
-        lock.lock()
-        let wasStopped = stopped
-        self.child = nil
-        lock.unlock()
+        let wasStopped: Bool = lock.withLock {
+            var stopped = false
+            if case .stopping = phase { stopped = true }
+            phase = .finished(stopped: stopped)
+            return stopped
+        }
         // Stop came before any end line (stop() marks a run stopped only then): the run is stopped, also when the
         // shell, woken by the end of its command, printed the end line on its way out, with the status of the kill.
         if wasStopped { return .stopped }
@@ -379,7 +418,11 @@ public final class NeedRunJob: @unchecked Sendable {
                     return count
                 }
                 if count == 0 { ended = true; return 0 }
-                if errno != EINTR { return -1 }     // nothing more now (EAGAIN), or the pipe failed
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return -1 }    // nothing more now
+                // The pipe failed: it is at its end. Read as "nothing now", its source would fire for ever.
+                ended = true
+                return 0
             }
         }
 

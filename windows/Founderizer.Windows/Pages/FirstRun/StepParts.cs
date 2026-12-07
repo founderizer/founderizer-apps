@@ -54,7 +54,7 @@ internal interface IStepView
 }
 
 /// <summary>**The measures of a step, as set 8 draws them** (the Mac's <c>SetupMetrics</c> in step 1's Windows look): the
-/// title at 22 in Segoe UI Variable Display, everything under it at 15, a step 460 wide (540 for "Your fleet's servers",
+/// title at 22 in Segoe UI Variable Display, everything under it at 15, a step 460 wide (540 for "Your team’s servers",
 /// 700 for "Help improve Founderizer", 800 for the welcome page), a field 380 wide, a mark of 48.</summary>
 internal static class StepLook
 {
@@ -260,8 +260,9 @@ internal static class StepControls
     }
 
     /// <summary>A card's line: its mark of 28, its words at 15 semibold, and the check mark on the one chosen last
-    /// (the Mac's <c>ProviderCard</c>: 18 in from each edge, 12 between the mark and the words).</summary>
-    public static Grid CardLine(UIElement mark, string words, bool marked)
+    /// (the Mac's <c>ProviderCard</c>: 18 in from each edge, 12 between the mark and the words); with <c>under</c>, a muted
+    /// line under the words (the Mac's Signal provider page: "Use your ChatGPT account").</summary>
+    public static Grid CardLine(UIElement mark, string words, bool marked, string? under = null)
     {
         var line = new Grid { Padding = new Thickness(18), ColumnSpacing = 12 };
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
@@ -271,8 +272,17 @@ internal static class StepControls
         line.Children.Add(mark);
         var text = Look.Words(words, StepLook.Text, 20, semibold: true);
         text.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(text, 1);
-        line.Children.Add(text);
+        FrameworkElement named = text;
+        if (under is not null)
+        {
+            var both = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
+            text.VerticalAlignment = VerticalAlignment.Top;
+            both.Children.Add(text);
+            both.Children.Add(Look.Words(under, StepLook.Text, 20, Look.Muted));
+            named = both;
+        }
+        Grid.SetColumn(named, 1);
+        line.Children.Add(named);
         if (marked)
         {
             var check = StepLook.Glyph(StepLook.CheckMark, 12, Look.Muted);

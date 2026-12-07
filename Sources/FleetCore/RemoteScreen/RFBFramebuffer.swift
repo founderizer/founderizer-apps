@@ -194,10 +194,23 @@ struct RFBBytes {
 /// **ZRLE's zlib stream**, which goes on from one rectangle to the next. Apple's Compression framework reads DEFLATE
 /// without zlib's two-byte header, so the stream's first two bytes are checked and dropped. Each rectangle ends with a
 /// flush of the server's, so all its bytes come out at once.
+///
+/// **Its state is one closed `State`**: the header (and the half of it that came), the body, its end, or broken. A
+/// fault leaves it broken, and a broken stream reads nothing more: the C stream stands in the middle of what failed,
+/// and any byte after that would be read against the wrong state.
 final class RFBInflater {
+    enum State: Equatable {
+        /// The header's two bytes have not all come; `first` is the one that came.
+        case header(first: UInt8?)
+        case body
+        /// The stream ended: only empty rectangles may follow.
+        case ended
+        /// A fault: nothing more is read.
+        case broken
+    }
+
     private let stream: UnsafeMutablePointer<compression_stream>
-    private var headerLeft = 2
-    private var ended = false
+    private(set) var state = State.header(first: nil)
 
     init() throws {
         stream = .allocate(capacity: 1)
@@ -213,19 +226,37 @@ final class RFBInflater {
     }
 
     /// The rectangle's bytes out of the stream; more than `atMost` is a fault of the server's (a small rectangle of
-    /// zeros can inflate to gigabytes).
+    /// zeros can inflate to gigabytes). A fault breaks the stream for good.
     func inflate(_ input: [UInt8], atMost: Int) throws -> [UInt8] {
-        var input = input[...]
-        if headerLeft > 0 {
-            let header = input.prefix(headerLeft)
-            // the first byte names DEFLATE (low 4 bits 8), and the pair is a multiple of 31 (RFC 1950)
-            if headerLeft == 2, let first = header.first, first & 0x0F != 8 { throw RFBDecodeError.badData("zlib header") }
-            headerLeft -= header.count
-            input = input.dropFirst(header.count)
+        do {
+            return try read(input[...], atMost: atMost)
+        } catch {
+            state = .broken
+            throw error
         }
-        guard !ended else {
+    }
+
+    private func read(_ input: ArraySlice<UInt8>, atMost: Int) throws -> [UInt8] {
+        var input = input
+        while case .header(let first) = state, let byte = input.first {
+            input = input.dropFirst()
+            guard let first else {
+                // the first byte names DEFLATE (low 4 bits 8)
+                guard byte & 0x0F == 8 else { throw RFBDecodeError.badData("zlib header") }
+                state = .header(first: byte)
+                continue
+            }
+            // and the pair is a multiple of 31 (RFC 1950)
+            guard (UInt16(first) << 8 | UInt16(byte)) % 31 == 0 else { throw RFBDecodeError.badData("zlib header") }
+            state = .body
+        }
+        switch state {
+        case .header: return []
+        case .broken: throw RFBDecodeError.badData("zlib broken")
+        case .ended:
             if input.isEmpty { return [] }
             throw RFBDecodeError.badData("zlib ended")
+        case .body: break
         }
         var output: [UInt8] = []
         let chunk = 1 << 16
@@ -233,6 +264,7 @@ final class RFBInflater {
         try Array(input).withUnsafeBufferPointer { source in
             stream.pointee.src_ptr = source.baseAddress ?? UnsafePointer(bitPattern: 1)!
             stream.pointee.src_size = source.count
+            defer { stream.pointee.src_size = 0 }
             repeat {
                 let status: compression_status = buffer.withUnsafeMutableBufferPointer { target in
                     stream.pointee.dst_ptr = target.baseAddress!
@@ -242,7 +274,7 @@ final class RFBInflater {
                 guard status != COMPRESSION_STATUS_ERROR else { throw RFBDecodeError.badData("zlib data") }
                 output.append(contentsOf: buffer[0..<(chunk - stream.pointee.dst_size)])
                 guard output.count <= atMost else { throw RFBDecodeError.badData("zlib size") }
-                if status == COMPRESSION_STATUS_END { ended = true; break }
+                if status == COMPRESSION_STATUS_END { state = .ended; break }
             } while stream.pointee.src_size > 0 || stream.pointee.dst_size == 0
         }
         return output

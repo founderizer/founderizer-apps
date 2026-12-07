@@ -91,7 +91,7 @@ public struct VaultPlan: Equatable, Sendable {
         let stale = reading.machines.filter { machine in
             facts.removedKnown && machine.isTrusted && machine.keptPinKnown && !facts.removed.contains(machine.machine)
                 && (machine.kept_pin_at.map { facts.now - Double($0) > Self.pinRefresh } ?? true)
-                && facts.now - (facts.signedAt[machine.machine] ?? 0) >= Self.resignWait
+                && VaultTries.passed(Self.resignWait, since: facts.signedAt[machine.machine] ?? 0, now: facts.now)
         }
         let opened = Set(open.map(\.machine)), resigned = Set(stale.map(\.machine))
         // Both kinds in the hub's order, as `servers` says.
@@ -112,7 +112,7 @@ public struct VaultPlan: Equatable, Sendable {
             guard let tries = facts.servers[machine.machine] else { return true }
             return tries.isDue(at: facts.now)
                 || (resigned.contains(machine.machine) && !opened.contains(machine.machine) && tries.givenUp
-                    && facts.now - tries.last >= Self.retryEvery)
+                    && VaultTries.passed(Self.retryEvery, since: tries.last, now: facts.now))
         }.map(\.machine)
         var vault: VaultNeed?
         if central.recovery == nil && facts.confirmedRecovery == nil {
@@ -124,7 +124,9 @@ public struct VaultPlan: Equatable, Sendable {
         // not known, the update waits (`updateKnown`).
         if facts.updateKnown, reading.programBehind, let tries = facts.update, tries.givenUp {
             let row = VaultNeed.retry(.update, KeySwapWords.centralBehind(tries.reason))
-            if facts.now - tries.last >= Self.retryEvery { return VaultPlan(step: .update, vault: vault ?? row, servers: rows) }
+            if VaultTries.passed(Self.retryEvery, since: tries.last, now: facts.now) {
+                return VaultPlan(step: .update, vault: vault ?? row, servers: rows)
+            }
             vault = vault ?? row
         } else if facts.updateKnown, reading.programBehind, facts.update?.isDue(at: facts.now) ?? true {
             return VaultPlan(step: .update, vault: vault, servers: rows)
@@ -183,7 +185,14 @@ public struct VaultTries: Equatable, Sendable {
     /// The step failed `most` times in a row, so it waits for the owner's Retry.
     public var givenUp: Bool { failures >= Self.most }
 
-    public func isDue(at now: Double) -> Bool { !givenUp && now - last >= Self.wait }
+    public func isDue(at now: Double) -> Bool { !givenUp && Self.passed(Self.wait, since: last, now: now) }
+
+    /// Whether `span` has passed since `time` (`KeySwapTries.passed`): a time that lies more than `span` ahead of `now`
+    /// (this Mac's clock went back) counts as passed, so no retry and no unpin stops for as long as the clock was set
+    /// back.
+    public static func passed(_ span: Double, since time: Double, now: Double) -> Bool {
+        KeySwapTries.passed(span, since: time, now: now)
+    }
 
     /// One more failure, after the ones before it.
     public static func failed(after earlier: VaultTries?, at now: Double, reason: String) -> VaultTries {
@@ -222,8 +231,19 @@ public struct VaultOwedTries: Equatable, Sendable {
 
 /// What this Mac knows itself, beside the hub's reading.
 public struct VaultFacts: Equatable, Sendable {
-    /// This Mac holds an owner key for the reading's fleet.
-    public var keyHeld: Bool
+    /// **This Mac's owner key for the reading's fleet, as one closed value**: held (a chip of this Mac opens it), another
+    /// Mac's (Migration Assistant or a restore made the item), or none. "Held" and "another Mac's" at once cannot be
+    /// written down: two reads of the keychain at two moments that say both are another Mac's, which only the owner's
+    /// Set up replaces.
+    public enum OwnerKey: Equatable, Sendable { case none, held, otherMac }
+
+    public var ownerKey: OwnerKey
+
+    /// This Mac holds an owner key for the reading's fleet (`ownerKey`).
+    public var keyHeld: Bool {
+        get { ownerKey == .held }
+        set { if newValue { ownerKey = .held } else if ownerKey == .held { ownerKey = .none } }
+    }
     /// This Mac's pin of the vault's key: what the install printed on the hub's machine, not what the hub says.
     public var pin: String?
     /// The fleet has an SSH connection on record for the hub's own machine.
@@ -231,8 +251,11 @@ public struct VaultFacts: Equatable, Sendable {
     /// The app's own install found the vault on the hub's machine held by another Mac's owner key.
     public var otherOwner: Bool
     /// This Mac holds for the fleet an owner key that no chip of this Mac opens (`OwnerKeychain.Lookup.otherMac`): a
-    /// Mac that Migration Assistant or a restore made. Only the owner's Set up replaces it.
-    public var keyOtherMac: Bool
+    /// Mac that Migration Assistant or a restore made. Only the owner's Set up replaces it (`ownerKey`).
+    public var keyOtherMac: Bool {
+        get { ownerKey == .otherMac }
+        set { if newValue { ownerKey = .otherMac } else if ownerKey == .otherMac { ownerKey = .none } }
+    }
     /// What the vault confirmed in this session, which the hub's reading can show up to a minute later.
     public var confirmedRecovery: String?
     public var confirmedPins: [String: String]
@@ -259,8 +282,9 @@ public struct VaultFacts: Equatable, Sendable {
                 confirmedPins: [String: String] = [:], signedAt: [String: Double] = [:], install: VaultTries? = nil,
                 recovery: VaultTries? = nil, servers: [String: VaultTries] = [:], update: VaultTries? = nil,
                 removed: Set<String> = [], removedKnown: Bool = true, updateKnown: Bool = true, now: Double) {
-        self.keyHeld = keyHeld; self.pin = pin; self.hubOnRecord = hubOnRecord; self.otherOwner = otherOwner
-        self.keyOtherMac = keyOtherMac
+        // Both at once is a key that no chip of this Mac opens.
+        ownerKey = keyOtherMac ? .otherMac : keyHeld ? .held : .none
+        self.pin = pin; self.hubOnRecord = hubOnRecord; self.otherOwner = otherOwner
         self.confirmedRecovery = confirmedRecovery; self.confirmedPins = confirmedPins; self.signedAt = signedAt
         self.install = install; self.recovery = recovery; self.servers = servers; self.update = update
         self.removed = removed; self.removedKnown = removedKnown; self.updateKnown = updateKnown; self.now = now

@@ -28,15 +28,27 @@ final class OtherModels {
         case model(ModelProvider)
     }
 
+    /// **The key of one provider**: its variable name, chosen once as its key page opens, and the key that the page
+    /// saved in the vault, so that a second press after a refusal goes on with it and saves no second key. One provider
+    /// at a time: a key page of another provider starts a new one.
+    struct Key: Equatable {
+        let provider: ModelProvider
+        let variable: String
+        var secret: String?
+    }
+
+    /// **The account's id of a press, with the provider that it is of**: a second press of that provider after a
+    /// refusal keeps it, and a press of another provider never takes it (Gemini's id went with a Grok account after
+    /// Gemini's press was refused and he went back to Grok).
+    struct Account: Equatable {
+        let provider: ModelProvider
+        let id: String
+    }
+
     private(set) var pages: [Page] = []
     var page: Page? { pages.last }
-    /// The account's id of this add, kept for a second press after a refusal.
-    var account: String?
-    /// The key that the key page saved in the vault, its provider and its variable name: a second press after a
-    /// refusal goes on with it, and saves no second key.
-    var secret: String?
-    var secretOf: ModelProvider?
-    var variable: String?
+    private(set) var key: Key?
+    private var accountOf: Account?
     /// What he typed on the address page, and the address in the hub's form once it passed the hub's rule.
     var address = ""
     var checkedAddress: String?
@@ -44,14 +56,50 @@ final class OtherModels {
     var modelName = ""
     /// The one orange line of the page he is on.
     var line: String?
-    /// The seller's list is being read.
-    var checking = false
+    /// The check of a seller's list that runs now, for the page that it is of. Back, another page and a new form end
+    /// it, so its answer adds nothing.
+    private var check: (page: Page, id: UUID)?
 
-    func open(_ page: Page) { pages.append(page); line = nil }
-    func back() { if !pages.isEmpty { pages.removeLast() }; line = nil }
+    /// The key that the key page saved, of `secretOf`.
+    var secret: String? { key?.secret }
+    var secretOf: ModelProvider? { key?.secret == nil ? nil : key?.provider }
+    var variable: String? { key?.variable }
+    /// The seller's list is being read.
+    var checking: Bool { check != nil }
+
+    func open(_ page: Page) { pages.append(page); line = nil; check = nil }
+    func back() { if !pages.isEmpty { pages.removeLast() }; line = nil; check = nil }
     func leave() {
-        pages = []; account = nil; secret = nil; secretOf = nil; variable = nil; address = ""; checkedAddress = nil
-        modelName = ""; line = nil; checking = false
+        pages = []; key = nil; accountOf = nil; address = ""; checkedAddress = nil
+        modelName = ""; line = nil; check = nil
+    }
+
+    /// The id of an earlier press of `provider` in this form.
+    func account(of provider: ModelProvider) -> String? { accountOf?.provider == provider ? accountOf?.id : nil }
+    func keep(account id: String, of provider: ModelProvider) { accountOf = Account(provider: provider, id: id) }
+
+    /// A key page of `provider` opens with this variable name, and no key of another provider stays.
+    func startKey(_ provider: ModelProvider, variable: String) { key = Key(provider: provider, variable: variable) }
+    /// The key page of `provider` saved its key in the vault.
+    func saved(_ secret: String, of provider: ModelProvider) {
+        guard key?.provider == provider else { return }
+        key?.secret = secret
+    }
+    /// No key goes with the press: a loopback model server that only its agent reaches.
+    func dropKey() { key = nil }
+
+    /// A check of a seller's list begins on the page that shows; nil while one runs.
+    func beginCheck() -> UUID? {
+        guard check == nil, let page else { return nil }
+        let id = UUID()
+        check = (page, id)
+        return id
+    }
+    /// That check answered: true while it still stands on its page, which is then where its answer goes.
+    func endCheck(_ id: UUID) -> Bool {
+        guard let check, check.id == id else { return false }
+        self.check = nil
+        return check.page == page
     }
 }
 
@@ -66,18 +114,15 @@ struct OtherModelsPages: View {
     private var other: OtherModels { model.other }
 
     var body: some View {
-        SetupPage {
-            if !adding {
+        if adding {
+            // As Add agent says it for an agent on a plan (`AddAgentView.step`): the new agent makes itself.
+            SignalAddingPage(agent: model.key, title: String(l10n: "Adding \(model.name)"), begins: true,
+                             leave: { store.closeWizard() })
+                .environment(\.glyphTeam, (store.state?.agents.map(\.name) ?? []) + [model.key])
+        } else {
+            SetupPage {
                 SetupBack { other.back() }.keyboardShortcut(.cancelAction).accessibilityIdentifier("other-models-back")
-            }
-        } step: {
-            if adding {
-                // As Add agent says it for an agent on a plan (`AddAgentView.step`).
-                SetupStep(title: String(l10n: "Adding \(model.name)"), waits: true) {
-                    AgentGlyph(name: model.key, size: SetupMetrics.mark)
-                        .environment(\.glyphTeam, (store.state?.agents.map(\.name) ?? []) + [model.key])
-                }
-            } else {
+            } step: {
                 switch other.page {
                 case .choices?: choices
                 case .sellers?: sellers
@@ -129,8 +174,7 @@ struct OtherModelsPages: View {
     private func open(_ page: OtherModels.Page) {
         if case .key(let provider) = page, other.secretOf != provider {
             let taken = Set((model.team?.logins ?? [:]).values.compactMap(\.env))
-            other.variable = provider.variable(agent: model.key, taken: taken)
-            other.secret = nil; other.secretOf = nil
+            other.startKey(provider, variable: provider.variable(agent: model.key, taken: taken))
         }
         other.open(page)
     }
@@ -149,7 +193,8 @@ struct OtherModelsPages: View {
                                                          site: provider.keySite),
                             note: other.line, again: other.secretOf == provider && other.secret != nil ? { next(provider) } : nil) { saved in
                 guard let saved else { return }
-                other.secret = saved; other.secretOf = provider
+                other.saved(saved, of: provider)
+                guard other.page == .key(provider) else { return }
                 next(provider)
             }
             .id("key-\(provider.rawValue)-\(other.variable ?? "")")
@@ -185,7 +230,7 @@ struct OtherModelsPages: View {
             // server yet, the server step then offers only servers with no agent (`AddAgentModel.alone`).
             if ModelServerAddress.host(address).map(ModelServerAddress.isLoopback) == true,
                model.given ? model.selected?.agents.isEmpty == true : true {
-                other.secret = nil; other.secretOf = nil
+                other.dropKey()
                 add(.own)
             } else {
                 open(.key(.own))
@@ -218,11 +263,12 @@ struct OtherModelsPages: View {
         guard provider.accountModel(other.modelName) != nil else {
             other.line = ModelAccountWords.noSuchModel(name, provider: provider); return
         }
-        other.checking = true
+        guard let check = other.beginCheck() else { return }
         // Under the hood, with no key: a list that does not answer lets the name go on, and the server's check says
         // it on the setup page when the seller has no such model.
         let names = await SellerModels.read(provider)
-        other.checking = false
+        // Back, or another page, while the list was read: this press adds nothing.
+        guard other.endCheck(check) else { return }
         if let names, !names.contains(name) {
             other.line = ModelAccountWords.noSuchModel(name, provider: provider); return
         }

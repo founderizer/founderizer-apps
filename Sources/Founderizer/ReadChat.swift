@@ -80,6 +80,23 @@ struct ReadChat: View {
     @State private var end = ChatEnd()
     /// The rows whose words can be selected: the row under the pointer and the row whose words he pressed last.
     @State private var selection = ChatSelection()
+    /// **Its first frame lays out its newest rows only**, as an agent's chat does (`ManagerView.rows`, `ChatRows`):
+    /// `firstRows` entries, then `rowsPerTurn` more a moment after each frame, until all stand, while it keeps its
+    /// bottom. A conversation of no more entries, and rows that do not fill its room, stand all at once.
+    @State private var rows: ChatRows
+    /// The step to its next rows (`ChatWaits.grow`): one at a time, and none after the chat went.
+    @State private var waits = ChatWaits()
+    static let firstRows = ManagerView.firstRows, rowsPerTurn = ManagerView.rowsPerTurn
+    /// Its entries at its first draw and at its last, in the store's record of the chats' draws (`FleetStore.chatDraws`,
+    /// which a test reads), under a key that no agent's name can be: those have no capitals.
+    static let drawKey = "ReadChat"
+
+    init(entries: [ReadChatEntry], footer: AnyView? = nil, store: FleetStore? = nil) {
+        self.entries = entries
+        self.footer = footer
+        self.store = store
+        _rows = State(initialValue: entries.count > Self.firstRows ? .first(Self.firstRows) : .whole)
+    }
 
     /// Between two runs of messages, and over a line in the middle.
     private static let runGap: CGFloat = 18
@@ -87,11 +104,16 @@ struct ReadChat: View {
     private static let bubbleGap: CGFloat = 6
 
     var body: some View {
+        // the newest rows of the first frames while they grow; each row is drawn after the entry before it in the whole
+        // chat, so a row looks as it will once all stand (its time over it, its speaker's name)
+        let shown = rows.growing.map { entries.count > $0 ? Array(entries.suffix($0)) : entries } ?? entries
+        let hidden = entries.count - shown.count
+        let _ = store?.drewChat(Self.drawKey, entries: shown.count)
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                        let previous = index > 0 ? entries[index - 1] : nil
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, entry in
+                        let previous = hidden + index > 0 ? entries[hidden + index - 1] : nil
                         let stamp = entry.created.flatMap { ChatStamp.time($0, after: previous?.created) }
                         if let stamp { ChatStamp(time: stamp).padding(.top, previous == nil ? 0 : Self.runGap) }
                         row(entry, after: stamp == nil ? previous : nil, first: previous == nil || stamp != nil)
@@ -99,21 +121,58 @@ struct ReadChat: View {
                             .accessibilityIdentifier("chat-item-\(entry.id)")
                     }
                     footer
+                    Color.clear.frame(height: FleetSpace.bottom)
                     Color.clear.frame(height: 1).id("latest")
                 }
-                .padding(.bottom, FleetSpace.bottom)
                 .threadRows(top: FleetSpace.block)
             }
+            .keepsEnd($end)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
+            // the rows that come after the first frame come in over what shows, which stays where it stands
+            .defaultScrollAnchor(rows.keepsBottom ? .bottom : nil, for: .sizeChanges)
+            .onAppear { grow() }
+            .onChange(of: rows) { before, now in
+                // the last rows stand: a chat that follows its end stands there
+                if before.growing != nil, now.growing == nil, end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+                grow()
+            }
+            // newest rows that do not fill the room would stand at its top and move down as the rest came: all at once
+            .onScrollGeometryChange(for: Bool.self, of: { $0.contentSize.height <= $0.containerSize.height }) { _, short in
+                if short { rows.fits() }
+            }
+            // its step to the next rows ends with it (`ChatWaits`)
+            .onDisappear { waits.end() }
             // What scrolls up fades under the name over it instead of being cut by it, as an agent's chat fades under its
             // pill (`topFade`).
             .topFade(24)
-            .keepsEnd($end)
             // No row gets or loses its selectable words while the chat moves (`ChatWordsSelection`).
             .scrollsAsAChat(selection, store: store)
             // A message that comes while he reads the newest stands under it, and the chat follows it there.
             .onChange(of: entries.last?.id) { _, _ in
                 if end.followsLatest { proxy.scrollTo("latest", anchor: .bottom) }
+            }
+        }
+    }
+
+    /// **The next rows after the first frame** (`rows`), as an agent's chat takes them (`ManagerView.grow`):
+    /// `rowsPerTurn` more a moment after the frame that this one draws, so that a key or a click that came meanwhile goes
+    /// first, until all stand; then the bottom is let go one update later (`ChatRows.settled`).
+    private func grow() {
+        let all = entries.count
+        // one step waits at a time: the step of a frame that came again takes the place of the one before it
+        waits.grow?.cancel()
+        if let first = rows.growing, first < all {
+            waits.grow = Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(8)) } catch { return }
+                rows.grow(fill: 0, by: Self.rowsPerTurn, of: all)
+            }
+        } else if rows.growing != nil {
+            // no more entries than the first frame's: they all stand already
+            rows.all()
+        } else if rows.keepsBottom {
+            waits.grow = Task { @MainActor in
+                guard !Task.isCancelled else { return }
+                rows.settled()
             }
         }
     }

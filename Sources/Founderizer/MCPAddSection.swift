@@ -33,8 +33,8 @@ struct MCPAddSection: View {
         if model.offered(store) {
             FormSection {
                 if model.adding {
-                    MCPForm(model: model, store: store, busy: !model.canChange(store),
-                            add: { Task { await model.add(store: store, agent: agent) } }, cancel: { model.close() })
+                    MCPForm(model: model, store: store, busy: !model.canChange(store), running: model.running,
+                            add: { model.beginAdd(store: store, agent: agent) }, cancel: { model.close() })
                 } else if shared == nil {
                     FormRow("Add an MCP server", symbol: "plus.circle") {
                         Button("Add") { model.open() }
@@ -46,8 +46,8 @@ struct MCPAddSection: View {
                     FormRow(busy) {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            if let connecting = model.connecting {
-                                Button("Cancel") { connecting.cancel() }.buttonStyle(FleetOutlineButtonStyle())
+                            if model.cancelsSignIn {
+                                Button("Cancel") { model.cancelSignIn() }.buttonStyle(FleetOutlineButtonStyle())
                             }
                         }
                     }
@@ -63,6 +63,78 @@ struct MCPAddSection: View {
     }
 }
 
+/// **One run of the MCP servers' section at a time** (`MCPAdding`): nothing, or one run — Add's whole saga (its keys into
+/// the vault, the server, its sign-in and the give on an agent's page) or a Sign in again — with its busy line and
+/// whether its sign-in waits for the browser, where Cancel stops it. Each run has its id, and only a step of the run that
+/// goes on changes it: a run that another hub abandoned changes nothing when its answers come.
+///
+/// It was a busy line that each step set and cleared: between two steps of Add it was nil, so the form's Cancel, Add
+/// and the rows' Sign in again were live in the middle of a saga, and another hub's form never stopped the last one's.
+struct MCPRunLine: Equatable {
+    struct Run: Equatable {
+        let id: Int
+        /// The busy line of the step that goes on.
+        var words: String
+        /// The sign-in waits for the browser: Cancel stops it.
+        var waitsForBrowser = false
+    }
+
+    enum Phase: Equatable {
+        case idle
+        case running(Run)
+    }
+
+    private(set) var phase = Phase.idle
+    private var runs = 0
+
+    var running: Bool { phase != .idle }
+    var words: String? { if case .running(let run) = phase { run.words } else { nil } }
+    var cancels: Bool { if case .running(let run) = phase { run.waitsForBrowser } else { false } }
+
+    /// A run begins with its first busy line: its id, or nil while another goes on.
+    mutating func begin(_ words: String) -> Int? {
+        guard phase == .idle else { return nil }
+        runs += 1
+        phase = .running(Run(id: runs, words: words))
+        return runs
+    }
+
+    /// The run `id` still goes on.
+    func live(_ id: Int) -> Bool { if case .running(let run) = phase { run.id == id } else { false } }
+
+    /// The next step of the run `id`, with its busy line.
+    mutating func step(_ id: Int, _ words: String) {
+        guard case .running(var run) = phase, run.id == id else { return }
+        run.words = words
+        phase = .running(run)
+    }
+
+    /// The sign-in of the run `id` waits for the browser, or no longer does.
+    mutating func waits(_ id: Int, _ waits: Bool) {
+        guard case .running(var run) = phase, run.id == id else { return }
+        run.waitsForBrowser = waits
+        phase = .running(run)
+    }
+
+    /// The end of the run `id`, and of no later one: true when it was the one that went on.
+    @discardableResult mutating func end(_ id: Int) -> Bool {
+        guard live(id) else { return false }
+        phase = .idle
+        return true
+    }
+
+    /// Another hub or generation: the run that goes on is no longer the section's.
+    mutating func abandon() { phase = .idle }
+}
+
+/// How one Connect ended.
+private enum MCPConnectOutcome {
+    case connected
+    /// Cancel stopped it, or its run was abandoned.
+    case stopped
+    case failed(Error)
+}
+
 /// The state of adding one MCP server: its draft, the step that goes on, and what the last one did. Whatever decides
 /// whether the form is on the page keeps it, because a section that is not there cannot read what decides that.
 @MainActor @Observable
@@ -70,10 +142,13 @@ final class MCPAdding {
     private(set) var snapshot: IntegrationsSnapshot?
     private(set) var adding = false
     var draft = MCPDraft()
-    private(set) var busy: String?
+    /// The run that goes on, if one does (`MCPRunLine`).
+    private(set) var line = MCPRunLine()
     private(set) var message: (text: String, warning: Bool)?
-    /// The sign-in that waits for the browser, for its Cancel.
-    private(set) var connecting: Task<Void, Never>?
+    /// Add's saga, for its stop on another hub or generation.
+    @ObservationIgnored private var run: Task<Void, Never>?
+    /// The sign-in of the run, for its Cancel and its stop.
+    @ObservationIgnored private var signIn: Task<MCPConnectOutcome, Never>?
     /// Find a server: the words in its field, and the servers that the hub found for them.
     var words = ""
     private(set) var found: [MCPFound]?
@@ -83,9 +158,14 @@ final class MCPAdding {
     private(set) var versions: [String: MCPPackageVersion] = [:]
     /// The words of the search that is on its way or shown: Return and the pause after typing ask once.
     @ObservationIgnored private var asked: String?
-    /// The words that a search and a lookup put into the message line, so that their next answer takes away only those.
+    /// The words that a search, a lookup and a remote check put into the message line, so that their next answer takes
+    /// away only those.
     @ObservationIgnored private var findSaid: String?
     @ObservationIgnored private var lookupSaid: String?
+    @ObservationIgnored private var checkSaid: String?
+    /// The last remote URL probed with `POST /ui/mcp/check`, and whether the owner chose an auth mode manually.
+    @ObservationIgnored private var checkedAddress: String?
+    @ObservationIgnored private var manualAuth = false
     /// **Each key of the form that Add registered with the vault**, by its row: its reference, its variable and whether
     /// the vault has its value. Add again after a step that failed puts no second key in, and a key whose step failed
     /// goes again under the same reference. No value is kept here.
@@ -93,9 +173,16 @@ final class MCPAdding {
     /// The name that the hub keeps the server of this form's Add under, and the name that its title gave then: Add again
     /// saves the same server, whose keys are named after it, and never a second one.
     @ObservationIgnored private var savingAs: (from: String, name: String)?
-    /// What the last Connect ended with, when it failed.
-    @ObservationIgnored private var refused: Error?
     @ObservationIgnored private let client = IntegrationsClient()
+
+    /// The busy line of the step that goes on, or nil.
+    var busy: String? { line.words }
+    /// A run goes on: the form's Cancel and Paste wait for it.
+    var running: Bool { line.running }
+    /// The sign-in waits for the browser: Cancel stops it.
+    var cancelsSignIn: Bool { line.cancels }
+
+    func cancelSignIn() { if line.cancels { signIn?.cancel() } }
 
     /// The form, a step that goes on, or what the last one did.
     var shows: Bool { adding || busy != nil || message != nil }
@@ -112,26 +199,43 @@ final class MCPAdding {
 
     /// The form opens before the team is read (the loading contract, C4.2): only its own Add waits for that reading,
     /// which is the version a new server is written against (`canChange`).
-    func canOpen(_ store: FleetStore) -> Bool { offered(store) && store.writesNow && busy == nil }
+    func canOpen(_ store: FleetStore) -> Bool { offered(store) && store.writesNow && !line.running }
 
     func canChange(_ store: FleetStore) -> Bool { canOpen(store) && snapshot != nil }
 
     /// The hub's version of the package that the Program line names, once its lookup answered.
     var resolved: MCPPackageVersion? { draft.package.flatMap { versions[$0.key] } }
 
-    func open() { reset(); adding = true; message = nil }
+    func open() {
+        guard !line.running else { return }
+        reset(); adding = true; message = nil
+    }
 
-    func close() { reset(); adding = false }
+    /// The form's Cancel: not while a run goes on, whose draft and keys it works on.
+    func close() {
+        guard !line.running else { return }
+        closeForm()
+    }
+
+    private func closeForm() { reset(); adding = false }
+
+    /// Stops the run that goes on, its sign-in and its loopback listener: what they get back changes nothing here.
+    private func abandon() {
+        run?.cancel(); run = nil
+        signIn?.cancel(); signIn = nil
+        line.abandon()
+    }
 
     /// A form with nothing in it: no key of the last one stays in memory.
     private func reset() {
         draft = MCPDraft(); words = ""; found = nil; finding = false; asked = nil; versions = [:]; keyed = [:]
-        savingAs = nil
+        savingAs = nil; checkedAddress = nil; checkSaid = nil; manualAuth = false
     }
 
     /// Another hub or another generation: the old one's form goes, and the servers are read again.
     func start(store: FleetStore) async {
-        close(); message = nil
+        abandon()
+        closeForm(); message = nil
         await read(store: store)
     }
 
@@ -142,6 +246,7 @@ final class MCPAdding {
     /// is read on this Mac, and a key in it is dropped. A Docker image, or a program that installs or runs code itself,
     /// says why it is no server for Founderizer.
     func paste() {
+        guard !line.running else { return }
         guard let text = NSPasteboard.general.string(forType: .string) else {
             message = (String(l10n: "There is nothing to paste."), true)
             return
@@ -151,15 +256,22 @@ final class MCPAdding {
             return
         }
         draft = read
-        keyed = [:]; savingAs = nil; found = nil; asked = nil
+        keyed = [:]; savingAs = nil; found = nil; asked = nil; checkedAddress = nil; checkSaid = nil; manualAuth = false
         message = nil
     }
 
     /// Add on a row of Find a server: the form takes that server, and the list goes.
     func pick(_ server: MCPFound) {
+        guard !line.running else { return }
         draft = MCPDraft(found: server)
-        keyed = [:]; savingAs = nil; found = nil; asked = nil
+        keyed = [:]; savingAs = nil; found = nil; asked = nil; checkedAddress = nil; checkSaid = nil; manualAuth = false
         message = nil
+    }
+
+    /// The owner chose an auth mode manually: auto-detection on URL entry will not override it.
+    func setAuth(_ auth: MCPAuth) {
+        if draft.auth != auth { manualAuth = true }
+        draft.auth = auth
     }
 
     /// One field of a program's row. A key that the vault has already gets a new one when its value changes.
@@ -224,6 +336,47 @@ final class MCPAdding {
         }
     }
 
+    /// **Auto-detect auth and check a remote server's address** (`POST /ui/mcp/check`, `mcp_check`): after a short
+    /// pause on a valid remote address, asks the hub whether the server answers as an MCP server, fills an empty title
+    /// from its server name and selects `No sign-in`, `Connect in the browser` or `An API key` unless the owner chose
+    /// one manually.
+    func checkAddress(store: FleetStore) async {
+        guard adding, !line.running, draft.kind == .remote, let url = MCP.address(draft.address) else {
+            checkedAddress = nil
+            take(&checkSaid)
+            return
+        }
+        guard url != checkedAddress, store.state?.ui_features?.contains(MCP.checkFeature) == true,
+              let db = store.state?.db else { return }
+        let hub = store.hub
+        checkedAddress = url
+        let typed = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let probe = MCPServerSpec(title: typed.isEmpty ? "MCP" : typed, url: url, auth: .oauth)
+        do {
+            let result = try await mcpClient.check(hub: hub, database: db, client: store.installation,
+                                                   name: draft.name ?? "probe", server: probe)
+            guard adding, !line.running, !Task.isCancelled, store.hub == hub, store.state?.db == db,
+                  MCP.address(draft.address) == url else { return }
+            draft.apply(result, chooseAuth: !manualAuth)
+            if let says = result.says, !says.isEmpty {
+                if result.answers == false {
+                    message = (says, true); checkSaid = says
+                } else if result.answers == true && result.needs == nil {
+                    message = (says, false); checkSaid = says
+                } else {
+                    take(&checkSaid)
+                }
+            } else {
+                take(&checkSaid)
+            }
+        } catch {
+            guard !Self.cancelled(error), !Task.isCancelled, adding, !line.running, store.hub == hub,
+                  store.state?.db == db, MCP.address(draft.address) == url else { return }
+            let said = Self.readReason(error)
+            message = (said, true); checkSaid = said
+        }
+    }
+
     /// Takes away the line that one lookup put into the message line, and only that line.
     private func take(_ said: inout String?) {
         if let words = said, message?.text == words { message = nil }
@@ -236,11 +389,25 @@ final class MCPAdding {
     /// server under the same name (`savingAs`) with the same keys, and no second one. Then its sign-in and, on an
     /// agent's page, that agent's server and keys. A remote server of Find a server whose Connect finds no OAuth is
     /// saved again with no sign-in, and the message line says so.
-    func add(store: FleetStore, agent: String?) async {
+    ///
+    /// **The saga is one run** (`MCPRunLine`): its busy line stands from its first step to its last, and each step's own
+    /// outcome, never the message line, decides whether the next one goes (a search's or a lookup's refusal in the
+    /// message line stopped an Add that the hub had taken).
+    func beginAdd(store: FleetStore, agent: String?) {
         let features = store.state?.ui_features ?? []
         let typed = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canChange(store), var server = draft.server(features: features, resolved: resolved), let name = draft.name,
-              store.state?.db != nil else { return }
+        guard canChange(store), let server = draft.server(features: features, resolved: resolved), let name = draft.name,
+              store.state?.db != nil,
+              let id = line.begin(draft.keyValues.isEmpty ? String(l10n: "Adding \(typed)…") : String(l10n: "Saving…"))
+        else { return }
+        message = nil
+        run = Task { await add(server, name: name, typed: typed, store: store, agent: agent, run: id) }
+    }
+
+    private func add(_ added: MCPServerSpec, name: String, typed: String, store: FleetStore, agent: String?,
+                     run id: Int) async {
+        defer { if line.end(id) { run = nil } }
+        var server = added
         let free: String
         if let savingAs, savingAs.from == name {
             free = savingAs.name
@@ -255,55 +422,56 @@ final class MCPAdding {
             } ?? name
             savingAs = (name, free)
         }
-        let signsIn = draft.kind == .remote && draft.auth == .oauth, picked = draft.picked
+        let signsIn = draft.kind == .remote && draft.auth == .oauth, picked = draft.picked, remote = draft.kind == .remote
         let keys = draft.keyValues
         if !keys.isEmpty {
-            busy = String(l10n: "Saving…")
-            message = nil
+            line.step(id, String(l10n: "Saving…"))
             do {
                 let variables = try await vault(keys, server: free, store: store)
-                if draft.kind == .remote { server.key = variables[MCP.remoteKey] } else { server.env = variables }
+                guard line.live(id) else { return }
+                if remote { server.key = variables[MCP.remoteKey] } else { server.env = variables }
             } catch {
-                busy = nil
-                message = (Self.reason(error), true)
+                if line.live(id) { message = (Self.reason(error), true) }
                 return
             }
-            busy = nil
         }
         let saved = server
-        await run(String(l10n: "Adding \(typed)…"), store: store) { current, db in
-            try await mcpClient.save(hub: store.hub, database: db, client: store.installation, sha256: current.sha256,
+        guard await change(String(l10n: "Adding \(typed)…"), run: id, store: store, { current, hub, db in
+            try await mcpClient.save(hub: hub, database: db, client: store.installation, sha256: current.sha256,
                                      name: free, server: saved)
             return String(l10n: "\(typed) is in Founderizer as \(free).")
-        }
-        guard message?.warning != true else { return }
-        close()
+        }) else { return }
+        closeForm()
         if signsIn, let tool = snapshot?.servers.first(where: { $0.name == free })?.tool {
-            // The sign-in runs as a task of its own, so that its Cancel can stop the wait for the browser.
-            let signIn = Task { await connect(free, title: tool.title, store: store) }
-            connecting = signIn
-            await signIn.value
-            if picked, let refused, MCP.hasNoOAuth(refused) {
+            let outcome = await connect(free, title: tool.title, run: id, store: store)
+            guard line.live(id) else { return }
+            await read(store: store)
+            await AccessSettings.readOnce(store, agent: nil)
+            if case .failed(let refused) = outcome {
                 // A server of the MCP Registry that has no OAuth at all: the same server, with no sign-in.
+                guard picked, MCP.hasNoOAuth(refused) else { return }
                 let open = MCPServerSpec(title: saved.title, url: saved.url, auth: .none)
-                await run(String(l10n: "Adding \(typed)…"), store: store) { current, db in
-                    try await mcpClient.save(hub: store.hub, database: db, client: store.installation,
+                guard await change(String(l10n: "Adding \(typed)…"), run: id, store: store, { current, hub, db in
+                    try await mcpClient.save(hub: hub, database: db, client: store.installation,
                                              sha256: current.sha256, name: free, server: open)
                     return String(l10n: "\(typed) needs no sign-in. Founderizer added it with no sign-in.")
-                }
+                }) else { return }
             }
-            guard message?.warning != true else { return }
         }
-        if let agent { await give(free, to: agent, store: store) }
+        if let agent, line.live(id) { await give(free, to: agent, run: id, store: store) }
     }
 
     /// **Sign in again** on the row of a server whose access ended (`MCPSignInAgain`): the Connect that Add makes, with
-    /// its busy line, its Cancel and its message line over the list.
+    /// its busy line, its Cancel and its message line over the list. One run, as Add is.
     func signInAgain(_ name: String, title: String, store: FleetStore) async {
-        guard canOpen(store) else { return }
-        let signIn = Task { await connect(name, title: title, store: store) }
-        connecting = signIn
-        await signIn.value
+        guard canOpen(store), let id = line.begin(String(l10n: "Starting the sign-in to \(title)…")) else { return }
+        defer { line.end(id) }
+        message = nil
+        _ = await connect(name, title: title, run: id, store: store)
+        if line.live(id) {
+            await read(store: store)
+            await AccessSettings.readOnce(store, agent: nil)
+        }
     }
 
     /// Each key into the central vault as an API key of the Secrets page, and the variable of each: the server's name,
@@ -370,9 +538,9 @@ final class MCPAdding {
 
     /// On an agent's page: the server for that agent, then Reads it on each of the server's keys (`MCPKeyGrants`), as
     /// the server's card gives it.
-    private func give(_ name: String, to agent: String, store: FleetStore) async {
-        let hub = store.hub, installation = store.installation, label = agent.agentLabel, client = client
-        await run(String(l10n: "Giving \(label) the server \(name)…"), store: store) { current, db in
+    private func give(_ name: String, to agent: String, run id: Int, store: FleetStore) async {
+        let installation = store.installation, label = agent.agentLabel, client = client
+        _ = await change(String(l10n: "Giving \(label) the server \(name)…"), run: id, store: store) { current, hub, db in
             let agents = Integrations.agents(current.agents(of: name), agent: agent, on: true,
                                              order: current.lines.map(\.agent))
             _ = try await client.saveTool(hub: hub, database: db, client: installation, sha256: current.sha256,
@@ -382,57 +550,80 @@ final class MCPAdding {
         }
     }
 
-    /// One Connect: the hub finds the server's OAuth endpoints and registers Founderizer as a client, the owner
-    /// signs in in his browser, and the loopback listener catches the code. No token reaches the app.
-    private func connect(_ name: String, title: String, store: FleetStore) async {
-        guard let db = store.state?.db else { return }
+    /// One Connect of the run `id`: the hub finds the server's OAuth endpoints and registers Founderizer as a client,
+    /// the owner signs in in his browser, and the loopback listener catches the code. No token reaches the app. It runs
+    /// as a task of its own, so that its Cancel can stop the wait for the browser, and the end of its run stops it.
+    private func connect(_ name: String, title: String, run id: Int, store: FleetStore) async -> MCPConnectOutcome {
+        guard let db = store.state?.db, line.live(id) else { return .stopped }
         let hub = store.hub, installation = store.installation
-        busy = String(l10n: "Starting the sign-in to \(title)…")
+        line.step(id, String(l10n: "Starting the sign-in to \(title)…"))
         message = nil
-        refused = nil
-        do {
-            let loopback = try await GoogleLoopback.open()
-            defer { loopback.stop() }
-            let start = try await mcpClient.connect(hub: hub, database: db, client: installation, name: name,
-                                                    redirectURI: loopback.redirectURI)
-            busy = String(l10n: "Waiting for the sign-in in your browser…")
-            NSWorkspace.shared.open(start.url)
-            let code = try await loopback.code(state: start.state)
-            connecting = nil
-            busy = String(l10n: "Saving the connection…")
-            let done = try await mcpClient.finish(hub: hub, database: db, client: installation, state: start.state,
-                                                  code: code)
-            message = (done.tools.isEmpty ? String(l10n: "\(title) is connected.")
-                       : String(l10n: "\(title) is connected · \(done.tools.count) tools."), false)
-        } catch {
-            refused = Task.isCancelled ? nil : error
-            message = Task.isCancelled ? (String(l10n: "The sign-in stopped."), false) : (Self.reason(error), true)
+        let task = Task { () -> MCPConnectOutcome in
+            do {
+                let loopback = try await GoogleLoopback.open()
+                defer { loopback.stop() }
+                let start = try await mcpClient.connect(hub: hub, database: db, client: installation, name: name,
+                                                        redirectURI: loopback.redirectURI)
+                guard line.live(id) else { return .stopped }
+                line.step(id, String(l10n: "Waiting for the sign-in in your browser…"))
+                line.waits(id, true)
+                NSWorkspace.shared.open(start.url)
+                let code = try await loopback.code(state: start.state)
+                line.waits(id, false)
+                guard line.live(id) else { return .stopped }
+                line.step(id, String(l10n: "Saving the connection…"))
+                let done = try await mcpClient.finish(hub: hub, database: db, client: installation, state: start.state,
+                                                      code: code)
+                guard line.live(id) else { return .stopped }
+                message = (done.tools.isEmpty ? String(l10n: "\(title) is connected.")
+                           : String(l10n: "\(title) is connected · \(done.tools.count) tools."), false)
+                return .connected
+            } catch {
+                line.waits(id, false)
+                guard line.live(id) else { return .stopped }
+                if Task.isCancelled {
+                    message = (String(l10n: "The sign-in stopped."), false)
+                    return .stopped
+                }
+                message = (Self.reason(error), true)
+                return .failed(error)
+            }
         }
-        busy = nil
-        connecting = nil
-        if !Task.isCancelled { await read(store: store) }
+        signIn = task
+        let outcome = await task.value
+        if line.live(id) { signIn = nil }
+        return outcome
     }
 
-    /// One change against the team.json version this section read. When the team changed meanwhile (409), it reads
-    /// again and makes the same change once more.
-    private func run(_ words: String, store: FleetStore,
-                     _ work: (IntegrationsSnapshot, String) async throws -> String) async {
-        guard var current = snapshot, let db = store.state?.db else { return }
+    /// One change of the run `id` against the team.json version this section read: true when the hub took it. When the
+    /// team changed meanwhile (409), it reads again and makes the same change once more.
+    private func change(_ words: String, run id: Int, store: FleetStore,
+                        _ work: (IntegrationsSnapshot, URL, String) async throws -> String) async -> Bool {
+        guard var current = snapshot, let db = store.state?.db, line.live(id) else { return false }
         let hub = store.hub
-        busy = words
+        line.step(id, words)
         message = nil
+        var took = false
         do {
             for attempt in 1...2 {
                 do {
-                    message = (try await work(current, db), false)
+                    let said = try await work(current, hub, db)
+                    guard line.live(id) else { return false }
+                    message = (said, false)
+                    took = true
                     break
                 } catch let error as HubError where error.conflict && attempt == 1 {
                     current = try await client.read(hub: hub, database: db)
                 }
             }
-        } catch { message = (Self.reason(error), true) }
-        busy = nil
+        } catch {
+            guard line.live(id) else { return false }
+            message = (Self.reason(error), true)
+        }
+        guard line.live(id) else { return false }
         await read(store: store)
+        await AccessSettings.readOnce(store, agent: nil)
+        return took
     }
 
     private func read(store: FleetStore) async {
@@ -499,6 +690,8 @@ private struct MCPForm: View {
     @Bindable var model: MCPAdding
     let store: FleetStore
     let busy: Bool
+    /// A run of the model goes on (`MCPRunLine`): Cancel and Paste wait for it, as Add does.
+    let running: Bool
     let add: () -> Void
     let cancel: () -> Void
 
@@ -521,6 +714,7 @@ private struct MCPForm: View {
             HStack(spacing: 10) {
                 if finds { search } else { kind; Spacer(minLength: 0) }
                 Button("Paste its configuration") { model.paste() }.buttonStyle(FleetOutlineButtonStyle())
+                    .disabled(running)
                     .accessibilityIdentifier("mcp-paste")
             }
             if finds {
@@ -530,7 +724,7 @@ private struct MCPForm: View {
             field(String(l10n: "Name"), "Acme CRM", text: $model.draft.title, identifier: "mcp-title")
             if model.draft.kind == .remote {
                 field(String(l10n: "Address"), "https://mcp.example.com/", text: $model.draft.address, identifier: "mcp-address")
-                Picker("", selection: $model.draft.auth) {
+                Picker("", selection: Binding(get: { model.draft.auth }, set: { model.setAuth($0) })) {
                     ForEach(model.draft.choices, id: \.self) { Text($0.title).tag($0) }
                 }.pickerStyle(.radioGroup).labelsHidden().accessibilityIdentifier("mcp-auth")
                 if model.draft.auth == .key {
@@ -555,7 +749,7 @@ private struct MCPForm: View {
             }
             HStack(spacing: 8) {
                 Spacer()
-                Button("Cancel", action: cancel).buttonStyle(FleetOutlineButtonStyle())
+                Button("Cancel", action: cancel).buttonStyle(FleetOutlineButtonStyle()).disabled(running)
                 Button(model.draft.kind == .remote && model.draft.auth == .oauth ? "Add and sign in" : "Add", action: add)
                     .buttonStyle(FleetPrimaryButtonStyle()).disabled(!complete || busy)
                     .accessibilityIdentifier("mcp-save")
@@ -570,6 +764,10 @@ private struct MCPForm: View {
         .task(id: model.draft.package?.key ?? "") {
             do { try await Task.sleep(for: Self.pause) } catch { return }
             await model.lookUp(store: store)
+        }
+        .task(id: model.draft.kind == .remote ? (MCP.address(model.draft.address) ?? "") : "") {
+            do { try await Task.sleep(for: Self.pause) } catch { return }
+            await model.checkAddress(store: store)
         }
     }
 

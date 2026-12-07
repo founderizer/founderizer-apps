@@ -21,22 +21,36 @@ import os
 @MainActor @Observable
 final class DoorSyncModel {
     private let hub: URL
-    private(set) var working = false
+    /// **What the model does now, one thing at a time** (`Activity`): a round, or a write of the door's file outside a
+    /// round (`addGitHubApp`). Each waits for the one before in `turns`, in the order that they came, so a round never
+    /// reads the file while the Save of a GitHub App's key writes it, and neither changes `lastRound`, `held` or the
+    /// door's answers (`probes`) under the other.
+    enum Activity: Equatable { case idle, round, outsideWrite }
+    private(set) var activity = Activity.idle
+    var working: Bool { activity != .idle }
+    @ObservationIgnored private let turns = ModelTurns()
     /// What the last round could not do, one line each, for the log.
     private(set) var problems: [String] = []
     /// The last round with no problem; `whole`: its plan held every agent's GitHub grants (`Plan.leftOut`, API 1.234).
     private var lastRound: (key: String, at: Date, whole: Bool)?
-    /// The door said that it has its follow timer: it takes each release by itself, and this asks no more.
-    private var followReady = false
-    /// The door's code takes an entry for an agent that only gets its GitHub tokens (plan 13, item 4).
-    private var tokensOnly = false
-    /// The door's release installs a machine of the fleet (`install.sh --fleet`, API 1.210).
-    private var fleetInstall = false
-    /// The door's check takes `--first` (API 1.241, `DoorAccess.firstProbe`).
-    private var probeFirst = false
-    /// The door's `access` takes `--was` (`DoorAccess.wasProbe`): a write of this Mac is refused when another writer
-    /// changed the file after the read that it was made from (`write`).
-    private var probeWas = false
+    /// **What one door's code said that it takes**, each asked until it says yes. They are that door's (`door`): a door
+    /// that another took the place of, at another name or address, is asked each of them again.
+    private struct DoorProbes {
+        /// The door's name and address on this Mac's Tailscale.
+        var door = ""
+        /// The door said that it has its follow timer: it takes each release by itself, and this asks no more.
+        var followReady = false
+        /// The door's code takes an entry for an agent that only gets its GitHub tokens (plan 13, item 4).
+        var tokensOnly = false
+        /// The door's release installs a machine of the fleet (`install.sh --fleet`, API 1.210).
+        var fleetInstall = false
+        /// The door's check takes `--first` (API 1.241, `DoorAccess.firstProbe`).
+        var probeFirst = false
+        /// The door's `access` takes `--was` (`DoorAccess.wasProbe`): a write of this Mac is refused when another writer
+        /// changed the file after the read that it was made from (`write`).
+        var probeWas = false
+    }
+    private var probes = DoorProbes()
     /// The servers that did not answer this Mac's SSH or run a release that the door's install does not cover, with
     /// when: each is passed over for an hour (N8 (b)).
     private var skipped: [String: Date] = [:]
@@ -44,8 +58,6 @@ final class DoorSyncModel {
     /// the file from that view, or found it so, with every agent's grants. Each read of the hub's view says it, and
     /// only that word ends the hub's wait for a new grant, so a read that wrote nothing ends none.
     private var held: String?
-    /// The writes of the door's file outside a round (`addGitHubApp`): a round during which one came vouches for no file.
-    private var outsideWrites = 0
     private static let log = Logger(subsystem: "com.founderizer.app", category: "door")
 
     init(hub: URL) { self.hub = hub }
@@ -54,22 +66,41 @@ final class DoorSyncModel {
         store.pageModel("door.setup") { DoorSyncModel(hub: store.hub) }
     }
 
+    /// The one turn of the model for `next`, after what runs now (`activity`); false when the task was cancelled while
+    /// it waited, or `still` no longer holds (checked at least every 200 ms so a hub switch never waits behind an old
+    /// turn). `end` gives it back.
+    private func begin(_ next: Activity, while still: () -> Bool = { true }) async -> Bool {
+        await turns.begin(whileBusy: { activity != .idle }, still: still, checkEvery: .milliseconds(200)) {
+            activity = next
+        }
+    }
+
+    private func end() {
+        activity = .idle
+        turns.wakeNext()
+    }
+
+    /// The answers of `door`'s code: the ones kept when they are this door's, else none yet (and no older door's mark).
+    private func adoptProbes(_ door: DoorAccess.Device, address: String) {
+        let name = door.name + "|" + address
+        if probes.door != name {
+            probes = DoorProbes(door: name)
+            held = nil
+            lastRound = nil
+        }
+    }
+
     /// One round with the owner's SSH trust and signing key, after a round that runs now. Returns whether it ran with
     /// no problem, or nil when it did not run: an isolated build, another hub, a reading that is not fresh, or a hub with
     /// no door.
     @discardableResult
     func provision(store: FleetStore) async -> Bool? {
-        guard !AppFolders.build.isolated else { return nil }
-        while working {
-            guard !Task.isCancelled, store.hub == hub else { return nil }
-            do { try await Task.sleep(for: .milliseconds(200)) } catch { return nil }
-        }
+        guard !AppFolders.build.isolated, await begin(.round, while: { store.hub == hub }) else { return nil }
+        defer { end() }
         guard store.hub == hub, store.isFresh, let database = store.state?.db,
               store.state?.ui_features?.contains(ServerGrantCommand.feature) == true else { return nil }
-        working = true
-        defer { working = false }
         let before = held
-        await round(store, now: Date())
+        await round(store, database: database, now: Date())
         // A round that changed what the door's file holds says so at once, with one more read of the hub's view: a
         // restart that waits for a new grant then starts at the end of this round.
         if let held, held != before, store.hub == hub, store.state?.db == database {
@@ -90,9 +121,7 @@ final class DoorSyncModel {
     }
 
     /// One round: read, decide, write, record. Each failure is one line in `problems`, and the round stops there.
-    private func round(_ store: FleetStore, now: Date) async {
-        guard let database = store.state?.db else { return }
-        let writes = outsideWrites
+    private func round(_ store: FleetStore, database: String, now: Date) async {
         var said: [String] = []
         defer {
             problems = said
@@ -101,6 +130,7 @@ final class DoorSyncModel {
         guard let devices = await Self.tailnet(), let door = DoorAccess.door(in: devices), let doorAddress = door.address else {
             return      // no door on this Mac's private network yet: nothing to keep
         }
+        adoptProbes(door, address: doorAddress)
         // owner feature door_setup (plan 13, items 1 and 3): the hub's entry follows the door that this Mac's Tailscale
         // shows, and the hub's view of the door's keys decides the round as the devices do
         let setup = store.state?.ui_features?.contains(DoorSetupClient.feature) == true
@@ -137,11 +167,11 @@ final class DoorSyncModel {
         }
         // plan 13, item 2: a door installed before its follow timer takes the hub's release once over this SSH; that
         // release's own update writes the timer, so a later round finds it, and the door then follows by itself
-        if setup, !followReady, let entry = current["hub"] as? [String: Any], let hubAddress = entry["address"] as? String,
+        if setup, !probes.followReady, let entry = current["hub"] as? [String: Any], let hubAddress = entry["address"] as? String,
            let program = DoorAccess.followProgram(hub: hubAddress, port: entry["port"] as? Int ?? 8765) {
             if let answer = await ssh(door, address: doorAddress, program) {
                 if answer.output.contains("follow=enabled") {
-                    followReady = true
+                    probes.followReady = true
                 } else {
                     said.append("The door took the hub's release once: \(answer.output.suffix(200))")
                 }
@@ -172,7 +202,7 @@ final class DoorSyncModel {
                 said.append("The operator box \(box.name) did not answer over SSH.")
                 continue
             }
-            facts.operators[business] = .some(agent.map { DoorAccess.Operator(agent: $0, address: address) })
+            facts.operators[business] = .some(agent.map { DoorAccess.Operator(box: $0, address: address) })
             if agent == nil { said.append("\(box.name) holds no one agent's OS user alone: it operates nothing.") }
         }
 
@@ -185,14 +215,14 @@ final class DoorSyncModel {
         }
         // plan 13, item 4: the agents' GitHub grants, and the move of the hub's App key, wait for door code that takes
         // an entry for an agent that only gets its tokens
-        if setup, !tokensOnly {
+        if setup, !probes.tokensOnly {
             if let probe = await ssh(door, address: doorAddress, DoorAccess.tokensProbe) {
-                tokensOnly = probe.output.contains("tokens=yes")
+                probes.tokensOnly = probe.output.contains("tokens=yes")
             } else {        // a problem, so the next round runs in full and asks again (API 1.234)
                 said.append("The door did not say whether it takes an entry for an agent that only gets its tokens: SSH did not answer.")
             }
         }
-        facts.tokensOnly = tokensOnly
+        facts.tokensOnly = probes.tokensOnly
         // R06: the central vault's signing key goes into the door's file only once the door's code takes that field.
         // Asked in each round that would write the key, of the code that runs now: an answer kept from an earlier
         // round could be of another release of the door's code, which a reinstall or a restore put back
@@ -216,7 +246,7 @@ final class DoorSyncModel {
             await pinDoor(store, view: view, door: door, doorAddress: doorAddress, database: database, said: &said)
         }
         var base = current
-        if setup, tokensOnly, let view = hubDoor,
+        if setup, probes.tokensOnly, let view = hubDoor,
            let moved = await moveGitHub(store, view: view, current: current, devices: devices, door: door,
                                         doorAddress: doorAddress, database: database, said: &said) {
             base = moved
@@ -232,17 +262,12 @@ final class DoorSyncModel {
         // an agent that this round found for the fleet's own servers, and that the plan gave none of them: its entry
         // in the door's file holds more than the fleet's servers at another address (the log only, no page)
         if case .agent(let found) = facts.fleetHolder, !fleetServers.isEmpty,
-           !fleetServers.contains(where: { plan.holdings[found.agent]?[$0] != nil }),
+           !fleetServers.contains(where: { server in plan.holdings.values.contains { $0[server] != nil } }),
            fleetServers.contains(where: { facts.hosts[$0]?.fleet == true }) {
             Self.log.notice("\(found.agent, privacy: .public) holds none of the fleet's own servers: the door's file has it at another address with more than those servers, or at the hub's or the door's address.")
         }
         if plan.file != DoorAccess.canonical(current) {
-            // the Save of a GitHub App's key wrote the door's file after this round read it: this plan would take that
-            // App's entry away, so the next round, which runs in full, writes from the file as it is now
-            guard outsideWrites == writes else {
-                said.append("The door's access file changed during this round: the next round writes it.")
-                return
-            }
+            // (the Save of a GitHub App's key writes the door's file only between two rounds: `activity`)
             // the door's file changes now, and a write whose answer is lost may have landed: nothing vouches for a file
             // until this write answers, and no early return until a round with no problem
             lastRound = nil
@@ -260,9 +285,8 @@ final class DoorSyncModel {
                 return
             }
         }
-        // the door's file holds what this view gives (API 1.234), unless the plan left an agent's grants out or the
-        // Save of a GitHub App's key wrote the file while this round ran
-        if outsideWrites == writes, plan.leftOut.isEmpty, let mark = hubDoor?.mark { held = mark }
+        // the door's file holds what this view gives (API 1.234), unless the plan left an agent's grants out
+        if plan.leftOut.isEmpty, let mark = hubDoor?.mark { held = mark }
         var recorded = Self.recorded(hub: hub, database: database)
         for change in DoorAccess.changes(wanted: plan.holdings, recorded: recorded) {
             do {
@@ -275,7 +299,7 @@ final class DoorSyncModel {
             }
         }
         Self.keep(recorded, hub: hub, database: database)
-        if said.isEmpty && !placing && outsideWrites == writes { lastRound = (key, now, plan.leftOut.isEmpty) }
+        if said.isEmpty && !placing { lastRound = (key, now, plan.leftOut.isEmpty) }
     }
 
     /// **The agent that holds the fleet's own servers** (API 1.210; the owner, 17 November 2026): the hub's view and
@@ -297,12 +321,13 @@ final class DoorSyncModel {
                 said.append("\(box.name), the server of the agent for the fleet's own servers, did not answer over SSH.")
                 return .keep
             }
-            let found = read.map { DoorAccess.Operator(agent: $0, address: address) }
+            let found = read.map { DoorAccess.Operator(box: $0, address: address) }
             guard let found, view?.name(of: found) == agent else {
                 Self.log.notice("\(box.name, privacy: .public) does not hold the one agent \(agent, privacy: .public) alone: it holds none of the fleet's own servers.")
                 return .nobody
             }
-            return .agent(DoorAccess.Operator(agent: agent, address: address))
+            // the OS user that the server answered, which the door's file pins on the agent's entry
+            return .agent(DoorAccess.Operator(agent: agent, address: address, user: found.user))
         }
     }
 
@@ -345,10 +370,10 @@ final class DoorSyncModel {
         // fleet; one whose parts lack that mark has not answered, so it gets its install again
         var fleetServers = DoorAccess.fleetServers(access: current, devices: devices, hub: view)
         // only when the door's own release knows the mark: an older install script would stop at the option
-        if !fleetServers.isEmpty, !fleetInstall {
-            fleetInstall = await ssh(door, address: doorAddress, DoorAccess.fleetProbe)?.output.contains("fleet=yes") == true
+        if !fleetServers.isEmpty, !probes.fleetInstall {
+            probes.fleetInstall = await ssh(door, address: doorAddress, DoorAccess.fleetProbe)?.output.contains("fleet=yes") == true
         }
-        if !fleetInstall { fleetServers = [] }
+        if !probes.fleetInstall { fleetServers = [] }
         let order = DoorHosts.order(access: current, devices: devices, fleet: Set(fleet), heldOut: view.heldOut,
                                     fleetServers: fleetServers)
         let unmarked = Set(fleetServers.filter { facts.hosts[$0]?.fleet == false })
@@ -384,10 +409,10 @@ final class DoorSyncModel {
             return order.contains { state.hosts[$0] == "installed" }
         case .probe(let host):
             // only a door whose code takes --first gets it, so a door from before gives no refusal (API 1.241)
-            if !probeFirst {
-                probeFirst = await ssh(door, address: doorAddress, DoorAccess.firstProbe)?.output.contains("first=yes") == true
+            if !probes.probeFirst {
+                probes.probeFirst = await ssh(door, address: doorAddress, DoorAccess.firstProbe)?.output.contains("first=yes") == true
             }
-            guard let program = DoorHosts.probeProgram(host: host, first: probeFirst) else { return false }
+            guard let program = DoorHosts.probeProgram(host: host, first: probes.probeFirst) else { return false }
             let started = Date()
             let answer = await ssh(door, address: doorAddress, program, always: true)
             guard let answer, let result = DoorHosts.probe(answer.output, host: host), result.stopped == nil else {
@@ -574,12 +599,13 @@ final class DoorSyncModel {
         return nil
     }
 
-    /// The owner saved a GitHub App's key, which the door now holds: the door's file names it for that owner.
+    /// The owner saved a GitHub App's key, which the door now holds: the door's file names it for that owner. The write
+    /// takes the model's turn (`activity`) once the door holds its copy, so it never runs inside a round.
     func addGitHubApp(owner: String, login: String, appID: String) async -> String? {
         guard let devices = await Self.tailnet(), let door = DoorAccess.door(in: devices), let address = door.address else {
             return String(l10n: "This Mac's Tailscale shows no door.")
         }
-        guard var read = await ssh(door, address: address, DoorAccess.readProgram), let current = DoorAccess.file(read.output) else {
+        guard let read = await ssh(door, address: address, DoorAccess.readProgram), let current = DoorAccess.file(read.output) else {
             return String(l10n: "The door's access file could not be read over SSH.")
         }
         // The successor of a key that works: the file names it only once the door holds its copy, so that the door
@@ -594,34 +620,32 @@ final class DoorSyncModel {
                 guard let answer = await ssh(door, address: address, program) else { return notYet }
                 holds = answer.output.contains("held=yes")
                 if holds { break }
-                if attempt < 36 { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+                if attempt < 36 {
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return notYet }
+                }
             }
             guard holds else { return notYet }
-            // A round can write the file while this waits: the write starts from the file of now, not from the read
-            // of before the wait, which would put back what that round took out.
-            guard let again = await ssh(door, address: address, DoorAccess.readProgram), DoorAccess.file(again.output) != nil else {
-                return String(l10n: "The door's access file could not be read over SSH.")
-            }
-            read = again
+        }
+        let refused = String(l10n: "The door did not take its new access file.")
+        guard await begin(.outsideWrite) else { return refused }
+        defer { end() }
+        // A round can have written the file before this turn: the write starts from the file of now, not from the read
+        // of before, which would put back what that round took out.
+        guard let again = await ssh(door, address: address, DoorAccess.readProgram), DoorAccess.file(again.output) != nil else {
+            return String(l10n: "The door's access file could not be read over SSH.")
         }
         // Only while the file is the one of the read that it was made from (E2): a round of another Mac of the owner
         // after that read is not lost, and this Save reads the file again and writes again, a few times, since no
-        // round writes it for him. Each write is counted before it: a round that read the file before then sees the
-        // count at its own write and does not write its plan over this file, which named the old key again while the
-        // owner read that the door had the new one.
+        // round writes it for him. No round of this Mac runs meanwhile (`activity`), so none writes its plan over this
+        // file, which would name the old key again while the owner read that the door had the new one.
         let written = await DoorAccess.pressedWrite(
-            first: read.output,
+            first: again.output,
             make: { DoorAccess.withGitHubApp($0, owner: owner, login: login, appID: appID) },
             again: { await self.ssh(door, address: address, DoorAccess.readProgram)?.output },
-            write: { file, output in
-                self.outsideWrites += 1
-                return await self.write(file, read: output, door: door, address: address)
-            })
-        guard written == .written else {
-            return String(l10n: "The door did not take its new access file.")
-        }
+            write: { file, output in await self.write(file, read: output, door: door, address: address) })
+        guard written == .written else { return refused }
         lastRound = nil
-        held = nil      // this write began from a file that a round may have written after its read (API 1.234)
+        held = nil      // the file changed after the round that vouched for it (API 1.234)
         return nil
     }
 
@@ -632,19 +656,20 @@ final class DoorSyncModel {
     /// (`uncompared`: nothing is sent). An ask that got no answer sends nothing (`refused`). Any other refusal asks the
     /// door again at the next write: a door put back to an older release takes no `--was`.
     private func write(_ file: Data, read: String, door: DoorAccess.Device, address: String) async -> DoorAccess.Written {
-        if !probeWas {
+        adoptProbes(door, address: address)
+        if !probes.probeWas {
             // a cut or empty read is no answer, never "no --was" (DoorAccess.wasRead)
             guard let said = DoorAccess.wasRead(await ssh(door, address: address, DoorAccess.wasProbe)?.output) else {
                 return .refused
             }
-            probeWas = said
+            probes.probeWas = said
         }
-        let was = probeWas      // of this write: another write of this model can clear it while this one waits
+        let was = probes.probeWas
         guard let program = DoorAccess.writeProgram(read: read, was: was) else { return .uncompared }
         let answer = await ssh(door, address: address, program, stdin: file)
         if answer?.ok == true { return .written }
         if was, answer?.output.contains(DoorAccess.wasRefused) == true { return .changed }
-        probeWas = false
+        probes.probeWas = false
         return .refused
     }
 
@@ -721,5 +746,60 @@ final class DoorSyncModel {
 
     private static func words(_ error: Error) -> String {
         HubError.said(error) ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+}
+
+/// **The line of the tasks that wait for a model's one turn** (`DoorSyncModel.activity`, `CentralVaultModel.activity`):
+/// each waits here in the order that it came, until the model gives its turn back (`wakeNext`), its own task is
+/// cancelled, or an optional poll interval elapses so a change in `still` (such as a hub switch) leaves the line
+/// without waiting for the running turn to finish. The model keeps what runs; this keeps only who waits.
+@MainActor final class ModelTurns {
+    private var waiting: [(id: UInt64, wake: CheckedContinuation<Void, Never>)] = []
+    private var count: UInt64 = 0
+
+    /// Waits until `busy()` is false and then runs `take()`. Returns false if cancelled or `still()` becomes false,
+    /// passing the wake to the next waiter when the turn was already free.
+    func begin(whileBusy busy: () -> Bool, still: () -> Bool = { true },
+               checkEvery: Duration? = nil, take: () -> Void) async -> Bool {
+        while busy() {
+            guard !Task.isCancelled, still() else { return false }
+            await wait(timeout: checkEvery)
+        }
+        guard !Task.isCancelled, still() else { wakeNext(); return false }
+        take()
+        return true
+    }
+
+    /// Until `wakeNext` wakes this task, the task is cancelled, or `timeout` elapses. The caller looks at the model's
+    /// turn again after it.
+    func wait(timeout: Duration? = nil) async {
+        count += 1
+        let id = count
+        let timer = timeout.map { limit in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: limit)
+                self?.wake(id)
+            }
+        }
+        defer { timer?.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (wake: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled { wake.resume() } else { waiting.append((id, wake)) }
+            }
+        } onCancel: {
+            Task { @MainActor in self.wake(id) }
+        }
+    }
+
+    /// The first task that waits goes on.
+    func wakeNext() {
+        if !waiting.isEmpty { waiting.removeFirst().wake.resume() }
+    }
+
+    /// How many tasks wait (a test reads it).
+    var waiters: Int { waiting.count }
+
+    private func wake(_ id: UInt64) {
+        if let index = waiting.firstIndex(where: { $0.id == id }) { waiting.remove(at: index).wake.resume() }
     }
 }

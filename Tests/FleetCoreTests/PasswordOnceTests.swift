@@ -48,6 +48,7 @@ struct PasswordOnceTests {
         let first = try Self.run(channel.helper, ["root@203.0.113.9's password: "])
         #expect(first.status == 0 && first.output == secret + "\n")
         #expect(channel.given)
+        channel.serve(PasswordOnce.Password(secret))            // a second serve starts no second giver
         // A second prompt, a retry, or anyone else finds nothing.
         let second = try Self.run(channel.helper, ["again: "])
         #expect(second.status != 0 && !second.output.contains(secret))
@@ -62,6 +63,12 @@ struct PasswordOnceTests {
         channel.end()
         #expect(!channel.given)
         #expect(!FileManager.default.fileExists(atPath: channel.folder.path))
+        // A channel let go of without `end` ends too. Bug: its giver held it, and waited on its pipe for ever.
+        var dropped: AskpassChannel? = try AskpassChannel()
+        let folder = try #require(dropped?.folder)
+        dropped?.serve(PasswordOnce.Password("never read"))
+        dropped = nil
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
     }
 
     @Test func aPasswordIsKeptAsBytesThatClearOverwrites() {
@@ -71,7 +78,7 @@ struct PasswordOnceTests {
         #expect(password.redact("sudo said hunter22, twice: hunter22") == "sudo said (not shown), twice: (not shown)")
         #expect(password.redact("nothing here") == "nothing here")
         password.clear()
-        #expect(password.isEmpty && password.line() == [0x0a])
+        #expect(password.isEmpty && password.line() == [0x0a] && password.lineIfKept() == nil)
         #expect(password.redact("hunter22") == "hunter22")
     }
 

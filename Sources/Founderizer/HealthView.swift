@@ -40,16 +40,14 @@ struct HealthView: View {
     }
     /// The hub's health, read before the page first opens (`PagePrefetch`): System status and every server's page draw it.
     static let prefetch = PagePrefetch("servers.health") { try await HubClient().health(hub: $0, database: $1) }
-    @State private var error: String?
-    /// When the first of the reads that failed in a row failed: one break of them says nothing
-    /// (`FleetStore.pageReadingIsOld`).
-    @State private var failedSince: ContinuousClock.Instant?
+    /// **This visit's reads** (`PageReadStreak`): nil until its first read has answered, then whether they reach the hub
+    /// or fail, with the hub's words and the time of the first failure in a row (one break of them says nothing,
+    /// `FleetStore.pageReadingIsOld`). Until it answers a first visit draws the hub's own row only, and what the read
+    /// brings — the hub's figures and What to do — comes in one frame after it. Each hub and generation starts it again.
+    @State private var answer: PageReadStreak?
     /// The page's reads: a press of Refresh while one is on its way runs one more when it ends (`RunAgain`), so the
     /// button that looks ready always acts.
     @State private var reads = RunAgain()
-    /// This visit's first read has answered. Until then a first visit draws the hub's own row only, and what the read
-    /// brings — the hub's figures and What to do — comes in one frame after it.
-    @State private var answered = false
     @State private var copy = FleetCopyModel()
     /// He asked to change the hub address. A hub that does not answer opens it by itself.
     @State private var changingAddress = false
@@ -59,7 +57,7 @@ struct HealthView: View {
     private var showsAddress: Bool { changingAddress || !store.isFresh }
     /// What the read brings is drawn: this visit's read has answered, the page has the reading from before, or no hub
     /// answers to read it from.
-    private var ready: Bool { answered || !store.isFresh || reading != nil }
+    private var ready: Bool { answer != nil || !store.isFresh || reading != nil }
 
     var body: some View {
         FleetPage("System status") {
@@ -86,12 +84,13 @@ struct HealthView: View {
         // frustrating! are you sure I need to do something?!". A page whose whole job is to be current was the
         // one page that was not. Fifteen seconds, the same as the other secondary reads.
         .task(id: "\(store.hub)/\(store.state?.db ?? "")") {
-            // Another hub or generation: the failure of the last one says nothing to it.
-            error = nil; failedSince = nil
+            // Another hub or generation: the reads of the last one, and what its Save copy said, say nothing to it.
+            answer = nil
+            copy.forget()
             while !Task.isCancelled {
                 await refresh()
                 // Again in 3 s after a read that failed, as the lists do: its row goes as soon as the hub is back.
-                do { try await store.nap(failedSince == nil ? 15 : 3) } catch { return }
+                do { try await store.nap(answer?.isFailing == true ? 3 : 15) } catch { return }
             }
         }
     }
@@ -124,7 +123,7 @@ struct HealthView: View {
                 // Not while the window's notice says the outage (`FleetStore.hubNoticeShows`; fix round 3, item 33).
                 // **One break of the hub says nothing** (17 November 2026): only once its reads have failed one whole
                 // break.
-                if let error, !store.hubNoticeShows, store.pageReadingIsOld(failedSince: failedSince) {
+                if let error = answer?.words, !store.hubNoticeShows, store.pageReadingIsOld(failedSince: answer?.failedSince) {
                     FormMarkRow(title: String(l10n: "The hub's own status"), state: .bad, words: String(l10n: "Cannot be read"), detail: error,
                                 act: (String(l10n: "Report a problem"), { openWindow(id: FounderizerApp.reportWindow) }),
                                 identifier: "health-error")
@@ -440,15 +439,21 @@ struct HealthView: View {
     /// Update fleet: one request for each agent, one after the other, with the place of the one on its way
     /// (`updating`). A request the hub did not take stops the rest: its line says why, and the next press sends the
     /// ones still in the table.
+    /// **Only to the hub and the records of the press**: the agents are that fleet's, so a change of either stops the
+    /// rest, and the page of the new one reads by itself.
     private func updateFleet(_ agents: [String]) {
+        guard updating == nil else { return }
+        let hub = store.hub, database = store.state?.db
         updating = (1, agents.count)
         Task {
+            defer { updating = nil }
             for (index, agent) in agents.enumerated() {
+                guard store.hub == hub, store.state?.db == database else { return }
                 updating = (index + 1, agents.count)
                 guard await store.command(.machineUpdate(agent: agent)) else { break }
             }
+            guard store.hub == hub, store.state?.db == database else { return }
             await refresh()
-            updating = nil
         }
     }
 
@@ -468,8 +473,9 @@ struct HealthView: View {
             result = nil; failure = HubError.said(error) ?? String(l10n: "Cannot read system status. Try Refresh.")
         }
         guard !Task.isCancelled, store.hub == hub, store.state?.db == database else { return }
-        if let result { reading = result; error = nil; failedSince = nil } else { self.error = failure; failedSince = failedSince ?? .now }
-        answered = true
+        var streak = answer ?? .reaching
+        if let result { reading = result; streak.reach() } else { streak.fail(failure) }
+        answer = streak
         // The switch of the hub's own faults with each reading that has them: its button stands only while it is off.
         if result?.warnings.contains(where: { $0.kind == "hub_fault" }) == true,
            store.state?.ui_features?.contains(ErrorReportsState.feature) == true {
@@ -494,22 +500,63 @@ struct HealthView: View {
 /// tell the hub. A copy he did not keep never clears the warning.
 @MainActor @Observable
 final class FleetCopyModel {
-    private(set) var busy = false
-    private(set) var said: String?
-    private(set) var failure: String?
+    /// **Where the last press of Save copy is** (`save`): one value, so a line never stands beside a wait, nor a failure
+    /// beside the words of a copy that was confirmed.
+    enum Outcome: Equatable {
+        /// Nothing pressed yet, or what it said was of another hub (`forget`).
+        case idle
+        /// The copy is taken, checked, placed and confirmed now.
+        case saving
+        /// He closed the panel: nothing was written.
+        case notSaved
+        /// It is on his disk and the hub recorded it.
+        case saved(URL)
+        /// It is on his disk, and the hub did not record it: why, in the hub's or the system's own words.
+        case unrecorded(URL, at: Date, cause: String)
+        /// Nothing was kept: why.
+        case failed(String, at: Date)
+    }
+    private(set) var outcome = Outcome.idle
+
+    var busy: Bool { outcome == .saving }
+    /// The line of a press that ended well, or that wrote nothing.
+    var said: String? {
+        switch outcome {
+        case .notSaved: String(l10n: "Nothing was saved, so your fleet still has no confirmed copy.")
+        case .saved(let kept): String(l10n: "Saved to \(kept.path) and confirmed with your hub.")
+        default: nil
+        }
+    }
+    /// The line of a press that failed.
+    var failure: String? {
+        switch outcome {
+        // The copy is on his disk, which is the half that matters; only the hub's record is missing.
+        case .unrecorded(let kept, _, _):
+            String(l10n: "Saved to \(kept.path), but your hub did not record it. Press \(FleetHealth.Warning.Act.saveCopy.label) again.")
+        case .failed(let words, _): words
+        default: nil
+        }
+    }
     /// When `failure` came: a copy kept after it ends its warning (`CopySchedule.warning`).
-    private(set) var failedAt: Date?
+    var failedAt: Date? {
+        switch outcome {
+        case .unrecorded(_, let at, _), .failed(_, let at): at
+        default: nil
+        }
+    }
     /// The system's own words for a copy the hub did not record: behind the line, never in it.
-    private(set) var cause: String?
+    var cause: String? { if case .unrecorded(_, _, let cause) = outcome { cause } else { nil } }
     /// Where the owner wants the copy: his Mac's save panel (`panel`), or a test's own place.
     @ObservationIgnored var place: @MainActor (FleetCopy) -> URL? = FleetCopyModel.panel
+
+    /// What the last press said goes, when the page shows another hub or generation: never a press that goes on.
+    func forget() { if outcome != .saving { outcome = .idle } }
 
     func save(store: FleetStore) async {
         guard !busy, let database = store.state?.db else { return }
         // The hub of this copy, read once (as `FleetCopyKeeper.keepOne`): another hub met meanwhile is not its hub.
         let hub = store.hub
-        busy = true; said = nil; failure = nil; failedAt = nil; cause = nil
-        defer { busy = false }
+        outcome = .saving
         let client = HubClient()
         var taken: FleetCopy?
         defer { taken.map { try? FileManager.default.removeItem(at: $0.file.deletingLastPathComponent()) } }
@@ -521,25 +568,26 @@ final class FleetCopyModel {
             let file = copy.file
             let form = try await Task.detached(priority: .utility) { try OwnerAccess.checkHubForm(file) }.value
             guard let kept = place(copy) else {
-                said = String(l10n: "Nothing was saved, so your fleet still has no confirmed copy.")
+                outcome = .notSaved
                 return
             }
             // The copy that the owner keeps is the hub's as the hub wrote it: its records and its sealed vault, and no
-            // access key (Q-R01, `OwnerAccess`).
-            try FileManager.default.moveItem(at: try form.unchanged(), to: kept)
+            // access key (Q-R01, `OwnerAccess`). On the Mac's own disk a file of that name stays whole until the copy
+            // replaces it in one step, and on another disk the copy goes as main did (`FleetCopy.put`, the audit's
+            // finding 2); nothing but the chosen file is written in its folder. Off the main actor, since a move to
+            // another disk and the flush of its bytes can take a while, and in the lock of the copies' folder, which
+            // the automatic copy and retention take too (`FleetCopy.inFolderLock`).
+            try await FleetCopy.inFolderLock { try FleetCopy.put(try form.unchanged(), at: kept) }
             do {
                 try await client.confirmCopy(hub: hub, database: database, client: store.installation,
                                              sha256: copy.sha256, bytes: copy.bytes)
-                said = String(l10n: "Saved to \(kept.path) and confirmed with your hub.")
+                outcome = .saved(kept)
             } catch {
-                // The copy is on his disk, which is the half that matters; only the hub's record is missing.
-                failure = String(l10n: "Saved to \(kept.path), but your hub did not record it. Press \(FleetHealth.Warning.Act.saveCopy.label) again.")
-                failedAt = Date()
-                cause = HubError.said(error) ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                outcome = .unrecorded(kept, at: Date(), cause: HubError.said(error)
+                                        ?? (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             }
         } catch {
-            failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            failedAt = Date()
+            outcome = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription, at: Date())
         }
     }
 
@@ -553,9 +601,9 @@ final class FleetCopyModel {
         panel.nameFieldStringValue = copy.suggestedName
         panel.allowedContentTypes = [.zip]
         panel.isExtensionHidden = false
+        // The panel asked the owner before it came back with a name that is taken. Nothing removes that file here:
+        // `FleetCopy.put` replaces it, on the Mac's own disk only once the copy is there (the audit's finding 2).
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        // The panel asked him before it came back with a name that is taken; moveItem would refuse it.
-        try? FileManager.default.removeItem(at: url)
         return url
     }
 }

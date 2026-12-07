@@ -103,20 +103,23 @@ extension MobileStore {
     /// nothing.
     func forgetResends() {
         resendsLeft = [:]
+        ownTasks.cancelAll { if case .resend = $0 { true } else { false } }
     }
 
     /// Each send that got no answer goes again, after the read that worked and after the send of its lane that is on its
     /// way. A read that does not run (this phone's key is not in hand) or that fails leaves it for the next one.
     func resendUnanswered() {
-        for id in Array(resendsLeft.keys) where resendWaits[id] == nil {
+        for id in Array(resendsLeft.keys) where !ownTasks.contains(.resend(id)) {
             guard let target = outboxQueue.request(id: id) else { resendsLeft[id] = nil; continue }
             let scope = target.scope
-            resendWaits[id] = Task { [weak self] in
-                while let self, self.isSending(in: scope) || !self.outboxQueue.hasAvailableSlot {
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
+            ownTasks.start(.resend(id)) { token in Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.resendWaits[id] = nil
+                // (until its lane's send ends and a slot is free: each end of a send looks again, `lanesMoved`)
+                await self.wait(on: self.laneSignal) {
+                    self.isSending(in: scope) || !self.outboxQueue.hasAvailableSlot
+                }
+                guard !Task.isCancelled else { return }
+                self.ownTasks.forget(.resend(id), token: token)
                 guard self.inFront, self.resendsLeft[id] != nil,
                       let request = self.outboxQueue.head(in: scope), request.requestID == id,
                       request.refusal == nil, Self.goesAgain(request),
@@ -126,7 +129,7 @@ extension MobileStore {
                       let claim = self.outboxQueue.beginSending(scope)
                 else { return }
                 await self.drain(scope, claim: claim, again: true)
-            }
+            } }
         }
     }
 
@@ -232,16 +235,9 @@ extension MobileStore {
             return ownLines(candidate.text, under: needID) > before
         }) else { return }
         talkReplayed = request.requestID
-        Task { [weak self] in
-            while let self, self.isSending(in: request.scope) {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            guard let self, self.outboxQueue.head(in: request.scope)?.requestID == request.requestID else { return }
-            // never without this phone's key, which the move to the back locks (review B, round 2): the hub would
-            // refuse the phone itself, for good; a read after the key comes back sends it
-            guard !self.keyIsHeldBack else { self.talkReplayed = nil; return }
-            await self.drainScope(request.scope)
-        }
+        // never without this phone's key, which the move to the back locks (review B, round 2): the hub would refuse the
+        // phone itself, for good; a read after the key comes back sends it
+        goesAgainWhenFree(request) { $0.talkReplayed = nil }
     }
 
     /// The request is his message under the card `need` of this hub and generation: a request kept from another one

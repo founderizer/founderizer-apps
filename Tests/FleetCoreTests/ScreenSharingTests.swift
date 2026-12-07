@@ -167,4 +167,172 @@ struct ScreenSharingTests {
         #expect(!TakeOverScreen(agent: "alpha", server: "app-1", port: 22, password: "Ab3dEf7h").isValid)
         #expect(!TakeOverScreen(agent: "alpha", server: "app-1", port: 5911, password: "Ab3dEf7").isValid)
     }
+
+    /// Stand-ins for the setup service's slow SSH steps (`ScreenTunnelLine`): each make of a machine gives a new tunnel
+    /// `<machine>-<n>` at port 15000, and the check of a tunnel of before gives `check`. A make of `holdMake`, or each
+    /// check while `holdCheck` is set, signals `began` and waits for `go`; with `endEarly`, that make ends with no
+    /// tunnel once its open is no longer wanted, as the wait for SSH's master does.
+    private final class StandIns: @unchecked Sendable {
+        private let lock = NSLock()
+        private var made: [String] = [], stopped: [String] = [], counts: [String: Int] = [:]
+        private let holdMake: String?, endEarly: Bool
+        var holdCheck = false, check = ScreenTunnelLine<String, String>.Reuse.serves(5900)
+        let began = DispatchSemaphore(value: 0), go = DispatchSemaphore(value: 0)
+        init(holdMake: String? = nil, endEarly: Bool = false) { self.holdMake = holdMake; self.endEarly = endEarly }
+
+        var record: (made: [String], stopped: [String]) { lock.withLock { (made, stopped) } }
+
+        func line() -> ScreenTunnelLine<String, String> {
+            ScreenTunnelLine(
+                reuse: { _, _ in
+                    self.hold(self.holdCheck)
+                    return self.check
+                },
+                make: { machine, wanted in
+                    if machine == self.holdMake {      // SSH's master wait; with `endEarly`, it ends once not wanted
+                        self.began.signal()
+                        let deadline = Date().addingTimeInterval(10)
+                        while self.go.wait(timeout: .now() + 0.02) == .timedOut && Date() < deadline {
+                            if self.endEarly && !wanted() { return (nil, 0, "ended") }
+                        }
+                    }
+                    let tunnel = self.lock.withLock { () -> String in
+                        self.counts[machine, default: 0] += 1
+                        self.made.append("\(machine)-\(self.counts[machine]!)")
+                        return self.made.last!
+                    }
+                    return (tunnel, 15000, "")
+                },
+                stop: { tunnel in self.lock.withLock { self.stopped.append(tunnel) } },
+                same: { $0 == $1 })
+        }
+
+        private func hold(_ yes: Bool) {
+            guard yes else { return }
+            began.signal()
+            _ = go.wait(timeout: .now() + 10)
+        }
+    }
+
+    /// One open's reply, to wait for: its port, or -1 when no reply came, and then its detail.
+    private final class Answer: @unchecked Sendable {
+        private let done = DispatchSemaphore(value: 0)
+        private var port = -1
+        private(set) var detail = ""
+        func take(_ port: Int, _ detail: String) { self.port = port; self.detail = detail; done.signal() }
+        func port(within seconds: Double = 10) -> Int { _ = done.wait(timeout: .now() + seconds); return port }
+    }
+
+    /// When the app quits (`closeAll`, the end of the setup service's connection), machine C's tunnel stops, and while
+    /// machine B's open waits behind machine A's slow open, neither open keeps a tunnel: A stops what it made, and B
+    /// makes none, nor does an open whose call comes after, also of machine C.
+    @Test func theAppsQuitEndsAnOpenThatStillWaits() {
+        let steps = StandIns(holdMake: "mac-a")
+        let line = steps.line()
+        let c = Answer(), a = Answer(), b = Answer(), after = Answer(), drained = DispatchSemaphore(value: 0)
+        line.open("mac-c") { c.take($0, $1) }
+        let cPort = c.port()
+        line.open("mac-a") { a.take($0, $1) }
+        let aRuns = steps.began.wait(timeout: .now() + 10) == .success
+        line.open("mac-b") { b.take($0, $1) }           // waits behind A's open
+        line.closeAll()
+        steps.go.signal()
+        line.open("mac-c") { after.take($0, $1) }        // C's tunnel went with closeAll: nothing serves it
+        let ports = (a.port(), b.port(), after.port())
+        line.close(nil) { drained.signal() }            // its reply comes after closeAll's stops
+        let stopsDone = drained.wait(timeout: .now() + 10) == .success
+        #expect(cPort == 15000 && aRuns && stopsDone && ports.0 == 0 && ports.1 == 0 && ports.2 == 0)
+        #expect(steps.record.made == ["mac-c-1", "mac-a-1"] && steps.record.stopped.sorted() == ["mac-a-1", "mac-c-1"])
+    }
+
+    /// A close of machine A ends A's open whose call came before it, also while that open still waits behind machine
+    /// B's slow open: it makes no tunnel. B's open, whose call came before the close too, serves, and an open of A whose
+    /// call comes after the close serves again. A close of B while B's new make runs after SSH's master came up ends
+    /// that open too: it stops what it made, and keeps nothing.
+    @Test func aCloseEndsTheEarlierOpensOfItsMachineOnly() {
+        let steps = StandIns(holdMake: "mac-b")
+        let line = steps.line()
+        let first = Answer(), other = Answer(), again = Answer(), later = Answer(), closed = DispatchSemaphore(value: 0)
+        line.open("mac-a") { first.take($0, $1) }
+        let firstPort = first.port()
+        line.open("mac-b") { other.take($0, $1) }
+        let bRuns = steps.began.wait(timeout: .now() + 10) == .success
+        line.open("mac-a") { again.take($0, $1) }       // waits behind B's open: the last call before the close
+        line.close("mac-a") { closed.signal() }
+        let closes = closed.wait(timeout: .now() + 10) == .success
+        steps.go.signal()
+        let ports = (other.port(), again.port())
+        line.open("mac-a") { later.take($0, $1) }
+        let laterPort = later.port()
+        steps.check = .stale                            // B's tunnel of before does not answer: a new make, held
+        let last = Answer()
+        line.open("mac-b") { last.take($0, $1) }
+        let bRunsAgain = steps.began.wait(timeout: .now() + 10) == .success
+        line.close("mac-b") { closed.signal() }
+        let closesB = closed.wait(timeout: .now() + 10) == .success
+        steps.go.signal()
+        #expect(firstPort == 15000 && bRuns && closes && ports.0 == 15000 && ports.1 == 0 && laterPort == 15000)
+        #expect(bRunsAgain && closesB && last.port() == 0)
+        #expect(steps.record.made == ["mac-a-1", "mac-b-1", "mac-a-2", "mac-b-2"]
+            && steps.record.stopped == ["mac-a-1", "mac-b-1", "mac-b-2"])
+    }
+
+    /// A close of machine A while a new open of A checks A's tunnel of before ends that open too: the open makes no
+    /// tunnel, and A's tunnel is stopped once, by the close.
+    @Test func aCloseDuringTheCheckOfATunnelEndsThatOpen() {
+        let steps = StandIns()
+        let line = steps.line()
+        let first = Answer(), again = Answer(), closed = DispatchSemaphore(value: 0)
+        line.open("mac-a") { first.take($0, $1) }
+        let firstPort = first.port()
+        steps.holdCheck = true
+        line.open("mac-a") { again.take($0, $1) }       // checks mac-a-1, held
+        let checks = steps.began.wait(timeout: .now() + 10) == .success
+        line.close("mac-a") { closed.signal() }
+        let closes = closed.wait(timeout: .now() + 10) == .success
+        steps.go.signal()
+        let port = again.port()
+        #expect(firstPort == 15000 && checks && closes && port == 0)
+        #expect(steps.record.made == ["mac-a-1"] && steps.record.stopped == ["mac-a-1"])
+    }
+
+    /// A new open of a machine whose tunnel of before still answers gets that tunnel, with no new one; a tunnel that no
+    /// longer answers is stopped and made again; a tunnel that met another program is stopped, and the open answers
+    /// with that check's words and makes none.
+    @Test func aTunnelOfBeforeServesAgainOrEnds() {
+        let steps = StandIns()
+        let line = steps.line()
+        func open() -> (port: Int, detail: String) {
+            let answer = Answer()
+            line.open("mac-a") { answer.take($0, $1) }
+            return (answer.port(), answer.detail)
+        }
+        let made = open(), again = open()
+        steps.check = .stale
+        let remade = open()
+        steps.check = .refused("Another program answered.")
+        let refused = open()
+        #expect(made.port == 15000 && again.port == 5900 && remade.port == 15000)
+        #expect(refused.port == 0 && refused.detail == "Another program answered.")
+        #expect(steps.record.made == ["mac-a-1", "mac-a-2"] && steps.record.stopped == ["mac-a-1", "mac-a-2"])
+    }
+
+    /// A close of machine A while A's open waits for SSH's master ends that wait at once: the open answers and makes no
+    /// tunnel, with no wait for the master's 15 seconds. An open that is not valid gets its answer at once too, with no
+    /// place behind A's open.
+    @Test func aCloseEndsTheWaitForSSHAtOnce() {
+        let steps = StandIns(holdMake: "mac-a", endEarly: true)
+        let line = steps.line()
+        let a = Answer(), invalid = Answer()
+        line.open("mac-a") { a.take($0, $1) }
+        let waits = steps.began.wait(timeout: .now() + 10) == .success
+        line.open(nil) { invalid.take($0, $1) }
+        let invalidPort = invalid.port(within: 5)
+        line.close("mac-a") {}
+        let port = a.port(within: 5)
+        steps.go.signal()
+        #expect(waits && invalidPort == 0 && invalid.detail == ScreenTunnelLine<String, String>.invalid)
+        #expect(port == 0 && a.detail == "ended")      // a failed make's own words reach the app
+        #expect(steps.record.made.isEmpty && steps.record.stopped.isEmpty)
+    }
 }

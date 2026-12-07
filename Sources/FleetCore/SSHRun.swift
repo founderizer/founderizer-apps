@@ -52,6 +52,11 @@ public enum SSHRun {
     /// that the server refused ("permission denied", too many authentication failures), the gate runs no more for that
     /// account until the app puts its key there again (`added`, from `PasswordOnce`). No answer and a refused host key
     /// sent no login, so they only wait for the next day.
+    ///
+    /// **A run whose runner threw for a cancel is no try** (`Proof.cancelled`, an `ssh` that did not start): it writes
+    /// nothing. The app's own runner (`Shell.local`) never stops a program for a cancel, so a round that the app ended
+    /// in the middle of the run gets its answer, and that answer counts. The time of a try is the run's end: `now`, and
+    /// the whole seconds that the run took after it (up to 40), so that a slow refusal is not a try from before it.
     public static func prove(_ target: InstallTarget, ledger: SSHKeyLedger = .shared, appKey: String = AppSSHKey.path(),
                              ssh: String = "/usr/bin/ssh", run: ShellRunner = Shell.local,
                              now: Double = Date().timeIntervalSince1970, added: Bool = false) async {
@@ -63,20 +68,50 @@ public enum SSHRun {
         defer { proving.end(key) }
         // a run that ended just before this one began has written its row
         guard ledger.provable(account, now: now) else { return }
-        let answer = try? await run(ssh, proof(target, key: .file(appKey)), nil, 40)
+        let started = ContinuousClock.now
+        let outcome = await Proof(run: { try await run(ssh, SSHRun.proof(target, key: .file(appKey)), nil, 40) })
+        let ended = now + Double(started.duration(to: .now).components.seconds)
         let place = "\(target.destination):\(target.port)"
-        if answer?.ok == true, answer?.lines.contains(PasswordOnce.keyWorks) == true {
-            ledger.recordPlain(account, now: now)
+        let refused: Bool, said: String
+        switch outcome {
+        case .cancelled:
+            log.notice("\(place, privacy: .public): the gate's run was cancelled, no try is kept")
+            return
+        case .gotIn:
+            ledger.recordPlain(account, now: ended)
             log.notice("\(place, privacy: .public): the app's key alone got in: app mode")
             return
+        case .refused(let words): refused = true; said = words
+        case .failed(let words): refused = false; said = words
         }
-        let refused = answer.map(refusedLogin) ?? false
-        ledger.recordTried(account, now: now, refused: refused)
-        let said = answer.map { $0.lines.last ?? "status \($0.status)" } ?? "ssh did not start"
+        ledger.recordTried(account, now: ended, refused: refused)
         if refused, (ledger.row(account)?.refused ?? 0) >= SSHKeyLedger.refusals {
             log.notice("\(place, privacy: .public): the app's key alone was refused \(SSHKeyLedger.refusals, privacy: .public) times, no more tries until the app adds its key there again: \(said, privacy: .public)")
         } else {
             log.notice("\(place, privacy: .public): the app's key alone did not get in, today's arguments stay: \(said, privacy: .public)")
+        }
+    }
+
+    /// **How one run of the gate ended**, as one closed state: the proof line came, the server refused the login, the
+    /// run ended in another way (no answer, a refused host key, `ssh` that did not start), or its task was cancelled.
+    enum Proof: Equatable {
+        case gotIn
+        case refused(String)
+        case failed(String)
+        case cancelled
+
+        init(run: () async throws -> LocalShell.Answer) async {
+            let answer: LocalShell.Answer?
+            do { answer = try await run() } catch { answer = nil }
+            // When the server already answered (even if the task was cancelled meanwhile), keep that refusal or
+            // success so MaxAuthTries/fail2ban counts stay accurate. Only a cancelled run with no answer is `.cancelled`.
+            guard let answer else {
+                self = Task.isCancelled ? .cancelled : .failed("ssh did not start")
+                return
+            }
+            if answer.ok, answer.lines.contains(PasswordOnce.keyWorks) { self = .gotIn; return }
+            let said = answer.lines.last ?? "status \(answer.status)"
+            self = SSHRun.refusedLogin(answer) ? .refused(said) : .failed(said)
         }
     }
 

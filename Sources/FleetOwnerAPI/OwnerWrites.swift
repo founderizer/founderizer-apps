@@ -595,7 +595,8 @@ extension OwnerTools {
         } catch let failure as LocalFile.Failure {
             throw OwnerRefusal("\(place) could not be written on this Mac: \(failure.reason).")
         }
-        defer { LocalFile.remove(coming) }
+        var aside = false
+        defer { if !aside { LocalFile.remove(coming) } }
         let started = ProcessInfo.processInfo.systemUptime
         let answer: HubAnswer
         do {
@@ -616,7 +617,7 @@ extension OwnerTools {
             let fallback = "founderizer-\(Int(context.now().timeIntervalSince1970)).zip"
             place = try Self.intoFolder(folder, Self.hubFileName(answer, fallback: fallback))
         }
-        try Self.keep(coming, as: place, newIn: folder)     // before the confirmation: a refusal confirms nothing
+        try Self.keep(coming, as: place, newIn: folder, aside: &aside)    // before the confirmation: a refusal confirms nothing
         // No copy holds the fleet's access key since Q-R01 (VAULT.md, limit 33). The hub counts only a Mac app's confirm
         // (`keyed: true`) for "Your copy is old" (UI-API.md 1.346), so this program's copy is one of an owner command, as
         // `owner_mcp.py`'s `take_backup` says.
@@ -644,13 +645,35 @@ extension OwnerTools {
     /// `owner_mcp.py`'s `kept_as`: the file `coming` under its name `place`, in one step (`rename`). In a folder that
     /// the agent named, the name is made new and only new first (`O_CREAT|O_EXCL`, which follows no link at its last
     /// part), so a file, a link or a folder of that name stays as it is and nothing is kept; a file that the agent named
-    /// is replaced.
-    static func keep(_ coming: String, as place: String, newIn folder: String?) throws {
+    /// is replaced. When the step fails after the name was made new, that empty file goes again, if it is still the one
+    /// made here (`madeGone`, as `owner_mcp.py`'s `made_gone`): until then it stayed with a copy's name and no bytes, and
+    /// the app's retention counted it as one of the seven copies (the audit's finding 2, 24 November 2026). When the
+    /// replace of a file that the agent named fails after the disk took that file away (an SMB share removes it before
+    /// it asks the server for the rename, and FAT replaces no file in one step: the reader A's M1 of 3 December 2026),
+    /// `coming` is the only copy left: `aside` says so, the caller then never removes it, and the refusal names it, as
+    /// `owner_mcp.py`'s `KeptAside`. That is so whenever the name shows no file after the failure, also when it cannot
+    /// be read (a share that stops answering between its two requests: the readers' A2 M1 and B2 N1 of 3 December
+    /// 2026), as `os.path.lexists` reads it there. A name that cannot be read before the step counts as one with no
+    /// file, as `kept_as` reads it there too, and unlike `FleetCopy.replaced`, which counts it as a file (the readers'
+    /// A3 N6 and B3 N2 of 4 December 2026): when a share does not answer that first `lstat`, then answers again,
+    /// removes the old file and fails the rename, `coming` is not kept aside, and the caller removes the only copy.
+    /// That needs three faults in a row, and the two sides keep one rule. `rename` and `look` (`lstat`: 0, or the
+    /// system's error number): the steps (a test's own). The limits are `owner_mcp.py`'s `kept_as`'s.
+    static func keep(_ coming: String, as place: String, newIn folder: String?, aside: inout Bool,
+                     rename: (String, String) -> Int32 = { Darwin.rename($0, $1) == 0 ? 0 : errno },
+                     look: (String) -> Int32 = { path in
+                         var info = stat()
+                         return lstat(path, &info) == 0 ? 0 : errno
+                     }) throws {
+        var made: stat?
+        var kept = false
+        let had = folder == nil && look(place) == 0
+        defer { if !kept, let made { madeGone(place, made) } }
         do {
             guard LocalFile.callable(place) else { throw LocalFile.Failure(EINVAL) }
             if let folder {
-                let made = open(place, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-                if made < 0 {
+                let opened = open(place, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+                if opened < 0 {
                     let code = errno
                     if code == EEXIST {
                         throw OwnerRefusal("\(LocalFile.name(place)) is there already in \(LocalFile.normal(folder)), so "
@@ -659,12 +682,27 @@ extension OwnerTools {
                     }
                     throw LocalFile.Failure(code)
                 }
-                close(made)
+                var info = stat()
+                if fstat(opened, &info) == 0 { made = info }
+                close(opened)
             }
-            guard rename(coming, place) == 0 else { throw LocalFile.Failure(errno) }
+            let code = rename(coming, place)
+            guard code == 0 else { throw LocalFile.Failure(code) }
+            kept = true
         } catch let failure as LocalFile.Failure {
-            throw OwnerRefusal("\(place) could not be written on this Mac: \(failure.reason).")
+            aside = had && look(place) != 0
+            let left = aside ? " (\(coming))" : ""
+            throw OwnerRefusal("\(place) could not be written on this Mac: \(failure.reason)\(left).")
         }
+    }
+
+    /// The empty file that `keep` made new at `place` goes, and only that one: the same file (device and inode, read with
+    /// no link followed) with no bytes. A file that another program put there since stays (`owner_mcp.py`'s
+    /// `made_gone`, with its limit).
+    static func madeGone(_ place: String, _ made: stat) {
+        var now = stat()
+        guard lstat(place, &now) == 0, now.st_dev == made.st_dev, now.st_ino == made.st_ino, now.st_size == 0 else { return }
+        unlink(place)
     }
 
     // ------------------------------------------------------------ the parts that the tools share

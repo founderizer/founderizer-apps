@@ -4,6 +4,7 @@ import FleetOwnerAPI
 import Foundation
 import Observation
 import OSLog
+import Synchronization
 
 // The owner's writes: his messages, answers, commands, saves and their retries.
 extension FleetStore {
@@ -376,7 +377,11 @@ extension FleetStore {
             guard self.hub == hub, state?.db == database, storageError == nil else { return .changed }
             if admission[scope]?.first == ticket, canWrite(in: scope) { return .go }
             if !queue, outboxQueue.isStalled(scope) { return .behind }
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return .stopped }
+            // the next change of what decides the turn: the hub, its generation, the line, the lane, an answer
+            guard await nextChange(of: {
+                _ = (self.hub, self.state?.db, self.storageError, self.admission[scope], self.canWrite(in: scope),
+                     self.outboxQueue.isStalled(scope))
+            }) else { return .stopped }
         }
     }
 
@@ -394,7 +399,7 @@ extension FleetStore {
         let hub = hub, database = state?.db
         while !canWrite {
             guard self.hub == hub, state?.db == database, storageError == nil else { return false }
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return false }
+            guard await nextChange(of: { _ = (self.hub, self.state?.db, self.storageError, self.canWrite) }) else { return false }
         }
         return true
     }
@@ -409,7 +414,7 @@ extension FleetStore {
                 _ = outcome(of: id)
                 return .refused(String(l10n: "Not saved. The hub connection changed."))
             }
-            do { try await Task.sleep(for: .milliseconds(400)) } catch { return .unconfirmed(outcome(of: id).id) }
+            guard await nextChange(of: { _ = (self.hub, self.outboxQueue) }) else { return .unconfirmed(outcome(of: id).id) }
         }
         let result = outcome(of: id)
         if let request = outboxQueue.request(id: result.id) { return refused(request) }
@@ -419,10 +424,53 @@ extension FleetStore {
         return .saved(sha256: result.receipt?.sha256)
     }
 
+    /// **Waits for the next change of anything of this store that `read` reads** (Observation), in place of a nap and a
+    /// look: a writer that waits for its turn, for a slot or for its answer wakes in the turn in which what it waits for
+    /// changes, and at no other time. Every input of `canWrite` that can turn it true is observed (an answer of the hub
+    /// moves `freshness`, a lane's end writes `outboxQueue`, a writer that leaves the line writes `admission`); only
+    /// time turns it false. False when the waiting task is cancelled, as a sleep threw.
+    func nextChange(of read: () -> Void) async -> Bool {
+        let gate = ChangeGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                guard gate.arm(continuation) else { return }
+                withObservationTracking(read) { gate.open(true) }
+            }
+        } onCancel: { gate.open(false) }
+    }
+
     /// Removes a save that the hub refused from the outbox, and gives the hub's words.
     func refused(_ request: PendingRequest) -> SaveResult {
         guard let refusal = request.refusedByHub else { return .refused(request.refusal ?? "") }
         discard(refused: request)
         return refusal.status == 409 ? .conflict(refusal.words) : .refused(refusal.words)
+    }
+}
+
+/// **One wait of `nextChange(of:)`**: the first of a change and a cancel resumes it, once; a cancel that came before the
+/// wait began resumes it at once.
+final class ChangeGate: Sendable {
+    private let state = Mutex<(continuation: CheckedContinuation<Bool, Never>?, result: Bool?)>((nil, nil))
+
+    @discardableResult
+    func arm(_ continuation: CheckedContinuation<Bool, Never>) -> Bool {
+        let early: Bool? = state.withLock { held in
+            if let result = held.result { return result }
+            held.continuation = continuation
+            return nil
+        }
+        guard let early else { return true }
+        continuation.resume(returning: early)
+        return false
+    }
+
+    func open(_ result: Bool) {
+        let waiting: CheckedContinuation<Bool, Never>? = state.withLock { held in
+            guard held.result == nil else { return nil }
+            held.result = result
+            defer { held.continuation = nil }
+            return held.continuation
+        }
+        waiting?.resume(returning: result)
     }
 }

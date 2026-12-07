@@ -68,7 +68,7 @@ internal static class WelcomePlan
     /// page fits as the mock has it; less in a column narrower than the team, and in a room too short for the page with
     /// no scroll, the largest scale at which it fits with 1 to spare, so that no rounding to whole pixels makes it scroll;
     /// never under 0.4. <paramref name="room"/> is the page's height in the window (null before the window has a size),
-    /// and <paramref name="words"/> the height of the title, the card and the link with no gap: the parts that no scale
+    /// and <paramref name="words"/> the height of the title, the sentence, the card and the link with no gap: the parts that no scale
     /// changes. A height that holds a gap of the scale makes the scale read its own output, and WinUI's layout then need
     /// not settle: on 28 November 2026 a restore of the window ended the app with a LayoutCycleException.</summary>
     public static double Scale(double column, double? room, double words)

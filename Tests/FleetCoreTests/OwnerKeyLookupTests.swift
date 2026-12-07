@@ -265,13 +265,20 @@ struct OwnerKeyLookupTests {
         async let first = OwnerKeychain.look(fleet: "fleet-1", in: looks, body)
         #expect(await until { runs.withLock { $0 } == 1 })
         async let second = OwnerKeychain.look(fleet: "fleet-1", in: looks, body)
-        #expect(await until { looks.record.withLock { $0.callers["fleet-1"] } == 2 }, "the second caller joined it")
+        #expect(await until { looks.waiting("fleet-1") == 2 }, "the second caller joined it")
         #expect(await !OwnerKeychain.look(fleet: "fleet-2", in: looks) { false })      // another fleet waits for none
+        // A caller that is cancelled leaves at once with the answer of meanwhile (a view that went never waits for
+        // the chip), and the look goes on for the others.
+        let gone = Task { await OwnerKeychain.look(fleet: "fleet-1", in: looks, meanwhile: { false }, body) }
+        #expect(await until { looks.waiting("fleet-1") == 3 })
+        gone.cancel()
+        #expect(await gone.value == false)
+        #expect(looks.waiting("fleet-1") == 2)
         gate.signal()
         let both = await [first, second]
         #expect(both == [true, true])
         #expect(runs.withLock { $0 } == 1, "the second caller waited for the look that ran")
-        #expect(looks.record.withLock { $0.running.isEmpty && $0.callers.isEmpty }, "a look that ended is not kept")
+        #expect(looks.record.withLock { $0.running.isEmpty }, "a look that ended is not kept")
         // a look after the end runs again (`isHeld` then answers from what the run knows)
         let again = await OwnerKeychain.look(fleet: "fleet-1", in: looks) { runs.withLock { $0 += 1 }; return true }
         #expect(again && runs.withLock { $0 } == 2)
@@ -376,8 +383,10 @@ struct OwnerKeyLookupTests {
         func lookup(_ found: OwnerKeychain.Lookup) -> () -> OwnerKeychain.Lookup { { reads += 1; return found } }
         #expect(!OwnerKeychain.isHeld(there: false, known: nil, lookup: lookup(.key(SoftwareOwnerKey()))))
         #expect(!OwnerKeychain.isHeld(there: true, known: nil, lookup: lookup(.otherMac)))
-        #expect(!OwnerKeychain.isHeld(there: true, known: true, lookup: lookup(.key(SoftwareOwnerKey()))))
-        #expect(OwnerKeychain.isHeld(there: true, known: false, lookup: lookup(.otherMac)))
+        #expect(!OwnerKeychain.isHeld(there: true, known: .otherMac, lookup: lookup(.key(SoftwareOwnerKey()))))
+        #expect(OwnerKeychain.isHeld(there: true, known: .key, lookup: lookup(.otherMac)))
+        // a passing look whose wait is not over answers held with no read
+        #expect(OwnerKeychain.isHeld(there: true, known: .passing(since: Date(), looks: 1), lookup: lookup(.otherMac)))
         #expect(OwnerKeychain.isHeld(there: true, known: nil, lookup: lookup(.key(SoftwareOwnerKey()))))
         #expect(OwnerKeychain.isHeld(there: true, known: nil, lookup: lookup(.notNow(FleetKeychainItem.Failure(
             label: "owner key", status: errSecInteractionNotAllowed)))))
@@ -511,5 +520,27 @@ struct OwnerKeyLookupTests {
             "if case .otherMac = found { try keepAside(item.lookup(fleet: fleet), fleet: fleet) }"))
         let keep = try #require(text.range(of: "try item.keep(made.1, fleet: fleet)"))
         #expect(aside.upperBound < keep.lowerBound)
+    }
+
+    /// **A look that met a passing state settles nothing**: before, a first look while the Mac was locked marked the item
+    /// held for the run, and no later look ever asked the chip, so another Mac's item stayed "held" until a restart.
+    /// Now a later look comes, after a wait that doubles, and a look that settled the item stays settled.
+    @Test func aPassingLookIsLookedAtAgainLater() {
+        let fleet = "fleet-\(UUID().uuidString)", t = Date(timeIntervalSince1970: 1_800_000_000)
+        let passing = OwnerKeychain.Lookup.notNow(FleetKeychainItem.Failure(label: "owner key", status: errSecInteractionNotAllowed))
+        _ = OwnerKeychain.settle(passing, digest: nil, fleet: fleet)
+        guard case .passing(_, 1)? = OwnerKeychain.known(fleet: fleet) else {
+            Issue.record("a passing look settled the item")
+            return
+        }
+        typealias Known = OwnerKeychain.Known
+        #expect(!Known.looksAgain(.passing(since: t, looks: 1), now: t + 59))
+        #expect(Known.looksAgain(.passing(since: t, looks: 1), now: t + 60))
+        #expect(!Known.looksAgain(.passing(since: t, looks: 3), now: t + 239) && Known.looksAgain(.passing(since: t, looks: 3), now: t + 240))
+        #expect(Known.looksAgain(.passing(since: t, looks: 99), now: t + 3600) && Known.looksAgain(nil, now: t))
+        #expect(!Known.looksAgain(.key, now: t) && !Known.looksAgain(.otherMac, now: t))
+        _ = OwnerKeychain.settle(.otherMac, digest: Data(SHA256.hash(data: Self.wrappedForm())), fleet: fleet)
+        _ = OwnerKeychain.settle(passing, digest: nil, fleet: fleet)
+        #expect(OwnerKeychain.isOtherMac(fleet: fleet))
     }
 }

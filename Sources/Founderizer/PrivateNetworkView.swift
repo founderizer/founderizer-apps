@@ -22,89 +22,147 @@ import SwiftUI
 final class PrivateNetworkModel {
     /// This Mac, as Tailscale answers for it.
     private(set) var mac: MacNetwork.Standing?
-    /// The client id of the credential this Mac holds, which is safe to show; nil when it holds none. The secret is
-    /// never read for a screen.
-    private(set) var held: String?
-    /// What Tailscale said about the credential this Mac holds, when it was last asked; nil while it has not been
-    /// asked, or when Tailscale could not be reached, because neither is a reason to doubt the credential.
-    private(set) var confirmed: NetworkStanding?
-    /// What the credential is being used for or what it just did, in one line, in the owner's words.
-    private(set) var said: String?
-    private(set) var failure: String?
-    private(set) var busy = false
+
+    /// **The credential this Mac holds, and what Tailscale said of it** (the review of 3 December 2026: two optionals
+    /// let a word of Tailscale stand for a credential that this Mac no longer held). `none`: this Mac holds none.
+    /// `held`: its client id, which is safe to show (the secret is never read for a screen), and what Tailscale said
+    /// about it when it was last asked: nil while it has not been asked, or when Tailscale could not be reached,
+    /// because neither is a reason to doubt the credential.
+    enum Credential: Equatable {
+        case none
+        case held(id: String, confirmed: NetworkStanding?)
+    }
+    private(set) var credential = Credential.none
+
+    /// **The model's one work and its one line** (the same review: a read and a Forget ran beside a Connect, and a
+    /// Forget that failed showed its failure under the line of the work before it). `idle`: nothing runs, with the
+    /// line of the last work: what it did (`said`), why it failed (`failed`), or none. `working`: a Connect, the
+    /// tag's repair or Tailscale's installer runs; no other of them starts, and neither does a Forget.
+    enum Phase: Equatable {
+        case idle(Line)
+        case working
+    }
+    enum Line: Equatable {
+        case none
+        case said(String)
+        case failed(String)
+    }
+    private(set) var phase = Phase.idle(.none)
+    /// Each write of the credential (a Connect, a repair, a Forget) is counted: a read that began before it writes
+    /// nothing of the credential after it, so a read never brings back what a write just changed.
+    @ObservationIgnored private var writes = 0
+
     /// The credential as it is being pasted. Memory only, and emptied the moment it is kept.
     var draft = NetworkCredential()
+
+    /// The client id of the credential this Mac holds; nil when it holds none.
+    var held: String? { if case .held(let id, _) = credential { id } else { nil } }
+    /// What Tailscale said about the credential this Mac holds; nil with none held.
+    var confirmed: NetworkStanding? { if case .held(_, let confirmed) = credential { confirmed } else { nil } }
+    /// What the credential is being used for or what it just did, in one line, in the owner's words.
+    var said: String? { if case .idle(.said(let words)) = phase { words } else { nil } }
+    var failure: String? { if case .idle(.failed(let words)) = phase { words } else { nil } }
+    var busy: Bool { phase == .working }
 
     var isHeld: Bool { held != nil }
 
     /// Reads this Mac, and asks Tailscale whether the credential this Mac holds still works — so a credential
-    /// that was revoked in Tailscale is seen here, and not at the next install.
+    /// that was revoked in Tailscale is seen here, and not at the next install. A write of the credential while it
+    /// reads wins: the read then changes only this Mac's own row.
     func read() async {
-        let credential = NetworkCredentialStore.read()
-        held = credential?.shownID
+        let before = writes
+        let kept = NetworkCredentialStore.read()
+        if let kept {
+            // Tailscale's word of a credential that is the same one still stands until Tailscale's next word.
+            let same = held == kept.shownID ? confirmed : nil
+            credential = .held(id: kept.shownID, confirmed: same)
+        } else {
+            credential = .none
+        }
         mac = await MacNetwork.read()
-        guard let credential else { confirmed = nil; return }
-        confirmed = try? await NetworkClient().standing(credential)
+        guard let kept, writes == before else { return }
+        let standing = try? await NetworkClient().standing(kept)
+        guard writes == before, held == kept.shownID else { return }
+        credential = .held(id: kept.shownID, confirmed: standing)
+    }
+
+    /// One work at a time, with its line at its end.
+    private func work(_ body: () async -> Line) async {
+        guard !busy else { return }
+        phase = .working
+        let line = await body()
+        phase = .idle(line)
+    }
+
+    private static func words(_ error: any Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
     }
 
     /// Puts the tag back when it has gone from the owner's policy file. Nothing else can take it away.
     func makeReady() async {
-        guard !busy, let credential = NetworkCredentialStore.read() else { return }
-        busy = true; failure = nil; said = nil
-        defer { busy = false }
-        do {
-            _ = try await NetworkClient().prepare(credential)
-            confirmed = NetworkStanding(accepted: true, tagReady: true)
-            said = String(l10n: "Your network has the tag \(PrivateNetwork.tag) again.")
-        } catch {
-            failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        guard !busy, let kept = NetworkCredentialStore.read() else { return }
+        await work {
+            do {
+                _ = try await NetworkClient().prepare(kept)
+                writes += 1
+                credential = .held(id: kept.shownID, confirmed: NetworkStanding(accepted: true, tagReady: true))
+                return .said(String(l10n: "Your network has the tag \(PrivateNetwork.tag) again."))
+            } catch {
+                return .failed(Self.words(error))
+            }
         }
     }
 
-    /// Takes the credential: Tailscale has to accept it, the tag has to be in place, and only then is it kept.
+    /// Takes the credential: Tailscale has to accept it, the tag has to be in place, and only then is it kept. **A fleet
+    /// key that Tailscale ended leaves this Mac then, and at a Forget too** (`TailscaleFleetKey.forgetIfEnded`): an
+    /// install takes the fleet key before the credential (`PrivateNetwork.joinKey`), so an ended one refused the first
+    /// install after the credential was given, and Install again asked the same question once more.
     func connect() async {
         guard !busy else { return }
-        guard draft.isValid else { failure = draft.problem; return }
-        busy = true; failure = nil; said = nil
-        defer { busy = false }
-        let credential = draft
-        do {
-            let wrote = try await NetworkClient().prepare(credential)
-            try NetworkCredentialStore.save(credential)
-            draft = NetworkCredential()
-            held = credential.shownID
-            confirmed = NetworkStanding(accepted: true, tagReady: true)
-            said = wrote ? String(l10n: "Your network is ready. Tailscale now has the tag \(PrivateNetwork.tag), and this Mac makes the key each server needs.")
-                : String(l10n: "Your network is ready. This Mac makes the key each server needs.")
-        } catch {
-            failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        guard draft.isValid else { phase = .idle(draft.problem.map(Line.failed) ?? Line.none); return }
+        let pasted = draft
+        await work {
+            do {
+                let wrote = try await NetworkClient().prepare(pasted)
+                try NetworkCredentialStore.save(pasted)
+                writes += 1
+                draft = NetworkCredential()
+                credential = .held(id: pasted.shownID, confirmed: NetworkStanding(accepted: true, tagReady: true))
+                await TailscaleFleetKey().forgetIfEnded()
+                return .said(wrote ? String(l10n: "Your network is ready. Tailscale now has the tag \(PrivateNetwork.tag), and this Mac makes the key each server needs.")
+                    : String(l10n: "Your network is ready. This Mac makes the key each server needs."))
+            } catch {
+                return .failed(Self.words(error))
+            }
         }
     }
 
-    /// Ends it on this Mac. Tailscale's own copy is ended in Tailscale, which the row beside this one opens.
+    /// Ends it on this Mac. Tailscale's own copy is ended in Tailscale, which the row beside this one opens. Never
+    /// while another work runs: a Connect that ends after it would keep the credential again.
     func forget() {
-        failure = nil
+        guard !busy else { return }
         do {
             try NetworkCredentialStore.forget()
-            held = nil
-            confirmed = nil
-            said = String(l10n: "This Mac no longer holds it. End it in Tailscale as well, so nothing can use it.")
+            writes += 1
+            credential = .none
+            phase = .idle(.said(String(l10n: "This Mac no longer holds it. End it in Tailscale as well, so nothing can use it.")))
         } catch {
-            failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            phase = .idle(.failed(Self.words(error)))
         }
+        Task { await TailscaleFleetKey().forgetIfEnded() }
     }
 
     /// Gets Tailscale's own installer for this Mac and hands it to the macOS installer, where the person approves
     /// it themselves. This app installs nothing and asks for no password.
     func installOnThisMac() async {
         guard !busy else { return }
-        busy = true; failure = nil; said = nil
-        defer { busy = false }
-        do {
-            _ = try await MacNetwork.install()
-            said = String(l10n: "Tailscale's installer is open. Install it, allow it in System Settings → Privacy & Security, then sign in with your Tailscale account.")
-        } catch {
-            failure = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        await work {
+            do {
+                _ = try await MacNetwork.install()
+                return .said(String(l10n: "Tailscale's installer is open. Install it, allow it in System Settings → Privacy & Security, then sign in with your Tailscale account."))
+            } catch {
+                return .failed(Self.words(error))
+            }
         }
         await read()
     }

@@ -400,6 +400,16 @@ struct ServerRecordsTests {
         #expect(await Self.connection(silent.records, to: worker) == .failure(.recordNotRead))
         #expect(await Self.connection(silent.records, to: joined) == .failure(.recordNotRead))
         #expect(silent.listReads.value == 2 && silent.ownReads.value == 0)
+
+        // Two servers at once wait for one read. Bug: the actor ran the second call while the first waited for the
+        // list, and the round read it twice.
+        let list = try Self.workerOnly(), reads = Calls()
+        let slow = ServerRecords(machines: { reads.add(); try? await Task.sleep(for: .milliseconds(200)); return list },
+                                 own: { nil })
+        async let first = Self.connection(slow, to: worker)
+        async let second = Self.connection(slow, to: joined)
+        _ = await (first, second)
+        #expect(reads.value == 1)
     }
 
     // MARK: the connection itself

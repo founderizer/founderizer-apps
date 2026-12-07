@@ -2,12 +2,12 @@
 """Which feature names of the hub's owner API have no line in PARITY.md (windows-app-plan.md, section 7).
 
     python3 app/windows/parity.py                 # the hub of this checkout, two folders up
-    python3 app/windows/parity.py --hub PATH      # another hub.py
+    python3 app/windows/parity.py --hub PATH      # another hub: its package folder hub/, or an older hub.py
 
-It reads the names from hub.py without running it: the list UI_FEATURES, and the names that ui_features() adds while a
-switch is on. It prints each name that PARITY.md does not have, then each line of PARITY.md whose name the hub no longer
-serves, and the count of each state. It is a report, not a gate: it ends with 0 whatever it finds, and with 2 only when
-it cannot read one of the two files.
+It reads the names from the hub's code without running it: the list UI_FEATURES, and the names that ui_features() adds
+while a switch is on. It prints each name that PARITY.md does not have, then each line of PARITY.md whose name the hub
+no longer serves, and the count of each state. It is a report, not a gate: it ends with 0 whatever it finds, and with 2
+only when it cannot read one of the two files.
 """
 
 import argparse
@@ -21,9 +21,24 @@ LINE = re.compile(r"^\|\s*`([a-z0-9_]+)`\s*\|\s*([^|]+?)\s*\|")
 STATES = ("built", "waits", "not planned")
 
 
+def hub_text(path):
+    """The code of a hub: the files of its package folder hub/ (R16) as one text, or one file (an older hub.py). A
+    path named hub or hub.py is the package beside it when that has its __init__.py (a hub.py there is the small start
+    by the path: the hub is the package, which Python's import finds first), else the hub.py beside it, the one file
+    of a hub from before the package."""
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(os.path.abspath(path)) in ("hub", "hub.py"):
+        package = os.path.join(folder, "hub")
+        path = package if os.path.isfile(os.path.join(package, "__init__.py")) else os.path.join(folder, "hub.py")
+    if not os.path.isdir(path):
+        return open(path, encoding="utf-8").read()
+    return "\n".join(open(os.path.join(path, name), encoding="utf-8").read()
+                     for name in sorted(os.listdir(path)) if name.endswith(".py"))
+
+
 def hub_features(path):
-    """The feature names of one hub.py: UI_FEATURES in its order, then the ones that ui_features() adds."""
-    text = open(path, encoding="utf-8").read()
+    """The feature names of one hub (hub_text): UI_FEATURES in its order, then the ones that ui_features() adds."""
+    text = hub_text(path)
     names = None
     for node in ast.parse(text).body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "UI_FEATURES" for t in node.targets):
@@ -51,7 +66,8 @@ def parity_lines(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--hub", default=os.path.join(HERE, "..", "..", "hub.py"), help="the hub.py to compare with")
+    ap.add_argument("--hub", default=os.path.join(HERE, "..", "..", "hub"), help="the hub to compare with: its "
+                    "package folder, or a hub.py")
     ap.add_argument("--parity", default=os.path.join(HERE, "PARITY.md"), help="the PARITY.md to read")
     args = ap.parse_args()
     try:

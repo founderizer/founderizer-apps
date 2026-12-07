@@ -26,31 +26,25 @@ struct ChatPage: View {
     @Environment(\.markTeam) private var team
     /// One line of the composer's text, so "+" and Send stand on that line's centre at every text size.
     @ScaledMetric(relativeTo: .body) private var line: CGFloat = 22
-    /// The view is at the newest message, or within 100 points of it, so a new one may move it: the Mac's own rule.
-    /// While the owner reads further up, nothing pulls him down ("incoming updates must not pull a reader away from
-    /// older messages").
-    @State private var followsLatest = true
-    /// The chat was at its end when his drag began, and the keyboard was up: a drag that puts the keyboard away keeps
-    /// it at its end (fix round 3, items 25 and 39).
-    @State private var endAtDrag = false
-    /// The chat went back to its end with the keyboard: the drag's own end does not undo it.
-    @State private var repinned = false
+    /// **Whether the chat follows its newest message, and the drag that may put the keyboard away** (`ChatPin`): at the
+    /// newest message, or within 100 points of it, a new one may move the view, the Mac's own rule. While the owner
+    /// reads further up, nothing pulls him down ("incoming updates must not pull a reader away from older messages"). A
+    /// drag that began at the chat's end with the keyboard up and puts the keyboard away keeps the chat at its end (fix
+    /// round 3, items 25 and 39), and the drag's own end does not undo it.
+    @State private var pin = ChatPin()
+    /// The view is at the newest message, or within 100 points of it, so a new one may move it.
+    private var followsLatest: Bool { pin.follows }
     /// The composer's field has the cursor: a tap anywhere on its capsule gives it (fix round 2, item 53).
     @FocusState private var composerFocused: Bool
-    /// The waiting line as it showed last, and whether it showed in the frame before this one: a reply that comes then
-    /// takes its place (`ArrivalFade`), as on the Mac.
-    @State private var lastLine: ChatWaiting?
-    @State private var lineShowing = false
-    /// The run that took the line's place and the line it took, so that its cross-fade keeps the line's words to its
-    /// end: the line has gone from the frame after it came.
-    @State private var taken: (run: String, line: ChatWaiting)?
-    /// **His Send held back words that look like a key** (`MobileStore.ChatKeyHold`; the owner, 22 November 2026: "Keep
-    /// it, as on the Mac"): the composer's line says so, in the words of Needs you's field, with Keep it, which sends
-    /// those exact words. It belongs to these words of this send, in this mode: an edit of the box, or a correction
-    /// that opens or ends, ends it, and the next Send asks again.
-    @State private var keyHold: MobileStore.ChatKeyHold?
-    /// His presses of Send and Keep it, counted: the end of a send knows by its number whether a later press came.
-    @State private var keyPresses = 0
+    /// **The waiting line as it showed in the frame before this one, or the run that took its place** (`WaitingHandoff`):
+    /// a reply that comes then takes the line's place (`ArrivalFade`), as on the Mac, and keeps the line's words to its
+    /// cross-fade's end: the line has gone from the frame after the reply came.
+    @State private var handoff = WaitingHandoff()
+    /// **His Send held back words that look like a key** (`ChatKeyPrompt`, `MobileStore.ChatKeyHold`; the owner, 22
+    /// November 2026: "Keep it, as on the Mac"): the composer's line says so, in the words of Needs you's field, with
+    /// Keep it, which sends those exact words. It belongs to these words of this send, in this mode: an edit of the box,
+    /// or a correction that opens or ends, ends it, and the next Send asks again.
+    @State private var keyPrompt = ChatKeyPrompt()
     /// **The talk with this agent, while its screen is up** (elements 6 and 7; `TalkSession`).
     @State private var talk: TalkSession?
     /// **A card that folds keeps its top edge where it stands** (`FoldFloor`, FleetCore; the owner, 1 December 2026:
@@ -80,8 +74,12 @@ struct ChatPage: View {
         let ids = Set(open.map(\.id))
         return open + store.answeredNeeds.filter { $0.by == agent && !ids.contains($0.id) }
     }
+    /// **What the composer writes** (`ComposerMode`, #188): this agent's draft, or the correction of one message of
+    /// this chat. The correction that he opened in another chat is that chat's: its words stood in this composer too,
+    /// with a Send that sent nothing, whenever this chat had a message of its own to correct.
+    private var mode: ComposerMode { store.correction(in: agent).map { .correction(of: $0.item.key) } ?? .draft }
     /// The owner corrects a message of this chat now.
-    private var isCorrecting: Bool { store.correcting != nil && store.correctable(in: agent) != nil }
+    private var isCorrecting: Bool { mode != .draft }
     /// The request that waits for its receipt, when it belongs to this chat. It stays on screen until the hub
     /// confirms it or refuses it definitively, and a confirmed one until the chat's read brings the message itself.
     private var waiting: PendingRequest? {
@@ -180,8 +178,7 @@ struct ChatPage: View {
                                     // began.
                                     let arrival = Self.arrival(of: run, isLast: row.id == lastShown,
                                                                arrived: Set(arrived.keys),
-                                                               line: taken?.run == row.id ? taken?.line
-                                                                   : lineShowing ? lastLine : nil)
+                                                               line: handoff.line(for: row.id))
                                     bubbles(run, isNewest: row.id == newest, arrived: arrived, taking: arrival.taking)
                                 case .request(let need, let stamp, let spoken):
                                     // A card raised an hour or a day after the row over it has its own mark.
@@ -276,21 +273,17 @@ struct ChatPage: View {
             .softBottomEdge()
             .onScrollPhaseChange { oldPhase, phase, context in
                 if phase == .interacting || phase == .tracking {
+                    if oldPhase == .idle { foldBox.touchFollowed = followsLatest }
                     // At its end with the keyboard up: the drag may be the one that puts the keyboard away.
-                    if oldPhase == .idle {
-                        endAtDrag = followsLatest && context.geometry.contentInsets.bottom > 200
-                        repinned = false
-                        foldBox.touchFollowed = followsLatest
-                    }
+                    pin.touched(fromIdle: oldPhase == .idle, keyboardUp: context.geometry.contentInsets.bottom > 200)
                     // his own drag: the chat's top that a card's press kept is his to move (`TopKeep`); a touch that
                     // does not move it (a tap on the card, which tracks) keeps it
                     if phase == .interacting { foldBox.endKeep() }
-                    followsLatest = false
-                } else if phase == .decelerating, repinned {
+                } else if phase == .decelerating {
                     // **The drag's release flings the chat after the keyboard has gone** (fix round 3, items 25 and 39):
                     // it came back to its end with the keyboard, and the release's speed then carried it 166 points to
                     // its top over 0.5 s. A still scroll to the end in the fling's first frame stops it there.
-                    Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
+                    if pin.flung() { Self.still { proxy.scrollTo(Self.end, anchor: .bottom) } }
                 } else if phase == .idle && oldPhase != .animating {
                     // the room of a folded card is no row under the view (`FoldFloor`): a chat at its last row is at
                     // its end; and while a card's press keeps its top, a touch with no drag leaves the following as it
@@ -299,18 +292,20 @@ struct ChatPage: View {
                         atEnd: Self.toEnd(context.geometry)
                             - CGFloat(foldBox.floor.room(natural: Double(foldBox.natural))) < 100,
                         followed: foldBox.touchFollowed)
-                    if repinned {
-                        // Back at its end with the keyboard: it stays there until his next drag.
-                    } else if endAtDrag {
-                        // The keyboard may still be going: a drag that did not put it away is an ordinary scroll.
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(600))
-                            if endAtDrag { endAtDrag = false; followsLatest = atEnd }
-                        }
-                    } else {
-                        followsLatest = atEnd
-                    }
+                    // Back at its end with the keyboard: it stays there until his next drag. After a drag that began
+                    // at the end with the keyboard up, the keyboard may still be going: the wait below decides
+                    // (`ChatPin.settleWait`). Else the chat follows where it stands.
+                    pin.rested(atEnd: atEnd)
                 }
+            }
+            // **The keyboard may still be going after such a drag: a drag that did not put it away is an ordinary
+            // scroll**, 600 ms after it ended. One wait, which his next touch, his own message, the keyboard's leave and
+            // the chat's own leave end (`ChatPin`): it was a task that nothing ended, and after his own message in that
+            // time it took the chat off its end again, with the place of before the message.
+            .task(id: pin.settleWait) {
+                guard let wait = pin.settleWait else { return }
+                do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+                pin.settled(wait)
             }
             // **While he is at the end, the end stays in view**: when what the chat holds grows — a reply, the waiting
             // line, a request's card, a picture's place — or the room for it changes — the composer, the keyboard,
@@ -326,17 +321,15 @@ struct ChatPage: View {
                 // and 39), as Messages does: the drag itself scrolled the chat, and once the keyboard had gone the
                 // newest message stood under the composer and a reply came out of view. The chat goes back to its end
                 // with the keyboard, over its 0.25 s; nothing moves after the keyboard has gone.
-                if endAtDrag, new.bottom < old.bottom - 40 {
-                    endAtDrag = false
-                    followsLatest = true
-                    repinned = true
+                if new.bottom < old.bottom - 40, pin.keyboardWent() {
                     foldBox.endKeep()
                     // At the animation's end a still scroll to the end stops what is left of the drag's own motion: it went
                     // on and took the chat 350 points away from its end over 0.75 s after the keyboard had gone.
                     // The room of a folded card closes in the same motion (`FoldFloor`).
                     closeFoldRoom(motion: true, own: true)
                     withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(Self.end, anchor: .bottom) } completion: {
-                        Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
+                        // (not after his next drag began meanwhile: the chat is his to move then)
+                        if pin.repinned { Self.still { proxy.scrollTo(Self.end, anchor: .bottom) } }
                     }
                     return
                 }
@@ -380,7 +373,7 @@ struct ChatPage: View {
                 // the keyboard, with no scroll to watch: it came 178 ms after the field cleared, at the end of an eased
                 // scroll.
                 guard id != nil else { return }
-                followsLatest = true
+                pin.follow()
                 foldBox.endKeep()
                 // the room of a folded card goes at once: his message stands on the composer in that frame
                 closeFoldRoom(motion: false, own: true)
@@ -390,7 +383,7 @@ struct ChatPage: View {
             // wrote them in a card further up, and the agent's reply comes under them.
             .onChange(of: waitingAnswers.last?.requestID) { _, id in
                 guard id != nil else { return }
-                followsLatest = true
+                pin.follow()
                 foldBox.endKeep()
                 closeFoldRoom(motion: true)
                 Self.still { proxy.scrollTo(Self.end, anchor: .bottom) }
@@ -419,18 +412,28 @@ struct ChatPage: View {
             .onChange(of: isBlank) { _, _ in
                 foldBox.heights.reset()
                 foldBox.endKeep()
+                // (and it opens at its end, whatever his last touch of the one before left: `ChatPin`)
+                pin.reset()
                 Self.still { clearFoldRoom() }
             }
             // The line as it shows. The frame that a reply comes in still holds the line before it, so the reply takes
             // that line's place; once the line has gone, the run that took it keeps its words to its cross-fade's end.
             .onChange(of: shownLine, initial: true) { old, now in
+                var taker: String?
                 if let old, now == nil, let last = rows.last(where: { !$0.isAsk }), case .run(let run) = last,
                    Self.arrival(of: run, isLast: true, arrived: Set((store.arrivals[agent] ?? [:]).keys),
                                 line: old).taking != nil {
-                    taken = (last.id, old)
+                    taker = last.id
                 }
-                lineShowing = now != nil
-                if let now { lastLine = now }
+                handoff.follow(from: old, to: now, takenBy: taker)
+            }
+            // **A line that went is kept for its reply's cross-fade, and no longer** (`WaitingHandoff.lapses`): the run
+            // that took a line kept it for good, and a line whose end no call followed would go to the next reply.
+            .task(id: handoff.lapses(shown: shownLine != nil)) {
+                guard let kept = handoff.lapses(shown: shownLine != nil) else { return }
+                do { try await Task.sleep(for: .milliseconds(Int(ArrivalFade<EmptyView>.length * 1000) + 100)) }
+                catch { return }
+                handoff.lapsed(kept)
             }
         }
         // A card that comes or goes. An answered one folds to its two lines in one step (`NeedAnswered`). **Which cards
@@ -1211,14 +1214,37 @@ struct ChatPage: View {
         }
     }
 
+    /// **Where his message on its way stands, as the time's place under it says it** (`SendState`, #188): one value from
+    /// the store's four signs of it, read in one place.
+    enum SendState: Equatable {
+        /// Sent: the hub confirmed it, and the message itself takes this place with the chat's next read.
+        case delivered(at: Double)
+        /// The hub refused it, in the phone's words of a refused write.
+        case refused(String)
+        /// Its send is on its way.
+        case sending
+        /// It did not go; `canRetry`: Try again can send it now.
+        case notSent(canRetry: Bool)
+    }
+
+    private func sendState(of request: PendingRequest) -> SendState {
+        if store.delivered?.requestID == request.requestID {
+            return .delivered(at: request.createdAt.timeIntervalSince1970)
+        }
+        if let refusal = request.notSentLine { return .refused(refusal) }
+        if store.isSending(in: request.scope) { return .sending }
+        // (this message's own Try again: its request, whatever another lane holds, R23)
+        return .notSent(canRetry: store.canRetry(request))
+    }
+
     /// The time's place under his message on its way: one line of the time's own height from the first frame.
     private func waitingSlot(_ request: PendingRequest) -> some View {
         ZStack(alignment: .trailing) {
             Text(verbatim: "0:00").font(.caption2).hidden()
-            if store.delivered?.requestID == request.requestID {
-                // Sent: the hub confirmed it, and the message itself takes this place with the chat's next read.
-                Text(fleetTime(request.createdAt.timeIntervalSince1970)).font(.caption2).foregroundStyle(Brand.muted)
-            } else if let refusal = request.notSentLine {
+            switch sendState(of: request) {
+            case .delivered(let time):
+                Text(fleetTime(time)).font(.caption2).foregroundStyle(Brand.muted)
+            case .refused(let refusal):
                 // One line, as "Not sent · Try again" (fix round 3, item 29).
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(refusal).font(.caption2).foregroundStyle(Brand.warning)
@@ -1226,13 +1252,12 @@ struct ChatPage: View {
                     // Each action only while it can act, never grey (review B2i).
                     TextAction(title: String(l10n: "Discard"), font: .caption) { store.discard(request) }
                 }
-            } else if store.isSending(in: request.scope) {
+            case .sending:
                 Held { Text("Sending…").font(.caption2).foregroundStyle(Brand.muted) }
-            } else {
+            case .notSent(let canRetry):
                 HStack(spacing: 10) {
                     Text("Not sent").font(.caption2).foregroundStyle(Brand.warning)
-                    // (this message's own Try again: its request, whatever another lane holds, R23)
-                    if store.canRetry(request) {
+                    if canRetry {
                         TextAction(title: String(l10n: "Try again"), font: .caption) { Task { await store.retry(request) } }
                     }
                 }
@@ -1381,10 +1406,10 @@ struct ChatPage: View {
                 // **On the left edge of the words that it counts** (margins pass, fault 5): it started 33.6 points to
                 // their left, under "+".
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    ComposerNote(words: note.words, isWarning: note.isWarning, detail: noteDetail)
+                    ComposerNote(words: note.words, isWarning: note.isWarning, detail: note.detail)
                     // **Keep it** on the line about a key, at its end, as "Try again" on the line of a send: it sends
                     // the words that the line is about, and only while Send could send.
-                    if let hold = keyLine {
+                    if case .key(let hold) = note {
                         TextAction(title: String(l10n: "Keep it"), enabled: canSend, font: .caption) {
                             Task { await send(keeping: hold) }
                         }
@@ -1405,10 +1430,14 @@ struct ChatPage: View {
         .padding(.horizontal, 16).padding(.bottom, 6)
         // The line about a key and its Keep it go with any edit of those words, and with a correction that opens or
         // ends: the next Send asks again.
-        .onChange(of: typedWords) { _, words in
-            if let keyHold, keyHold.words != words { self.keyHold = nil }
-        }
-        .onChange(of: store.correcting?.key) { _, _ in keyHold = nil }
+        .onChange(of: typedWords) { _, words in keyPrompt.edited(words) }
+        .onChange(of: mode) { _, _ in keyPrompt.modeChanged() }
+        // **A correction whose message is no longer the one that the phone corrects here ends** (a newer message of
+        // this phone in this chat): the phone offers only its last message to correct, and it stood with no composer.
+        // The owner's changed words go into the chat's draft (`MobileStore.correctionMoved`). Also when the chat
+        // opens: the newer message can come while the chat is closed (a reader of the first fix), and the words then
+        // wait hidden.
+        .onChange(of: store.correctable(in: agent)?.key, initial: true) { _, _ in store.correctionMoved(in: agent) }
         // a voice note's line goes with his words, and the recording stops, its words kept, when the chat goes
         .onChange(of: text.wrappedValue) { _, _ in voice.typed(in: composerKey) }
         .onDisappear { voice.left(composerKey) }
@@ -1419,19 +1448,23 @@ struct ChatPage: View {
     /// that line** (R23: the chat takes a Send while its last message waits for its receipt): the end of the earlier
     /// send took away the line of a key that he sent after it, and the key stayed in the box with no line. The press
     /// decides, not the hold's words: a Keep it of the same words as the later Send's had the same hold.
+    /// **A hold of words or a mode that the box left while the send ran is no line** (`ChatKeyPrompt.ended`): it was
+    /// kept, and came back as the line when he typed those words again, with no Send.
     private func send(keeping hold: MobileStore.ChatKeyHold?) async {
-        keyPresses += 1
-        let press = keyPresses
+        let press = keyPrompt.pressed()
         let held = await isCorrecting ? store.sendCorrection(in: agent, keeping: hold) : store.send(to: agent, keeping: hold)
-        if held != nil || keyPresses == press { keyHold = held }
+        keyPrompt.ended(press, held: held, box: boxHold)
+    }
+
+    /// The hold that a Send of the box would make now: of this chat, of the box's mode and of its words.
+    private var boxHold: MobileStore.ChatKeyHold {
+        MobileStore.ChatKeyHold(agent: agent, replaces: mode.replaces, words: typedWords)
     }
 
     /// The hold that the line about a key stands for: of this chat, of the box's mode and of its words now.
     private var keyLine: MobileStore.ChatKeyHold? {
-        guard let keyHold, keyHold.agent == agent, keyHold.replaces == (isCorrecting ? store.correcting?.key : nil),
-              keyHold.words == typedWords, store.chatUnavailableWords(agent) == nil, store.storageError == nil
-        else { return nil }
-        return keyHold
+        guard store.chatUnavailableWords(agent) == nil, store.storageError == nil else { return nil }
+        return keyPrompt.line(box: boxHold)
     }
 
     /// "+" stands at the start of the field's line, before the words.
@@ -1467,41 +1500,271 @@ struct ChatPage: View {
 
     /// At most one line under the composer, and only when it says something that the screen does not: why this chat
     /// takes no message, that the Outbox is blocked, that his words look like a key and did not go, or how near the
-    /// hub's limit the text is.
-    /// The system's own words behind the note, when it is a failure that gave some.
-    private var noteDetail: String? {
-        if store.chatUnavailableWords(agent) != nil { return nil }
-        if store.storageError != nil { return store.storageErrorDetail }
-        if keyLine != nil { return nil }
-        return store.fileError != nil ? store.fileErrorDetail : nil
-    }
-
-    private var note: (words: String, isWarning: Bool)? {
-        if let words = store.chatUnavailableWords(agent) { return (words, true) }
-        if let words = store.storageError { return (words, true) }
+    /// hub's limit the text is. **One value for its words and the system's own words behind them** (`ComposerLine`,
+    /// #188): they were two ladders, and the words of a recording stood over a file's failure with that failure's
+    /// detail.
+    private var note: ComposerLine? {
+        if let words = store.chatUnavailableWords(agent) { return .unavailable(words) }
+        if let words = store.storageError { return .storage(words, detail: store.storageErrorDetail) }
         // His Send held back words that look like a key: Needs you's own line, over a file's failure, which his
         // press did not answer.
-        if keyLine != nil { return (String(l10n: "That looks like a key. Never send a key in a message."), true) }
+        if let hold = keyLine { return .key(hold) }
         // no words heard in a recording, or a permission that he refused (`VoiceNotes`)
-        if let words = voice.note(for: composerKey) { return (words, true) }
-        if let words = store.fileError { return (words, true) }
+        if let words = voice.note(for: composerKey) { return .voice(words) }
+        if let words = store.fileError { return .file(words, detail: store.fileErrorDetail) }
         if store.filesAreWaiting(for: composerKey) {
             // "did not go up" only for a file that failed: one that waits for its turn or for the unlock is on its way
-            let failed = store.filesFailed(for: composerKey)
-            return (failed ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
-                    failed)
+            return .filesWait(failed: store.filesFailed(for: composerKey))
         }
         let count = composed.count
-        // The Mac's words over the limit, and one number format in both lines (T-33): it read "16.127 of 16,000
-        // characters.", and then "16.000" near the limit and "16,000" over it.
-        if count > MobileStore.textLimit {
-            return (String(l10n: "Use no more than \(MobileStore.textLimit.formatted()) characters."), true)
-        }
-        if count > MobileStore.textLimit - 500 {
-            return (String(l10n: "\(count.formatted()) of \(MobileStore.textLimit.formatted()) characters"), false)
-        }
+        if count > MobileStore.textLimit { return .overLimit }
+        if count > MobileStore.textLimit - 500 { return .nearLimit(count) }
         // No line while the hub does not answer: the line over the page says it once (D-2).
         return nil
+    }
+}
+
+/// **What a chat's composer writes** (#188): this agent's draft, or the correction of one message of this chat, by
+/// that message's request number.
+enum ComposerMode: Equatable {
+    case draft
+    case correction(of: String)
+
+    /// The message that a Send of this mode replaces, or nil for a message of its own.
+    var replaces: String? { if case .correction(let key) = self { key } else { nil } }
+}
+
+/// **The one line under a chat's composer** (#188), with the system's own words behind it when it is a failure that
+/// gave some.
+enum ComposerLine: Equatable {
+    /// Why this chat takes no message.
+    case unavailable(String)
+    /// The Outbox is blocked.
+    case storage(String, detail: String?)
+    /// His Send held back words that look like a key: the line has Keep it, which sends this hold.
+    case key(MobileStore.ChatKeyHold)
+    /// No words heard in a recording, or a permission that he refused.
+    case voice(String)
+    /// What went wrong with a file that he picked or opened.
+    case file(String, detail: String?)
+    /// A file of the message is not on the hub yet; `failed`: one of them did not go up.
+    case filesWait(failed: Bool)
+    case overLimit
+    case nearLimit(Int)
+
+    var words: String {
+        switch self {
+        case .unavailable(let words), .storage(let words, _), .voice(let words), .file(let words, _): words
+        case .key: String(l10n: "That looks like a key. Never send a key in a message.")
+        case .filesWait(let failed):
+            failed ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…")
+        // The Mac's words over the limit, and one number format in both lines (T-33): it read "16.127 of 16,000
+        // characters.", and then "16.000" near the limit and "16,000" over it.
+        case .overLimit: String(l10n: "Use no more than \(MobileStore.textLimit.formatted()) characters.")
+        case .nearLimit(let count): String(l10n: "\(count.formatted()) of \(MobileStore.textLimit.formatted()) characters")
+        }
+    }
+
+    var isWarning: Bool {
+        switch self {
+        case .nearLimit: false
+        case .filesWait(let failed): failed
+        case .unavailable, .storage, .key, .voice, .file, .overLimit: true
+        }
+    }
+
+    /// The system's own words behind the line, for VoiceOver.
+    var detail: String? {
+        switch self {
+        case .storage(_, let detail), .file(_, let detail): detail
+        case .unavailable, .key, .voice, .filesWait, .overLimit, .nearLimit: nil
+        }
+    }
+}
+
+/// **The line about a key under a chat's composer, and the presses that it follows** (#188): the hold that his last
+/// Send gave back, and his presses of Send and Keep it, counted, so the end of a send knows whether a later press
+/// came (R23: the chat takes a Send while its last message waits for its receipt).
+struct ChatKeyPrompt: Equatable {
+    private(set) var hold: MobileStore.ChatKeyHold?
+    private(set) var presses = 0
+
+    /// His press of Send or Keep it, with its number.
+    mutating func pressed() -> Int {
+        presses += 1
+        return presses
+    }
+
+    /// The send of press `press` ended with `held`. **A send that ends after a later press set the line leaves that
+    /// line**: the press decides, not the hold's words. **A hold of other words or of the other mode than the box has
+    /// now (`box`) is no line**: he edited the box, or opened or ended a correction, while the send ran.
+    mutating func ended(_ press: Int, held: MobileStore.ChatKeyHold?, box: MobileStore.ChatKeyHold) {
+        if let held, held == box {
+            hold = held
+        } else if presses == press {
+            hold = nil
+        }
+    }
+
+    /// The box's words changed: the line goes with any edit of its words.
+    mutating func edited(_ words: String) {
+        if let hold, hold.words != words { self.hold = nil }
+    }
+
+    /// A correction opened or ended.
+    mutating func modeChanged() { hold = nil }
+
+    /// The hold that the line stands for: the one of this chat, of the box's mode and of its words now (`box`).
+    func line(box: MobileStore.ChatKeyHold) -> MobileStore.ChatKeyHold? { hold == box ? hold : nil }
+}
+
+/// **Whether a chat follows its newest message, and the drag that may put the keyboard away** (#187). One value in the
+/// place of `followsLatest`, `endAtDrag` and `repinned`, and of a 600 ms task that nothing ended. The bugs that it
+/// stops: his own message inside those 600 ms was undone by the wait's end, which put the chat off its end with the
+/// place of before the message; a touch that began while the chat moved by itself kept the mark of a drag before it,
+/// and its release took the chat to its end; and a new scroll view (`id(isBlank)`) kept the marks of the one before.
+struct ChatPin: Equatable {
+    enum Phase: Equatable {
+        /// At the newest message, or within 100 points of it: a new one may move the view.
+        case following
+        /// He reads further up: nothing pulls him down.
+        case reading
+        /// His touch is on the chat, or its scroll still moves after it. `fromEnd`: the chat was at its end with the
+        /// keyboard up when the touch began, so this may be the drag that puts the keyboard away.
+        case touching(fromEnd: Bool)
+        /// That drag ended, and the keyboard may still be going: the wait of this number decides, with whether the
+        /// chat stood at its end then.
+        case settling(wait: Int, atEnd: Bool)
+        /// The chat went back to its end with the keyboard, until his next drag. `released`: his finger left the chat
+        /// since, so the next touch is a new drag.
+        case repinned(released: Bool)
+    }
+
+    private(set) var phase = Phase.following
+    private var waits = 0
+
+    /// The view is at the newest message, so a new one may move it.
+    var follows: Bool {
+        switch phase {
+        case .following, .repinned: true
+        case .reading, .touching, .settling: false
+        }
+    }
+
+    /// The chat went back to its end with the keyboard, and his next drag has not begun.
+    var repinned: Bool { if case .repinned = phase { true } else { false } }
+
+    /// The number of the wait for the keyboard that runs now, or nil.
+    var settleWait: Int? { if case .settling(let wait, _) = phase { wait } else { nil } }
+
+    /// **His touch is on the chat** (the scroll's phase is tracking or interacting). `fromIdle`: the scroll stood still
+    /// before it. The same touch going on, and the same drag that put the keyboard away, change nothing; a new touch
+    /// ends a wait and a return to the end of before, and the chat follows nothing while it lasts.
+    mutating func touched(fromIdle: Bool, keyboardUp: Bool) {
+        if !fromIdle {
+            if case .touching = phase { return }
+            if case .repinned(released: false) = phase { return }
+        }
+        phase = .touching(fromEnd: follows && keyboardUp)
+    }
+
+    /// **The scroll runs on after his release.** True when the chat went back to its end with the keyboard: the caller
+    /// stops the fling there.
+    mutating func flung() -> Bool {
+        guard repinned else { return false }
+        phase = .repinned(released: true)
+        return true
+    }
+
+    /// **The scroll came to rest** (not after a motion of the chat's own), `atEnd`: within 100 points of its end.
+    mutating func rested(atEnd: Bool) {
+        switch phase {
+        case .repinned:
+            phase = .repinned(released: true)
+        case .touching(fromEnd: true), .settling:
+            waits += 1
+            phase = .settling(wait: waits, atEnd: atEnd)
+        case .touching(fromEnd: false), .following, .reading:
+            phase = atEnd ? .following : .reading
+        }
+    }
+
+    /// The wait of this number ended and the keyboard stayed: the drag was an ordinary scroll. A wait that his next
+    /// touch, his own message or the keyboard's leave ended decides nothing.
+    mutating func settled(_ wait: Int) {
+        guard case .settling(let running, let atEnd) = phase, running == wait else { return }
+        phase = atEnd ? .following : .reading
+    }
+
+    /// **The keyboard goes away.** True when a drag that began at the chat's end with the keyboard up put it away: the
+    /// chat goes back to its end with the keyboard, and stays there until his next drag.
+    mutating func keyboardWent() -> Bool {
+        switch phase {
+        case .touching(fromEnd: true):
+            phase = .repinned(released: false)
+            return true
+        case .settling:
+            phase = .repinned(released: true)
+            return true
+        case .following, .reading, .touching(fromEnd: false), .repinned:
+            return false
+        }
+    }
+
+    /// His own message, or his answer to a request, stands at the chat's end: the chat follows it.
+    mutating func follow() {
+        if !repinned { phase = .following }
+    }
+
+    /// A new scroll view, which opens at its end.
+    mutating func reset() { phase = .following }
+}
+
+/// **The waiting line's hand-over to the reply that takes its place** (#196). One value in the place of `lastLine`,
+/// `lineShowing` and `taken`: the run that took a line kept it for good, and a line whose end no call followed went to
+/// the next reply.
+struct WaitingHandoff: Equatable {
+    enum Phase: Equatable {
+        /// No line showed in the frame before this one, and no reply keeps one.
+        case none
+        /// This line showed in the frame before this one: a reply that comes now takes its place.
+        case showing(ChatWaiting)
+        /// The run of this id took the line's place, and keeps its words to its cross-fade's end.
+        case taken(run: String, line: ChatWaiting)
+    }
+
+    private(set) var phase = Phase.none
+
+    /// The line that the row `row` may take the place of: the one that it took, or the one that showed last.
+    func line(for row: String) -> ChatWaiting? {
+        switch phase {
+        case .none: nil
+        case .showing(let line): line
+        case .taken(let run, let line): run == row ? line : nil
+        }
+    }
+
+    /// **The line as it shows changed**, from `old` to `now`. `taker`: the id of the reply's run that takes the place
+    /// of a line that went.
+    mutating func follow(from old: ChatWaiting?, to now: ChatWaiting?, takenBy taker: String?) {
+        if let now {
+            phase = .showing(now)
+        } else if let old, let taker {
+            phase = .taken(run: taker, line: old)
+        } else if case .showing = phase {
+            phase = .none
+        }
+    }
+
+    /// What ends by itself when the cross-fade's time has passed, or nil: a line that a reply took, and one that went
+    /// while no call followed its end (`shown` false: no line shows now).
+    func lapses(shown: Bool) -> Phase? {
+        shown || phase == .none ? nil : phase
+    }
+
+    /// The time of `kept` has passed: nothing keeps that line any more.
+    mutating func lapsed(_ kept: Phase) {
+        if phase == kept { phase = .none }
     }
 }
 
@@ -1515,13 +1778,14 @@ struct ArrivalFade<Content: View>: View {
     /// When the words came, or nil for words that stand at once.
     let since: Date?
     let content: (Double) -> Content
-    /// The fade has ended: the frame clock stops.
-    @State private var settled: Bool
+    /// **The arrival whose fade has ended**: the frame clock stops for it. By the arrival's own time, not a flag (#196):
+    /// a view that is kept for words that came later fades those in too, where a flag set once said "ended" for good.
+    @State private var ended: Date?
 
     init(since: Date?, @ViewBuilder content: @escaping (Double) -> Content) {
         self.since = since
         self.content = content
-        _settled = State(initialValue: since.map { Date().timeIntervalSince($0) > Self.length } ?? true)
+        _ended = State(initialValue: since.flatMap { Date().timeIntervalSince($0) > Self.length ? $0 : nil })
     }
 
     static var length: TimeInterval { 0.2 }
@@ -1532,15 +1796,26 @@ struct ArrivalFade<Content: View>: View {
         return 1 - (1 - time) * (1 - time)
     }
 
+    /// The time that the fade of words that came at `since` still has at `now`, with 50 ms after its end; none once it
+    /// has passed.
+    static func left(since: Date, at now: Date) -> TimeInterval {
+        max(0, length + 0.05 - now.timeIntervalSince(since))
+    }
+
     var body: some View {
         if let since {
+            let settled = ended == since
             TimelineView(.animation(minimumInterval: nil, paused: settled)) { context in
                 content(settled ? 1 : Self.shown(since: since, at: context.date))
             }
-            .task {
-                guard !settled else { return }
-                try? await Task.sleep(for: .milliseconds(Int(Self.length * 1000) + 50))
-                settled = true
+            // one wait for each arrival, which ends with the view
+            .task(id: since) {
+                guard ended != since else { return }
+                let left = Self.left(since: since, at: Date())
+                if left > 0 {
+                    do { try await Task.sleep(for: .milliseconds(Int(left * 1000))) } catch { return }
+                }
+                ended = since
             }
         } else {
             content(1)

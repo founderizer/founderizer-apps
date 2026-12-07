@@ -68,12 +68,20 @@ public struct CloudPrograms: Sendable {
         DispatchQueue.global().async { errorBox.data = error.fileHandleForReading.readDataToEndOfFile(); reading.leave() }
         if ended.wait(timeout: deadline) == .timedOut {
             kill(process.processIdentifier, SIGKILL)
+            // **The killed program is reaped before the answer**: `Process` waits for its end before it runs the
+            // termination handler, so the handler's signal says that no zombie of it stays. A SIGKILL cannot be caught,
+            // so this wait is short; its bound only keeps a program that the kernel holds from holding this call.
+            // Before 3 December 2026 the answer came at the kill, and the program stayed a zombie until a later reap.
+            _ = ended.wait(timeout: .now() + CloudPrograms.reapWait)
             return .timedOut
         }
         // A program that ended can leave a child that holds its output open: the reads end with the same limit.
         if reading.wait(timeout: deadline) == .timedOut { return .timedOut }
         return .ended(exit: process.terminationStatus, out: outBox.data, error: errorBox.data)
     })
+
+    /// The longest wait for the end of a program after its SIGKILL, in seconds.
+    static let reapWait: Double = 5
 }
 
 /// **The three tools of a server at AWS, Azure or Google Cloud in the program inside the app** (design 9, piece B2):
@@ -389,9 +397,9 @@ extension OwnerCloud {
             if Set(values.given).subtracting(["size", "disk_gb", "use", "subnet", "ssh_from"]).isEmpty {
                 let keys = ["id", "kind", "argv", "changes", "costs", "undo", "tool", "app"]
                 let steps: [JSONValue] = (recipe["steps"]?.array ?? []).map { step in
-                    let kind = step["kind"]?.string ?? ""
+                    let kind = Run.StepKind(rawValue: step["kind"]?.string ?? "")
                     var one: [String: JSONValue] = [:]
-                    for key in keys where step[key] != nil && !(key == "tool" && ["check", "join"].contains(kind)) {
+                    for key in keys where step[key] != nil && !(key == "tool" && (kind == .check || kind == .join)) {
                         one[key] = step[key]
                     }
                     return .object(one)
@@ -448,8 +456,8 @@ extension OwnerCloud {
         func step(_ args: [String: JSONValue]) throws -> JSONValue {
             let (cloud, recipe) = try self.recipe(args, "cloud_step")
             let step = try stepOf(recipe, args["step"], "cloud_step")
-            let kind = step["kind"]?.string ?? ""
-            if kind == "check" {
+            let kind = Run.StepKind(rawValue: step["kind"]?.string ?? "")
+            if kind == .check {
                 _ = try values(recipe, args, "cloud_step")
                 throw OwnerRefusal(appWords("check"))
             }
@@ -457,7 +465,7 @@ extension OwnerCloud {
                                          required: (step["values"]?.array ?? []).compactMap(\.string))
             let run = Run(cloud: cloud, recipe: recipe, values: values, tools: self)
             try run.start()
-            if kind == "close" {
+            if kind == .close {
                 for need in (step["needs"]?.array ?? []).compactMap(\.string) {
                     let state = try run.thing(need)
                     if state.there && !state.ours { throw OwnerRefusal(try run.notOurs(need)) }
@@ -468,8 +476,8 @@ extension OwnerCloud {
             let key = step["makes"]?.string ?? step["removes"]?.string ?? ""
             let thing = try run.thing(key)
             let id = step["id"]?.string ?? ""
-            if kind == "make" {
-                if thing.there && thing.ours {
+            if kind == .make {
+                if thing.ours {
                     let rule = recipe["things"]?[key] ?? .null
                     if let from = rule["from"]?.string {
                         let source = try run.get(from)
@@ -663,10 +671,43 @@ extension OwnerCloud {
         var ran: [JSONValue] = []
         var changed: [String] = []
 
-        struct Thing {
-            var there = false, ours = false, id: JSONValue = .null
+        /// **What one thing of the recipe is in the cloud**: not there, there without this recipe's mark, or there with
+        /// it. Before 3 December 2026 it was two flags and an id, which let a thing be "ours" and not there, or not
+        /// there with an id. Its JSON keeps the three words of `owner_mcp.py`'s.
+        enum Thing: Equatable {
+            case absent
+            case foreign(id: JSONValue)
+            case ours(id: JSONValue)
+
+            var there: Bool { self != .absent }
+            var ours: Bool { if case .ours = self { true } else { false } }
+            var id: JSONValue {
+                switch self {
+                case .absent: .null
+                case .foreign(let id), .ours(let id): id
+                }
+            }
             var json: JSONValue { .object(["there": .bool(there), "ours": .bool(ours), "id": id]) }
         }
+
+        /// **The kinds of a step of the recipe**, as `owner_mcp.py` writes them in `kind`. A step of another kind is
+        /// `later`, and the order of the steps goes on past it.
+        enum StepKind: String { case make, check, join, close }
+
+        /// **Where a step stands in the order of the steps**: the words of its `state` in `cloud_look`'s answer, the
+        /// same as `owner_mcp.py`'s.
+        enum StepState: String {
+            case later, done, next, there
+            case unmarked = "there without the mark"
+            case afterCheck = "after the check"
+            case afterJoin = "after the join"
+            case nothingToRemove = "nothing to remove"
+        }
+
+        /// **The reads of what the recipe makes**, which a change makes old: `fresh` reads them again, and the facts
+        /// of the size, the image and the network stay. The one list of them, the same five ids as `owner_mcp.py`'s
+        /// `CloudRun.fresh`.
+        static let remadeReads = ["firewall", "rules", "server", "group", "resources"]
 
         init(cloud: String, recipe: JSONValue, values: Values, tools: Tools) {
             self.cloud = cloud
@@ -1036,9 +1077,9 @@ extension OwnerCloud {
         func thing(_ key: String) throws -> Thing {
             if let known = things[key] { return known }
             let rule = recipe["things"]?[key] ?? .null
-            var state = Thing()
+            var state = Thing.absent
             let inside = try rule["inside"]?.string.map { try thing($0) }
-            if inside == nil || inside!.ours {
+            if inside?.ours ?? true {
                 if let found = try get(rule["found"]?.string ?? "") {
                     var ours = true
                     for (fact, want) in (rule["mark"]?.object ?? [:]).sorted(by: { JSONValue.pythonOrder($0.key, $1.key) }) {
@@ -1047,7 +1088,7 @@ extension OwnerCloud {
                             break
                         }
                     }
-                    state = Thing(there: true, ours: ours, id: found)
+                    state = ours ? .ours(id: found) : .foreign(id: found)
                 }
             }
             things[key] = state
@@ -1097,38 +1138,44 @@ extension OwnerCloud {
             var steps: [JSONValue] = [], upcoming: JSONValue?, after: JSONValue?, notes: [JSONValue] = []
             var open = true
             for step in recipe["steps"]?.array ?? [] {
-                let kind = step["kind"]?.string ?? ""
-                var state = "later"
-                if kind == "make" {
-                    let made = try thing(step["makes"]?.string ?? "")
-                    if made.there && made.ours {
-                        state = "done"
-                    } else if made.there {
-                        state = "there without the mark"
+                let kind = StepKind(rawValue: step["kind"]?.string ?? "")
+                var state = StepState.later
+                switch kind {
+                case .make?:
+                    let key = step["makes"]?.string ?? ""
+                    switch try thing(key) {
+                    case .ours:
+                        state = .done
+                    case .foreign:
+                        state = .unmarked
                         open = false
-                        notes.append(.string(try notOurs(step["makes"]?.string ?? "")))
-                    } else if open {
-                        state = "next"
+                        notes.append(.string(try notOurs(key)))
+                    case .absent where open:
+                        state = .next
                         open = false
                         upcoming = upcoming ?? step
+                    case .absent:
+                        break
                     }
-                } else if kind == "check" && open {
-                    state = "next"
+                case .check? where open:
+                    state = .next
                     upcoming = upcoming ?? step
-                } else if kind == "join" && open {
-                    state = "after the check"
-                } else if kind == "close" {
+                case .join? where open:
+                    state = .afterCheck
+                case .close?:
                     let there = try thing(step["removes"]?.string ?? "").there
-                    state = there ? (open ? "after the join" : "there") : "nothing to remove"
+                    state = there ? (open ? .afterJoin : .there) : .nothingToRemove
                     if there && open { after = step }
+                case .check?, .join?, nil:
+                    break
                 }
                 let id = step["id"] ?? .null
-                if ["check", "join"].contains(kind) {
+                if kind == .check || kind == .join {
                     steps.append(.object(["id": id, "tool": .null, "app": tools.app["page"] ?? .null,
-                                          "state": .string(state)]))
+                                          "state": .string(state.rawValue)]))
                 } else {
                     steps.append(.object(["id": id, "tool": .string(step["tool"]?.string ?? "cloud_step"),
-                                          "state": .string(state)]))
+                                          "state": .string(state.rawValue)]))
                 }
             }
             if upcoming?["makes"] == .string("ssh_rule") {
@@ -1200,7 +1247,7 @@ extension OwnerCloud {
         func call(_ step: JSONValue) throws -> JSONValue {
             let id = step["id"]?.string ?? ""
             var arguments = self.arguments(id).object ?? [:]
-            if step["kind"]?.string == "check" {
+            if StepKind(rawValue: step["kind"]?.string ?? "") == .check {
                 let address = try get(recipe["things"]?["server"]?["address"]?.string ?? "")
                 return tools.join(host: address.map(\.pythonText), user: recipe["user"]?.string)
             }
@@ -1322,7 +1369,7 @@ extension OwnerCloud {
         }
 
         func fresh() {
-            for key in ["firewall", "rules", "server", "group", "resources"] where reads.contains(key) {
+            for key in Self.remadeReads where reads.contains(key) {
                 reads.remove(key)
                 for fact in (read(of: key)["gives"]?.object ?? [:]).keys { facts[fact] = nil }
             }

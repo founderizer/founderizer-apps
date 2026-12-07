@@ -51,7 +51,7 @@ public struct TakeOverScreen: Decodable, Equatable, Sendable {
     }
 
     static func passwordShape(_ password: String) -> Bool {
-        password.range(of: "^[A-Za-z0-9]{8}$", options: .regularExpression) != nil
+        password.range(of: "^[A-Za-z0-9]{8}\\z", options: .regularExpression) != nil
     }
 
     /// Whether this is the screen that the press's tunnel reaches: its agent, its server and its port. A server's

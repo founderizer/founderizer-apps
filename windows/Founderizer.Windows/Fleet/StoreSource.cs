@@ -304,6 +304,8 @@ public sealed class StoreSource : IFleetSource, IKeyForms
 
     public string? Hold(long need, CardAnswer answer, Page place) => store.Hold(need, answer, place);
 
+    public bool HoldLater(long need, double until, Page place) => store.HoldLater(need, until, place, ScreenContext.Local);
+
     public void Undo(long need) => store.Undo(need);
 
     public HeldAnswer? UndoOnAPage() => store.UndoOnAPage();
@@ -395,8 +397,8 @@ public sealed class StoreSource : IFleetSource, IKeyForms
     KeyClarifyDrafts IKeyForms.Drafts => KeyForms.Drafts;
 
     /// <summary>The read grant of a key to an agent (PC piece U5f); none for a store that is no owner's computer.</summary>
-    Task<bool> IKeyForms.GrantReadAsync(string reference, string agent, System.Threading.CancellationToken cancel) =>
-        box is null ? Task.FromResult(false) : KeyForms.GrantReadAsync(reference, agent, cancel);
+    Task<bool> IKeyForms.GrantReadAsync(Founderizer.Owner.Reads.ModelAccount account, string agent, System.Threading.CancellationToken cancel) =>
+        box is null ? Task.FromResult(false) : KeyForms.GrantReadAsync(account, agent, cancel);
 
     public ValueTask DisposeAsync()
     {

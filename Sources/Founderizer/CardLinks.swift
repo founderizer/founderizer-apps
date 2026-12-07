@@ -96,9 +96,10 @@ extension FleetStore {
     }
 
     /// A press of a name in a request's words: an agent's page, a server's page or a page of the app, in this window.
-    /// Any other link, a repository's page on GitHub among them, opens as a link does.
+    /// Any other link, a repository's page on GitHub among them, opens in the browser when it is a web page of https,
+    /// and else opens nothing (`outsideLink`).
     func openCardLink(_ url: URL) -> OpenURLAction.Result {
-        guard let target = CardNames.Target(url: url) else { return .systemAction }
+        guard let target = CardNames.Target(url: url) else { return Self.outsideLink(url) }
         switch target {
         // a link of the app's own that an agent wrote by hand opens only what the fleet has
         case .agent(let name):
@@ -117,12 +118,29 @@ extension FleetStore {
             guard state?.knowledge?.contains(where: { $0.path == path }) == true || internalFile else { return .discarded }
             knowledgeRead = path                // Settings › Knowledge opens it when it shows, as for the eye of a
             destination = .settings(.knowledge) // file's card on an agent's Can use (`KnowledgePage.poll`)
-        case .repository: return .systemAction
+        case .repository: return Self.outsideLink(url)
         // **a secret's card over the page where he is** (`showSecret(named:)`); `.handled` brings the main window to
         // the front from a card's own window
         case .secret(let name, _): return showSecret(named: name) ? .handled : .discarded
         }
         return .handled
+    }
+
+    /// **A press of a link that is not one of the app's own**: a web page of https opens in the browser, and any other
+    /// link opens nothing (`CardNames.opensOutside`): `vnc://`, `ssh://`, `file://` or another app's scheme in words
+    /// that an agent or the hub wrote would open that app at a place that the words chose.
+    static func outsideLink(_ url: URL) -> OpenURLAction.Result {
+        CardNames.opensOutside(url) ? .systemAction : .discarded
+    }
+
+    /// **A press of a link that reaches a window's root** (`checksLinks`): from a request's own window (`card`), the
+    /// app's own link opens its place in the main window, which comes to the front (`NeedWindowLink.open`); with the
+    /// store, its place opens in the main window as it stands (`openCardLink`); with neither, no place of the app
+    /// opens. Any other link opens outside only as a web page of https (`outsideLink`).
+    static func rootLink(_ url: URL, store: FleetStore?, card: NeedWindowLink?) -> OpenURLAction.Result {
+        if let card { return card.open(url) }
+        if let store { return store.openCardLink(url) }
+        return outsideLink(url)
     }
 
     /// The page of the app that a key of `CardNames.pages` names, or nil for one that this app does not have.
@@ -152,6 +170,19 @@ extension FleetStore {
         case .app(let group): String(l10n: "Settings") + " › " + SettingsTab.apps.title + " › " + group.title
         default: nil
         }
+    }
+}
+
+extension View {
+    /// **The root of each window of the app checks each link that is pressed in it** (the Door area's SHOULD of 2
+    /// December 2026 to the card links, which App shell gave to the area Needs-you and the manager): a view that sets
+    /// no handler of its own, such as a plain `Text` of an agent's or the hub's words, had SwiftUI's handler, which
+    /// gives a link of any scheme to the system: `vnc://` there opened Screen Sharing at an address that the words
+    /// chose, and `founderizer://` came back to this app as the website's link (`ClaimFromLink`). A view's own handler
+    /// still comes first; `FleetStore.rootLink` says what this one opens. Each window of the app that takes a press has
+    /// it at its root, and `aWindowsRootChecksEachLink` finds each root and its check.
+    func checksLinks(store: FleetStore? = nil, card: NeedWindowLink? = nil) -> some View {
+        environment(\.openURL, OpenURLAction { FleetStore.rootLink($0, store: store, card: card) })
     }
 }
 

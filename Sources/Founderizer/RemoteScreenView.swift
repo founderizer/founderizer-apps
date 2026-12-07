@@ -6,7 +6,7 @@ import SwiftUI
 /// click in the wrong place, so every event goes through one queue to the session, in the order that he made it. The
 /// queue drops nothing: a lost key-up would leave a key held on the agent's screen.
 @MainActor final class RemoteInput {
-    enum Event: Sendable {
+    enum Event: Equatable, Sendable {
         case pointer(x: Int, y: Int, buttons: UInt8)
         case key(UInt32, down: Bool)
     }
@@ -64,10 +64,9 @@ final class RemoteScreenNSView: NSView, @preconcurrency NSTextInputClient {
     var input: RemoteInput?
     private var screenSize = CGSize.zero
     private var buttons: UInt8 = 0
-    /// The keysyms that a key that writes no character pressed, with their modifiers, to let go at its release.
-    private var held: [UInt16: [UInt32]] = [:]
-    /// Shift and Control as a click sent them, to let go when he lets go.
-    private var clickModifiers: [UInt32] = []
+    /// What is down on the agent's screen: each key that writes no character, and Shift and Control, counted by what
+    /// holds them (`RemoteKeysHeld`).
+    private var held = RemoteKeysHeld()
     /// A trackpad's small scroll steps, added up until they make one step of a wheel.
     private var scrolled = CGPoint.zero
     /// The last place of his pointer on the agent's screen.
@@ -147,13 +146,16 @@ final class RemoteScreenNSView: NSView, @preconcurrency NSTextInputClient {
         input?.send(.pointer(x: point.x, y: point.y, buttons: buttons))
     }
 
+    private func send(_ events: [RemoteInput.Event]) { events.forEach { input?.send($0) } }
+
+    /// Shift and Control as this Mac has them (`flags`), as keysyms.
+    private static func modifiers(_ flags: NSEvent.ModifierFlags) -> [UInt32] {
+        [(NSEvent.ModifierFlags.shift, RFBKeys.shift), (.control, RFBKeys.control)].filter { flags.contains($0.0) }.map(\.1)
+    }
+
     /// Shift and Control down on the agent's screen as they are on this Mac, for a click.
     private func syncClickModifiers(_ flags: NSEvent.ModifierFlags) {
-        let wanted = [(NSEvent.ModifierFlags.shift, RFBKeys.shift), (.control, RFBKeys.control)]
-            .filter { flags.contains($0.0) }.map(\.1)
-        for keysym in clickModifiers where !wanted.contains(keysym) { input?.send(.key(keysym, down: false)) }
-        for keysym in wanted where !clickModifiers.contains(keysym) { input?.send(.key(keysym, down: true)) }
-        clickModifiers = wanted
+        send(held.click(Self.modifiers(flags)))
     }
 
     private func press(_ event: NSEvent, button: UInt8) {
@@ -183,7 +185,7 @@ final class RemoteScreenNSView: NSView, @preconcurrency NSTextInputClient {
     override func otherMouseUp(with event: NSEvent) { release(event, button: 2) }
 
     override func flagsChanged(with event: NSEvent) {
-        if !clickModifiers.isEmpty, buttons == 0 { syncClickModifiers(event.modifierFlags) }
+        if held.clickHolds, buttons == 0 { syncClickModifiers(event.modifierFlags) }
     }
 
     /// A wheel's step is a press and a release of its button: 8 up, 16 down, 32 left, 64 right. A trackpad's small
@@ -218,23 +220,14 @@ final class RemoteScreenNSView: NSView, @preconcurrency NSTextInputClient {
         }
         if flags.contains(.command) { super.keyDown(with: event); return }                    // the app's shortcuts
         if let special = RFBKeys.special(macKeyCode: event.keyCode), marked.isEmpty {
-            if held[event.keyCode] == nil {
-                var modifiers: [UInt32] = []
-                if flags.contains(.shift) { modifiers.append(RFBKeys.shift) }
-                if flags.contains(.control) { modifiers.append(RFBKeys.control) }
-                modifiers.forEach { input?.send(.key($0, down: true)) }
-                held[event.keyCode] = modifiers + [special]
-            }
-            input?.send(.key(special, down: true))                                            // a held key repeats
+            send(held.keyDown(event.keyCode, special: special, modifiers: Self.modifiers(flags)))  // a held key repeats
             return
         }
         if flags.contains(.control) {
             // Control's letter as itself under Control (Control-A, Control-C on the agent's screen)
             let keysyms = (event.charactersIgnoringModifiers?.lowercased() ?? "").unicodeScalars.compactMap(RFBKeys.keysym(for:))
             guard !keysyms.isEmpty else { return }
-            input?.send(.key(RFBKeys.control, down: true))
-            for keysym in keysyms { type(keysym) }
-            input?.send(.key(RFBKeys.control, down: false))
+            send(held.typed(keysyms, under: RFBKeys.control))
             return
         }
         if event.isARepeat, marked.isEmpty {
@@ -245,10 +238,7 @@ final class RemoteScreenNSView: NSView, @preconcurrency NSTextInputClient {
         interpretKeyEvents([event])                                                           // insertText below
     }
 
-    override func keyUp(with event: NSEvent) {
-        guard let keys = held.removeValue(forKey: event.keyCode) else { return }
-        for keysym in keys.reversed() { input?.send(.key(keysym, down: false)) }
-    }
+    override func keyUp(with event: NSEvent) { send(held.keyUp(event.keyCode)) }
 
     private func type(_ keysym: UInt32) {
         input?.send(.key(keysym, down: true))
@@ -263,12 +253,12 @@ final class RemoteScreenNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func releaseAll() {
-        for keys in held.values { for keysym in keys.reversed() { input?.send(.key(keysym, down: false)) } }
-        held = [:]
+        let up = held.releaseAll()
+        // the keys go up first, then the buttons, then Shift and Control, each once
+        send(up.keys)
         if buttons != 0, let point = lastPoint { input?.send(.pointer(x: point.x, y: point.y, buttons: 0)) }
         buttons = 0
-        for keysym in clickModifiers { input?.send(.key(keysym, down: false)) }
-        clickModifiers = []
+        send(up.modifiers)
         dropAccent()
     }
 
@@ -306,5 +296,92 @@ final class RemoteScreenNSView: NSView, @preconcurrency NSTextInputClient {
     /// A command of the text system (a key that writes no character, which `keyDown` sent before): nothing more.
     override func doCommand(by selector: Selector) {
         if selector == #selector(cancelOperation(_:)) { dropAccent() }
+    }
+}
+
+/// **What is down on the agent's screen, counted by what holds it** (`RemoteScreenNSView`): each key that writes no
+/// character, with the Shift and Control it pressed, and Shift and Control that a click pressed. Shift and Control go
+/// down when the first holder takes them and up only when the last one lets go, so that a Shift-click's release never
+/// lets go of the Shift that a held arrow key still needs, and a Control letter never lets go of a held Control.
+/// Every method gives the events to send, in their order.
+struct RemoteKeysHeld: Equatable, Sendable {
+    private struct Key: Equatable, Sendable {
+        let special: UInt32
+        let modifiers: [UInt32]
+    }
+
+    /// A key that writes no character, by its Mac key code: its own keysym and the modifiers that it took.
+    private var keys: [UInt16: Key] = [:]
+    /// Shift and Control that a click took.
+    private var clicked: [UInt32] = []
+
+    /// True while a click holds Shift or Control.
+    var clickHolds: Bool { !clicked.isEmpty }
+
+    /// How many holders hold this modifier now.
+    private func holders(_ modifier: UInt32) -> Int {
+        keys.values.filter { $0.modifiers.contains(modifier) }.count + (clicked.contains(modifier) ? 1 : 0)
+    }
+
+    /// The modifier is taken by one more holder: down if it was up.
+    private func take(_ modifier: UInt32) -> [RemoteInput.Event] {
+        holders(modifier) == 0 ? [.key(modifier, down: true)] : []
+    }
+
+    /// The modifier was let go by one holder (already counted out): up if no holder is left.
+    private func letGo(_ modifier: UInt32) -> [RemoteInput.Event] {
+        holders(modifier) == 0 ? [.key(modifier, down: false)] : []
+    }
+
+    /// A key that writes no character goes down: the modifiers it needs first, at its first press; then the key, also
+    /// at each repeat.
+    mutating func keyDown(_ code: UInt16, special: UInt32, modifiers: [UInt32]) -> [RemoteInput.Event] {
+        var events: [RemoteInput.Event] = []
+        if keys[code] == nil {
+            for modifier in modifiers { events += take(modifier) }        // counted before this key holds them
+            keys[code] = Key(special: special, modifiers: modifiers)
+        }
+        return events + [.key(special, down: true)]
+    }
+
+    /// The key goes up, then the modifiers it took that nothing else holds.
+    mutating func keyUp(_ code: UInt16) -> [RemoteInput.Event] {
+        guard let key = keys.removeValue(forKey: code) else { return [] }
+        return [.key(key.special, down: false)] + key.modifiers.reversed().flatMap(letGo)
+    }
+
+    /// A click's Shift and Control become `wanted`: what it no longer wants goes up unless another holder holds it,
+    /// what it newly wants goes down unless another holder already holds it.
+    mutating func click(_ wanted: [UInt32]) -> [RemoteInput.Event] {
+        var events: [RemoteInput.Event] = []
+        for modifier in clicked where !wanted.contains(modifier) {
+            clicked.removeAll { $0 == modifier }
+            events += letGo(modifier)
+        }
+        for modifier in wanted where !clicked.contains(modifier) {
+            events += take(modifier)
+            clicked.append(modifier)
+        }
+        return events
+    }
+
+    /// Characters typed under a modifier (a Control letter): the modifier goes down and up around them only when no
+    /// holder holds it already.
+    func typed(_ keysyms: [UInt32], under modifier: UInt32) -> [RemoteInput.Event] {
+        let around = holders(modifier) == 0
+        return (around ? [.key(modifier, down: true)] : [])
+            + keysyms.flatMap { [RemoteInput.Event.key($0, down: true), .key($0, down: false)] }
+            + (around ? [.key(modifier, down: false)] : [])
+    }
+
+    /// Everything goes up, each key and each modifier once: the keys, and then Shift and Control.
+    mutating func releaseAll() -> (keys: [RemoteInput.Event], modifiers: [RemoteInput.Event]) {
+        let specials = keys.values.map { RemoteInput.Event.key($0.special, down: false) }
+        var modifiers: [UInt32] = []
+        for modifier in keys.values.flatMap(\.modifiers) + clicked where !modifiers.contains(modifier) {
+            modifiers.append(modifier)
+        }
+        keys = [:]; clicked = []
+        return (specials, modifiers.map { .key($0, down: false) })
     }
 }

@@ -204,12 +204,19 @@ import Vision
         return window(showing: host, size: size)
     }
 
-    /// The same window, for any view, laid out.
-    static func window(showing view: NSView, size: NSSize) -> NSWindow {
+    /// The same window, for any view, laid out. With `titleBar`, it has the app's title bar
+    /// (`.windowStyle(.hiddenTitleBar)`): the window's three buttons over a view that runs to the window's top edge.
+    static func window(showing view: NSView, size: NSSize, titleBar: Bool = false) -> NSWindow {
         _ = ready
         guard keeperHolds("window") else { return unshown(size) }
         let window = KeyWindow(contentRect: NSRect(origin: NSPoint(x: -40000, y: -40000), size: size),
-                               styleMask: [.borderless], backing: .buffered, defer: false)
+                               styleMask: titleBar ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+                                                   : [.borderless],
+                               backing: .buffered, defer: false)
+        if titleBar {
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+        }
         window.isReleasedWhenClosed = false
         window.alphaValue = 0
         window.identifier = NSUserInterfaceItemIdentifier(SetupChannel.fleetWindow)
@@ -578,6 +585,8 @@ private final class KeyWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     /// While it stands, as the app's one window does; a closed test's window is no key window.
     override var isKeyWindow: Bool { isVisible }
+    /// Where the test put it, off every screen: AppKit would bring a title bar onto a screen.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
 nonisolated(unsafe) private var madeFolder: String?

@@ -85,35 +85,51 @@ public struct KeySaveCard: Equatable, Sendable {
 /// with no words, as on a key card (`KeySaveMark`); then the part is at rest again, with its empty field and no mark. A
 /// step that failed has no mark: the form's rows say it, with Try again.
 public struct KeyValueMark: Equatable, Sendable {
+    /// **The mark's one state.** `rest(checked:)`: no mark; `checked` says that the check of the last Replace came
+    /// already (Fable's review of 22 November 2026), so a later word of the same Replace draws no second check: the end
+    /// of the save's last read of the hub can come after the check went to rest, about 2 seconds after it drew itself,
+    /// and it said "saved" again. Only the ring of the next Replace starts a new one.
+    enum Phase: Equatable, Sendable {
+        case rest(checked: Bool)
+        case ring
+        case check
+    }
+
+    private(set) var phase = Phase.rest(checked: false)
+
     /// The ring (`goes`) or the check (`saved`), or nil at rest.
-    public private(set) var look: KeySaveLook?
-    /// **The check of this Replace came already** (Fable's review of 22 November 2026): a later word of the same
-    /// Replace draws no second check. The end of the save's last read of the hub can come after the check went to
-    /// rest, about 2 seconds after it drew itself, and it said "saved" again. Only the ring of the next Replace starts
-    /// a new one.
-    private var checked = false
+    public var look: KeySaveLook? {
+        switch phase {
+        case .rest: nil
+        case .ring: .goes
+        case .check: .saved
+        }
+    }
 
     public init() {}
 
     /// The form's look (`KeySaveLook.of`). **A form that went back to rest after its save (nil) leaves the check where it
     /// stands**: the part empties its field and is at rest at once, and the check draws itself there. A failed step
-    /// (`failed`) is no mark, and the check comes once for each Replace (`checked`). False: nothing changed.
+    /// (`failed`) is no mark, and the check comes once for each Replace. False: nothing changed.
     @discardableResult
     public mutating func take(_ new: KeySaveLook?) -> Bool {
-        let next = new == .failed ? nil : new
-        if next == nil && look == .saved { return false }
-        if next == .saved && checked { return false }
-        guard next != look else { return false }
-        look = next
-        if next == .goes { checked = false }
-        if next == .saved { checked = true }
+        let next: Phase
+        switch (new == .failed ? nil : new, phase) {
+        case (nil, .check), (nil, .rest), (.goes?, .ring), (.saved?, .check), (.saved?, .rest(checked: true)): return false
+        case (nil, .ring): next = .rest(checked: false)
+        case (.goes?, _): next = .ring
+        case (.saved?, _): next = .check
+        case (.failed?, _): return false            // made nil above
+        }
+        phase = next
         return true
     }
 
     /// The check has drawn itself and stood for a moment, or he types a new value: the part is at rest, with no mark. A
-    /// ring that turns stays: its save still runs.
+    /// ring that turns stays: its save still runs. Idempotent: a second call (e.g. from `fleetModal`'s two builds) keeps
+    /// `checked` so a late read of the same Replace still draws no second check.
     public mutating func rest() {
-        if look == .saved { look = nil }
+        if case .check = phase { phase = .rest(checked: true) }
     }
 }
 

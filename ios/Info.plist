@@ -37,6 +37,7 @@
      digest and one Ed25519 signature check. Hashing and signature checking are exempt. -->
 <key>ITSAppUsesNonExemptEncryption</key><false/>
 <key>NSFaceIDUsageDescription</key><string>Founderizer unlocks this phone's own key for the hub.</string>
+<key>NSCameraUsageDescription</key><string>To scan a QR code and connect this phone to your hub.</string>
 <!-- A voice note (VoiceNotes): the microphone records it, and the phone makes its words itself. The microphone's line
      says the one rule of a voice note, once, at the first recording. -->
 <key>NSMicrophoneUsageDescription</key><string>To record a voice note for your agents. Never say a password or a key.</string>

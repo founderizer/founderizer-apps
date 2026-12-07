@@ -217,4 +217,60 @@ struct HistoryReadsTests {
         #expect(narrow.map(rows) == all)
         #expect(cache.completeLoads > loads, "the whole reading, which the table read at each update, loaded nothing")
     }
+
+    /// CLI-06: Version invalidates on nil-mask snapshot, ABA mask reuse, and removeBlocks; delta mask change wipes history.
+    @Test func versionInvalidatesOnNilMaskABARemoveBlocksAndDeltaMaskWipesHistory() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cli06-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cache = try ClientStateDB(file: folder.appendingPathComponent("state.sqlite"))
+        func snap(_ seq: Int, mask: String?) throws -> Data {
+            var obj: [String: Any] = [
+                "schema_version": 1, "db": "one", "seq": seq, "time": 1000.0,
+                "agents": [], "tasks": [task(100, "working")], "notes": [], "permissions": [],
+                "needs": [], "reports": [], "messages": [], "holds": []
+            ]
+            if let mask { obj["mask"] = mask }
+            return try json(obj)
+        }
+        let block = try json(["db": "one", "from": 0, "mark": "t", "tasks": [task(1, "completed")]])
+
+        // 1. nil == nil bypass: a second snapshot with mask == nil wipes history and must invalidate held Version.
+        try cache.applySnapshot(snap(1, mask: nil))
+        try cache.putBlock(block, db: "one", list: "tasks", from: 0, mark: "t", mask: nil)
+        let vNil = try cache.version(.init(db: "one", seq: 1))
+        try cache.applySnapshot(snap(2, mask: nil))
+        #expect(throws: ClientStateDB.Failure.self) { _ = try vNil.complete(FleetTask.self, kind: "tasks") }
+
+        // 2. ABA mask collision ("m1" -> "m2" -> "m1") must still invalidate a Version opened at the first "m1".
+        try cache.applySnapshot(snap(3, mask: "m1"))
+        try cache.putBlock(block, db: "one", list: "tasks", from: 0, mark: "t", mask: "m1")
+        let vABA = try cache.version(.init(db: "one", seq: 3))
+        try cache.applySnapshot(snap(4, mask: "m2"))
+        try cache.applySnapshot(snap(5, mask: "m1"))
+        #expect(throws: ClientStateDB.Failure.self) { _ = try vABA.complete(FleetTask.self, kind: "tasks") }
+
+        // 3. Additive putBlock of a new block keeps active Version alive, while replacing an existing block or removeBlocks invalidates it.
+        try cache.applySnapshot(snap(6, mask: "m1"))
+        try cache.putBlock(block, db: "one", list: "tasks", from: 0, mark: "t", mask: "m1")
+        let vAdd = try cache.version(.init(db: "one", seq: 6))
+        let block2 = try json(["db": "one", "from": 100, "mark": "t2", "tasks": [task(2, "completed")]])
+        try cache.putBlock(block2, db: "one", list: "tasks", from: 100, mark: "t2", mask: "m1")
+        #expect(try vAdd.complete(FleetTask.self, kind: "tasks").map(\.id).contains(1))
+        try cache.putBlock(block, db: "one", list: "tasks", from: 0, mark: "t", mask: "m1")
+        #expect(throws: ClientStateDB.Failure.self) { _ = try vAdd.complete(FleetTask.self, kind: "tasks") }
+
+        let vRem = try cache.version(.init(db: "one", seq: 6))
+        try cache.removeBlocks(db: "one", list: "tasks", blocks: [0])
+        #expect(throws: ClientStateDB.Failure.self) { _ = try vRem.complete(FleetTask.self, kind: "tasks") }
+
+        // 4. applyDelta changing header.mask must wipe history, block_marks, and history_heads.
+        try cache.putBlock(block, db: "one", list: "tasks", from: 0, mark: "t", mask: "m1")
+        try cache.indexed(db: "one", list: "tasks", mark: "t")
+        let vMask = try cache.version(.init(db: "one", seq: 6))
+        try cache.applyDelta(frame(7, [["kind": "header", "key": "mask", "value": "m2"]]))
+        #expect(try cache.blockMarks(list: "tasks").isEmpty)
+        #expect(try cache.indexedHeads().isEmpty)
+        #expect(try cache.boardPage(state: "completed", limit: 10).isEmpty)
+        #expect(throws: ClientStateDB.Failure.self) { _ = try vMask.complete(FleetTask.self, kind: "tasks") }
+    }
 }

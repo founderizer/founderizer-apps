@@ -18,18 +18,34 @@ import Observation
 @MainActor @Observable final class HubShareModel {
     private let hub: URL
     private let database: String
+    /// **The step's one state** (the review of 3 December 2026: three flags and a count let the step be running and
+    /// stopped at once, and a read counted while it ran). `idle`: no step of this run of the app ran, or the hub took a
+    /// Continue after it (`taken`); the page may count reads of the hub's server there. `running`: the step runs now.
+    /// `done`: it ended well, and the page waits for the hub's reading of the server's service. `stopped`: the step,
+    /// or the wait after it, stopped: the slider shows again until a Continue that the hub took, with the words of why
+    /// over its Continue while no other step of the slider took them away (`words`). `reads`: the reads since the
+    /// hub's server was to become ready, which end that wait by a count.
+    enum Phase: Equatable {
+        case idle(reads: Int)
+        case running
+        case done(reads: Int)
+        case stopped(words: String?)
+    }
+    private(set) var phase = Phase.idle(reads: 0)
     /// The step runs now.
-    private(set) var running = false
+    var running: Bool { phase == .running }
     /// The step ended well on this run of the app: the page waits for the hub's reading of the server's service.
-    private(set) var done = false
+    var done: Bool { if case .done = phase { true } else { false } }
     /// The step, or the wait after it, stopped: the slider shows again, whatever words stand over its Continue, until
     /// a Continue that the hub took (`taken`).
-    private(set) var stopped = false
+    var stopped: Bool { if case .stopped = phase { true } else { false } }
     /// What stopped it: the words of this Mac's step on the hub's server, or of the wait for the hub's reading of it.
-    /// The slider's page shows them over Continue, and another step of the slider takes them away.
-    var words: String?
-    /// The reads since the hub's server was to become ready, which end that wait by a count.
-    private var reads = 0
+    /// The slider's page shows them over Continue, and another step of the slider takes them away (nil): the step
+    /// stays stopped. Words exist only for a step that stopped, so no other state takes any.
+    var words: String? {
+        get { if case .stopped(let words) = phase { words } else { nil } }
+        set { if case .stopped = phase { phase = .stopped(words: newValue) } }
+    }
     /// The reads that the wait for the hub's reading of its own server takes at most: 45 reads, 2 seconds apart.
     static let readsMost = 45
     /// **A move onto the hub's own server runs now** (`move`): the command, this Mac's step, the wait for the hub's
@@ -155,12 +171,13 @@ import Observation
     /// this hub.
     func run(store: FleetStore, server: String) async {
         guard !running, store.hub == hub, store.state?.db == database else { return }
-        running = true; done = false; stopped = false; words = nil; reads = 0
-        defer { running = false }
+        phase = .running
+        // A step whose end set nothing (no case below can) never stands as running for good.
+        defer { if running { phase = .idle(reads: 0) } }
         do {
             let output = try await root(OneServerRemote.program(), store: store).output
             switch OneServerRemote.outcome(output) {
-            case .done: done = true
+            case .done: phase = .done(reads: 0)
             case .stopped(let says): stop(String(l10n: "The install on \(server) stopped: \(says)"))
             }
         } catch {
@@ -171,18 +188,26 @@ import Observation
     /// The step, or the wait after it, stopped: the slider shows again with these words, and its Continue starts the
     /// step again.
     func stop(_ words: String) {
-        self.words = words; stopped = true; done = false; reads = 0
+        phase = .stopped(words: words)
     }
 
-    /// The hub took a Continue of the slider: what stopped before it is over.
+    /// The hub took a Continue of the slider: what stopped before it is over, and so is the wait of a step that ended
+    /// well before it (the step that the Continue starts, if any, waits anew). A step that runs is left to its end.
     func taken() {
-        stopped = false; words = nil; reads = 0
+        if !running { phase = .idle(reads: 0) }
     }
 
     /// **One more read came while the page waits for the hub's reading of its own server's service**: after
-    /// `readsMost` of them the wait stops with its words. It is a count of reads and no clock.
+    /// `readsMost` of them the wait stops with its words. It is a count of reads and no clock. A step that runs, and
+    /// one that stopped already, count none.
     func countRead() {
-        reads += 1
-        if reads > Self.readsMost { stop(String(l10n: "The hub has not answered. Try again.")) }
+        switch phase {
+        case .idle(let reads):
+            if reads + 1 > Self.readsMost { stop(String(l10n: "The hub has not answered. Try again.")) } else { phase = .idle(reads: reads + 1) }
+        case .done(let reads):
+            if reads + 1 > Self.readsMost { stop(String(l10n: "The hub has not answered. Try again.")) } else { phase = .done(reads: reads + 1) }
+        case .running, .stopped:
+            break
+        }
     }
 }

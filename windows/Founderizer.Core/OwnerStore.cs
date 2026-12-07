@@ -579,7 +579,12 @@ public sealed partial class OwnerStore : IAsyncDisposable
             Presses = x.Presses.RemoveRange(x.Presses.Keys.Where(id => !Stays(reading.Snapshot, id))),
             TalkTaken = x.TalkTaken.RemoveRange(x.TalkTaken.Where(t => reading.Snapshot.Needs.FirstOrDefault(n => n.Id == t.Key && n.IsOpen)
                 is not { } open || (open.Talk ?? []).Count >= t.Value.Count).Select(t => t.Key)),
+            // owner feature need_later: the receipt's time of a card set aside goes once the reading has the card's own
+            // later_until, the card is no longer open, or the time passed (StoreState.LaterTaken)
+            LaterTaken = x.LaterTaken.RemoveRange(x.LaterTaken.Where(t => reading.Snapshot.Needs.FirstOrDefault(n => n.Id == t.Key && n.IsOpen)
+                is not { } open || open.LaterUntil is not null || t.Value <= reading.Snapshot.Time).Select(t => t.Key)),
         });
+        DropPastLaters();
         if (reading.ChatWindows?.Count > 0) KeepChats();
         if (reading.Body.Length > 0) lock (stateGate) stateDB?.Settle();     // the log of a snapshot's old rows, once free
         Notify(requested, reading.Snapshot);
@@ -638,31 +643,39 @@ public sealed partial class OwnerStore : IAsyncDisposable
         StopUploads();
         keptDatabase = null;
         Remove("chats.json");
-        Update(x => x with
+        var hadAnswerDrafts = false;
+        Update(x =>
         {
-            Fleet = keepSnapshot ? x.Fleet : null,
-            ScreenDB = null,
-            SnapshotAt = keepSnapshot ? x.SnapshotAt : null,
-            Chats = ImmutableDictionary<string, ChatPageState>.Empty,
-            TaskPages = ImmutableDictionary<long, TaskPageState>.Empty,
-            Delivered = null,
-            AnswersTaken = ImmutableDictionary<long, PendingRequest>.Empty,
-            // the words under a card belong to the card of that generation, and its talk too, which a new generation
-            // numbers anew
-            ClarifyDrafts = ImmutableDictionary<long, string>.Empty,
-            ClarifyGiven = ImmutableDictionary<long, int>.Empty,
-            // and the words and quotes of a task's guidance box, whose task number another database gives to another
-            // task (the Mac keys them task:<db>:<id>)
-            GuidanceDrafts = ImmutableDictionary<long, string>.Empty,
-            Quotes = x.Quotes.RemoveRange(x.Quotes.Keys.Where(box => box.StartsWith("task:", StringComparison.Ordinal))),
-            TalkTaken = ImmutableDictionary<long, ValueList<NeedMessage>>.Empty,
-            // what an Undo gave back belongs to that generation's card too
-            Undone = ImmutableDictionary<long, UndoneAnswer>.Empty,
-            // and the presses on a card with steps, which another database numbers anew, with the words of such a card
-            // at a later question, which must not stand at its first question (the readers' round 1)
-            Presses = ImmutableDictionary<long, QuestionPresses>.Empty,
-            AnswerDrafts = x.AnswerDrafts.RemoveRange(x.Presses.Where(p => p.Value.Pressed.Count > 0).Select(p => p.Key)),
+            hadAnswerDrafts = !x.AnswerDrafts.IsEmpty;
+            return x with
+            {
+                Fleet = keepSnapshot ? x.Fleet : null,
+                ScreenDB = null,
+                SnapshotAt = keepSnapshot ? x.SnapshotAt : null,
+                Chats = ImmutableDictionary<string, ChatPageState>.Empty,
+                TaskPages = ImmutableDictionary<long, TaskPageState>.Empty,
+                Delivered = null,
+                AnswersTaken = ImmutableDictionary<long, PendingRequest>.Empty,
+                // the words under a card belong to the card of that generation, and its talk too, which a new generation
+                // numbers anew
+                ClarifyDrafts = ImmutableDictionary<long, string>.Empty,
+                ClarifyGiven = ImmutableDictionary<long, int>.Empty,
+                // and the words and quotes of a task's guidance box, whose task number another database gives to another
+                // task (the Mac keys them task:<db>:<id>)
+                GuidanceDrafts = ImmutableDictionary<long, string>.Empty,
+                Quotes = x.Quotes.RemoveRange(x.Quotes.Keys.Where(box => box.StartsWith("task:", StringComparison.Ordinal))),
+                TalkTaken = ImmutableDictionary<long, ValueList<NeedMessage>>.Empty,
+                LaterTaken = ImmutableDictionary<long, double>.Empty,
+                // what an Undo gave back belongs to that generation's card too
+                Undone = ImmutableDictionary<long, UndoneAnswer>.Empty,
+                // and the presses and answer drafts on cards, which another database numbers anew (CLI-10).
+                // On a cold start where snapshot.json/chats.json are missing while drafts.json survived, clearing
+                // unverified drafts avoids cross-generation leakage because drafts.json carries no database ID.
+                Presses = ImmutableDictionary<long, QuestionPresses>.Empty,
+                AnswerDrafts = ImmutableDictionary<long, string>.Empty,
+            };
         });
+        if (hadAnswerDrafts) KeepDrafts();
     }
 
     // ---------------------------------------------------------------- the pages
@@ -1387,7 +1400,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         {
             var list = x.QuotesFor(composer);
             if (list.Count == 0) return x;
-            var trimmed = reply.Trim();
+            var trimmed = BoxDraft.Lines(reply).Trim();
             var next = ValueList.Of(list.Select(q => q.Id == id ? q with { Reply = trimmed } : q));
             var quotes = x.Quotes.SetItem(composer, next);
             var keyDrafts = x.KeyDrafts;
@@ -1429,8 +1442,8 @@ public sealed partial class OwnerStore : IAsyncDisposable
         // **While his answer waits on its card (Hold), the draft is the store's**: its box is folded, and the one change
         // that comes is the view's own (the box that empties at his Send), so his typed words stay in the draft and in
         // its file until the outbox has them.
-        if (State.HeldOn(need) is not null) return;
-        WriteDraft(need, text);
+        if (State.AnswerHeldOn(need) is not null) return;
+        WriteDraft(need, BoxDraft.Lines(text));
     }
 
     private void WriteDraft(long need, string text)
@@ -1457,6 +1470,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// drafts' file (<see cref="StoreState.ClarifyDrafts"/>). The field stays when he empties it.</summary>
     public void SetClarifyDraft(long need, string text)
     {
+        text = BoxDraft.Lines(text);
         Update(x => !x.ClarifyDrafts.ContainsKey(need) || x.ClarifyDrafts[need] == text
             ? x : x with { ClarifyDrafts = x.ClarifyDrafts.SetItem(need, text) });
     }
@@ -2024,7 +2038,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
         return done.Task;
     }
 
-    /// <summary>A press on one of the app's three replies of a request with no options of its own ("Done", "Not now",
+    /// <summary>A press on one of the app's three replies of a request with no options of its own ("Done", "Skip",
     /// "Tell me more"): its words are the answer, with the files of the request's box, and they go at once by the path of
     /// a typed answer (<see cref="AnswerAsync"/>: the outbox, its receipt and its retry). The owner, 18 November 2026: "If
     /// I click done, I want to send it directly! not paste it into the text input!". The words take the place of the
@@ -2341,6 +2355,12 @@ public sealed partial class OwnerStore : IAsyncDisposable
             (fleet.Needs.FirstOrDefault(x => x.Id == talk.Target)?.Clarifies(fleet) != true ||
              s.AnswersTaken.ContainsKey(talk.Target) || NeedClarify.Length(text) > NeedClarify.Most))
             return null;
+        // **a card set aside** (owner feature `need_later`): an open card of this reading, whose answer of his is neither in
+        // the outbox nor taken by the hub (the hub refuses a closed card, 409)
+        if (command is { Kind: OwnerCommand.LaterKind } later &&
+            (!fleet.Needs.Any(x => x.Id == later.Target && x.IsOpen) || s.HasPendingAnswer(later.Target) ||
+             s.AnswersTaken.ContainsKey(later.Target)))
+            return null;
         // **a card with steps** (owner feature `need_steps`): the presses go only to a card that draws its questions, each
         // within its question's options and the first one going on; a whole press carries no words and no file, and the
         // presses before his words carry his words (the hub refuses each other body, 400, and nothing is written)
@@ -2448,6 +2468,46 @@ public sealed partial class OwnerStore : IAsyncDisposable
     private static StoreState RemoveFromOutbox(StoreState s, Guid requestId) =>
         ApplyLoadedOutbox(s, s.OutboxRequests.Where(r => r.RequestId != requestId).ToList());
 
+    /// <summary>**The Laters whose time passed on the hub leave the outbox** (owner feature `need_later`; the verdict's
+    /// should 1), at each reading: one that did not go (no receipt, a send that an error stopped, or one that a start found)
+    /// would keep its line, and a Try again would get the hub's 400 for a past time, while its card is back on every
+    /// device (<see cref="StoreState.LaterOnTheirWay"/>). One that a send carries now leaves at that send
+    /// (<see cref="DrainScopeAsync"/>). A refused one keeps its refusal's line until his Discard, as every refusal.</summary>
+    private void DropPastLaters()
+    {
+        var s = State;
+        if (s.Fleet is not { } fleet) return;
+        foreach (var request in s.OutboxRequests.ToList())
+            if (request is { Refusal: null, Command: { Kind: OwnerCommand.LaterKind } later } && later.Until <= fleet.Time)
+                DropLater(request, sending: false);
+    }
+
+    /// <summary>A Later whose time passed leaves the outbox with no line, in one step with its file, and its write hears
+    /// that it went (its card is back, which is its sign). <paramref name="sending"/>: the send that holds its scope drops
+    /// it; else one that a send carries now stays for that send. False when the outbox cannot clear it: it stays, and the
+    /// next reading tries again.</summary>
+    private bool DropLater(PendingRequest request, bool sending)
+    {
+        var dropped = false;
+        try
+        {
+            Update(x =>
+            {
+                if (FindRequest(x, request.RequestId) is null || (!sending && x.IsSendingIn(request.Scope))) return x;
+                outbox.Clear(request.RequestId);
+                dropped = true;
+                var after = RemoveFromOutbox(x, request.RequestId);
+                return after with { SendError = HasStalledRequests(after) ? after.Pending?.Refusal ?? after.SendError : null };
+            });
+        }
+        catch (Exception e) when (e is IOException or OutboxException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        if (dropped) Settle(request.RequestId, null);
+        return true;
+    }
+
     private static PendingRequest? FindRequest(StoreState s, Guid requestId)
     {
         foreach (var lane in s.OutboxLanes.Values)
@@ -2501,6 +2561,14 @@ public sealed partial class OwnerStore : IAsyncDisposable
     /// or the words of a failure to save it.</summary>
     private readonly record struct Queued(long Claim, Task<string?>? Done, string? Failure);
 
+    /// <summary>**Words that a refusal of login text took from their box while their write waited go nowhere**
+    /// (<see cref="RejectSecret"/>): a request with words whose write began before that refusal (<paramref name="scrub"/>,
+    /// the count of refusals at its start, against <paramref name="scrubs"/>, the count now). A Later's words are the
+    /// app's own ("Back at 18:00"), which no box held, so a refusal in another scope while it waited for its turn takes no
+    /// Later (owner feature `need_later`).</summary>
+    internal static bool RefusedForScrub(PendingRequest request, long scrub, long scrubs) =>
+        request.LaterNeed is null && request.Text.Length > 0 && scrub != scrubs;
+
     /// <summary>Saves <paramref name="request"/> in the outbox and puts it at the end of its scope's lane, in one step with
     /// the state under the store's lock, and only at its write's turn in its scope (<see cref="TakeTurn"/>). Its place in
     /// the line ends here, so the next write of the scope follows it while it goes, and a write of another scope never
@@ -2521,7 +2589,7 @@ public sealed partial class OwnerStore : IAsyncDisposable
             // the words of a box's draft that changed since this turn read them (he typed): the write reads them again
             if (reads is not null && reads(state)?.Trim() != request.Text) return null;
             // words that a refusal of login text took from their box while this write waited go nowhere (RejectSecret)
-            if (request.Text.Length > 0 && scrub != draftScrubs) return new Queued(0, null, SecretRefused);
+            if (RefusedForScrub(request, scrub, draftScrubs)) return new Queued(0, null, SecretRefused);
             if (request.Hub != state.Hub || request.Database != state.Fleet?.Db)
                 return new Queued(0, null, StoreState.ConnectionChanged);
             if (request.Attachments.Count > 0)
@@ -2738,6 +2806,14 @@ public sealed partial class OwnerStore : IAsyncDisposable
                     }
                     head = lane[0];
                     withKey = key;
+                }
+                // a card set aside whose time passed on the hub is back on every device: its Later never goes (the hub
+                // refuses a past time, 400), and leaves with no line (the verdict's should 1)
+                if (head.Command is { Kind: OwnerCommand.LaterKind } later && later.Until <= State.HubNow(clock.Now))
+                {
+                    if (DropLater(head, sending: true)) continue;
+                    lock (gate) woken = ReleaseLocked(scope, claim);
+                    break;
                 }
                 var (went, words) = await TransmitHeadAsync(head, withKey);
                 if (!went)
@@ -3027,6 +3103,9 @@ public sealed partial class OwnerStore : IAsyncDisposable
                 else if (!Holds(request, y.Items(name)))
                     y = y with { Delivered = request };
             }
+            // a card set aside stays aside from the receipt until a reading has it (StoreState.LaterTaken)
+            if (request.Command is { Kind: OwnerCommand.LaterKind } setAside)
+                y = y with { LaterTaken = y.LaterTaken.SetItem(setAside.Target, setAside.Until) };
             var after = RemoveFromOutbox(y, request.RequestId);
             if (fromRead && after.PendingIn(request.Scope) is { Refusal: null } next)
             {

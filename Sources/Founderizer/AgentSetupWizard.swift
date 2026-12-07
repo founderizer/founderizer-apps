@@ -60,39 +60,23 @@ struct AgentSetupWizard: View {
     private var team: TeamSnapshot? {
         get { store.reading("team.snapshot") } nonmutating set { store.keep(newValue, as: "team.snapshot") }
     }
-    /// The other provider he chose on this visit, until the agent runs it.
-    @State private var switchingTo: String?
-    /// **The command that gives a manager with no server its server and its provider** went on this visit, by itself
-    /// (`placeChosen`): once, and again only by a press on a provider.
-    @State private var placeAsked = false
-    /// The hub refused that command, or did not answer it: the provider's page shows again with its words, where a press
-    /// tries again.
-    @State private var placeRefused = false
+    /// The other provider he chose on this visit, until the agent runs it, and whether this visit asked the switch.
+    @State private var switchAsk = SetupSwitchAsk.none
+    /// **The command that gives a manager with no server its server and its provider** (`placeChosen`): by itself once
+    /// the server and the provider are there, once for each server, and again only by a press on a provider.
+    @State private var placeAsk = SetupPlaceAsk.notAsked
     /// This view's own mark for the page that it tells the store (`WizardPages.tell`, `gone`).
     @State private var placeMark = UUID()
     /// A request is on its way.
     @State private var busy = false
     /// The hub's own words when it refused a step. They stay until the next step.
     @State private var refusal: String?
-    /// He opened the provider's page, so the step after it (Claude Code's code) is the one in front of him.
-    @State private var opened = false
-    /// His press on a card, on this visit, asked for the sign-in that comes now or after its install or preparation:
-    /// its page opens by itself, once (`AgentSetupFlow.opensByItself`).
-    @State private var askedSignIn = false
+    /// The sign-in's page of this visit: his press that asked for it, whether he opened the provider's page, and the
+    /// code that went (`SetupSignInAsk`).
+    @State private var signInAsk = SetupSignInAsk()
     @State private var code = ""
-    /// The code went to the hub, so the page says "Signing in" until the machine's reading moves on: the sign-in's own
-    /// time (`updated_at`) when it went, or nil. A sign-in that waits for a code again since then lost it on the way
-    /// (`MachineLogin.codeOnItsWay`), and the page asks for it again.
-    @State private var sentFrom: Double?
-    /// The activation is on its way to the hub.
-    @State private var activating = false
-    /// The machine check this visit asked for, by the check it followed, so each one is asked once.
-    @State private var askedCheck: Int?
-    /// This visit asked the hub to activate the agent: once, and again only by Try again.
-    @State private var askedActivation = false
-    /// The hub took the activation: the page waits for the state that says so.
-    @State private var activated = false
-    @State private var askedSwitch = false
+    /// The machine check and the activation that this visit asked by itself, each once, and again only by Try again.
+    @State private var activationAsk = SetupActivationAsk()
     /// The hub's features at this visit's first read, which decide if the name and the servers come first: a hub that
     /// gets them while the server's page shows does not take that page away from under his hands.
     @State private var startFeatures: [String]?
@@ -106,8 +90,9 @@ struct AgentSetupWizard: View {
     /// The reads of this visit, one after the other, that had no list of the hub's servers while the hub answered its
     /// state: after `unreadReadsMost` of them the moving title says so.
     @State private var unreadReads = 0
-    /// The page itself moves the slider to the kept step now, which is no move of his.
-    @State private var standsOnKept = false
+    /// The step that the page itself moved the slider to (`stand`), which is no move of his: only a change to exactly
+    /// that step is the page's own, so a change that SwiftUI did not report leaves no mark to swallow his next move.
+    @State private var standingOn: ServersStep?
     /// The rename of this page's Continue is on its way or done: the page stays the name's until the view of the
     /// manager's new name takes its place, so that no slider shows for a moment under the old name.
     @State private var renaming = false
@@ -177,34 +162,43 @@ struct AgentSetupWizard: View {
         // With no server yet: its name where the hub can rename it, its provider, the fleet's servers where the hub has
         // that part, then its server, and the install that the server and the provider start together.
         if line?.placed == false {
-            return start.page(renaming: renaming, provider: store.chosenProvider(agent), placeOn: placeOn, refused: placeRefused)
+            return start.page(renaming: renaming, provider: store.chosenProvider(agent), placeOn: placeOn, refused: placeAsk.refused)
         }
         if modelProvider != nil { return AgentSetupFlow.accountPage(job: job, runtime: runtime) }
-        return AgentSetupFlow.page(runtime: runtime, job: job, machine: machine, switchingTo: switchingTo)
+        return AgentSetupFlow.page(runtime: runtime, job: job, machine: machine, switchingTo: switchAsk.provider)
     }
 
     var body: some View {
         Group {
-            // Add server's own pages, which are a setup page of their own.
-            if readingsCurrent, page == .server { serverStep } else { steps }
+            // Add server's own pages, which are a setup page of their own, and which say themselves whether they stand
+            // on their first page (`SetupFirstPage`); and **"Adding Juno", as Add agent said it, until the page can
+            // draw** (fix round 3, item 12), as a page of its own with its bar, as Add agent's, its making going on from
+            // where Add agent's stood (`SignalAddingPage`).
+            if readingsCurrent, page == .server { serverStep }
+            else if !readingsCurrent, store.addedAgent == agent {
+                SignalAddingPage(agent: agent, title: String(l10n: "Adding \(name)"), begins: false,
+                                 leave: { store.closeWizard() })
+            } else {
+                // "Name your manager" is this setup's first page, with no Back: Esc closes the wizard there, as on Add
+                // server's first page (the owner's yes of 12 November 2026: "On the first page, it closes the wizard.").
+                steps.preference(key: SetupFirstPage.self, value: readingsCurrent && page == .name)
+            }
         }
         .animation(.easeInOut(duration: 0.18), value: page)
         .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent)") { await poll() }
         .onChange(of: page) { before, now in
-            opened = false; code = ""; sentFrom = nil
+            code = ""
             // The words of a stop on the name's page or on the slider's are about that page.
             if before == .name || before == .servers { refusal = nil }
-            // His press asked for the sign-in at the end of these pages, and for nothing after they end.
-            switch now {
-            case .installing, .switching, .signIn: break
-            default: askedSignIn = false
-            }
+            signInAsk.pageChanged(to: now)
         }
         // What stopped a step of the slider is about that step: another step takes its line away.
         // His move of the slider takes the words of a stop away, which were about the step before it. The page's
         // own move to the kept step (`stand`) is none of his, and leaves the words of a stop that the store kept.
-        .onChange(of: step) {
-            if standsOnKept { standsOnKept = false; return }
+        .onChange(of: step) { _, now in
+            let own = standingOn == now
+            standingOn = nil
+            if own { return }
             share.words = nil
             if page == .servers { refusal = nil }
         }
@@ -215,9 +209,6 @@ struct AgentSetupWizard: View {
             store.wizardPages.tell(agentSetup: now.map { .init(agent: agent, page: $0) }, by: placeMark)
         }
         .onDisappear { store.wizardPages.gone(placeMark) }
-        // "Name your manager" is this setup's first page, with no Back: Esc closes the wizard there, as on Add
-        // server's first page (the owner's yes of 12 November 2026: "On the first page, it closes the wizard.").
-        .preference(key: SetupFirstPage.self, value: readingsCurrent && page == .name)
         .accessibilityIdentifier("agent-setup")
     }
 
@@ -260,15 +251,9 @@ struct AgentSetupWizard: View {
         } step: {
             Group {
                 if !readingsCurrent {
-                    if store.addedAgent == agent {
-                        // **"Adding Juno", as Add agent said it, until the page can draw** (fix round 3, item 12).
-                        SetupStep(title: String(l10n: "Adding \(name)"), waits: true) {
-                            AgentGlyph(name: agent, size: GlyphSize.making, making: String(l10n: "Adding \(name)"))
-                        }
-                    } else {
-                        // Nothing for a second: the page it opens on comes with the first readings.
-                        Held(since: began) { settingUp }
-                    }
+                    // Nothing for a second: the page it opens on comes with the first readings ("Adding Juno" stands
+                    // in `body`).
+                    Held(since: began) { settingUp }
                 } else {
                     switch page {
                     case .name: NameManagerPage(name: $typedName, stopped: refusal, busy: busy) { Task { await takeName() } }
@@ -317,9 +302,9 @@ struct AgentSetupWizard: View {
     private var title: String {
         switch page {
         case .name: String(l10n: "Name your manager")
-        case .servers: String(l10n: "Your fleet's servers")
+        case .servers: String(l10n: "Your team’s servers")
         case .server: String(l10n: "\(name)'s server")
-        case .provider: String(l10n: "\(name)'s AI provider")
+        case .provider: String(l10n: "\(name)’s AI provider")
         // The step of the server's job that runs is the bar under it (`SetupStepsBar`), never a number in it.
         case .installing(let provider): AgentSetupFlow.installing(modelProvider?.label ?? providerName(provider), on: serverName)
         case .switching: String(l10n: "Setting up \(name)")
@@ -527,7 +512,7 @@ struct AgentSetupWizard: View {
         let prompt = job?.state == "needs_owner" ? job?.prompt : nil
         let link = prompt?.signInURL ?? login?.signInURL
         let shown = prompt?.deviceCode ?? login?.deviceCode
-        if login?.codeOnItsWay(sentFrom: sentFrom) == true || login?.state == "signing_in" {
+        if login?.codeOnItsWay(sentFrom: signInAsk.sentFrom) == true || login?.state == "signing_in" {
             // A wait names what it waits for (B-ONB-5, fix round 2): "Signing in to Claude Code".
             SetupStep(title: String(l10n: "Signing in to \(providerName(provider))"), waits: true) { mark(provider) } content: { refused }
         } else if let link {
@@ -545,15 +530,31 @@ struct AgentSetupWizard: View {
                 refused
             }
             // **His press on the card was the press to sign in**: its page opens as soon as the machine prints its link.
-            .task(id: "\(link.absoluteString) \(askedSignIn)") {
-                if AgentSetupFlow.opensByItself(askedHere: askedSignIn, opened: opened, link: link) { openSignIn(link, code: shown) }
+            .task(id: "\(link.absoluteString) \(signInAsk.askedHere)") {
+                if AgentSetupFlow.opensByItself(askedHere: signInAsk.askedHere, opened: signInAsk.opened, link: link) {
+                    openSignIn(link, code: shown)
+                }
             }
+        } else if let failed = signInFailed {
+            // The sign-in of this job failed on the machine, and the job still waits for it (a hub or a server from
+            // before the job's own stop): why, in orange, and no moving title that waits for nothing.
+            SetupStep(title: title) { mark(provider) } content: { SetupWarning(refusal ?? failed) }
         } else {
             SetupStep(title: login?.isSigningOut == true ? String(l10n: "Signing out of \(providerName(provider))") : String(l10n: "Starting the sign-in"),
                       waits: true) {
                 mark(provider)
             } content: { refused }
         }
+    }
+
+    /// **Why the sign-in of the job that waits for it failed**, or nil: the job waits for the owner, no sign-in of the
+    /// machine is open, and the machine's last one, which began with this job and is of its provider, failed (not one
+    /// that only waited too long for him, `MachineLogin.reason`). A hub that fails the job at once never shows it.
+    private var signInFailed: String? {
+        guard let job, job.state == "needs_owner", login == nil, let last = machine?.login, last.started_at >= job.created,
+              job.runtime == nil || last.runtime == job.runtime
+        else { return nil }
+        return last.reason
     }
 
     /// The hub's own words when it refused a step, in orange under it.
@@ -565,8 +566,7 @@ struct AgentSetupWizard: View {
     /// his press on the card. Once open, his press asks for nothing more.
     private func openSignIn(_ link: URL, code shown: String?) {
         if let shown { copyMessage(shown) }
-        opened = true
-        askedSignIn = false
+        signInAsk.openedPage()
         NSWorkspace.shared.open(link)
     }
 
@@ -605,12 +605,12 @@ struct AgentSetupWizard: View {
     }
 
     private var activationState: ActivationState {
-        if busy || activating || checking || loading { return .runs }
+        if busy || activationAsk.activating || checking || loading { return .runs }
         if let refusal { return .stopped(refusal) }
         if let installStopped { return .stopped(installStopped) }
-        if permits { return askedActivation && !activated ? .stopped(nil) : .runs }
+        if permits { return activationAsk.activation == .notTaken ? .stopped(nil) : .runs }
         // The check goes next, or it has no answer yet.
-        guard let asked = askedCheck, let check = machine?.check, check.id > asked, !check.isPending else { return .runs }
+        guard let asked = activationAsk.check, let check = machine?.check, check.id > asked, !check.isPending else { return .runs }
         return .stopped(checked ? AgentSetupFlow.blocker(machine?.verify) : check.detail)
     }
 
@@ -642,7 +642,8 @@ struct AgentSetupWizard: View {
             // This Mac keeps the provider until the server is there, and the server's page or the slider's is next.
             // With the server there already, the command goes now.
             store.noteProvider(provider, for: agent)
-            placeRefused = false
+            // His press asks again: also when the server is not there yet, whose coming then sends it by itself.
+            placeAsk = .notAsked
             await placeChosen(database: database)
             await read()
             return
@@ -650,15 +651,15 @@ struct AgentSetupWizard: View {
         let start = AgentSetupFlow.start(chosen: provider, runtime: runtime, job: job, machine: machine)
         switch start {
         case .activate:
-            switchingTo = nil
+            switchAsk = .none
         case .signIn:
-            switchingTo = nil
+            switchAsk = .none
             switch await store.save(.machineSignin(agent: agent, runtime: provider, replace: false)) {
             case .saved, .unconfirmed, .behind: break      // .behind: only with queue false
             case .refused(let words), .conflict(let words): refusal = words
             }
         case .installAgain:
-            switchingTo = nil
+            switchAsk = .none
             guard let server = server?.name else { refusal = String(l10n: "Founderizer cannot read \(name)'s server now."); break }
             // Its first server's install again: the same command, on the same server, with the provider it has.
             if placing { await place(on: server, runtime: provider, database: database); break }
@@ -671,17 +672,20 @@ struct AgentSetupWizard: View {
             } catch let HubError.refusal(refused) { refusal = refused.words }
             catch { refusal = String(l10n: "The hub has not answered. Try again.") }
         case .prepare:
-            switchingTo = provider; askedSwitch = false
+            switchAsk = .to(provider, asked: false)
             // Signed in there already: nothing to prepare, the switch goes now.
             if teamLine?.runtime_switch?.to == provider, teamLine?.runtime_switch?.ready == true { break }
-            guard let server = server?.name else { refusal = String(l10n: "Founderizer cannot read \(name)'s server now."); break }
+            // With no server read, nothing is prepared, and the page that waits for the switch would wait for good.
+            guard let server = server?.name else {
+                refusal = String(l10n: "Founderizer cannot read \(name)'s server now."); switchAsk = .none; break
+            }
             do {
                 _ = try await HubClient().prepareServerRuntime(hub: store.hub, database: database, client: store.installation,
                                                                server: server, agent: agent, runtime: provider)
-            } catch let HubError.refusal(refused) { refusal = refused.words; switchingTo = nil }
-            catch { refusal = String(l10n: "The hub has not answered. Try again."); switchingTo = nil }
+            } catch let HubError.refusal(refused) { refusal = refused.words; switchAsk = .none }
+            catch { refusal = String(l10n: "The hub has not answered. Try again."); switchAsk = .none }
         }
-        askedSignIn = start.signsIn && refusal == nil
+        signInAsk.askedHere = start.signsIn && refusal == nil
         await read()
     }
 
@@ -690,10 +694,10 @@ struct AgentSetupWizard: View {
     /// no answer, shows the provider's page again with the words of it.
     private func placeChosen(database: String) async {
         guard line?.placed == false, let provider = store.chosenProvider(agent), let placeOn else { return }
-        placeAsked = true
+        placeAsk = .asked(on: placeOn, refused: false)
         await place(on: placeOn, runtime: provider, database: database)
-        placeRefused = refusal != nil
-        askedSignIn = refusal == nil            // its install ends in his sign-in
+        placeAsk = .asked(on: placeOn, refused: refusal != nil)
+        signInAsk.askedHere = refusal == nil            // its install ends in his sign-in
     }
 
     /// **Its server and its provider, in one command** (owner API 1.82): the hub sets its server and, for the other
@@ -728,14 +732,16 @@ struct AgentSetupWizard: View {
 
     /// Claude Code's code, to the machine, and then forgotten here.
     private func send() {
-        guard let login, !login.codeOnItsWay(sentFrom: sentFrom), let ready = MachineLogin.code(code) else { return }
-        busy = true; refusal = nil; sentFrom = login.updated_at
+        // One request of this page at a time: a code pasted while another request goes waits for none.
+        guard !busy, let login, !login.codeOnItsWay(sentFrom: signInAsk.sentFrom), let ready = MachineLogin.code(code)
+        else { return }
+        busy = true; refusal = nil; signInAsk.sentFrom = login.updated_at
         Task {
             defer { busy = false }
             // (the words of this code's own request, never another lane's: R23)
             let sent = await store.commandOutcome(.machineSigninCode(agent: agent, code: ready))
             if !sent.confirmed {
-                sentFrom = nil
+                signInAsk.sentFrom = nil
                 refusal = sent.words ?? String(l10n: "The code did not reach the hub. Paste it again.")
             }
             code = ""
@@ -747,7 +753,7 @@ struct AgentSetupWizard: View {
         guard !busy else { return }
         busy = true; refusal = nil
         defer { busy = false }
-        askedCheck = machine?.check?.id ?? 0
+        activationAsk.askCheck(after: machine?.check?.id ?? 0)
         switch await store.save(.machineCheck(agent: agent)) {
         case .saved, .unconfirmed, .behind: break      // .behind: only with queue false
         case .refused(let words), .conflict(let words): refusal = words
@@ -758,18 +764,22 @@ struct AgentSetupWizard: View {
     /// Activation against the newest team.json: the hub takes it only after a passed check of the saved settings. The
     /// chat comes back by itself when the state says the agent is active.
     private func activate() async {
-        guard !busy, permits, let database = store.state?.db else { return }
-        busy = true; activating = true; refusal = nil
-        defer { busy = false; activating = false }
+        guard !busy, permits, let database = store.state?.db, activationAsk.askActivation() else { return }
+        busy = true; refusal = nil
+        defer { busy = false }
+        var taken = false
         do {
             let team = try await HubClient().team(hub: store.hub, database: database)
             switch await store.save(.agentActivation(agent: agent, sha256: team.sha256, active: true)) {
-            case .saved: activated = true
-            case .behind: break               // only with queue false
+            case .saved: taken = true
             case .refused(let words), .conflict(let words): refusal = words
-            case .unconfirmed: refusal = String(l10n: "The hub has not answered. The request line at the bottom of the window can try again.")
+            // `.behind` comes only with queue false; it is said as a request that waits too, never as a stop with no
+            // words.
+            case .unconfirmed, .behind:
+                refusal = String(l10n: "The hub has not answered. The request line at the bottom of the window can try again.")
             }
         } catch { refusal = String(l10n: "Founderizer cannot read the team now. Try again.") }
+        activationAsk.answered(taken: taken)
         await store.refresh()
         await read()
     }
@@ -796,8 +806,8 @@ struct AgentSetupWizard: View {
         unreadReads = 0
         guard store.canWrite else { return }
         // A manager with no server whose provider he chose and whose server is there now: the command that gives both
-        // goes by itself, once on this visit (`placeChosen`).
-        if line?.placed == false, !placeAsked, !placeRefused, store.chosenProvider(agent) != nil, placeOn != nil,
+        // goes by itself, once on this visit for each server (`placeChosen`).
+        if line?.placed == false, placeAsk.server != placeOn, store.chosenProvider(agent) != nil, placeOn != nil,
            let database = store.state?.db {
             busy = true; refusal = nil
             defer { busy = false }
@@ -808,49 +818,57 @@ struct AgentSetupWizard: View {
         }
         // Once on each visit: a check that fails or an activation the hub refuses is asked again only by Try again.
         if page == .activate, !signingInAgain, !placing, !checking, !loading, refusal == nil, installStopped == nil {
-            if permits, !askedActivation {
-                askedActivation = true
+            if permits, activationAsk.activation == .notAsked {
                 await activate()
                 return
             }
-            if !permits, askedCheck == nil {
+            if !permits, activationAsk.check == nil {
                 await check()
                 return
             }
         }
-        guard let switchingTo else { return }
-        if !askedSwitch, runtime != switchingTo, teamLine?.runtime_switch?.to == switchingTo,
+        guard case .to(let switchingTo, let asked) = switchAsk else { return }
+        if !asked, runtime != switchingTo, teamLine?.runtime_switch?.to == switchingTo,
            teamLine?.runtime_switch?.ready == true, let sha256 = team?.sha256 {
-            askedSwitch = true; busy = true
+            switchAsk = .to(switchingTo, asked: true); busy = true
             defer { busy = false }
             let sent = await store.commandOutcome(.agentRuntime(agent: agent, sha256: sha256, runtime: switchingTo))
             if !sent.confirmed {
                 refusal = sent.words ?? String(l10n: "The switch was not confirmed.")
-                self.switchingTo = nil
+                switchAsk = .none
             }
             await store.refresh()
             return
         }
         // The agent runs the provider it was switched to: the switch is over.
         if runtime == switchingTo, machine?.runtime.name == switchingTo, machine?.settings_pending == false {
-            self.switchingTo = nil
+            switchAsk = .none
+            return
+        }
+        // **A switch that the hub holds back for a reason that no setup of the provider fixes**
+        // (`SetupSwitchAsk.heldBack`): the page said "Setting up" for good. The hub's own reason stands on the page
+        // under it, where a press asks again.
+        if !asked, let readiness = teamLine?.runtime_switch,
+           SetupSwitchAsk.heldBack(to: switchingTo, runtime: runtime, job: job, machine: machine, readiness: readiness) {
+            refusal = readiness.rowReasons(current: runtime, machine: serverName, agent: agent).first
+            switchAsk = .none
         }
     }
 
     /// The reads with no list of the hub's servers after which the page says so.
     private static let unreadReadsMost = 8
 
-    /// The page's own move of the slider to the step that the hub keeps (`standsOnKept`).
+    /// The page's own move of the slider to the step that the hub keeps (`standingOn`).
     private func stand(on kept: ServersStep) {
         guard step != kept else { return }
-        standsOnKept = true
+        standingOn = kept
         step = kept
     }
 
     /// After a stop: the check and the activation run again by themselves, as on a first visit; a stopped install of
     /// an agent on a key or a model server runs again first, on the same account.
     private func tryAgain() {
-        refusal = nil; askedCheck = nil; askedActivation = false; activated = false
+        refusal = nil; activationAsk = SetupActivationAsk()
         if installStopped != nil { Task { await installAgain() }; return }
         // **A check that found no key gives the grant again first** (review M4), under the hood: a grant that failed
         // after the add left team.json and the vault without it. Then the check, as on a first visit.
@@ -917,7 +935,7 @@ struct AgentSetupWizard: View {
             // Signed in again, or its session runs: the state's own reading of it ends these pages (`AgentSetupFlow.shows`).
             if page == .activate, signingInAgain || placing { await store.refresh() }
             await follow()
-            let quick = running || switchingTo != nil || checking || page == .activate || page == .servers
+            let quick = running || switchAsk != .none || checking || page == .activate || page == .servers
             do { try await store.nap(quick ? 2 : 5) } catch { return }
         }
     }
@@ -933,5 +951,103 @@ struct AgentSetupWizard: View {
         if let nextServers { servers = nextServers }
         if let nextMachines { machines = nextMachines }
         if let nextTeam { team = nextTeam }
+    }
+}
+
+// MARK: - what one visit of the setup asked by itself
+
+/// **The command that gives a manager with no server its server and its provider, on one visit**
+/// (`AgentSetupWizard.placeChosen`). A press on a provider makes it `notAsked` again, also while the server is not there
+/// yet: a press that found no server left the visit `asked` before, and the server that joined then got nothing. It
+/// goes by itself once for each server: a server that joins after the hub refused the first one gets its own, where the
+/// visit stood `asked` and the new server got nothing.
+enum SetupPlaceAsk: Equatable {
+    /// It goes by itself as soon as the server and the provider are there.
+    case notAsked
+    /// It went, for the server `on`. `refused`: the hub refused it or did not answer, and the provider's page shows
+    /// again with its words, where a press tries again.
+    case asked(on: String, refused: Bool)
+
+    /// The server that it went for, or nil.
+    var server: String? { if case .asked(let server, _) = self { server } else { nil } }
+    var refused: Bool { if case .asked(_, refused: true) = self { true } else { false } }
+}
+
+/// **The other provider that he chose on one visit, until the agent runs it**, and whether the visit asked the hub
+/// to switch to it: a switch is asked once, and only of a provider that is chosen.
+enum SetupSwitchAsk: Equatable {
+    case none
+    case to(String, asked: Bool)
+
+    var provider: String? { if case .to(let provider, _) = self { provider } else { nil } }
+
+    /// **A switch to the other provider that the hub holds back for a reason that no setup of that provider fixes**
+    /// (`RuntimeSwitch.needsSetup`: the agent is busy, the other provider cannot do all that it does, its chat is not
+    /// linked): nothing on the server goes on for it, and `.switching` would wait for good. Not while an install, a
+    /// preparation or a sign-in goes on, while the hub names a step of the provider's setup (a preparation that ended
+    /// waits for the server's next reading), while the agent's settings load (`settings_pending`), nor with no reason.
+    static func heldBack(to switchingTo: String, runtime: String, job: ServerJob?, machine: MachineStatus?,
+                         readiness: RuntimeSwitch?) -> Bool {
+        guard runtime != switchingTo, job?.isOpen != true, machine?.login?.isOpen != true, let readiness,
+              readiness.to == switchingTo, !readiness.ready, !readiness.needsSetup, !readiness.missing.isEmpty else { return false }
+        return !readiness.missing.contains("settings_pending")
+    }
+}
+
+/// **The sign-in's page of one visit**: his press on a card that asked for it (its page opens by itself, once:
+/// `AgentSetupFlow.opensByItself`), whether he opened the provider's page, and the code that went: the sign-in's own
+/// time (`updated_at`) when it went (`MachineLogin.codeOnItsWay`). A sign-in that waits for a code again since then lost
+/// it on the way, and the page asks for it again.
+struct SetupSignInAsk: Equatable {
+    var askedHere = false
+    private(set) var opened = false
+    var sentFrom: Double?
+
+    /// He opened the provider's page: his press asks for nothing more.
+    mutating func openedPage() { opened = true; askedHere = false }
+
+    /// Another page: nothing of the page before is in front of him. His press asked for the sign-in at the end of the
+    /// install, the switch and the sign-in, and for nothing after they end.
+    mutating func pageChanged(to page: AgentSetupPage) {
+        opened = false; sentFrom = nil
+        switch page {
+        case .installing, .switching, .signIn: break
+        default: askedHere = false
+        }
+    }
+}
+
+/// **The machine check and the activation that one visit asks by itself** (`AgentSetupWizard.follow`): each once, and
+/// again only by Try again, which starts a new value. The ask to activate is one of four, so that an ask that is on
+/// its way, taken or not taken cannot be two at once.
+struct SetupActivationAsk: Equatable {
+    enum Activation: Equatable {
+        case notAsked
+        /// On its way to the hub.
+        case sending
+        /// The hub took it: the page waits for the state that says the agent is active.
+        case taken
+        /// The hub refused it or did not answer: the page stops with the words of it.
+        case notTaken
+    }
+
+    /// The machine check that this visit asked for, by the check that it followed.
+    private(set) var check: Int?
+    private(set) var activation = Activation.notAsked
+
+    var activating: Bool { activation == .sending }
+
+    mutating func askCheck(after newest: Int) { check = newest }
+
+    /// The ask to activate goes: false when this visit asked already.
+    mutating func askActivation() -> Bool {
+        guard activation == .notAsked else { return false }
+        activation = .sending
+        return true
+    }
+
+    mutating func answered(taken: Bool) {
+        guard activation == .sending else { return }
+        activation = taken ? .taken : .notTaken
     }
 }

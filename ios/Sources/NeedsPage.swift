@@ -17,11 +17,10 @@ import UIKit
 struct NeedsPage: View {
     let store: MobileStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The items on the page: the open ones, and an answered one while it folds away. nil before the page first shows,
-    /// so its first frame draws the store's own list.
-    @State private var shown: [OwnerNeed]?
-    /// The answered items that fold away now.
-    @State private var folding: Set<Int> = []
+    /// **The items on the page, and where each stands** (`NeedsList`): the open ones, and an answered one while it stands
+    /// with its check and then folds away; none before the page first shows, so its first frame draws the store's own
+    /// list. With them the page keeps his answer to each item and when the hub took it (below).
+    @State private var list = NeedsList()
     /// **His answer to each item on the page, from the frame the hub's request for it began, and when the hub took it**
     /// (the owner's yes of 11 November 2026 to its moving picture: "Yes, build it"): the item shows it, takes no more
     /// touch, and folds 0.78 s after the hub took it at the earliest, so that he sees his answer taken: an option that
@@ -32,12 +31,9 @@ struct NeedsPage: View {
     /// request for its item or a change of generation, and one on its way while a send carries it; the page keeps its
     /// copy until the fold ends. **Before that, his answer waits 5 seconds on its folded card,
     /// with Undo** (`MobileStore.hold`; his "Yes, Undo there too" of 21 November 2026): the item stays.
-    @State private var given: [Int: MobileStore.GivenAnswer] = [:]
-    @State private var givenAt: [Int: ContinuousClock.Instant] = [:]
-    /// An answer of his folded the items that went last: the mark of "Nothing needs you" then draws itself.
-    @State private var folded = false
-    /// One more for each answer that he gives while the page shows: its soft tap.
-    @State private var taps = 0
+    /// (`NeedsList.answers`; `NeedsList.foldedByAnswer`: an answer of his folded the items that went last, so the mark of
+    /// "Nothing needs you" then draws itself; `NeedsList.taps`: one more for each answer that he gives while the page
+    /// shows, its soft tap.)
     /// The column of a task's mark, as on a task's row: it grows with the mark.
     @ScaledMetric(relativeTo: .title3) private var markWidth: CGFloat = 22
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -56,7 +52,7 @@ struct NeedsPage: View {
         let going = goingAnswers
         let active = store.activeOpenNeeds
         let openIDs = Set(active.map(\.id))
-        let drawn = Self.drawn(shown ?? active, open: active)
+        let drawn = Self.drawn(list.needs ?? active, open: active)
         // The page's least height in this frame (`foldLeast`), read where it draws: it comes in the frame that an item
         // begins to fold, and in that frame's layout.
         let floor = foldLeast(drawn, going: going, open: openIDs)
@@ -71,8 +67,8 @@ struct NeedsPage: View {
                             .padding(.horizontal, 16).padding(.vertical, 12)
                     }
                     ForEach(drawn) { need in
-                        let folds = folding.contains(need.id)
-                        let answer = Self.kept(given[need.id], of: need.id, going: going, open: openIDs)
+                        let folds = list.folds(need.id)
+                        let answer = Self.kept(list.answers[need.id]?.given, of: need.id, going: going, open: openIDs)
                         // **An answered item folds away** (items 76 and 95): its height goes to nothing over 250 ms,
                         // easing out, its content clipped to what is left of it and fading, and the items under it rise
                         // into the room it frees, never over it.
@@ -183,8 +179,9 @@ struct NeedsPage: View {
             if phase == .idle { settleFoldRoom(proxy) }
         }
         .onAppear {
-            if shown == nil { shown = store.activeOpenNeeds }
             foldBox.onScreen = true
+            list.appear(open: store.activeOpenNeeds)
+            follow(quiet: true)
         }
         // a page that comes on screen again has no room of an item that folded before, and its looks only prime while
         // it is off screen
@@ -194,39 +191,39 @@ struct NeedsPage: View {
             foldBox.onScreen = false
             // (a phase that he left in a motion never comes back to idle on this page)
             foldBox.moves = false
+            // **The folds that run end with the page's leave** (#185): each item that left the hub's list goes at
+            // once, and no wait of a fold goes on behind another tab.
+            foldBox.endWaves()
+            Self.still { list.settle(open: store.activeOpenNeeds) }
             if had { Self.still { foldDraw &+= 1 } }
         }
+        // **The page follows the store from one place** (`follow`, `NeedsList.follow`): each reading, each change of the
+        // hub's list and each change of his answers brings the whole of what the store has now, so a call that SwiftUI
+        // dropped (it drops a call of one onChange that comes after others in one frame) is made good by the next one.
         // **The copies that the page keeps follow each reading** (review B, round 2): a card that closes is drawn from
         // the last reading that had it open, with its talk, and not from the copy of the last time a card came or
         // went, whose talk went in the frame the hub closed the card, under his answer's check.
-        .onChange(of: store.snapshot?.time) { _, _ in
-            if let kept = shown { shown = Self.drawn(kept, open: store.activeOpenNeeds) }
-        }
-        .onChange(of: store.activeOpenNeeds.map(\.id)) { _, ids in fold(to: ids) }
-        .onChange(of: goingAnswers, initial: true) { _, going in
-            for (id, answer) in going where given[id] == nil { given[id] = answer }
-            // The hub refused it, and the item waits again: it is his to answer once more.
-            for id in given.keys where going[id] == nil && store.activeOpenNeeds.contains(where: { $0.id == id }) {
-                given[id] = nil
-                givenAt[id] = nil
-            }
-        }
+        .onChange(of: store.snapshot?.time) { _, _ in follow() }
+        .onChange(of: store.activeOpenNeeds.map(\.id)) { _, _ in follow() }
+        .onChange(of: goingAnswers, initial: true) { before, going in follow(quiet: before == going) }
         // **The hub took his answer**: the time from which it stands, and one soft tap with its check. Not for an
         // answer that was taken when the page opened: the first pass has no change.
-        .onChange(of: takenAnswers, initial: true) { before, taken in
-            for id in taken where givenAt[id] == nil {
-                givenAt[id] = .now
-                if before != taken { taps += 1 }
-            }
+        .onChange(of: takenAnswers, initial: true) { before, taken in follow(quiet: before == taken) }
+        // **Another hub, another generation or the sample fleet: the page starts again** (#185). An item's number names
+        // another item there, and the page kept its items, his answers and their times across the change.
+        .onChange(of: fleet) { _, _ in
+            foldBox.endWaves()
+            Self.still { list.restart(open: store.activeOpenNeeds) }
+            follow(quiet: true)
         }
-        .sensoryFeedback(.success, trigger: taps)
+        .sensoryFeedback(.success, trigger: list.taps)
         .background(Brand.canvas)
         .overlay {
             // One title and no second line (D-2); a hub that does not answer says so once, over the page. It comes
             // when the last item has folded, not over it.
-            if (shown ?? store.activeOpenNeeds).isEmpty && store.ownerTasks.isEmpty && store.laterNeeds.isEmpty
+            if (list.needs ?? store.activeOpenNeeds).isEmpty && store.ownerTasks.isEmpty && store.laterNeeds.isEmpty
                 && store.snapshot != nil && store.showsCurrent {
-                NothingNeedsYou(draws: folded && !reduceMotion)
+                NothingNeedsYou(draws: list.foldedByAnswer && !reduceMotion)
             }
         }
         .refreshable { await store.refresh() }
@@ -254,10 +251,10 @@ struct NeedsPage: View {
     private func foldLeast(_ drawn: [OwnerNeed], going: [Int: MobileStore.GivenAnswer], open: Set<Int>) -> FoldFloor {
         let _ = foldDraw
         let items = drawn.map { need in
-            let answer = Self.kept(given[need.id], of: need.id, going: going, open: open)
+            let answer = Self.kept(list.answers[need.id]?.given, of: need.id, going: going, open: open)
             let card = !need.isOpen
                 || NeedCard.going(need, store: store, given: answer ?? store.givenAnswer(to: need.id)) != nil
-            return FoldFloor.PageItem(id: need.id, cardFolded: card, goes: folding.contains(need.id))
+            return FoldFloor.PageItem(id: need.id, cardFolded: card, goes: list.folds(need.id))
         }
         let box = foldBox
         // While the page is off screen (another tab), its items' looks only prime: an item answered elsewhere then
@@ -329,45 +326,46 @@ struct NeedsPage: View {
         return kept.map { current[$0.id] ?? $0 }
     }
 
-    /// The page follows the hub's list: a new item comes in at once, in its place, and an item that left folds away
-    /// where it stood and then goes. Under Reduce Motion it fades where it stands, and then goes.
-    private func fold(to ids: [Int]) {
-        let open = store.openNeeds
-        let gone = (shown ?? []).filter { !ids.contains($0.id) }
-        // The ones that fold keep their place among the open ones, in the hub's order (the newest first).
-        shown = (open + gone.filter { need in !open.contains { $0.id == need.id } })
-            .sorted { ($0.raised, $0.id) > ($1.raised, $1.id) }
-        guard !gone.isEmpty else { folded = false; return }
-        let goneIDs = Set(gone.map(\.id))
-        // (an answer that the hub took in the same moment as the read that folds its item stands from now)
-        for id in goneIDs where givenAt[id] == nil && store.answersTaken[id] != nil {
-            givenAt[id] = .now
-            taps += 1
+    /// The hub and the generation that the page's items belong to: the sample fleet has its own address.
+    private var fleet: String { "\(store.hub.absoluteString) \(store.snapshot?.db ?? "")" }
+
+    /// **The page follows the hub's list and his answers** (`NeedsList.follow`): a new item comes in at once, in its
+    /// place, and an item that left folds away where it stood and then goes. Under Reduce Motion it fades where it
+    /// stands, and then goes. `quiet`: the page opens, so an answer that the hub took before has no soft tap.
+    /// **While the page is off screen nothing folds**: an item that left the hub's list goes at once.
+    private func follow(quiet: Bool = false) {
+        let open = store.activeOpenNeeds
+        guard foldBox.onScreen else {
+            Self.still { list.settle(open: open) }
+            return
         }
-        // An item that he answered a moment ago stays until the hub's taking of its answer has stood for 0.78 s.
-        let stood = goneIDs.compactMap { givenAt[$0] }.map { ContinuousClock.now - $0 }.min()
-        let hold = reduceMotion ? nil : stood.map { Duration.milliseconds(780) - $0 }
-        folded = goneIDs.contains { given[$0] != nil }
-        Task { @MainActor in
-            if let hold, hold > .zero { try? await Task.sleep(for: hold) }
-            // **A reading's fold waits for a fold that runs** (`NeedsFoldBox.foldsUntil`; the second reader, third
-            // round): begun in another one's 250 ms, it moved the page to the other form of its room, and the rest of
-            // the fold that ran moved the rows in view.
-            while foldBox.foldsUntil > .now { try? await Task.sleep(for: foldBox.foldsUntil - .now) }
-            withAnimation(.easeOut(duration: reduceMotion ? 0.2 : 0.25)) { folding.formUnion(goneIDs) }
-            try? await Task.sleep(for: .milliseconds(reduceMotion ? 210 : 260))
-            var still = Transaction()
-            still.disablesAnimations = true
-            withTransaction(still) {
-                // One that came back while it folded stays, open again.
-                let open = Set(store.openNeeds.map(\.id))
-                shown = shown?.filter { !goneIDs.contains($0.id) || open.contains($0.id) }
-                folding.subtract(goneIDs)
-                for id in goneIDs where !open.contains(id) {
-                    given[id] = nil
-                    givenAt[id] = nil
-                }
+        let wave = list.follow(open: open, going: goingAnswers, taken: takenAnswers, now: .now,
+                               holds: !reduceMotion, quiet: quiet)
+        if let wave { run(wave) }
+    }
+
+    /// **One fold of the items that left the hub's list together** (`NeedsList.Wave`): an item that he answered a
+    /// moment ago stays until the hub's taking of its answer has stood for 0.78 s, then the wave's items fold over
+    /// 250 ms, and then they go. **Each wave folds only its own items** (#185): a second change of the list while the
+    /// first one's items waited took those items into its own fold too, so one that came back meanwhile folded again,
+    /// open, and two tasks changed the same items. The page's leave and a new fleet end it (`NeedsFoldBox.endWaves`).
+    private func run(_ wave: NeedsList.Wave) {
+        let box = foldBox, reduceMotion = reduceMotion
+        box.waves[wave.number] = Task { @MainActor in
+            defer { box.waves[wave.number] = nil }
+            do {
+                if wave.hold > .zero { try await Task.sleep(for: wave.hold) }
+                // **A reading's fold waits for a fold that runs** (`NeedsFoldBox.foldsUntil`; the second reader, third
+                // round): begun in another one's 250 ms, it moved the page to the other form of its room, and the rest
+                // of the fold that ran moved the rows in view.
+                while box.foldsUntil > .now { try await Task.sleep(for: box.foldsUntil - .now) }
+                withAnimation(.easeOut(duration: reduceMotion ? 0.2 : 0.25)) { list.fold(wave.number) }
+                try await Task.sleep(for: .milliseconds(reduceMotion ? 210 : 260))
+            } catch {
+                return      // the page left or its fleet changed: its items are settled there
             }
+            // One that came back while it folded stays, open again.
+            Self.still { list.end(wave.number, open: Set(store.activeOpenNeeds.map(\.id))) }
         }
     }
 
@@ -384,12 +382,12 @@ struct NeedsPage: View {
 
     /// His answers that the store has on their way or taken, for the items on the page.
     private var goingAnswers: [Int: MobileStore.GivenAnswer] {
-        Dictionary((shown ?? store.openNeeds).compactMap { need in store.givenAnswer(to: need.id).map { (need.id, $0) } }) { first, _ in first }
+        Dictionary((list.needs ?? store.openNeeds).compactMap { need in store.givenAnswer(to: need.id).map { (need.id, $0) } }) { first, _ in first }
     }
 
     /// The items on the page whose answer the hub took.
     private var takenAnswers: Set<Int> {
-        Set((shown ?? store.openNeeds).map(\.id).filter { store.answersTaken[$0] != nil })
+        Set((list.needs ?? store.openNeeds).map(\.id).filter { store.answersTaken[$0] != nil })
     }
 
     /// A task that only he can move, as the Mac's Needs you page draws it: its orange mark, its title, and its agent,
@@ -435,6 +433,155 @@ struct NeedsPage: View {
     }
 }
 
+/// **The items that Needs you draws, and where each stands** (#185): the open ones, and each one that left the hub's
+/// list while it stands with its answer's check and then folds away, with his answer to each item and when the hub's
+/// taking of it began to stand on the page. One value, changed only here, in the place of the page's `shown`,
+/// `folding`, `given`, `givenAt` and `folded` and of the fold tasks that changed them: every fold took each item that
+/// was absent from the hub's list, so two folds held the same item, and one that came back between them folded again
+/// while it was open; and the page kept his answers by the item's number across another hub, another generation and
+/// the sample fleet.
+struct NeedsList {
+    /// Where one item of the page stands.
+    enum Stage: Equatable {
+        /// The hub lists it as open.
+        case open
+        /// It left the hub's list: it stands, with his answer's check, until the fold of this number begins.
+        case leaving(wave: Int)
+        /// Its height goes to nothing, in the fold of this number.
+        case folding(wave: Int)
+    }
+
+    struct Row {
+        var need: OwnerNeed
+        var stage: Stage
+    }
+
+    /// His answer to an item, as the page keeps it until the item's fold ends, and since when the hub's taking of it
+    /// stands on the page.
+    struct Answer: Equatable {
+        var given: MobileStore.GivenAnswer?
+        var takenAt: ContinuousClock.Instant?
+    }
+
+    /// One fold of the items that left the hub's list together: its number, and how long they stand before it.
+    struct Wave: Equatable {
+        let number: Int
+        let hold: Duration
+    }
+
+    /// The items, the newest first; nil before the page first shows.
+    private(set) var rows: [Row]?
+    private(set) var answers: [Int: Answer] = [:]
+    /// An answer of his folded the items that went last: the mark of "Nothing needs you" then draws itself.
+    private(set) var foldedByAnswer = false
+    /// One more for each answer that the hub takes while the page shows: its soft tap.
+    private(set) var taps = 0
+    private var waves = 0
+
+    /// The check of an answer that the hub took stands this long before its item folds away.
+    static let checkStands = Duration.milliseconds(780)
+
+    var needs: [OwnerNeed]? { rows?.map(\.need) }
+
+    /// The item folds away now.
+    func folds(_ id: Int) -> Bool {
+        rows?.contains { if case .folding = $0.stage { $0.need.id == id } else { false } } ?? false
+    }
+
+    func stage(of id: Int) -> Stage? { rows?.first { $0.need.id == id }?.stage }
+
+    /// The page shows for the first time: its items are the hub's open ones.
+    mutating func appear(open: [OwnerNeed]) {
+        if rows == nil { rows = open.map { Row(need: $0, stage: .open) } }
+    }
+
+    /// **The page follows the store**: the hub's open items (`open`), his answers that the store has on their way or
+    /// taken (`going`) and the items whose answer the hub took (`taken`), all as they are now. It gives the fold to
+    /// run for the items that left the list at this look, or nil. `holds`: an answer's check stands before its item
+    /// folds (not under Reduce Motion). `quiet`: the page opens, so an answer that was taken before has no tap.
+    /// **Every look brings the whole state**, so a look that was dropped is made good by the next one.
+    mutating func follow(open: [OwnerNeed], going: [Int: MobileStore.GivenAnswer], taken: Set<Int>,
+                         now: ContinuousClock.Instant, holds: Bool, quiet: Bool = false) -> Wave? {
+        appear(open: open)
+        let current = Dictionary(open.map { ($0.id, $0) }) { first, _ in first }
+        // His answers, as the store has them now.
+        for (id, answer) in going { answers[id, default: Answer()].given = answer }
+        // The hub refused it, and the item waits again: it is his to answer once more.
+        for id in Array(answers.keys) where going[id] == nil && current[id] != nil { answers[id] = nil }
+        // **The hub took his answer**: the time from which it stands, and one soft tap with its check.
+        for id in taken where answers[id]?.takenAt == nil {
+            answers[id, default: Answer()].takenAt = now
+            if !quiet { taps += 1 }
+        }
+        // The items follow the hub's list: the reading's own copy of each one that it lists (one that came back while
+        // it left or folded stands open again), and each one that left it now leaves with the next fold.
+        var rows = self.rows ?? []
+        var leaving: [Int] = []
+        for index in rows.indices {
+            let id = rows[index].need.id
+            if let need = current[id] {
+                rows[index] = Row(need: need, stage: .open)
+            } else if rows[index].stage == .open {
+                rows[index].stage = .leaving(wave: waves + 1)
+                leaving.append(id)
+            }
+        }
+        let held = Set(rows.map(\.need.id))
+        rows += open.filter { !held.contains($0.id) }.map { Row(need: $0, stage: .open) }
+        // The ones that fold keep their place among the open ones, in the hub's order (the newest first).
+        rows.sort { ($0.need.raised, $0.need.id) > ($1.need.raised, $1.need.id) }
+        self.rows = rows
+        let gone = rows.filter { $0.stage != .open }.map(\.need.id)
+        guard !leaving.isEmpty else {
+            if gone.isEmpty { foldedByAnswer = false }
+            return nil
+        }
+        waves += 1
+        foldedByAnswer = gone.contains { answers[$0]?.given != nil }
+        // An item that he answered a moment ago stays until the hub's taking of its answer has stood for 0.78 s.
+        let stood = leaving.compactMap { answers[$0]?.takenAt }.map { now - $0 }.min()
+        let hold = holds ? stood.map { Self.checkStands - $0 } ?? .zero : .zero
+        return Wave(number: waves, hold: max(hold, .zero))
+    }
+
+    /// The items of this fold fold away now: only its own, and none that came back meanwhile.
+    mutating func fold(_ wave: Int) {
+        guard let rows else { return }
+        self.rows = rows.map { $0.stage == .leaving(wave: wave) ? Row(need: $0.need, stage: .folding(wave: wave)) : $0 }
+    }
+
+    /// The fold ended: its items go, with the page's copy of his answer to each. One that the hub lists again
+    /// (`open`) stays, open again.
+    mutating func end(_ wave: Int, open: Set<Int>) {
+        guard let rows else { return }
+        var kept: [Row] = []
+        for row in rows {
+            guard row.stage == .folding(wave: wave) else { kept.append(row); continue }
+            if open.contains(row.need.id) { kept.append(Row(need: row.need, stage: .open)) } else { answers[row.need.id] = nil }
+        }
+        self.rows = kept
+    }
+
+    /// **Nothing folds** (the page is off screen, or it leaves): the items are the hub's open ones, at once, and the
+    /// page keeps no answer to an item that left.
+    mutating func settle(open: [OwnerNeed]) {
+        guard rows != nil else { return }
+        rows = open.map { Row(need: $0, stage: .open) }
+        let current = Set(open.map(\.id))
+        answers = answers.filter { current.contains($0.key) }
+        foldedByAnswer = false
+    }
+
+    /// **Another fleet** (another hub, another generation, the sample): its open items, and none of the answers that
+    /// the page kept, whose numbers name other items there. The taps and the folds keep their count: no tap sounds for
+    /// the change, and no fold of before meets one of after.
+    mutating func restart(open: [OwnerNeed]) {
+        rows = open.map { Row(need: $0, stage: .open) }
+        answers = [:]
+        foldedByAnswer = false
+    }
+}
+
 extension MobileStore {
     /// The state of an agent, as its row on Chats shows it.
     func state(of name: String) -> AgentState {
@@ -464,6 +611,14 @@ extension MobileStore {
     var settleWaits = false
     /// The fold (`FoldFloor.folds`) after which the page last showed its last row again by itself.
     var showedFor = -1
+    /// The folds of the items that left the hub's list, while they run, by their wave's number (`NeedsPage.run`).
+    var waves: [Int: Task<Void, Never>] = [:]
+
+    /// The folds that run end now: the page left, or its fleet changed, and settles its items itself.
+    func endWaves() {
+        for wave in waves.values { wave.cancel() }
+        waves = [:]
+    }
 
     /// **The item's card shows: its top stands in the view, or at most 16 points over it** (under the status bar's
     /// soft edge), and over the tab bar. The card's own top, not the item's: the item's head ("From Iris · 0:08")
@@ -562,19 +717,17 @@ struct CrossFold: Layout {
 struct NeedCard: View {
     let store: MobileStore
     let need: OwnerNeed
-    /// The card was open when it was last drawn, and how far its fold has gone (fix round 3, item 40).
-    @State private var wasOpen = false
-    @State private var foldShare: CGFloat = 0
-    /// How far his answer has folded the open card (`goingNow`), and the last answer that folded it, which its line
-    /// keeps while Undo opens the card again.
-    @State private var answerShare: CGFloat = 0
-    @State private var going: Going?
+    /// **Where the card stands between its forms** (`CardFold`): whether it was open when it was last drawn and how far
+    /// the hub's fold has gone (fix round 3, item 40); how far his answer has folded the open card (`goingNow`), the last
+    /// answer that folded it, which its line keeps while Undo opens the card again, and the form that the card had when
+    /// that fold began.
+    @State private var fold = CardFold()
     /// The open card took his message under it (`OwnerNeed.clarify`): its link stays while it folds, since the hub's
     /// answered item takes none, and the rows under the question would lose its height in the fold's first frame.
     @State private var tookTalk = false
-    /// The field of Needs clarification stands on this card (`NeedClarify.stands`): the card keeps it, so the field
+    /// The link or the field of Needs clarification on this card (`ClarifyField`): the card keeps it, so the field
     /// stays while the card folds, where the rows under the question are drawn again (review B of 20 November 2026).
-    @State private var clarifyStands = false
+    @State private var clarify = ClarifyField.link
     /// **Details is open** (the owner's "Yes, as drawn" of 22 November 2026 to pictures 2 and 3 of F9): the reason
     /// whole, and under the link the task and the long part. The card keeps what he opened while it stands.
     @State private var detailsOpen = false
@@ -589,13 +742,8 @@ struct NeedCard: View {
     @State private var ticked: Set<Int> = []
     /// VoiceOver goes on at the open card's title, which takes the place of the title that he pressed.
     @AccessibilityFocusState private var titleFocused: Bool
-    /// His answer folds the card from the form that it had when the fold began, at rest or open (`folding`), until it
-    /// opens again; nil while no answer folds it.
-    @State private var foldFrom: Bool?
-    /// One more at the end of each fold of his answer: the fold looks at the state once more then (`followAnswer`).
-    /// **Not tested**: the frame test (`aCardOpensAgainAfterChangesInOneFrame`) changes whether an answer stands only
-    /// once in its frame, so it passes without this look; the case is two such changes in one frame.
-    @State private var foldChecks = 0
+    /// The wait before VoiceOver goes on at that title (`openFromRest`): the card's leave and a new press end it.
+    @State private var focusing: Task<Void, Never>?
     /// The folds of the chat that the card stands in (`ChatFoldBox`): Details opened or closed tells the chat in the
     /// press's own update, so the chat keeps what stands over the link where it stands. Nil outside a chat.
     @Environment(\.chatFolds) private var chatFolds
@@ -624,6 +772,8 @@ struct NeedCard: View {
 
     var body: some View {
         let goes = goingNow
+        // How far the hub's fold has gone: nothing on a card that the hub lists as open.
+        let foldShare: CGFloat = need.isOpen ? 0 : fold.hubShare
         VStack(alignment: .leading, spacing: 0) {
             if header { NeedHead(store: store, need: need, took: answerTaken) }
             Group {
@@ -631,8 +781,9 @@ struct NeedCard: View {
                 // 40): the open rows' height goes as the two lines' comes, so the chat's height and its place change in
                 // each frame. It changed in one step, and the conversation dropped 348 points in one frame. **His answer
                 // folds the open card in the same way, from his press** (`goingNow`), and Undo opens it again.
-                if (wasOpen && !need.isOpen) || (need.isOpen && (goes != nil || answerShare > 0)) {
-                    folding(need.isOpen ? answerShare : max(foldShare, answerShare), rests: foldFrom ?? rests)
+                if (fold.wasOpen && !need.isOpen) || (need.isOpen && (goes != nil || fold.answerFolds)) {
+                    folding(need.isOpen ? fold.answerShare : max(foldShare, fold.answerShare),
+                            rests: fold.fromRest ?? rests)
                 // An answered card pads itself, inside its button, so its whole card takes the tap (fix round 3, HIG).
                 } else if need.isOpen {
                     // on Needs you each card stands alone at rest, and a press opens it (`atRest`)
@@ -652,7 +803,7 @@ struct NeedCard: View {
             // **The line under the card folds with the card** (polish pass: the receipt's jump): in a chat its height
             // goes on the fold's own clock, and on Needs you the page folds the card and its line as one. It went in
             // the frame the fold began, or at the receipt, one read before the fold.
-            if need.isOpen || wasOpen {
+            if need.isOpen || fold.wasOpen {
                 Fold(shown: 1 - foldShare) {
                     NeedFooter(store: store, need: need)
                         .padding(.horizontal, 16)
@@ -669,19 +820,23 @@ struct NeedCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat-need-\(need.id)")
         .onAppear {
-            wasOpen = need.isOpen
+            fold.appear(isOpen: need.isOpen, going: goes)
             tookTalk = need.isOpen && need.clarify == true
-            going = goes
-            answerShare = need.isOpen && goes != nil ? 1 : 0
+        }
+        .onDisappear {
+            focusing?.cancel()
+            focusing = nil
         }
         .onChange(of: need.isOpen) { was, now in
             if now {
-                wasOpen = true; foldShare = 0; tookTalk = need.clarify == true
-                answerShare = goingNow != nil ? 1 : 0
+                fold.opened(going: goingNow)
+                tookTalk = need.clarify == true
                 return
             }
             guard was else { return }
-            withAnimation(.easeOut(duration: 0.25)) { foldShare = 1 } completion: { wasOpen = false; answerShare = 0 }
+            // (the end of this fold changes the card only while it is still the fold that runs: `CardFold.closed`)
+            let run = fold.nextClosing
+            withAnimation(.easeOut(duration: 0.25)) { fold.closes(run) } completion: { fold.closed(run) }
         }
         .onChange(of: need.clarify) { _, now in if need.isOpen { tookTalk = now == true } }
         // a card that stands open once stays open while it stands; not while his answer waits or goes, whose words in
@@ -690,10 +845,10 @@ struct NeedCard: View {
             if now { expanded = true }
         }
         // the line of his answer, which the fold keeps while the card opens again
-        .onChange(of: goes) { _, now in if let now { going = now } }
+        .onChange(of: goes) { _, now in if let now { fold.keep(now) } }
         // his answer comes or goes: the open card folds, or opens again, over the same 250 ms (`followAnswer`)
         .onChange(of: goes != nil) { _, _ in followAnswer() }
-        .onChange(of: foldChecks) { _, _ in followAnswer() }
+        .onChange(of: fold.looks) { _, _ in followAnswer() }
     }
 
     /// **The open card's fold follows whether an answer of his stands now** (`goingNow`), over 250 ms: the fold starts
@@ -703,18 +858,14 @@ struct NeedCard: View {
     /// the end of his wait, the send, the receipt and the reading after it changed his answer in one frame, and the card
     /// that the hub still lists as open stood folded with no options (the ship runs of 24 and 25 November 2026). So the
     /// fold follows a change of whether an answer stands, which changed once there; it reads the state as it is now; and
-    /// the end of each fold looks once more (`foldChecks`), so a change whose call was dropped is followed. **Each look
-    /// takes the line of the answer that stands now** (`going`): a dropped call of the line's own onChange left the
-    /// line of an earlier answer, which the 250 ms fade showed as the card opened. A drop in the frame that opens the
-    /// card can still show it, since no answer stands then.
+    /// the end of the last fold looks once more (`CardFold.looks`), with the card as it is drawn then, so a change whose
+    /// call was dropped is followed. **Each look takes the line of the answer that stands now** (`CardFold.line`): a
+    /// dropped call of the line's own onChange left the line of an earlier answer, which the 250 ms fade showed as the
+    /// card opened. A drop in the frame that opens the card can still show it, since no answer stands then.
     private func followAnswer() {
-        if let now = goingNow, now != going { going = now }
-        let answered = goingNow != nil
-        guard need.isOpen, (answerShare > 0) != answered else { return }
-        foldFrom = rests
-        withAnimation(.easeOut(duration: 0.25)) { answerShare = answered ? 1 : 0 } completion: {
-            if goingNow == nil { foldFrom = nil }
-            foldChecks += 1
+        guard let move = fold.follow(isOpen: need.isOpen, going: goingNow, rests: rests) else { return }
+        withAnimation(.easeOut(duration: 0.25)) { fold.turn(move) } completion: {
+            fold.ended(move, answered: goingNow != nil)
         }
     }
 
@@ -847,7 +998,7 @@ struct NeedCard: View {
             || !store.talk(of: need).isEmpty
             || (!boxAtRest && goingNow == nil && (!store.answerDraft(for: need.id).isEmpty
                 || !store.stagedFiles(for: MobileStore.stageKey(need: need.id)).isEmpty))
-            || !store.clarifyDraft(for: need.id).isEmpty || clarifyStands || store.clarifyKept(for: need.id) != nil
+            || !store.clarifyDraft(for: need.id).isEmpty || clarify != .link || store.clarifyKept(for: need.id) != nil
             || store.waitsUnsent(for: need.id) || refusedHere
     }
 
@@ -893,9 +1044,11 @@ struct NeedCard: View {
 
     private func openFromRest() {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { expanded = true }
-        // VoiceOver goes on at the open card's title, once it stands
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(250))
+        // VoiceOver goes on at the open card's title, once it stands: one wait, which a new press and the card's leave
+        // end (it was a task that nothing ended)
+        focusing?.cancel()
+        focusing = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             titleFocused = true
         }
     }
@@ -982,7 +1135,7 @@ struct NeedCard: View {
                     .accessibilityHidden(true)
                 // the folded card's title row: its chevron comes with the answered card's fold, never on the folded
                 // line of an answer that goes (`NeedAnswered.titleRow`)
-                NeedAnswered.titleRow(need, chevron: need.isOpen ? 0 : foldShare).opacity(share)
+                NeedAnswered.titleRow(need, chevron: need.isOpen ? 0 : fold.hubShare).opacity(share)
             }
             .clipped()
             // Under it: the open rows go, and the answer's line comes in its place under the question. Where his words
@@ -990,8 +1143,14 @@ struct NeedCard: View {
             CrossFold(shown: share) {
                 foldingRows(rests: rests)
                     .opacity(1 - share).allowsHitTesting(false).accessibilityHidden(true)
-                if need.isOpen, let line = goingNow ?? going {
-                    goingLine(line).padding(.top, 4).opacity(share)
+                // (an open card has the line of his answer, or none: never the line of an answered card, which stood
+                // there when an open card had no answer to draw)
+                if need.isOpen {
+                    if let line = goingNow ?? fold.line {
+                        goingLine(line).padding(.top, 4).opacity(share)
+                    } else {
+                        Color.clear.frame(height: 0)
+                    }
                 } else if NeedAnswered.saysAnswer(need, spoken: spoken) {
                     NeedAnswered.answerLine(need, mark: NeedAnswered.mark(of: need, store: store))
                         .padding(.top, 4).opacity(share)
@@ -1071,7 +1230,7 @@ struct NeedCard: View {
                 NeedSecretNote(need: need)
                 // Needs clarification, under the line about the Mac, for a hub that takes his words from a phone
                 if store.supportsClarify {
-                    NeedClarify(store: store, need: need, sent: answerGiven?.words, stands: $clarifyStands)
+                    NeedClarify(store: store, need: need, sent: answerGiven?.words, field: $clarify)
                 }
             } else {
                 // the options, and on an item with none the row of the words that its agent recommends; each row dims
@@ -1088,7 +1247,7 @@ struct NeedCard: View {
                 // owner's "Keep Your answer too"), where the hub says that the card takes his message; once he gave an
                 // answer it dims with the rows, and takes no touch, VoiceOver's neither
                 if takesTalk {
-                    NeedClarify(store: store, need: need, stands: $clarifyStands)
+                    NeedClarify(store: store, need: need, field: $clarify)
                         .opacity(answerGiven != nil ? NeedOptions.dimmed : 1)
                         .disabled(answerGiven != nil)
                 }
@@ -1096,6 +1255,133 @@ struct NeedCard: View {
         }
         .animation(.easeOut(duration: 0.2), value: answerGiven)
     }
+}
+
+/// **Where a request's card stands between its forms** (#186): open, folded by his answer, or folding to the answered
+/// card's two lines. One value, changed only here, in the place of the card's `wasOpen`, `foldShare`, `answerShare`,
+/// `going`, `foldFrom` and `foldChecks`. The bugs that it stops: the end of a fold changed the card whatever had
+/// happened since (a card that the hub opened again inside the 250 ms of its close lost its answer's fold, and its
+/// footer); and the end of every fold made the card look again, also the end of a fold that a later one had replaced.
+struct CardFold: Equatable {
+    /// The card as the hub's list had it when the card last followed it.
+    enum Hub: Equatable {
+        case open
+        /// The hub closed it: it folds to its two lines, in the fold of this number.
+        case closing(run: Int)
+        /// Answered, with no fold: also a card that was never open here.
+        case closed
+    }
+
+    /// One move of his answer's fold: its number, and whether it folds the card or opens it again.
+    struct Move: Equatable {
+        let run: Int
+        let folds: Bool
+    }
+
+    private(set) var hub = Hub.closed
+    /// His answer folds the open card.
+    private(set) var answerFolds = false
+    /// The last answer that folded it: its line stays while Undo opens the card again.
+    private(set) var line: NeedCard.Going?
+    /// The form that the card had when the fold of his answer began, at rest or open; nil while no answer folds it.
+    private(set) var fromRest: Bool?
+    /// One more at the end of the last fold of his answer: the card looks at the store once more then.
+    private(set) var looks = 0
+    private var closings = 0
+    private var moves = 0
+
+    /// The card was open when it was last drawn.
+    var wasOpen: Bool { hub != .closed }
+    /// How far the hub's fold has gone: 0 open, 1 folded.
+    var hubShare: CGFloat { hub == .open ? 0 : 1 }
+    /// How far his answer has folded the open card: 0 open, 1 folded.
+    var answerShare: CGFloat { answerFolds ? 1 : 0 }
+
+    /// The card comes on screen: it stands as the hub's list and the store have it now, with no fold.
+    mutating func appear(isOpen: Bool, going: NeedCard.Going?) {
+        hub = isOpen ? .open : .closed
+        line = going
+        answerFolds = isOpen && going != nil
+    }
+
+    /// The hub lists the item as open again.
+    mutating func opened(going: NeedCard.Going?) {
+        hub = .open
+        answerFolds = going != nil
+    }
+
+    /// The number of the next fold to the answered card.
+    var nextClosing: Int { closings + 1 }
+
+    /// The hub closed the item: the card folds to its two lines, in the fold of this number.
+    mutating func closes(_ run: Int) {
+        closings = max(closings, run)
+        hub = .closing(run: run)
+    }
+
+    /// That fold ended: the card is the answered card. **Only while it is still the fold that runs**: a card that the
+    /// hub opened again meanwhile stays as that opening left it.
+    mutating func closed(_ run: Int) {
+        guard hub == .closing(run: run) else { return }
+        hub = .closed
+        answerFolds = false
+        fromRest = nil
+    }
+
+    /// The line of the answer that stands now.
+    mutating func keep(_ going: NeedCard.Going) {
+        if going != line { line = going }
+    }
+
+    /// **The card looks at whether an answer of his stands now** (`going`): it takes that answer's line, and gives the
+    /// move to draw when the fold is not where the answer says, on a card that the hub lists as open. `rests`: the form
+    /// that the card has now, which a fold starts from and a way back opens to.
+    mutating func follow(isOpen: Bool, going: NeedCard.Going?, rests: Bool) -> Move? {
+        if let going { keep(going) }
+        let answered = going != nil
+        guard isOpen, answerFolds != answered else { return nil }
+        fromRest = rests
+        moves += 1
+        return Move(run: moves, folds: answered)
+    }
+
+    /// The move's own change, which the card draws over 250 ms.
+    mutating func turn(_ move: Move) { answerFolds = move.folds }
+
+    /// The move's drawing ended; `answered`: an answer of his stands now. **Only the last move's end counts**: a later
+    /// move has its own end, and looks then.
+    mutating func ended(_ move: Move, answered: Bool) {
+        guard move.run == moves else { return }
+        if !answered { fromRest = nil }
+        looks += 1
+    }
+}
+
+/// **The link or the field of Needs clarification on a card** (#194), which the card keeps (`NeedCard.clarify`). One
+/// value in the place of the card's `stands` and the field's `takesCursor`. The field stands from his tap, or from his
+/// own words in it; it stood for good once it had shown for any reason, also for words that waited for Try again and
+/// that he then discarded.
+enum ClarifyField: Equatable {
+    /// The link "Needs clarification".
+    case link
+    /// The field. `takesCursor`: his tap opened it, and it takes the cursor once it stands.
+    case field(takesCursor: Bool)
+
+    /// His tap on the link.
+    mutating func tapped() { self = .field(takesCursor: true) }
+
+    /// The field stands on the card now. It keeps standing from his tap and from his own words in it (`ownWords`), so
+    /// it does not go back to the link at the last character that he deletes; shown for another reason (words that
+    /// went, or that wait for Try again), it goes back to the link when that reason ends.
+    mutating func stood(ownWords: Bool) {
+        switch self {
+        case .field: self = .field(takesCursor: false)
+        case .link: if ownWords { self = .field(takesCursor: false) }
+        }
+    }
+
+    /// The hub took his message under the card: the field goes back to its link.
+    mutating func sent() { self = .link }
 }
 
 private extension View {
@@ -1876,12 +2162,6 @@ private struct NeedHead: View {
             if need.isOpen, store.features.contains(NeedLater.feature) {
                 let now = store.snapshot?.time ?? Date().timeIntervalSince1970
                 Menu {
-                    if need.isLater(at: now) {
-                        Button(String(l10n: "Bring back now")) {
-                            Task { await store.setNeedLater(need.id, until: nil) }
-                        }
-                        Divider()
-                    }
                     ForEach(NeedLater.choices(from: Date(timeIntervalSince1970: now))) { choice in
                         Button {
                             Task { await store.setNeedLater(need.id, until: choice.until) }
@@ -2454,8 +2734,10 @@ struct NeedAnswerBox: View {
     /// the chat find them: the line over the field says so, with Keep it (the owner, 22 November 2026: "Yes, the same
     /// in both"), nothing is held or saved, and the words stay. An answer in words goes into the agent's conversation,
     /// where nothing masks a key before it is read, but a normal link can look like one too. It belongs to these words:
-    /// an edit ends it, and the next Send asks again.
-    @State private var keyHold: MobileStore.NeedKeyHold?
+    /// an edit ends it, and the next Send asks again. **The store keeps it** (`MobileStore.needKeyHold`, #194), so the
+    /// request's card on Needs you and its card in the chat show the same line: each kept its own, and the words that
+    /// one of them held back stood in the other with no line.
+    private var keyHold: MobileStore.NeedKeyHold? { store.needKeyHold(need.id, .answer) }
 
     private static let capsule = RoundedRectangle(cornerRadius: 25, style: .continuous)
 
@@ -2465,8 +2747,13 @@ struct NeedAnswerBox: View {
         // wrote nothing in the field, so its field stays as it is.
         let taken = store.answersTaken[need.id]
         let typed = taken.flatMap { $0.request.choice == nil && $0.request.choices == nil ? $0.request.text : nil }
-        let text = Binding(get: { sent ?? typed ?? store.answerDraft(for: need.id) },
-                           set: { store.setAnswerDraft($0, for: need.id) })
+        let text = Binding(get: { sent ?? typed ?? store.answerDraft(for: need.id) }, set: { words in
+            // **Nothing changes the words that went, while the item folds** (#194), as in the field of Needs
+            // clarification: the field shows them, and what he typed over them changed the draft under them, unseen,
+            // which stood in the field when the hub's refusal opened the card again.
+            guard sent == nil, store.answersTaken[need.id] == nil else { return }
+            store.setAnswerDraft(words, for: need.id)
+        })
         let trimmed = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let composer = MobileStore.stageKey(need: need.id)
         let files = store.readyFiles(for: composer)
@@ -2491,7 +2778,7 @@ struct NeedAnswerBox: View {
                         .accessibilityIdentifier("answer-key-\(need.id)")
                     TextAction(title: String(l10n: "Keep it"), enabled: canSend, font: .caption) {
                         focused = false
-                        keyHold = store.holdSend(needID: need.id, keeping: hold)
+                        store.setNeedKeyHold(store.holdSend(needID: need.id, keeping: hold), need.id, .answer)
                     }
                     .accessibilityIdentifier("answer-keep-\(need.id)")
                 }
@@ -2535,8 +2822,9 @@ struct NeedAnswerBox: View {
                 SendButton(enabled: canSend, label: String(l10n: "Send answer"), side: 36) {
                     // Words that look like a key stay here, with the line that says why, and nothing is held: the
                     // store decides it once, at this press (`holdSend`).
-                    keyHold = store.holdSend(needID: need.id)
-                    if keyHold == nil { focused = false }
+                    let held = store.holdSend(needID: need.id)
+                    store.setNeedKeyHold(held, need.id, .answer)
+                    if held == nil { focused = false }
                 }
                 .accessibilityIdentifier("send-answer-\(need.id)")
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -2568,7 +2856,7 @@ struct NeedAnswerBox: View {
         // The line about a key and its Keep it go with any change of those words, from this box or from another place
         // (the request's other card, a refusal that empties the drafts), as in the chat: the next Send asks again.
         .onChange(of: store.answerDraft(for: need.id)) { _, words in
-            if let keyHold, keyHold.words != words { self.keyHold = nil }
+            if let keyHold, keyHold.words != words { store.setNeedKeyHold(nil, need.id, .answer) }
         }
         // a voice note's line goes with his words, and the recording stops, its words kept, when the box goes, as in a
         // chat (`VoiceNotes`)
@@ -2653,18 +2941,18 @@ struct NeedClarify: View {
     /// His message under a card that is no key request: it keeps the card open (`MobileStore.talk`), where a key card's
     /// words answer it.
     private var talks: Bool { !need.asksForSecret }
-    /// The field stands on this card: he tapped the link, or words that stand in the store opened it (they open it on
-    /// each card of the request). It stays until the card goes: a field that went back to the link at the last
-    /// deleted character took the keyboard from under the cursor (review round 2). The card keeps it (`NeedCard`), so
-    /// it stays while the card folds. His message under a card that the hub took sends the field back to its link.
-    @Binding var stands: Bool
-    /// The field takes the cursor once it stands: set in the tap that makes the field, the cursor could stay where it
-    /// was (the chat's own composer), as the Mac's card found.
-    @State private var takesCursor = false
+    /// **The link or the field on this card** (`ClarifyField`): the field stands when he tapped the link, or when words
+    /// that stand in the store opened it (they open it on each card of the request). It stays until the card goes: a
+    /// field that went back to the link at the last deleted character took the keyboard from under the cursor (review
+    /// round 2). The card keeps it (`NeedCard`), so it stays while the card folds. His message under a card that the hub
+    /// took sends the field back to its link. **The field takes the cursor once it stands** after his tap: set in the
+    /// tap that makes the field, the cursor could stay where it was (the chat's own composer), as the Mac's card found.
+    @Binding var field: ClarifyField
     /// The send found words that look like a key (`MobileStore.NeedKeyHold`): the line over the field, with Keep it,
     /// which sends those exact words (the owner, 22 November 2026: "Yes, the same in both"), until they change. On a
-    /// key request the line stands alone: such words never go from there, as on the Mac.
-    @State private var keyHold: MobileStore.NeedKeyHold?
+    /// key request the line stands alone: such words never go from there, as on the Mac. **The store keeps it**
+    /// (`MobileStore.needKeyHold`, #194), so each card of the request shows the same line.
+    private var keyHold: MobileStore.NeedKeyHold? { store.needKeyHold(need.id, .message) }
     @FocusState private var focused: Bool
     /// One line of the field, so Send stands on its centre at every text size.
     @ScaledMetric(relativeTo: .body) private var line: CGFloat = 22
@@ -2701,7 +2989,7 @@ struct NeedClarify: View {
         let canSend = sent == nil && taken == nil && kept == nil && store.canWrite(in: .need(need.id)) && !trimmed.isEmpty
             && NeedSecret.length(trimmed) <= most
         VStack(alignment: .leading, spacing: 8) {
-            if stands || !draft.isEmpty || kept != nil || (!talks && (sent != nil || taken != nil)) {
+            if field != .link || !draft.isEmpty || kept != nil || (!talks && (sent != nil || taken != nil)) {
                 // Over the field: under it, the keyboard stands on the line (the look check of 20 November 2026). Keep it
                 // at its end, as in the chat: those exact words go, once.
                 // **Not on a key request**: there, as on the Mac, such words never go from this field (`clarify`), and
@@ -2713,7 +3001,10 @@ struct NeedClarify: View {
                         if talks {
                             TextAction(title: String(l10n: "Keep it"), enabled: canSend, font: .caption) {
                                 focused = false
-                                Task { keyHold = await store.talk(needID: need.id, words: hold.words, keeping: hold) }
+                                Task {
+                                    let held = await store.talk(needID: need.id, words: hold.words, keeping: hold)
+                                    store.setNeedKeyHold(held, need.id, .message)
+                                }
                             }
                             .accessibilityIdentifier("clarify-keep-\(need.id)")
                         }
@@ -2739,8 +3030,9 @@ struct NeedClarify: View {
                         // item folds, as with an answer.
                         if !KeyInText.contains(trimmed) { focused = false }
                         let words = shown.wrappedValue
-                        keyHold = talks ? await store.talk(needID: need.id, words: words)
+                        let held = talks ? await store.talk(needID: need.id, words: words)
                             : await store.clarify(needID: need.id, words: words)
+                        store.setNeedKeyHold(held, need.id, .message)
                     }
                     .accessibilityIdentifier("send-clarify-\(need.id)")
                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -2753,8 +3045,9 @@ struct NeedClarify: View {
                         .onTapGesture { if kept == nil { focused = true } }
                 }
                 .onAppear {
-                    stands = true
-                    if takesCursor { focused = true; takesCursor = false }
+                    if field == .field(takesCursor: true) { focused = true }
+                    // (it stays from his tap and from his own words: `ClarifyField.stood`)
+                    field.stood(ownWords: !store.clarifyDraft(for: need.id).isEmpty)
                 }
             } else {
                 // The link, a line high with a touch of 44 points (`TextAction`; F9, the card's front): on a key card
@@ -2762,8 +3055,7 @@ struct NeedClarify: View {
                 // where its rows begin.
                 TextAction(title: String(l10n: "Needs clarification"), font: .callout) {
                     chatFolds?.grows()
-                    stands = true
-                    takesCursor = true
+                    field.tapped()
                 }
                     .foregroundStyle(Brand.accent)
                     .padding(.leading, talks || typeSize.isAccessibilitySize ? 0 : markWidth + 12)
@@ -2771,17 +3063,17 @@ struct NeedClarify: View {
             }
         }
         // The hub refused registered login text: the store emptied the words, and the line about a key goes with them.
-        .onChange(of: store.secretRefusals) { _, _ in keyHold = nil }
+        .onChange(of: store.secretRefusals) { _, _ in store.setNeedKeyHold(nil, need.id, .message) }
         // The line about a key and its Keep it go with any change of those words, from this field or from another place
         // (the request's other card), as in the chat: the next Send asks again.
         .onChange(of: store.clarifyDraft(for: need.id)) { _, words in
-            if let keyHold, keyHold.words != words { self.keyHold = nil }
+            if let keyHold, keyHold.words != words { store.setNeedKeyHold(nil, need.id, .message) }
         }
         // The hub took his message under the card, which now stands in its talk: the field goes back to its link.
         .onChange(of: store.talkReceipts[need.id]) { _, _ in
-            stands = false
+            field.sent()
             focused = false
-            keyHold = nil
+            store.setNeedKeyHold(nil, need.id, .message)
         }
     }
 
@@ -2978,64 +3270,93 @@ struct NeedFooter: View {
         let count = counted ? message : answer
         let most = counted ? messageMost : MobileStore.textLimit
         let taken = store.answersTaken[need.id] != nil
-        // A request for a key takes no answer here but his words about it (`NeedClarify`), and only from a hub that
-        // takes them from a phone. Then the lines of an answer stand under it too: a send, one that did not go, and
-        // why nothing can go now (a file that cannot be saved, another request on its way). A card whose Send went
-        // dead with no line was the fault of the first build.
-        if need.asksForSecret && !store.supportsClarify {
+        let signs = Signs(asksForSecret: need.asksForSecret, supportsClarify: store.supportsClarify,
+                          held: store.heldAnswer(to: need.id) != nil, taken: taken, answerSends: answerSends,
+                          sends: sends, request: store.cardRequest(need.id),
+                          note: note(count: count, most: most, files: store.filesAreWaiting(for: composer),
+                                     failed: store.filesFailed(for: composer)),
+                          slotHolder: slotsTaken)
+        switch Self.line(signs) {
+        case .none:
             EmptyView()
-        } else if store.heldAnswer(to: need.id) != nil {
-            // his answer waits with Undo: nothing goes, and nothing waits for it
-            EmptyView()
-        } else if let stopped = stoppedAhead {
-            // **His press waits behind a request that did not go, and says so** (the owner, 22 November 2026: "cards
-            // on the phone are left with Sending... and never complete"): another card's answer, a chat message, a
-            // message under a card or a Pause, which waits in the Outbox with no refusal and no send. Its Try again
-            // sends that request with its own number, and this press goes by itself once it has its answer. While the
-            // hub does not answer, or this phone's key is not in hand, the line over the page is the one sign.
-            stoppedLine(stopped)
-        } else if !need.asksForSecret, taken || answerSends {
-            // **His answer on its way says so on its own line, by the ring in the check's place** (F10, B1: the owner's
-            // "Yes, as drawn" of 22 November 2026 to "a ring that turns, then the check, with no word";
-            // `NeedCard.going`), from the end of its wait with Undo to the fold: so nothing stands under the card,
-            // where "Sending…" stood.
-            EmptyView()
-        } else if taken || sends {
-            // **The key card's words about its key, and his message under a card, on their way, are one line, from the
-            // press to the fold** (polish pass: the receipt's jump): they have no folded line and no ring. Only a wait
-            // that takes a second says so (items 76 and 95), so its words never come once the hub took them; words
-            // that came stay, and the item folds them away. They went at the receipt, with their room.
-            Held(comes: !taken) { ComposerNote(words: String(l10n: "Sending…")).padding(.top, Self.above) }
+        case .sending(let comes):
+            Held(comes: comes) { ComposerNote(words: String(l10n: "Sending…")).padding(.top, Self.above) }
                 .accessibilityIdentifier("waiting-answer")
-        } else if let pending = store.cardRequest(need.id) {
-            // (his message under the card is the card's own request too: its lines are an answer's)
+        case .stopped(let pending):
             stoppedLine(pending)
-        } else if let note = note(count: count, most: most, files: store.filesAreWaiting(for: composer),
-                                  failed: store.filesFailed(for: composer)) {
-            ComposerNote(words: note.words, isWarning: note.isWarning,
-                         detail: store.storageError != nil ? store.storageErrorDetail
-                             : store.fileError != nil ? store.fileErrorDetail : nil)
-                .padding(.top, Self.above)
-        } else if let other = slotsTaken {
-            // **Why this answer waits, in his words, and only for a wait that lasts** (fix round 2, item 42): "Another
-            // request waits for its receipt." stood under every other item for each send, the hub's books in words.
-            // A send that answers inside a second shows nothing that blinks away. **Only while every lane's slot is
-            // taken** (R23): a send of another card, a chat or a task holds this one only then.
+        case .note(let words, let isWarning, let detail):
+            ComposerNote(words: words, isWarning: isWarning, detail: detail).padding(.top, Self.above)
+        case .slotsTaken(let byMessage):
             Held {
-                ComposerNote(words: other.needID == nil ? String(l10n: "Sending your message…") : String(l10n: "Sending your other answer…"))
+                ComposerNote(words: byMessage ? String(l10n: "Sending your message…") : String(l10n: "Sending your other answer…"))
                     .padding(.top, Self.above)
             }
         }
     }
 
-    /// The request that this item's press waits behind, when it did not go: another one of this hub and generation in
-    /// the Outbox, with no refusal and no send, which Try again can send now (`canRetry`).
-    /// **In this item's own lane** (R23): a press waits only behind a request of its lane, which is this item's.
-    private var stoppedAhead: PendingRequest? {
-        guard store.waitingPresses[need.id] != nil, let pending = store.pending(in: .need(need.id)),
-              store.canRetry(pending), !store.onItsWay(pending), pending.needID != need.id,
-              !store.talks(pending, under: need.id) else { return nil }
-        return pending
+    /// **The one line under a card** (#195): one value from the signs that the store gives (`Signs`), decided in one
+    /// place (`line`), in the place of a ladder of nine branches over fourteen reads.
+    enum Line: Equatable {
+        case none
+        /// "Sending…", for the key card's words about its key and his message under a card. `comes`: its words may
+        /// still come; they never come once the hub took them.
+        case sending(comes: Bool)
+        /// This card's own request did not go: "Not sent" with Try again, or the hub's refusal with Discard.
+        case stopped(PendingRequest)
+        /// How near the hub's limit his words are, or why nothing can go now, with the system's own words behind it.
+        case note(words: String, isWarning: Bool, detail: String?)
+        /// Every lane's slot is taken, and this item's press waits for one; `byMessage`: a message holds the last.
+        case slotsTaken(byMessage: Bool)
+    }
+
+    /// What the store says about one card, read once for each drawing.
+    struct Signs {
+        var asksForSecret = false
+        /// The hub takes his words about a key request from a phone.
+        var supportsClarify = true
+        /// His answer waits with Undo.
+        var held = false
+        /// The hub took his answer.
+        var taken = false
+        /// This item's own answer goes now: a press that waits for the hub, or a request on its way.
+        var answerSends = false
+        /// This item's own answer or his message under the card goes now.
+        var sends = false
+        /// The request of this item that its lane holds: his answer, or his message under the card.
+        var request: PendingRequest?
+        var note: (words: String, isWarning: Bool, detail: String?)?
+        /// The request on its way that holds the last free slot, while every lane's slot is taken.
+        var slotHolder: PendingRequest?
+    }
+
+    /// The line that those signs make, the first that fits:
+    /// - **A request for a key takes no answer here but his words about it** (`NeedClarify`), and only from a hub that
+    ///   takes them from a phone. Then the lines of an answer stand under it too: a send, one that did not go, and why
+    ///   nothing can go now. A card whose Send went dead with no line was the fault of the first build.
+    /// - **His answer that waits with Undo**: nothing goes, and nothing waits for it.
+    /// - **His answer on its way says so on its own line, by the ring in the check's place** (F10, B1: the owner's "Yes,
+    ///   as drawn" of 22 November 2026 to "a ring that turns, then the check, with no word"; `NeedCard.going`), from the
+    ///   end of its wait with Undo to the fold: so nothing stands under the card, where "Sending…" stood. It is the
+    ///   card's own line that says it, and this is the one place that leaves the room to it.
+    /// - **The key card's words about its key, and his message under a card, on their way, are one line, from the
+    ///   press to the fold** (polish pass: the receipt's jump): they have no folded line and no ring. Only a wait that
+    ///   takes a second says so (items 76 and 95), so its words never come once the hub took them; words that came
+    ///   stay, and the item folds them away.
+    /// - The card's own request that did not go (his message under the card is the card's own request too).
+    /// - The note; and **why this answer waits, in his words, and only for a wait that lasts** (fix round 2, item 42),
+    ///   **only while every lane's slot is taken** (R23).
+    ///
+    /// **No line of another card's request** (R23): each card has a lane of its own, so no press of this card waits
+    /// behind another one's request, and the branch that drew "Not sent" with Try again for one is gone.
+    nonisolated static func line(_ signs: Signs) -> Line {
+        if signs.asksForSecret && !signs.supportsClarify { return .none }
+        if signs.held { return .none }
+        if !signs.asksForSecret, signs.taken || signs.answerSends { return .none }
+        if signs.taken || signs.sends { return .sending(comes: !signs.taken) }
+        if let request = signs.request { return .stopped(request) }
+        if let note = signs.note { return .note(words: note.words, isWarning: note.isWarning, detail: note.detail) }
+        if let holder = signs.slotHolder { return .slotsTaken(byMessage: holder.needID == nil) }
+        return .none
     }
 
     /// The request on its way that holds the last free slot, while every lane's slot is taken and this item's press
@@ -3080,23 +3401,25 @@ struct NeedFooter: View {
         .accessibilityIdentifier("waiting-answer")
     }
 
-    /// At most one line under an answer: how near the hub's limit it is, or why nothing can go now.
-    private func note(count: Int, most: Int, files waiting: Bool, failed: Bool) -> (words: String, isWarning: Bool)? {
-        if let words = store.storageError { return (words, true) }
-        if let words = store.fileError { return (words, true) }
+    /// At most one line under an answer: how near the hub's limit it is, or why nothing can go now, with the system's
+    /// own words behind a failure that gave some.
+    private func note(count: Int, most: Int, files waiting: Bool,
+                      failed: Bool) -> (words: String, isWarning: Bool, detail: String?)? {
+        if let words = store.storageError { return (words, true, store.storageErrorDetail) }
+        if let words = store.fileError { return (words, true, store.fileErrorDetail) }
         // no words heard in a recording, or a permission that he refused (`VoiceNotes`)
-        if let words = VoiceNotes.shared.note(for: MobileStore.stageKey(need: need.id)) { return (words, true) }
+        if let words = VoiceNotes.shared.note(for: MobileStore.stageKey(need: need.id)) { return (words, true, nil) }
         if waiting {
             // "did not go up" only for a file that failed: one that waits for its turn or for the unlock is on its way
             return (failed ? String(l10n: "A file did not go up. Send it again, or take it out.") : String(l10n: "Sending a file…"),
-                    failed)
+                    failed, nil)
         }
         // The Mac's words over the limit, and one number format near it, as the chat's composer says them.
         if count > most {
-            return (String(l10n: "Use no more than \(most.formatted()) characters."), true)
+            return (String(l10n: "Use no more than \(most.formatted()) characters."), true, nil)
         }
         if count > most - 500 {
-            return (String(l10n: "\(count.formatted()) of \(most.formatted()) characters"), false)
+            return (String(l10n: "\(count.formatted()) of \(most.formatted()) characters"), false, nil)
         }
         // No line while the hub does not answer: the line over the page says it once (D-2).
         return nil

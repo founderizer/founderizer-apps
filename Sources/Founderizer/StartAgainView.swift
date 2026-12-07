@@ -11,32 +11,63 @@ import SwiftUI
 /// providers whose token this Mac holds, and the private network with the fleet's key.
 @MainActor @Observable
 final class StartAgainModel {
-    /// What a run takes away, once the page has read it.
-    private(set) var plan: StartAgain.Plan?
-    private(set) var steps: [StartAgain.Step] = []
-    /// The page reads what it shows: the title's words move, and nothing else is there.
-    private(set) var reading = false
-    /// The owner pressed "Delete and start again": the page shows the steps from then on.
-    private(set) var started = false
-    private(set) var running = false
+    /// **The page's one state** (the review of 3 December 2026: three flags and two optionals let a page read and run
+    /// at once, or run with no plan). `closed`: no page shows, or a page that closed; nothing is kept. `reading`: the
+    /// page reads what it shows, and the title's words move. `ready`: what a run takes away, before the press.
+    /// `running`: the owner pressed "Delete and start again" (or "Try again"), and each step shows with its state.
+    /// `ended`: the run ended, each step with its state; "Try again" goes on at the step that failed.
+    enum Phase: Equatable {
+        case closed
+        case reading
+        case ready(StartAgain.Plan)
+        case running(StartAgain.Plan, steps: [StartAgain.Step])
+        case ended(StartAgain.Plan, steps: [StartAgain.Step])
+    }
+    private(set) var phase = Phase.closed
     @ObservationIgnored private var work: Task<Void, Never>?
+    /// Each open and each close is a new page: a read or a run of an older one writes nothing.
     @ObservationIgnored private var opened = 0
 
+    /// What a run takes away, once the page has read it.
+    var plan: StartAgain.Plan? {
+        switch phase {
+        case .closed, .reading: nil
+        case .ready(let plan), .running(let plan, _), .ended(let plan, _): plan
+        }
+    }
+    var steps: [StartAgain.Step] {
+        switch phase {
+        case .closed, .reading: []
+        case .ready(let plan): plan.steps
+        case .running(_, let steps), .ended(_, let steps): steps
+        }
+    }
+    /// The page reads what it shows: the title's words move, and nothing else is there.
+    var reading: Bool { if case .reading = phase { true } else { false } }
+    /// The owner pressed "Delete and start again": the page shows the steps from then on.
+    var started: Bool {
+        switch phase {
+        case .running, .ended: true
+        case .closed, .reading, .ready: false
+        }
+    }
+    var running: Bool { if case .running = phase { true } else { false } }
+
     /// The step that failed, while the run stands at it.
-    var failed: StartAgain.Step? { running ? nil : steps.first { $0.state == .failed } }
+    var failed: StartAgain.Step? {
+        guard case .ended(_, let steps) = phase else { return nil }
+        return steps.first { $0.state == .failed }
+    }
 
     /// The page opens: it reads this hub's records, the providers and the private network.
     func open(hub: URL) {
         close()
-        opened += 1
         let mine = opened
-        reading = true
+        phase = .reading
         work = Task { [weak self] in
             let plan = await Self.read(hub: hub)
-            guard let self, self.opened == mine, !Task.isCancelled else { return }
-            self.plan = plan
-            self.steps = plan.steps
-            self.reading = false
+            guard let self, self.opened == mine, !Task.isCancelled, case .reading = self.phase else { return }
+            self.phase = .ready(plan)
             self.work = nil
         }
     }
@@ -45,25 +76,32 @@ final class StartAgainModel {
     func close() {
         opened += 1
         work?.cancel(); work = nil
-        plan = nil; steps = []; reading = false; started = false; running = false
+        phase = .closed
     }
 
     /// "Delete and start again", and "Try again", which goes on at the step that failed. Never while an install or a
     /// build of a server runs.
     func run(store: FleetStore) {
-        guard !running, !reading, let plan, plan.hub == store.hub, !store.installModel().running, !AddServerView.builds,
-              !store.sending else { return }
-        started = true; running = true
-        let from = steps, builds = plan.builds, rivals = plan.rivals, mine = opened
+        let from: [StartAgain.Step], plan: StartAgain.Plan
+        switch phase {
+        case .ready(let read): (plan, from) = (read, read.steps)
+        case .ended(let read, let steps): (plan, from) = (read, steps)
+        case .closed, .reading, .running: return
+        }
+        guard plan.hub == store.hub, !store.installModel().running, !AddServerView.builds, !store.sending else { return }
+        phase = .running(plan, steps: from)
+        let builds = plan.builds, rivals = plan.rivals, mine = opened
         // The app's own step runs only for the page that started it, and only for the hub that the page read.
         let work = Self.work(store: store, hub: plan.hub) { [weak self] in self?.opened == mine }
         self.work = Task { [weak self] in
             let ended = await StartAgain.run(from, builds: builds, rivals: rivals, work: work) { steps in
-                await MainActor.run { if let self, self.opened == mine { self.steps = steps } }
+                await MainActor.run {
+                    guard let self, self.opened == mine, case .running(let plan, _) = self.phase else { return }
+                    self.phase = .running(plan, steps: steps)
+                }
             }
-            guard let self, self.opened == mine else { return }
-            self.steps = ended
-            self.running = false
+            guard let self, self.opened == mine, case .running(let plan, _) = self.phase else { return }
+            self.phase = .ended(plan, steps: ended)
             self.work = nil
         }
     }

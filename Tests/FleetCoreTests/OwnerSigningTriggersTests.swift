@@ -38,7 +38,8 @@ struct OwnerSigningTriggersTests {
             ("a pool statement that the owner key owes", { $0.marks = OwnerWorkMarks(servers: "s1", door: "d1", vault: "v2") },
              [.vault]),
             ("a new server", { $0.marks = OwnerWorkMarks(servers: "s2", door: "d1", vault: "v1") },
-             [.access, .vault, .door, .records]),
+             [.access, .vault, .door, .records, .browser]),
+            ("browser turned on for an agent with shell", { $0.browsers = ["vps"] }, [.browser]),
             ("another generation of the hub", { $0.database = "db-2" }, Set(OwnerSigningJob.allCases)),
             ("a hub with a new feature of this work", { $0.features.append("door_setup") }, Set(OwnerSigningJob.allCases))]
         for (what, change, jobs) in cases {
@@ -51,6 +52,9 @@ struct OwnerSigningTriggersTests {
         var none = held
         none.doorGrantWaits = nil
         #expect(OwnerSigningTriggers.jobs(from: held, to: none).isEmpty, "the door holds every grant now")
+        var withBrowser = base
+        withBrowser.browsers = ["vps"]
+        #expect(OwnerSigningTriggers.jobs(from: withBrowser, to: base) == [.browser], "browser turned off")
     }
 
     /// A hub that starts again serves `central_vault` and its door and vault marks only after its first read of the
@@ -76,11 +80,14 @@ struct OwnerSigningTriggersTests {
     @Test func theHubsMarksAndGrantWaitsComeFromTheReading() throws {
         let state = try HubState.decode(JSONSerialization.data(withJSONObject: [
             "schema_version": 1, "db": "db", "time": 1000.0, "ui_features": ["server_access", "chat_apps"],
-            "agents": [["name": "vps", "role": "worker", "runtime": "claude", "can": []],
+            "agents": [["name": "vps", "role": "worker", "runtime": "claude", "can": ["shell", "web", "browser"]],
+                       ["name": "closed", "role": "worker", "runtime": "claude", "can": ["web", "browser"]],
                        ["name": "manager", "role": "manager", "runtime": "claude", "can": []]],
             "tasks": [], "notes": [], "needs": [], "permissions": [], "messages": [], "reports": [],
             "door_grant_waits": 990.0, "owner_work": ["servers": "s1", "door": "d1"]]))
-        #expect(OwnerSigningFacts(state) == OwnerSigningFacts(database: "db", doorGrantWaits: 990, agents: ["manager", "vps"],
+        #expect(OwnerSigningFacts(state) == OwnerSigningFacts(database: "db", doorGrantWaits: 990,
+                                                              agents: ["closed", "manager", "vps"],
+                                                              browsers: ["vps"],
                                                               marks: OwnerWorkMarks(servers: "s1", door: "d1"),
                                                               features: ["server_access"]))
     }

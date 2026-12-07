@@ -333,12 +333,31 @@ public struct CloudServers: Sendable {
          "tailscale up --auth-key=\(authKey) --hostname=\(hostname) --accept-dns=false"].joined(separator: "\n") + "\n"
     }
 
+    // MARK: - Before a server is made: its name
+
+    /// **A new server's name, from a reading of this Mac's network** (`FleetOnTailscale.freeName(live:)`), and the
+    /// address of each device of that reading (`joined` takes none of them). A Tailscale that is still starting gets
+    /// `nameReads` reads, `nameReadEvery` apart. With no reading the build stops before it names a server
+    /// (`NoNetworkReading`): "not known" is never "free".
+    public static func newName(network: @Sendable () async -> String?, also taken: [String],
+                               pause: Pause = { try await Task.sleep(for: $0) }) async throws -> (name: String, before: Set<String>) {
+        for read in 1...nameReads {
+            try Task.checkCancellation()
+            if let named = FleetOnTailscale.freeName(live: await network(), also: taken) { return named }
+            if read < nameReads { try await pause(nameReadEvery) }
+        }
+        throw NoNetworkReading()
+    }
+
+    static let nameReads = 5, nameReadEvery = Duration.seconds(2)
+
     // MARK: - After a server is made: its join
 
     /// **The key that a new server's first boot joins the private network with**: from the fleet key, for this one
-    /// server, single-use, and worthless after `joinKeyLife`.
+    /// server, single-use, and worthless after `joinKeyLife`. A fleet key that Tailscale ended leaves this Mac
+    /// (`TailscaleFleetKey.joinKey`), so that the next build asks for Tailscale again.
     public static func joinKey(for name: String, from fleetKey: TailscaleFleetKey = TailscaleFleetKey()) async throws -> String {
-        try await fleetKey.mintAuthKey(hostname: name, life: joinKeyLife)
+        try await fleetKey.joinKey(for: name, life: joinKeyLife)
     }
 
     /// **The wait for a new server on the private network**, from `made`, the moment the provider made it, which is after
@@ -356,7 +375,11 @@ public struct CloudServers: Sendable {
     /// server that the list has a moment before this Mac sees it is found in that minute. Until the hour of 11
     /// November 2026 that line came after the five minutes of the wait, and the hour is for a boot that waits for the
     /// server's first updates, not for this line.
+    ///
+    /// **`before` are the addresses of the devices that the build's own reading had** (`newName`): a device at one of
+    /// them was there before the server was made, and it is never the new server, also when it has its name.
     public static func joined(_ name: String, since made: Date, status: @Sendable () async -> String?,
+                              except before: Set<String> = [],
                               listed: (@Sendable () async -> JoinedDevice?)? = nil,
                               now: @Sendable () -> Date = { Date() },
                               pause: Pause = { try await Task.sleep(for: $0) }) async throws -> JoinEnd {
@@ -367,7 +390,7 @@ public struct CloudServers: Sendable {
             try Task.checkCancellation()
             let json = await status()
             try Task.checkCancellation()
-            if let address = online(name, in: json) { return .online(address) }
+            if let address = online(name, in: json, except: before) { return .online(address) }
             if let listed, now() >= nextList {
                 nextList = now().addingTimeInterval(joinListEvery)
                 let device = await listed()
@@ -380,7 +403,7 @@ public struct CloudServers: Sendable {
         // A last look at the end: a Mac that slept past the end did not read the network in the last minutes.
         let last = await status()
         try Task.checkCancellation()
-        return online(name, in: last).map(JoinEnd.online) ?? .ended
+        return online(name, in: last, except: before).map(JoinEnd.online) ?? .ended
     }
 
     /// **How the wait for a new server ended** (`joined`).
@@ -393,9 +416,14 @@ public struct CloudServers: Sendable {
         case ended
     }
 
-    /// The private address of the device `name` in this Mac's network (`tailscale status --json`), when it is online.
-    private static func online(_ name: String, in json: String?) -> String? {
-        json.flatMap { FleetOnTailscale.devices(in: $0).first(where: { $0.name == name && $0.online })?.address }
+    /// The private address of the device `name` in this Mac's network (`tailscale status --json`), when it is online
+    /// and was not there `before`: the device of that name in Tailscale, else the one that gave itself that name
+    /// (`Device.host`), which Tailscale calls `<name>-1` beside a device that had the name before. A device at an
+    /// address of `before` is never taken, by its name or by its host name.
+    private static func online(_ name: String, in json: String?, except before: Set<String>) -> String? {
+        let devices = json.map { FleetOnTailscale.devices(in: $0).filter { $0.online && !before.contains($0.address) } }
+            ?? []
+        return (devices.first(where: { $0.name == name }) ?? devices.first(where: { $0.host == name.lowercased() }))?.address
     }
 
     /// The step's one line when a new server did not join within `joinKeyLife` (the owner's words of 11 November 2026).
@@ -516,9 +544,8 @@ public struct CloudServers: Sendable {
             .filter { kinds.contains($0["type"] as? String ?? "") }
             .map { ($0["prices"] as? [[String: Any]]) ?? [] }
         let near = provider.near(zone)
-        let listed = try await call.send("GET", "server_types", query: [URLQueryItem(name: "per_page", value: "50")])
         var offers: [(offer: Offer, place: Int, order: Int)] = []
-        for (order, entry) in ((listed["server_types"] as? [[String: Any]]) ?? []).enumerated() {
+        for (order, entry) in try await hetznerTypes(call).enumerated() {
             guard let type = entry["name"] as? String, Self.fits(entry, use) else { continue }
             let free = Set(((entry["locations"] as? [[String: Any]]) ?? [])
                 .filter { $0["available"] as? Bool == true && !Self.isSet($0["deprecation"]) }
@@ -534,6 +561,23 @@ public struct CloudServers: Sendable {
             }
         }
         return offers.sorted { ($0.offer.price, $0.place, $0.order) < ($1.offer.price, $1.place, $1.order) }.map(\.offer)
+    }
+
+    /// Hetzner's server types, page by page as `hetznerServers` reads its servers (50 a page, at most 20 pages): a list
+    /// of more than 50 types lost the types after the first page. The first page asks for no page, as before.
+    private func hetznerTypes(_ call: CloudCall) async throws -> [[String: Any]] {
+        var found: [[String: Any]] = []
+        var page = 1
+        for _ in 0..<20 {
+            let query = [URLQueryItem(name: "per_page", value: "50")]
+                + (page > 1 ? [URLQueryItem(name: "page", value: String(page))] : [])
+            let listed = try await call.send("GET", "server_types", query: query)
+            found += (listed["server_types"] as? [[String: Any]]) ?? []
+            let pages = (listed["meta"] as? [String: Any])?["pagination"] as? [String: Any]
+            guard let next = pages?["next_page"] as? Int, next > page else { break }
+            page = next
+        }
+        return found
     }
 
     /// A type of Hetzner's that can take what the server is for: not on its way out, x86 or Arm, with the memory that the
@@ -1558,15 +1602,17 @@ public struct CloudServers: Sendable {
         let removed = await Task { await self.remove(made, call) }.value
         guard !removed.left.isEmpty else { return error }
         // A server that the call found and could not delete is said in the provider's own words, never as deleted.
-        let (said, found): (Error, Bool) = switch error as? CloudError {
-        case .takenBack(_, let says, _)?: (says.map { CloudError.refused(provider, $0) } ?? CloudError.unreachable(provider), true)
-        case .unreadTakenBack?: (CloudError.notUnderstood(provider), true)
-        default: (error, false)
+        let said: Error = switch error as? CloudError {
+        case .takenBack(_, let says, _)?: says.map { CloudError.refused(provider, $0) } ?? CloudError.unreachable(provider)
+        case .unreadTakenBack?: CloudError.notUnderstood(provider)
+        default: error
         }
-        // One that the mark read found and that does not go now (Hetzner's `locked` while it still makes the server) is
-        // read for and deleted in the hour after, as one that comes late (the PC readers' point 5 and the Vault area's
-        // SHOULD 3 of 26 November 2026): else it runs on at the owner's cost.
-        if found, removed.serverStays { followUp(made, call) }
+        // Every server of this call that does not go now (Hetzner's `locked` while it still makes the server) is read
+        // for and deleted in the hour after, as one that comes late (the PC readers' point 5 and the Vault area's
+        // SHOULD 3 of 26 November 2026): else it runs on at the owner's cost. Also one that the provider answered with
+        // its id and whose later step failed (the wait for Hetzner's create action, its address): it is this call's as
+        // surely as one that the mark read found.
+        if removed.serverStays, made.server != nil { followUp(made, call) }
         let reason = (said as? LocalizedError)?.errorDescription ?? String(describing: said)
         return CloudError.leftBehind(provider, reason: reason, left: removed.left)
     }
@@ -2204,6 +2250,14 @@ public enum CloudStop {
         default: return true
         }
     }
+}
+
+/// **A build had no reading of this Mac's network to name its server by** (`CloudServers.newName`): it stops before
+/// the provider is asked, with the line of a Mac that is not on its private network, and the page reads its list again.
+/// The line keeps this value as its kind (`FleetCloudModel.pressLine`), so that the first run takes it away as its own.
+public struct NoNetworkReading: LocalizedError, Hashable, Sendable {
+    public init() {}
+    public var errorDescription: String? { FleetOnTailscale.offNetwork }
 }
 
 public enum CloudError: LocalizedError, Equatable, Sendable {

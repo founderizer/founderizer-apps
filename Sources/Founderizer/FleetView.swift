@@ -20,26 +20,28 @@ struct FleetView: View {
     @State private var tag = ComposerTag()
     /// The composers whose key the owner chose to keep in the message: no second question while it is there.
     @State private var keyAllowed: Set<String> = []
+    /// The look for a key in the words that he types, a moment after his last key (`heldKeyCheck`).
+    @State private var keyCheck = KeyCheckBox()
     /// The agent whose chat just took the place of its setup: its box takes the keyboard as it shows (the owner, 26
-    /// October 2026: "after activation, focus on the textbox so I can start typing").
-    @State private var focusChat: String?
+    /// October 2026: "after activation, focus on the textbox so I can start typing"). In an object of its own
+    /// (`BoxFocus`), as `tag`: each chat that opens sets it and its box takes it back, and as the window's own state
+    /// each of the two ran the window's whole body again, with the sidebar's rows.
+    @State private var boxFocus = BoxFocus()
+    private var focusChat: String? {
+        get { boxFocus.agent }
+        nonmutating set { boxFocus.agent = newValue }
+    }
     /// The widths of the two side menus, which the owner sets by dragging their edges (`SideEdge`), kept on this Mac.
     @AppStorage("sidebarWidth", store: AppDefaults.store) private var sidebarWidth = Double(FleetStyle.sidebarWidth)
     @AppStorage("panelWidth", store: AppDefaults.store) private var panelWidth = Double(FleetStyle.panelWidth)
     /// The search card over the window, while it shows (`SearchPalette`).
     @State private var searching: SearchRequest?
-    /// The page of a wizard that fills the window shows its Back (`SetupBackShows`): Esc is Back's, not ×'s.
-    @State private var wizardBack = false
-    /// The page of a wizard that fills the window is its first page (`SetupFirstPage`): Esc closes it there.
-    @State private var wizardFirst = false
+    /// The waits after which the chat's box takes the keyboard back (`BoxFocusWaits`): one for each cause, ended by the
+    /// next one of its cause.
+    @State private var boxWaits = BoxFocusWaits()
     /// The agents whose rows the sidebar drew last: a row that comes into a list that had rows fades in (`sidebar`).
     @State private var listedAgents: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The main sidebar's rows, for the fill of the selected one, which moves between them (`SidebarFill`).
-    @Namespace private var selectedRowSpace
-    /// A page came in this update: the column and the panel beside it are clear for its first frame, and whole again
-    /// over 0.15 s (`marksPageChange`).
-    @State private var pageClear = false
     /// The zoom the window is drawn at (View › Bigger), for the band its buttons stand in.
     @Environment(\.viewZoom) private var zoom
 
@@ -58,26 +60,36 @@ struct FleetView: View {
         ((store.state == nil && !store.hubAnsweredBefore) || store.firstRunHolds) && !isSettings
     }
 
+    /// What the window draws now (`ShellMode`): `body` draws by it, and the chat's box has the keys by it (`lineAgent`).
+    private var mode: ShellMode {
+        .of(launched: store.launched, hasState: store.state != nil, firstRun: firstRun, welcome: store.welcomeCovers,
+            fills: store.fillsWindow(store.destination))
+    }
+
     var body: some View {
         let _ = store.windowDraws += 1
+        // The glyphs' team, presences and thinking (`AgentGlyph`), worked out once for the window and each card over it.
+        let teamNames = store.state?.agents.map(\.name) ?? []
+        let presences = store.glyphPresences, thinks = store.glyphThinks
         VStack(spacing: 0) {
-            if !store.launched && store.state == nil {
+            switch mode {
+            case .launching:
                 // The first read of this launch is on its way: the background only, so a fleet's window is never
                 // the wizard for the length of that read.
                 Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if firstRun {
+            case .firstRun:
+                // **The first run's pages reach the window's top edge**: each draws its own bar under the window's
+                // buttons, or the welcome page its own top row (the Signal look, `SignalPage`), so no band over them.
                 FirstRunView(store: store, window: true).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.top, FleetSpace.lights)
-            } else if store.welcomeCovers {
+            case .welcome:
                 // **An unfinished setup opens on the welcome page** (`FleetStore.welcomeCovers`; the owner's yes of 14
                 // November 2026): the first run's welcome page and the page after its press, in front of the
                 // manager's setup, which its first way and the guide's sign go on to. In each start of the app it
                 // stands there until a way is taken or the owner leaves the manager's page, and then no more.
                 FirstRunView(store: store, window: true, resumes: true).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.top, FleetSpace.lights)
-            } else if store.fillsWindow(store.destination) {
+            case .wizard:
                 addingWizard
-            } else {
+            case .main:
             // **No bar.** Every pane below runs to the top edge of the window and the traffic lights float over
             // its own background; `FleetSpace.lights` is the room each one leaves for them. Every screen names
             // itself: a page by its own title, an agent's chat by the pill over the conversation. A task's thread
@@ -99,34 +111,27 @@ struct FleetView: View {
                     if pendingBarShows { pendingBar }
                     // A correction of a sent message takes the composer's place, in the chat of that message only: on
                     // another page it does not show, so it cannot look like a message to another agent.
-                    if case .agent(let name) = store.destination, setupAgent == nil, startingAgent == nil, accountAgent == nil {
+                    if let name = chatAgent, chatPlace == .chat {
                         if let editing = store.editingMessage, editing.chatRecipient == name { editMessagePanel(editing) }
                         else { ComposerScope { composer() } }
                     }
                 }.frame(minWidth: FleetStyle.pageMinWidth, maxWidth: .infinity)
-                // **A page that comes fades in**, and the panel beside it with it (`marksPageChange`, `pageClear`): this
-                // column stays while its page changes, so it marks the change, and the column and each panel draw by
-                // it. The window's notice over it does not fade; the notice of a page with its own sidebar is that
-                // page's own, and comes with it. A page that takes the whole window (Add server, Add agent and the
-                // other setups that take it) is no part of this column: it comes at once, and so does the page that
-                // he comes back to from it.
-                .opacity(pageClear ? 0 : 1)
-                .marksPageChange(store.destination.page, clear: $pageClear)
+                // **A page and a chat that he opens stand in this column in the frame he opens them** (the owner's
+                // decision A1, 6 December 2026: "instant cut everywhere"), and the panel beside a chat with them: no
+                // fade, and no frame of a blank column. It faded in over 0.15 s from clear.
                 // **The notice stands in the band over the main view and moves nothing** (`FleetNotices`): never over a
                 // sidebar or the chat's panel (the owner, 21 October 2026: "warning should be aligned, so only do the
                 // bar on the main view, not on the sidebars"; fix round 3c, where round 3 ran it over both). A page that
                 // draws a sidebar of its own draws it itself, over its own column (`pageNotices`).
                 .overlay(alignment: .top) { if !store.destination.ownsSidebar { FleetNotices(store: store) } }
                 // The panel of an agent's chat. It is not hidden and does not wait to be asked for: the page that has a
-                // panel shows it, every other page has none. It draws by the page's own mark (`pageClear`), so a panel
-                // that comes with its page fades in with it: a fade on the panel itself saw no change when the panel
-                // was new, and the panel stood whole beside a page that was still clear. A task's facts are the right
-                // column of its card over the window (`TaskDetail`).
-                if let name = chatAgent, setupAgent == nil, startingAgent == nil, accountAgent == nil, store.state != nil {
-                    Rule(vertical: true).opacity(pageClear ? 0 : 1)
+                // panel shows it, every other page has none. A task's facts are the right column of its card over the
+                // window (`TaskDetail`). **One panel for every chat**: from one agent's chat to another's it stays, with
+                // its scroll and its cards, and draws the other agent in place (`AgentStatusPanel.shown`). Its own id
+                // for each agent made a panel again at each switch, with its scroll view and every card in it.
+                if let name = chatAgent, chatPlace == .chat, store.state != nil {
+                    Rule(vertical: true)
                     AgentStatusPanel(store: store, agent: name) { openAgent(name, .settings) }
-                        .id("\(store.hub)/\(name)")
-                        .opacity(pageClear ? 0 : 1)
                         .sideMenu(.trailing, width: $panelWidth, range: FleetStyle.panelWidths)
                 }
             }
@@ -142,9 +147,9 @@ struct FleetView: View {
         // The window's three buttons on the band's middle line, at the zoom the window is drawn at (margins rows 1, 8).
         .windowButtonsCentred(inBand: FleetSpace.lights * zoom)
         // The glyphs of the agents come from the hub's list of agents, in its order.
-        .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-        .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
-        .environment(\.glyphAdding, Set((store.state?.agents ?? []).map(\.name).filter(store.isAdding)))
+        .environment(\.glyphTeam, teamNames)
+        .environment(\.glyphPresence, presences).environment(\.glyphThinks, thinks)
+        .environment(\.glyphAdding, Set(teamNames.filter(store.isAdding)))
         // a task from one agent to another: their avatars look at each other (`AvatarGaze.see`); the reading's window
         // holds each new task, and `tasks` would load the whole history at each body evaluation (R24's cursor list)
         .onChange(of: store.state?.windowTasks.lazy.map(\.id).max()) { AvatarGaze.see(store.state) }
@@ -172,12 +177,13 @@ struct FleetView: View {
             guard let window = note.object as? NSWindow, window.identifier?.rawValue == SetupChannel.fleetWindow,
                   let name = boxAgent,
                   ![.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(NSApp.currentEvent?.type) else { return }
-            Task {
-                // **A moment later**: a click that brought the window has put the cursor where it went, and the hold
-                // of a front from outside, whose sign can come after the front, has begun (`AppFront`).
-                try? await Task.sleep(for: .milliseconds(250))
+            // **A moment later**: a click that brought the window has put the cursor where it went, and the hold
+            // of a front from outside, whose sign can come after the front, has begun (`AppFront`). Never while keys
+            // wait for a field, or while a Needs clarification field that the owner has just opened in this chat waits
+            // for its first cursor (`boxLeavesKeys`): the box would take the keyboard from that field as it comes.
+            boxWaits.after(.milliseconds(250), .windowCame) {
                 guard window.isKeyWindow, boxAgent == name, !AppFront.holdsKeys, NSEvent.pressedMouseButtons == 0,
-                      !ComposerCaret.keysTaken(in: window) else { return }
+                      !ComposerCaret.keysTaken(in: window), !boxLeavesKeys(name) else { return }
                 focusChat = name
             }
         }
@@ -186,27 +192,39 @@ struct FleetView: View {
         // later reading, moves no cursor.
         .onChange(of: store.editingMessage?.chatRecipient) { before, now in
             guard let before, now == nil, boxAgent == before else { return }
-            Task {
-                try? await Task.sleep(for: .milliseconds(50))
-                guard boxAgent == before, let window = NSApp.windows.first(where: { $0.identifier?.rawValue == SetupChannel.fleetWindow }),
-                      !ComposerCaret.keysTaken(in: window) else { return }
+            boxWaits.after(.milliseconds(50), .correctionEnded) {
+                guard boxAgent == before, let window = ComposerCaret.fleetWindow,
+                      !ComposerCaret.keysTaken(in: window), !boxLeavesKeys(before) else { return }
                 focusChat = before
             }
+        }
+        // **The search card stands alone, and with its fleet.** It is the window's own (`searching`), where every other
+        // card over the window is the store's, which closes those with their fleet (`closeWorkOfAnotherFleet`) and
+        // knows which of them stands on top (`chatCover`). A card of the store that comes takes the search card's
+        // place: the two stood over each other, and the window was dimmed twice (a task that the search card opens
+        // waits for the card to go for that reason, `SearchPalette.openTask`). And the search card of one hub or fleet
+        // goes when the store reads another: its rows were the other fleet's agents and tasks.
+        .onChange(of: store.chatCover) { before, now in
+            if now != nil, now != before, searching != nil { searching = nil }
+        }
+        .onChange(of: FleetKey(hub: store.hub, database: store.state?.db)) { before, now in
+            if now.isAnotherFleet(than: before), searching != nil { searching = nil }
         }
         // Add secret over the window: a chat's key button, or the guard of a key that the owner pasted.
         .fleetModal(item: $store.secretForm) { preset in SecretFormCard(store: store, preset: preset) }
         // Delete… from an agent's menu, over the window as the search card is, with the glyphs the window gives.
         .fleetModal(item: $store.deleting) { request in
             AgentDeleteCard(store: store, agent: request.agent) { store.deleting = nil }
-                .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
+                .environment(\.glyphTeam, teamNames)
+                .environment(\.glyphPresence, presences).environment(\.glyphThinks, thinks)
         }
         // The search card, from the sidebar's magnifier and ⌘K. It stands in a window of its own, so the glyphs get
-        // the team and the presences the window gives every other glyph.
-        .fleetModal(item: $searching) { _ in
+        // the team and the presences the window gives every other glyph. Its card has its own size, so it is built once
+        // (`fleetModal`'s `sized`): a card as high as its content is built twice, for the form that fits.
+        .fleetModal(item: $searching, sized: { _ in SearchPalette.size }, escape: nil) { _ in
             SearchPalette(store: store) { searching = nil }
-                .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
+                .environment(\.glyphTeam, teamNames)
+                .environment(\.glyphPresence, presences).environment(\.glyphThinks, thinks)
         }
         // **Shared agent task-cost drilldown modal** (`FleetStore.agentTasks`, `AgentTasksModal`), opened by clicking
         // an agent row on `Agents` or `Settings › Stats`. Attached before `detail` so clicking a task row inside it
@@ -220,8 +238,8 @@ struct FleetView: View {
                             },
                             done: { store.agentTasks = nil })
                 .id("\(store.hub)/\(card.agent)")
-                .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
+                .environment(\.glyphTeam, teamNames)
+                .environment(\.glyphPresence, presences).environment(\.glyphThinks, thinks)
         }
         // **A task and a job open as one card over the window** (`FleetStore.detail`, `DetailCardView`): the job level
         // as high as its content, the task level and an ask's card at their own size, built once (`sized`). Esc goes one
@@ -230,8 +248,8 @@ struct FleetView: View {
         .fleetModal(item: $store.detail, sized: { DetailCardView.size(of: $0.shown) }, escape: { store.detailEscape() },
                     keepsTop: { String(describing: $0.shown) }, name: SetupChannel.detailWindow) { card in
             DetailCardView(store: store, card: card)
-                .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
+                .environment(\.glyphTeam, teamNames)
+                .environment(\.glyphPresence, presences).environment(\.glyphThinks, thinks)
                 // The card's window is in no scene of SwiftUI's: it takes the main window's phase, by which the live
                 // view of a task's desktop runs (`DesktopView`).
                 .environment(\.scenePhase, scenePhase)
@@ -241,8 +259,8 @@ struct FleetView: View {
         // outside close it; nothing writes the page, so he is where he was.
         .fleetModal(item: $store.secretCard) { card in
             SecretsPage(store: store, card: card)
-                .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
+                .environment(\.glyphTeam, teamNames)
+                .environment(\.glyphPresence, presences).environment(\.glyphThinks, thinks)
         }
         // **The take-over card** (`TakeOverCard`; the owner's "Yes, build it" of 21 November 2026): as large as the
         // window allows, so the agent's screen is as large as it can be. Esc and a click on the dimmed window close it
@@ -252,8 +270,8 @@ struct FleetView: View {
             if let screen = store.takeOverScreen, screen.item.id == item.id {
                 // one view for each card: a second card never keeps the first one's state
                 TakeOverCard(store: store, screen: screen).id(item.id)
-                    .environment(\.glyphTeam, store.state?.agents.map(\.name) ?? [])
-                    .environment(\.glyphPresence, glyphPresences).environment(\.glyphThinks, glyphThinks)
+                    .environment(\.glyphTeam, teamNames)
+                    .environment(\.glyphPresence, presences).environment(\.glyphThinks, thinks)
             }
         }
     }
@@ -261,28 +279,20 @@ struct FleetView: View {
     /// **Adding a server or an agent fills the window** (`FleetStore.fillsWindow`): the wizard alone, as the first run
     /// is, with no sidebar, no Settings column and no panel. The notices keep their band, clear of the window's buttons,
     /// and the request line its place under the page. × stands at the top right of the page's column, on Back's line,
-    /// and closes the wizard from any page. Esc is Back's where a Back stands, and ×'s on a first page (`SetupFirstPage`).
+    /// and closes the wizard from any page but "Adding <agent>", whose Back does it (`SetupCloseOverlay`). Esc is
+    /// Back's where a Back stands, and ×'s on a first page (`SetupFirstPage`).
     private var addingWizard: some View {
         VStack(spacing: 0) {
             addingPage
                 .environment(\.fillsWindow, true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.top, FleetSpace.lights)
-                .overlay(alignment: .top) {
-                    SetupClose { store.closeWizard() }
-                        .keyboardShortcut(wizardFirst && !wizardBack ? .cancelAction : nil)
-                        .frame(height: SetupMetrics.backLine)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.top, FleetSpace.lights + FleetSpace.top)
-                        .fleetColumn()
-                }
+                .modifier(SetupCloseOverlay { store.closeWizard() })
                 .overlay(alignment: .top) {
                     FleetNotices(store: store).environment(\.noticeInset, Self.lightsEnd / zoom)
                 }
             if pendingBarShows { pendingBar }
         }
-        .onPreferenceChange(SetupBackShows.self) { shows in wizardBack = shows }
-        .onPreferenceChange(SetupFirstPage.self) { first in wizardFirst = first }
     }
 
     /// The page of the wizard: Add server alone, without the Settings column it is a page of, Add agent, or the setup
@@ -320,10 +330,20 @@ struct FleetView: View {
     /// The agent whose chat shows with its box or its correction's line under it, or nil: as `body` draws it, with no
     /// first run, welcome page, setup or wizard in its place.
     private var lineAgent: String? {
-        guard let name = chatAgent, store.launched || store.state != nil, !firstRun, !store.welcomeCovers,
-              !store.fillsWindow(store.destination), setupAgent == nil, startingAgent == nil, accountAgent == nil
-        else { return nil }
+        guard let name = chatAgent, mode == .main, chatPlace == .chat else { return nil }
         return name
+    }
+
+    /// **The chat's box leaves the keyboard to a card's field**: keys that he typed wait for a field now
+    /// (`ComposerCaret.waits`), or a card of this chat has a Needs clarification field that the owner has just opened
+    /// and that has not had the cursor yet (`FleetStore.clarifyHoldsBox`). The box takes no keyboard by itself then.
+    private func boxLeavesKeys(_ name: String) -> Bool {
+        ComposerCaret.waits || store.clarifyHoldsBox(chat: name)
+    }
+
+    /// A card of this chat has its Needs clarification field open (`FleetStore.clarifying`, `NeedClarify.field`).
+    private func cardTakesKeys(_ name: String) -> Bool {
+        store.clarifying.map { NeedClarify.field(open: $0.need, chat: name, needs: store.state?.needs ?? []) != nil } ?? false
     }
 
     /// The agent whose chat's box shows, or nil: no correction stands in its place.
@@ -340,25 +360,22 @@ struct FleetView: View {
         // them, and his words left as a chat message). The field takes the keyboard (`FleetStore.clarifyKeys`), and the
         // key and the ones after it go to it once it has it, at the end of its words. A card of another chat, an
         // answered one and one that left the reading leave the box as it was (`NeedClarify.field`).
-        if let open = store.clarifying, NeedClarify.field(open: open.need, chat: name, needs: store.state?.needs ?? []) != nil {
-            ComposerCaret.hold(event)
+        if let open = store.clarifying, cardTakesKeys(name) {
             store.clarifyKeys += 1
             // up to 2 s: the field comes with a draw of the card, which a busy Mac does late
-            ComposerCaret.toEnd(of: open.words, in: ComposerCaret.clarify(open.need), tries: 100)
+            ComposerCaret.toEnd(of: open.words, in: .clarify(open.need), with: event, tries: 100)
             return true
         }
         if store.editingMessage?.chatRecipient == name {
             let lane = store.chatScope(for: name)
             guard !store.isSending(in: lane), store.pending(in: lane) == nil else { return false }
-            ComposerCaret.hold(event)
             correctionFocused = true
-            ComposerCaret.toEnd(of: store.editText, in: ComposerCaret.correction)
+            ComposerCaret.toEnd(of: store.editText, in: .correction, with: event)
             return true
         }
         guard store.canChat(with: name) else { return false }
-        ComposerCaret.hold(event)
         composerFocused = true
-        ComposerCaret.toEnd(of: store.composerText(for: name), in: ComposerCaret.box(name))
+        ComposerCaret.toEnd(of: store.composerText(for: name), in: .box(name), with: event)
         return true
     }
 
@@ -384,40 +401,31 @@ struct FleetView: View {
         return name
     }
 
-    /// Every agent's presence as its sidebar row reads it, for the glyphs that are given none (`AgentGlyph`).
-    /// The agents that think on his newest chat message, for the avatars (`glyphThinks`).
-    private var glyphThinks: Set<String> { Set((store.state?.agents ?? []).map(\.name).filter(store.thinks)) }
-
-    private var glyphPresences: [String: AgentPresence] {
-        guard let state = store.state else { return [:] }
-        var presences: [String: AgentPresence] = [:]
-        for agent in state.agents {
-            let open = store.openTasksByAgent[agent.name] ?? []
-            // For the glyphs that move and have no store (the pill over a chat): work moves only by an answer of
-            // this wake (`marksMove`). `.working` and `.workingAtLastRead` differ only in motion.
-            presences[agent.name] = agent.presence(isFresh: store.marksMove, serverTime: state.time, openTasks: open,
-                                                   holds: state.holds ?? [], waits: state.ownerWaits(of: open),
-                                                   request: state.ownKeyRequest(of: agent.name), thinking: store.thinks(agent.name))
-        }
-        return presences
+    /// **What stands at the chat place of the agent whose page shows** (`ChatPlace`), or nil on every other page: its
+    /// setup, its detail page (an agent with no chat), "Setting up", or its chat with the box and the panel. One value
+    /// in one order: it was three questions that each place of the window asked again for itself.
+    private var chatPlace: ChatPlace? {
+        guard let name = chatAgent else { return nil }
+        let setup = store.setupShows(name)
+        return .of(setup: setup, account: accountAgent != nil, starting: !setup && chatStarts(name))
     }
 
     /// The agent whose setup shows in place of its chat (`AgentSetupWizard`): it is not active yet, it is signed out,
     /// or it gets its first server. Its page is the setup alone, with no composer and no panel, until the hub reports
     /// it active and signed in.
-    private var setupAgent: String? {
-        guard let name = chatAgent else { return nil }
-        return store.setupShows(name) ? name : nil
-    }
+    private var setupAgent: String? { chatPlace == .setup ? chatAgent : nil }
 
     /// The agent whose chat cannot answer yet, with "Setting up" in place of its chat (`ChatSettingUp`): no composer
     /// and no panel either, until the hub reports its session ready.
-    private var startingAgent: String? {
-        guard let name = chatAgent, setupAgent == nil, let state = store.state else { return nil }
+    private var startingAgent: String? { chatPlace == .starting ? chatAgent : nil }
+
+    /// The chat of `name` cannot answer yet (`startingAgent`).
+    private func chatStarts(_ name: String) -> Bool {
+        guard let state = store.state else { return false }
         // An agent being added keeps it while a reading is old, as it keeps the window (`AgentSetupFlow.fillsWindow`).
-        if store.isAdding(name), !store.isFresh { return name }
+        if store.isAdding(name), !store.isFresh { return true }
         return AgentSetupFlow.chatStarts(state.agents.first { $0.name == name }, serverTime: state.time,
-                                         fresh: store.isFresh) ? name : nil
+                                         fresh: store.isFresh)
     }
 
     /// Settings shows, also on a server's page and Add server, which are pages of its Servers.
@@ -472,8 +480,6 @@ struct FleetView: View {
             // The chats take the room that the window has, and scroll when it has too little.
             ScrollView {
                 VStack(spacing: 2) { ForEach(agents) { agentRow($0) } }
-                    // The selected chat's fill, behind the chats, where it scrolls with them (`selectionFill`).
-                    .selectionFill(FleetStyle.bubble)
                     // **A new agent's row fades in over 0.2 s, ease-out, and the rows under it move with it** (the polish
                     // of 30 October 2026, B-BRAND-22): it came in one frame. Only into a list that had rows: the rows of
                     // a launch's first reading, or of another hub, come at once; a pin moves no name in or out.
@@ -513,8 +519,6 @@ struct FleetView: View {
                 }
             }.accessibilityIdentifier("hub-connection").accessibilityValue(store.connectionLabel)
         }
-        // The fill of a selected row that is no chat: Needs you, Tasks, Agents, Settings (`selectionFill`).
-        .selectionFill(FleetStyle.bubble)
         // **Needs you comes and goes over 0.2 s, ease-out, and the rows under it move with it** (the second review of 30
         // October 2026: it came and went in one frame, and every row under it moved 34 pt), as a new agent's row does,
         // **under the same rule** (review B, round 3): the rows of a launch's first reading, or of another hub, come at
@@ -527,25 +531,13 @@ struct FleetView: View {
         // moved about 30 pt in one frame. Under Reduce Motion in one frame, as the badge itself.
         .animation(reduceMotion ? nil : badgeShows ? FleetMotion.sent : .easeOut(duration: FleetMotion.cardOut),
                    value: badgeShows)
-        // **The selected row's fill moves to the row that he opens, over 0.18 s** (the owner's yes of 17 November 2026):
-        // it stood on the new row in one frame. One fill for each group of rows, behind them (`selectionFill`).
-        .animation(reduceMotion ? nil : FleetMotion.selection, value: selectedRow)
-        .environment(\.selectionSpace, selectedRowSpace)
+        // **The selected row's fill stands on the row that he opens in the frame he opens it** (the owner's decision A2,
+        // 6 December 2026): each row draws its own fill in place (`SidebarFill`), also when the badge's motion above
+        // runs in the same update. It moved there over 0.18 s.
         .padding(.horizontal, 10).padding(.top, FleetSpace.underBand + FleetSpace.lights).padding(.bottom, FleetSpace.under)
             .overlay(alignment: .topLeading) { historyButtons }
             .overlay(alignment: .topTrailing) { sidebarButtons }
             .background(FleetStyle.rail)
-    }
-
-    /// The row of the sidebar that is selected now, or none: what the move of the selected row's fill follows.
-    private var selectedRow: String {
-        if isSettings { return "settings" }
-        switch store.destination {
-        case .needs: return "needs"
-        case .activity, .activityFrom: return "tasks"
-        case .agents: return "agents"
-        default: return store.destination.agentName.map { "agent/\($0)" } ?? ""
-        }
     }
 
     /// **The Settings dot says what System status has to say** (fix round 3, item 18): the warnings of its last reading of
@@ -699,9 +691,8 @@ struct FleetView: View {
     private func agentRow(_ agent: FleetAgent) -> some View {
         let providerSetup = store.providerSetup(hub: store.hub, database: store.state?.db, agent: agent.name)
         let open = store.openTasksByAgent[agent.name] ?? []
-        let presence = agent.presence(isFresh: store.isFresh, serverTime: store.state?.time ?? 0, openTasks: open,
-                                      holds: store.state?.holds ?? [], waits: store.state?.ownerWaits(of: open) ?? [:],
-                                      request: store.state?.ownKeyRequest(of: agent.name), thinking: store.thinks(agent.name))
+        // worked out once for each reading and each value of what else it reads (`FleetStore.sidebarPresence`)
+        let presence = store.sidebarPresence(of: agent)
         let reply = store.hasNewReply(from: agent.name)
         let selected = store.destination.agentName == agent.name
         // An old reading keeps the agent's look (fix round 2, item 2): VoiceOver hears that it is the last reading.
@@ -711,8 +702,9 @@ struct FleetView: View {
         let last = entries.last
         // **The line, in its one order** (`ChatList.line`): a request that waits for him and is the newest thing in its
         // chat, in orange; else his answer with a saved key, the check of its card with no words; else its words.
+        // (its own requests: the line reads no other agent's, `ChatList.waitingRequest`, `savedKey`)
         let line = ChatList.line(agent.name, entries: entries, whole: entries.count >= store.chatTimeline.count(for: agent.name),
-                                 needs: store.state?.needs ?? [], tasks: open, features: store.state?.ui_features)
+                                 needs: store.needs(by: agent.name), tasks: open, features: store.state?.ui_features)
         let request = line?.request, savedKey = line?.isSavedKey == true, preview = line?.words
         // **While the agent works, its line says what it does now** (`AgentActivity.actionNow`, hub 1.148; the owner, 13
         // November 2026, to the picture of this line: "Yes, build it"): the agent's own words for its command, or the
@@ -752,9 +744,10 @@ struct FleetView: View {
     }
 
     /// The right-click of an agent's row: **the agent's menu** (`AgentMenu`, the owner's yes of 28 October 2026 to D-5) —
-    /// Pin to top, Mark as unread, Rename…, Deactivate, Agent details and Server — in three groups, then Delete…. The "…"
-    /// of its Runs on has only Rename…, Deactivate and Delete… (the owner's "Yes, build both" of 17 November 2026). Rename
-    /// is two clicks: this menu, and the name's field on its Runs on.
+    /// Pin to top, Mark as unread, Deactivate, Agent details and Server — in three groups, then Delete…; no Rename… (the
+    /// owner, 25 November 2026: "remove it from the right click context menu only!"), as the name stands on its Runs
+    /// on at all times, with its pencil. The "…" of its Runs on has only Rename…, Deactivate and Delete… (the owner's
+    /// "Yes, build both" of 17 November 2026).
     @ViewBuilder private func agentMenu(_ agent: FleetAgent, reply: Bool) -> some View {
         let items = AgentMenu.items(agent.name, store: store)
         Group {
@@ -798,24 +791,27 @@ struct FleetView: View {
             // Not the generation: his own message is in that composer, and an owner write must not take the view
             // it is typed into (`SettingsPage`).
             case .agent(let name):
-                // The setup, "Setting up" and the chat cross-fade in 200 ms as one takes the other's place; a switch
-                // to another agent is a page that comes, and fades in as each page does (`arrives`).
+                // The setup, "Setting up" and the chat of one agent cross-fade in 200 ms as one takes the other's
+                // place. **Another agent is another page, which stands in the frame he opens it** (the owner's decision
+                // A1, 6 December 2026): its own id makes it new, and a new view has no value before for this motion.
+                let place = chatPlace ?? .chat
                 Group {
-                    if setupAgent == name {
+                    switch place {
+                    case .setup:
                         AgentSetupWizard(store: store, agent: name).id("\(store.hub)/\(name)/setup")
-                    } else if accountAgent == name {
+                    case .account:
                         // **An agent on a key or a model server has no chat in version 1** (picture 8, his "Yes, as
                         // shown"): at the end of its setup, and each time it opens, its detail page shows, in the frame
                         // before the place moves there (`accountAgent`).
                         AgentPage(store: store, team: team, agent: name, destination: .agentDetail(name, .settings)) { store.destination = $0 }
                             .id("\(store.hub)/\(name)/runs-on")
-                    } else if startingAgent == name {
+                    case .starting:
                         ChatSettingUp(agent: name).id("\(store.hub)/\(name)/starting")
-                    } else {
+                    case .chat:
                         ManagerView(store: store, agent: name).id("\(store.hub)/\(name)")
                     }
                 }
-                .animation(.easeInOut(duration: 0.2), value: setupAgent == name || startingAgent == name)
+                .animation(.easeInOut(duration: 0.2), value: place == .setup || place == .starting)
                 .id("\(store.hub)/\(name)/page")
             // One case for every section and a rule's editor, so that the sidebar of the details stays.
             case .agentDetail(let name, _), .agentRule(let name, _):
@@ -911,12 +907,12 @@ struct FleetView: View {
                         guard !AppFront.holdsKeys else { return }
                         correctionFocused = true
                         // Its words stay whole, with the cursor at their end, as a kept draft's do.
-                        ComposerCaret.toEnd(of: store.editText, in: ComposerCaret.correction)
+                        ComposerCaret.toEnd(of: store.editText, in: .correction)
                     }
                     .accessibilityIdentifier("edit-message-text")
-                    // The chat's keys: Return sends, Shift+Return makes a new line, Esc is Cancel.
-                    .onKeyPress(keys: [.return], phases: .down) { press in
-                        if press.modifiers.contains(.shift) { return .ignored }
+                    // The chat's keys: Return sends, Shift+Return makes a new line (`ComposerReturn`), Esc is Cancel.
+                    .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                        if let kept = ComposerReturn.keeps(press) { return kept }
                         if canSend { sendCorrection(composer: key) }
                         return .handled
                     }
@@ -936,11 +932,13 @@ struct FleetView: View {
             // The question of a key goes with the box, so no other box waits behind it; his "Keep it" goes with the
             // correction (`FleetStore.correctionKey`), and stays while only another page shows.
             .onDisappear {
+                keyCheck.cancel()
                 if store.heldKey?.composer == key { store.heldKey = nil }
                 if store.editingMessage == nil || store.correctionKey != key { keyAllowed.remove(key) }
             }
             // Another correction, in the same place: the question and the choice of the first go.
             .onChange(of: key) { old, _ in
+                keyCheck.cancel()
                 if store.heldKey?.composer == old { store.heldKey = nil }
                 keyAllowed.remove(old)
             }
@@ -979,13 +977,15 @@ struct FleetView: View {
         let composer = FleetStore.stageKey(agent: store.chatAgent)
         let quotes = store.quotes(for: composer)
         let composed = ChatQuote.compose(quotes, message: text.wrappedValue)
+        // counted once: a count walks all of his words, at each key
+        let composedCount = composed.count
         // (a file that a message of this box carries already is on its way with it: `filesOnTheirWay`)
         let away = store.filesOnTheirWay(in: composer)
         let files = store.readyFiles(for: composer).filter { !away.contains($0) }
         let filesWaiting = store.filesAreWaiting(for: composer)
         // Its chat's lane (R23): a send of another chat, a card or a task holds nothing here.
         let canSend = store.canWrite(in: store.chatScope(for: store.chatAgent)) && routeAvailable && !filesWaiting
-            && composed.count <= 16_000 && (!composed.isEmpty || !files.isEmpty)
+            && composedCount <= 16_000 && (!composed.isEmpty || !files.isEmpty)
         // **The @ list** (owner feature `agent_tags`): open while the box has the keyboard and one caret, after an "@"
         // that he did not close, with rows for its letters (`AgentTags.query`, `rows(for:)`); its keys stand before
         // the box's own, and a Backspace that ends a tag takes it whole (`afterDelete`).
@@ -1000,7 +1000,7 @@ struct FleetView: View {
         let pick: (AgentTags.Row) -> Void = { row in
             guard let tags, let tagged, let caret else { return }
             let edit = tags.pick(row, in: words, at: tagged.at, caret: caret)
-            tag.closedAt = tagged.at
+            tag.close(at: tagged.at)
             text.wrappedValue = edit.text
             tag.caret = TextSelection(insertionPoint: Self.tagIndex(edit.caret, in: edit.text))
         }
@@ -1020,7 +1020,7 @@ struct FleetView: View {
                 KeyHoldBanner(hold: held.hold, agent: store.chatAgent) { saveHeldKey(held, text: text, tell: store.chatAgent) } goOn: { keepHeldKey(held, text: text) }
             }
             // The number in this Mac's own format, as the phone writes it (T-33, fix round 2).
-            if composed.count > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
+            if composedCount > 16_000 { Text("Use no more than \(16_000.formatted()) characters.").font(ChatStyle.detail).foregroundStyle(.orange) }
             if let words = store.fileError(for: composer) {
                 Text(words).font(ChatStyle.detail).foregroundStyle(.orange).help(store.fileCause(for: composer) ?? "")
             }
@@ -1038,14 +1038,23 @@ struct FleetView: View {
                     focusChat = nil
                     // Not after a front from outside, until the owner's click (`AppFront`): the page then takes no key.
                     guard !AppFront.holdsKeys else { return }
+                    // Not while keys that he typed wait for the field of a card of this chat (`typeIntoBox`): the box
+                    // took the keyboard, ended that wait, and his words for the card stood in the box.
+                    guard !(ComposerCaret.waitsForCard && cardTakesKeys(name)) else { return }
                     composerFocused = true
-                    ComposerCaret.toEnd(of: store.composerText(for: name), in: ComposerCaret.box(name))
+                    ComposerCaret.toEnd(of: store.composerText(for: name), in: .box(name))
                 }
                 .accessibilityIdentifier("manager-message")
-                // Return sends, as in every chat; Shift+Return makes a new line. Command+Return still sends.
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    // Return of an input method's text in the making (Pinyin, Korean, Japanese) is the method's own
-                    if press.modifiers.contains(.shift) || Self.composing { return .ignored }
+                // Return sends, as in every chat; Shift+Return makes a new line (`ComposerReturn`). Command+Return still
+                // sends.
+                .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                    // Return of a Japanese or Chinese input method's word in the making is the method's own; after a
+                    // dead key or with a Korean or Vietnamese syllable it is the box's (`ComposerReturn.making(of:)`)
+                    if let kept = ComposerReturn.keeps(press) { return kept }
+                    // While the @ list is open (`rows` is empty while it is closed), its own Return (below, so asked
+                    // first) picks a row. A Return that comes here then came after text in the making, which `keeps`
+                    // wrote as he typed it: it sends none of the half-written words (`AgentTagListTests`).
+                    guard rows.isEmpty else { return .handled }
                     guard canSend, drawsOpenChat() else { return .handled }
                     sendChat(text.wrappedValue, composer: composer)
                     return .handled
@@ -1075,7 +1084,7 @@ struct FleetView: View {
                     case .return, .tab:
                         guard !press.modifiers.contains(.shift) else { return .ignored }
                         pick(rows[lighter])
-                    case .escape: tag.closedAt = tagged.at
+                    case .escape: tag.close(at: tagged.at)
                     default: return .ignored
                     }
                     return .handled
@@ -1095,16 +1104,15 @@ struct FleetView: View {
                         text.wrappedValue = edit.text
                         tag.caret = TextSelection(insertionPoint: Self.tagIndex(edit.caret, in: edit.text))
                     }
-                    if let closed = tag.closedAt, Array(now.unicodeScalars).dropFirst(closed).first != "@"
-                        || now.unicodeScalars.count(where: { $0 == "@" }) > old.unicodeScalars.count(where: { $0 == "@" }) {
-                        tag.closedAt = nil
-                    }
+                    tag.wrote(old, now)
                 }
                 // the row whose label his letters are, else the first (`AgentTags.start`)
                 .onChange(of: rows.map(\.agent) + [tagged?.letters ?? ""]) {
                     tag.row = tagged.flatMap { tags?.start(for: $0.letters, in: rows) } ?? 0
                 }
-                .onChange(of: store.chatAgent) { tag.caret = nil; tag.closedAt = nil; tag.row = 0 }
+                // the look for a key in the other chat's words is of no use here (`heldKeyCheck`)
+                .onChange(of: store.chatAgent) { tag.reset(); keyCheck.cancel() }
+                .onDisappear { keyCheck.cancel() }
             // No "Connection required" here (D-2, 28 October 2026): the notice over the page is the one sign of an
             // outage, and Send shows only while it can send.
             SendSlot(shows: canSend) {
@@ -1117,6 +1125,12 @@ struct FleetView: View {
                     .help("Send this message to \(store.chatAgent.agentLabel)")
                     .accessibilityLabel("Send message")
                     .accessibilityIdentifier("send-goal")
+            }
+            // **Another chat's Send stands in the frame he opens it** (the owner's decision A1, 6 December 2026): its fade
+            // is for the words that he types, and a draft that the other chat kept showed it over 0.15 s.
+            .transaction(value: store.chatAgent) { cut in
+                cut.animation = nil
+                cut.disablesAnimations = true
             }
         }
             // The clipboard reaches the composer that has the cursor: the chat can show a request's answer box too
@@ -1175,10 +1189,30 @@ struct FleetView: View {
         Task { await store.sendEdit(words) }
     }
 
-    /// A text that holds a key, however it came in, gets the question once; a text without one ends it.
+    /// A text that holds a key, however it came in, gets the question once; a text without one ends it. **The look runs
+    /// 150 ms after his last key, off the main thread** (`KeyCheckBox`): a key no longer waits for a search of his whole
+    /// draft. A send still looks at the words that it sends at once (`sendChat`, `sendCorrection`), so no key goes before
+    /// the question. Empty words, words with a key that he chose to keep, and words under the question are judged at
+    /// once, as before: the key that he kept stops being his choice the moment it leaves them, and the question goes.
     private func heldKeyCheck(_ text: String, composer: String) {
+        keyCheck.cancel()
         guard SecretEntryView.isOffered(by: store) else { return }
-        if !KeyInText.contains(text) {
+        if text.isEmpty || keyAllowed.contains(composer) || store.heldKey == HeldKey(composer: composer, hold: .text) {
+            keyChecked(!text.isEmpty && KeyInText.contains(text), composer: composer)
+            return
+        }
+        keyCheck.task = Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let found = await Task.detached(priority: .userInitiated) { KeyInText.contains(text) }.value
+            guard !Task.isCancelled, SecretEntryView.isOffered(by: store) else { return }
+            keyChecked(found, composer: composer)
+        }
+    }
+
+    /// The question of a key after a look at the words: asked once while they hold one, ended when they hold none.
+    private func keyChecked(_ found: Bool, composer: String) {
+        if !found {
             keyAllowed.remove(composer)
             if store.heldKey == HeldKey(composer: composer, hold: .text) { store.heldKey = nil }
         } else if !keyAllowed.contains(composer) && store.heldKey == nil {
@@ -1333,8 +1367,8 @@ struct FleetNotices: View {
                 Button("Refresh") { Task { await store.refresh() } }
                     .buttonStyle(FleetOutlineButtonStyle())
             }.accessibilityIdentifier("notice-stale")
-            // Once it stood, it stays until a read answers or the hub's own notice takes its place (`staleNoticeStood`).
-            .onAppear { store.staleNoticeStood = true }
+            // Once it stood, it stays until a read answers or the hub's own notice takes its place: the store keeps that
+            // (`staleNoticeStood`, `FleetStore.readFailed`), and nothing here writes it as it draws.
         } else if let error = store.storageError {
             // The system's own words are on hover (T-35), and in the problem report.
             BandNotice(error, symbol: "externaldrive.badge.exclamationmark", color: .red) {
@@ -1481,7 +1515,117 @@ struct SendMark: View {
 @Observable @MainActor final class ComposerTag {
     var caret: TextSelection?
     var row = 0
-    var closedAt: Int?
+    private(set) var closedAt: Int?
+
+    /// The list of the "@" at `at` closes, with Esc or with a pick: it stays closed for that "@".
+    func close(at: Int) { closedAt = at }
+
+    /// His words went from `old` to `now`: a closed list's "@" that went, or a new "@", opens the list again.
+    func wrote(_ old: String, _ now: String) {
+        guard let closed = closedAt else { return }
+        if Self.reopens(closedAt: closed, old: old, now: now) { closedAt = nil }
+    }
+
+    /// **The list that he closed may open again**: its "@", the Unicode scalar at `closed`, is not in `now` any more, or
+    /// `now` has more "@" than `old`. One walk of his words, with no copy of them, at each key.
+    private static func reopens(closedAt closed: Int, old: String, now: String) -> Bool {
+        var there: Unicode.Scalar? = nil, more = 0, index = 0
+        for scalar in now.unicodeScalars {
+            if index == closed { there = scalar }
+            if scalar == "@" { more += 1 }
+            index += 1
+        }
+        if there != "@" { return true }
+        for scalar in old.unicodeScalars where scalar == "@" { more -= 1 }
+        return more > 0
+    }
+
+    /// The box draws another chat: nothing of this chat's list stays.
+    func reset() { caret = nil; closedAt = nil; row = 0 }
+}
+
+/// **What the window draws, in its one order** (`FleetView.body`): the background alone while the launch's first read is
+/// on its way; the first run; the welcome page in front of an unfinished setup; a wizard that fills the window; else the
+/// sidebar with a page. It was a chain of questions in `body`, and the same chain, written the other way round, where
+/// the window asks whether a chat's box shows (`lineAgent`): the two could say different things.
+enum ShellMode: Equatable {
+    case launching, firstRun, welcome, wizard, main
+
+    static func of(launched: Bool, hasState: Bool, firstRun: Bool, welcome: Bool, fills: Bool) -> ShellMode {
+        if !launched && !hasState { return .launching }
+        if firstRun { return .firstRun }
+        if welcome { return .welcome }
+        return fills ? .wizard : .main
+    }
+}
+
+/// **What stands at an agent's chat place, in its one order** (`FleetView.chatPlace`): its setup while it is not active
+/// or signed out; else its detail page, for an agent that has no chat; else "Setting up" while its session starts; else
+/// its chat, the one place with the box under it and the panel beside it.
+enum ChatPlace: Equatable {
+    case setup, account, starting, chat
+
+    static func of(setup: Bool, account: Bool, starting: Bool) -> ChatPlace {
+        setup ? .setup : account ? .account : starting ? .starting : .chat
+    }
+}
+
+/// Whose Esc is on the page of a wizard that fills the window: Back's where the page shows its Back, and ×'s on a
+/// first page with none.
+struct WizardEsc: Equatable {
+    /// The page shows its Back (`SetupBackShows`).
+    var back = false
+    /// The page is its wizard's first (`SetupFirstPage`).
+    var first = false
+    /// Esc closes the wizard.
+    var closes: Bool { first && !back }
+}
+
+/// The hub and the fleet that the store reads, for what goes with them.
+struct FleetKey: Equatable {
+    let hub: URL
+    let database: String?
+
+    /// Another hub, or another fleet on the same hub; a hub's first answer is the same fleet.
+    func isAnotherFleet(than before: FleetKey) -> Bool {
+        if hub != before.hub { return true }
+        guard let was = before.database, let database else { return false }
+        return was != database
+    }
+}
+
+/// **The waits after which the chat's box takes the keyboard back** (`FleetView`): a moment after the window came to
+/// the front, and a moment after a correction's line went. One wait for each cause: a second one of a cause ends the
+/// first, where each was a task that nothing held and several ran to their ends side by side.
+@MainActor final class BoxFocusWaits {
+    enum Cause: Hashable { case windowCame, correctionEnded }
+    private var waits: [Cause: Task<Void, Never>] = [:]
+
+    /// `ask` runs after `time`, unless another wait of `cause` began meanwhile.
+    func after(_ time: Duration, _ cause: Cause, _ ask: @escaping @MainActor () -> Void) {
+        waits[cause]?.cancel()
+        waits[cause] = Task { @MainActor in
+            do { try await Task.sleep(for: time) } catch { return }
+            ask()
+        }
+    }
+}
+
+/// **The agent whose chat's box takes the keyboard as it draws** (`FleetView.focusChat`). Only the composer reads it, so
+/// a chat that opens, which sets it, and its box, which takes it back, draw the composer and not the window.
+@Observable @MainActor final class BoxFocus {
+    var agent: String?
+}
+
+/// **The look for a key in the words that he types, as it runs** (`FleetView.heldKeyCheck`): a box that SwiftUI does not
+/// observe, so a new look draws nothing. Each key ends the look of the key before it.
+@MainActor private final class KeyCheckBox {
+    var task: Task<Void, Never>?
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+    }
 }
 
 /// **A key draws the composer alone** (the owner, 26 November 2026, of typing and switching chats while the fleet's
@@ -1545,28 +1689,33 @@ struct ComposerCapsule<Above: View, Line: View>: View {
 ///
 /// **The keys typed during a wait wait with it** (`hold`, from `AgentKeys`): the key that gave the box the keyboard
 /// when no field had it, and every key after it but ⌘1–9, ⌥⌘↑↓ and ⌥⇧↓. When the wait ends they go again, in their order and
-/// before any later key, to what has the keys then (`release`): so an accent, an input method, Delete, Return, ⌘Return
+/// before any later key, to what has the keys then (`send`): so an accent, an input method, Delete, Return, ⌘Return
 /// and ⌘V act in the box as they would have, and none of them acts on a draft that is still selected. A wait that does
-/// not find the box sends them on as well, to where the keys are. A wait for another field (another chat opened during
-/// it) takes them on. **Known limits, each in a wait of 20 ms to 500 ms**: keys that go again after the app left the
-/// front, or while a hold of a front from outside began (`AppFront`), are lost.
+/// not find the box sends them on only to a field that has the cursor then; with no field they end with the wait, and
+/// no key of his words presses anything on the page. A wait for another field (another chat opened during it) takes
+/// them on. **Known limits, each in a wait of 20 ms to 500 ms**: keys that go again after the app left the front, or
+/// while a hold of a front from outside began (`AppFront`), are lost.
+///
+/// The wait itself is one value (`CaretWait`), and this is its hand on AppKit: the poll for the field's editor, and
+/// the keys that go again.
 @MainActor
 private enum ComposerCaret {
-    /// The keys typed during the running wait, in their order.
-    private static var held: [NSEvent] = []
-    /// The running wait, by the field it waits for (`box`, `correction`).
-    private static var wait: (field: String, id: UUID)?
-    /// The times of the held keys that `release` sent again: the watch passes each of them on, once.
-    private static var resent: [TimeInterval] = []
+    typealias Field = CaretWait<NSEvent>.Field
 
-    /// The wait for an agent's box, and the one for the correction's line: no name of an agent is the second.
-    static func box(_ agent: String) -> String { "box \(agent)" }
-    static let correction = "correction"
-    /// The wait for the Needs clarification field of the card of this need (`typeIntoBox`).
-    static func clarify(_ need: Int) -> String { "clarify \(need)" }
+    /// The running wait and its keys (`CaretWait`).
+    private static var state = CaretWait<NSEvent>()
+    /// The poll of the running wait: a new wait ends it.
+    private static var poll: Task<Void, Never>?
+    /// The held keys that a wait sent again: the watch passes each of them on, once (`ResentKeys`).
+    private static var resent = ResentKeys()
 
     /// A wait runs: the next key joins its keys, wherever the cursor is.
-    static var waits: Bool { wait != nil }
+    static var waits: Bool { state.field != nil }
+    /// The running wait is for the Needs clarification field of a card (`FleetView.typeIntoBox`).
+    static var waitsForCard: Bool { if case .clarify = state.field { true } else { false } }
+
+    /// The app's main window, whose field editor a wait looks for.
+    static var fleetWindow: NSWindow? { NSApp.windows.first { $0.identifier?.rawValue == SetupChannel.fleetWindow } }
 
     /// A field of the window has the cursor, or a control has the keys (Full Keyboard Access): typed keys are theirs.
     static func keysTaken(in window: NSWindow) -> Bool {
@@ -1575,49 +1724,133 @@ private enum ComposerCaret {
         return responder is NSControl
     }
 
-    /// A key that waits with the running wait, or with the one that it begins.
-    static func hold(_ event: NSEvent) { held.append(event) }
+    /// A key that comes while a wait runs waits with it. False while none runs: the key is the page's.
+    static func hold(_ event: NSEvent) -> Bool { state.join(event) }
 
-    /// A held key that `release` sent again: it goes on to what has the keys now.
-    static func isResent(_ event: NSEvent) -> Bool {
-        guard let at = resent.firstIndex(of: event.timestamp) else { return false }
-        resent.remove(at: at)
-        return true
-    }
+    /// A held key that a wait sent again: it goes on to what has the keys now.
+    static func isResent(_ event: NSEvent) -> Bool { resent.take(event.timestamp) }
 
-    static func toEnd(of draft: String, in field: String, tries: Int = 25) {
+    /// The wait for `field`, whose words are `draft`, begins, with the key that began it (`key`), unless a wait for
+    /// that field runs already, which the key then joins.
+    static func toEnd(of draft: String, in field: Field, with key: NSEvent? = nil, tries: Int = 25) {
         // A wait for another field ends, and its keys wait on for this one: sent now, the field that takes the
         // keyboard has its words selected, and they would replace them. Not its Return: it would send them to
         // another chat.
-        if wait.map({ $0.field != field }) == true {
-            wait = nil
-            held.removeAll { [.carriageReturn, .enter].contains($0.specialKey) }
-        }
-        guard wait == nil, !draft.isEmpty || !held.isEmpty else { return }
-        let id = UUID()
-        wait = (field, id)
-        Task {
+        guard let wait = state.begin(field, draft: draft, with: key, isReturn: { [.carriageReturn, .enter].contains($0.specialKey) })
+        else { return }
+        poll?.cancel()
+        poll = Task {
             for _ in 0..<tries {
-                guard wait?.id == id else { return }
-                if let editor = NSApp.windows.first(where: { $0.identifier?.rawValue == SetupChannel.fleetWindow })?
-                    .firstResponder as? NSTextView, editor.isFieldEditor, editor.string == draft {
+                guard state.runs(wait) else { return }
+                if let editor = fleetWindow?.firstResponder as? NSTextView, editor.isFieldEditor, editor.string == draft {
                     editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
-                    release()
+                    send(state.end(wait))
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(20))
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
             }
-            if wait?.id == id { release() }
+            // **The field did not come: the keys go on only to a field that has the cursor**, his words to where he
+            // writes. With no field they end here: sent on to the page, a Return, an Esc or ⌘Return of his words
+            // pressed what the page gives those keys (on Needs you, an option's digit and its Return answer a request).
+            let keys = state.end(wait)
+            if let window = fleetWindow, keysTaken(in: window) { send(keys) }
         }
     }
 
-    /// The wait ends: its keys go again, first in the queue and in their order.
-    private static func release() {
-        wait = nil
-        let keys = held
-        held = []
-        resent += keys.map(\.timestamp)
+    /// The keys of a wait that ended go again, first in the queue and in their order.
+    private static func send(_ keys: [NSEvent]) {
+        resent.sent(keys.map(\.timestamp), now: ProcessInfo.processInfo.systemUptime)
         for key in keys.reversed() { NSApp.postEvent(key, atStart: true) }
+    }
+}
+
+/// **The wait of typed keys for the field that takes the keyboard, in one value** (`ComposerCaret`): none, or the wait
+/// for one field with its number and the keys that wait with it. It was three values (the keys, the wait, the keys sent
+/// again): keys could be held with no wait that would ever send them, and a wait was known by a name in words, so a
+/// card's field and a chat's box of one name were one field.
+struct CaretWait<Key> {
+    /// The field that a wait is for: an agent's box, the correction's line, or the Needs clarification field of the
+    /// card of one request.
+    enum Field: Equatable {
+        case box(String)
+        case correction
+        case clarify(Int)
+    }
+
+    private struct Wait {
+        let field: Field
+        let number: Int
+        var keys: [Key]
+    }
+
+    private var wait: Wait?
+    /// The waits that began, so that each one has a number of its own.
+    private var begun = 0
+
+    /// The field of the running wait, or nil.
+    var field: Field? { wait?.field }
+    /// The keys that wait now, in their order.
+    var keys: [Key] { wait?.keys ?? [] }
+
+    /// A key that comes while a wait runs joins it. False while none runs.
+    mutating func join(_ key: Key) -> Bool {
+        guard wait != nil else { return false }
+        wait?.keys.append(key)
+        return true
+    }
+
+    /// **A wait for `field` begins**, whose words are `draft`, with the key that began it: its number, for its end.
+    /// Nil where none begins: a wait for this field runs, which `key` joins; or there is no draft whose cursor would
+    /// move and no key to send. A wait for another field ends here, and its keys wait on for this one, but not its
+    /// Returns (`isReturn`), which would send his words to another chat.
+    mutating func begin(_ field: Field, draft: String, with key: Key? = nil, isReturn: (Key) -> Bool) -> Int? {
+        var keys: [Key] = []
+        if let running = wait {
+            guard running.field != field else {
+                if let key { wait?.keys.append(key) }
+                return nil
+            }
+            keys = running.keys.filter { !isReturn($0) }
+            wait = nil
+        }
+        if let key { keys.append(key) }
+        guard !draft.isEmpty || !keys.isEmpty else { return nil }
+        begun += 1
+        wait = Wait(field: field, number: begun, keys: keys)
+        return begun
+    }
+
+    /// The wait `number` still runs: no other wait took its place.
+    func runs(_ number: Int) -> Bool { wait?.number == number }
+
+    /// The wait `number` ends: its keys, in their order, for its caller to send again or to let go. Nothing for a wait
+    /// that another one ended, whose keys went on to that one.
+    mutating func end(_ number: Int) -> [Key] {
+        guard let running = wait, running.number == number else { return [] }
+        wait = nil
+        return running.keys
+    }
+}
+
+/// **The held keys that a wait sent again**, by their times: the watch of the window's keys passes each of them on,
+/// once (`AgentKeys`). A key that never came back (the window lost the keys meanwhile) stayed in the list for good; it
+/// goes at the next keys that are sent, once it is older than any key that can still come.
+struct ResentKeys {
+    /// A key sent again comes back in the same turn; this long after it was typed, it comes no more.
+    static let life: TimeInterval = 10
+    private(set) var times: [TimeInterval] = []
+
+    /// Keys with these times go again now.
+    mutating func sent(_ sent: [TimeInterval], now: TimeInterval) {
+        times.removeAll { now - $0 > Self.life }
+        times += sent
+    }
+
+    /// The key of this time is one that was sent again: true once for each.
+    mutating func take(_ time: TimeInterval) -> Bool {
+        guard let at = times.firstIndex(of: time) else { return false }
+        times.remove(at: at)
+        return true
     }
 }
 
@@ -1720,7 +1953,7 @@ private struct AgentKeys: NSViewRepresentable {
                 return nextReply(ComposerCaret.keysTaken(in: window))
             }
             // While the box takes the keyboard, every key waits for it (`ComposerCaret`), ⌘Return and ⌘V too.
-            if ComposerCaret.waits { ComposerCaret.hold(event); return true }
+            if ComposerCaret.hold(event) { return true }
             guard keys.isDisjoint(with: [.command, .control]), Self.types(event), !ComposerCaret.keysTaken(in: window)
             else { return false }
             return typed(event)

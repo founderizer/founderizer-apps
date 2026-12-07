@@ -46,10 +46,11 @@ public struct VaultRemovals: Codable, Equatable, Sendable {
     }
 
     /// The machines of `fleet` whose unpin is due at `now`: a mark whose unpin waits, with no failed try of it in the last
-    /// `VaultTries.wait`. An unpin never gives up, and it has no row.
+    /// `VaultTries.wait`. An unpin never gives up, and it has no row; a try dated further ahead than that wait (this
+    /// Mac's clock went back) holds it back no longer.
     public func unpinsDue(fleet: String, tries: [String: VaultTries], now: Double) -> [String] {
         marks(fleet: fleet).filter { machine, mark in
-            mark.unpin && (tries[machine].map { now - $0.last >= VaultTries.wait } ?? true)
+            mark.unpin && (tries[machine].map { VaultTries.passed(VaultTries.wait, since: $0.last, now: now) } ?? true)
         }.keys.sorted()
     }
 

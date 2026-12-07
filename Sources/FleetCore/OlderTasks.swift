@@ -81,6 +81,45 @@ public struct OlderBlock: Decodable, Sendable {
     }
 }
 
+/// **Where the blocks of one list stand against the hub's marks**, for `OlderTasks` and each list of `OlderRows`: one
+/// closed value, so the blocks are never current at one mark and rested at another (a mark that came back after a rest
+/// read as current, with a block that was never read).
+enum OlderSync: Equatable, Sendable {
+    /// Not known: kept blocks before the first list, or blocks that the last list found behind for a reason other
+    /// than a block that gave up.
+    case unknown
+    /// Every block is the hub's own at this mark.
+    case current(String)
+    /// The read rests at this mark: each block that is not the hub's own gave up (`tries` failed reads at its mark).
+    case rested(String)
+
+    var current: String? {
+        if case .current(let mark) = self { return mark }
+        return nil
+    }
+
+    var rested: String? {
+        if case .rested(let mark) = self { return mark }
+        return nil
+    }
+
+    /// Nothing to read at the state's `mark`: the blocks are current at it, or their read rests at it.
+    func settled(at mark: String) -> Bool { self == .current(mark) || self == .rested(mark) }
+
+    /// A list at `mark` asks once more for the blocks that gave up: the read rested at another mark.
+    func asksAgain(at mark: String) -> Bool { rested.map { $0 != mark } ?? false }
+
+    /// The one change after a list at `mark` was read: current when no block is behind, rested when each block that
+    /// is behind gave up. Else a rest stays where it was, so the next new mark still asks once more for its blocks,
+    /// and a current mark is no longer known.
+    func finished(at mark: String, behind: Bool, gaveUp: Bool) -> OlderSync {
+        if !behind { return .current(mark) }
+        if gaveUp { return .rested(mark) }
+        if case .rested = self { return self }
+        return .unknown
+    }
+}
+
 /// **The blocks of older tasks that this Mac holds for one fleet, and their join to a window read of the state.**
 ///
 /// `join` gives the reading that the pages draw: the window's rows, then the rows of the blocks, by id. A row of the
@@ -96,13 +135,16 @@ public struct OlderTasks: Sendable {
     public private(set) var db: String?
     /// The blocks, by their first task id.
     public private(set) var blocks: [Int: OlderBlock] = [:]
+    /// Where the blocks stand against the hub's marks (`OlderSync`): one closed value, so they are never current at one
+    /// mark and rested at another.
+    var sync = OlderSync.unknown
     /// The mark of the state at which every block here is the hub's own (`finish`), or nil: not known.
-    public private(set) var current: String?
+    public var current: String? { sync.current }
     /// The mark of the state at which the read of the blocks rests although a block is not the hub's own: that
     /// block's answer could not be read `tries` times at its mark (`fail`). Nothing asks for it again while the
     /// state's mark stands, and the rows that the pages showed for its tasks stay (`waiting`). At each new mark of
     /// the state it is asked for one more time (`wanted`): the hub's fault can be gone by then.
-    public private(set) var rested: String?
+    public var rested: String? { sync.rested }
     /// The blocks whose answer could not be read, by their first id: the mark that it had, and how many times.
     private var failed: [Int: Failure] = [:]
     private var waiting = Rows()
@@ -137,7 +179,7 @@ public struct OlderTasks: Sendable {
     /// blocks are current at nor the one that their read rests at.
     public func isBehind(_ window: HubState) -> Bool {
         guard let head = window.older_tasks, head.isValid else { return false }
-        return db != window.db || (current != head.mark && rested != head.mark)
+        return db != window.db || !sync.settled(at: head.mark)
     }
 
     /// The blocks of the list that this Mac reads now: each one whose mark differs from the block that it holds,
@@ -145,7 +187,7 @@ public struct OlderTasks: Sendable {
     /// read rests at this list's mark, and asked for once more at a list with a new mark.
     public func wanted(_ list: OlderList) -> [OlderList.Entry] {
         guard list.db == db else { return [] }
-        let again = rested != nil && rested != list.mark
+        let again = sync.asksAgain(at: list.mark)
         return list.blocks.filter { blocks[$0.from]?.mark != $0.mark && (again || !gaveUp($0)) }.sorted { $0.from > $1.from }
     }
 
@@ -162,8 +204,10 @@ public struct OlderTasks: Sendable {
 
     /// **The answer of one block could not be read** (`blockFailed`): the read of the blocks goes on with the next
     /// block, and this one is asked for again at the next reads, `tries` times in all at this mark. A block with a
-    /// new mark is a new answer, and counts from one.
-    public mutating func fail(_ entry: OlderList.Entry) {
+    /// new mark is a new answer, and counts from one. `db`: the generation of the list that named the block; a failure
+    /// of another generation's read, which came after the blocks moved on, counts nothing.
+    public mutating func fail(_ entry: OlderList.Entry, db: String? = nil) {
+        guard db == nil || db == self.db else { return }
         let times = failed[entry.from].map { $0.mark == entry.mark ? $0.times + 1 : 1 } ?? 1
         failed[entry.from] = Failure(mark: entry.mark, times: times)
     }
@@ -193,12 +237,7 @@ public struct OlderTasks: Sendable {
         for from in left { blocks[from] = nil }
         failed = failed.filter { named.contains($0.key) }
         let behind = list.blocks.filter { blocks[$0.from]?.mark != $0.mark }
-        if behind.isEmpty {
-            current = list.mark
-            rested = nil
-        } else if behind.allSatisfy(gaveUp) {
-            rested = list.mark
-        }
+        sync = sync.finished(at: list.mark, behind: !behind.isEmpty, gaveUp: behind.allSatisfy(gaveUp))
         return left.sorted()
     }
 
@@ -218,7 +257,7 @@ public struct OlderTasks: Sendable {
         let held = blocks.values.filter { $0.from < head.before }.sorted { $0.from < $1.from }
         var known = Set(window.tasks.map(\.id))
         for block in held { known.formUnion(block.tasks.map(\.id)) }
-        if current == head.mark {
+        if sync == .current(head.mark) {
             waiting = Rows()
         } else if let shown, shown.db == window.db {
             let ids = Set(shown.tasks.lazy.map(\.id).filter { $0 < head.before && !known.contains($0) })

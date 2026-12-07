@@ -414,10 +414,10 @@ struct OwnerAnswerSecretFieldTests {
         }
     }
 
-    /// The bound of `give` is the hub's own bound of a request's proposal, where this repository has the hub's file.
+    /// The bound of `give` is the hub's own bound of a request's proposal, where this repository has the hub's files.
     @Test(.enabled(if: FileManager.default.fileExists(atPath: OwnerGrantSecretFieldTests.hub.path)))
     func theBoundOfGiveIsTheHubsOwn() throws {
-        let source = try String(contentsOf: OwnerGrantSecretFieldTests.hub, encoding: .utf8)
+        let source = try OwnerGrantSecretFieldTests.hubSource()
         #expect(source.contains("\nSECRET_GIVE_MAX = \(AnswerSecret.giveMost)\n"))
         #expect(source.contains(#"raise Refusal(409, code="request_answered")"#))
         // The door's own proposal (a door key's request gives the door "use"); since owner API 1.295 a request for a

@@ -404,6 +404,25 @@ struct RestoreRefusalTests {
         #expect(seen == ["chosen", "new id"], "\(seen)")
     }
 
+    /// **Check again of a wait that gave up looks with its own patience** (`keepWatching`). The bug that it catches: the
+    /// watch kept the first wait's clock, so Check again said "Your hub has not come back" again at its first look, and
+    /// the hub had no time to come back.
+    @Test func checkAgainWaitsWithItsOwnPatience() async throws {
+        let (seen, _) = try await ViewHost.onMainLoop(limit: 60) { () -> [String] in
+            try Self.twoHubs { model, store, hub, _, _ in
+                let looks = { hub.requests.filter { $0.path == "/ui/state" }.count }
+                let before = looks()
+                Task { await model.keepWatching(store: store) }                // Check again
+                ViewHost.turn(10) { looks() > before }
+                ViewHost.turn(0.3)
+                let first = "\(model.phase)"
+                ViewHost.turn(20) { model.phase == .lost }
+                return [first, "\(model.phase)"]
+            }
+        }
+        #expect(seen == ["restarting", "lost"], "\(seen)")
+    }
+
     /// A change of hub while the watch still looks (its patience not yet spent): the watch ends, for a chosen copy.
     /// The bug that it catches: "Your hub is restarting" for ever with no button, and a Cancel that the running model
     /// refuses (the reader's R8-2).

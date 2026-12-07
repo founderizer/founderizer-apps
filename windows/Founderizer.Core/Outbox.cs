@@ -33,20 +33,23 @@ public readonly record struct OutboxScope(string Kind, string? Agent = null, lon
 }
 
 /// <summary>The owner commands that a device may send (hub.py DEVICE_PATHS: POST /ui/tasks; DEVICE_NEED: POST
-/// /ui/needs/&lt;id&gt;, its /secret and its /talk), as FleetCore's OwnerCommand writes them.</summary>
+/// /ui/needs/&lt;id&gt;, its /secret, its /talk and its /later), as FleetCore's OwnerCommand writes them.</summary>
 public sealed record OwnerCommand
 {
     public string Kind { get; }
     public long Target { get; }
     public long Attempt { get; }
     public TaskControl Action { get; }
+    /// <summary>The time until which a card goes aside (<see cref="Later"/>), as a Unix time; else 0.</summary>
+    public double Until { get; }
 
-    private OwnerCommand(string kind, long target, long attempt = 0, TaskControl control = TaskControl.Pause)
+    private OwnerCommand(string kind, long target, long attempt = 0, TaskControl control = TaskControl.Pause, double until = 0)
     {
         Kind = kind;
         Target = target;
         Attempt = attempt;
         Action = control;
+        Until = until;
     }
 
     /// <summary>Guidance for one attempt of a task: POST /ui/tasks/&lt;id&gt;/steer.</summary>
@@ -59,11 +62,18 @@ public sealed record OwnerCommand
     /// (<see cref="Outbox.DroppedKind"/>).</summary>
     public static OwnerCommand Talk(long need) => new(TalkKind, need);
     internal const string TalkKind = "need_clarify";
+    /// <summary>**An open card goes aside until a time of his clock** (owner feature `need_later`, owner API 1.431): POST
+    /// /ui/needs/&lt;id&gt;/later with `until`, once its 5 seconds with Undo ended (OwnerStore.HoldLater). It goes through
+    /// the outbox as every write of his does, so it is saved before it goes, keeps its request id for each Try again, and
+    /// a refusal shows in the request line (the brief of 2 December 2026, B6). Its kind is the feature's name.</summary>
+    public static OwnerCommand Later(long need, double until) => new(LaterKind, need, until: until);
+    internal const string LaterKind = NeedLater.Feature;
 
     public string Route => Kind switch
     {
         "steer" => $"ui/tasks/{Target}/steer",
         TalkKind => $"ui/needs/{Target}/talk",
+        LaterKind => $"ui/needs/{Target}/later",
         _ => $"ui/tasks/{Target}/control",
     };
 
@@ -72,6 +82,7 @@ public sealed record OwnerCommand
     {
         "steer" => "task_steering",
         TalkKind => NeedClarify.Feature,
+        LaterKind => NeedLater.Feature,
         _ => "task_controls",
     };
 
@@ -86,15 +97,16 @@ public sealed record OwnerCommand
     public OutboxScope OutboxScope => Kind switch
     {
         "steer" or "control" => OutboxScope.Task(Target),
-        TalkKind => OutboxScope.Need(Target),
+        TalkKind or LaterKind => OutboxScope.Need(Target),
         _ => OutboxScope.Fleet,
     };
 
-    internal static OwnerCommand? FromRecord(string? kind, long target, long attempt, string? action) => kind switch
+    internal static OwnerCommand? FromRecord(string? kind, long target, long attempt, string? action, double? until = null) => kind switch
     {
         null => null,
         "steer" => Steer(target, attempt),
         TalkKind => Talk(target),
+        LaterKind when until is { } time && double.IsFinite(time) => Later(target, time),
         "control" => Control(target, action switch
         {
             "pause" => Core.TaskControl.Pause,
@@ -148,30 +160,39 @@ public sealed record PendingRequest
                                      long? choice = null, IEnumerable<long>? choices = null, string? recipient = null,
                                      string? replacesRequestId = null, OwnerCommand? command = null,
                                      IEnumerable<long>? attachments = null, string? statement = null,
-                                     string? signature = null, IEnumerable<long>? steps = null, bool stepsWithWords = false) =>
-        new()
+                                     string? signature = null, IEnumerable<long>? steps = null, bool stepsWithWords = false,
+                                     string? proposalText = null)
+    {
+        var answerChoice = command is not null || needId is null ? null : choice;
+        var answerChoices = command is not null || needId is null || answerChoice is not null || choices is null
+            ? null : choices.Distinct().Order().ToArray();
+        // Materialize once so single-pass IEnumerable<long> iterators are not enumerated twice (CLI-02).
+        var pressed = command is not null || needId is null || answerChoice is not null || answerChoices is not null
+            ? null : steps?.ToArray();
+        var answerSteps = pressed is { Length: > 0 } ? pressed : null;
+        return new()
         {
             RequestId = Guid.NewGuid(),
             Hub = hub,
             Database = database,
             Client = client,
-            NeedId = needId,
-            Choice = needId is null ? null : choice,
-            Choices = needId is null || choice is not null || choices is null
-                ? null : choices.Distinct().Order().ToArray(),
+            NeedId = command is not null ? null : needId,
+            Choice = answerChoice,
+            ProposalText = answerChoice == 0 && proposalText is { Length: > 0 } ? proposalText : null,
+            Choices = answerChoices,
             // (no empty list, which the hub refuses: his words at the first question are a plain answer)
-            Steps = needId is null || choice is not null || choices is not null || steps?.ToArray() is not { Length: > 0 } pressed
-                ? null : pressed,
-            StepsWithWords = needId is not null && choice is null && choices is null && steps?.Any() == true && stepsWithWords,
+            Steps = answerSteps,
+            StepsWithWords = answerSteps is not null && stepsWithWords,
             Recipient = recipient,
             Command = command,
             ReplacesRequestId = replacesRequestId,
             Attachments = attachments?.ToArray() ?? [],
-            Statement = needId is null || signature is null ? null : statement,
-            Signature = needId is null || statement is null ? null : signature,
+            Statement = command is not null || needId is null || signature is null ? null : statement,
+            Signature = command is not null || needId is null || statement is null ? null : signature,
             Text = text,
             CreatedAt = DateTimeOffset.UtcNow,
         };
+    }
 
     public string RequestIdText => RequestId.ToString("D");
 
@@ -183,6 +204,10 @@ public sealed record PendingRequest
     /// <summary>The item that this request is his message under (Needs clarification, <see cref="OwnerCommand.Talk"/>),
     /// or null for every other request (PendingRequest.talkNeed). It is no answer: its NeedId is null.</summary>
     public long? TalkNeed => Command is { Kind: OwnerCommand.TalkKind } talk ? talk.Target : null;
+
+    /// <summary>The card that this request sets aside (<see cref="OwnerCommand.Later"/>), or null for every other request.
+    /// It is no answer: its NeedId is null.</summary>
+    public long? LaterNeed => Command is { Kind: OwnerCommand.LaterKind } later ? later.Target : null;
 
     /// <summary>The causal scope lane of this request.</summary>
     public OutboxScope Scope => Command is { } command ? command.OutboxScope
@@ -217,6 +242,12 @@ public sealed record PendingRequest
                     if (command.Target <= 0 || words.Length == 0 || NeedClarify.Length(words) > NeedClarify.Most)
                         throw new OutboxException(OutboxException.Problem.InvalidRecord);
                     fields["text"] = words;
+                    break;
+                case OwnerCommand.LaterKind:
+                    // as the hub reads it (need_later_read): `db`, `request_id` and `until`, a number, and no other field
+                    if (command.Target <= 0 || !double.IsFinite(command.Until) || command.Until <= 0)
+                        throw new OutboxException(OutboxException.Problem.InvalidRecord);
+                    fields["until"] = command.Until;
                     break;
                 default:
                     fields["action"] = command.ActionName;
@@ -274,6 +305,9 @@ public sealed record PendingRequest
                 // the item, and its talk with a message of his in it (ControlReceipt.matches): the hub took it, and the
                 // item stays open; an answer's receipt, which has no `need`, never confirms it
                 return receipt.Need == command.Target && (receipt.Talk ?? []).Any(m => m.FromOwner);
+            case OwnerCommand.LaterKind:
+                // the card that it set aside (need_later_set's `need`): a receipt of another card is no receipt of it
+                return receipt.Need == command.Target;
             default:
                 if (receipt.Hold is not { } hold || hold.Task != command.Target || hold.Id <= 0) return false;
                 if (command.Action is Core.TaskControl.Resume or Core.TaskControl.ResumeCheck)
@@ -289,7 +323,8 @@ public sealed record PendingRequest
     /// <summary>The same request, as the outbox compares two (Outbox.save): every field that goes.</summary>
     internal bool SameRequest(PendingRequest other) =>
         RequestId == other.RequestId && Hub == other.Hub && Database == other.Database && NeedId == other.NeedId &&
-        Choice == other.Choice && (Choices ?? []).SequenceEqual(other.Choices ?? []) && (Choices is null) == (other.Choices is null) &&
+        Choice == other.Choice && ProposalText == other.ProposalText &&
+        (Choices ?? []).SequenceEqual(other.Choices ?? []) && (Choices is null) == (other.Choices is null) &&
         (Steps ?? []).SequenceEqual(other.Steps ?? []) && (Steps is null) == (other.Steps is null) &&
         StepsWithWords == other.StepsWithWords && Command == other.Command && Recipient == other.Recipient &&
         ReplacesRequestId == other.ReplacesRequestId && Attachments.SequenceEqual(other.Attachments) &&
@@ -308,6 +343,7 @@ public sealed record PendingRequest
                 {
                     case string text: json.WriteStringValue(text); break;
                     case long number: json.WriteNumberValue(number); break;
+                    case double time: json.WriteNumberValue(time); break;
                     case IEnumerable<long> numbers:
                         json.WriteStartArray();
                         foreach (var n in numbers) json.WriteNumberValue(n);
@@ -324,7 +360,8 @@ public sealed record PendingRequest
         RequestIdText, Hub.ToString(), Database, NeedId, Choice, Choices, Recipient, Command?.Kind, Command?.Target ?? 0,
         Command?.Attempt ?? 0, Command is { Kind: "control" } c ? c.ActionName : null, ReplacesRequestId, Attachments,
         Statement, Signature, Text, CreatedAt.ToUnixTimeMilliseconds() / 1000.0, Client, Refusal, Steps,
-        StepsWithWords ? true : null);
+        StepsWithWords ? true : null, Command is { Kind: OwnerCommand.LaterKind } later ? later.Until : null,
+        ProposalText);
 
     internal static PendingRequest FromRecord(PendingRequestRecord r)
     {
@@ -337,9 +374,10 @@ public sealed record PendingRequest
             Database = r.Database,
             NeedId = r.NeedId,
             Choice = r.Choice,
+            ProposalText = r.Command is null && r.NeedId is not null && r.Choice == 0 && r.ProposalText is { Length: > 0 } ? r.ProposalText : null,
             Choices = r.Choices,
             Recipient = r.Recipient,
-            Command = OwnerCommand.FromRecord(r.Command, r.CommandTarget, r.CommandAttempt, r.CommandAction),
+            Command = OwnerCommand.FromRecord(r.Command, r.CommandTarget, r.CommandAttempt, r.CommandAction, r.CommandUntil),
             ReplacesRequestId = r.ReplacesRequestId,
             Attachments = r.Attachments ?? [],
             Statement = r.Statement,
@@ -376,7 +414,9 @@ internal sealed record PendingRequestRecord(
     string Client,
     string? Refusal = null,
     IReadOnlyList<long>? Steps = null,
-    bool? StepsWithWords = null);
+    bool? StepsWithWords = null,
+    double? CommandUntil = null,
+    string? ProposalText = null);
 
 /// <summary>One causal lane in a v2 partitioned outbox file.</summary>
 internal sealed record OutboxLaneRecord(
@@ -657,7 +697,7 @@ public sealed class Outbox(string file)
                                                               out PendingRequest refused)
     {
         refused = all.FirstOrDefault(x => x.RequestId == requestId) is { } found
-            ? found with { Text = "", Refusal = "The hub refused registered login text (422). Saved text and drafts were removed." }
+            ? found with { Text = "", ProposalText = null, Refusal = "The hub refused registered login text (422). Saved text and drafts were removed." }
             : throw new OutboxException(OutboxException.Problem.InvalidRecord);
         var scope = refused.Scope;
         var kept = new List<PendingRequest>();

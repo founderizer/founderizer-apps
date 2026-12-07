@@ -25,9 +25,16 @@ public static partial class WindowsEntries
     public static void TakeAppId() => _ = SetCurrentProcessExplicitAppUserModelID(AppId);
 
     /// <summary>Gives the process that the launcher started the right to come to the front, which Windows gave the
-    /// launcher for the owner's click in the Start menu: without it, the window shows behind and its first click only
-    /// brings it to the front.</summary>
-    public static void LetComeToFront(int processId) => _ = AllowSetForegroundWindow(processId);
+    /// launcher for the owner's click in the Start menu, or the setup for the press that started it (Run anyway): without
+    /// it, the window shows behind and its first click only brings it to the front. False when Windows refused, with its
+    /// error (GetLastError) in <paramref name="error"/>: this process had no such right to give, also when a click or a
+    /// key went to another window since that press.</summary>
+    public static bool LetComeToFront(int processId, out int error)
+    {
+        var given = AllowSetForegroundWindow(processId);
+        error = given ? 0 : Marshal.GetLastPInvokeError();
+        return given;
+    }
 
     /// <summary>Writes the Start menu entry: the launcher, its folder, its icon, and <see cref="AppId"/>.</summary>
     public static void WriteStartMenuEntry(InstallFolder folder)
@@ -209,7 +216,7 @@ public static partial class WindowsEntries
     [LibraryImport("ole32.dll")]
     private static partial int CoCreateInstance(in Guid type, IntPtr outer, uint context, in Guid interfaceId, out IntPtr instance);
 
-    [LibraryImport("user32.dll")]
+    [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool AllowSetForegroundWindow(int processId);
 

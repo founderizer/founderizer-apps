@@ -10,22 +10,51 @@ import Foundation
 /// on the trackpad start a phase and no scroll, and a view that comes to its end with no phase of its own (a taller
 /// window, a card that folds, a key) was never asked again. So a view at its end follows and shows no "Latest",
 /// whatever the phases said last, and a view that leaves its end stops following, whatever moved it.
+///
+/// **The two facts are one closed value** (`Standing`): at the end or away from it, each with whether the view follows.
+/// At the end it always follows for the owner (`followsLatest`), and what the phases said is kept for the moment the
+/// view leaves its end with no move of its own (a chat that grew under it): so `followsLatest = false` at the end reads
+/// back true, and holds for that moment.
 public struct ChatEnd: Equatable, Sendable {
     /// The most that stands under the view while it still counts as at its end, in points.
     public static let near = 100.0
 
-    /// What the scroll's phases said last: false from the moment he takes the view in hand, or a jump to a match
-    /// takes it, until it rests at its end again.
-    private var follows = true
-    /// The view stands at its end now.
-    private var atEnd = true
+    private enum Standing: Equatable, Sendable {
+        /// The view stands at its end. `follows`: what the scroll's phases said last.
+        case atEnd(follows: Bool)
+        /// The view stands away from its end. `follows`: the chat goes to its newest row when one comes.
+        case away(follows: Bool)
+    }
+
+    private var standing = Standing.atEnd(follows: true)
 
     public init() {}
+
+    /// What the scroll's phases said last: false from the moment he takes the view in hand, or a jump to a match
+    /// takes it, until it rests at its end again.
+    private var follows: Bool {
+        get {
+            switch standing {
+            case .atEnd(let follows), .away(let follows): follows
+            }
+        }
+        set {
+            switch standing {
+            case .atEnd: standing = .atEnd(follows: newValue)
+            case .away: standing = .away(follows: newValue)
+            }
+        }
+    }
 
     /// **The chat goes to its newest row when one comes.** Set true by "Latest", which brings the view to its end, and
     /// false by a jump to a match, which takes it from there: a view that stands at its end follows all the same.
     public var followsLatest: Bool {
-        get { follows || atEnd }
+        get {
+            switch standing {
+            case .atEnd: true
+            case .away(let follows): follows
+            }
+        }
         set { follows = newValue }
     }
     /// "Latest" shows: the view stands away from its end, and nothing brings it there.
@@ -48,9 +77,14 @@ public struct ChatEnd: Equatable, Sendable {
     /// chat that grew under the view, or a room that became smaller, keeps the following: the chat then goes to its
     /// newest row.
     public mutating func stands(under: Double, moved: Bool) {
-        let end = Self.isEnd(under)
-        if end { follows = true } else if atEnd, moved { follows = false }
-        atEnd = end
+        if Self.isEnd(under) {
+            standing = .atEnd(follows: true)
+            return
+        }
+        switch standing {
+        case .atEnd(let follows): standing = .away(follows: follows && !moved)
+        case .away: break
+        }
     }
 
     /// Whether a view with `under` points of the chat under it stands at the chat's end.

@@ -193,50 +193,89 @@ public enum PublicSSHCheck {
 
     /// **The first line that a place sends**, within `timeout` seconds of the start: a TCP connection from this Mac,
     /// nothing written, at most 256 bytes read, and the connection closed. A connection with no route from this Mac
-    /// (`contact(waiting:)`, or a path that is not satisfied when the time is up) is `unreached`.
+    /// (`contact(waiting:)`, or a path that is not satisfied when the time is up) is `unreached`. The cancel of the task
+    /// that waits ends it at once, as `closed`.
     public static func greeting(_ place: Place, timeout: Double = 5) async -> Contact {
         guard let port = NWEndpoint.Port(rawValue: UInt16(clamping: place.port)), place.port > 0 else { return .closed }
         let connection = NWConnection(host: NWEndpoint.Host(place.address), port: port, using: .tcp)
         let queue = DispatchQueue(label: "com.founderizer.public-ssh-check")
-        return await withCheckedContinuation { continuation in
-            let once = Once(continuation)
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    connection.receive(minimumIncompleteLength: 4, maximumLength: 256) { data, _, _, _ in
-                        let first = data.map { String(decoding: $0, as: UTF8.self) }?
-                            .split(whereSeparator: \.isNewline).first.map(String.init)
-                        once.resume(.answered(first))
+        let once = Once()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // A cancel that came first answered already: no connection starts, and no timer.
+                guard once.arm(continuation) else { return }
+                connection.stateUpdateHandler = { [weak connection] state in
+                    guard let connection else { return }
+                    switch state {
+                    case .ready:
+                        connection.receive(minimumIncompleteLength: 4, maximumLength: 256) { data, _, _, _ in
+                            let first = data.map { String(decoding: $0, as: UTF8.self) }?
+                                .split(whereSeparator: \.isNewline).first.map(String.init)
+                            once.resume(.answered(first))
+                            connection.cancel()
+                        }
+                    case .failed(let error), .waiting(let error):     // refused, or no route now
+                        once.resume(contact(waiting: error))
                         connection.cancel()
+                    case .cancelled:
+                        once.resume(.closed)
+                        connection.stateUpdateHandler = nil
+                    default:
+                        break
                     }
-                case .failed(let error), .waiting(let error):     // refused, or no route now
-                    once.resume(contact(waiting: error))
+                }
+                connection.start(queue: queue)
+                // The timer holds the connection until it fires, and cancels it before the caller goes on: a weak
+                // reference could be gone by then, and leave a connection that nothing cancels. The cancel's own
+                // `.cancelled` comes after this block on the same queue, so the timer's answer is the one taken.
+                queue.asyncAfter(deadline: .now() + timeout) {
+                    let unreached = connection.currentPath?.status == .unsatisfied
                     connection.cancel()
-                case .cancelled:
-                    once.resume(.closed)
-                default:
-                    break
+                    once.resume(unreached ? .unreached : .closed)
                 }
             }
-            connection.start(queue: queue)
-            queue.asyncAfter(deadline: .now() + timeout) {
-                once.resume(connection.currentPath?.status == .unsatisfied ? .unreached : .closed)
-                connection.cancel()
-            }
+        } onCancel: {
+            once.resume(.closed)
+            connection.cancel()
         }
     }
 
-    /// A continuation that takes its first value only.
+    /// **A continuation that takes its first value only**, as one closed state: no continuation and no value yet, a
+    /// continuation that waits, a value that came before the continuation (a cancel before the start), or done.
     private final class Once: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<Contact, Never>?
+        private enum State {
+            case empty
+            case waiting(CheckedContinuation<Contact, Never>)
+            case early(Contact)
+            case done
+        }
 
-        init(_ continuation: CheckedContinuation<Contact, Never>) { self.continuation = continuation }
+        private let lock = NSLock()
+        private var state: State = .empty
+
+        /// true: the continuation waits for the first value. false: a value came first and resumed it here, so the
+        /// caller starts nothing.
+        @discardableResult
+        func arm(_ continuation: CheckedContinuation<Contact, Never>) -> Bool {
+            let early: Contact? = lock.withLock {
+                switch state {
+                case .empty: state = .waiting(continuation); return nil
+                case .early(let value): state = .done; return value
+                case .waiting, .done: return nil
+                }
+            }
+            guard let early else { return true }
+            continuation.resume(returning: early)
+            return false
+        }
 
         func resume(_ value: Contact) {
             let taken: CheckedContinuation<Contact, Never>? = lock.withLock {
-                defer { continuation = nil }
-                return continuation
+                switch state {
+                case .empty: state = .early(value); return nil
+                case .waiting(let continuation): state = .done; return continuation
+                case .early, .done: return nil
+                }
             }
             taken?.resume(returning: value)
         }

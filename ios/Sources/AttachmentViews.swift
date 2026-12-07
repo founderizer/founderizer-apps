@@ -13,9 +13,15 @@ struct AttachmentButton: View {
     /// A plain "+" with its 44-point touch, as it stands inside a chat's glass composer (D-6); a round button beside
     /// an answer's field otherwise.
     var bare = false
-    @State private var pickingPhotos = false
-    @State private var pickingFiles = false
+    /// **The picker that is up** (#201): one value, so the library and Files are never both asked for; they were two
+    /// flags, each set by its own press.
+    enum Picker: Equatable { case none, photos, files }
+    @State private var picker = Picker.none
     @State private var picked: [PhotosPickerItem] = []
+    /// **The picks that are being taken, one after the other** (#201): each pick waits for the one before it and reads
+    /// the message's room again at each file. Two picks side by side each counted the room at their start, and the
+    /// second one's last files ended on the line "A message carries at most 4 files.".
+    @State private var taking: Task<Void, Never>?
     @ScaledMetric(relativeTo: .title2) private var size: CGFloat = 30
 
     /// How many more files this message may carry.
@@ -23,8 +29,8 @@ struct AttachmentButton: View {
 
     var body: some View {
         Menu {
-            Button("Photos", systemImage: "photo.on.rectangle") { pickingPhotos = true }
-            Button("Files", systemImage: "folder") { pickingFiles = true }
+            Button("Photos", systemImage: "photo.on.rectangle") { picker = .photos }
+            Button("Files", systemImage: "folder") { picker = .files }
         } label: {
             if bare {
                 // Two thirds of the round one's size, so it grows with the text as far as the composer lets it: it
@@ -52,22 +58,41 @@ struct AttachmentButton: View {
         // **One name** (fix round 3, HIG): the menu read "Add a file, Photos". The button is "Add a file", and its two
         // ways are its actions.
         .accessibilityRepresentation {
-            Button("Add a file") { pickingPhotos = true }
+            Button("Add a file") { picker = .photos }
                 .accessibilityActions {
-                    Button("Photos") { pickingPhotos = true }
-                    Button("Files") { pickingFiles = true }
+                    Button("Photos") { picker = .photos }
+                    Button("Files") { picker = .files }
                 }
         }
         .accessibilityIdentifier("add-file")
-        .photosPicker(isPresented: $pickingPhotos, selection: $picked, maxSelectionCount: room, matching: .images)
+        .photosPicker(isPresented: isUp(.photos), selection: $picked, maxSelectionCount: room, matching: .images)
         .onChange(of: picked) { _, items in
             guard !items.isEmpty else { return }
             picked = []
-            Task { await takePhotos(items) }
+            take { fleet in await takePhotos(items, of: fleet) }
         }
-        .fileImporter(isPresented: $pickingFiles, allowedContentTypes: Self.fileTypes(office: store.supportsOfficeFiles),
+        .fileImporter(isPresented: isUp(.files), allowedContentTypes: Self.fileTypes(office: store.supportsOfficeFiles),
                       allowsMultipleSelection: true) { result in
-            Task { await takeFiles(result) }
+            take { fleet in await takeFiles(result, of: fleet) }
+        }
+    }
+
+    /// `which` is the picker that is up: the system's end of it puts none up, and never ends the other one.
+    private func isUp(_ which: Picker) -> Binding<Bool> {
+        Binding(get: { picker == which }, set: { up in
+            if up { picker = which } else if picker == which { picker = .none }
+        })
+    }
+
+    /// One pick is taken after the picks before it (`taking`). **It ends by itself, and is never stopped**: the files
+    /// that he picked are his message's, also when he leaves the page meanwhile. It stops only when the phone reads
+    /// another hub or generation (`fleet`: `MobileStore.filesGeneration` at his pick), whose composers are not his
+    /// pick's.
+    private func take(_ pick: @escaping @MainActor (Int) async -> Void) {
+        let before = taking, fleet = store.filesGeneration
+        taking = Task { @MainActor in
+            await before?.value
+            await pick(fleet)
         }
     }
 
@@ -81,8 +106,10 @@ struct AttachmentButton: View {
 
     /// A picture from the library. An iPhone photo is HEIC and a photo is large, so the bytes become a JPEG of a size
     /// that travels well; a PNG (a screenshot) goes as it is.
-    private func takePhotos(_ items: [PhotosPickerItem]) async {
-        for item in items.prefix(room) {
+    private func takePhotos(_ items: [PhotosPickerItem], of fleet: Int) async {
+        for item in items {
+            // the message's room, read again at each file: a pick before this one may have filled it
+            guard room > 0, store.filesGeneration == fleet else { return }
             do {
                 guard let data = try await item.loadTransferable(type: Data.self) else {
                     store.fileFailed(String(l10n: "That picture did not open."))
@@ -102,14 +129,16 @@ struct AttachmentButton: View {
 
     /// A file from Files. The picker gives a place outside this app, so the bytes are read while that place is open
     /// and nothing else is kept.
-    private func takeFiles(_ result: Result<[URL], Error>) async {
+    private func takeFiles(_ result: Result<[URL], Error>, of fleet: Int) async {
         guard case .success(let urls) = result else {
             if case .failure(let error) = result {
                 store.fileFailed(String(l10n: "That file did not open."), detail: error.localizedDescription)
             }
             return
         }
-        for url in urls.prefix(room) {
+        for url in urls {
+            // the message's room, read again at each file: a pick before this one may have filled it
+            guard room > 0, store.filesGeneration == fleet else { return }
             let opened = url.startAccessingSecurityScopedResource()
             defer { if opened { url.stopAccessingSecurityScopedResource() } }
             guard let mime = MessageAttachment.mime(forName: url.lastPathComponent, office: store.supportsOfficeFiles) else {
@@ -426,9 +455,8 @@ struct AttachmentGallery: View {
     static func place(of file: MessageAttachment, store: MobileStore) async -> URL? {
         await store.load(file)
         // the read that ran before the press: it ends with the bytes or with its failure, within the read's own limit
-        while store.heldBytes(of: file) == nil, store.reads(file), !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(100))
-        }
+        // (a read that a new generation overtook ends, and the next one is no read of this press)
+        if store.heldBytes(of: file) == nil { await store.untilReadEnds(file) }
         guard let data = store.heldBytes(of: file) else { return nil }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("attachments", isDirectory: true)
         let place = folder.appendingPathComponent("\(file.id)-\(file.name)")

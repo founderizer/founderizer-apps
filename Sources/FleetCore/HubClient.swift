@@ -99,13 +99,32 @@ final class HubReads: @unchecked Sendable {
     /// **Only reads with the same time limits share** (review A5, fix round 2): a read runs in the session of the client
     /// that began it, so a 60-second read of `/ui/team` that joined a 10-second one gave up after 10 seconds, and a
     /// 10-second read that joined a 60-second one waited 60.
-    static func key(_ request: URLRequest, in session: URLSessionConfiguration) -> String? {
+    ///
+    /// **Only reads of one kind share** (`Kind`): a plain read and a bounded read of the same address give their answers
+    /// in other forms (a bounded read keeps its response, its own bound and its own refusals), so the one never takes
+    /// the other's answer.
+    static func key(_ request: URLRequest, in session: URLSessionConfiguration, kind: Kind = .data) -> String? {
         guard (request.httpMethod ?? "GET") == "GET", let url = request.url else { return nil }
         let limits = [request.timeoutInterval, session.timeoutIntervalForRequest, session.timeoutIntervalForResource]
         // A read that says the owner is present is not the same read as one that does not (`OwnerPresence`): either
         // would carry the other's header, or lose it
         let present = request.value(forHTTPHeaderField: OwnerPresence.header) == nil ? "" : " present"
         return "GET \(url.absoluteString) " + limits.map { String(format: "%g", $0) }.joined(separator: "/") + present
+            + kind.word
+    }
+
+    /// The kinds of reads that share: a plain read (`perform`), or a bounded one with its bound in bytes and whether
+    /// it checks an output (`boundedArtifactRead`).
+    enum Kind: Equatable {
+        case data
+        case bounded(limit: Int, checkedOutputs: Bool)
+
+        var word: String {
+            switch self {
+            case .data: ""
+            case .bounded(let limit, let checked): " bounded \(limit)" + (checked ? " checked" : "")
+            }
+        }
     }
 
 }
@@ -151,34 +170,37 @@ private final class SharedReads<Answer: Sendable>: @unchecked Sendable {
     func waiters(_ key: String) -> Int { lock.withLock { flights[key]?.waiters.count ?? 0 } }
 
     /// The answer of the read `key`: the one on its way, or a new one that `read` makes.
+    ///
+    /// A flight is made, given its waiter and its task in **one** hold of the lock: no caller can leave between the
+    /// flight and its task, so no read runs with nobody to stop it, and no flight waits for a task that never comes.
+    /// The task's own end (`finish`) takes the lock too, so it meets the flight whole.
     func share(_ key: String, _ read: @escaping @Sendable () async throws -> Answer) async throws -> Answer {
         try Task.checkCancellation()
         let id = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Answer, Error>) in
-                lock.lock()
-                // Only a read that began after the last answered write is this read's answer too.
-                let running = flights[key].flatMap { $0.after == writes ? $0 : nil }
-                let flight = running ?? Flight(after: writes)
-                flight.waiters[id] = waiter
-                flights[key] = flight
-                waiting[id] = (key, flight)
-                lock.unlock()
-                if running == nil {
-                    let task = Task { [weak self] in
-                        let result: Result<Answer, Error>
-                        do { result = .success(try await read()) } catch { result = .failure(error) }
-                        self?.finish(flight, key: key, with: result)
+                let joined: Bool = lock.withLock {
+                    // A caller that was cancelled before it waited starts no read and joins none.
+                    guard !Task.isCancelled else { return false }
+                    // Only a read that began after the last answered write is this read's answer too.
+                    let flight: Flight
+                    if let running = flights[key], running.after == writes {
+                        flight = running
+                    } else {
+                        flight = Flight(after: writes)
+                        flights[key] = flight
+                        flight.task = Task { [weak self] in
+                            let result: Result<Answer, Error>
+                            do { result = .success(try await read()) } catch { result = .failure(error) }
+                            self?.finish(flight, key: key, with: result)
+                        }
                     }
-                    // Every caller may have gone before the read had its task: then nobody waits for it.
-                    let orphan = lock.withLock { () -> Bool in
-                        guard !flight.waiters.isEmpty else { return true }
-                        flight.task = task
-                        return false
-                    }
-                    if orphan { task.cancel() }
+                    flight.waiters[id] = waiter
+                    waiting[id] = (key, flight)
+                    return true
                 }
-                // A caller that was cancelled before it waited leaves at once.
+                guard joined else { return waiter.resume(throwing: CancellationError()) }
+                // A caller that was cancelled while it joined leaves at once.
                 if Task.isCancelled { leave(id) }
             }
         } onCancel: {
@@ -406,8 +428,8 @@ public final class HubClient: Sendable {
                        draws: String? = nil, receive: @Sendable (Data) async throws -> Void) async throws {
         var request = try Self.cursorRequest(hub: hub, cursor: cursor, view: view, stream: true, key: key)
         if view == .mobile { request.setValue(draws, forHTTPHeaderField: AppDraws.header) }
-        let (bytes, reply) = try await Self.streams.hubBytes(for: request)
-        guard let reply = reply as? HTTPURLResponse, reply.statusCode == 200,
+        guard case .stream(let bytes, let reply) = try await Self.streams.hubRead(for: request),
+              let reply = reply as? HTTPURLResponse, reply.statusCode == 200,
               reply.mimeType == "text/event-stream" else { throw HubError.invalidResponse }
         var line = Data(), payload = Data(), delta = false
         for try await byte in bytes {
@@ -1467,7 +1489,9 @@ public final class HubClient: Sendable {
     private func boundedArtifactRead(_ request: URLRequest, limit: Int, checkedOutputs: Bool = false, shared: Bool = true,
                                      file: Bool = false,
                                      validate: @escaping @Sendable (HTTPURLResponse) throws -> Void = { _ in }) async throws -> (Data, HTTPURLResponse) {
-        guard shared, let key = HubReads.key(request, in: limits(file: file)), let url = request.url else {
+        // A read that checks its answer in a way of its own never shares: another caller's check is not its check.
+        let kind = HubReads.Kind.bounded(limit: limit, checkedOutputs: checkedOutputs)
+        guard shared, let key = HubReads.key(request, in: limits(file: file), kind: kind) else {
             return try await transferRead(request, limit: limit, checkedOutputs: checkedOutputs, file: file,
                                           validate: validate)
         }
@@ -1476,11 +1500,8 @@ public final class HubClient: Sendable {
                                                           file: file, validate: validate)
             return HubReads.Answer(data: data, response: response)
         }
-        // An answer that another client's read of the same address and limits brought keeps this read's own bound.
-        guard answer.data.count <= limit else { throw ArtifactError.size }
-        guard let response = answer.response ?? HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
-            throw HubError.invalidResponse
-        }
+        // A bounded read shares only with bounded reads of its own bound, which keep their response.
+        guard answer.data.count <= limit, let response = answer.response else { throw HubError.invalidResponse }
         return (answer.data, response)
     }
 
@@ -1495,8 +1516,17 @@ public final class HubClient: Sendable {
         let transfer = URLSession(configuration: limits(file: file), delegate: NoRedirects(), delegateQueue: nil)
         defer { transfer.invalidateAndCancel() }
         // With this Mac's key, to the hub's number, and its answer under this request's own address (`hubBytes`).
-        let (bytes, response) = try await transfer.hubBytes(for: request)
-        guard let response = response as? HTTPURLResponse, response.url == request.url else { throw ArtifactError.identity }
+        // `hubRead` reads the body of an answer that is no 2xx, so that a refusal of this Mac's key counts as in `hubData`.
+        let bytes: URLSession.AsyncBytes, answer: URLResponse
+        switch try await transfer.hubRead(for: request) {
+        case .stream(let stream, let response):
+            bytes = stream
+            answer = response
+        case .answered(let body, let response):
+            guard let response = response as? HTTPURLResponse, response.url == request.url else { throw ArtifactError.identity }
+            throw Self.readRefusal(status: response.statusCode, body: body, checkedOutputs: checkedOutputs)
+        }
+        guard let response = answer as? HTTPURLResponse, response.url == request.url else { throw ArtifactError.identity }
         if response.statusCode != 200 {
             throw Self.readRefusal(status: response.statusCode, body: await Self.refusalBody(bytes), checkedOutputs: checkedOutputs)
         }

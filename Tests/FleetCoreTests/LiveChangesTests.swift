@@ -250,6 +250,73 @@ struct LiveChangesTests {
         #expect(log.count == 3)
     }
 
+    /// **The run once more does the newest caller's work**, a caller whose task is cancelled comes back at once, and a
+    /// call from inside the run's own work does not wait for itself. Fails when the run once more does an earlier
+    /// caller's work (Report a problem's check again was dropped so), when a cancelled caller waits for the run, or
+    /// when a call from inside the work waits for the run that this work holds back (a hang).
+    @MainActor @Test(.timeLimit(.minutes(1))) func theRunOnceMoreDoesTheNewestWorkAndNobodyWaitsForNothing() async {
+        let runs = RunAgain(), log = Log()
+        let first = Task { @MainActor in
+            await runs.run {
+                log.lines.append("first")
+                await withCheckedContinuation { log.gate = $0 }
+            }
+        }
+        while log.gate == nil { await Task.yield() }
+        let cancelled = Task { @MainActor in await runs.run { log.lines.append("the cancelled one's") } }
+        let newest = Task { @MainActor in
+            await runs.run {
+                log.lines.append("newest")
+                await runs.run { log.lines.append("from inside") }
+            }
+        }
+        for _ in 0..<20 { await Task.yield() }
+        cancelled.cancel()
+        await cancelled.value
+        #expect(log.lines == ["first"])
+        log.gate?.resume()
+        await first.value
+        await newest.value
+        #expect(log.lines == ["first", "newest", "from inside"])
+        #expect(!runs.isRunning)
+    }
+
+    /// **An unstructured `Task {}` started by a run still waits during a later run** (T07 read S1): `@TaskLocal` is
+    /// copied into child `Task {}`s, so storing only the instance made a drain started inside one read return at once
+    /// from `refresh()` during every later read. Bug: checking membership without checking that the copied run is still
+    /// unfinished.
+    @MainActor @Test(.timeLimit(.minutes(1))) func aTaskStartedByARunStillWaitsDuringALaterRun() async {
+        let runs = RunAgain(), log = Log()
+        var allowSpawned: CheckedContinuation<Void, Never>?
+        var spawned: Task<Void, Never>?
+        await runs.run {
+            log.lines.append("first")
+            spawned = Task { @MainActor in
+                await withCheckedContinuation { allowSpawned = $0 }
+                await runs.run { log.lines.append("third") }
+                log.lines.append("spawned back")
+            }
+        }
+        while allowSpawned == nil { await Task.yield() }
+        let second = Task { @MainActor in
+            await runs.run {
+                log.lines.append("second start")
+                await withCheckedContinuation { log.gate = $0 }
+                log.lines.append("second end")
+            }
+        }
+        while log.gate == nil { await Task.yield() }
+        allowSpawned?.resume()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(log.lines == ["first", "second start"],
+                "a task started by an earlier run must wait while a later run is on its way")
+        log.gate?.resume()
+        await second.value
+        await spawned?.value
+        #expect(log.lines == ["first", "second start", "second end", "third", "spawned back"])
+        #expect(!runs.isRunning)
+    }
+
     // MARK: the signal of a write
 
     @Test func aPostThatGotItsAnswerIsNotedAndAReadIsNot() {

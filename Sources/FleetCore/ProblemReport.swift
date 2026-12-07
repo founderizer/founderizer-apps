@@ -114,13 +114,36 @@ extension ProblemReport {
     /// - The report is an agent's while the box still holds that agent's text whole. The owner may write before it
     ///   and after it. When the owner changes or removes the agent's text, the report is the owner's own. The app's
     ///   own words never make the report an agent's.
+    ///
+    /// **Whose text the box holds is one closed value** (`Source`): the owner's, an agent's, or the app's words, never
+    /// two at once. A change of the box that leaves the app's words makes the text the owner's, as one that cuts into
+    /// an agent's text does: until 3 December 2026 the app's words stayed after he changed them, so the same words
+    /// typed again by hand counted as the app's, and the next text of an agent or of a button went over them.
     public struct AgentDraft: Equatable, Sendable {
-        /// The text that the agent put into the box, while the box still holds it whole.
-        public private(set) var agentText: String?
-        /// The app's own words that a button put into the box: the box is still free while it holds them unchanged.
-        public private(set) var appText: String?
+        private enum Source: Equatable, Sendable {
+            /// The owner's own text, or none from outside.
+            case owner
+            /// The agent's text, while the box still holds it whole.
+            case agent(String)
+            /// The app's own words, while the box holds them unchanged.
+            case app(String)
+        }
+
+        private var source = Source.owner
 
         public init() {}
+
+        /// The text that the agent put into the box, while the box still holds it whole.
+        public var agentText: String? {
+            if case .agent(let text) = source { return text }
+            return nil
+        }
+
+        /// The app's own words that a button put into the box: the box is still free while it holds them unchanged.
+        public var appText: String? {
+            if case .app(let text) = source { return text }
+            return nil
+        }
 
         /// The report says that an agent wrote it.
         public var isAgents: Bool { agentText != nil }
@@ -134,12 +157,16 @@ extension ProblemReport {
 
         /// A text went into the box: the agent's (`byAgent`), or the app's own words.
         public mutating func took(_ text: String, byAgent: Bool = true) {
-            (agentText, appText) = byAgent ? (text, nil) : (nil, text)
+            source = byAgent ? .agent(text) : .app(text)
         }
 
         /// The box changed, by the owner's hand or by the form.
         public mutating func changed(to box: String) {
-            if let agentText, !box.contains(agentText) { self.agentText = nil }
+            switch source {
+            case .agent(let text) where !box.contains(text): source = .owner
+            case .app(let text) where box != text: source = .owner
+            case .owner, .agent, .app: break
+            }
         }
     }
 
@@ -228,7 +255,14 @@ extension ProblemReport {
         /// The height that the window takes; nil until the page has its facts.
         public private(set) var shown: Double?
         private var measured: Double?
-        private var settling = false
+        /// What the next measure does with a height that is not above `shown`.
+        private enum Next: Equatable, Sendable {
+            /// It leaves the window as it is: the window grows at once and shrinks only after a settle.
+            case growsOnly
+            /// A check answered or a send ended: the next measure takes its height, also a lower one.
+            case takesAny
+        }
+        private var next = Next.growsOnly
 
         public init() {}
 
@@ -236,16 +270,16 @@ extension ProblemReport {
         public mutating func measure(_ height: Double?) {
             guard let height, height > 0 else { return }
             measured = height
-            if let shown, height <= shown, !settling { return }
+            if let shown, height <= shown, next == .growsOnly { return }
             shown = height
-            settling = false
+            next = .growsOnly
         }
 
         /// A check answered or a send ended: the window takes the page's height, also a lower one, and so does the next
         /// measure.
         public mutating func settle() {
             if let measured { shown = measured }
-            settling = true
+            next = .takesAny
         }
     }
 
@@ -259,10 +293,44 @@ extension ProblemReport {
     /// first check answered (before the fitter set any) is the fitter's once, when that check answers, unless he gave it
     /// with a drag (`resized`).
     public struct WindowFit: Equatable, Sendable {
+        /// Where the fitter stands, as one closed value: before its first fit, at the height that it set last, or
+        /// done for good because the height is his (with the height that it set last).
+        private enum Fit: Equatable, Sendable {
+            case unplaced
+            case placed(Double)
+            case own(placed: Double?)
+        }
+
+        private var fit = Fit.unplaced
+
         /// The height that the fitter set last, or found right; nil before its first fit.
-        public private(set) var placed: Double?
+        public private(set) var placed: Double? {
+            get {
+                switch fit {
+                case .unplaced: nil
+                case .placed(let height): height
+                case .own(let placed): placed
+                }
+            }
+            set {
+                switch fit {
+                case .own: fit = .own(placed: newValue)
+                case .unplaced, .placed: fit = newValue.map(Fit.placed) ?? .unplaced
+                }
+            }
+        }
+
         /// He gave the window a height of his own: the fitter sets none from then on.
-        public private(set) var own = false
+        public private(set) var own: Bool {
+            get {
+                if case .own = fit { return true }
+                return false
+            }
+            set {
+                guard newValue else { return }
+                fit = .own(placed: placed)
+            }
+        }
 
         public init() {}
 

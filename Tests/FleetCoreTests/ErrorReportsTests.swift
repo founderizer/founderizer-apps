@@ -1163,6 +1163,12 @@ struct ErrorReportsDayTests {
             throw ErrorReportError.refused(400)
         }
         #expect(bodies.count == 1)
+        // The switch went off during a send that got no answer: no wait of that failure starts after the "off".
+        let offAt = Self.t0 + ErrorReportsDay.day
+        await ErrorReportsDay.deliver(report.withoutApp, day: true, at: offAt, in: defaults, stillOn: { false }) { _ in
+            throw ErrorReportError.refused(503)
+        }
+        #expect(ErrorReportsDay.due(now: offAt, in: defaults), "a send after the switch-off held the day")
 
         // A day alone that our site refuses: one send, no empty report after it, and the day is the day's.
         let alone = try #require(ErrorReport(fleet: Self.fleet, version: "0.1.499 (499)", system: nil, crashes: [],
@@ -1931,6 +1937,9 @@ struct ErrorReportsDayTests {
             throw ErrorReportError.refused(400)
         }
         #expect(refused as? ErrorReportError == .refused(400) && bodies.count == 1 && bodies[0]["fleet"] == nil)
+        // That 400 was the first page's alone: the day and an install's early report do not wait a day for it.
+        #expect(ErrorReportsDay.due(now: Self.pageT0 + ErrorReportsDay.day, in: defaults))
+        #expect(ErrorReportsDay.mayGoEarly(now: Self.pageT0 + ErrorReportsDay.day, in: defaults))
 
         await ErrorReportsDay.deliver(report, day: true, at: Self.pageT0 + 2 * ErrorReportsDay.day,
                                       in: defaults) { _ in }

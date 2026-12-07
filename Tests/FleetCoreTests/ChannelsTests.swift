@@ -156,6 +156,13 @@ struct DiscordCardTests {
         #expect(DiscordProgress(bot: try account(["status_at": 996.0, "name": NSNull()]), sentAt: sentAt) == .connected("Studio"))
         #expect(DiscordProgress(bot: try account(["status_at": 996.0, "state": "error", "error": "4004 authentication failed"]), sentAt: sentAt)
                 == .refused("Token refused"))
+        // The bridge's own sentences, read by whole words and numbers: another close code that holds 4004 in its
+        // digits, or a word that holds "token", is no refused token.
+        #expect(ChatApps.refusal("Discord closed the connection with code 4004.") == .token)
+        #expect(ChatApps.refusal("Telegram does not take this token.") == .token)
+        #expect(ChatApps.refusal("Discord closed the connection with code 40041.") == .other)
+        #expect(ChatApps.refusal("Another program reads this bot's updates (a webhook, or a second bridge).") == .other)
+        #expect(ChatApps.refusal("The tokenizer stopped.") == .other && ChatApps.refusal(nil) == .other)
         // The bridge reads a new token file within 15 seconds: no token yet is not a refusal.
         #expect(DiscordProgress(bot: try account(["status_at": 996.0, "state": "missing_token"]), sentAt: sentAt) == .connecting)
     }

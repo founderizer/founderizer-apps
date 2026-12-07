@@ -51,6 +51,7 @@ struct FounderizerApp: App {
         Window("Founderizer", id: "fleet") {
             // The window at the zoom he chose in View (D-8): laid out in its size divided by the zoom, drawn at the zoom.
             FleetView(store: store)
+                .checksLinks(store: store)
                 .viewZoomed()
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 960, minHeight: 560)
@@ -101,7 +102,7 @@ struct FounderizerApp: App {
 
         // Its own window, beside the page it is about, rather than a card over it.
         Window("Report a problem", id: Self.reportWindow) {
-            ReportProblemView(store: store).preferredColorScheme(.dark)
+            ReportProblemView(store: store).preferredColorScheme(.dark).checksLinks(store: store)
         }
         // About the height of its form with a clear fleet, so its first frame is near the height that the form then
         // gives it (`FormHeightWindow`); it stood at 780, with nearly 200 points empty under Send.

@@ -207,6 +207,12 @@ struct MacSittingTests {
         }
         #expect(older.take(.older) == .stop(MacVaultChrome.older.stop))
         #expect(older.take(.ok) == .next)
+        // Answers with no word and unclear ones in turn stop the page too. Bug: each kind started the other's count
+        // again, and the page waited for ever.
+        var mixed = MacAppleEventsWatch()
+        var checks = 0
+        while case .wait = mixed.take(checks.isMultiple(of: 2) ? .older : .silent), checks < 1000 { checks += 1 }
+        #expect(checks < 2 * MacAppleEventsWatch.most)
     }
 
     /// A later opening leads the page for a Mac with a vault unless the vault's own quiet word is `ok`.

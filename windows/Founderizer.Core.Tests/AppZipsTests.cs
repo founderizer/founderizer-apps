@@ -23,6 +23,13 @@ public sealed class AppZipsTests
     /// zip_layout). The Swift writer tests take the same variable.</summary>
     private const string OutVariable = "FOUNDERIZER_VECTORS_OUT";
 
+    /// <summary>Why a test of pc.zip's bytes runs only on Windows: .NET writes the OS that it runs on into each entry's
+    /// "version made by" (0, MS-DOS and Windows, on the PC; 3, Unix, on a Mac) and on Unix can set the entry's Unix
+    /// attributes, so Zipped gives pc.zip to the byte only where the PC runs. The Windows lanes run these tests; ship's
+    /// Mac step builds them, and there they end as inconclusive.</summary>
+    private const string OnlyOnWindows = "pc.zip is the ZIP of the PC, which runs on Windows: on another OS .NET writes that "
+        + "OS into each entry's \"version made by\" (and can set Unix attributes), so the bytes differ there by design";
+
     private static (byte[] Input, string Entry, byte[] Zip) Vector()
     {
         var vector = Vectors.Read("app-zips.json");
@@ -49,10 +56,11 @@ public sealed class AppZipsTests
     /// this test fails, the vector is made again (a lane run of this test with FOUNDERIZER_VECTORS_OUT set writes
     /// app-zips/pc.zip there), and the new pc.zip, with its SHA-256 in app-zips.json, must pass test_app_zips.py before
     /// it lands. The bugs that this catches: a change of the PC's ZIP (its date, its entry's name, its level, its
-    /// layout) that no reading by the hub's code has seen.</summary>
+    /// layout) that no reading by the hub's code has seen. It runs only on Windows (<see cref="OnlyOnWindows"/>).</summary>
     [TestMethod]
     public void ThePcsZipOfTheSharedInputIsTheVectorsZip()
     {
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive(OnlyOnWindows);
         var vector = Vectors.Read("app-zips.json");
         var input = Convert.FromHexString(vector.GetProperty("input_hex").GetString()!);
         var made = MessageAttachment.Zipped(vector.GetProperty("entry").GetString()!, input);
@@ -65,10 +73,12 @@ public sealed class AppZipsTests
     /// UTC-12 gives the vector's pc.zip. The zone is set in this process, in TimeZoneInfo's own cache, and a test reads it
     /// back before the ZIP is made, with the local time of the ZIP's date in it, so the test cannot pass with no zone in
     /// force. The bug that this catches: the entry's date in local time (a value converted with ToLocalTime()), whose
-    /// DOS fields are the PC's zone's, so two PCs make two ZIPs of one file.</summary>
+    /// DOS fields are the PC's zone's, so two PCs make two ZIPs of one file. It runs only on Windows
+    /// (<see cref="OnlyOnWindows"/>).</summary>
     [TestMethod]
     public void TheZipsBytesAreTheSameInEveryTimeZone()
     {
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive(OnlyOnWindows);
         var (input, entry, zip) = Vector();
         var date = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         foreach (var hours in new[] { 14, -12 })

@@ -608,8 +608,8 @@ struct TaskSteering: View {
                 .focused($focused)
                 .accessibilityIdentifier("task-guidance")
                 // The same keys as the chat composer: Return sends, Shift+Return makes a new line.
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    if press.modifiers.contains(.shift) { return .ignored }
+                .onKeyPress(keys: [.return], phases: [.down, .repeat]) { press in
+                    if let kept = ComposerReturn.keeps(press) { return kept }
                     guard canSend else { return .handled }
                     send()
                     return .handled
@@ -749,12 +749,14 @@ struct TaskHoldControls: View {
 struct TaskOutcomeCheck: View {
     @Bindable var store: FleetStore
     let task: FleetTask
-    @State private var resolving: TaskOutcome?
-    @State private var finding: OutcomeFinding?
-    @State private var note = ""
-    /// He chose "Keep it" or "Paste it anyway" for the key in the note: no second question while it is in it.
-    @State private var keyAllowed = false
+    /// The check that is open, with all that he wrote in it (`OutcomeForm`), or nil while the list shows.
+    @State private var form: OutcomeForm?
+    /// The checks that he opened, so that each one has a number of its own (`OutcomeForm.number`).
+    @State private var opened = 0
     @FocusState private var noteFocused: Bool
+    /// The result that he chose in the open check, and its note: each is the open check's own.
+    private var finding: Binding<OutcomeFinding?> { Binding(get: { form?.finding }, set: { form?.finding = $0 }) }
+    private var note: Binding<String> { Binding(get: { form?.note ?? "" }, set: { form?.note = $0 }) }
     /// The rows that the owner checks, each by its own rule (`HubState.ownerOutcomes`): a row whose check is with an
     /// agent stays out of his form, also beside one that is his.
     private var unknown: [TaskOutcome] { store.state?.ownerOutcomes.filter { $0.task == task.id } ?? [] }
@@ -763,8 +765,8 @@ struct TaskOutcomeCheck: View {
     private func noteKey(_ outcome: TaskOutcome) -> String { "outcome:\(store.state?.db ?? ""):\(outcome.id)" }
 
     var body: some View {
-        if let outcome = resolving, unknown.contains(where: { $0.id == outcome.id }) {
-            form(outcome).preference(key: OutcomeFormOpen.self, value: true)
+        if let open = form, unknown.contains(where: { $0.id == open.outcome.id }) {
+            check(open).preference(key: OutcomeFormOpen.self, value: true)
         } else if !unknown.isEmpty {
             list
         }
@@ -772,14 +774,14 @@ struct TaskOutcomeCheck: View {
 
     /// The check of one result, in place of the list; no sheet. Its Cancel takes Esc, and the card around it gives
     /// Esc to it alone while it is open (`OutcomeFormOpen`).
-    private func form(_ outcome: TaskOutcome) -> some View {
+    private func check(_ open: OutcomeForm) -> some View {
         // one key for the form, taken now: a hub that changes under it (its database gone) must not change the key
         // that its close clears
-        let heldID = noteKey(outcome)
+        let outcome = open.outcome, heldID = noteKey(outcome)
         return Group {
             FormSection("Check the result", detail: String(l10n: "Confirm what happened before the task repeats an action.")) {
                 FormRow(outcome.title) {
-                    FleetSelect("Result", selection: $finding, options: [
+                    FleetSelect("Result", selection: finding, options: [
                         FleetOption(.done, "Completed", mark: .symbol("checkmark.circle")),
                         FleetOption(.not_done, "Did not happen", mark: .symbol("xmark.circle")),
                     ], placeholder: String(l10n: "Choose a result")).accessibilityIdentifier("outcome-result")
@@ -790,30 +792,33 @@ struct TaskOutcomeCheck: View {
                     }
                     // The one field look (`.fleetField`, T-30), where the stock bezel stood; its placeholder the muted
                     // words, with or without the cursor (`fieldPlaceholder`; fix round 3, item 55).
-                    TextField(text: $note, prompt: Text(verbatim: "")) { Text("How you checked") }
-                        .fieldPlaceholder(String(l10n: "How you checked"), shows: note.isEmpty).fleetField(focus: $noteFocused)
+                    TextField(text: note, prompt: Text(verbatim: "")) { Text("How you checked") }
+                        .fieldPlaceholder(String(l10n: "How you checked"), shows: open.note.isEmpty).fleetField(focus: $noteFocused)
                         .accessibilityIdentifier("outcome-note")
-                        .onChange(of: note) { _, now in heldKeyCheck(now, outcome) }
+                        .onChange(of: open.note) { _, now in heldKeyCheck(now, outcome) }
                 }
                 FormRow("", warning: store.pending(in: .task(task.id)) != nil
                         ? String(l10n: "A saved request waits. Check it below.") : nil) {
                     HStack(spacing: 8) {
-                        Button("Cancel") { resolving = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
+                        Button("Cancel") { form = nil }.buttonStyle(FleetOutlineButtonStyle()).keyboardShortcut(.cancelAction)
                         Button("Save finding") {
-                            guard let finding else { return }
-                            if SecretEntryView.isOffered(by: store) && !keyAllowed && KeyInText.contains(note) {
+                            guard let finding = open.finding, !open.saving else { return }
+                            if SecretEntryView.isOffered(by: store) && !open.keyAllowed && KeyInText.contains(open.note) {
                                 store.heldKey = HeldKey(composer: heldID, hold: .text)
                                 return
                             }
                             // in the task's own lane, in front of a later Resume of it, which the hub checks against
-                            // its open results (R23); the form closes on its own receipt
+                            // its open results (R23); the form closes on its own receipt. **Only this check**
+                            // (`OutcomeForm.number`): the receipt of a save that he left with Cancel closes no check
+                            // that he opened meanwhile, and a second press while the first one goes sends nothing.
+                            form?.saving = true
+                            let number = open.number, words = open.note
                             Task {
-                                if await store.command(.outcome(id: outcome.id, finding: finding), note: note, task: task.id) {
-                                    resolving = nil
-                                }
+                                let went = await store.command(.outcome(id: outcome.id, finding: finding), note: words, task: task.id)
+                                form.saved(number, went: went)
                             }
                         }.buttonStyle(FleetPrimaryButtonStyle())
-                            .disabled(finding == nil || !store.canWrite(in: .task(task.id)) || note.count > 2000)
+                            .disabled(open.finding == nil || open.saving || !store.canWrite(in: .task(task.id)) || open.note.count > 2000)
                             .accessibilityIdentifier("outcome-save")
                     }
                 }
@@ -829,9 +834,9 @@ struct TaskOutcomeCheck: View {
         guard SecretEntryView.isOffered(by: store) else { return }
         let mine = HeldKey(composer: noteKey(outcome), hold: .text)
         if !KeyInText.contains(now) {
-            keyAllowed = false
+            form?.keyAllowed = false
             if store.heldKey == mine { store.heldKey = nil }
-        } else if !keyAllowed && store.heldKey == nil {
+        } else if form?.keyAllowed != true && store.heldKey == nil {
             store.heldKey = mine
         }
     }
@@ -842,7 +847,7 @@ struct TaskOutcomeCheck: View {
         store.heldKey = nil
         var cut: String?
         if held.hold == .paste { cut = KeyCut.onClipboard() }
-        else if let split = KeyCut.split(note) { note = split.rest; cut = split.key }
+        else if let split = KeyCut.split(form?.note ?? "") { form?.note = split.rest; cut = split.key }
         store.secretForm = SecretPreset(tell: store.canChat(with: task.owner) ? task.owner : nil, key: cut,
                                         kept: SecretValueKept())
     }
@@ -850,8 +855,8 @@ struct TaskOutcomeCheck: View {
     /// "Paste it anyway" or "Keep it": his choice, and no second question while the key is in the note.
     private func keepHeldKey(_ held: HeldKey) {
         store.heldKey = nil
-        keyAllowed = true
-        if held.hold == .paste, let pasted = NSPasteboard.general.string(forType: .string) { note += pasted }
+        form?.keyAllowed = true
+        if held.hold == .paste, let pasted = NSPasteboard.general.string(forType: .string) { form?.note += pasted }
     }
 
     /// The actions whose outcome is not known, each a row that opens its check.
@@ -861,13 +866,38 @@ struct TaskOutcomeCheck: View {
             ForEach(unknown) { outcome in
                 // The row clicks in 26 points and more, over and under its words (`IconMetrics.reach`, T-21):
                 // its line of 14 points was all that took the click. The card keeps its rhythm.
-                Button { finding = nil; note = ""; keyAllowed = false; resolving = outcome } label: {
+                Button { opened += 1; form = OutcomeForm(outcome: outcome, number: opened) } label: {
                     HStack { Text(outcome.title).lineLimit(2); Spacer(); Image(systemName: "chevron.right").font(IconMetrics.symbol(9)) }
                         .padding(.vertical, IconMetrics.reach).contentShape(Rectangle())
                 }.buttonStyle(.plain).padding(.vertical, -IconMetrics.reach).disabled(!store.canWrite(in: .task(task.id)))
                     .accessibilityIdentifier("outcome-\(outcome.id)")
             }
         }.font(FormMetrics.detail).padding(12).background(FleetStyle.surface, in: RoundedRectangle(cornerRadius: FormMetrics.inner))
+    }
+}
+
+/// **The open check of one result, with all that he wrote in it, in one value** (`TaskOutcomeCheck`): the result that
+/// he checks, his finding, his note, his "Keep it" for a key in the note, and whether its save is on its way. They were
+/// five values beside each other, which each new check had to reset, and a save had no mark of the check that it was
+/// for: its receipt closed the check of another result that he had opened meanwhile.
+struct OutcomeForm {
+    let outcome: TaskOutcome
+    /// This check among the ones that he opened: a save that ends acts only on its own check.
+    let number: Int
+    var finding: OutcomeFinding?
+    var note = ""
+    /// He chose "Keep it" or "Paste it anyway" for the key in the note: no second question while it is in it.
+    var keyAllowed = false
+    /// Its save is on its way: a second press sends nothing.
+    var saving = false
+}
+
+extension Optional where Wrapped == OutcomeForm {
+    /// The save of the check `number` ended: that check closes when its finding went, and takes a press again when it
+    /// did not. A check that he left meanwhile, and one that he opened after it, are as they are.
+    mutating func saved(_ number: Int, went: Bool) {
+        guard self?.number == number else { return }
+        if went { self = nil } else { self?.saving = false }
     }
 }
 

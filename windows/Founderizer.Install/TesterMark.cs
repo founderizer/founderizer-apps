@@ -71,10 +71,10 @@ public static class TesterMark
 
     /// <summary>Why an update that a tester build downloaded and unpacked into <paramref name="unpacked"/> may not run,
     /// or null when it may (T1, "What a tester build checks", point 3): a build that says <c>"tester": true</c> is
-    /// taken; a build that does not say it is taken only when each of its .exe and .dll files has a signature that
-    /// Windows finds valid, by one certificate, the one of its own Founderizer.App.exe (the move to the signed build,
-    /// by <see cref="Publisher.Refusal"/>). An unsigned build with no mark is refused: a signed kind with no signature
-    /// takes no update ever again. Counts the files that the publisher check read.</summary>
+    /// taken; a build that does not say it is taken only when each of its .exe and .dll files passes
+    /// <see cref="Publisher.Refusal"/> against its own Founderizer.App.exe (the move to the signed build, matching
+    /// Azure Artifact Signing policy or the same test certificate). An unsigned build with no mark is refused: a signed
+    /// kind with no signature takes no update ever again. Counts the files that the publisher check read.</summary>
     public static string? UpdateRefusal(string unpacked, out int checkedFiles)
     {
         checkedFiles = 0;
@@ -85,10 +85,10 @@ public static class TesterMark
             case null:
                 return $"its {BuildInfo.FileName} cannot be read";
         }
-        using var signer = Publisher.ValidSigner(Path.Combine(unpacked, InstallFolder.AppName));
-        if (signer is null)
+        using var reference = Publisher.ValidSignature(Path.Combine(unpacked, InstallFolder.AppName));
+        if (reference is null)
             return $"it is no tester build, and its {InstallFolder.AppName} carries no signature that Windows finds valid";
-        return Publisher.Refusal(unpacked, signer, out checkedFiles);
+        return Publisher.Refusal(unpacked, reference, out checkedFiles);
     }
 }
 #endif

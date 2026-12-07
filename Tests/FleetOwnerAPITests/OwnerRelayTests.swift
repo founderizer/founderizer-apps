@@ -179,6 +179,80 @@ final class OwnerRelayTests {
         #expect(launches.value == 2)
     }
 
+    // ------------------------------------------------------------ the relay's states
+
+    static let entry = ProgramRelay.entry(description: "Writes.", inputSchema: .object(["type": .string("object")]),
+                                          annotations: .object(["readOnlyHint": .bool(false)]))
+    static let done: JSONValue = .object(["content": .array([]), "isError": .bool(false)])
+
+    /// A child in the test with the one tool `a_write`. It answers each tools/call from the call `answersFrom` on, and
+    /// after each cancel it gives an error with no id, as a program that could not read that line.
+    private static func child(calls: Value, answersFrom: Int = 1) -> ProgramRelay.Launched {
+        let lines = Lines(), stopped = Value(0)
+        return .child(ProgramRelay.Child(send: { line in
+            guard stopped.value == 0 else { return false }
+            guard let message = JSONValue.parse(line) else { return true }
+            func reply(_ result: JSONValue) {
+                lines.put(JSONValue.object(["jsonrpc": .string("2.0"), "id": message["id"] ?? .null,
+                                            "result": result]).dumps())
+            }
+            switch message["method"]?.string {
+            case "initialize", "ping": reply(.object([:]))
+            case "tools/list":
+                reply(.object(["tools": .array([.object(["name": .string("a_write"), "description": .string("Writes."),
+                                                         "inputSchema": .object(["type": .string("object")]),
+                                                         "annotations": .object(["readOnlyHint": .bool(false)])])])]))
+            case "tools/call":
+                calls.value += 1
+                if calls.value >= answersFrom { reply(Self.done) }
+            case "notifications/cancelled":
+                lines.put(#"{"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}"#)
+            default: break
+            }
+            return true
+        }, receive: { lines.take(until: $0) }, stop: { stopped.value = 1; lines.close() }))
+    }
+
+    /// **A late line of a cancelled call is not the next call's answer** (`ProgramRelay.settle`): the new program
+    /// could not read the cancel's line, and says so with an error that has no id after the relay stopped its wait.
+    /// Bug: the next call reads that error as its own answer (a refusal for its form), says that nothing was done,
+    /// and stops the new program.
+    @Test func aLateErrorOfACancelledCallIsNotTheNextCallsAnswer() {
+        let calls = Value(0), starts = Value(0)
+        let relay = ProgramRelay(path: Self.path, build: { 216 }, launch: {
+            starts.value += 1
+            return Self.child(calls: calls, answersFrom: 2)
+        }, version: "old")
+        #expect(relay.call("a_write", arguments: nil, entry: Self.entry, protocolVersion: "2025-06-18",
+                           cancelled: { calls.value > 0 }) == .cancelled)
+        #expect(relay.call("a_write", arguments: nil, entry: Self.entry, protocolVersion: "2025-06-18")
+                == .answered(Self.done))
+        #expect((calls.value, starts.value) == (2, 1))
+        // A stop is for good: the child goes, and no call starts another one.
+        relay.stop()
+        #expect(relay.call("a_write", arguments: nil, entry: Self.entry, protocolVersion: "2025-06-18") == .silent)
+        #expect(starts.value == 1)
+    }
+
+    /// **The check's refusal of a build ends when a program of another build ran** (`ProgramRelay.State`): the
+    /// program of the refused build, back behind the path later (the owner put that build back), gets its own check.
+    /// Bug: the refusal stays after a good program ran, and that build is refused with no check for the session's life.
+    @Test func aRefusalEndsWhenAnotherProgramRan() {
+        let build = Value(216), launches = Value(0), calls = Value(0)
+        let relay = ProgramRelay(path: Self.path, build: { build.value }, launch: {
+            launches.value += 1
+            return launches.value == 1 ? .refused : Self.child(calls: calls)
+        }, version: "old")
+        func call() -> ProgramRelay.Answer {
+            relay.call("a_write", arguments: nil, entry: Self.entry, protocolVersion: "2025-06-18")
+        }
+        #expect(call() == .untrusted && call() == .untrusted && launches.value == 1)
+        build.value = 217
+        #expect(call() == .answered(Self.done))
+        build.value = 216
+        #expect(call() == .answered(Self.done) && launches.value == 3)
+    }
+
     @Test func aCallThatTheNewProgramMayHaveCarriedOutIsNeverSentAgain() {
         let hub = StandInHub(features: Fixture.everyFeature)
         let home = self.home

@@ -2198,16 +2198,6 @@
       }
     },
     "%@%@" : {},
-    "%@'s AI provider" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Proveedor de IA de %@"
-          }
-        }
-      }
-    },
     "%@'s browser does not run now, so there is no screen to take over" : {
       "localizations" : {
         "es" : {
@@ -2489,6 +2479,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%@: insuficiente"
+          }
+        }
+      }
+    },
+    "%@’s AI provider" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Proveedor de IA de %@"
           }
         }
       }
@@ -4480,6 +4480,16 @@
         }
       }
     },
+    "Add hub" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Añadir hub"
+          }
+        }
+      }
+    },
     "Add it to your server" : {
       "localizations" : {
         "es" : {
@@ -4770,26 +4780,6 @@
         }
       }
     },
-    "Agents sign in with it. They never see the password." : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Los agentes inician sesión con él. Nunca ven la contraseña."
-          }
-        }
-      }
-    },
-    "Agents use the key without seeing it. With Reads it, the key is in the agent's sessions." : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Los agentes usan la clave sin verla. Con «Lo lee», la clave está en las sesiones del agente."
-          }
-        }
-      }
-    },
     "All" : {
       "localizations" : {
         "es" : {
@@ -5010,22 +5000,22 @@
         }
       }
     },
-    "An agent that breaks out of its account can reach the other agents, but not those keys." : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Un agente que salga de su cuenta puede acceder a los otros agentes, pero no a esas claves."
-          }
-        }
-      }
-    },
     "An agent that breaks out of its account finds nothing else there." : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Un agente que salga de su cuenta no encuentra nada más allí."
+          }
+        }
+      }
+    },
+    "An agent that gets outside its account can reach the other agents on its server." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un agente que salga de su cuenta puede llegar a los otros agentes de su servidor."
           }
         }
       }
@@ -5770,16 +5760,6 @@
         }
       }
     },
-    "Bring back now" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Traer de vuelta ahora"
-          }
-        }
-      }
-    },
     "Browser" : {
       "localizations" : {
         "es" : {
@@ -5906,6 +5886,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Llamadas"
+          }
+        }
+      }
+    },
+    "Camera access is turned off. Allow Camera in Settings to scan a QR code." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El acceso a la cámara está desactivado. Permite la cámara en Ajustes para escanear un código QR."
+          }
+        }
+      }
+    },
+    "Camera is not available on this device." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La cámara no está disponible en este dispositivo."
           }
         }
       }
@@ -6850,6 +6850,16 @@
         }
       }
     },
+    "Choose the account %@ will use." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige la cuenta que usará %@."
+          }
+        }
+      }
+    },
     "Choose the private key GitHub downloaded" : {
       "localizations" : {
         "es" : {
@@ -7210,6 +7220,16 @@
         }
       }
     },
+    "Connect your Mac" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Conecta tu Mac"
+          }
+        }
+      }
+    },
     "Connect your network" : {
       "localizations" : {
         "es" : {
@@ -7480,6 +7500,16 @@
         }
       }
     },
+    "Copied to clipboard" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiado en el portapapeles"
+          }
+        }
+      }
+    },
     "Copy" : {
       "localizations" : {
         "es" : {
@@ -7496,6 +7526,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copiar %@"
+          }
+        }
+      }
+    },
+    "Copy a setup prompt" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copia un prompt de configuración"
+          }
+        }
+      }
+    },
+    "Copy again" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copiar de nuevo"
           }
         }
       }
@@ -7536,16 +7586,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copiar el mensaje"
-          }
-        }
-      }
-    },
-    "Copy one prompt" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Copia un prompt"
           }
         }
       }
@@ -8610,12 +8650,32 @@
         }
       }
     },
+    "Edit name" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Editar el nombre"
+          }
+        }
+      }
+    },
     "Edit reporting lines" : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Editar la jerarquía del equipo"
+          }
+        }
+      }
+    },
+    "Edit role" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Editar el rol"
           }
         }
       }
@@ -8740,12 +8800,42 @@
         }
       }
     },
+    "Enter a valid invite link or hub address." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escribe un enlace de invitación o una dirección de hub válida."
+          }
+        }
+      }
+    },
+    "Enter address manually" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Introducir dirección manualmente"
+          }
+        }
+      }
+    },
     "Enter an HTTP or HTTPS hub address without a path or login." : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Escribe una dirección HTTP o HTTPS del hub sin ruta ni credenciales."
+          }
+        }
+      }
+    },
+    "Enter code" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Introduce el código"
           }
         }
       }
@@ -9176,6 +9266,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Continuación de"
+          }
+        }
+      }
+    },
+    "For %@" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Para %@"
           }
         }
       }
@@ -10250,6 +10350,26 @@
         }
       }
     },
+    "Future agent" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agente futuro"
+          }
+        }
+      }
+    },
+    "Future agents" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agentes futuros"
+          }
+        }
+      }
+    },
     "General" : {
       "localizations" : {
         "es" : {
@@ -11090,6 +11210,16 @@
         }
       }
     },
+    "Hub and keys" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hub y claves"
+          }
+        }
+      }
+    },
     "Hub refused the request (%lld): %@" : {
       "localizations" : {
         "es" : {
@@ -11536,6 +11666,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Instalando el servidor"
+          }
+        }
+      }
+    },
+    "Invite link" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enlace de invitación"
           }
         }
       }
@@ -12670,16 +12810,6 @@
         }
       }
     },
-    "Let %@ do it" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Deja que lo haga %@"
-          }
-        }
-      }
-    },
     "Let %@ save new logins" : {
       "localizations" : {
         "es" : {
@@ -13200,6 +13330,16 @@
         }
       }
     },
+    "Manager name" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nombre del gestor"
+          }
+        }
+      }
+    },
     "Many regions" : {
       "localizations" : {
         "es" : {
@@ -13580,6 +13720,16 @@
         }
       }
     },
+    "My fleet" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mi flota"
+          }
+        }
+      }
+    },
     "Name" : {
       "localizations" : {
         "es" : {
@@ -13726,6 +13876,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Código nuevo para un dispositivo nuevo"
+          }
+        }
+      }
+    },
+    "New hub" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nuevo hub"
           }
         }
       }
@@ -16570,6 +16730,16 @@
         }
       }
     },
+    "Paste invite link" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pega el enlace de invitación"
+          }
+        }
+      }
+    },
     "Paste it anyway" : {
       "localizations" : {
         "es" : {
@@ -16586,6 +16756,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Pégalo aquí"
+          }
+        }
+      }
+    },
+    "Paste it into %@." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pégalo en %@."
           }
         }
       }
@@ -16676,16 +16856,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Pega el token"
-          }
-        }
-      }
-    },
-    "Paste this in %@" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Pega esto en %@"
           }
         }
       }
@@ -16956,6 +17126,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reproducir la nota de voz"
+          }
+        }
+      }
+    },
+    "Point the camera at the QR code." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Apunta la cámara al código QR."
           }
         }
       }
@@ -18310,16 +18490,6 @@
         }
       }
     },
-    "Rename" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cambiar el nombre"
-          }
-        }
-      }
-    },
     "Rename…" : {
       "localizations" : {
         "es" : {
@@ -19280,6 +19450,16 @@
         }
       }
     },
+    "Scan QR code" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanear código QR"
+          }
+        }
+      }
+    },
     "Scan this code" : {
       "localizations" : {
         "es" : {
@@ -20150,6 +20330,16 @@
         }
       }
     },
+    "Server %lld" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Servidor %lld"
+          }
+        }
+      }
+    },
     "Server access is unavailable." : {
       "localizations" : {
         "es" : {
@@ -20700,6 +20890,16 @@
         }
       }
     },
+    "Sign in to Tailscale to continue." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inicia sesión en Tailscale para continuar."
+          }
+        }
+      }
+    },
     "Sign in, then copy the code it shows" : {
       "localizations" : {
         "es" : {
@@ -21020,6 +21220,16 @@
         }
       }
     },
+    "Start with a manager. Add agents to draft emails and prepare quotes." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Empieza con un gestor. Añade agentes que redacten correos y preparen presupuestos."
+          }
+        }
+      }
+    },
     "Started" : {
       "localizations" : {
         "es" : {
@@ -21110,6 +21320,16 @@
         }
       }
     },
+    "Starting your hub…" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Iniciando tu hub…"
+          }
+        }
+      }
+    },
     "Starting your server" : {
       "localizations" : {
         "es" : {
@@ -21190,12 +21410,12 @@
         }
       }
     },
-    "Step by step" : {
+    "Step by step in this app" : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Paso a paso"
+            "value" : "Paso a paso en esta app"
           }
         }
       }
@@ -21546,6 +21766,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tailscale aún no deja que el servidor de tu hub publique la dirección."
+          }
+        }
+      }
+    },
+    "Tailscale gives this Mac a private connection to your server." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tailscale da a este Mac una conexión privada con tu servidor."
           }
         }
       }
@@ -27090,6 +27320,16 @@
         }
       }
     },
+    "This removes the MCP server from every agent and drops its saved sign-in." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esto quita el servidor MCP de todos los agentes y borra su inicio de sesión guardado."
+          }
+        }
+      }
+    },
     "This request is no longer on the hub." : {
       "localizations" : {
         "es" : {
@@ -27406,6 +27646,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Este paso ya tiene respuesta o ya no está abierto"
+          }
+        }
+      }
+    },
+    "This takes about half a minute." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esto tarda alrededor de medio minuto."
           }
         }
       }
@@ -28250,6 +28500,16 @@
         }
       }
     },
+    "Use 2 to 31 characters: a-z, 0-9 and -, a letter first." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa de 2 a 31 caracteres: a-z, 0-9 y -, primero una letra."
+          }
+        }
+      }
+    },
     "Use 2 to 31 characters: a-z, 0-9 and -, starting with a letter." : {
       "localizations" : {
         "es" : {
@@ -28306,6 +28566,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Usar otra cuenta de %@ para %@"
+          }
+        }
+      }
+    },
+    "Use another hub" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usar otro hub"
           }
         }
       }
@@ -28386,6 +28656,26 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Usar este servidor"
+          }
+        }
+      }
+    },
+    "Use your ChatGPT account" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa tu cuenta de ChatGPT"
+          }
+        }
+      }
+    },
+    "Use your Claude account" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa tu cuenta de Claude"
           }
         }
       }
@@ -30370,16 +30660,6 @@
         }
       }
     },
-    "Your fleet's servers" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Los servidores de tu equipo"
-          }
-        }
-      }
-    },
     "Your fleet: %@" : {
       "localizations" : {
         "es" : {
@@ -30660,6 +30940,16 @@
         }
       }
     },
+    "Your hub is still starting. Try again in a moment." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu hub aún se está iniciando. Inténtalo de nuevo en un momento."
+          }
+        }
+      }
+    },
     "Your hub moved on while that was being sent. Nothing was written. Press Restore this copy again." : {
       "localizations" : {
         "es" : {
@@ -30796,6 +31086,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tu clave nunca sale de este Mac"
+          }
+        }
+      }
+    },
+    "Your manager leads the team and is your main assistant." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu gestor dirige el equipo y es tu asistente principal."
           }
         }
       }
@@ -31000,12 +31300,42 @@
         }
       }
     },
+    "Your setup" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu configuración"
+          }
+        }
+      }
+    },
+    "Your setup prompt" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tu prompt de configuración"
+          }
+        }
+      }
+    },
     "Your team names a release channel that is not an HTTPS address, so Founderizer asked nothing." : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Tu equipo indica un canal de versiones que no es una dirección HTTPS, así que Founderizer no lo consultó."
+          }
+        }
+      }
+    },
+    "Your team’s servers" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los servidores de tu equipo"
           }
         }
       }

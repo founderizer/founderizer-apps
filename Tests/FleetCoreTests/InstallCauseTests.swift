@@ -130,16 +130,17 @@ struct InstallCauseTests {
     }
 
     /// **The model keeps the cause as it keeps the stop** (`MachineInstallModel` in the app, which no test target
-    /// imports, so its source is read): each line that clears the stop clears the cause, the stop takes the cause of
-    /// `of(_:sealed:)`, and the one call that gives a sealed sentence gives the sealed state's.
+    /// imports, so its source is read): the cause is a field of the one stop value (`InstallStopped`), so no line clears
+    /// one without the other, the stop takes the cause of `of(_:sealed:)`, and the one call that gives a sealed
+    /// sentence gives the sealed state's.
     @Test func theModelKeepsTheCauseAsItKeepsTheStop() throws {
         let model = try String(contentsOf: Self.app.appendingPathComponent("Sources/Founderizer/MachineInstallView.swift"),
                                encoding: .utf8)
         let lines = model.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-        let clears = lines.filter { $0.contains("stop = nil") }
-        #expect(clears.count >= 3)
-        for line in clears { #expect(line.contains("cause = nil"), "\(line)") }
-        #expect(lines.contains("cause = InstallCause.of(error, sealed: sealed)"))
+        #expect(!lines.contains { $0.contains("stop = nil") || $0.contains("cause = nil") })
+        #expect(lines.contains("var cause: InstallCause? { phase.whyStopped?.cause }"))
+        #expect(lines.contains("let cause = InstallCause.of(error, sealed: sealed)"))
+        #expect(lines.contains("stop: kind, cause: cause, needsNetworkKey: needsNetworkKey,"))
         #expect(lines.contains("log?.stop(kind, says: InstallRecord.words(of: error, host: target.host), cause: cause,"))
         // The hub's install and a server's stop through `tries`, after the retry's decision (`InstallRetry`): one call
         // for both. A Mac's link stops through its own two.
@@ -147,7 +148,7 @@ struct InstallCauseTests {
         #expect(finishes.count >= 3)
         #expect(lines.contains("else { return finish(error: error) }"))
         #expect(finishes.filter { $0.contains("sealed:") }
-                == ["if failure == nil { finish(error: MacLinkError.refused(state.says), sealed: state.says) }"])
+                == ["if failure == nil { finish(error: MacLinkError.refused(state.says), sealed: state.says, watched: true) }"])
     }
 
     /// **The names are snake case and their own**: none is the name of a step or of a kind of stop, so that an agent
@@ -175,9 +176,10 @@ struct InstallCauseTests {
         .deletingLastPathComponent()
     static let repository = app.deletingLastPathComponent()
     /// **The hub's files are in the private repository only**: the public copy of the apps has none of them, and
-    /// skips the test. Where one is there, the test runs, and a file of the five that is gone fails it.
+    /// skips the test. Where one is there, the test runs, and a file of the five that is gone fails it (the hub: its
+    /// package folder `hub/`, R16, or the one `hub.py` of a checkout from before the package).
     static var repositoryHasAHubFile: Bool {
-        ["join.sh", "hub.sh", "server.py", "hub.py", "refusal_words.py"].contains {
+        ["join.sh", "hub.sh", "server.py", "hub", "hub.py", "refusal_words.py"].contains {
             FileManager.default.fileExists(atPath: repository.appendingPathComponent($0).path)
         }
     }
@@ -190,8 +192,9 @@ struct InstallCauseTests {
 
     /// **Every stop sentence of the installers has a row, or a place among the sentences that read as `other`**:
     /// `join.sh`, `hub.sh`, the stops of `server.py join` (`die`), the hub's refusals of a join (`join_server` in
-    /// `hub.py`, with the English of each coded refusal there from `refusal_words.py`), a Mac's `setup.sh` and the
-    /// stops of a Mac's installer. A new sentence fails here until somebody gives it a cause or a place below.
+    /// the hub package `hub/`, or an older `hub.py`, with the English of each coded refusal there from
+    /// `refusal_words.py`), a Mac's `setup.sh` and the stops of a Mac's installer. A new sentence fails here until
+    /// somebody gives it a cause or a place below.
     @Test(.enabled(if: InstallCauseTests.repositoryHasAHubFile)) func everyStopSentenceHasItsPlace() throws {
         func read(_ path: String, in folder: URL = Self.repository) throws -> String {
             try String(contentsOf: folder.appendingPathComponent(path), encoding: .utf8)
@@ -201,7 +204,13 @@ struct InstallCauseTests {
             try Self.captures(#"\bstop "((?:[^"\\]|\\.)*)""#,
                               in: read(path, in: folder).replacingOccurrences(of: "\\\n", with: ""))
         }
-        let hub = try read("hub.py")
+        // The hub's code: each Python file of its package folder hub/, joined, or the one hub.py of a checkout from
+        // before the package (R16).
+        let package = Self.repository.appendingPathComponent("hub")
+        let hub = try FileManager.default.fileExists(atPath: package.appendingPathComponent("__init__.py").path)
+            ? FileManager.default.contentsOfDirectory(atPath: package.path).filter { $0.hasSuffix(".py") }
+                .sorted().map { try read($0, in: package) }.joined(separator: "\n")
+            : read("hub.py")
         let start = try #require(hub.range(of: "def join_server("))
         let end = try #require(hub.range(of: "\ndef ", range: start.upperBound..<hub.endIndex))
         let joins = String(hub[start.lowerBound..<end.lowerBound])
@@ -212,14 +221,14 @@ struct InstallCauseTests {
         sentences["setup.sh"] = try stops("Installer/setup.sh", in: Self.app)
         sentences["server.py"] = try Self.captures(#"\bdie\((?:answer\.get\("error"\) or )?f?"((?:[^"\\]|\\.)*)""#,
                                                    in: read("server.py"))
-        sentences["hub.py"] = try Self.captures(#"Refusal\(\d+,\s*f?"((?:[^"\\]|\\.)*)""#, in: joins)
+        sentences["hub"] = try Self.captures(#"Refusal\(\d+,\s*f?"((?:[^"\\]|\\.)*)""#, in: joins)
             + Self.captures(#"code="(\w+)""#, in: joins).flatMap { code in
                 try Self.captures("\"\(code)\":\\s*\\(?\\s*\"((?:[^\"\\\\]|\\\\.)*)\"", in: words)
             }
         sentences["installer"] = try Self.captures(#"\bstop\("((?:[^"\\]|\\.)*)"\)"#,
                                                    in: read("Sources/FounderizerInstaller/InstallerApp.swift", in: Self.app))
         // At least this many of each, so that a reading that finds none does not pass.
-        let least = ["join.sh": 15, "hub.sh": 40, "setup.sh": 15, "server.py": 6, "hub.py": 10, "installer": 3]
+        let least = ["join.sh": 15, "hub.sh": 40, "setup.sh": 15, "server.py": 6, "hub": 10, "installer": 3]
         for (file, count) in least {
             #expect(sentences[file, default: []].count >= count, "\(file): \(sentences[file, default: []].count)")
         }

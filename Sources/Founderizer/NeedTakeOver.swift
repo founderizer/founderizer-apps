@@ -101,7 +101,13 @@ extension FleetStore {
     /// card over the main window, while the item is still open (`TakeOverCard`). From the request's own window, the
     /// main window comes to the front and that window steps aside until the card closes; from a task's or a job's card
     /// over the window, the take-over card takes its place, and that card comes back at its close.
+    ///
+    /// **One press at a time for a request** (`TakeOverPresses`): a second press of the same request while the first
+    /// still reads (a double-click) reads nothing again and opens nothing; the first press opens the card.
     func takeOver(_ need: OwnerNeed, from window: NeedWindowLink? = nil) async {
+        let press = TakeOverPresses.Press(store: ObjectIdentifier(self), hub: hub, database: state?.db, need: need.id)
+        guard TakeOverPresses.begin(press) else { return }
+        defer { TakeOverPresses.end(press) }
         await readRunMachines(now: true)
         await readTakeOverServers()     // the server and its address of now, as the machines' (S6)
         guard let now = state?.needs.first(where: { $0.id == need.id }), let way = now.takeOverWay(in: self) else {
@@ -237,6 +243,25 @@ extension FleetStore {
             Task { await screen.close(way) }
         }
     }
+}
+
+/// **The presses of Take over whose readings run now** (`FleetStore.takeOver`): by store, hub, generation and request,
+/// from the press until the card stands or the press found no way in. A press stands here only while its own call runs:
+/// its end takes it out, however that call ends.
+@MainActor enum TakeOverPresses {
+    struct Press: Hashable {
+        let store: ObjectIdentifier
+        let hub: URL
+        let database: String?
+        let need: Int
+    }
+
+    private static var running: Set<Press> = []
+
+    /// True when no press of the same request runs: this one runs now.
+    static func begin(_ press: Press) -> Bool { running.insert(press).inserted }
+
+    static func end(_ press: Press) { running.remove(press) }
 }
 
 /// Why the take-over card's screen did not open, in the words of its orange line.

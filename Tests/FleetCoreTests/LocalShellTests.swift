@@ -106,6 +106,14 @@ struct LocalShellTests {
         #expect(!answer.ok)
         #expect(answer.lines == ["part"])
         #expect(Date().timeIntervalSince(started) < 10, "the limit of 1 s ends the program")
+        // A program that ignores SIGTERM ends by SIGKILL 5 s later (`Child`; Door's read of T06 on main): `exec` keeps
+        // the ignored signal. Bug: no SIGKILL, and the run waits the 30 s of `sleep`, which `within` does not wait for.
+        let stubborn = Date()
+        let ignored = await Self.within(seconds: 15) {
+            try await LocalShell.run("/bin/sh", ["-c", "trap '' TERM; exec /bin/sleep 30"], timeout: 1)
+        }
+        #expect(ignored?.killed == true && ignored?.ok == false)
+        #expect(Date().timeIntervalSince(stubborn) < 12, "SIGKILL 5 s after SIGTERM ends a program that ignores it")
     }
 
     /// **The input is written beside the read, inside the run's limit** (the readers of 1 December 2026). `cat` prints
@@ -124,6 +132,24 @@ struct LocalShellTests {
         }
         #expect(held?.killed == true && held?.ok == false)
         #expect(Date().timeIntervalSince(started) < 10, "the limit of 1 s ends the run, and SIGTERM ends sleep")
+    }
+
+    /// **Cancel stops a program only when the caller asks for it (`stopsOnCancel`).** Bug: either a cancellable wait
+    /// ran for its whole 600 s limit after its task left, or a root step was cut halfway by a task cancel.
+    @Test(.timeLimit(.minutes(1))) func aCancelStopsTheProgram() async throws {
+        let started = ContinuousClock.now
+        let run = Task { try await LocalShell.run("/bin/sleep", ["30"], timeout: 60, stopsOnCancel: true) }
+        try await Task.sleep(for: .milliseconds(300))
+        run.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await run.value }
+        #expect(ContinuousClock.now - started < .seconds(10))
+
+        // With default `stopsOnCancel: false`, a started program finishes and returns its answer.
+        let finish = Task { try await LocalShell.run("/bin/sh", ["-c", "sleep 0.2; echo finished"], timeout: 10) }
+        try await Task.sleep(for: .milliseconds(50))
+        finish.cancel()
+        let answer = try await finish.value
+        #expect(answer.ok && answer.lines == ["finished"])
     }
 
     /// **The answer comes within its wait, and the read ends soon after it**, also while a descendant of the program

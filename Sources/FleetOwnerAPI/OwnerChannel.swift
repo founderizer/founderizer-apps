@@ -505,6 +505,9 @@ public final class ChannelListener: @unchecked Sendable {
     public static let lockTries = 20
     static let lockPause: useconds_t = 100_000
 
+    /// The words of a start after `stop`: a stopped listener never listens again.
+    static let stoppedWords = "The link was stopped, so it does not listen again."
+
     public let path: String
     let check: PeerCheck
     let handler: Handler
@@ -512,11 +515,26 @@ public final class ChannelListener: @unchecked Sendable {
     let requestMax: Int
     let queue = DispatchQueue(label: "com.founderizer.app.link")
 
+    /// **Where the listener is**, in one value. `idle`: it has not listened yet (also after `anotherListens`), and a
+    /// start can take the place. `listening`: its socket, its lock and its source, which only that state has, so a
+    /// source with no socket, or a socket after a stop, cannot be written down. `stopped`: for good; a start and the
+    /// wait of `startWhenFree` end there.
+    private enum Life {
+        case idle
+        case listening(Listening)
+        case stopped
+    }
+
+    /// The parts of a listener that listens. `paused`: no descriptor was left, so its source is suspended.
+    private struct Listening {
+        let socket: Int32
+        let lock: Int32
+        let accepting: DispatchSourceRead
+        var paused: Bool
+    }
+
     // Each of these only on `queue`.
-    private var socket: Int32 = -1
-    private var lock: Int32 = -1
-    private var accepting: DispatchSourceRead?
-    private var paused = false
+    private var life = Life.idle
     private var connections: [Connection] = []
     /// The bytes that the listener read from its clients: a test holds the request bound with it.
     fileprivate var bytesRead = 0
@@ -538,6 +556,19 @@ public final class ChannelListener: @unchecked Sendable {
                   handler: { request, _ in await handler(request) })
     }
 
+    /// **A listener that goes while it listens gives its place back**: its source, its lock and its socket file. No
+    /// other holder of it is left, so nothing else touches its state now; the end of each connection goes to the
+    /// queue, where the connection's events run. Not `queue.sync`: the last holder can be a block on `queue`.
+    deinit {
+        guard case .listening(let on) = life else { return }
+        if on.paused { on.accepting.resume() }          // a suspended source must not be cancelled or freed
+        on.accepting.cancel()                           // its cancel closes the socket
+        let open = connections
+        queue.async { for connection in open { connection.end() } }
+        unlink(path)
+        close(on.lock)
+    }
+
     /// Starts listening, once. Call it off the main thread: it makes the folder and reads the place.
     public func start() -> Start { queue.sync { startHere() } }
 
@@ -548,6 +579,10 @@ public final class ChannelListener: @unchecked Sendable {
     /// again. The wait has no clock: it ends when the other copy's lock is free (`OwnerChannel.waitForLock`). A copy
     /// that listens and holds no lock is looked at again after `otherPause`. It blocks its thread for as long as the
     /// other copy lives, so it is called off the main thread, and it returns only `listening` or `cannot`.
+    ///
+    /// **A `stop` ends the wait** at its next turn (the end of the other copy's lock, or of `otherPause`): the
+    /// listener is then `stopped`, and the answer is `cannot`. Before, a listener that was stopped while it waited
+    /// took the place when the other copy ended, and nothing stopped it again.
     public func startWhenFree() -> Start {
         while true {
             let started = start()
@@ -558,7 +593,7 @@ public final class ChannelListener: @unchecked Sendable {
     }
     static let otherPause: useconds_t = 2_000_000
 
-    /// Stops listening and ends each connection: for a test.
+    /// Stops listening for good and ends each connection: also a listener that waits in `startWhenFree`.
     public func stop() { queue.sync { stopHere() } }
 
     /// The connections open now: for a test.
@@ -568,7 +603,11 @@ public final class ChannelListener: @unchecked Sendable {
     public var readCount: Int { queue.sync { bytesRead } }
 
     private func startHere() -> Start {
-        guard socket < 0 else { return .listening }
+        switch life {
+        case .listening: return .listening
+        case .stopped: return .cannot(Self.stoppedWords)
+        case .idle: break
+        }
         if let words = OwnerChannel.tooLong(path) { return .cannot(words) }
         let folder = (path as NSString).deletingLastPathComponent
         do {
@@ -636,40 +675,35 @@ public final class ChannelListener: @unchecked Sendable {
             return .cannot("The link cannot listen at \(path): \(words).")
         }
         _ = fcntl(made, F_SETFL, fcntl(made, F_GETFL) | O_NONBLOCK)
-        socket = made
-        lock = held
         let source = DispatchSource.makeReadSource(fileDescriptor: made, queue: queue)
-        source.setEventHandler { [weak self] in self?.acceptAll() }
+        source.setEventHandler { [weak self] in self?.acceptAll(made) }
         source.setCancelHandler { close(made) }
-        accepting = source
+        life = .listening(Listening(socket: made, lock: held, accepting: source, paused: false))
         source.resume()
         return .listening
     }
 
     private func stopHere() {
-        guard socket >= 0 else { return }
-        if paused {
-            paused = false
-            accepting?.resume()
-        }
-        accepting?.cancel()
-        accepting = nil
-        for connection in connections { connection.end() }
+        let was = life
+        life = .stopped
+        guard case .listening(let on) = was else { return }
+        if on.paused { on.accepting.resume() }          // a suspended source must not be cancelled or freed
+        on.accepting.cancel()                           // its cancel closes the socket
+        let open = connections
         connections = []
+        for connection in open { connection.end() }
         unlink(path)
-        socket = -1
-        close(lock)
-        lock = -1
+        close(on.lock)
     }
 
-    private func acceptAll() {
-        while true {
+    private func acceptAll(_ socket: Int32) {
+        while case .listening = life {
             let client = accept(socket, nil, nil)
             guard client >= 0 else {
                 // No descriptor left in this process or on the Mac: the read source would fire again at once, so it
                 // pauses until a connection of the link closes (an event), or, with none open, for half a second.
                 if errno == EMFILE || errno == ENFILE { pauseAccepting() }
-                return                                      // else none waits now, or the listener stopped
+                return                                      // else none waits now
             }
             _ = fcntl(client, F_SETFD, FD_CLOEXEC)
             _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK)
@@ -693,9 +727,10 @@ public final class ChannelListener: @unchecked Sendable {
 
     /// No descriptor is left (`EMFILE`, `ENFILE`): internal, so that a test can make the case.
     func pauseAccepting() {
-        guard !paused, let accepting else { return }
-        paused = true
-        accepting.suspend()
+        guard case .listening(var on) = life, !on.paused else { return }
+        on.paused = true
+        life = .listening(on)
+        on.accepting.suspend()
         if connections.isEmpty {
             queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.resumeAccepting() }
         } else {
@@ -705,43 +740,72 @@ public final class ChannelListener: @unchecked Sendable {
         }
     }
 
+    /// The end of a pause: only a listener that still listens and is paused resumes, so a stop, or a second close,
+    /// changes nothing.
     fileprivate func resumeAccepting() {
-        guard paused, let accepting else { return }
-        paused = false
-        accepting.resume()
+        guard case .listening(var on) = life, on.paused else { return }
+        on.paused = false
+        life = .listening(on)
+        on.accepting.resume()
     }
 
     fileprivate func ended(_ connection: Connection) {
         connections.removeAll { $0 === connection }
     }
 
-    /// One connection: its request line, its answer line, and its end. Only on the listener's queue.
+    /// One connection: its request line, its value part, its answer line, and its end. Only on the listener's queue.
     fileprivate final class Connection: @unchecked Sendable {
+        /// **Bytes that can hold a value part**, wiped when they go. A class, so that a phase that holds them never
+        /// makes a copy of them at a write: the one array grows in place, in the room that was reserved for it.
+        final class Bytes {
+            private(set) var bytes: [UInt8] = []
+            init(reserving count: Int) { bytes.reserveCapacity(count) }
+            deinit { wipe() }
+            func append(_ more: ArraySlice<UInt8>) { bytes.append(contentsOf: more) }
+            func wipe() {
+                OwnerChannel.wipe(&bytes)
+                bytes = []
+            }
+        }
+
+        /// **Where the connection is**, in one value. Each phase holds only what it needs, so a value part with no
+        /// request, a read after the answer, or an answer while the work still runs cannot be written down, and each
+        /// change of phase goes through one of the functions below.
+        private enum Phase {
+            /// The request line comes: its bytes so far, never more than `requestMax` and one.
+            case line(Bytes)
+            /// The line named a value part of `need` bytes: they come into their room, and no more is read.
+            case value(OwnerChannel.Request, Bytes, need: Int)
+            /// The handler makes the answer. Reads go on only to see the client's close; `after`: the bytes that came
+            /// after the request, counted (never kept) up to `requestMax`.
+            case working(Task<Void, Never>, after: Int)
+            /// The answer goes out: what is not written yet. Nothing is read any more.
+            case writing(Data)
+            /// The end. The socket closes when no source of it is left (`sources`).
+            case ended
+        }
+
         let socket: Int32
         weak var listener: ChannelListener?
         let queue: DispatchQueue
         let requestMax: Int
-        private var buffer = Data()
+        private var phase: Phase
         private var reader: DispatchSourceRead?
         private var writer: DispatchSourceWrite?
-        private var unsent = Data()
-        private var lineTaken = false
-        private var after = 0
-        private var work: Task<Void, Never>?
-        private var finished = false
+        /// The sources of the socket whose cancel has not come yet: each holds this connection until it comes.
         private var sources = 0
-        /// A request whose value part is not whole yet, and the bytes of that part so far: their room is reserved for
-        /// all of them at once, so no grown copy of them is left behind in freed memory.
-        private var waiting: OwnerChannel.Request?
-        private var value: [UInt8] = []
-        private var valueNeed = 0
+        private var socketOpen = true
 
         init(socket: Int32, listener: ChannelListener) {
             self.socket = socket
             self.listener = listener
             queue = listener.queue
             requestMax = listener.requestMax
+            phase = .line(Bytes(reserving: listener.requestMax + 1))
         }
+
+        /// A connection that never began closes its socket here: one that began closes it at its sources' end.
+        deinit { if socketOpen { close(socket) } }
 
         func begin() {
             let source = DispatchSource.makeReadSource(fileDescriptor: socket, queue: queue)
@@ -752,43 +816,25 @@ public final class ChannelListener: @unchecked Sendable {
             source.resume()
         }
 
-        /// Reads the request line, never more than `requestMax` and one byte; then the value part that the line names,
-        /// exactly its count; after that, reads on only to see the client's close, which ends the connection and its
-        /// work.
+        /// How many bytes the phase reads now, nil for none: of the request line never more than `requestMax` and one
+        /// byte; of the value part exactly its count; while the work runs, on, only to see the client's close.
+        private func room(_ size: Int) -> Int? {
+            switch phase {
+            case .line(let line): return min(size, requestMax + 1 - line.bytes.count)
+            case .value(_, let part, let need): return min(size, need - part.bytes.count)
+            case .working: return size
+            case .writing, .ended: return nil
+            }
+        }
+
         private func read() {
-            guard !finished else { return }
             var chunk = [UInt8](repeating: 0, count: 16 * 1024)
             defer { OwnerChannel.wipe(&chunk) }                 // it held bytes of the value part, perhaps
-            while !finished {
-                let room = waiting != nil ? min(chunk.count, valueNeed - value.count)
-                    : lineTaken ? chunk.count : min(chunk.count, requestMax + 1 - buffer.count)
+            while let room = room(chunk.count) {
                 let count = Darwin.read(socket, &chunk, room)
                 if count > 0 {
                     listener?.bytesRead += count
-                    if waiting != nil {
-                        value.append(contentsOf: chunk[0..<count])
-                        if value.count == valueNeed { startWork() }
-                        continue
-                    }
-                    if lineTaken {
-                        after += count                      // more after the line: never kept, and bounded
-                        if after > requestMax { end() }
-                        continue
-                    }
-                    buffer.append(contentsOf: chunk[0..<count])
-                    if let end = buffer.firstIndex(of: 10) {
-                        let line = Data(buffer[buffer.startIndex..<end])
-                        lineTaken = true
-                        take(line, restFrom: end + 1)
-                        OwnerChannel.wipe(&buffer)
-                        buffer = Data()
-                        continue
-                    }
-                    if buffer.count > requestMax {
-                        stopReading()
-                        answer(.refused("This request is longer than the \(requestMax) bytes that the app reads."))
-                        return
-                    }
+                    took(chunk[0..<count])
                     continue
                 }
                 if count < 0 && (errno == EAGAIN || errno == EINTR) { return }
@@ -797,62 +843,94 @@ public final class ChannelListener: @unchecked Sendable {
             }
         }
 
+        /// The bytes of one read, in the phase that read them.
+        private func took(_ bytes: ArraySlice<UInt8>) {
+            switch phase {
+            case .line(let line):
+                line.append(bytes)
+                if let end = line.bytes.firstIndex(of: 10) {
+                    take(line, end: end)
+                } else if line.bytes.count > requestMax {
+                    answer(.refused("This request is longer than the \(requestMax) bytes that the app reads."))
+                }
+            case .value(let request, let part, let need):
+                part.append(bytes)
+                if part.bytes.count == need { launch(request, part, after: 0) }
+            case .working(let work, let after):
+                counted(work, after: after + bytes.count)
+            case .writing, .ended:
+                break
+            }
+        }
+
+        /// The line, and the bytes that came after it in the same read: the start of its value part, or bytes after
+        /// the line, which are counted and dropped. The copy that the request is read from is wiped after the read,
+        /// and the line's bytes at the end of this call.
+        private func take(_ line: Bytes, end: Int) {
+            var text = Data(line.bytes[0..<end])
+            let read = OwnerChannel.Request.read(text)
+            OwnerChannel.wipe(&text)
+            let start = end + 1
+            let rest = line.bytes.count - start
+            switch read {
+            case .failure(let refusal):
+                answer(.refused(refusal.text))
+            case .success(let request):
+                guard let need = request.valueBytes else {
+                    launch(request, nil, after: rest)
+                    break
+                }
+                let part = Bytes(reserving: need)
+                let taken = min(need, rest)
+                part.append(line.bytes[start..<(start + taken)])
+                if taken == need {
+                    launch(request, part, after: rest - taken)
+                } else {
+                    phase = .value(request, part, need: need)
+                }
+            }
+            line.wipe()
+        }
+
+        /// **The bytes after the request have one bound, at one place**, also those that came in the same read as
+        /// the line or the value part: one more than `requestMax` ends the connection and its work.
+        private func counted(_ work: Task<Void, Never>, after: Int) {
+            guard after <= requestMax else { return end() }
+            phase = .working(work, after: after)
+        }
+
+        /// The request is whole: the value part goes to the handler in a value of its own, and these bytes are wiped.
+        /// Bytes after the request over the bound end the connection before any work starts.
+        private func launch(_ request: OwnerChannel.Request, _ part: Bytes?, after: Int) {
+            let value = part.map { OwnerChannel.Value(copying: $0.bytes) }
+            part?.wipe()
+            guard after <= requestMax, let handler = listener?.handler else { return end() }
+            let queue = queue
+            let work = Task {
+                let answer = await handler(request, value)
+                queue.async { [self] in self.answer(answer) }
+            }
+            phase = .working(work, after: after)
+        }
+
+        /// The answer, once, and only while the connection reads: a work's answer after the end is dropped.
+        private func answer(_ answer: OwnerChannel.Answer) {
+            switch phase {
+            case .line, .value, .working: break
+            case .writing, .ended: return
+            }
+            stopReading()
+            phase = .writing(answer.line)
+            write()
+        }
+
         private func stopReading() {
             reader?.cancel()
             reader = nil
         }
 
-        /// The line, and the bytes that came after it in the same read (`buffer` from `start`): the start of its value
-        /// part, or bytes after the line, which are counted and dropped. No slice of `buffer` outlives this call, so the
-        /// wipe of `buffer` reaches its one copy.
-        private func take(_ line: Data, restFrom start: Int) {
-            let rest = buffer.count - start
-            switch OwnerChannel.Request.read(line) {
-            case .failure(let refusal):
-                answer(.refused(refusal.text))
-            case .success(let request):
-                guard let need = request.valueBytes else {
-                    after += rest
-                    return launch(request, nil)
-                }
-                valueNeed = need
-                value.reserveCapacity(need)
-                let taken = min(need, rest)
-                value.append(contentsOf: buffer[start..<(start + taken)])
-                after += rest - taken
-                waiting = request
-                if value.count == need { startWork() }
-            }
-        }
-
-        /// The value part is whole: it goes to the handler in a value of its own, and this buffer is wiped.
-        private func startWork() {
-            guard let request = waiting else { return }
-            waiting = nil
-            let part = OwnerChannel.Value(copying: value)
-            OwnerChannel.wipe(&value)
-            value = []
-            launch(request, part)
-        }
-
-        private func launch(_ request: OwnerChannel.Request, _ value: OwnerChannel.Value?) {
-            guard let handler = listener?.handler else { return end() }
-            let queue = queue
-            work = Task {
-                let answer = await handler(request, value)
-                queue.async { [self] in self.answer(answer) }
-            }
-        }
-
-        private func answer(_ answer: OwnerChannel.Answer) {
-            guard !finished else { return }
-            work = nil
-            stopReading()
-            unsent = answer.line
-            write()
-        }
-
         private func write() {
+            guard case .writing(var unsent) = phase else { return }
             while !unsent.isEmpty {
                 let count = unsent.withUnsafeBytes { Darwin.write(socket, $0.baseAddress, $0.count) }
                 if count > 0 {
@@ -861,6 +939,7 @@ public final class ChannelListener: @unchecked Sendable {
                 }
                 if count < 0 && (errno == EAGAIN || errno == EINTR) {
                     // The client does not read now: the rest goes when it can, or the connection ends by the count.
+                    phase = .writing(unsent)
                     if writer == nil {
                         let source = DispatchSource.makeWriteSource(fileDescriptor: socket, queue: queue)
                         source.setEventHandler { [weak self] in self?.write() }
@@ -876,19 +955,17 @@ public final class ChannelListener: @unchecked Sendable {
             end()
         }
 
-        /// The end of the connection, once: the work of its answer is cancelled, and its socket closes when no source
-        /// of it is left.
+        /// The end of the connection, once: the work of its answer is cancelled, the bytes that it held are wiped (a
+        /// value part that was not whole, a line that was not read to its end: nothing is done), and its socket
+        /// closes when no source of it is left.
         func end() {
-            guard !finished else { return }
-            finished = true
-            work?.cancel()
-            work = nil
-            // A value part that was not whole, or a line that was not read to its end: wiped, and nothing is done.
-            waiting = nil
-            OwnerChannel.wipe(&value)
-            value = []
-            OwnerChannel.wipe(&buffer)
-            buffer = Data()
+            switch phase {
+            case .ended: return
+            case .line(let bytes), .value(_, let bytes, _): bytes.wipe()
+            case .working(let work, _): work.cancel()
+            case .writing: break
+            }
+            phase = .ended
             listener?.ended(self)
             reader?.cancel()
             reader = nil
@@ -899,10 +976,12 @@ public final class ChannelListener: @unchecked Sendable {
 
         private func released() {
             sources -= 1
-            if finished && sources == 0 { closed() }
+            if case .ended = phase, sources == 0 { closed() }
         }
 
         private func closed() {
+            guard socketOpen else { return }
+            socketOpen = false
             close(socket)
             listener?.resumeAccepting()
         }

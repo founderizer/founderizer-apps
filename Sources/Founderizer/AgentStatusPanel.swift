@@ -1,6 +1,41 @@
 import FleetCore
 import SwiftUI
 
+/// **What he has seen in the card Asked, read once for each text of it** (`AgentStatusPanel.seenTimes`): a box that
+/// SwiftUI does not observe. It reads the text again only when it changed, here or in another panel.
+@MainActor private final class SeenAsksCache {
+    private var text: String?
+    private var read: [String: Double] = [:]
+
+    func times(of text: String) -> [String: Double] {
+        if text != self.text {
+            self.text = text
+            read = (try? JSONDecoder().decode([String: Double].self, from: Data(text.utf8))) ?? [:]
+        }
+        return read
+    }
+
+    /// The panel wrote `times` as `text`.
+    func keep(_ times: [String: Double], of text: String) {
+        self.text = text
+        read = times
+    }
+}
+
+/// **The newest end that the card Asked drew, for each subject of the panel** (`AgentStatusPanel.shown`): a box that
+/// SwiftUI does not observe, written at each draw. He has seen what the panel drew, never a reading that came in the
+/// update that took him away: an end that it never drew stays new for his next visit (`AgentStatusPanel.see`).
+@MainActor private final class DrawnEnds {
+    private var ends: [String: (db: String, agent: String, at: Double)] = [:]
+
+    func drew(_ shown: String, db: String?, agent: String, endedAt: Double?) {
+        if let db, let endedAt { ends[shown] = (db, agent, endedAt) } else { ends[shown] = nil }
+    }
+
+    /// What the panel drew last for `shown`, which it now leaves.
+    func take(_ shown: String) -> (db: String, agent: String, at: Double)? { ends.removeValue(forKey: shown) }
+}
+
 /// The right sidebar of an agent's chat: the basics of its status, in the cards of the app's forms (the owner,
 /// 27 October 2026, of four drawn proposals: "something like #2, do not add that orange clock!"). The first card is
 /// the agent, its name and role on one line at the size of its sidebar row, with its status on its avatar, and the
@@ -43,19 +78,28 @@ struct AgentStatusPanel: View {
         get { store.reading("machines") } nonmutating set { store.keep(newValue, as: "machines") }
     }
     private var machine: MachineStatus? { machines?.machines.first { $0.agent == agent } }
-    /// The read of this visit failed and none was kept: "Not reported" in place of the wait.
-    @State private var readFailed = false
-    /// When the first of the reads that failed in a row failed: one break of them says nothing (`saysFailed`).
-    @State private var readFailedSince: ContinuousClock.Instant?
+    /// **The hub, the generation and the agent that the panel shows.** The panel stays from one agent's chat to
+    /// another's (`FleetView`), so each value of its own below is kept with the key it was made for, and reads as its
+    /// start for any other: the next agent's first frame never shows the last one's open rows, failed reads or wait.
+    private var shown: String { "\(fleet)/\(agent)" }
+    /// **The hub and the generation whose machines the panel reads**: one read gives every agent's machine of the fleet
+    /// (`HubClient.machines`), so the poll, its failed reads and its wait go on from one agent's chat to another's, and
+    /// another agent asks the hub nothing.
+    private var fleet: String { "\(store.hub)/\(store.state?.db ?? "")" }
+    /// The machines' reads of this poll (`PageReadStreak`): a failed one says "Not reported" in place of the wait.
+    @State private var readsKept = (fleet: "", reads: PageReadStreak.reaching)
+    private var reads: PageReadStreak { readsKept.fleet == fleet ? readsKept.reads : .reaching }
     /// The machines' reads have failed one whole break, or the fleet's state is old (`FleetStore.pageReadingIsOld`;
     /// 17 November 2026): only then is the last reading gray, and "Server not reported" said.
-    private var saysFailed: Bool { readFailed && store.pageReadingIsOld(failedSince: readFailedSince) }
+    private var saysFailed: Bool { reads.isFailing && store.pageReadingIsOld(failedSince: reads.failedSince) }
     /// A machine reading came, or the reads failed one whole break.
     private var machineRead: Bool { machines != nil || saysFailed }
-    /// The read has gone on for a second: only then does the row say so.
-    @State private var slow = false
+    /// The read of this poll has gone on for a second: only then does the row say so.
+    @State private var slowFor: String?
+    private var slow: Bool { slowFor == fleet }
     /// He opened the row of the things that only wait, in the card Asked, to their own rows.
-    @State private var showsWaits = false
+    @State private var waitsOpenFor: String?
+    private var showsWaits: Bool { waitsOpenFor == shown }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var time: Double { store.state?.time ?? 0 }
     private var features: [String] { store.state?.ui_features ?? [] }
@@ -65,38 +109,80 @@ struct AgentStatusPanel: View {
     /// the first time does not show that fleet's whole past. One number for each agent: it does not grow with the
     /// asks. This Mac keeps it: what he has seen here is no fact of the fleet.
     @AppStorage("askedSeen", store: AppDefaults.store) private var seenAsks = ""
+    /// `seenAsks` read, for the text that it was read from (`SeenAsksCache`): each draw of the window draws this panel,
+    /// and the text changes only when he leaves a chat.
+    @State private var seenCache = SeenAsksCache()
+    /// What the card Asked drew last for each subject, for `see`.
+    @State private var drawnEnds = DrawnEnds()
     private var seenTimes: [String: Double] {
-        get { (try? JSONDecoder().decode([String: Double].self, from: Data(seenAsks.utf8))) ?? [:] }
-        nonmutating set { seenAsks = (try? JSONEncoder().encode(newValue)).flatMap { String(data: $0, encoding: .utf8) } ?? seenAsks }
+        get { seenCache.times(of: seenAsks) }
+        nonmutating set {
+            guard let text = (try? JSONEncoder().encode(newValue)).flatMap({ String(data: $0, encoding: .utf8) }) else { return }
+            seenAsks = text
+            seenCache.keep(newValue, of: text)
+        }
     }
 
     var body: some View {
         let asked = askedCard(agent)
+        let _ = drawnEnds.drew(shown, db: store.state?.db, agent: agent, endedAt: asked.endedAt)
         // made once for each reading (`FleetStore.workCard(of:)`): this body runs again at each draw of the window
         let work = store.workCard(of: agent)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if let current = store.state?.agents.first(where: { $0.name == agent }) { content(current, asked: asked, work: work) }
-                else { Text("This hub does not list \(agent.agentLabel).").font(FormMetrics.detail).foregroundStyle(FleetStyle.muted) }
-            }.padding(.horizontal, 16).padding(.top, FleetSpace.underBand + FleetSpace.lights).padding(.bottom, 16)
-                // **A row of Asked that comes or goes fades, and the cards under it move with it**, not in one frame:
-                // the column stays, so the change of the card's rows is its to move. Nothing moves under Reduce Motion.
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.2),
-                           value: asked.rows.map(\.id) + askedWaitKeys(asked) + (work.map(Self.workKeys) ?? []))
+        ScrollViewReader { scroller in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let current = store.state?.agents.first(where: { $0.name == agent }) { content(current, asked: asked, work: work) }
+                    else { Text("This hub does not list \(agent.agentLabel).").font(FormMetrics.detail).foregroundStyle(FleetStyle.muted) }
+                }.padding(.horizontal, 16).padding(.top, FleetSpace.underBand + FleetSpace.lights).padding(.bottom, 16)
+                    // **A row of Asked that comes or goes fades, and the cards under it move with it**, not in one frame:
+                    // the column stays, so the change of the card's rows is its to move. Nothing moves under Reduce Motion.
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2),
+                               value: asked.rows.map(\.id) + askedWaitKeys(asked) + (work.map(Self.workKeys) ?? []))
+                    // the panel's top, which another agent's chat scrolls it to
+                    .id(Self.top)
+            }
+            // What ended and showed here, he has seen once he leaves this chat, for another agent's or another fleet's
+            // (here) or for another page (`onDisappear`). **Another subject's panel opens as a panel made new for it
+            // did**: at its top, at once and with no scroll that moves (the panel stays from chat to chat, and its scroll
+            // view kept the place of the last one's cards; another database with an agent of the same name too), and
+            // with the things that only wait folded, also those of an agent that he opened before.
+            .onChange(of: shown) { before, _ in
+                see(before)
+                if waitsOpenFor != nil { waitsOpenFor = nil }
+                var cut = Transaction(animation: nil)
+                cut.disablesAnimations = true
+                withTransaction(cut) { scroller.scrollTo(Self.top, anchor: .top) }
+            }
+        }
+        // **Another agent's panel stands in the frame he opens its chat** (the owner's decision A1, 6 December 2026):
+        // in the update that brings another hub, generation or agent nothing of the panel moves from the last one's, no
+        // row of Asked or Work that fades, no share that rolls and no bar that grows (`rolls`, `AllowanceMeter`). Only
+        // a change of the rows of the agent that shows moves, as above.
+        .transaction(value: shown) { cut in
+            cut.animation = nil
+            cut.disablesAnimations = true
         }
         // Its cards a step lighter than a page's, so they stand out from the rail they stand on (fix round 2).
         .environment(\.cardFill, FleetStyle.chrome)
         .background(FleetStyle.rail)
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent)") { await poll() }
-        .task {
-            try? await Task.sleep(for: LoadingLine.quiet)
-            slow = true
+        // Another hub or generation: the failed reads of the last one say nothing to it, and its wait is said after its
+        // own second. A value of the last one that is not its start goes at the next one's start, so it is no start of a
+        // later visit either (a change that has nothing to drop draws nothing). Another agent of the same fleet keeps
+        // the poll (`fleet`).
+        .task(id: fleet) {
+            let key = fleet
+            if readsKept.reads != .reaching { readsKept = (fleet: "", reads: .reaching) }
+            await poll(key)
         }
-        // What ended and showed here, he has seen once he leaves this chat, for another agent's or for another page:
-        // the panel of another agent is another view (`FleetView` gives it its agent as its id).
-        .onDisappear { see() }
-        .onChange(of: store.state?.db, initial: true) { _, fleet in
-            if let fleet, time > 0, seenTimes["\(fleet)/"] == nil { seenTimes["\(fleet)/"] = time }
+        .task(id: fleet) {
+            let key = fleet
+            if slowFor != nil { slowFor = nil }
+            guard (try? await Task.sleep(for: LoadingLine.quiet)) != nil else { return }
+            slowFor = key
+        }
+        .onDisappear { see(shown) }
+        .onChange(of: store.state?.db, initial: true) { _, database in
+            if let database, time > 0, seenTimes["\(database)/"] == nil { seenTimes["\(database)/"] = time }
         }
     }
 
@@ -110,23 +196,24 @@ struct AgentStatusPanel: View {
                          state: state, subtaskWaits: store.subtaskWaits)
     }
 
-    /// He has seen what ended in this agent's card.
-    private func see() {
-        guard let fleet = store.state?.db, let ended = askedCard(agent).endedAt else { return }
-        seenTimes["\(fleet)/\(agent)"] = ended
+    /// He has seen what ended in the card Asked of `shown` as the panel drew it last (`DrawnEnds`): the subject of this
+    /// panel, or the one that it showed before. Never the card of the reading as it is now: an end that came in the
+    /// update that took him away was never drawn.
+    private func see(_ shown: String) {
+        guard let drawn = drawnEnds.take(shown) else { return }
+        seenTimes["\(drawn.db)/\(drawn.agent)"] = drawn.at
     }
 
     /// The machines' readings, read before any chat opens (`PagePrefetch`).
     static let prefetch = PagePrefetch("machines", feature: "machines") { try await HubClient().machines(hub: $0, database: $1) }
+    /// The id of the panel's top (`ScrollViewReader`).
+    private static let top = "panel-top"
 
     @ViewBuilder private func content(_ agent: FleetAgent, asked: AskedCard, work: WorkCard?) -> some View {
-        let state = store.state
-        // its open tasks as the sidebar's row has them, grouped once for each reading (`openTasksByAgent`)
-        let open = store.openTasksByAgent[agent.name] ?? []
-        let presence = agent.presence(isFresh: store.isFresh, serverTime: time, openTasks: open, holds: state?.holds ?? [],
-                                      waits: state?.ownerWaits(of: open) ?? [:], request: state?.ownKeyRequest(of: agent.name),
-                                      thinking: store.thinks(agent.name))
-        let bar = UsageBar.bars(for: state?.agents ?? [], time: time, isFresh: store.isFresh)[agent.name]
+        // as the sidebar's row has it, from its open tasks, worked out once for each reading (`FleetStore.sidebarPresence`)
+        let presence = store.sidebarPresence(of: agent)
+        // every agent's bars, worked out once for each reading and freshness (`FleetStore.usageBars`)
+        let bar = store.usageBars()[agent.name]
         FormSection { agentRow(agent, presence: presence) }
         if !asked.isEmpty { section(AskedCard.title) { askedRows(asked) }.transition(.opacity) }
         if let work, !work.isEmpty { section(WorkCard.title) { workRows(work) }.transition(.opacity) }
@@ -307,7 +394,7 @@ struct AgentStatusPanel: View {
     @ViewBuilder private func askedRows(_ card: AskedCard) -> some View {
         ForEach(card.rows) { row in askedRow(row).transition(.opacity) }
         if !card.waitsInRows {
-            Button { showsWaits.toggle() } label: {
+            Button { waitsOpenFor = showsWaits ? nil : shown } label: {
                 self.row(AskedCard.waitingWords(card.waiting), muted: true, opens: true, opened: showsWaits) {
                     Color.clear.frame(width: 1, height: 1)
                 }
@@ -532,22 +619,23 @@ struct AgentStatusPanel: View {
             .accessibilityHidden(true)
     }
 
-    /// Reads the agent's machine every 30 seconds while the chat shows, and every 5 seconds until the first answer. The
-    /// machines are read before any chat opens.
-    private func poll() async {
+    /// Reads the fleet's machines every 30 seconds while a chat shows, and every 5 seconds until the first answer. The
+    /// machines are read before any chat opens. `key`: the panel's `fleet` when it began, whose reads these are.
+    private func poll(_ key: String) async {
         while !Task.isCancelled {
             if features.contains("machines"), store.isFresh, let database = store.state?.db {
                 let hub = store.hub
                 let list = try? await HubClient().machines(hub: hub, database: database)
                 guard !Task.isCancelled else { return }
                 if store.hub == hub, store.state?.db == database {
-                    if let list { machines = list; readFailed = false; readFailedSince = nil }
-                    else { readFailed = true; readFailedSince = readFailedSince ?? .now }
+                    var now = readsKept.fleet == key ? readsKept.reads : .reaching
+                    if let list { machines = list; now.reach() } else { now.fail() }
+                    if readsKept.fleet != key || readsKept.reads != now { readsKept = (fleet: key, reads: now) }
                 }
             }
             guard !Task.isCancelled else { return }
             // 3 s after a read that failed, as the lists do: the gray goes as soon as the hub is back.
-            do { try await store.nap(readFailed ? 3 : machineRead ? 30 : 5) } catch { return }
+            do { try await store.nap(reads.isFailing ? 3 : machineRead ? 30 : 5) } catch { return }
         }
     }
 }

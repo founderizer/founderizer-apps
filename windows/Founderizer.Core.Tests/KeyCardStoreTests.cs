@@ -73,12 +73,12 @@ public sealed class KeyCardStoreTests
         Assert.IsNull(await store.AnswerAsync(4));
         Assert.IsNull(await store.TickAsync(4, [0]));
         store.Press(4, 0);
-        Assert.IsNull(store.Hold(4, CardAnswer.Reply("Not now")), "nothing waits");
+        Assert.IsNull(store.Hold(4, CardAnswer.Reply("Skip")), "nothing waits");
         Assert.IsNull(store.Hold(4, CardAnswer.Typed));
         Assert.IsNull(store.Hold(4, CardAnswer.Option(0)));
         Assert.IsNull(store.State.HeldOn(4));
         Assert.AreEqual("the key is " + Key, store.State.AnswerDrafts[4], "his box keeps what he wrote: no reply took its place");
-        store.Reply(4, "Not now");
+        store.Reply(4, "Skip");
         await Task.Delay(400);
         Assert.AreEqual(0, hub.Writes.Count(w => w.Path.StartsWith("/ui/needs/4", StringComparison.Ordinal)), "nothing of it reached the hub");
         Assert.IsNull(store.State.Pending, "and nothing waits in the outbox");

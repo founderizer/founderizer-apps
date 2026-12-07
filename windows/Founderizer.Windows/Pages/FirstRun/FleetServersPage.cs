@@ -17,7 +17,7 @@ using Windows.UI;
 
 namespace Founderizer.Windows.Pages.FirstRun;
 
-/// <summary>**"Your fleet's servers"** (set 8, picture 5; the Mac's <c>FleetServersPage</c>): a server on its tile, the
+/// <summary>**"Your team’s servers"** (set 8, picture 5; the Mac's <c>FleetServersPage</c>): a server on its tile, the
 /// title and its line, the slider from "Lower cost" to "More secure", one card for the chosen step with its headline, a
 /// box for each server with what runs on it (before a team exists: the hub, the manager and two agents to come) and the
 /// step's risk in its quiet line, and Continue. It shows no price: it stands before the provider's token.</summary>
@@ -114,7 +114,7 @@ internal sealed class FleetServersPage : IStepView
     }
 }
 
-/// <summary>**The slider of "Your fleet's servers"** (the Mac's <c>ServersSlider</c>, set 8's <c>.sld</c>): "Lower cost"
+/// <summary>**The slider of "Your team’s servers"** (the Mac's <c>ServersSlider</c>, set 8's <c>.sld</c>): "Lower cost"
 /// and "More secure" over its two ends, a dot for each step on a track of 6 filled up to the knob, the knob a raised
 /// capsule of 46 by 28 with two chevrons, and each step's count under it, the chosen one larger and in the text's colour.
 /// A press on the track or on a count slides the knob there and chooses that step; the knob follows a drag and settles on

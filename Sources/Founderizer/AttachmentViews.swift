@@ -251,10 +251,9 @@ struct MessageFilesView: View {
     @State private var hovered: Int?
     /// The file that the preview window shows now; nil when it is closed.
     @State private var opened: URL?
-    /// The files that this view saved to Downloads: each says so under it.
-    @State private var saved: Set<Int> = []
-    /// The saves on their way: a second press while one runs makes no second copy.
-    @State private var saving: Set<Int> = []
+    /// His presses on these files that are on their way, and the files that this view saved to Downloads, each of
+    /// which says so under it (`FilePresses`): of the fleet that the store reads now only.
+    @State private var presses = FilePresses()
 
     private var saves: Bool { !keeps && !plain }
     /// His own files, on a hub that keeps a file past the ninety days.
@@ -284,7 +283,7 @@ struct MessageFilesView: View {
                     // What he did to this file and did not happen, under the file itself and in no composer.
                     if let problem = store.fileProblems[file.id] {
                         Text(problem).font(ChatStyle.detail).foregroundStyle(.orange).padding(.vertical, 2)
-                    } else if saved.contains(file.id) {
+                    } else if presses.saved(file.id, in: store.filesGeneration) {
                         Text("Saved to Downloads").font(ChatStyle.detail).foregroundStyle(FleetStyle.muted)
                             .padding(.vertical, 2)
                     }
@@ -323,9 +322,16 @@ struct MessageFilesView: View {
     /// The preview window shows a file, never an address: the bytes come from the hub, checked, and are written where
     /// only this user can read them, under the file's own name, which is the window's title.
     private func open(_ file: MessageAttachment) {
+        // One open of a file at a time: the two presses of a double click each wrote the file's copy, and the check of
+        // the one read the copy while the other wrote it again, without its mark yet, and took it away.
+        let fleet = store.filesGeneration
+        guard presses.opens(file.id, in: fleet) else { return }
         Task {
+            defer { presses.opened(file.id, in: fleet) }
             guard let data = await store.bytes(of: file) else { return }
             let result = await Task.detached(priority: .userInitiated) { Result { try ChatFileCopy.written(data, of: file) } }.value
+            // The fleet changed meanwhile: its files have other numbers now, and this one's words are not theirs.
+            guard fleet == store.filesGeneration else { return }
             switch result {
             case .success(let place):
                 opened = place
@@ -340,10 +346,9 @@ struct MessageFilesView: View {
     /// name is taken there, and with the mark of a download (`ChatFileCopy.markDownloaded`). The write runs off the main
     /// thread: the first one asks macOS for Downloads, and the app does not stop while that question waits.
     private func save(_ file: MessageAttachment) {
-        guard !saving.contains(file.id) else { return }
-        saving.insert(file.id)
+        let fleet = store.filesGeneration
+        guard presses.saves(file.id, in: fleet) else { return }
         Task {
-            defer { saving.remove(file.id) }
             var result: Result<URL, Error> = .failure(CocoaError(.fileReadUnknown))
             if let data = await store.bytes(of: file) {
                 let name = file.name
@@ -357,12 +362,15 @@ struct MessageFilesView: View {
                     }
                 }.value
             }
+            // The fleet changed meanwhile: its files have other numbers now, and neither "Saved to Downloads" nor the
+            // words of a save that failed are theirs (`FilePresses.saved(_:in:)` drops the save with its fleet).
+            guard fleet == store.filesGeneration else { return }
             switch result {
             case .success:
                 store.setFileProblem(nil, for: file.id)
-                saved.insert(file.id)
+                presses.saved(file.id, went: true, in: fleet)
             case .failure(let error):
-                saved.remove(file.id)
+                presses.saved(file.id, went: false, in: fleet)
                 // macOS asks once whether Founderizer may use Downloads; after a no, each write is refused.
                 let refused = (error as? CocoaError)?.code == .fileWriteNoPermission
                 store.setFileProblem(refused
@@ -370,6 +378,57 @@ struct MessageFilesView: View {
                     : String(l10n: "This file was not saved."), for: file.id)
             }
         }
+    }
+}
+
+/// **His presses on the files of one message, in one value** (`MessageFilesView`): for each file, an open on its way,
+/// and its save to Downloads, on its way or done, all of one fleet's files (`FleetStore.filesGeneration`). They were
+/// two sets of numbers, the saves on their way and the files saved, which stayed when the store went to another hub or
+/// fleet: a new fleet numbers its files from 1 again, so its file said "Saved to Downloads" for the other fleet's. An
+/// open had no mark at all, so the two presses of a double click ran side by side.
+struct FilePresses: Equatable {
+    /// One file's save: on its way (`again`: it was saved before, and still says so), or done.
+    enum Save: Equatable { case saving(again: Bool), saved }
+
+    /// The fleet whose files these are: the presses of another one are gone.
+    private var fleet = 0
+    private var downloads: [Int: Save] = [:]
+    private var opening: Set<Int> = []
+
+    /// The presses in `fleet`: those of the fleet before it go.
+    private mutating func enter(_ fleet: Int) {
+        if fleet != self.fleet { self = FilePresses(fleet: fleet) }
+    }
+
+    /// The file says "Saved to Downloads".
+    func saved(_ file: Int, in fleet: Int) -> Bool {
+        guard fleet == self.fleet else { return false }
+        return downloads[file] == .saved || downloads[file] == .saving(again: true)
+    }
+
+    /// A press of Save: true when its save begins, false while one of this file runs (no second copy).
+    mutating func saves(_ file: Int, in fleet: Int) -> Bool {
+        enter(fleet)
+        if case .saving = downloads[file] { return false }
+        downloads[file] = .saving(again: downloads[file] == .saved)
+        return true
+    }
+
+    /// The save of `file` that began in `fleet` ended: nothing of it is kept in another fleet.
+    mutating func saved(_ file: Int, went: Bool, in fleet: Int) {
+        guard fleet == self.fleet else { return }
+        downloads[file] = went ? .saved : nil
+    }
+
+    /// A press that opens the file: true when its open begins, false while one of this file runs.
+    mutating func opens(_ file: Int, in fleet: Int) -> Bool {
+        enter(fleet)
+        return opening.insert(file).inserted
+    }
+
+    /// The open of `file` that began in `fleet` ended.
+    mutating func opened(_ file: Int, in fleet: Int) {
+        if fleet == self.fleet { opening.remove(file) }
     }
 }
 
@@ -662,14 +721,11 @@ struct PictureTile: View {
     /// The tile reads its picture when it comes and when the hub answers again; false where a view reads its pictures
     /// one after another (`NeedAnswerBox.pictureOptions`). Its ↻ reads it in both.
     var readsItself = true
-    @State private var slow = false
-    /// The picture did not come and its tile said so: from then on the plate keeps the file's name until the picture
-    /// comes, also while it is read again (fix round 3, items 4 and 15).
-    @State private var tiled = false
-    /// When the tile's read again began, while it is on its way: ↻'s, or the one when the hub answers again.
-    @State private var rereadSince: ContinuousClock.Instant?
-    /// When "Reading…" last drew, a frame after it came: what the read brings waits until it has stood half a second.
-    @State private var wordsDrawn: ContinuousClock.Instant?
+    /// The read of the picture that the tile shows now (`PictureRead`): its quiet first second, the tile of a picture
+    /// that did not come, the reads again that are on their way, and when "Reading…" last drew.
+    @State private var reading = PictureRead()
+    /// ↻'s presses: each one is a read of the tile's own reader (`task(id:)`), which ends the read before it.
+    @State private var asked = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let height: CGFloat = 210, widest: CGFloat = 210 * 16 / 9
@@ -678,9 +734,11 @@ struct PictureTile: View {
     static var place: CGSize { CGSize(width: widest, height: height) }
 
     var body: some View {
+        // What the tile kept of another picture (its "Not loaded", its second, its reads) is not this one's.
+        let reading = self.reading.of(pictureKey)
         // **"Reading…" stands half a second once it drew** (fix round 3b; D-1 rule 1, as a loading line's `settle`): the
         // picture, or "Not loaded", waits for it. It stood 0.45–0.55 s on a 1.5-s read, and 10–45 ms after ↻.
-        let wordsStand = wordsDrawn.map { !QuietClock.shared.passed($0 + LoadingLine.stands) } ?? false
+        let wordsStand = reading.wordsDrawn.map { !QuietClock.shared.passed($0 + LoadingLine.stands) } ?? false
         let held = store.heldBytes(of: file)
         let data = wordsStand ? nil : held
         let key = PicturePreviews.Key(file: "held/\(store.filesGeneration)/\(file.size)/\(file.sha256)", pixels: 720)
@@ -710,21 +768,36 @@ struct PictureTile: View {
                             }
                         }
                 } else {
-                    plate(data: decoded ? data : nil, failed: failed)
+                    plate(reading, data: decoded ? data : nil, failed: failed)
                 }
             }
         }
         .modifier(Place(square: square, side: side))
         // Read again when the hub answers again, so a picture that did not come while it was away comes by itself; after
-        // a change of hub or database, which empties the store's files; and when this tile's number names another file.
-        .task(id: "\(store.isFresh) \(store.filesGeneration) \(file.sha256)") { if store.isFresh, readsItself { await read() } }
-        .task {
-            do { try await Task.sleep(for: LoadingLine.quiet) } catch { return }
-            slow = true
+        // a change of hub or database, which empties the store's files; when this tile's number names another file; and
+        // at ↻. **One reader**: each of these ends the read before it, where ↻ began one of its own beside it, and
+        // the first of the two to end said that no read was on its way.
+        .task(id: "\(store.isFresh) \(pictureKey) \(asked)") {
+            if store.isFresh, readsItself || asked > 0 { await read() }
         }
-        .onChange(of: failed, initial: true) { _, now in if now { tiled = true } }
-        .onChange(of: data != nil) { _, now in if now { tiled = false } }
+        // The quiet first second of this picture's read: it begins again with another picture.
+        .task(id: pictureKey) {
+            do { try await Task.sleep(for: LoadingLine.quiet) } catch { return }
+            self.reading.wentOn(pictureKey)
+        }
+        .onChange(of: failed, initial: true) { _, now in if now { self.reading.mark(tiled: true, pictureKey) } }
+        .onChange(of: data != nil) { _, now in if now { self.reading.mark(tiled: false, pictureKey) } }
+        // ↻ of the picture before is not this one's: another picture is read by its own rule (`readsItself`), and
+        // one that begins as a picture that did not come has its tile from its first frame.
+        .onChange(of: pictureKey) { _, _ in
+            asked = 0
+            if failed { self.reading.mark(tiled: true, pictureKey) }
+        }
     }
+
+    /// The picture that the tile shows: the fleet's files (`FleetStore.filesGeneration`) and the file's own bytes. A
+    /// number can name another file after a change of hub or fleet.
+    private var pictureKey: String { "\(store.filesGeneration) \(file.sha256)" }
 
     /// Where the tile stands. **In a chat**: the picture at the top of its place, on the message's side; the plate fills
     /// the place. The place takes the room it is given up to its own width, and never more. **Square**: the picture in
@@ -748,13 +821,14 @@ struct PictureTile: View {
     }
 
     /// "Reading…" came: it is on the screen a frame later (`LoadingLine.shownAt`).
-    private func noteWords() { wordsDrawn = ContinuousClock.now + .milliseconds(17) }
+    private func noteWords() { reading.wordsCame(at: ContinuousClock.now + .milliseconds(17), pictureKey) }
 
     /// One read of the picture; a read after its tile showed keeps the tile, with its words a second after it began.
+    /// Only its own end says that no read is on its way (`PictureRead.ended`).
     private func read() async {
-        if tiled { rereadSince = .now }
+        let key = pictureKey, read = reading.begins(key)
         await store.load(file)
-        rereadSince = nil
+        reading.ended(read, key)
     }
 
     /// **The picture's place until it comes: the bubble's fill, and the file's mark in its middle** (item 45), with one or
@@ -766,7 +840,8 @@ struct PictureTile: View {
     /// again by itself when the hub answers (T-14). "Not loaded" and ↻ floated in an empty place. **A read after it keeps
     /// the name without its words and ↻, and says "Reading…" only once the read has had a second** (D-1 rule 1): the
     /// words came in the frame after ↻, and a read that answers inside the second flashed them.
-    private func plate(data: Data?, failed: Bool) -> some View {
+    private func plate(_ read: PictureRead, data: Data?, failed: Bool) -> some View {
+        let rereadSince = read.rereadSince, tiled = read.tiled, slow = read.slow
         let reading = rereadSince != nil || !failed
         return VStack(spacing: 6) {
             Image(systemName: file.symbol).font(IconMetrics.symbol(20)).foregroundStyle(FleetStyle.muted)
@@ -800,12 +875,66 @@ struct PictureTile: View {
             // Only while it can act: the hub answers and no read is on its way.
             if !reading, store.isFresh, store.unloadedFiles.contains(file.id) {
                 IconButton(symbol: "arrow.clockwise", words: String(l10n: "Read \(file.name) again"), size: 12) {
-                    Task { await read() }
+                    asked += 1
                 }
                 .padding(6)
                 .accessibilityIdentifier("reload-file-\(file.id)")
             }
         }
+    }
+}
+
+/// **The read of one picture of a tile, in one value** (`PictureTile`): whether its first read has gone on for a second
+/// (`slow`), whether it did not come and its tile said so (`tiled`), since when a read again is on its way, and when
+/// "Reading…" last drew, all for one picture (`key`). They were four values that stayed when the tile's number named
+/// another file, or the store went to another hub or fleet: the new picture began as "Not loaded" with the old file's
+/// second already over. And each read again set and took away one moment: of two reads side by side (↻ beside the
+/// tile's own), the first to end said that none was on its way while the other still read.
+struct PictureRead: Equatable {
+    /// The picture that this is about: another one starts over (`of`).
+    private(set) var key = ""
+    /// The picture's read has gone on for a second: only then do the plate's words say so.
+    private(set) var slow = false
+    /// The picture did not come and its tile said so: from then on the plate keeps the file's name until the picture
+    /// comes, also while it is read again (fix round 3, items 4 and 15).
+    private(set) var tiled = false
+    /// When the tile's read again began, while it is on its way: ↻'s, or the one when the hub answers again.
+    private(set) var rereadSince: ContinuousClock.Instant?
+    /// When "Reading…" last drew, a frame after it came: what the read brings waits until it has stood half a second.
+    private(set) var wordsDrawn: ContinuousClock.Instant?
+    /// The reads again that are on their way, and the reads that began, so that each has a number of its own.
+    private var rereads: Set<Int> = []
+    private var reads = 0
+
+    /// This value for the picture `key`: itself, or a new one where it is about another picture.
+    func of(_ key: String) -> PictureRead { key == self.key ? self : PictureRead(key: key) }
+
+    private mutating func enter(_ key: String) { self = of(key) }
+
+    /// The picture's read has gone on for a second.
+    mutating func wentOn(_ key: String) { enter(key); slow = true }
+
+    /// The picture did not come (`true`), or its bytes came (`false`).
+    mutating func mark(tiled now: Bool, _ key: String) { enter(key); tiled = now }
+
+    mutating func wordsCame(at moment: ContinuousClock.Instant, _ key: String) { enter(key); wordsDrawn = moment }
+
+    /// A read of the picture begins: after its tile showed, it is a read again, on its way from `now`. Its number.
+    mutating func begins(_ key: String, at now: ContinuousClock.Instant = .now) -> Int {
+        enter(key)
+        reads += 1
+        if tiled {
+            rereads.insert(reads)
+            if rereadSince == nil { rereadSince = now }
+        }
+        return reads
+    }
+
+    /// The read `read` of the picture `key` ended: no read again is on its way once each of them has.
+    mutating func ended(_ read: Int, _ key: String) {
+        guard key == self.key else { return }
+        rereads.remove(read)
+        if rereads.isEmpty { rereadSince = nil }
     }
 }
 

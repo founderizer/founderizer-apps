@@ -83,7 +83,12 @@ struct AgentMemorySection: View {
             }
         }
         .font(FleetStyle.body)
-        .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent)/\(notesOffered)/\(lessonsOffered)") { await read() }
+        // Another hub, generation or agent: what the reads of the last one could not read says nothing of this one, whose
+        // halves wait for their own reads.
+        .task(id: "\(store.hub)/\(store.state?.db ?? "")/\(agent)/\(notesOffered)/\(lessonsOffered)") {
+            notesFailure = nil; memoryFailure = nil
+            await read()
+        }
     }
 
     // MARK: How it works

@@ -42,16 +42,30 @@ extension FleetStore {
         default: nil
         }
     }
+    /// **The hub took a new name for this agent, which its Runs on asked** (`AgentSetupView`): its pages take the name, in
+    /// Back and Forward too, with no step of their own, and the page that shows goes there only when it is one of the
+    /// agent's, so a rename that ends after the owner went to another page leaves them there.
+    func followRename(of was: String, to now: String) {
+        shown.renamed(from: was, to: now)               // told before the page takes the name
+        history.rename { Self.renamed($0, was: was, now: now) ?? $0 }
+        if let page = Self.renamed(destination, was: was, now: now) {
+            go(to: page, as: .stepped)
+        }
+    }
     /// **The setup takes the place of this agent's chat and of its Runs on** (`AgentSetupFlow.shows`).
     func setupShows(_ agent: String) -> Bool {
         AgentSetupFlow.shows(state?.agents.first { $0.name == agent }, features: state?.ui_features ?? [], placing: placing(agent))
     }
-    /// **This agent's chat place shows as its detail page**: it is on a key or a model server, which has no chat in
-    /// version 1 (review M2), and its setup does not show there. The window moves there (`standIn`), and the detail page
-    /// has no "Back to chat", which would lead to the same page (the live test's finding F4; the owner's "Yes, hide it"
-    /// of 16 November 2026).
+    /// **This agent's chat place shows as its detail page**: it is on a key or a model server whose hub reports no
+    /// owner chat (`direct_chat != true`), and its setup does not show there. Grok Build runs an owner chat on Linux
+    /// with Landlock (`hub.owner_chat`, `direct_chat == true`), so it opens on its chat rather than its detail page,
+    /// while Gemini / OpenCode and servers without Landlock (`direct_chat == false`, or older hubs with `nil`) keep
+    /// their detail page with no "Back to chat" (the live test's finding F4; the owner's "Yes, hide it" of 16 November
+    /// 2026).
     func chatShowsDetail(_ agent: String) -> Bool {
-        state?.agents.first { $0.name == agent }?.modelProvider != nil && !setupShows(agent)
+        guard let found = state?.agents.first(where: { $0.name == agent }),
+              found.modelProvider != nil, !setupShows(agent) else { return false }
+        return found.direct_chat != true
     }
     func joinedServer(_ agent: String) -> String? { state.flatMap { joinedFor[placingKey(agent, database: $0.db)] } }
     func noteJoined(_ server: String, for agent: String) {
@@ -81,6 +95,27 @@ extension FleetStore {
         guard let database = state?.db else { return }
         madeFor[placingKey(agent, database: database)] = server.map { [$0.name, $0.address] }
     }
+    /// **Every note of an agent's first setup on the hub at `address` goes** (`forgetFleet`): the five kept tables
+    /// (`unplaced`, `adding`, `joinedFor`, `providerFor`, `madeFor`), the managers named in this run, and the notes of
+    /// memory only (`renamedManager`, `addedAgent`). The kept ones are written by their own `didSet`, so a value left
+    /// here would come back to the disk with the next write: a provider chosen before Start again skipped that choice
+    /// in the next setup of the same hub address and generation.
+    func forgetPlacing(of address: String) {
+        let bar = "\(address)|"
+        unplaced = unplaced.filter { !$0.hasPrefix(bar) }
+        adding = adding.filter { !$0.hasPrefix(bar) }
+        joinedFor = joinedFor.filter { !$0.key.hasPrefix(bar) }
+        providerFor = providerFor.filter { !$0.key.hasPrefix(bar) }
+        madeFor = madeFor.filter { !$0.key.hasPrefix(bar) }
+        namedManagers = namedManagers.filter { !$0.hasPrefix(bar) }
+        forgetPlacingNotes()
+    }
+
+    /// The notes of memory only, which name no hub in their key: they go with every change of hub.
+    func forgetPlacingNotes() {
+        renamedManager = nil
+        addedAgent = nil
+    }
     /// An agent with no server goes on the list, and one that runs leaves it. One that has its server needs no joined
     /// server, no chosen provider and no made server any more.
     func notePlacing(_ fresh: HubState) {
@@ -88,7 +123,7 @@ extension FleetStore {
         if let renamed = renamedManager, let now = renamed.follow(hub: hub, reading: fresh) {
             shown.renamed(from: renamed.was, to: now)       // a chat that `setup_show` opened stays not read
             if let page = Self.renamed(destination, was: renamed.was, now: now) {
-                keepsDetail = true; destination = page; keepsDetail = false
+                go(to: page, as: .renamed)
             }
             renamedManager = nil
         }

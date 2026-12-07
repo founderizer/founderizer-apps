@@ -1,4 +1,8 @@
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json.Nodes;
+using System.Threading.Tasks;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
 namespace Founderizer.Core.Tests;
@@ -66,5 +70,73 @@ public sealed class BoxDraftTests
         Assert.AreEqual(1, gives.Count);
         box.Gone = false;
         Assert.AreEqual("", box.Take("ok", "", 13));
+    }
+
+    /// <summary>**His lines reach the store with "\n"** (the readers of the composer's Shift+Enter, 3 December 2026): a
+    /// composer of the PC takes new lines, and WinUI's text box gives each one as "\r", a pasted line end as "\r\n". The
+    /// bugs that this catches: the store keeps, and the hub gets, "\r" lines, which the hub's own change keeps (it takes
+    /// only "\r\n"), so the Mac and the iPhone show his lines as one; and a box whose "\r" lines never equal the store's
+    /// "\n" draft, so the box keeps words that went, after a Send or a new database, or gives a page's own text back as
+    /// his.</summary>
+    [TestMethod]
+    public void HisLinesReachTheStoreWithNewLines()
+    {
+        var gives = new List<string>();
+        var version = 2L;
+        long Give(string text)
+        {
+            gives.Add(text);
+            return ++version;
+        }
+        var box = new BoxDraft();
+        // the page opens with a draft of two lines (version 2): the echo of its draw, with WinUI's "\r", gives nothing
+        box.Showed("Plan\r\nthe week", 2);
+        box.Give("Plan\rthe week", Give);
+        Assert.AreEqual(0, gives.Count, "the echo of the page's own text");
+        // he adds a line (version 3), and the outbox takes his words (version 4): the box, with its "\r" lines, empties
+        box.Give("Plan\rthe week\r\nand more", Give);
+        CollectionAssert.AreEqual(new[] { "Plan\nthe week\nand more" }, gives, "the store's draft");
+        Assert.AreEqual("", box.Take("Plan\rthe week\rand more", "", 4));
+        // a new database with a draft of two lines (version 5): the box shows it with "\n"
+        Assert.AreEqual("Plan\nthe week", box.Take("", "Plan\r\nthe week", 5));
+    }
+
+    /// <summary>**The store keeps his other words with "\n" lines too** (the readers of the composer's Shift+Enter, round
+    /// 2): a request's answer, a card's message of Needs clarification and a quote's reply come from boxes that take new
+    /// lines, with no BoxDraft between the box and the store. The bugs that this catches: a path to the store that gives
+    /// WinUI's "\r" (a view that reads a box's raw text, as the quote chip's editor did), so the hub gets "\r" lines that
+    /// the Mac and the iPhone show as one, and the store's draft never equals the box's words.</summary>
+    [TestMethod]
+    public async Task TheStoreKeepsHisOtherWordsWithNewLines()
+    {
+        var folder = Directory.CreateTempSubdirectory("founderizer-lines-").FullName;
+        using var hub = new FakeHub();
+        hub.Snapshot["ui_features"]!.AsArray().Add((JsonNode)NeedClarify.Feature);
+        foreach (var need in hub.Snapshot["needs"]!.AsArray()) need!["clarify"] = true;
+        try
+        {
+            await using var store = new OwnerStore(new StoreSettings { Folder = folder, Keys = new MemoryKeyStore("device-key-1") });
+            await store.ConnectAsync(hub.Address.ToString());
+            store.Unlock();
+            await store.RefreshAsync();
+
+            store.SetAnswerDraft(2, "Ship it\ron Monday\r\nat ten");
+            Assert.AreEqual("Ship it\non Monday\nat ten", store.State.AnswerDrafts[2], "the answer's draft");
+            var quote = ChatQuote.Make("run the example check", "Check this\rand the dates")!;
+            Assert.AreEqual("Check this\nand the dates", quote.Reply, "a new quote's reply");
+            store.AddQuote("agent:manager", quote);
+            store.UpdateQuote("agent:manager", quote.Id, "Check this\r\nand the dates\rtoo");
+            Assert.AreEqual("Check this\nand the dates\ntoo", store.State.QuotesFor("agent:manager")[0].Reply, "a reply that he changed");
+            Assert.IsTrue(store.OpenClarify(1));
+            store.SetClarifyDraft(1, "Which customer?\rAnd which month?");
+            Assert.AreEqual("Which customer?\nAnd which month?", store.State.ClarifyDrafts[1], "the message under a card");
+            await store.TalkAsync(1);
+            Assert.AreEqual("Which customer?\nAnd which month?",
+                            hub.Writes.Single(w => w.Path == "/ui/needs/1/talk").Body.GetProperty("text").GetString(), "and so the hub gets it");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 }

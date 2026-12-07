@@ -633,11 +633,16 @@ extension SecretCommand {
                                                            "secrets": items], options: [.sortedKeys])
     }
 
+    /// True for the login and the agent of one grant as the hub takes them (`grant` below): the app checks them before
+    /// it signs the grant for the central vault too (`GrantSigning`; Door's `$` triage of 3 December 2026), so it signs
+    /// no statement that the hub's own step then refuses.
+    public static func isGrant(login: String, agent: String) -> Bool {
+        LoginSecret.isReference(login) && agent.range(of: "^[a-z][a-z0-9-]{1,30}\\z", options: .regularExpression) != nil
+    }
+
     /// `POST /ui/secrets/grant`: one agent's grant of one secret. nil takes the grant back.
     public static func grant(requestID: UUID, database: String, login: String, agent: String, grant: SecretGrant?) throws -> Data {
-        guard LoginSecret.isReference(login), agent.range(of: "^[a-z][a-z0-9-]{1,30}$", options: .regularExpression) != nil else {
-            throw HubError.invalidResponse
-        }
+        guard isGrant(login: login, agent: agent) else { throw HubError.invalidResponse }
         return try JSONSerialization.data(withJSONObject: ["request_id": requestID.uuidString.lowercased(), "db": database, "login": login,
                                                            "agent": agent, "grant": grant.map { $0.rawValue as Any } ?? NSNull()], options: [.sortedKeys])
     }

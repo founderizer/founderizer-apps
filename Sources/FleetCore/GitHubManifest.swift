@@ -37,7 +37,7 @@ public enum GitHubManifest {
         "security_events": "read", "vulnerability_alerts": "read", "workflows": "write"]
 
     public static func isLogin(_ text: String) -> Bool {
-        text.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$", options: .regularExpression) != nil
+        text.range(of: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}\\z", options: .regularExpression) != nil
     }
 
     /// The App's name, at most 34 characters as GitHub allows: the account, the product, and four letters of chance,
@@ -71,7 +71,7 @@ public enum GitHubManifest {
 
     /// GitHub's page that installs the App: he chooses the account's repositories there.
     public static func installPage(slug: String) -> URL? {
-        guard slug.range(of: "^[a-z0-9][a-z0-9-]{0,99}$", options: .regularExpression) != nil else { return nil }
+        guard slug.range(of: "^[a-z0-9][a-z0-9-]{0,99}\\z", options: .regularExpression) != nil else { return nil }
         return URL(string: "https://github.com/apps/\(slug)/installations/new")
     }
 
@@ -112,7 +112,7 @@ public enum GitHubManifest {
     }
 
     public static func convert(code: String, session: URLSession = .shared) async throws -> Made {
-        guard code.range(of: "^[A-Za-z0-9]{1,100}$", options: .regularExpression) != nil else { throw Failure.answer }
+        guard code.range(of: "^[A-Za-z0-9]{1,100}\\z", options: .regularExpression) != nil else { throw Failure.answer }
         var request = URLRequest(url: URL(string: "https://api.github.com/app-manifests/\(code)/conversions")!)
         request.httpMethod = "POST"
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -131,7 +131,7 @@ public enum GitHubManifest {
         let items = parts.queryItems ?? []
         guard let code = items.first(where: { $0.name == "code" })?.value,
               let given = items.first(where: { $0.name == "state" })?.value,
-              code.range(of: "^[A-Za-z0-9]{1,100}$", options: .regularExpression) != nil,
+              code.range(of: "^[A-Za-z0-9]{1,100}\\z", options: .regularExpression) != nil,
               Data(given.utf8).count == Data(state.utf8).count,
               zip(Data(given.utf8), Data(state.utf8)).reduce(0, { $0 | ($1.0 ^ $1.1) }) == 0 else { return nil }
         return code
@@ -156,37 +156,79 @@ public enum GitHubManifest {
 /// and it answers two requests of the browser: `GET /start` gives the page that sends GitHub its form, and
 /// `GET /done?code=…&state=…` takes GitHub's return once, with this flow's own state, and sends the browser where
 /// `done` says. Everything else gets an empty 404, and after the return it stops.
+///
+/// One closed `Phase` holds the listener, its page and the one return: a second return, a page after the return, or
+/// a listener that runs after `stop` cannot be written down. `stop` (also from `deinit`) cancels the listener and each
+/// connection that waits for its request, while letting a return's conversion task finish so GitHub's one-time key is
+/// never lost.
 public final class GitHubManifestListener: @unchecked Sendable {
     public typealias Done = @Sendable (String) async -> URL
 
+    enum Phase {
+        /// Made: `serve` may give the page before `start`.
+        case idle(page: String)
+        /// Listening; an empty page answers `/start` with 404.
+        case listening(NWListener, page: String)
+        /// GitHub's return came: `done` runs to completion, and every other request gets 404.
+        case returning(NWListener)
+        case stopped
+
+        var isStopped: Bool { if case .stopped = self { return true }; return false }
+    }
+
     private let state: String
-    private var page = ""
     private let done: Done
     private let queue = DispatchQueue(label: "founderizer.github-manifest")
     private let lock = NSLock()
-    private var listener: NWListener?
-    private var returned = false
+    private var phase = Phase.idle(page: "")
+    /// The connections that wait for their request line, so that `stop` ends them too.
+    private var open: [ObjectIdentifier: NWConnection] = [:]
 
     public init(state: String, done: @escaping Done) {
         self.state = state
         self.done = done
     }
 
+    deinit { stop() }
+
     /// The page that `/start` gives: it names this listener's own port as GitHub's return, so it comes after `start`.
     public func serve(_ page: String) {
-        lock.lock(); self.page = page; lock.unlock()
+        lock.withLock {
+            switch phase {
+            case .idle: phase = .idle(page: page)
+            case .listening(let listener, _): phase = .listening(listener, page: page)
+            case .returning, .stopped: break
+            }
+        }
     }
 
-    /// Starts listening on a free port of 127.0.0.1, and answers that port.
+    /// Starts listening on a free port of 127.0.0.1, and answers that port. It waits for the listener's own state
+    /// (ready, failed or cancelled), at most 3 seconds, and a second `start` or a `start` after `stop` fails.
     public func start() throws -> UInt16 {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
         let listener = try NWListener(using: parameters)
+        let page: String? = lock.withLock {
+            guard case .idle(let page) = phase else { return nil }
+            phase = .listening(listener, page: page)
+            return page
+        }
+        guard page != nil else {
+            listener.cancel()
+            throw GitHubManifest.Failure.answer
+        }
+        let settled = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready, .failed, .waiting, .cancelled: settled.signal()
+            default: break
+            }
+        }
         listener.newConnectionHandler = { [weak self] connection in self?.take(connection) }
         listener.start(queue: queue)
-        lock.lock(); self.listener = listener; lock.unlock()
-        for _ in 0..<150 where (listener.port?.rawValue ?? 0) == 0 { usleep(20_000) }
-        guard let port = listener.port?.rawValue, port != 0 else {
+        _ = settled.wait(timeout: .now() + 3)
+        guard case .ready = listener.state, let port = listener.port?.rawValue, port != 0,
+              !lock.withLock({ phase.isStopped }) else {
             stop()
             throw GitHubManifest.Failure.answer
         }
@@ -194,48 +236,84 @@ public final class GitHubManifestListener: @unchecked Sendable {
     }
 
     public func stop() {
-        lock.lock(); let listener = self.listener; self.listener = nil; lock.unlock()
+        let (listener, connections): (NWListener?, [NWConnection]) = lock.withLock {
+            defer { phase = .stopped; open = [:] }
+            let connections = Array(open.values)
+            switch phase {
+            case .idle, .stopped: return (nil, connections)
+            case .listening(let listener, _), .returning(let listener): return (listener, connections)
+            }
+        }
         listener?.cancel()
+        connections.forEach { $0.cancel() }
     }
 
     private func take(_ connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        guard lock.withLock({ () -> Bool in
+            if phase.isStopped { return false }
+            open[id] = connection
+            return true
+        }) else { return connection.cancel() }
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] piece, _, _, _ in
-            guard let self, let piece, let head = String(data: piece, encoding: .utf8),
-                  let first = head.split(separator: "\r\n", maxSplits: 1).first else { return connection.cancel() }
-            let parts = first.split(separator: " ")
-            guard parts.count >= 2, parts[0] == "GET" else { return self.answer(connection, status: 404) }
-            let target = String(parts[1])
-            if target == "/start" {
-                self.lock.lock()
-                let page = self.page
-                self.lock.unlock()
-                return page.isEmpty ? self.answer(connection, status: 404)
-                    : self.answer(connection, status: 200, body: Data(page.utf8))
+        Loopback.requestLine(connection, limit: 16_384) { [weak self] line in
+            guard let self, self.lock.withLock({ self.open.removeValue(forKey: id) }) != nil else {
+                return connection.cancel()
             }
-            guard let code = GitHubManifest.code(target: target, state: self.state) else {
-                return self.answer(connection, status: 404)
+            guard let line else { return connection.cancel() }
+            self.route(line, connection)
+        }
+    }
+
+    /// One request line: the page, GitHub's return (once), or 404.
+    private func route(_ line: String, _ connection: NWConnection) {
+        let parts = line.split(separator: " ")
+        guard parts.count >= 2, parts[0] == "GET" else { return answer(connection, status: 404) }
+        let target = String(parts[1])
+        if target == "/start" {
+            let page: String = lock.withLock {
+                if case .listening(_, let page) = phase { return page }
+                return ""
             }
-            self.lock.lock()
-            let again = self.returned
-            self.returned = true
-            self.lock.unlock()
-            if again { return self.answer(connection, status: 404) }
-            let done = self.done
-            Task {
-                let next = await done(code)
-                self.answer(connection, status: 302, location: next)
-                self.stop()
+            return page.isEmpty ? answer(connection, status: 404)
+                : answer(connection, status: 200, body: Data(page.utf8))
+        }
+        guard let code = GitHubManifest.code(target: target, state: state) else {
+            return answer(connection, status: 404)
+        }
+        let done = self.done
+        let taken: Bool = lock.withLock {
+            guard case .listening(let listener, _) = phase else { return false }
+            phase = .returning(listener)
+            return true
+        }
+        guard taken else { return answer(connection, status: 404) }
+        // Run `done(code)` without cancellation by `stop()` or `deinit`: GitHub gives the App's private key only once.
+        Task { [weak self] in
+            let next = await done(code)
+            guard let self else { return connection.cancel() }
+            let current: Bool = self.lock.withLock {
+                if case .returning = self.phase { return true }
+                return false
+            }
+            if current {
+                self.answer(connection, status: 302, location: next) { [weak self] in self?.stop() }
+            } else {
+                connection.cancel()
             }
         }
     }
 
-    private func answer(_ connection: NWConnection, status: Int, body: Data = Data(), location: URL? = nil) {
+    private func answer(_ connection: NWConnection, status: Int, body: Data = Data(), location: URL? = nil,
+                        then: (@Sendable () -> Void)? = nil) {
         var head = "HTTP/1.1 \(status) \(status == 200 ? "OK" : status == 302 ? "Found" : "Not Found")\r\n"
         if let location { head += "Location: \(location.absoluteString)\r\n" }
         head += "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n"
         head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+        connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in
+            connection.cancel()
+            then?()
+        })
     }
 }
 #endif

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Founderizer.Core;
+using Founderizer.Owner.Agents;
 using Founderizer.Owner.Reads;
 
 namespace Founderizer.Setup.Agents;
@@ -288,13 +289,20 @@ public static class AgentSetupFlow
     public static bool OpensByItself(bool askedHere, bool opened, Uri? link) => askedHere && !opened && link is not null;
 
     /// <summary>**The one check item that stands between the agent and its activation**, in a line: the first required
-    /// item that did not pass, with the check's own detail.</summary>
+    /// item that did not pass, with the check's own detail. For an <c>account</c> item (an agent on a key or a model
+    /// server), resolves its code through <see cref="ModelAccountWords.Check"/> and falls back to its detail when no
+    /// sentence matches.</summary>
     public static string? Blocker(MachineVerification? result)
     {
         var item = result?.Items.FirstOrDefault(i => i.Required == true && i.State != "ok");
         if (item is null) return null;
+        if (item.Kind == "account")
+        {
+            if (item.CodeName is { } code && ModelAccountWords.Check(code, item.NameMap) is { } words) return words;
+            var accountDetail = item.Detail.Trim();
+            return accountDetail.Length == 0 ? null : accountDetail;
+        }
         var detail = item.Detail.Trim();
-        if (item.Kind == "account") return detail.Length == 0 ? null : detail;
         var title = string.Join(' ', item.Ref.Replace('_', ' ').Split(' ').Select(Capital));
         return detail.Length == 0 ? $"{title} did not pass." : $"{title}: {detail}";
     }

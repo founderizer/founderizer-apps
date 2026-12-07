@@ -26,6 +26,31 @@ final class OwnerEdgeTests {
         }
     }
 
+    /// **A read of a hub that ends after a move to another hub keeps nothing of the old one** (`OwnerHub.Known`): the
+    /// read gives its own generation, and the new hub has no generation and no features until its own read. Bug: the
+    /// old hub's `db` is kept under the new hub's address, so each command to the new hub carries it and is refused, or
+    /// the generation is read back with `!` from a field that the move emptied.
+    @Test func aReadThatEndsAfterAMoveKeepsNothingOfTheOldHub() throws {
+        final class Moving: HubTransport, @unchecked Sendable {
+            var hub: OwnerHub?
+            func send(_ request: URLRequest, transfer: Transfer) throws(TransportFailure)
+                -> (status: Int, headers: [String: String], body: Data) {
+                hub?.move(to: "http://hub-b.example.invalid:8765")     // the client moves while the read is out
+                return (200, ["content-type": "application/json"], Data(#"{"db": "old-1", "ui_features": ["a"]}"#.utf8))
+            }
+        }
+        let moving = Moving()
+        let hub = OwnerHub(base: "http://hub-a.example.invalid:8765", transport: moving, userAgent: "test",
+                           clientLabel: { "test" }, lockFile: nil, ownerKey: { _ in nil })
+        moving.hub = hub
+        defer { moving.hub = nil }
+        #expect(try hub.generation() == "old-1")
+        #expect(hub.base == "http://hub-b.example.invalid:8765")
+        #expect(hub.generationValue == nil && hub.features == nil)
+        moving.hub = nil
+        #expect(try hub.generation() == "old-1" && hub.generationValue == "old-1" && hub.features == ["a"])
+    }
+
     @Test func aLostAnswerSaysTheRequestCanHaveArrived() throws {
         let hub = StandInHub(features: Fixture.everyFeature)
         hub.failWith = { $0.method == "POST" ? .networkConnectionLost : nil }

@@ -41,6 +41,7 @@ extension MobileStore {
     // MARK: Saved hubs & legacy key tracking
 
     nonisolated static let savedHubsKey = "savedHubAddresses"
+    nonisolated static let savedHubNamesKey = "savedHubNames"
     nonisolated static let legacyKeyHubKey = "legacyKeyHub"
 
     /// True when the legacy single-hub Keychain item (if still pending Face ID migration) belongs to `hub`.
@@ -99,6 +100,84 @@ extension MobileStore {
         }
     }
 
+    /// Loads friendly hub names from UserDefaults, normalized by canonical hub URL key.
+    static func loadSavedHubNames() -> [String: String] {
+        guard let stored = UserDefaults.standard.dictionary(forKey: savedHubNamesKey) as? [String: String] else {
+            return [:]
+        }
+        var result: [String: String] = [:]
+        for (rawKey, rawName) in stored {
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let url = try? MobileClient.normalizedAddress(rawKey) {
+                result[DeviceKey.normalizedHubKey(url)] = trimmed
+            } else {
+                result[rawKey] = trimmed
+            }
+        }
+        return result
+    }
+
+    func persistSavedHubNames() {
+        if savedHubNames.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.savedHubNamesKey)
+        } else {
+            UserDefaults.standard.set(savedHubNames, forKey: Self.savedHubNamesKey)
+        }
+    }
+
+    /// True when `host` is a raw IPv4/IPv6 address or loopback name rather than a friendly hostname.
+    nonisolated static func isRawIPOrLoopbackHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        if lower == "localhost" || lower.contains(":") { return true }
+        let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { UInt8($0) != nil }
+    }
+
+    /// Friendly display name for a saved hub address — never exposes raw `http://100.x.x.x:8765` URLs as the
+    /// primary label in Settings.
+    func hubDisplayName(for address: String) -> String {
+        let url = try? MobileClient.normalizedAddress(address)
+        let key = url.map(DeviceKey.normalizedHubKey) ?? address
+        if let saved = savedHubNames[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !saved.isEmpty {
+            return saved
+        }
+        if isActiveHub(address) && hubUnclaimed {
+            return String(l10n: "New hub")
+        }
+        if let host = url?.host, !host.isEmpty, !Self.isRawIPOrLoopbackHost(host) {
+            return host
+        }
+        return String(l10n: "New hub")
+    }
+
+    /// Records a friendly name for `hubURL` whenever a snapshot loads (preferring the snapshot's company/fleet name,
+    /// otherwise keeping any saved name or assigning `"My fleet"` / `"My fleet 2"`).
+    func updateFriendlyHubName(for hubURL: URL, snapshot: MobileSnapshot) {
+        guard !sample, hubURL != Self.noHub, hubURL.host?.lowercased() != SampleHub.host else { return }
+        let key = DeviceKey.normalizedHubKey(hubURL)
+        if let reported = snapshot.friendlyName {
+            if savedHubNames[key] != reported {
+                savedHubNames[key] = reported
+                persistSavedHubNames()
+            }
+            return
+        }
+        if let existing = savedHubNames[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            return
+        }
+        let base = String(l10n: "My fleet")
+        let otherNames = Set(savedHubNames.filter { $0.key != key }.values)
+        var chosen = base
+        if otherNames.contains(chosen) {
+            var number = 2
+            while otherNames.contains("\(base) \(number)") { number += 1 }
+            chosen = "\(base) \(number)"
+        }
+        savedHubNames[key] = chosen
+        persistSavedHubNames()
+    }
+
     /// Whether `address` matches the active hub.
     func isActiveHub(_ address: String) -> Bool {
         guard !hasNoHub, !sample, let url = try? MobileClient.address(address) else { return false }
@@ -110,6 +189,13 @@ extension MobileStore {
         if deviceKey.has { return true }
         return !hasNoHub && !sample && Self.legacyKeyMatches(hub) && baseDeviceKey.legacy.has
     }
+
+    /// **This phone holds a key for the active hub, as its state says** (`keyState`): locked, in hand or not given
+    /// (`failed`: the keychain holds the item and did not give it). The state is set from `hasStoredKey` at each start
+    /// and each move to a hub — the active hub's own item, or an unmigrated legacy item of this hub — and by every
+    /// change of the key since (an unlock that finds none sets `.none`, Forget the key sets `.none`, an enrolment or a
+    /// claim sets `.ready`), so a page reads it and asks the keychain nothing at each draw.
+    var holdsKey: Bool { keyState != .none }
 
     /// Reads the press copy of the active hub's key (falling back to a pending legacy key for this hub only).
     func activePressKey() throws -> String? {
@@ -151,6 +237,7 @@ extension MobileStore {
             guard requested == hub, key == nil, enrolmentsKept == keptBefore else { return }
             key = read
             keyState = read == nil ? .none : .ready
+            if read == nil { pressCopyOwed = false }
             // the lanes that a lock held in line go now (`drainAllReadyLanes`)
             drainAllReadyLanes()
             // A phone that enrolled before the pings has no copy for a press on a notification yet. Not after a code
@@ -163,8 +250,8 @@ extension MobileStore {
                         try? baseDeviceKey.legacy.remove()
                         Self.clearLegacyKeyHub()
                     }
-                } else {
-                    try? holder.keepForPress(read)
+                } else if (try? holder.keepForPress(read)) != nil {
+                    pressCopyOwed = false
                 }
             }
         } catch {
@@ -178,6 +265,27 @@ extension MobileStore {
         if case .failed(let reason) = keyState { return reason }
         return nil
     }
+
+    /// **The copy of the key for a press on a notification, which a save could not write** (`pressCopyOwed`,
+    /// `DeviceKey.KeyStays`): written with the key in hand, after a read that worked. A press on a notification found
+    /// no copy until the next return to the app.
+    func writeOwedPressCopy() {
+        guard pressCopyOwed, let key, !hasNoHub, !sample else { return }
+        if (try? deviceKey.keepForPress(key)) != nil { pressCopyOwed = false }
+    }
+
+    /// **What a refusal of any route says of this device** (`authProblem`): a refusal that names one sets it, and one
+    /// that names none changes nothing. Only a read clears it (`readOnce`): an upload or a send that failed for another
+    /// reason took away the reason that the read had, and the line over the page said "unavailable" in its place.
+    /// **Only a refusal of the whole device** (`deviceWideAuth`): `device_not_allowed` refuses one route that stays on
+    /// the Mac, and over a current page it sent the owner to Settings, where nothing puts it right.
+    func learnAuth(from error: Error) {
+        if let auth = (error as? MobileError)?.auth, Self.deviceWideAuth.contains(auth) { authProblem = auth }
+    }
+
+    /// The hub's `auth` reasons that refuse this device on every route: no route of it answers until the owner acts.
+    nonisolated static let deviceWideAuth: Set<String> = ["device_not_enrolled", "device_key_required",
+                                                         "device_key_mismatch", "key_not_expected"]
 
     /// A read of the hub can answer now: none failed, and nothing that only the owner can give (his key in hand, a new
     /// code) stands before it. A page shows its loading line only then: during an outage nothing is on its way, and
@@ -283,12 +391,15 @@ extension MobileStore {
             // at each enrolment. They and the hub's key move in all together or not at all, and a failure says so
             // (the validator's finding 2): a key that could not move in went with no word, and the phone signed its
             // yes to a door call with a key that the hub no longer named.
+            var pressCopyMissing = false
             do {
                 let undo = try EnrolmentKeys.moveIn(signing: (holder: signingKey, bytes: signing?.key.bytes),
                                                     recovery: (holder: recoveryKey, bytes: recovery?.key.bytes))
                 do { try deviceKey.save(enrollment.key) }
                 catch is DeviceKey.KeyStays {
-                    // The hub's key stays (item 5), so the keys that go with it stay too.
+                    // The hub's key stays (item 5), so the keys that go with it stay too. Its copy for a press is
+                    // written again now, else after the next read that works (`writeOwedPressCopy`).
+                    pressCopyMissing = (try? deviceKey.keepForPress(enrollment.key)) == nil
                 } catch {
                     undo()
                     throw error
@@ -300,16 +411,18 @@ extension MobileStore {
             recoveryCopy.remove()
             recoveryTaken = false
             // **The hub's new record of this phone** (bug 33): it may name the phone anew, and it holds no push token,
-            // so the phone reads its name again and gives the token again; with the name and the token of before, it
-            // sent the token to a name that the hub refused, or not at all.
+            // so its recovery box, its device and its push token are looked for and given again at the next read, not a
+            // minute or a launch later.
+            recoveryLooked = 0
             device = nil
             pushGiven = nil
             takenResult = nil
             enrolmentsKept += 1
+            pressCopyOwed = pressCopyMissing
             key = enrollment.key
             keyState = .ready
             authProblem = nil
-            readError = nil
+            readFailure = nil
             // the lanes that a locked or failed key held in line go now, as at an unlock (`drainAllReadyLanes`)
             drainAllReadyLanes()
             if read { await refresh() }
@@ -381,8 +494,11 @@ extension MobileStore {
             if let keptKey {
                 do {
                     try deviceKey.save(keptKey)
+                    pressCopyOwed = false
                 } catch is DeviceKey.KeyStays {
-                    // Key itself stayed in Keychain; press copy will be written on next unlock.
+                    // The key itself stayed in the keychain; its copy for a press is written again now, else after the
+                    // next read that works (`writeOwedPressCopy`) or the next unlock.
+                    pressCopyOwed = (try? deviceKey.keepForPress(keptKey)) == nil
                 } catch {
                     enrollDetail = error.localizedDescription
                     return takenResult
@@ -398,23 +514,13 @@ extension MobileStore {
             device = nil
             pushGiven = nil
             recoveryTaken = false
+            recoveryLooked = 0
             hubUnclaimed = false
             authProblem = nil
-            readError = nil
-            readWasRefused = false
+            readFailure = nil
             drainAllReadyLanes()
             if read {
-                await refresh()
-                if requested == hub, snapshot == nil, readError != nil {
-                    claimRefreshTask?.cancel()
-                    claimRefreshTask = Task { [weak self] in
-                        for _ in 0..<5 {
-                            do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                            guard let self, !Task.isCancelled, self.hub == requested, self.snapshot == nil else { return }
-                            await self.refresh()
-                        }
-                    }
-                }
+                _ = await waitForClaimedHub(at: requested)
             }
             return nil
         } catch let error as MobileError {
@@ -423,6 +529,41 @@ extension MobileStore {
             enrollDetail = error.localizedDescription
             return String(l10n: "The hub did not take the code.")
         }
+    }
+
+    /// Polls `/ui/mobile` gently after a successful `POST /claim` while `hub.sh` finishes setting up the vault
+    /// broker and starting `fleet-hub.service` (~25–45 s). Suppresses disconnect banners (`hubStarting = true`)
+    /// throughout the boot window and returns `true` once the hub answers `200` and refreshes.
+    func waitForClaimedHub(at requested: URL, pollInterval: Duration? = nil, timeout: Duration? = nil) async -> Bool {
+        let interval = pollInterval ?? claimBootPollInterval
+        let limit = timeout ?? claimBootTimeout
+        guard requested == hub, !hasNoHub, !sample else { return false }
+        claimRefreshTask?.cancel()
+        claimRefreshTask = nil
+        hubStarting = true
+        readFailure = nil
+        authProblem = nil
+        defer {
+            if self.hub == requested {
+                self.hubStarting = false
+            }
+        }
+        let deadline = ContinuousClock.now + limit
+        while !Task.isCancelled && self.hub == requested {
+            if (try? await client.snapshot(at: requested, key: key, database: nil, etag: nil)) != nil {
+                guard !Task.isCancelled && self.hub == requested else { return false }
+                await refresh()
+                if self.hub == requested && self.snapshot != nil && self.readError == nil {
+                    return true
+                }
+            }
+            let now = ContinuousClock.now
+            guard now < deadline else { return false }
+            let remaining = deadline - now
+            let step = interval < remaining ? interval : remaining
+            do { try await Task.sleep(for: step) } catch { return false }
+        }
+        return false
     }
 
     /// Takes this phone's key for the active hub off the phone (never wipes other hubs' keys). The hub keeps its own
@@ -442,10 +583,14 @@ extension MobileStore {
             try? signingKey.remove()
             key = nil
             keyState = .none
+            pressCopyOwed = false
             device = nil
             // the next key's enrolment gives the token again, and looks for its box (bug 33)
             pushGiven = nil
             recoveryTaken = false
+            recoveryLooked = 0
+            // no wait or stream goes on with no key (`stopWatching`)
+            stopWatching()
             Self.setIconCount(0)
             return nil
         } catch { return (String(l10n: "Cannot take the key off this phone."), error.localizedDescription) }

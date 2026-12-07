@@ -18,31 +18,6 @@ import SwiftUI
 /// also when the owner changes the choice (`keepCode`). The code is in this page's state only: never in a note, a file,
 /// a log or the pasteboard.
 @MainActor @Observable final class ConnectedAppsModel {
-    /// The last answer of `GET /ui/connect`, or nil while none came or after a read that the hub refused. After a
-    /// read that got no answer it stays, as the last reading (`isOld`).
-    var state: ConnectState?
-    /// **The last reading** (the owner's yes of 13 November 2026, "Yes, add it"): a read got no answer since `state`
-    /// came, so the groups keep their rows under the line "Last reading …", as "Your devices" does, with no button and
-    /// no code, and this page asks the hub for no code. A read that answers ends it.
-    private(set) var isOld = false
-    /// The hub's time when `state` came.
-    private(set) var readAt: Double?
-    /// The level of the next code. Read when the page opens.
-    var level = "read"
-    /// The code that this page made, while it works.
-    var made: MadeConnectCode?
-    /// The connection whose Revoke waits for the second click.
-    var confirming: Int?
-    /// A write of this page is on its way: its buttons go until it is answered.
-    var busy = false
-    /// Turn off waits for its second click, in the card of "Connect an app".
-    var confirmingOff = false
-
-    /// The hub and the generation that this page reads. A change of either starts the page again.
-    private var reads: (hub: URL, database: String)?
-    private var making = false
-    private var again = false
-
     /// A code of this page, with the connections that were open when the hub made it: a connection that is not one of
     /// them came with this code, so the code is used.
     struct MadeConnectCode: Equatable {
@@ -52,18 +27,40 @@ import SwiftUI
         let known: Set<Int>
     }
 
-    /// This visit asked for its first code (the group came on screen).
-    private var asked = false
+    /// The visit: what the page read, its code, its confirmations and its choice (`ConnectVisit`).
+    private(set) var visit = ConnectVisit()
+    /// A write of this page is on its way: its buttons go until it is answered.
+    private(set) var busy = false
+    /// The hub and the generation that this page reads. A change of either starts the visit again.
+    private var reads: (hub: URL, database: String)?
+    private static let mostShortRounds = 10
+
+    /// The last answer of `GET /ui/connect`, or nil while none came or after a read that the hub refused. After a read
+    /// that got no answer it stays, as the last reading (`isOld`).
+    var state: ConnectState? { visit.state }
+    /// **The last reading** (the owner's yes of 13 November 2026, "Yes, add it"): a read got no answer since `state`
+    /// came, so the groups keep their rows under the line "Last reading …", as "Your devices" does, with no button and
+    /// no code, and this page asks the hub for no code. A read that answers ends it.
+    var isOld: Bool { visit.isOld }
+    /// The hub's time when `state` came.
+    var readAt: Double? { visit.readAt }
+    /// The level of the next code. Read when the page opens.
+    var level: String { visit.level }
+    /// The code that this page made, while it works.
+    var made: MadeConnectCode? { visit.made }
     /// The code of this visit ended or was used, or a new one was refused: the group stays, its box shows nothing, and
     /// a new code comes when the app is active (in front) again.
-    var waits = false
-    /// The box waits because the hub took no write when a code was due, so no request went: the next round asks while
-    /// he is here. A request that the hub refused, or that failed, waits for the app's next return to the front.
-    private var unsent = false
-    /// The short rounds of this visit while its first code was owed: a count, so that a hub that takes no write for
-    /// long is read at the usual pace again.
-    private var shortRounds = 0
-    private static let mostShortRounds = 10
+    var waits: Bool { if case .waits = visit.code { true } else { false } }
+    /// The connection whose Revoke waits for the second click. Turn off's confirmation stays open beside it.
+    var confirming: Int? {
+        get { visit.confirmingRevoke }
+        set { update { visit in if let id = newValue { visit.confirm(.revoke(id)) } else { visit.closeRevoke() } } }
+    }
+    /// Turn off waits for its second click, in the card of "Connect an app". A Revoke's confirmation stays open beside it.
+    var confirmingOff: Bool {
+        get { visit.confirmingOff }
+        set { update { visit in if newValue { visit.confirm(.turnOff) } else { visit.closeTurnOff() } } }
+    }
 
     var connections: [AppConnection] { state?.connections ?? [] }
     /// The group "Connected apps" has rows.
@@ -77,6 +74,14 @@ import SwiftUI
     /// then, and a code that the hub ended meanwhile would show as one that works.
     func code(now: Double) -> MadeConnectCode? { isOld ? nil : made.flatMap { $0.expires > now ? $0 : nil } }
     func draws(now: Double) -> Bool { showsConnected || showsConnect(now: now) }
+
+    /// One change of the visit, kept only when it changes something: a round that changes nothing draws nothing again.
+    @discardableResult private func update<T>(_ change: (inout ConnectVisit) -> T) -> T {
+        var next = visit
+        let result = change(&next)
+        if next != visit { visit = next }
+        return result
+    }
 
     /// The page's loop while it shows: the state every 15 seconds (sooner when the hub's live changes wake the store),
     /// and a new code when the old one was used or ended. Nothing runs on a hub that names neither `connected_apps` nor
@@ -96,12 +101,9 @@ import SwiftUI
             if state?.on == false {
                 // A Turn off ends each open code on the hub: the code of this visit is none any more, and a Turn on
                 // in the same visit asks for a new one, at Read again, as a page that opens does (a real window, 13
-                // November 2026: after Act, a Turn off and a Turn on, each new code was an Act code).
-                if made != nil || asked || waits || unsent || level != "read" {
-                    made = nil; asked = false; waits = false; unsent = false; level = "read"
-                }
-                // And a confirmation of Turn off that stood open has nothing left to confirm.
-                if confirmingOff { confirmingOff = false }
+                // November 2026: after Act, a Turn off and a Turn on, each new code was an Act code). And a
+                // confirmation of Turn off that stood open has nothing left to confirm.
+                update { $0.turnedOff() }
             } else if serves, !isOld {
                 await keepCode(store: store, active: NSApplication.shared.isActive)
             }
@@ -109,9 +111,9 @@ import SwiftUI
             // saved reading): the round comes again soon while he is here, and nothing wakes it for that.
             // At most `mostShortRounds` such rounds in a visit: a write of his that the hub refused, or a storage
             // error, can keep the hub from taking a write for as long as he does nothing about it.
-            let owed = serves && !isOld && state?.on == true && state?.address != nil && !asked && made == nil
-                && NSApplication.shared.isActive && shortRounds < Self.mostShortRounds
-            if owed { shortRounds += 1 }
+            let owed = serves && !isOld && state?.on == true && state?.address != nil && visit.code == .unasked
+                && NSApplication.shared.isActive && visit.shortRounds < Self.mostShortRounds
+            if owed { update { $0.shortRound() } }
             do { _ = try await store.nap(owed ? 2 : 15) } catch { return }
         }
     }
@@ -127,7 +129,7 @@ import SwiftUI
     func choose(_ level: String, store: FleetStore) async {
         // Not while the hub takes no write: the choice stays at the level of the code that shows.
         guard ConnectedApps.levels.contains(level), level != self.level, isFor(store), store.canWrite, !isOld else { return }
-        self.level = level
+        update { $0.choose(level) }
         await makeCode(store: store)
     }
 
@@ -142,25 +144,25 @@ import SwiftUI
         } catch {
             // No line for a refusal (it is not in what he approved): the row stays while the hub keeps it open.
         }
-        confirming = nil
+        if confirming == connection.id { confirming = nil }
         await read(store: store)
     }
 
     func isFor(_ store: FleetStore) -> Bool { reads?.hub == store.hub && reads?.database == store.state?.db }
 
     /// **A turn of this Mac ended**: what a last reading says of the feature is no longer what the hub holds, so it
-    /// goes, and the page shows nothing of the connected apps until a read answers, as a new visit does. After a Turn
-    /// off that ended while the read got no answer, the reading still said on, and the page said "Turning on…" for as
-    /// long as the route gave no answer (a real window, 13 November 2026).
+    /// goes, and the page shows nothing of the connected apps until a read answers, as a new visit does: its code and its
+    /// choice too, which the turn ended on the hub. After a Turn off that ended while the read got no answer, the reading
+    /// still said on, and the page said "Turning on…" for as long as the route gave no answer (a real window, 13 November
+    /// 2026).
     func turnEnded() {
         guard isOld else { return }
-        state = nil; isOld = false; readAt = nil; confirming = nil; confirmingOff = false
+        update { $0.restart() }
     }
 
     private func reset() {
-        state = nil; made = nil; confirming = nil; level = "read"; reads = nil; asked = false; waits = false
-        unsent = false; shortRounds = 0; isOld = false; readAt = nil
-        confirmingOff = false
+        reads = nil
+        update { $0.restart() }
     }
 
     private func read(store: FleetStore) async {
@@ -168,29 +170,16 @@ import SwiftUI
         do {
             let fresh = try await HubClient().connectState(hub: reads.hub, database: reads.database)
             guard isFor(store) else { return }
-            state = fresh
-            if isOld { isOld = false }
-            readAt = store.state?.time ?? Date().timeIntervalSince1970
-            if let confirming, !fresh.connections.contains(where: { $0.id == confirming }) { self.confirming = nil }
+            update { $0.answered(fresh, at: store.state?.time ?? Date().timeIntervalSince1970) }
         } catch {
             // The page's task ended with the read on its way: that says nothing about the hub, and the task that
             // comes after it reads again. Taking the state away here made the groups go for a moment.
             if Task.isCancelled { return }
             guard isFor(store) else { return }
             // No answer: what was read stays as the last reading, with its line and no button, and no confirmation
-            // stays open on it. The next round reads again.
-            if state != nil, ConnectedApps.keepsReading(after: error) {
-                if !isOld { isOld = true }
-                if confirming != nil { confirming = nil }
-                if confirmingOff { confirmingOff = false }
-                return
-            }
-            // A hub without the route, a 409, an answer that this app cannot read, or no answer before a first
-            // reading: nothing of it shows, and the next round reads again.
-            state = nil
-            confirming = nil
-            if isOld { isOld = false }
-            readAt = nil
+            // stays open on it. A hub without the route, a 409, an answer that this app cannot read, or no answer
+            // before a first reading: nothing of it shows, and no confirmation either. The next round reads again.
+            update { $0.unanswered(keepsReading: ConnectedApps.keepsReading(after: error)) }
         }
     }
 
@@ -204,38 +193,40 @@ import SwiftUI
     private func keepCode(store: FleetStore, active: Bool, activation: Bool = false) async {
         guard let state, state.on, state.address != nil else { return }
         let now = store.state?.time ?? Date().timeIntervalSince1970
-        if let made {
+        switch visit.code {
+        case .shows(let made):
             if made.expires > now, Set(state.connections.map(\.id)).isSubset(of: made.known) { return }
-            self.made = nil
-            waits = true
+            update { $0.codeEnded() }
             if active { await makeCode(store: store) }
-        } else if !asked {
-            // Not while the hub takes no write (the store's first reading of a start is a saved one): `makeCode` would
-            // return with nothing, and with `asked` set this visit would get no code and so no group at all. The
-            // next round asks. And not while the app is in the background: the first code is a write too.
+        case .unasked:
+            // Not while the hub takes no write (the store's first reading of a start is a saved one): the request would
+            // go nowhere, and this visit would get no code and so no group at all. The next round asks. And not while
+            // the app is in the background: the first code is a write too.
             guard store.canWrite, active else { return }
-            asked = true
+            update { $0.askFirst() }
             await makeCode(store: store)
-        } else if waits, activation || (active && unsent) {
-            await makeCode(store: store)
+        case .waits(let unsent):
+            if activation || (active && unsent) { await makeCode(store: store) }
+        case .asking:
+            return
         }
     }
 
-    /// One code at a time: a choice that changes while a code is on its way makes one more after it.
+    /// One code at a time: a choice that changes while a code is on its way makes one more after it. **A request is its
+    /// visit's** (`ConnectVisit.Request`): a request of a visit before (another hub, a turn that ended) that still waits
+    /// for its answer holds no new visit back, and its answer changes nothing of it.
     private func makeCode(store: FleetStore) async {
-        guard !isOld else { return }            // no code is asked for on a last reading
-        guard !making else { again = true; return }
-        making = true
-        defer { making = false }
+        guard !isOld else { update { $0.abandonFirst() }; return }      // no code is asked for on a last reading
+        guard let mine = update({ $0.beginRequest() }) else { return }
+        defer { update { $0.endRequest(mine) } }
         repeat {
-            again = false
-            guard let reads, isFor(store), let state, state.on else { return }
+            guard mine == visit.number, let reads, isFor(store), let state, state.on else { return }
             // The hub takes no write now: the box waits, so that this visit never stays with no code and no wait.
             guard store.canWrite else {
-                if made == nil { waits = true; unsent = true }
+                update { $0.unsent() }
                 return
             }
-            unsent = false
+            update { $0.sending() }
             let level = self.level
             let known = Set(state.connections.map(\.id))
             // The hub and the generation that this request is for: its answer counts only while the page reads them.
@@ -249,27 +240,174 @@ import SwiftUI
                     try await HubClient().connectCode(hub: hub, database: database, client: client, level: level)
                 }.value
                 // The page reads another hub or generation since (the request does not end with the page's task):
-                // this answer is not for it, and a call that came meanwhile (`again`) asks for the new one.
-                guard self.reads?.hub == hub, self.reads?.database == database, isFor(store) else { continue }
-                if let code = answer.code {
-                    made = MadeConnectCode(code: code, level: answer.level, expires: answer.expires, known: known)
-                    waits = false
-                    asked = true        // also for an answer that came after this visit began again on its hub
-                } else {
-                    made = nil
-                    waits = true
+                // this answer is not for it.
+                guard mine == visit.number, isFor(store) else { return }
+                let made = answer.code.map { code in
+                    MadeConnectCode(code: code, level: answer.level, expires: answer.expires, known: known)
                 }
+                update { $0.received(made) }
             } catch {
                 // The open code on the hub is the one that this page shows, so the choice goes back to its level.
                 // With no code, the box waits for the app's next return to the front.
-                guard self.reads?.hub == hub, self.reads?.database == database, isFor(store) else { continue }
-                if let made {
-                    if made.level != level, !again { self.level = made.level }
-                } else {
-                    waits = true
-                }
+                guard mine == visit.number, isFor(store) else { return }
+                update { $0.failed(level: level) }
             }
-        } while again
+        } while update({ $0.again(mine) })
+    }
+}
+
+/// **One visit of the connected apps' groups**: what the page read, the visit's one-time code, the confirmations that are
+/// open, the choice of level and the code request on its way, as one value with its transitions. Every way to
+/// start again (another hub or generation, a turn that ended on a last reading) is one `restart`, and a Turn off one
+/// `turnedOff`, so no path keeps a part of a visit before.
+struct ConnectVisit: Equatable {
+    typealias MadeCode = ConnectedAppsModel.MadeConnectCode
+
+    enum Reading: Equatable {
+        case none
+        /// The last answer of `GET /ui/connect`, and the hub's time when it came. `old`: a read got no answer since.
+        case read(ConnectState, at: Double, old: Bool)
+    }
+
+    enum Code: Equatable {
+        /// The first code of this visit is not asked yet.
+        case unasked
+        /// The first code of this visit is on its way: no group until it comes.
+        case asking
+        case shows(MadeCode)
+        /// The code ended or was used, or a new one was refused: the box shows nothing, and a new code comes when the
+        /// app is active again. `unsent`: no request could go (the hub took no write), so the next round asks while he
+        /// is here.
+        case waits(unsent: Bool)
+    }
+
+    enum Confirmation: Equatable {
+        case revoke(Int)
+        case turnOff
+    }
+
+    /// The code request on its way: of which visit, and whether one more goes after it (a choice changed meanwhile).
+    struct Request: Equatable {
+        let visit: Int
+        var again: Bool
+    }
+
+    private(set) var reading = Reading.none
+    private(set) var code = Code.unasked
+    /// The connection whose Revoke waits for its second click, in its row of "Connected apps".
+    private(set) var confirmingRevoke: Int?
+    /// Turn off waits for its second click, in the card of "Connect an app". Each group has its own confirmation, so the
+    /// two can be open at the same time.
+    private(set) var confirmingOff = false
+    private(set) var level = "read"
+    /// The short rounds of this visit while its first code was owed: a count, so that a hub that takes no write for long
+    /// is read at the usual pace again.
+    private(set) var shortRounds = 0
+    /// The number of this visit: each `restart` gives a new one.
+    private(set) var number = 0
+    private(set) var request: Request?
+
+    var state: ConnectState? { if case .read(let state, _, _) = reading { state } else { nil } }
+    var isOld: Bool { if case .read(_, _, true) = reading { true } else { false } }
+    var readAt: Double? { if case .read(_, let at, _) = reading { at } else { nil } }
+    var made: MadeCode? { if case .shows(let made) = code { made } else { nil } }
+
+    /// A new visit: nothing read, no code, no confirmation, Read; a request of the visit before answers into nothing.
+    mutating func restart() {
+        self = ConnectVisit(number: number + 1)
+    }
+
+    private init(number: Int) { self.number = number }
+    init() {}
+
+    /// A read answered: the reading is current, and a Revoke whose connection is gone has nothing left to confirm.
+    mutating func answered(_ state: ConnectState, at: Double) {
+        reading = .read(state, at: at, old: false)
+        if let id = confirmingRevoke, !state.connections.contains(where: { $0.id == id }) { confirmingRevoke = nil }
+    }
+
+    /// A read failed: with no answer, what was read stays as the last reading; else nothing of it shows. No
+    /// confirmation stays open either way.
+    mutating func unanswered(keepsReading: Bool) {
+        confirmingRevoke = nil
+        confirmingOff = false
+        if keepsReading, case .read(let state, let at, _) = reading {
+            reading = .read(state, at: at, old: true)
+        } else {
+            reading = .none
+        }
+    }
+
+    /// The hub says off: each open code ended there, the next Turn on asks for a new one at Read, and Turn off has
+    /// nothing left to confirm.
+    mutating func turnedOff() {
+        code = .unasked
+        level = "read"
+        confirmingOff = false
+    }
+
+    /// Opens `confirmation`: a Revoke's in the place of another Revoke's; the other group's confirmation stays.
+    mutating func confirm(_ confirmation: Confirmation) {
+        switch confirmation {
+        case .revoke(let id): confirmingRevoke = id
+        case .turnOff: confirmingOff = true
+        }
+    }
+    /// Cancel of a Revoke's confirmation.
+    mutating func closeRevoke() { confirmingRevoke = nil }
+    /// Cancel of Turn off's confirmation.
+    mutating func closeTurnOff() { confirmingOff = false }
+
+    mutating func choose(_ level: String) { self.level = level }
+    mutating func shortRound() { shortRounds += 1 }
+
+    /// The code that showed ended or was used: the box waits.
+    mutating func codeEnded() { if case .shows = code { code = .waits(unsent: false) } }
+    /// The first code goes.
+    mutating func askFirst() { if code == .unasked { code = .asking } }
+    /// The first code did not go: the next round asks again.
+    mutating func abandonFirst() { if code == .asking { code = .unasked } }
+
+    /// A code request of this visit: its visit's number, or nil when one is on its way already (one more goes after it).
+    mutating func beginRequest() -> Int? {
+        if request?.visit == number {
+            request?.again = true
+            return nil
+        }
+        request = Request(visit: number, again: false)
+        return number
+    }
+
+    /// One more request of visit `mine` goes after the one that ended.
+    mutating func again(_ mine: Int) -> Bool {
+        guard request?.visit == mine, request?.again == true else { return false }
+        request?.again = false
+        return true
+    }
+
+    /// Visit `mine`'s request ended: a first code that it did not bring is asked again.
+    mutating func endRequest(_ mine: Int) {
+        guard request?.visit == mine else { return }
+        request = nil
+        abandonFirst()
+    }
+
+    /// The hub takes no write: no request went, and the box waits for the next round.
+    mutating func unsent() { if made == nil { code = .waits(unsent: true) } }
+    /// A request goes.
+    mutating func sending() { if code == .waits(unsent: true) { code = .waits(unsent: false) } }
+
+    /// The hub's answer: its code, or none.
+    mutating func received(_ made: MadeCode?) { code = made.map { .shows($0) } ?? .waits(unsent: false) }
+
+    /// The request of `level` failed: the code that shows stays, and the choice goes back to its level unless one more
+    /// request goes; with no code, the box waits.
+    mutating func failed(level: String) {
+        if let made {
+            if made.level != level, request?.again != true { self.level = made.level }
+        } else {
+            code = .waits(unsent: false)
+        }
     }
 }
 

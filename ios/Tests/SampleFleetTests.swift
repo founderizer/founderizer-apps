@@ -134,11 +134,17 @@ struct SampleFleetTests {
         }
     }
 
+    /// Also: **an answer's draft that looks like a key, which is in memory only, comes back at the sample's end**, as a
+    /// chat's does (`FleetSource.BeforeSample`); and **a chat left open under another tab is not on screen** (#193): its
+    /// replies were marked seen and it read every 10 seconds while he looked at Needs you.
     @MainActor @Test("opens, refuses a message and a file, and leaves nothing of itself behind")
     func store() async throws {
         try await Self.withoutHub {
             let store = MobileStore()
             try #require(store.pending == nil, "the simulator holds a request of its own")
+            let key = "Use this one: " + "sk-" + "ant-api03-" + String(repeating: "EXAMPLE", count: 4)
+            store.setAnswerDraft(key, for: 3)
+            defer { store.setAnswerDraft("", for: 3) }
             let before = Self.keptState()
             store.startSample()
             store.chatRoute = [.chat("wren")]
@@ -146,6 +152,11 @@ struct SampleFleetTests {
             #expect(store.sample && store.hub == SampleHub.address && !store.hasNoHub)
             #expect(store.agents.count == 5 && store.unavailableWords == nil && !store.keyIsHeldBack)
             #expect(store.hasRead(chat: "wren"))
+            store.tab = .needs
+            #expect(store.openChat == nil && store.openTask == nil && store.readSeconds == MobileStore.restingSeconds,
+                    "a chat under another tab counts as on screen")
+            store.tab = .chats
+            #expect(store.openChat == "wren")
             store.setDraft("Ship it on Monday.", for: "theo")
             store.setAnswerDraft("Refund it", for: 1)
             store.setDraft("Offer the customer a voucher instead.", for: "wren")
@@ -163,6 +174,7 @@ struct SampleFleetTests {
             store.leaveSample()
             #expect(!store.sample && store.hasNoHub && store.pending == nil && store.snapshot == nil)
             #expect(store.draft(for: "theo").isEmpty && store.answerDraft(for: 1).isEmpty)
+            #expect(store.answerDraft(for: 3) == key, "the sample's end lost an answer's draft that looks like a key")
             #expect(try Outbox(file: Self.support.appendingPathComponent("pending.json")).load() == nil)
             #expect(Self.keptState() == before)
         }
@@ -819,8 +831,9 @@ struct SampleFleetTests {
     /// **A key whose copy for a press failed and that cannot be taken away stays, and so do the keys that go with it**
     /// (`DeviceKey.KeyStays`; the second reader's round 4, item 5, which had no test): the enrolment undid the signing
     /// key and the recovery key while the hub's key stayed, so the next return linked the phone with its old signing
-    /// key. Here the copy for a press is refused, and then the removal of the key: the phone is joined, with the keys
-    /// that it sent, and the next unlock writes the copy for a press.
+    /// key. Here the copy for a press is refused twice, and then the removal of the key: the phone is joined, with the
+    /// keys that it sent, and **the copy for a press is owed and written after it** (`pressCopyOwed`,
+    /// `writeOwedPressCopy`, #181): a press on a notification found no copy until the next return to the app.
     @MainActor @Test("a key that cannot be taken away after its copy for a press failed stays, and so do the keys that went with it",
                      .timeLimit(.minutes(1)))
     func aKeyThatStaysKeepsItsKeys() async throws {
@@ -845,7 +858,7 @@ struct SampleFleetTests {
                 _ = try recovery.make()
                 try copy.keep(Data("the copy of an earlier enrolment".utf8))
                 UserDefaults.standard.set(address, forKey: "hubAddress")
-                let store = MobileStore(deviceKey: key.failing(KeyFault(adds: 1, removalsAfterAdd: 1)),
+                let store = MobileStore(deviceKey: key.failing(KeyFault(adds: 2, removalsAfterAdd: 1)),
                                         signingKey: signing, recoveryKey: recovery, recoveryCopy: copy)
                 defer { try? DeviceKey(account: "device-key-stays-check", hub: store.hub).remove() }
                 let join = Task { await store.enroll(code: "ABCD-2345", bind: DeviceBinding.newBind(), read: false) }
@@ -857,6 +870,10 @@ struct SampleFleetTests {
                 #expect(Self.opens(recovery, sealedTo: sent["recovery_key"]))
                 let pressCopy = try store.deviceKey.pressKey()
                 #expect(!copy.held && store.deviceKey.has && pressCopy == nil && store.keyState == .ready)
+                #expect(store.pressCopyOwed, "a key with no copy for a press owes none")
+                store.writeOwedPressCopy()
+                #expect(try store.deviceKey.pressKey() != nil && !store.pressCopyOwed,
+                        "the owed copy for a press was not written with the key in hand")
             }
         }
     }
@@ -1120,15 +1137,19 @@ struct SampleFleetTests {
     @MainActor private static func withoutHub(_ body: () async throws -> Void) async throws {
         let saved = UserDefaults.standard.string(forKey: "hubAddress")
         let savedList = UserDefaults.standard.stringArray(forKey: MobileStore.savedHubsKey)
+        let savedNames = UserDefaults.standard.dictionary(forKey: MobileStore.savedHubNamesKey)
         let legacyHub = UserDefaults.standard.string(forKey: MobileStore.legacyKeyHubKey)
         UserDefaults.standard.removeObject(forKey: "hubAddress")
         UserDefaults.standard.removeObject(forKey: MobileStore.savedHubsKey)
+        UserDefaults.standard.removeObject(forKey: MobileStore.savedHubNamesKey)
         UserDefaults.standard.removeObject(forKey: MobileStore.legacyKeyHubKey)
         defer {
             if let saved { UserDefaults.standard.set(saved, forKey: "hubAddress") }
             else { UserDefaults.standard.removeObject(forKey: "hubAddress") }
             if let savedList { UserDefaults.standard.set(savedList, forKey: MobileStore.savedHubsKey) }
             else { UserDefaults.standard.removeObject(forKey: MobileStore.savedHubsKey) }
+            if let savedNames { UserDefaults.standard.set(savedNames, forKey: MobileStore.savedHubNamesKey) }
+            else { UserDefaults.standard.removeObject(forKey: MobileStore.savedHubNamesKey) }
             if let legacyHub { UserDefaults.standard.set(legacyHub, forKey: MobileStore.legacyKeyHubKey) }
             else { UserDefaults.standard.removeObject(forKey: MobileStore.legacyKeyHubKey) }
         }
@@ -1822,6 +1843,8 @@ private final class ChatHub: LoopbackHub, @unchecked Sendable {
     private var filesTaken = 0
     private var created = 1_800_000_200.0
     private var generation = "gen-chat"
+    private var other: String?
+    private var refusing = false
     private var held: [(connection: NWConnection, reply: Data)] = []
 
     init() { super.init(label: "founderizer.check.chat-hub") }
@@ -1846,6 +1869,22 @@ private final class ChatHub: LoopbackHub, @unchecked Sendable {
     var database: String {
         get { lock.withLock { generation } }
         set { lock.withLock { generation = newValue } }
+    }
+    /// Another agent that the hub serves, with direct chats, beside the manager (a check sets it): no chat route.
+    var colleague: String? {
+        get { lock.withLock { other } }
+        set { lock.withLock { other = newValue } }
+    }
+
+    /// Each message and correction that comes is refused (409), as by a hub that takes none now.
+    var refusesMessages: Bool {
+        get { lock.withLock { refusing } }
+        set { lock.withLock { refusing = newValue } }
+    }
+
+    /// A message of this client that came another way (a link from the Share sheet): the chat's next read holds it.
+    func add(_ text: String, client: String) {
+        lock.withLock { taken.append((UUID().uuidString.lowercased(), text, client, nil)) }
     }
 
     /// The requests that it holds end with no answer, as a link that drops does.
@@ -1879,7 +1918,14 @@ private final class ChatHub: LoopbackHub, @unchecked Sendable {
         note("\(request.method) \(request.path)")
         switch (request.method, request.path) {
         case ("GET", "/ui/mobile"):
-            send(Self.reply(200, Self.text(Self.fleet.merging(["db": database]) { _, new in new })), on: connection)
+            var fleet = Self.fleet.merging(["db": database]) { _, new in new }
+            if let colleague {
+                fleet["agents"] = (fleet["agents"] as? [[String: Any]] ?? []) + [["name": colleague, "role": "worker",
+                                                                                 "runtime": "claude", "open_tasks": 0,
+                                                                                 "usage": []]]
+                fleet["ui_features"] = (fleet["ui_features"] as? [String] ?? []) + ["direct_chat"]
+            }
+            send(Self.reply(200, Self.text(fleet)), on: connection)
         case ("POST", "/ui/attachments"):
             let file: [String: Any] = ["id": 61, "name": request.headers["x-fleet-name"] ?? "file",
                                        "mime": request.headers["content-type"] ?? "", "size": request.body.count,
@@ -1904,6 +1950,10 @@ private final class ChatHub: LoopbackHub, @unchecked Sendable {
                                        "cursor": 1_800_000_100 + max(items.count - 1, 0)]
             send(Self.reply(200, Self.text(page)), on: connection)
         case ("POST", "/ui/messages"):
+            if refusesMessages {
+                send(Self.reply(409, #"{"error": "this chat takes no message now"}"#), on: connection)
+                return
+            }
             let fields = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
             let id = fields["request_id"] as? String ?? "", replaces = fields["replaces_request_id"] as? String
             let client = request.headers["x-fleet-client"] ?? ""
@@ -2173,6 +2223,268 @@ extension SampleFleetTests {
 }
 
 extension SampleFleetTests {
+    /// **A task that the hub does not have is missing on its page, and the read of the fleet goes on**
+    /// (`MobileStore.readTask`, `TaskRead.missing`, #199). The bug that this stops: the hub's 404 for the open task's
+    /// page failed the whole read at each pass, so the line over every page said that the hub refused it, and nothing
+    /// was read while that page was open. **A correction belongs to the chat that it was opened in**
+    /// (`MobileStore.correction(in:)`, #188): the composer of another chat does not write it. **A newer message of this
+    /// phone in the chat ends the correction and keeps the owner's changed words in the chat's draft**
+    /// (`MobileStore.correctionMoved(in:)`).
+    @MainActor @Test("a task that the hub does not have is missing on its page, and the fleet's read goes on",
+                     .timeLimit(.minutes(1)))
+    func aMissingTaskLeavesTheReadWhole() async throws {
+        try await Self.withoutHub { try await Self.keepingReadings { try await Self.keepingComposers {
+            let hub = ChatHub()
+            defer { hub.stop() }
+            hub.colleague = "vps"           // a chat that the hub serves, for the check of a correction's own chat
+            let address = try await hub.start()
+            let holder = DeviceKey(account: "device-key-missing-task-check")
+            try holder.remove()
+            defer { try? holder.remove() }
+            let store = MobileStore(deviceKey: holder)
+            try #require(store.pending == nil, "the simulator holds a request of its own")
+            defer { Self.clearOutbox() }
+            store.addressText = address
+            await store.connect()
+            try #require(store.canWrite && store.readError == nil)
+            store.tab = .tasks
+            store.taskRoute = [41]
+            store.beginWait(task: 41)
+            #expect(TaskPage.mode(hasPage: false, read: store.taskReads[41], readCanCome: store.readCanCome) == .reading)
+            await store.refresh()
+            #expect(hub.log.contains("GET /ui/mobile/task/41") && store.taskReads[41] == .missing)
+            #expect(store.readError == nil && store.canWrite, "the hub's 404 for one task failed the read of the fleet")
+
+            // his correction of a message of the manager's chat is no correction in another chat
+            store.tab = .chats
+            store.chatRoute = [.chat("manager")]
+            store.setDraft("Is it live?", for: "manager")
+            await store.send(to: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            await store.refresh()
+            let sent = try #require(store.correctable(in: "manager"), "the chat has no message of this phone")
+            store.beginCorrection(sent, in: "manager")
+            store.correctionText = "Is it live now?"
+            #expect(store.correction(in: "manager")?.text == "Is it live now?" && store.correcting?.key == sent.key)
+            // (the same message in a chat that the hub serves, where only the correction's own chat stops it: reader B
+            // of T11, which checked a chat that the hub did not serve)
+            try #require(store.canChat(with: "vps"), "the hub serves no second chat")
+            store.chatItems["vps"] = store.items(for: "manager")
+            #expect(store.correction(in: "vps") == nil, "another chat's composer writes this chat's correction")
+            store.chatItems["vps"] = nil
+            store.cancelCorrection()
+            #expect(store.correction == nil && store.correctionText.isEmpty)
+
+            // **A newer message of this phone in the chat ends the correction and keeps the owner's words** (reader B
+            // of T11, MUST): one that waited on a slow link, or a link shared from the Share sheet. Bug: the
+            // changed words went with no line. They go into the empty draft, or after the draft's own words.
+            store.beginCorrection(sent, in: "manager")
+            store.correctionText = "Is it live now?"
+            store.setDraft("Second words", for: "manager")
+            await store.send(to: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            await store.refresh()
+            let second = try #require(store.correctable(in: "manager"))
+            try #require(second.key != sent.key, "the second message is not the one to correct")
+            // (only a newer message of the correction's own chat ends it, and a chat with nothing to correct keeps it)
+            store.chatItems["vps"] = store.items(for: "manager")
+            store.correctionMoved(in: "vps")
+            #expect(store.correction?.item.key == sent.key && store.draft(for: "vps").isEmpty,
+                    "a newer message of another chat ended this chat's correction")
+            store.chatItems["vps"] = nil
+            let read = store.chatItems["manager"]
+            store.chatItems["manager"] = []
+            store.correctionMoved(in: "manager")
+            #expect(store.correction?.item.key == sent.key, "a chat with nothing to correct ended the correction")
+            store.chatItems["manager"] = read
+            store.setDraft("", for: "manager")
+            store.correctionMoved(in: "manager")
+            #expect(store.correction == nil && store.draft(for: "manager") == "Is it live now?")
+            store.beginCorrection(second, in: "manager")
+            store.correctionText = "Second words, changed"
+            store.setDraft("Third words", for: "manager")
+            await store.send(to: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            await store.refresh()
+            store.setDraft("A draft of mine", for: "manager")
+            store.correctionMoved(in: "manager")
+            let both = "A draft of mine\n\nSecond words, changed"
+            #expect(store.correction == nil && store.draft(for: "manager") == both)
+            // (words that the owner did not change are the message itself: they end with the correction, no draft)
+            let third = try #require(store.correctable(in: "manager"))
+            store.beginCorrection(third, in: "manager")
+            store.setDraft("Fourth words", for: "manager")
+            await store.send(to: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            await store.refresh()
+            store.setDraft("", for: "manager")
+            store.correctionMoved(in: "manager")
+            #expect(store.correction == nil && store.draft(for: "manager").isEmpty, "unchanged words made a draft")
+        } } }
+    }
+
+    /// **A correction that ends unsent keeps the owner's words** (readers of T11; `MobileStore.beginCorrection`,
+    /// `giveBack`, `save`, the receipt in `finish`). The phone holds one correction, and each of these ends dropped the
+    /// owner's words with no line: a Correct in another chat; a second Correct of the message that the owner corrects;
+    /// the Discard of a refused correction after a newer message of this phone ended it, or after a Cancel and a new
+    /// Correct, also of a bubble that shows the refused words in place (`edit_in_place`); a new message sent while
+    /// that refusal waits, with no Discard; and the receipt of a correction, over words that the owner typed in its
+    /// field while it went. And none goes twice: words that still wait in the Outbox, a refused correction that a new
+    /// one replaces, and a refused correction's words that the owner sends again as a message make no draft.
+    @MainActor @Test("a correction that ends unsent keeps the owner's words, in its field or the chat's draft",
+                     .timeLimit(.minutes(2)))
+    func aCorrectionThatEndsUnsentKeepsTheOwnersWords() async throws {
+        try await Self.withoutHub { try await Self.keepingReadings { try await Self.keepingComposers {
+            let hub = ChatHub()
+            defer { hub.stop() }
+            hub.colleague = "vps"           // a second chat that the hub serves
+            let address = try await hub.start()
+            let holder = DeviceKey(account: "device-key-correction-words-check")
+            try holder.remove()
+            defer { try? holder.remove() }
+            let store = MobileStore(deviceKey: holder)
+            try #require(store.pending == nil, "the simulator holds a request of its own")
+            defer { Self.clearOutbox() }
+            store.addressText = address
+            await store.connect()
+            try #require(store.canWrite && store.canChat(with: "vps"))
+            /// A correction of the item with these words, which the hub refuses: it waits in the chat with its Discard.
+            let refuse: @MainActor (String, MobileChatItem) async throws -> Void = { words, item in
+                hub.refusesMessages = true
+                defer { hub.refusesMessages = false }
+                store.beginCorrection(item, in: "manager")
+                store.correctionText = words
+                await store.sendCorrection(in: "manager")
+                try await Self.until { !store.sending }
+                try #require(store.pending?.refusal != nil, "the hub took the correction")
+            }
+            /// A newer message of this phone, which came another way, and the chat's page that sees it.
+            let newerMessage: @MainActor (String) async throws -> Void = { words in
+                hub.add(words, client: store.installation)
+                await store.refresh()
+                store.correctionMoved(in: "manager")
+                try #require(store.correction == nil, "the newer message did not end the correction")
+            }
+
+            store.tab = .chats
+            store.chatRoute = [.chat("manager")]
+            store.setDraft("Is it live?", for: "manager")
+            await store.send(to: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            await store.refresh()
+            let sent = try #require(store.correctable(in: "manager"), "the chat has no message of this phone")
+
+            // a Correct in another chat: the open correction's changed words go into its own chat's draft
+            store.beginCorrection(sent, in: "manager")
+            store.correctionText = "Is it live now?"
+            store.chatItems["vps"] = store.items(for: "manager")      // the same message, in a chat that the hub serves
+            store.beginCorrection(sent, in: "vps")
+            #expect(store.correction?.agent == "vps" && store.draft(for: "manager") == "Is it live now?",
+                    "a Correct in another chat dropped the changed words of the open correction")
+            // a second Correct of the message that the owner corrects keeps its words, and makes no draft
+            store.correctionText = "Words for vps"
+            store.beginCorrection(sent, in: "vps")
+            #expect(store.correction?.text == "Words for vps" && store.draft(for: "vps").isEmpty,
+                    "a second Correct of the same message dropped or moved its words")
+            store.cancelCorrection()
+            store.chatItems["vps"] = nil
+            store.setDraft("", for: "manager")
+
+            // a refused correction (the hub refuses each message now): the Discard gives its words back to its empty
+            // field
+            try await refuse("Is it live at last?", sent)
+            store.discardRefused()
+            #expect(store.pending == nil && store.correctionText == "Is it live at last?",
+                    "the Discard gave the refused words back to no field")
+            store.cancelCorrection()
+
+            // a refused correction, then Cancel and a new Correct: the Discard gives the refused words to the field,
+            // which holds only the message's own words
+            try await refuse("Is it live today?", sent)
+            store.cancelCorrection()
+            store.beginCorrection(sent, in: "manager")
+            store.discardRefused()
+            #expect(store.pending == nil && store.correctionText == "Is it live today?",
+                    "the Discard after a Cancel and a new Correct gave the refused words back nowhere")
+            store.cancelCorrection()
+
+            // with `edit_in_place` the bubble shows the refused words in place while they wait, and a Correct there
+            // starts from them: they are the owner's words. While the Outbox holds them, a Correct elsewhere makes no
+            // second copy; after the Discard, it keeps them in the chat's draft.
+            try await refuse("Is it live, really?", sent)
+            store.cancelCorrection()
+            let shown = try #require(MobileStore.edit(store.items(for: "manager"), message: sent.key,
+                                                      to: "Is it live, really?").first { $0.key == sent.key })
+            store.beginCorrection(shown, in: "manager")
+            #expect(store.correctionText == "Is it live, really?", "the field did not start from the bubble's words")
+            store.chatItems["vps"] = store.items(for: "manager")
+            store.beginCorrection(sent, in: "vps")
+            #expect(store.draft(for: "manager").isEmpty, "words that still wait in the Outbox went to the draft too")
+            store.cancelCorrection()
+            store.beginCorrection(shown, in: "manager")
+            store.discardRefused()
+            store.beginCorrection(sent, in: "vps")
+            #expect(store.pending == nil && store.draft(for: "manager") == "Is it live, really?",
+                    "the refused words of a bubble that showed them went as the message's own")
+            store.cancelCorrection()
+            store.chatItems["vps"] = nil
+            store.setDraft("", for: "manager")
+
+            // a refused correction, then a newer message of this phone (a link from the Share sheet) ends it: the
+            // Discard gives its words to the chat's draft
+            try await refuse("Is it live, then?", sent)
+            try await newerMessage("A link from the Share sheet")
+            store.discardRefused()
+            #expect(store.pending == nil && store.draft(for: "manager") == "Is it live, then?",
+                    "the Discard of a refused correction whose correction ended gave its words back nowhere")
+            store.setDraft("", for: "manager")
+
+            // the same, and the owner sends a new message with no Discard: the refused words stay in the draft
+            try await refuse("A link, with my words", try #require(store.correctable(in: "manager")))
+            try await newerMessage("Another link")
+            store.setDraft("A new message", for: "manager")
+            await store.send(to: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            #expect(hub.messages.last == "A new message" && store.draft(for: "manager") == "A link, with my words",
+                    "a new message sent over a refused correction dropped its words")
+            store.setDraft("", for: "manager")
+            // (the same words sent again as a message do not come back to the draft: they would go twice)
+            await store.refresh()
+            try await refuse("Same words", try #require(store.correctable(in: "manager")))
+            try await newerMessage("A third link")
+            store.setDraft("Same words", for: "manager")
+            await store.send(to: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            #expect(hub.messages.last == "Same words" && store.draft(for: "manager").isEmpty,
+                    "the refused words that the owner sent as a message came back to the draft")
+
+            // words that the owner types in the correction's field while it goes stay, in the chat's draft
+            await store.refresh()
+            store.beginCorrection(try #require(store.correctable(in: "manager")), in: "manager")
+            store.correctionText = "A new message, corrected"
+            hub.holdsReceipts = true
+            let going = Task { await store.sendCorrection(in: "manager") }
+            try await Self.until { hub.messages.last == "A new message, corrected" }
+            store.correctionText = "And more words"
+            hub.holdsReceipts = false
+            hub.letGo()
+            _ = await going.value
+            try await Self.until { store.pending == nil && !store.sending }
+            #expect(store.correction == nil && store.draft(for: "manager") == "And more words",
+                    "the receipt of a correction dropped the words typed in its field while it went")
+            store.setDraft("", for: "manager")
+
+            // a new correction of the message over its refused one replaces it: the refused words make no draft
+            await store.refresh()
+            try await refuse("First try", try #require(store.correctable(in: "manager")))
+            store.correctionText = "Second try"
+            await store.sendCorrection(in: "manager")
+            try await Self.until { store.pending == nil && !store.sending }
+            #expect(hub.messages.last == "Second try" && store.draft(for: "manager").isEmpty,
+                    "a refused correction that a new one replaced came back to the draft")
+        } } }
+    }
+
     /// **The bubble of a voice note in the sample fleet plays its sound** (`ChatPage.waitingBubble`, element 4 of the voice
     /// page): the sample refuses the message, so this bubble is the only one that it gets. The bug that this stops: after
     /// Send the sound is nowhere on the chat's page, so App Review cannot play what it recorded.
@@ -2202,10 +2514,10 @@ extension SampleFleetTests {
             #expect(store.pending?.notSentLine == "Not sent: This is a sample.")
             // **The play line takes only what it needs** (`WordsOverSound`): the bubble of short words with their voice
             // note stands at the right, as wide as its words or its play line (its words about 100 points in from the
-            // room's left edge); a play line at the given width filled every voice bubble's whole room, its words at
-            // that edge
+            // room's left edge, and 17 on the iPhone Duo, where the page has less room); a play line at the given width
+            // filled every voice bubble's whole room, its words at that edge
             let words = try #require(window.labelled.first { $0.words == "Ship it on Tuesday." }, "no words drawn")
-            #expect(words.frame.minX > 16 + ChatPage.bubbleRoom + 14 + 40,
+            #expect(words.frame.minX > 16 + ChatPage.bubbleRoom + 14 + 8,
                     "the voice bubble fills its room: \(words.frame)")
         }
     }
@@ -2757,6 +3069,31 @@ extension SampleFleetTests {
         try await Task.sleep(for: .milliseconds(300))
         #expect(hub.messages.isEmpty && finishes.count == 0, "a message went after the swipe")
     }
+
+    /// **The line about too many shared files is a state of its own, which goes when he takes a file out, and his Close
+    /// ends the sheet once** (`ShareModel.TakeNote`, `Ending`, #189). The bug that this stops: the line went by its
+    /// English words ("A message carries"), so a change of those words, or another language, left it for good.
+    @MainActor @Test("the share sheet's line about too many files goes when he takes one out", .timeLimit(.minutes(1)))
+    func theShareSheetsLineAboutTooManyFilesGoes() async throws {
+        let (sheet, _, leaves) = try Self.shareSheet("http://127.0.0.1:1", holder: DeviceKey(account: "device-key-share-files-check"))
+        var shared: [NSExtensionItem] = [], places: [URL] = []
+        defer { for place in places { try? FileManager.default.removeItem(at: place) } }
+        for _ in 0...MessageAttachment.perMessage {
+            let (item, url) = try Self.sharedPDF()
+            shared.append(item)
+            places.append(url)
+        }
+        await sheet.take(shared)
+        #expect(sheet.files.count == MessageAttachment.perMessage && sheet.intake == .taken(.tooMany))
+        #expect(sheet.note?.words == ShareModel.TakeNote.tooMany.words)
+        sheet.remove(try #require(sheet.files.first))
+        #expect(sheet.intake == .taken(nil) && sheet.note == nil, "the line stayed after he took a file out")
+        let copies = sheet.files.map(\.place)
+        sheet.cancel()
+        sheet.cancel()
+        #expect(leaves.count == 1 && sheet.ending == .closed && !sheet.canSend)
+        #expect(copies.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) }, "a shared file's copy stayed")
+    }
 }
 
 /// **A hub with three requests of pictures, and one with none** (owner feature `need_pictures`, owner API 1.285): request
@@ -3276,10 +3613,10 @@ extension SampleFleetTests {
 
     /// **A wrapped answer keeps its room over and under its words, and the rows of one card are equal** (the owner, 22
     /// November 2026: "text wrapping of the options does not look good"; `NeedOptions.option`): labels of 20, 60 and
-    /// 110 characters draw rows of one, two and three lines, each 20 points or more higher than its words, and the row
-    /// of the answer that the agent recommends is as high as the same words in a plain row. The bugs that this stops: a
-    /// wrapped label that fills its row to the edges, as every row but the recommended one had it, and a row whose room
-    /// goes with the next change of the badge.
+    /// 110 characters draw rows of one, two and three lines (four on the iPhone Duo, with less room), each 20 points
+    /// or more higher than its words, and the row of the answer that the agent recommends is as high as the same words
+    /// in a plain row. The bugs that this stops: a wrapped label that fills its row to the edges, as every row but the
+    /// recommended one had it, and a row whose room goes with the next change of the badge.
     @MainActor @Test("a wrapped option keeps its room, and a recommended row is as high as a plain one",
                      .timeLimit(.minutes(1)))
     func aWrappedOptionKeepsItsRoom() async throws {
@@ -3316,8 +3653,10 @@ extension SampleFleetTests {
                 try await Task.sleep(for: .milliseconds(300))
                 let rows = try labels.indices.map { try #require(window.frame(of: "need-option-31-\($0)")) }
                 let line = words("A", in: rows[0])
-                #expect(labels.indices.map { Int((words(labels[$0], in: rows[$0]) / line).rounded()) } == [1, 2, 3],
-                        "the labels do not take one, two and three lines")
+                // (the longest takes four lines on the iPhone Duo, where the page has less room)
+                let lines = labels.indices.map { Int((words(labels[$0], in: rows[$0]) / line).rounded()) }
+                #expect(lines[0] == 1 && lines[1] == 2 && lines[2] >= 3,
+                        "the labels do not take one, two and more lines: \(lines)")
                 for (label, row) in zip(labels, rows) {
                     #expect(row.height >= 44, "\(label.count) characters: a row of \(row.height) points")
                     #expect(row.height - words(label, in: row) >= 20,
@@ -3414,6 +3753,57 @@ extension SampleFleetTests {
             try await Task.sleep(for: .milliseconds(600))
             #expect(store.readError == nil && store.pending == nil && !store.sending)
             #expect(hub.answers.map(\.path) == ["/ui/needs/8", "/ui/needs/7", "/ui/needs/8"], "the press that he took back went")
+        }
+    }
+
+    /// **Every copy of a card ticks again the options of an answer that he took back** (`MobileStore.restoredTicks`,
+    /// #183): the chat's copy and Needs you's. The bug that this stops: the first copy that came took them away, and a
+    /// copy in a tab that he did not look at could take them from the one on his screen. His next answer ends them, and
+    /// an Undo ends its answer's wait with it.
+    @MainActor @Test("every copy of a card takes back the ticks of an answer that he took back, until his next answer",
+                     .timeLimit(.minutes(1)))
+    func everyCopyTakesBackTheTicks() async throws {
+        try await Self.withPictureHub { store, hub in
+            store.answerWait = .seconds(60)
+            store.hold(needID: 9, choices: [2, 0])
+            try #require(store.heldAnswer(to: 9)?.press == .ticked([0, 2]), "the ticked options did not wait")
+            store.undo(needID: 9)
+            store.tab = .chats
+            #expect(store.restoredTicks(of: 9) == [0, 2], "the chat's copy did not take back the ticks")
+            #expect(store.restoredTicks(of: 9).isEmpty, "a copy that came again on its tab ticked them again")
+            store.tab = .needs
+            #expect(store.restoredTicks(of: 9) == [0, 2], "one copy of the card took the ticks from the other")
+            store.tab = .chats
+            store.hold(needID: 9, choice: 1)
+            #expect(store.restoredTicks(of: 9).isEmpty, "the ticks outlived his next answer")
+            store.undo(needID: 9)
+            #expect(store.answerStages.isEmpty && hub.answers.isEmpty)
+        }
+    }
+
+    /// **A press whose files went up again never takes the place of a newer answer that waits with Undo**
+    /// (`MobileStore.send(needID:_:)`; S1). The bug that this stops: the older press, which could not go after the
+    /// wait for its files, waited for the hub in the place of his newer answer, and cancelled that answer's Undo.
+    @MainActor @Test("an older press leaves a newer answer that waits with Undo in its place", .timeLimit(.minutes(1)))
+    func anOlderPressLeavesANewerHeldAnswer() async throws {
+        try await Self.withPictureHub { store, hub in
+            store.answerWait = .seconds(60)
+            hub.failsReads = true
+            await store.refresh()
+            try #require(store.readError != nil && !store.canWrite(in: .need(8)), "the failed read lets a write go")
+            store.hold(needID: 8, choice: 1)
+            try #require(store.heldAnswer(to: 8)?.press == .option(1), "the answer did not wait with Undo")
+            await store.send(needID: 8, .words("Use the blue one", files: []))
+            #expect(store.heldAnswer(to: 8)?.press == .option(1) && store.waitingPresses[8] == nil,
+                    "the older press took the place of the newer answer")
+            store.undo(needID: 8)
+            store.wait(needID: 8, .option(1))
+            try #require(store.waitingPresses[8] == .option(1), "the newer press did not wait for the hub")
+            await store.send(needID: 8, .words("Use the blue one", files: []))
+            #expect(store.waitingPresses[8] == .option(1), "the older press took the place of a newer waiting press")
+            store.endAnswerStage(8)
+            hub.failsReads = false
+            #expect(store.answerStages.isEmpty && hub.answers.isEmpty)
         }
     }
 
@@ -4069,6 +4459,62 @@ extension SampleFleetTests {
             #expect(store.readyFiles(for: composer) == [61] && store.authProblem == nil)
         }
     }
+
+    /// **The hub's refusal of this device says so over the page, from any route, also while the reading is current**
+    /// (`MobileStore.unavailableWords`, `learnAuth`; #180). The bugs that this stops: an upload that the hub refused for
+    /// the device set the reason while the read still answered, and the line said nothing, though every write failed
+    /// the same way; a later failure that named no reason took the hub's reason away; a refusal of one route that stays
+    /// on the Mac (`device_not_allowed`) put a line over every page that sent him to Settings, where nothing fixes it.
+    @MainActor @Test("a refusal of this device from an upload shows over a current page, and a failure with no reason keeps it",
+                     .timeLimit(.minutes(1)))
+    func aDeviceRefusalShowsWhileCurrent() async throws {
+        try await Self.withKeyHub { store, hub in
+            let composer = MobileStore.stageKey(need: 7)
+            defer { for file in store.stagedFiles(for: composer) { store.removeStaged(file, for: composer) } }
+            try #require(store.isFresh && store.unavailableWords == nil)
+            store.learnAuth(from: MobileError.refusal(HubRefusal(status: 403, hubWords: ""), auth: "device_not_allowed"))
+            #expect(store.authProblem == nil, "a refusal of one route counts as a refusal of the device")
+            // an upload with a key that the hub does not take: the hub refuses the device, by the upload's own route
+            store.key = "a-key-that-the-hub-never-gave"
+            let picture = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).pngData { context in
+                UIColor.systemTeal.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+            }
+            await store.stage(picture, name: "plan.png", mime: "image/png", for: composer)
+            try #require(hub.uploads == [false] && store.authProblem == "device_key_required")
+            #expect(store.isFresh && store.unavailableWords == MobileError.authWords("device_key_required")
+                        && store.outageNeedsSettings, "the hub's refusal of this device said nothing over a current page")
+            store.learnAuth(from: MobileError.noAnswer)
+            #expect(store.authProblem == "device_key_required", "a failure with no reason took the hub's reason away")
+            // the next read that works, with the key that the hub gave, clears it
+            store.key = KeyHub.key
+            await store.refresh()
+            #expect(store.authProblem == nil && store.unavailableWords == nil)
+        }
+    }
+
+    /// **A fault of the Outbox that a read set stays until the next read that works, which reads the Outbox again**
+    /// (`MobileStore.recoverStorage`; S3), **never while its file holds refused login text**. The bugs that this stops:
+    /// a fault that blocked every write stayed until a start of the app; one that a read set was taken back by the end
+    /// of that same read, before he saw it; a reload brought words that the hub refused back into memory.
+    @MainActor @Test("a fault of the Outbox ends at the next read that works, not the read that set it, nor with refused text",
+                     .timeLimit(.minutes(1)))
+    func anOutboxFaultEndsAtTheNextRead() async throws {
+        try await Self.withKeyHub { store, _ in
+            let fault = "Cannot clear the confirmed request. Sending is blocked."
+            store.storageError = fault
+            store.recoverStorage(blockedBy: nil)
+            #expect(store.storageError == fault, "a fault of this same read ended with it")
+            await store.refresh()
+            #expect(store.storageError == nil && store.canWrite, "the next read that works left sending blocked")
+            store.storageKeepsRefusedText = true
+            defer { store.storageKeepsRefusedText = false; store.storageError = nil }
+            store.storageError = "Cannot remove the refused text from this phone. Sending is blocked."
+            await store.refresh()
+            #expect(store.storageError != nil, "the Outbox was read again while its file holds refused login text")
+        }
+    }
+
 
     /// **The X of a file that goes up takes it out at once, and its upload stops** (`MobileStore.removeStaged`; the
     /// readers of 26 November 2026). The bug that this stops: the X did nothing while the file went, which is minutes
@@ -5723,7 +6169,6 @@ extension SampleFleetTests {
         }
     }
 }
-
 /// **A suite of the phone's kept state has it to itself** (`.sharedPhoneState`): the app's settings
 /// (`UserDefaults.standard`: the hub's address, the saved hubs, the drafts, the seen marks, the staged files), its files in
 /// Application Support (`FleetMobile/`: the kept fleet, the chats, the Outbox) and the sample fleet's clock
@@ -5782,4 +6227,189 @@ private actor PhoneStateTurn {
     func give() {
         if waiting.isEmpty { held = false } else { waiting.removeFirst().resume() }
     }
+}
+
+extension SampleFleetTests {
+    /// **A recovery hold stays owed across every refusal and ends when the hub's GET shows no box**
+    /// (`MobileStore.takeRecoveryCopy`, `RecoveryCodeCopy.owed`; #192). The bugs that this stops: a refusal on GET or
+    /// POST (409 `hub_changed` / `hub_changed_sending`, 403, 404, 429, or 503 from a full hub) clearing `owed` and
+    /// leaving the sealed box on the hub for ever; a copy kept by an earlier build (with no `owed` record) never
+    /// looking once per launch; and a hold sent blind deleting a newer box whose code this phone never kept.
+    @MainActor @Test("a recovery hold stays owed on refusals and ends when the hub shows no box",
+                     .timeLimit(.minutes(1)))
+    func anOwedRecoveryHoldEnds() async throws {
+        try await Self.withoutHub {
+            UserDefaults.standard.set("http://\(RecoveryHubNetwork.host):8765", forKey: "hubAddress")
+            let recovery = DeviceRecoveryKey(account: "recovery-key-owed-check")
+            let copy = RecoveryCodeCopy(account: "recovery-code-owed-check")
+            func clear() {
+                try? recovery.remove()
+                copy.remove()
+            }
+            clear()
+            defer { clear() }
+            let publicKey = try recovery.make()
+            let store = MobileStore(deviceKey: DeviceKey(account: "device-key-owed-check"), recoveryKey: recovery,
+                                    recoveryCopy: copy,
+                                    client: MobileClient(answering: RecoveryHubNetwork.host, with: RecoveryHubNetwork.self))
+            store.snapshot = try MobileSnapshot.decode(JSONSerialization.data(withJSONObject: [
+                "schema_version": 1, "db": "gen-recovery", "time": 1000.0, "agents": [], "needs": [], "tasks": [],
+                "recent": [], "holds": [], "outcomes": [],
+                "counts": ["tasks_open": 0, "needs_open": 0, "messages": 0, "reports": 0]] as [String: Any]))
+            store.features = ["recovery_copy"]
+            store.key = "a-key-of-the-check"
+            store.device = try JSONDecoder().decode(MobileDevice.self, from: Data(
+                #"{"device": "phone-check", "label": "iPhone", "address": "100.84.1.2", "this_device": true}"#.utf8))
+            let box = "GET /ui/owner/devices/phone-check/recovery", hold = "POST /ui/owner/devices/phone-check/recovery/held"
+            let place = RecoveryCodeCopy.place(hub: store.hub, device: "phone-check")
+
+            // the hold went and its answer was lost: the hub deleted the box, so nothing more goes
+            try copy.keep(Data("a recovery code".utf8))
+            copy.owe(place)
+            RecoveryHubNetwork.reset(box: nil)
+            await store.takeRecoveryCopy()
+            #expect(copy.owed == nil && store.recoveryTaken && RecoveryHubNetwork.log == [box],
+                    "a hold that the hub heard is still owed, or went again")
+
+            // refusals on GET or POST (409 with a code, 403, 503 from a full hub, 429, 404) never end what is owed
+            let sealed = try RecoverySeal.seal(Data("a busy hub code".utf8), to: publicKey, device: "phone-check")
+            let refusals: [(label: String, boxStatus: Int, boxCode: String?, holdStatus: Int, holdCode: String?)] = [
+                ("GET 409 hub_changed", 409, "hub_changed", 200, nil),
+                ("POST 409 hub_changed_sending", 200, nil, 409, "hub_changed_sending"),
+                ("GET 403", 403, nil, 200, nil),
+                ("GET 503 hub_busy", 503, "hub_busy", 200, nil),
+                ("POST 429", 200, nil, 429, nil),
+                ("POST 404", 200, nil, 404, nil),
+            ]
+            for refusal in refusals {
+                try copy.keep(Data("a kept code".utf8))
+                copy.owe(place)
+                store.recoveryTaken = false
+                store.recoveryLooked = 0
+                RecoveryHubNetwork.reset(box: sealed, boxStatus: refusal.boxStatus, boxCode: refusal.boxCode,
+                                         holdStatus: refusal.holdStatus, holdCode: refusal.holdCode)
+                await store.takeRecoveryCopy()
+                #expect(copy.owed == place && !store.recoveryTaken, "\(refusal.label) ended an owed recovery hold")
+                store.recoveryLooked = 0
+                let countBefore = RecoveryHubNetwork.log.count
+                await store.takeRecoveryCopy()
+                #expect(RecoveryHubNetwork.log.count > countBefore && RecoveryHubNetwork.log[countBefore] == box,
+                        "after \(refusal.label), the next look did not read the box again")
+            }
+
+            // a race where GET saw a box and POST met 409 "no sealed copy" (box gone): look 1 keeps owed, look 2's GET
+            // sees no box and settles with no third request
+            copy.remove()
+            store.recoveryTaken = false
+            store.recoveryLooked = 0
+            RecoveryHubNetwork.reset(box: try RecoverySeal.seal(Data("a raced code".utf8), to: publicKey,
+                                                                device: "phone-check"),
+                                     holdStatus: 409, clearBoxOnHold: true)
+            await store.takeRecoveryCopy()
+            #expect(copy.held && copy.owed == place && !store.recoveryTaken && RecoveryHubNetwork.log == [box, hold],
+                    "a 409 on the hold did not wait for the next GET to settle")
+            store.recoveryLooked = 0
+            await store.takeRecoveryCopy()
+            #expect(copy.held && copy.owed == nil && store.recoveryTaken && RecoveryHubNetwork.log == [box, hold, box],
+                    "the next GET after the box vanished did not settle")
+            store.recoveryLooked = 0
+            await store.takeRecoveryCopy()
+            #expect(RecoveryHubNetwork.log == [box, hold, box], "a settled hold sent a third look")
+
+            // a copy kept by an earlier build (with no owed record) and a box still on the hub: look 1 reads and tells
+            // the hub, deleting the box; the next launch looks once (one GET, no POST) and settles
+            copy.remove()
+            try copy.keep(Data("an earlier build code".utf8))
+            copy.owe(nil)
+            store.recoveryTaken = false
+            store.recoveryLooked = 0
+            RecoveryHubNetwork.reset(box: try RecoverySeal.seal(Data("the box left on the hub".utf8), to: publicKey,
+                                                                device: "phone-check"),
+                                     holdStatus: 200, clearBoxOnHold: true)
+            await store.takeRecoveryCopy()
+            #expect(copy.held && copy.owed == nil && store.recoveryTaken && RecoveryHubNetwork.log == [box, hold],
+                    "a held copy with no owed record did not clear the hub's box")
+            store.recoveryTaken = false
+            store.recoveryLooked = 0
+            await store.takeRecoveryCopy()
+            #expect(copy.owed == nil && store.recoveryTaken && RecoveryHubNetwork.log == [box, hold, box],
+                    "the next launch did not make one GET and no POST")
+        }
+    }
+
+    /// **The end of one leave's hold never ends a later leave's** (`MobileStore.endLeaveTime`, `watchLeave`,
+    /// `LeaveHold`; #181). The bug that this stops: the watch of an earlier leave, which polled with no mark, ended the
+    /// background time and the key's hold of the leave after it, while its answers still went.
+    @MainActor @Test("an earlier leave's watch or time's end never ends a later leave's hold")
+    func anEarlierLeaveEndsNoLaterOne() async {
+        let store = MobileStore(deviceKey: DeviceKey(account: "device-key-leave-mark-check"))
+        let earlier = UUID(), later = UUID()
+        let watch = Task<Void, Never> {}
+        let time = UIApplication.shared.beginBackgroundTask(withName: "Founderizer check") {}
+        store.leaveHold = .awaitsReceipts(time: time, mark: later, watch: watch)
+        await store.watchLeave(earlier)
+        store.endLeaveTime(earlier)
+        #expect(store.holdsBackgroundTime && store.leaveHold.mark == later, "an earlier leave ended a later leave's hold")
+        store.endLeaveTime(later)
+        #expect(!store.holdsBackgroundTime && watch.isCancelled)
+    }
+}
+
+/// **A hub's recovery routes for a check** (`MobileStore.takeRecoveryCopy`), in this process: configurable status and
+/// optional error `code` for both GET `/recovery` and POST `/recovery/held`, plus optional box deletion on POST.
+private final class RecoveryHubNetwork: URLProtocol {
+    struct State: Sendable {
+        var box: String? = nil
+        var boxStatus = 200
+        var boxCode: String? = nil
+        var holdStatus = 200
+        var holdCode: String? = nil
+        var clearBoxOnHold = false
+        var log: [String] = []
+    }
+    static let host = "100.84.1.2"
+    private static let state = Mutex<State>(State())
+    /// Each request, "METHOD /path", in order.
+    static var log: [String] { state.withLock { $0.log } }
+    static func reset(box: String?, boxStatus: Int = 200, boxCode: String? = nil,
+                      holdStatus: Int = 200, holdCode: String? = nil, clearBoxOnHold: Bool = false) {
+        state.withLock {
+            $0 = State(box: box, boxStatus: boxStatus, boxCode: boxCode,
+                       holdStatus: holdStatus, holdCode: holdCode, clearBoxOnHold: clearBoxOnHold, log: [])
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == host }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let path = request.url?.path ?? "", method = request.httpMethod ?? "GET"
+        let held = path.hasSuffix("/recovery/held")
+        let snapshot = Self.state.withLock { state -> State in
+            state.log.append("\(method) \(path)")
+            let current = state
+            if held, state.clearBoxOnHold { state.box = nil }
+            return current
+        }
+        let status = held ? snapshot.holdStatus : snapshot.boxStatus
+        let code = held ? snapshot.holdCode : snapshot.boxCode
+        var body: [String: Any]
+        if status >= 400 {
+            body = ["error": held && status == 409 && code == nil
+                ? "the hub holds no sealed copy for this device" : "hub refusal \(status)"]
+            if let code { body["code"] = code }
+        } else if held {
+            body = ["ok": true]
+        } else {
+            body = ["device": "phone-check", "sealed": snapshot.box.map { $0 as Any } ?? NSNull()]
+        }
+        let data = (try? JSONSerialization.data(withJSONObject: body)) ?? Data()
+        guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: status,
+                                                                    httpVersion: "HTTP/1.1",
+                                                                    headerFields: ["Content-Type": "application/json"])
+        else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

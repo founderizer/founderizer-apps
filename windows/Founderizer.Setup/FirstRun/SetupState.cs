@@ -19,9 +19,9 @@ public enum SetupPage
     ErrorReports,
     /// <summary>"Name your manager".</summary>
     Name,
-    /// <summary>"&lt;Name&gt;'s AI provider".</summary>
+    /// <summary>"&lt;Name&gt;’s AI provider".</summary>
     AiProvider,
-    /// <summary>"Your fleet's servers", the slider.</summary>
+    /// <summary>"Your team’s servers", the slider.</summary>
     Servers,
     /// <summary>Tailscale on this PC, only when the PC is on no tailnet.</summary>
     Network,
@@ -155,7 +155,7 @@ public sealed record SetupState
     public string? AiProvider { get; init; }
     public bool ChoseAi { get; init; }
     public ServersStep ServersStep { get; init; } = ServersStep.Two;
-    /// <summary>The owner went on from "Your fleet's servers" in this first run.</summary>
+    /// <summary>The owner went on from "Your team’s servers" in this first run.</summary>
     public bool Shaped { get; init; }
     /// <summary>The owner's answer on "Help improve Founderizer": true to send, false not to, null before.</summary>
     public bool? SendsReports { get; init; }

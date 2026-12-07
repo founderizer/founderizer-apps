@@ -46,12 +46,11 @@ public static partial class Screens
     public static string RequestName(StoreState s, PendingRequest p)
     {
         if (p.Command is not { } command) return p.Text;
-        string? title = null;
-        if (p.Hub == s.Hub && s.Fleet is { } fleet && fleet.Db == p.Database)
-            title = p.TalkNeed is { } card
-                ? fleet.Needs.Concat(fleet.AnsweredNeeds ?? []).FirstOrDefault(n => n.Id == card)?.Title
-                : Activity.AllTasks(fleet, s.EndedTasks).FirstOrDefault(t => t.Id == command.Target)?.Title;
-        return CommandWords.Name(command, title);
+        var title = (p.TalkNeed ?? p.LaterNeed) is { } card ? s.CardTitle(p, card)
+            : p.Hub == s.Hub && s.Fleet is { } fleet && fleet.Db == p.Database
+                ? Activity.AllTasks(fleet, s.EndedTasks).FirstOrDefault(t => t.Id == command.Target)?.Title : null;
+        // a card set aside (brief B6): its title and the badge's words of its time, "“…”: Back at 18:00"
+        return p.LaterNeed is not null ? NeedLater.RequestName(title, p.Text) : CommandWords.Name(command, title);
     }
 
     // ---------------------------------------------------------------- Search (picture 1)
@@ -149,11 +148,16 @@ public static partial class Screens
     // ---------------------------------------------------------------- the notification and the taskbar's count (picture 10)
 
     /// <summary>The count on the taskbar icon, as the Mac's Dock badge (FleetNotifications.update): the open requests,
-    /// and one more while the manager's warning stands; null when there is none.</summary>
+    /// and one more while the manager's warning stands; null when there is none. **A card set aside is in no count**
+    /// (owner feature `need_later`, owner API 1.431: it leaves the hub's counts and the phone's pings; the brief's B8): one
+    /// that the reading has aside until a later time, and one that he sets aside now (<see cref="StoreState.LaterOnTheirWay"/>),
+    /// as the pane's count leaves them out.</summary>
     public static string? TaskbarCount(StoreState s)
     {
         if (s.Fleet is not { } fleet) return null;
-        var count = fleet.Needs.Count(n => n.IsOpen) + (Notifications.Episode(fleet.ManagerWarning) is null ? 0 : 1);
+        var later = s.LaterOnTheirWay();
+        var count = fleet.Needs.Count(n => n.IsActiveOpen(fleet.Time) && !later.ContainsKey(n.Id)) +
+                    (Notifications.Episode(fleet.ManagerWarning) is null ? 0 : 1);
         return count == 0 ? null : count.ToString(CultureInfo.InvariantCulture);
     }
 
